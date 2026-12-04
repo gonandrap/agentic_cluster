@@ -332,7 +332,10 @@ def test_compose_invariants(role):
     assert s["disableAllHooks"] is False
     assert set(s["hooks"]) == set(harness.HOOK_EVENTS)
     for event, groups in s["hooks"].items():
-        assert groups == [{"hooks": [{"type": "command", "command": "cluster hook"}]}], event
+        c = ctx(role)
+        command = (f"cluster hook --home {c.cluster_home} --session {c.session_id}"
+                   f" --role {role} --branch {c.branch}")
+        assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
     assert s["permissions"]["defaultMode"] == m["permission_mode"]
     assert s["autoCompactWindow"] == m["autocompact_window"]
@@ -468,7 +471,9 @@ def test_fake_session_runs_the_registered_hook(fake_claude: FakeClaude, tmp_path
         ("PreToolUse", "mcp__github__merge_pull_request"),
         ("PostToolUse", "mcp__github__merge_pull_request"),
         ("Stop", None), ("StopFailure", None)]
-    assert all(r["argv"] == ["hook"] and r["session"] == "s-00000002"
+    assert all(r["argv"][0] == "hook" and "--session" in r["argv"]
+               and r["argv"][r["argv"].index("--session") + 1] == "s-00000002"
+               and r["session"] == "s-00000002"
                and r["role"] == "worker" for r in runs)
     saved = fake_claude.respawn_flags(key) or []
     assert saved[saved.index("--settings") + 1] == out.settings_path

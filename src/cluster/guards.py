@@ -101,6 +101,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from . import roleverbs
 from .hook_shell import (
     OPAQUE,
     WRITE_REDIRECTS,
@@ -118,18 +119,13 @@ ROLES = ("lead", "worker", "reviewer", "integrator")
 PUSHERS = ("worker", "integrator")
 READ_ONLY_ROLES = ("lead", "reviewer")
 
-#: Who may call which `cluster` verb from a session (2.2); `status` is a read every role may
-#: run and needs no verb record
-ROLE_VERBS: dict[str, frozenset[str]] = {
-    "lead": frozenset({"task", "edge", "complete", "wait", "ask", "claim", "answer",
-                       "escalate", "learning", "status"}),
-    "worker": frozenset({"ask", "delivered", "learning", "status"}),
-    "integrator": frozenset({"ask", "delivered", "learning", "status"}),
-    "reviewer": frozenset({"review", "learning", "status"}),
-}
-#: Verbs whose call PreToolUse records in `verb_calls` (the verb takes identity from it)
-RECORDED_VERBS = frozenset({"task", "edge", "complete", "wait", "ask", "claim", "answer",
-                            "escalate", "learning", "delivered", "review"})
+#: Who may call which `cluster` verb from a session (2.2): one table, shared with the verbs
+ROLE_VERBS: dict[str, frozenset[str]] = roleverbs.ROLE_VERBS
+#: Client reads (2.1) a session may also run, unrecorded: the lead reads its order through
+#: `cluster status --order` (lead.md)
+SESSION_READS = frozenset({"status"})
+#: Verbs whose call PreToolUse records in `verb_calls` (the verb takes identity from it): all
+RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
 
 #: Every rule the guard refuses by, as `guard_refused.rule` carries it
 RULES: dict[str, str] = {
@@ -1632,6 +1628,8 @@ def check_command(command: str, ctx: Context, bash: bool = True) -> Decision:
     words = checker.cluster_calls[0][1].words
     verb = words[1].text if len(words) > 1 else ""
     if not verb or verb in ("--version", "--help", "-h"):
+        return Decision()
+    if verb in SESSION_READS:
         return Decision()
     if verb not in ROLE_VERBS[ctx.role]:
         return Decision(Refusal("cluster_role", f"{ctx.role} may not call {verb}"))

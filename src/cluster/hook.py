@@ -3,8 +3,11 @@
 Registered by the settings file (`harness.hook_entries`) for PreToolUse with no matcher,
 PostToolUse, Stop and StopFailure. The event comes from the payload's `hook_event_name`
 (`cluster hook <event>` also works; an argument that disagrees with the payload is refused).
-The session is identified by the payload's real `session_id` plus the CLUSTER_* names the
-settings file puts in the hook's environment, never by anything the command line says.
+The session is identified by the payload's real `session_id` (checked against the store's
+`claude_session_id` wherever the store is read) plus the identity `harness.compose` writes on
+the registered hook command (`--home --session --role --branch`), which replaces any CLUSTER_*
+the process inherited: a `--bg` session's hooks run in the daemon's environment. Without those
+flags the settings file's `env` supplies it. Never by anything a tool call's command says.
 
 - **PreToolUse** decides before touching the database (`guards`), from the tool input and its
   own environment. A refusal exits 2 with one short line on stderr; `guard_refused` is recorded
@@ -23,9 +26,9 @@ settings file puts in the hook's environment, never by anything the command line
   mailbox messages as `additionalContext`, marking them delivered in a transaction that
   commits only after the text is flushed (each message carries its id, so a repeat after a
   failed commit is recognisable).
-- **Stop**, **StopFailure** record the turn's end and usage: the transcript from the stored
-  offset, one API call per distinct assistant `message.id`; the session goes `working` to
-  `idle` (a `parked` one stays parked) with a `session` event carrying the turn's usage.
+- **Stop**, **StopFailure** record the turn's end (`last_turn_at`) and the transcript's path
+  when first seen; the session goes `working` to `idle` (a `parked` one stays parked). They
+  write no usage: the sessions step's `record_usage` is the only writer of those columns.
 
 PostToolUse, Stop and StopFailure never block: a failure is one line on stderr and exit 0.
 An event name the hook does not know exits 2 when the payload is shaped like a PreToolUse
@@ -51,19 +54,49 @@ REFUSAL_BUSY_MS = 500
 #: After Bash, one `git status` in the worktree, bounded in time and in names kept
 STATUS_TIMEOUT_S = 2.0
 MAX_TOUCHED = 500
-#: At most this much transcript is read per Stop
-MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 
 
+#: `cluster hook --<flag> <value>`: the identity `harness.hook_entries` registers
+IDENTITY_FLAGS = {"--home": "CLUSTER_HOME", "--session": "CLUSTER_SESSION",
+                  "--role": "CLUSTER_ROLE", "--branch": "CLUSTER_BRANCH"}
+
+
+def identity_env(argv: Sequence[str], environ: Mapping[str, str]
+                 ) -> tuple[list[str], dict[str, str]]:
+    """The rest of argv, and the environment the hook decides by: identity flags on the hook's
+    own command line replace every CLUSTER_* name the process inherited (a `--bg` session's
+    hooks run in the daemon's environment). Without them, the settings file's `env` is the
+    source. A flag without a value or given twice is malformed"""
+    rest: list[str] = []
+    given: dict[str, str] = {}
+    i = 0
+    while i < len(argv):
+        flag = argv[i]
+        if flag in IDENTITY_FLAGS:
+            if i + 1 >= len(argv) or IDENTITY_FLAGS[flag] in given:
+                raise ValueError(f"hook argument {flag}")
+            given[IDENTITY_FLAGS[flag]] = argv[i + 1]
+            i += 2
+            continue
+        rest.append(flag)
+        i += 1
+    env = dict(environ)
+    if given:
+        env = {k: v for k, v in env.items() if not k.startswith("CLUSTER_")}
+        env.update(given)
+    return rest, env
+
+
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster hook [<event>]`: the payload on stdin"""
+    """`cluster hook [--home --session --role --branch] [<event>]`: the payload on stdin"""
     try:
         raw = sys.stdin.read()
+        rest, env = identity_env(argv, os.environ)
     except Exception as e:  # noqa: BLE001 - fail closed, whatever the event
-        print(f"cluster hook: unreadable stdin: {e}", file=sys.stderr)
+        print(f"cluster: refused (identity): {e}", file=sys.stderr)
         return 2
-    return run(argv, raw, os.environ, sys.stdout, sys.stderr)
+    return run(rest, raw, env, sys.stdout, sys.stderr)
 
 
 def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err: IO[str],
@@ -158,9 +191,8 @@ def _connect(cluster_home: str, busy_ms: int) -> Any:
     path = home.db_path(Path(cluster_home))
     if not path.is_file():
         raise StoreAbsent(f"no cluster store at {path}")
-    conn = db.connect(path)
-    conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
-    return conn
+    # a short deadline: a PreToolUse waiting on the lock fails closed fast
+    return db.connect(path, busy_deadline=busy_ms / 1000)
 
 
 def _record_verb(ctx: guards.Context, payload: dict[str, Any], command: str) -> None:
@@ -355,60 +387,11 @@ def _deliver(conn: Any, row: Any, now: float) -> str | None:
 # -- Stop, StopFailure
 
 
-def read_turn(path: str, offset: int) -> tuple[dict[str, int], int]:
-    """Usage in the transcript past `offset`: one API call per distinct assistant `message.id`
-    (each content block repeats the id and the usage). Returns the turn's figures and the
-    offset after the last complete line"""
-    turn = {"api_calls": 0, "first_call_reads": 0, "last_call_reads": 0, "input": 0,
-            "output": 0, "cache_read": 0, "cache_write": 0}
-    try:
-        with open(path, "rb") as f:
-            size = f.seek(0, 2)
-            if size < offset:
-                offset = 0  # rewritten from scratch
-            f.seek(offset)
-            data = f.read(MAX_TRANSCRIPT_BYTES)
-    except OSError:
-        return turn, offset
-    end = data.rfind(b"\n")
-    if end < 0:
-        return turn, offset
-    calls: dict[str, dict[str, Any]] = {}
-    for line in data[:end + 1].splitlines():
-        if b'"assistant"' not in line:
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        msg = obj.get("message") if isinstance(obj, dict) else None
-        if obj.get("type") != "assistant" or obj.get("isApiErrorMessage") or not isinstance(
-                msg, dict):
-            continue
-        mid, usage = msg.get("id"), msg.get("usage")
-        if isinstance(mid, str) and mid and isinstance(usage, dict):
-            calls[mid] = usage  # insertion order is first-seen order
-    reads = []
-    for usage in calls.values():
-        def n(key: str, u: dict[str, Any] = usage) -> int:
-            v = u.get(key)
-            return v if isinstance(v, int) and not isinstance(v, bool) else 0
-        figures = {"input": n("input_tokens"), "output": n("output_tokens"),
-                   "cache_read": n("cache_read_input_tokens"),
-                   "cache_write": n("cache_creation_input_tokens")}
-        for k, v in figures.items():
-            turn[k] += v
-        reads.append(figures["input"] + figures["cache_read"] + figures["cache_write"])
-    if reads:
-        turn.update(api_calls=len(reads), first_call_reads=reads[0], last_call_reads=reads[-1])
-    return turn, offset + end + 1
-
-
-USAGE_KEYS = ("input", "output", "cache_read", "cache_write")
-
-
 def stop(payload: dict[str, Any], env: Mapping[str, str]) -> None:
-    from . import db, events, machines
+    """The turn's end: `last_turn_at`, the transcript's path when first seen, and `working` to
+    `idle` (a `parked` session stays parked). Usage is not read here: the sessions step's
+    `record_usage` is its only writer"""
+    from . import db, machines
 
     ctx = guards.context(env, payload.get("cwd"))
     conn = _connect(ctx.cluster_home, HOOK_BUSY_MS)
@@ -418,43 +401,14 @@ def stop(payload: dict[str, Any], env: Mapping[str, str]) -> None:
             if row is None:
                 return
             now = db.now()
+            sets: dict[str, Any] = {"last_turn_at": now, "last_hook_at": now}
             given = payload.get("transcript_path")
-            path = given if isinstance(given, str) and given.startswith("/") else (
-                row["transcript_path"])
-            turn, offset = (read_turn(path, row["transcript_offset"] or 0) if path
-                            else ({"api_calls": 0}, row["transcript_offset"] or 0))
-            sets: dict[str, Any] = {"last_turn_at": now, "last_hook_at": now,
-                                    "transcript_offset": offset}
-            if path and not row["transcript_path"]:
-                sets["transcript_path"] = path
-            fields: dict[str, Any] = {}
-            if turn["api_calls"]:
-                total = json.loads(row["usage"]) if row["usage"] else {}
-                total = {k: int(total.get(k, 0)) + turn[k] for k in USAGE_KEYS}
-                total["api_calls"] = int((json.loads(row["usage"]) if row["usage"] else {})
-                                         .get("api_calls", 0)) + turn["api_calls"]
-                start = row["start_context"]
-                if start is None:
-                    start = sets["start_context"] = turn["first_call_reads"]
-                sets.update(usage=json.dumps(total, sort_keys=True),
-                            last_wake_calls=turn["api_calls"],
-                            last_wake_reads=turn["first_call_reads"])
-                fields = {"api_calls": turn["api_calls"],
-                          "first_call_reads": turn["first_call_reads"],
-                          "last_call_reads": turn["last_call_reads"], "start_context": start,
-                          "usage": {k: turn[k] for k in USAGE_KEYS}}
+            if isinstance(given, str) and given.startswith("/") and not row["transcript_path"]:
+                sets["transcript_path"] = given
             assignments = ", ".join(f"{k} = ?" for k in sets)
             conn.execute(f"UPDATE sessions SET {assignments} WHERE session_id = ?",
                          (*sets.values(), ctx.session))
             if row["state"] in ("working", "spawning"):
-                machines.move_session(conn, ctx.session, row["state"], "idle", fields=fields,
-                                      now=now)
-            elif fields:
-                events.append_for_order(
-                    conn, "session", row["order_id"], ts=now, session_id=ctx.session,
-                    role=row["role"], task_id=row["task_id"],
-                    parent_session_id=row["parent_session_id"], state=row["state"],
-                    model=row["model"], transcript_path=sets.get(
-                        "transcript_path", row["transcript_path"]), **fields)
+                machines.move_session(conn, ctx.session, row["state"], "idle", now=now)
     finally:
         conn.close()

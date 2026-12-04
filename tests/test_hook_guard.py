@@ -447,6 +447,10 @@ ROLE_REFUSED: list[tuple[str, str, str | None]] = [
     ("lead", "cluster review 3 --pass --notes x", "cluster_role"),
     ("reviewer", "cluster task new --title t --brief b", "cluster_role"),
     ("reviewer", "cluster ask q", "cluster_role"),
+    ("reviewer", "cluster inbox", "cluster_role"),
+    ("reviewer", "cluster wait", "cluster_role"),
+    ("reviewer", "cluster send lead 'x'", "cluster_role"),
+    ("worker", "cluster edge add t-1 t-2", "cluster_role"),
     ("reviewer", "cluster delivered --pr 3", "cluster_role"),
     ("integrator", "cluster task new --title t --brief b", "cluster_role"),
     ("integrator", "cluster complete --summary s", "cluster_role"),
@@ -635,6 +639,13 @@ ROLE_ALLOWED: list[tuple[str, str]] = [
     ("lead", "cluster task send t-1 'fix it'"),
     ("lead", "cluster task cancel t-1"),
     ("lead", "cluster wait"),
+    ("lead", "cluster edge add t-1 t-2"),
+    ("lead", "cluster send t-1 'rebase first'"),
+    ("lead", "cluster inbox"),
+    ("worker", "cluster send lead 'blocked on t-2'"),
+    ("worker", "cluster inbox"),
+    ("worker", "cluster wait --timeout 60"),
+    ("integrator", "cluster send lead 'x'"),
     ("lead", "cluster claim q-1"),
     ("lead", "cluster answer q-1 'yes'"),
     ("lead", "cluster escalate q-1"),
@@ -946,3 +957,12 @@ def test_known_bypasses():
                     "python tools/push.py", "git my-global-alias", "gh my-alias 3",
                     "source ./env.sh"):
         assert rule(command) is None, command
+
+
+def test_role_verbs_are_the_shared_table():
+    """One source of truth (2.2): the guard reads `cluster.roleverbs`, which the verbs share"""
+    from cluster import roleverbs
+
+    assert guards.ROLE_VERBS is roleverbs.ROLE_VERBS
+    assert guards.RECORDED_VERBS == frozenset(roleverbs.VERB_ROLES)
+    assert roleverbs.ROLE_VERBS["reviewer"] == {"review", "learning"}
