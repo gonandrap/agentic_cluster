@@ -1,0 +1,219 @@
+"""Every `gh` call the merge queue makes, through one thin wrapper (design 3.10)
+
+- argv only, never a shell; `--repo <owner/name>` is always added here and may not be passed in;
+- JSON output parsed here (`json_call`, `view`, `list_prs`, `merge_methods`);
+- transient failures (rate limits, 5xx, timeouts) retried with backoff (`SLEEP` is patchable);
+- hard-coded refusals (`Refused`, raised before anything runs): a `pr merge` built anywhere but
+  `merge_pr`; a `merge_pr` whose base is the default branch, or is not exactly the integration
+  branch it was told, or that has no `--match-head-commit`; any `pr edit` of a PR's base; any
+  `api` call that is not a plain GET read; and any command not on the list below.
+
+`merge_pr` reads the PR first and checks its base: GitHub's `--match-head-commit` binds the
+head, not the base, so a base edited between that read and the merge is not caught here. No
+cluster session can edit a base to anything but its own cluster branch (design 3.7).
+"""
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from . import harness
+
+#: (group, command) pairs this wrapper runs
+ALLOWED = frozenset({("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "create"),
+                     ("pr", "edit"), ("pr", "update-branch"), ("pr", "close"),
+                     ("pr", "merge"), ("repo", "view"), ("api", "")})
+RETRYABLE = ("rate limit", "secondary rate", "http 500", "http 502", "http 503", "http 504",
+             "timed out", "timeout", "connection reset", "eof", "temporarily unavailable")
+RETRIES = 4
+BACKOFF_S = 2.0
+TIMEOUT_S = 300
+_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+MERGE_METHODS = {"squash": "--squash", "merge": "--merge"}
+
+#: Patched by tests; the backoff between retries
+SLEEP: Callable[[float], None] = time.sleep
+
+
+class Refused(RuntimeError):
+    """A call this wrapper never builds; a bug in the caller, never retried"""
+
+
+class GhError(RuntimeError):
+    def __init__(self, argv: Sequence[str], code: int, stdout: str, stderr: str) -> None:
+        super().__init__(f"gh {' '.join(argv[:3])} exited {code}: {stderr.strip()[:500]}")
+        self.argv, self.code, self.stdout, self.stderr = list(argv), code, stdout, stderr
+
+
+def env() -> dict[str, str]:
+    out = dict(harness.scrub_env(os.environ))
+    out.pop("GH_REPO", None)  # the repository is always explicit
+    out["GH_PROMPT_DISABLED"] = "1"
+    out["NO_COLOR"] = "1"
+    return out
+
+
+def _check(argv: Sequence[str], repo: str, internal_merge: bool) -> None:
+    if not _REPO.match(repo or ""):
+        raise Refused(f"bad repository {repo!r}")
+    if not argv:
+        raise Refused("empty gh call")
+    group = argv[0]
+    command = "" if group == "api" else (argv[1] if len(argv) > 1 else "")
+    if (group, command) not in ALLOWED:
+        raise Refused(f"gh {group} {command} is not a call the cluster makes")
+    if any(a in ("--repo", "-R") or a.startswith("--repo=") for a in argv):
+        raise Refused("--repo is added by the wrapper")
+    if (group, command) == ("pr", "merge") and not internal_merge:
+        raise Refused("a merge is built only by merge_pr")
+    if (group, command) == ("pr", "edit") and any(
+            a in ("--base", "-B") or a.startswith("--base=") for a in argv):
+        raise Refused("the cluster never edits a PR's base")
+    if group == "api":
+        rest = list(argv[1:])
+        if any(a in ("-f", "-F", "--field", "--raw-field", "--input") or
+               a.startswith(("--field=", "--raw-field=", "--input=", "-f", "-F")) for a in rest):
+            raise Refused("gh api with fields is a write")
+        for i, a in enumerate(rest):
+            if a in ("-X", "--method"):
+                method = rest[i + 1] if i + 1 < len(rest) else ""
+            elif a.startswith("--method="):
+                method = a.split("=", 1)[1]
+            elif a.startswith("-X"):
+                method = a[2:]
+            else:
+                continue
+            if method.upper() != "GET":
+                raise Refused("gh api with a method other than GET")
+        if any(a.lstrip("/").startswith("graphql") for a in rest):
+            raise Refused("gh api graphql is a POST")
+
+
+def _with_repo(argv: Sequence[str], repo: str) -> list[str]:
+    if argv[0] == "api":
+        return list(argv)  # api paths carry the repository themselves
+    return [*argv[:2], "--repo", repo, *argv[2:]]
+
+
+def _transient(p: subprocess.CompletedProcess[str]) -> bool:
+    text = (p.stderr + p.stdout).lower()
+    return any(t in text for t in RETRYABLE)
+
+
+def run(argv: Sequence[str], *, repo: str, ok_codes: Sequence[int] = (0,),
+        _internal_merge: bool = False) -> subprocess.CompletedProcess[str]:
+    """`gh <argv> --repo <repo>`; raises `GhError` on an exit outside `ok_codes` once retries
+    of transient failures are spent"""
+    _check(argv, repo, _internal_merge)
+    full = ["gh", *_with_repo(argv, repo)]
+    attempt = 0
+    while True:
+        try:
+            p = subprocess.run(full, capture_output=True, text=True, env=env(),
+                               timeout=TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            p = subprocess.CompletedProcess(full, 124, "", "gh timed out")
+        if p.returncode in ok_codes:
+            return p
+        # a merge is never retried blindly: the caller re-reads the PR first
+        if attempt < RETRIES and _transient(p) and argv[:2] != ["pr", "merge"]:
+            SLEEP(BACKOFF_S * (2 ** attempt))
+            attempt += 1
+            continue
+        raise GhError(full[1:], p.returncode, p.stdout, p.stderr)
+
+
+def json_call(argv: Sequence[str], *, repo: str, ok_codes: Sequence[int] = (0,)) -> Any:
+    out = run(argv, repo=repo, ok_codes=ok_codes).stdout
+    try:
+        return json.loads(out) if out.strip() else None
+    except ValueError as exc:
+        raise GhError(list(argv), 0, out, f"not JSON: {exc}") from exc
+
+
+PR_FIELDS = ("number,state,url,title,body,baseRefName,headRefName,headRefOid,mergeCommit,"
+             "statusCheckRollup")
+
+
+def view(repo: str, number: int, fields: str = PR_FIELDS) -> dict[str, Any]:
+    """The PR now; `headRefOid` and `statusCheckRollup` come from one read, so the checks are
+    the checks of that exact head"""
+    data = json_call(["pr", "view", str(int(number)), "--json", fields], repo=repo)
+    if not isinstance(data, dict):
+        raise GhError(["pr", "view"], 0, str(data), "unexpected output")
+    return data
+
+
+def list_prs(repo: str, *, head: str, base: str, state: str = "open") -> list[dict[str, Any]]:
+    data = json_call(["pr", "list", "--head", head, "--base", base, "--state", state,
+                      "--json", "number,state,url,headRefName,baseRefName"], repo=repo)
+    return [p for p in data or [] if p.get("headRefName") == head and
+            p.get("baseRefName") == base]
+
+
+def merge_methods(repo: str) -> dict[str, bool]:
+    """What the repository allows: `{"squash", "merge", "rebase"}` to bool"""
+    data = json_call(["repo", "view", "--json",
+                      "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed"], repo=repo)
+    data = data or {}
+    return {"squash": bool(data.get("squashMergeAllowed")),
+            "merge": bool(data.get("mergeCommitAllowed")),
+            "rebase": bool(data.get("rebaseMergeAllowed"))}
+
+
+def merge_pr(repo: str, number: int, *, method: str, match_head: str, base: str,
+             default_branch: str) -> subprocess.CompletedProcess[str]:
+    """The only merge the cluster builds: an internal PR into `base` (the integration branch),
+    with `--match-head-commit`. Refused before anything runs when `base` is the default branch,
+    when the PR's base on GitHub is not exactly `base`, or without a full head SHA."""
+    if not base or not default_branch or base == default_branch:
+        raise Refused("the cluster never merges into the default branch")
+    if method not in MERGE_METHODS:
+        raise Refused(f"merge method {method!r}")
+    if not _SHA.match(match_head or ""):
+        raise Refused("a merge needs --match-head-commit <full sha>")
+    pr = view(repo, number, "baseRefName,state")
+    actual = pr.get("baseRefName")
+    if actual == default_branch or actual != base:
+        raise Refused(f"PR {number} is based on {actual!r}, not {base!r}")
+    return run(["pr", "merge", str(int(number)), MERGE_METHODS[method],
+                "--match-head-commit", match_head], repo=repo, _internal_merge=True)
+
+
+# -- check rollups ----------------------------------------------------------------------------
+
+PASS = frozenset({"SUCCESS", "NEUTRAL"})
+FAIL = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
+                  "STARTUP_FAILURE", "STALE"})
+
+
+def check_states(rollup: list[dict[str, Any]] | None) -> dict[str, str]:
+    """Name -> `pass`, `fail` or `pending` from `statusCheckRollup` (check runs and status
+    contexts); a name reported twice keeps its last entry"""
+    out: dict[str, str] = {}
+    for item in rollup or []:
+        name = item.get("name") or item.get("context")
+        if not name:
+            continue
+        if item.get("__typename") == "StatusContext" or "context" in item:
+            state = str(item.get("state") or "").upper()
+        else:
+            state = str(item.get("conclusion") or "").upper() if str(
+                item.get("status") or "").upper() == "COMPLETED" else ""
+        out[name] = "pass" if state in PASS else "fail" if state in FAIL else "pending"
+    return out
+
+
+def required_checks(rollup: list[dict[str, Any]] | None, names: Sequence[str]
+                    ) -> tuple[str, list[str], list[str]]:
+    """(`green`, `red` or `pending`, failing names, missing or pending names): every name must
+    pass; a name not reported at all is pending, never green"""
+    states = check_states(rollup)
+    failing = [n for n in names if states.get(n) == "fail"]
+    waiting = [n for n in names if states.get(n) != "pass" and n not in failing]
+    return ("red" if failing else "pending" if waiting else "green"), failing, waiting
