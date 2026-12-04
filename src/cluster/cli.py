@@ -56,8 +56,9 @@ VERBS = {verb for group in GROUPS.values() for verb in group}
 HANDLERS: dict[str, tuple[str, int]] = {
     "push": ("cluster.client_verbs:run", 3),
     "release": ("cluster.client_verbs:run", 3),
-    # `answer` is also a lead verb (2.2); step 10 routes a session's call by its verb record
-    "answer": ("cluster.client_verbs:run", 3),
+    # `answer` is a lead verb (2.2) and a client verb (2.1): the caller's verb record decides,
+    # and both reach `questions.apply_answer`
+    "answer": ("cluster.session_verbs:answer_verb", 10),
     "feedback": ("cluster.client_verbs:run", 3),
     "cancel": ("cluster.client_verbs:run", 3),
     "pause": ("cluster.client_verbs:run", 3),

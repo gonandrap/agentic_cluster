@@ -23,7 +23,10 @@ def test_help_lists_every_verb_group(capsys):
 
 def test_every_verb_has_a_handler_and_a_build_step():
     assert set(HANDLERS) == VERBS
-    assert {v for v, (target, step) in HANDLERS.items() if step == 3} == set(client_verbs.VERBS)
+    # `answer` is the client's and the lead's: step 10 routes it by the caller's verb record
+    assert {v for v, (target, step) in HANDLERS.items() if step == 3} == (
+        set(client_verbs.VERBS) - {"answer"})
+    assert HANDLERS["answer"] == ("cluster.session_verbs:answer_verb", 10)
     for target, step in HANDLERS.values():
         assert target.startswith("cluster.") and ":" in target and 3 <= step <= 14
 

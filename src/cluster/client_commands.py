@@ -15,7 +15,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, events, idempotency, machines
+from . import db, idempotency, machines
 from .errors import VerbError
 from .orders import order_row
 
@@ -99,30 +99,19 @@ def sync(conn: sqlite3.Connection, order_id: str | None, project: str | None,
 
 def answer(conn: sqlite3.Connection, question_id: str, text: str, command_id: str,
            now: float | None = None) -> dict[str, Any]:
-    """Answer a question owned by `client` (mode S). Another owner's: `answer_refused`,
-    recorded as an event once; a retry under the same command id replays it"""
+    """Answer a question owned by `client` (mode S), through the one answer path a lead's
+    `cluster answer` takes too (`questions.apply_answer`). Another owner's, or one already
+    answered: `answer_refused`, recorded as an event once; a retry under the same command id
+    replays it"""
+    from . import questions
+
     if not text.strip():
         raise VerbError("bad_args", detail="answer text is empty")
     ts = db.now() if now is None else now
 
     def apply() -> dict[str, Any]:
-        q = conn.execute("SELECT * FROM questions WHERE question_id = ?",
-                         (question_id,)).fetchone()
-        if q is None:
-            raise VerbError("unknown_question", question_id=question_id)
-        if q["owner"] != "client":
-            events.append_for_order(conn, "answer_refused", q["order_id"], ts=ts,
-                                    question_id=question_id, by="client",
-                                    current_owner=q["owner"])
-            return VerbError("answer_refused", question_id=question_id,
-                             current_owner=q["owner"]).payload()
-        # Client-owned questions are never claimed: open -> answered, owner unchanged
-        machines.move_question(conn, question_id, "open", "answered", owner="client",
-                               sets={"answer": text, "answered_by": "client",
-                                     "answered_at": ts},
-                               fields={"by": "client"}, now=ts)
-        return {"ok": True, "contract": CONTRACT, "command_id": command_id,
-                "question_id": question_id, "state": "answered"}
+        result = questions.apply_answer(conn, question_id, text, "client", ts)
+        return {**result, "command_id": command_id} if result.get("ok") else result
 
     order = conn.execute("SELECT order_id FROM questions WHERE question_id = ?",
                          (question_id,)).fetchone()

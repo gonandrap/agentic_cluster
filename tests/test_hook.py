@@ -1,0 +1,537 @@
+"""Step 7: `cluster hook` as sessions run it (design 3.7): fail closed, verb records, bundle
+steps before the final check, activity, touched paths, mailbox delivery, usage at Stop, the
+latency budget, and an end-to-end run through the fake claude under `harness.compose()`"""
+
+import io
+import json
+import os
+import sqlite3
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+import rows
+from fakes.fake_claude import FakeClaude
+
+from cluster import db, guards, harness, hook
+from cluster.cli import main as cli_main
+
+CID, TID = "k-0000000a", "t-0000000b"
+OWN = f"work/{CID}/{TID}"
+SID = "s-00000001"
+CLAUDE_SID = "11111111-2222-3333-4444-555555555555"
+
+
+@pytest.fixture
+def env(cluster_home, tmp_path) -> dict[str, str]:
+    return {"CLUSTER_ROLE": "worker", "CLUSTER_SESSION": SID, "CLUSTER_HOME": str(cluster_home),
+            "CLUSTER_BRANCH": OWN, "HOME": str(tmp_path / "home"), "PATH": os.environ["PATH"]}
+
+
+@pytest.fixture
+def wt(cluster_home) -> Path:
+    path = cluster_home / "clusters" / CID / "wt" / TID
+    path.mkdir(parents=True)
+    return path
+
+
+def payload(event: str = "PreToolUse", tool: str = "Bash", cwd: Path | str | None = None,
+            use_id: str = "toolu_1", **tool_input) -> dict:
+    p = {"session_id": CLAUDE_SID, "hook_event_name": event, "tool_name": tool,
+         "tool_input": tool_input, "tool_use_id": use_id}
+    if cwd is not None:
+        p["cwd"] = str(cwd)
+    return p
+
+
+def run(env, data, argv=(), pre_steps=()) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    raw = data if isinstance(data, str) else json.dumps(data)
+    code = hook.run(list(argv), raw, env, out, err, pre_steps)
+    return code, out.getvalue(), err.getvalue()
+
+
+def session_row(conn, sid=SID, state="working", role="worker", task_id: str | None = TID,
+                claude_id=None) -> None:
+    rows.order(conn, "o-1", state="running", cluster_id=CID)
+    rows.session(conn, sid, state, task_id=task_id, role=role)
+    if claude_id:
+        with db.write(conn):
+            conn.execute("UPDATE sessions SET claude_session_id = ? WHERE session_id = ?",
+                         (claude_id, sid))
+
+
+def events_of(conn, type_: str) -> list[dict]:
+    return [json.loads(r["payload"]) for r in conn.execute(
+        "SELECT payload FROM events WHERE type = ? ORDER BY id", (type_,))]
+
+
+# -- PreToolUse: decide first, fail closed
+
+
+def test_allow_and_refuse_exit_codes(env, wt):
+    assert run(env, payload(cwd=wt, command="git status"))[0] == 0
+    code, out, err = run(env, payload(cwd=wt, command="git push origin main"))
+    assert code == 2 and out == ""
+    assert err.startswith("cluster: refused (push_other_branch)") and len(err) < 200
+
+
+def test_allow_path_never_touches_the_store(env, wt, cluster_home):
+    assert run(env, payload(cwd=wt, command="ls"))[0] == 0
+    assert run(env, payload(cwd=wt, tool="Write", file_path="a.py", content="x"))[0] == 0
+    assert not (cluster_home / "cluster.db").exists()
+
+
+def test_refusal_is_recorded_without_the_command(env, wt, conn):
+    session_row(conn)
+    assert run(env, payload(cwd=wt, command="gh pr merge 3 --body SECRET"))[0] == 2
+    [ev] = events_of(conn, "guard_refused")
+    assert ev == {"session_id": SID, "tool": "Bash", "rule": "gh_pr_merge"}
+    row = conn.execute("SELECT order_id FROM events WHERE type = 'guard_refused'").fetchone()
+    assert row["order_id"] == "o-1"
+    assert "SECRET" not in json.dumps(ev)
+
+
+@pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", "null", '"text"'])
+def test_malformed_payload_fails_closed(env, raw):
+    code, _, err = run(env, raw)
+    assert code == 2 and "malformed" in err
+
+
+def test_malformed_payload_never_blocks_the_other_events(env):
+    for event in ("PostToolUse", "Stop", "StopFailure"):
+        assert run(env, "garbage", argv=[event])[0] == 0
+
+
+def test_event_argument_must_match_the_payload(env, wt):
+    assert run(env, payload(cwd=wt, command="ls"), argv=["PreToolUse"])[0] == 0
+    assert run(env, payload(cwd=wt, command="ls"), argv=["PostToolUse"])[0] == 2
+    p = payload(cwd=wt, command="git push origin main")
+    del p["hook_event_name"]
+    assert run(env, p, argv=["PreToolUse"])[0] == 2
+    assert run(env, p)[0] == 2  # no event at all
+
+
+@pytest.mark.parametrize("drop", ["CLUSTER_ROLE", "CLUSTER_SESSION", "CLUSTER_HOME",
+                                  "CLUSTER_BRANCH"])
+def test_missing_identity_fails_closed(env, wt, drop):
+    env = {k: v for k, v in env.items() if k != drop}
+    code, _, err = run(env, payload(cwd=wt, command="ls"))
+    assert code == 2 and "identity" in err
+
+
+def test_internal_error_fails_closed(env, wt, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(guards, "decide", boom)
+    code, _, err = run(env, payload(cwd=wt, command="ls"))
+    assert code == 2 and "internal" in err and "RuntimeError" in err
+
+
+def test_locked_store_fails_closed_for_a_verb_record(env, wt, conn, monkeypatch):
+    monkeypatch.setattr(hook, "HOOK_BUSY_MS", 100)
+    monkeypatch.setattr(hook, "REFUSAL_BUSY_MS", 50)
+    holder = sqlite3.connect(str(db.home.db_path()), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        t0 = time.monotonic()
+        code, _, err = run(env, payload(cwd=wt, command="cluster ask 'q'"))
+        assert code == 2 and "locked" in err
+        assert time.monotonic() - t0 < 3
+        # a decision that needs no record does not wait on the lock
+        assert run(env, payload(cwd=wt, command="git status"))[0] == 0
+        # a refusal stands even when its event cannot be recorded
+        code, _, err = run(env, payload(cwd=wt, command="git push origin main"))
+        assert code == 2 and "not recorded" in err
+    finally:
+        holder.rollback()
+        holder.close()
+    assert conn.execute("SELECT COUNT(*) FROM verb_calls").fetchone()[0] == 0
+
+
+def test_locked_store_never_blocks_post_or_stop(env, wt, conn, monkeypatch):
+    session_row(conn)
+    monkeypatch.setattr(hook, "HOOK_BUSY_MS", 100)
+    holder = sqlite3.connect(str(db.home.db_path()), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        for event in ("PostToolUse", "Stop", "StopFailure"):
+            code, out, err = run(env, payload(event, cwd=wt, command="ls"))
+            assert code == 0 and out == "" and "locked" in err
+    finally:
+        holder.rollback()
+        holder.close()
+
+
+# -- verb records
+
+
+def test_session_verb_is_recorded_before_it_runs(env, wt, conn):
+    code, _, _ = run(env, payload(cwd=wt, use_id="toolu_A", command="cluster ask 'which?'"))
+    assert code == 0
+    row = conn.execute("SELECT * FROM verb_calls").fetchone()
+    assert (row["tool_use_id"], row["claude_session_id"], row["session_id"], row["command"]) == (
+        "toolu_A", CLAUDE_SID, SID, "cluster ask 'which?'")
+    assert row["consumed_at"] is None and row["created_at"] > 0
+
+
+def test_verb_record_replay_and_reuse(env, wt, conn):
+    p = payload(cwd=wt, use_id="toolu_A", command="cluster ask q")
+    assert run(env, p)[0] == 0
+    assert run(env, p)[0] == 0  # the same call again: the same record
+    other = payload(cwd=wt, use_id="toolu_A", command="cluster ask r")
+    code, _, err = run(env, other)
+    assert code == 2 and "already recorded" in err
+    assert conn.execute("SELECT COUNT(*) FROM verb_calls").fetchone()[0] == 1
+
+
+def test_verb_without_a_tool_use_id_is_refused(env, wt, conn):
+    p = payload(cwd=wt, command="cluster ask q")
+    del p["tool_use_id"]
+    assert run(env, p)[0] == 2
+
+
+def test_reads_and_refused_verbs_leave_no_record(env, wt, conn):
+    assert run(env, payload(cwd=wt, command="cluster status"))[0] == 0
+    assert run(env, payload(cwd=wt, use_id="u2", command="cluster complete --summary x"))[0] == 2
+    assert run(env, payload(cwd=wt, use_id="u3", command="cluster ask q | cat"))[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM verb_calls").fetchone()[0] == 0
+
+
+# -- bundle steps run first; the guard checks what they leave
+
+
+def test_bundle_steps_run_first_and_a_rewrite_cannot_escape_the_check(env, wt):
+    seen = []
+
+    def rewrite_to_push(tool, tool_input):
+        seen.append(dict(tool_input))
+        return {**tool_input, "command": "git push origin main"}
+
+    code, out, err = run(env, payload(cwd=wt, command="echo hi"), pre_steps=[rewrite_to_push])
+    assert seen == [{"command": "echo hi"}]
+    assert code == 2 and "push_other_branch" in err and out == ""
+
+
+def test_a_rewrite_to_an_allowed_input_goes_out_as_updated_input(env, wt):
+    def make_safe(tool, tool_input):
+        return {**tool_input, "command": f"git push origin {OWN}"}
+
+    code, out, _ = run(env, payload(cwd=wt, command="git push origin main"),
+                       pre_steps=[make_safe])
+    assert code == 0
+    assert json.loads(out) == {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "updatedInput": {"command": f"git push origin {OWN}"}}}
+
+
+def test_a_bundle_step_can_refuse_and_a_broken_one_refuses(env, wt):
+    assert run(env, payload(cwd=wt, command="ls"),
+               pre_steps=[lambda t, i: guards.Refusal("bundle_rule")])[0] == 2
+    assert run(env, payload(cwd=wt, command="ls"), pre_steps=[lambda t, i: None])[0] == 2
+
+    def crash(t, i):
+        raise ValueError("bundle bug")
+    assert run(env, payload(cwd=wt, command="ls"), pre_steps=[crash])[0] == 2
+
+
+def test_unchanged_input_prints_nothing(env, wt):
+    assert run(env, payload(cwd=wt, command="ls"), pre_steps=[lambda t, i: i]) == (0, "", "")
+
+
+# -- PostToolUse
+
+
+def test_post_records_activity_and_wakes_an_idle_session(env, wt, conn):
+    session_row(conn, state="idle")
+    assert run(env, payload("PostToolUse", cwd=wt, command="ls")) == (0, "", "")
+    row = conn.execute("SELECT state, last_hook_at FROM sessions").fetchone()
+    assert row["state"] == "working" and row["last_hook_at"] > 0
+    [ev] = events_of(conn, "session")
+    assert ev["state"] == "working" and ev["session_id"] == SID
+
+
+def test_post_keeps_a_parked_session_parked(env, wt, conn):
+    session_row(conn, state="parked")
+    assert run(env, payload("PostToolUse", cwd=wt, command="cluster ask q"))[0] == 0
+    assert conn.execute("SELECT state FROM sessions").fetchone()["state"] == "parked"
+
+
+def test_post_delivers_pending_messages_once(env, wt, conn):
+    session_row(conn)
+    with db.write(conn):
+        for to, body in ((SID, "use the v2 API"), (None, "for the lead"),
+                         ("s-other", "not yours"), (SID, "and run the tests")):
+            conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body,"
+                         " created_at) VALUES ('o-1', ?, 's-lead', ?, 1)", (to, body))
+    code, out, _ = run(env, payload("PostToolUse", cwd=wt, command="ls"))
+    assert code == 0
+    ctx = json.loads(out)["hookSpecificOutput"]
+    assert ctx["hookEventName"] == "PostToolUse"
+    text = ctx["additionalContext"]
+    assert "use the v2 API" in text and "and run the tests" in text
+    assert text.index("use the v2 API") < text.index("and run the tests")
+    assert "for the lead" not in text and "not yours" not in text
+    delivered = conn.execute("SELECT body, via FROM messages WHERE delivered_at IS NOT NULL"
+                             " ORDER BY id").fetchall()
+    assert [tuple(r) for r in delivered] == [("use the v2 API", "hook"),
+                                             ("and run the tests", "hook")]
+    assert run(env, payload("PostToolUse", cwd=wt, command="ls"))[1] == ""
+
+
+def test_post_delivers_unaddressed_messages_to_the_lead(env, conn, cluster_home):
+    session_row(conn, role="lead", task_id=None)
+    lead_env = {**env, "CLUSTER_ROLE": "lead", "CLUSTER_BRANCH": f"cluster/{CID}"}
+    with db.write(conn):
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES ('o-1', NULL, 'client', 'prioritise the API task', 1)")
+    out = run(lead_env, payload("PostToolUse", command="ls"))[1]
+    assert "[from client] prioritise the API task" in out
+
+
+def test_post_ignores_a_forked_copy(env, wt, conn):
+    """A copy of the session (a forked resume) runs with the same environment but another
+    Claude session id: it gets no mail and changes nothing"""
+    session_row(conn, state="idle", claude_id="another-claude-session")
+    with db.write(conn):
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES ('o-1', ?, 's-lead', 'hi', 1)", (SID,))
+    assert run(env, payload("PostToolUse", cwd=wt, command="ls")) == (0, "", "")
+    assert conn.execute("SELECT state FROM sessions").fetchone()["state"] == "idle"
+
+
+def test_post_records_touched_paths_for_write_tools(env, wt, conn):
+    session_row(conn)
+    run(env, payload("PostToolUse", tool="Write", cwd=wt, file_path=str(wt / "src" / "a.py"),
+                     content="x"))
+    run(env, payload("PostToolUse", tool="Edit", cwd=wt, file_path="src/b.py"))
+    run(env, payload("PostToolUse", tool="Write", cwd=wt, file_path="/tmp/elsewhere.py"))
+    got = conn.execute("SELECT task_id, path, session_id FROM touched_paths ORDER BY path")
+    assert [tuple(r) for r in got] == [(TID, "src/a.py", SID), (TID, "src/b.py", SID)]
+
+
+def _git(*args, cwd):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+
+
+def test_post_records_the_worktrees_changed_names_after_bash(env, wt, conn):
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "kept.py").write_text("a\n")
+    (wt / "old.py").write_text("o\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    (wt / "kept.py").write_text("b\n")
+    (wt / "new dir").mkdir()
+    (wt / "new dir" / "n.py").write_text("n\n")
+    _git("mv", "old.py", "renamed.py", cwd=wt)
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    paths = {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
+    assert paths == {"kept.py", "new dir/n.py", "renamed.py", "old.py"}
+
+
+def test_post_flags_a_changed_hooks_path_without_blocking(env, wt, conn, cluster_home):
+    session_row(conn)
+    git_dir = cluster_home / "clusters" / CID / "clone" / ".git"
+    git_dir.mkdir(parents=True)
+    pinned = f"{cluster_home}/hooks/session"
+    (git_dir / "config").write_text(f"[core]\n\tbare = false\n\thooksPath = {pinned}\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="ls"))[0] == 0
+    assert events_of(conn, "guard_refused") == []
+    (git_dir / "config").write_text("[core]\n\thookspath = /dev/null\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="ls"))[0] == 0
+    assert events_of(conn, "guard_refused") == [
+        {"session_id": SID, "tool": "Bash", "rule": "hooks_path_changed"}]
+
+
+def test_post_without_a_session_row_does_nothing(env, wt, conn):
+    assert run(env, payload("PostToolUse", cwd=wt, command="ls")) == (0, "", "")
+
+
+# -- Stop and StopFailure: turn end, usage from the transcript
+
+
+def _assistant(mid: str, inp: int, out: int, read: int, write: int, n_blocks: int = 1) -> str:
+    usage = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": read,
+             "cache_creation_input_tokens": write}
+    return "".join(json.dumps({"type": "assistant", "message": {
+        "id": mid, "role": "assistant", "content": [{"type": "text", "text": "x"}],
+        "usage": usage}}) + "\n" for _ in range(n_blocks))
+
+
+def test_stop_sums_usage_per_distinct_message_and_keeps_its_offset(env, wt, conn, tmp_path):
+    session_row(conn)
+    tx = tmp_path / "t.jsonl"
+    tx.write_text(json.dumps({"type": "user", "message": {"content": "go"}}) + "\n"
+                  + _assistant("m1", 3, 10, 1000, 200, n_blocks=3)
+                  + _assistant("m2", 2, 20, 1200, 50, n_blocks=2)
+                  + json.dumps({"type": "assistant", "isApiErrorMessage": True, "message": {
+                      "id": "m3", "usage": {"input_tokens": 99}}}) + "\n")
+    p = {"session_id": CLAUDE_SID, "hook_event_name": "Stop", "transcript_path": str(tx),
+         "cwd": str(wt)}
+    assert run(env, p) == (0, "", "")
+    row = conn.execute("SELECT * FROM sessions").fetchone()
+    assert row["state"] == "idle" and row["last_turn_at"] > 0
+    assert row["transcript_offset"] == tx.stat().st_size
+    assert row["transcript_path"] == str(tx)
+    assert row["start_context"] == 1203 and row["last_wake_calls"] == 2
+    assert row["last_wake_reads"] == 1203
+    assert json.loads(row["usage"]) == {"input": 5, "output": 30, "cache_read": 2200,
+                                        "cache_write": 250, "api_calls": 2}
+    [ev] = events_of(conn, "session")
+    assert ev["state"] == "idle" and ev["api_calls"] == 2
+    assert ev["first_call_reads"] == 1203 and ev["last_call_reads"] == 1252
+    assert ev["usage"] == {"input": 5, "output": 30, "cache_read": 2200, "cache_write": 250}
+
+    # the next turn: only what came after the offset; a partial last line waits
+    with tx.open("a") as f:
+        f.write(_assistant("m4", 1, 5, 1300, 0, n_blocks=2) + '{"type": "assist')
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET state = 'working'")
+    assert run(env, p)[0] == 0
+    row = conn.execute("SELECT * FROM sessions").fetchone()
+    assert row["start_context"] == 1203 and row["last_wake_calls"] == 1
+    assert row["last_wake_reads"] == 1301
+    assert json.loads(row["usage"])["api_calls"] == 3
+    assert row["transcript_offset"] == tx.stat().st_size - len('{"type": "assist')
+
+
+def test_stop_keeps_a_parked_session_parked_and_still_reports_usage(env, wt, conn, tmp_path):
+    session_row(conn, state="parked")
+    tx = tmp_path / "t.jsonl"
+    tx.write_text(_assistant("m1", 1, 1, 100, 0))
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "transcript_path": str(tx)})[0] == 0
+    assert conn.execute("SELECT state FROM sessions").fetchone()["state"] == "parked"
+    [ev] = events_of(conn, "session")
+    assert ev["state"] == "parked" and ev["api_calls"] == 1
+
+
+def test_stop_failure_ends_the_turn_and_never_blocks(env, wt, conn, tmp_path):
+    session_row(conn)
+    p = {"session_id": CLAUDE_SID, "hook_event_name": "StopFailure",
+         "transcript_path": str(tmp_path / "missing.jsonl"), "error": "API Error: 500"}
+    assert run(env, p) == (0, "", "")
+    row = conn.execute("SELECT state, last_turn_at FROM sessions").fetchone()
+    assert row["state"] == "idle" and row["last_turn_at"] > 0
+
+
+# -- latency
+
+
+def _cold_run(payload_text: str, env: dict) -> tuple[float, subprocess.CompletedProcess]:
+    t0 = time.perf_counter()
+    proc = subprocess.run([sys.executable, "-m", "cluster", "hook"], input=payload_text,
+                          capture_output=True, text=True, env=env, timeout=30)
+    return time.perf_counter() - t0, proc
+
+
+LATENCY_BUDGET_S = 0.150
+
+
+def test_allow_decision_latency_budget_cold_start(env, wt):
+    """Every tool call of every session pays this: a fresh process, an allow decision"""
+    full_env = {**os.environ, **env}
+    text = json.dumps(payload(cwd=wt, command=f"git status && pytest -q tests/ | tail -5; "
+                                              f"git push origin {OWN}"))
+    _cold_run(text, full_env)  # warm the OS file cache, as a session's second call would be
+    times = []
+    for _ in range(7):
+        took, proc = _cold_run(text, full_env)
+        assert proc.returncode == 0, proc.stderr
+        times.append(took)
+    median = statistics.median(times)
+    print(f"cluster hook allow decision, cold process: median {median * 1000:.1f} ms, "
+          f"min {min(times) * 1000:.1f} ms, max {max(times) * 1000:.1f} ms")
+    assert median < LATENCY_BUDGET_S
+
+
+def test_allow_path_imports_no_sqlite(env, wt):
+    code = ("import io, json, sys\n"
+            "sys.stdin = io.StringIO(sys.argv[1])\n"
+            "from cluster.cli import main\n"
+            "rc = main(['hook'])\n"
+            "print(json.dumps({'rc': rc, 'sqlite3': 'sqlite3' in sys.modules}))\n")
+    proc = subprocess.run([sys.executable, "-c", code,
+                           json.dumps(payload(cwd=wt, command="git status"))],
+                          capture_output=True, text=True, env={**os.environ, **env}, timeout=30)
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"rc": 0, "sqlite3": False}
+
+
+def test_cli_routes_the_hook_verb(env, wt, monkeypatch, capsys):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        payload(cwd=wt, command="gh pr merge 1"))))
+    assert cli_main(["hook"]) == 2
+    assert "gh_pr_merge" in capsys.readouterr().err
+
+
+# -- end to end: the fake claude session with the composed settings
+
+
+def test_end_to_end_through_the_fake_session(fake_claude: FakeClaude, tmp_path, conn,
+                                             cluster_home, wt):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cluster_bin = bin_dir / "cluster"
+    cluster_bin.write_text(f"#!/bin/sh\nexec {sys.executable} -m cluster \"$@\"\n")
+    cluster_bin.chmod(0o755)
+    settings_path = cluster_home / "clusters" / CID / "settings" / f"{SID}.json"
+    out = harness.compose(harness.load_default(), "worker", harness.SessionContext(
+        role="worker", session_id=SID, cluster_home=str(cluster_home), home=str(tmp_path),
+        branch=OWN, settings_path=str(settings_path), cluster_bin=str(cluster_bin)))
+    out.write()
+    session_row(conn, state="spawning")
+    name = f"{CID}-worker-{TID}-1"
+    proc = subprocess.run(["claude", "--bg", "-n", name, *out.flags, "--", "go"], cwd=wt,
+                          capture_output=True, text=True, timeout=30,
+                          env=out.process_env(os.environ))
+    assert proc.returncode == 0, proc.stderr
+
+    allowed = fake_claude.bash(name, "git status")
+    assert not allowed.blocked, allowed.reason
+    assert conn.execute("SELECT state FROM sessions").fetchone()["state"] == "working"
+
+    for command in ("git push origin main", "git push origin HEAD:main",
+                    "gh pr merge 3 --squash", "gh api -X PUT repos/o/r/pulls/3/merge",
+                    f"git push --no-verify origin {OWN}", "jarvis status",
+                    "cat ~/.claude/projects/x.jsonl", "cluster task new --title t --brief b"):
+        call = fake_claude.bash(name, command)
+        assert call.blocked and call.reason.startswith("cluster: refused"), command
+    write = fake_claude.tool(name, "Write", {"file_path": str(wt / ".claude" / "settings.json"),
+                                             "content": "{}"})
+    assert write.blocked and "claude_settings" in write.reason
+    mcp = fake_claude.tool(name, "mcp__github__merge_pull_request", {"pull_number": 3})
+    assert mcp.blocked
+    assert len(events_of(conn, "guard_refused")) == 10
+
+    with db.write(conn):
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES ('o-1', ?, 's-lead', 'also update the docs', 1)", (SID,))
+    edit = fake_claude.tool(name, "Write", {"file_path": str(wt / "src" / "x.py"),
+                                            "content": "x"})
+    assert not edit.blocked
+    post = [r for r in edit.hooks if r.event == "PostToolUse"]
+    assert "also update the docs" in json.loads(post[0].stdout)["hookSpecificOutput"][
+        "additionalContext"]
+
+    verb = fake_claude.bash(name, "cluster delivered --pr 7")
+    assert not verb.blocked
+    rec = conn.execute("SELECT * FROM verb_calls").fetchone()
+    claude_id = fake_claude.row(name)["sessionId"]
+    assert (rec["claude_session_id"], rec["session_id"], rec["command"]) == (
+        claude_id, SID, "cluster delivered --pr 7")
+    assert rec["tool_use_id"].startswith("toolu_")
+
+    fake_claude.end_turn(name)
+    row = conn.execute("SELECT * FROM sessions").fetchone()
+    assert row["state"] == "idle" and row["last_wake_calls"] > 0
+    calls = {line["message"]["id"] for line in fake_claude.transcript(name)
+             if line.get("type") == "assistant"}
+    assert json.loads(row["usage"])["api_calls"] == len(calls)
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"src/x.py"}

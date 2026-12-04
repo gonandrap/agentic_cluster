@@ -46,7 +46,7 @@ refusal.
 | Exit | Meaning | `error` |
 |---|---|---|
 | 0 | ok | |
-| 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused` |
+| 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused`; session verbs (3.7): `no_verb_record`, `ambiguous_verb_record`, `forged_session`, `role_refused`, `pr_mismatch`, `message_refused`, `gh_failed`; `wait`: `timed_out` |
 | 2 | bad arguments (integers range-checked) | `bad_args` |
 | 3 | the store stayed locked past the caller's busy deadline (jittered retry over `busy_timeout`; default 30 s, `$CLUSTER_BUSY_DEADLINE`) | `busy` |
 | 4 | internal: a crash (traceback on stderr) or a store newer than the code | `internal`, `schema_too_new` |
@@ -98,16 +98,19 @@ A single simple command from a session's Bash tool; identity and role come from 
 
 | Verb | Roles | Mode | Effect |
 |---|---|---|---|
-| `cluster task new --title --brief [--depends-on t-...]` | lead | S | Task `pending`; spawns when dependencies are `integrated`. |
+| `cluster task new --title --brief [--depends-on t-...] [--model] [--effort]` | lead | S | Task `pending`; spawns when dependencies are `integrated`, with the overrides. |
 | `cluster task send <task_id> <text>` | lead | S | Message to its session. |
-| `cluster task cancel <task_id>` | lead | A | Task `cancelled`. |
+| `cluster task cancel <task_id>` | lead | S | Task `cancelled`, its questions withdrawn; the supervisor stops the session. |
+| `cluster edge add <from_task> <to_task>` | lead | S | Declared edge between two of its tasks; a cycle is refused. |
 | `cluster edge drop <edge_id> --reason` | lead | S | Override of an observed edge. |
-| `cluster complete --summary <text>` | lead | A | `running` to `finishing`; refused while a task is not terminal. |
-| `cluster wait` | lead | read | Blocks until events for this lead exist; prints one line each; exits. |
+| `cluster complete --summary <text>` | lead | S | `running` to `finishing`; refused while a task is not terminal or a command is pending against it. |
+| `cluster wait [--timeout N]` | lead, worker, integrator | read | Blocks until something exists for the caller; prints a bounded digest, one line each; exits (timeout: `timed_out`). |
 | `cluster ask <text>` | lead, worker, integrator | S | To the caller's parent; caller ends its turn, parked. |
-| `cluster claim <qid>` / `answer <qid> <text>` / `escalate <qid>` | lead | S | On questions it owns. |
-| `cluster delivered --pr <n>` | worker, integrator | A | PR base and head checked; task `in_queue`. |
-| `cluster review <pr> --pass\|--fail --notes <text>` | reviewer | A | Only from that PR's assigned reviewer. |
+| `cluster claim <qid>` / `answer <qid> <text>` / `escalate <qid>` | lead (`answer`: also the client, 2.1) | S | On questions it owns. |
+| `cluster send <task_id\|session_id\|lead> <text>` | lead, worker, integrator | S | Lead to its own order's workers, worker to its lead; anything else `message_refused`. |
+| `cluster inbox` | lead, worker, integrator | read | The caller's new messages (now delivered) and recent ones. |
+| `cluster delivered --pr <n>` | worker, integrator | S | PR base `cluster/<id>` and head the caller's branch, checked through `gh`; task `in_queue`. |
+| `cluster review <pr> --pass\|--fail --notes <text>` | reviewer | S | Only from that PR's assigned reviewer, once per assignment. |
 | `cluster learning <text>` | all | S | Emits `learning`. |
 
 ### 2.3 Events
@@ -120,13 +123,13 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `rejected` | `reason` (`no_ci`, `cycle`, `bad_args`, `bad_bundle`) |
 | `command_failed` | `command_id, verb, error` |
 | `cluster_state` | `from, to, reason` |
-| `task_state` | `task_id, from, to, reason, pr` |
+| `task_state` | `task_id, from, to, reason, pr` (`from` null, reason `created`: a new task) |
 | `session` | `session_id, role, task_id, parent_session_id, state, model, transcript_path, api_calls, first_call_reads, last_call_reads, start_context, usage {input, output, cache_read, cache_write}` (per turn) |
 | `question` | `question_id, asker_session_id, owner, level, text, deadline` |
 | `claimed` | `question_id, owner, lease_until` |
 | `escalated` | `question_id, from_owner, to_owner, level, cause` (`timeout`, `explicit`) |
 | `answered` | `question_id, by` |
-| `answer_refused` | `question_id, by, current_owner` |
+| `answer_refused` | `question_id, by, current_owner, state, text` (the refused answer, shown to the owner) |
 | `question_withdrawn` | `question_id, reason` (asker's task ended) |
 | `edge` | `edge_id, kind` (`declared`, `observed`), `from, to, paths` |
 | `edge_dropped` | `edge_id, reason` (`target_dead`, `lead_override`) |
@@ -392,7 +395,8 @@ agents or commands. Of the MCP servers, `Artifact` in `deny_tools`, `--no-chrome
 `easel@builtin`; the log does not say which spelling matched).
 
 **Lead growth per wake.** Context grows every wake and v0 does not rotate, so growth is kept small:
-`wait` prints one line per event (summary up to 200 characters), all pending events in one wake; the
+`wait` prints one line per event (summary up to 200 characters), all pending events in one wake
+up to 1,200 characters (about 300 tokens; the rest at the next wait); the
 lead reads records only through `status --order` (at most 40 lines); deliveries are PR numbers, never
 diffs; the hook keeps the lead out of `~/.claude/projects` (transcripts).
 
@@ -501,7 +505,9 @@ exits 2 on any exception (fail closed). Refused, with `guard_refused` recorded b
 (`tool_use_id`, Claude `session_id`, `CLUSTER_SESSION` from the hook's own environment, command);
 if the write fails it exits 2. The verb finds the one unconsumed record from the last 30 s whose
 shell-split command equals its argv, consumes it by compare-and-set, and takes identity and role
-from it; none or several: refused. A script's verb call has no record.
+from it (the `sessions` row it names, whose recorded Claude session id must match); none:
+refused; several (two sessions ran the identical command): the process's `CLUSTER_SESSION` may
+narrow them to one, never name a caller by itself; still several: refused. A script's verb call has no record.
 
 PostToolUse (paths, mail), Stop (turn end, usage) and StopFailure never block; failures are logged.
 
