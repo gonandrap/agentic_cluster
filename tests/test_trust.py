@@ -234,6 +234,29 @@ def _rename_writer(cfg, stop, key):
         time.sleep(0.02)
 
 
+def test_an_existing_empty_file_is_a_writer_mid_write_never_an_empty_config(
+        conn, cfg, dirs, monkeypatch):
+    """The in-place writer below truncates before it writes. If both our read and our check
+    before the rename land in that window, an empty read taken as `{}` would put a
+    projects-only file over the config and drop every other key (seen once as a flaky
+    `numStartups` failure of the threaded test). Deterministic: the window held open."""
+    monkeypatch.setattr(trust, "BACKOFF_S", 0)
+    cfg.write_text("")
+    with pytest.raises(trust.TrustError, match="is empty"):
+        trust.trust_dirs(conn, "o-1", dirs[:1], config=cfg)
+    assert cfg.read_text() == ""  # left untouched
+    # the writer finishes: the next attempt keeps its keys
+    cfg.write_text(json.dumps(FIXTURE))
+    trust.trust_dirs(conn, "o-1", dirs[:1], config=cfg)
+    assert without_projects(json.loads(cfg.read_text())) == without_projects(FIXTURE)
+
+
+def test_a_missing_config_is_still_created(conn, tmp_path, dirs):
+    cfg = tmp_path / "absent.json"
+    trust.trust_dirs(conn, "o-1", dirs[:1], config=cfg)
+    assert trust.is_trusted(dirs[0], config=cfg)
+
+
 def test_trust_alongside_an_in_place_writer_and_a_rename_writer(conn, cfg, dirs):
     """Neither writer takes our lock. Our writes never fail on their half-written files, the
     file stays valid JSON, and after they stop `ensure_trusted` restores anything an old copy

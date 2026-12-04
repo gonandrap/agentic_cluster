@@ -18,10 +18,10 @@ at the end, plus the two copies the fork tests made.
 |---|---|---|---|
 | 1 | Start context and wake, lead and worker | **holds** under the wake rule (within target, at most 2 calls per wake, at most 1,500 tokens growth per wake); a per-call bound of 1.1 x start would fail, so the spec does not use one | Lead 6,642 (target 18,000), worker 13,260 (target 20,000). Wake restarting the wait: 2 calls; wake that only reads: 1 call. First-call reads grow 747 to 897 tokens per wake; by the second wake the call is 1.23 x start (lead), 1.13 x (worker). |
 | 2 | The 12 plugins and MCP servers of probe A | **explained; composed settings stop all but one** | They are binary built-ins (`cc-plugin-*@builtin`), untouched by `enabledPlugins: {}`, registering 0 hooks/skills/agents/commands. Artifacts (`artifact_tool_denied (deny_rule)`), chrome (`--no-chrome`) and claude.ai connectors (`Disabled via disableClaudeAiConnectors`) are off; `easel` stays unless named false in `enabledPlugins`. |
-| 3 | `--setting-sources project` alone | **holds** | Auth works; `Found 0 plugins (0 enabled, 0 disabled)` (user); `Registered 0 hooks from 10 plugins`; the stub hook ran on PreToolUse, PostToolUse, Stop. |
+| 3 | `--setting-sources project` alone | **holds** | Auth works; `Found 0 plugins (0 enabled, 0 disabled)` (user); `Registered 0 hooks from 10 plugins` (lead's first launch; 12 in every other launch, see check 1); the stub hook ran on PreToolUse, PostToolUse, Stop. |
 | 4 | `--agent` with `--bg` | **holds, both ways** | `--agents` + `--agent`: system prompt is the definition (`agent_type: cluster-worker`) although the launcher warns "no agent named 'cluster-worker' — starting with the default template". Installed file alone (no `--agents`): works, no warning. Neither: default system prompt, debug-log warning only, no `agent_type`. |
-| 5 | What a bare `--resume` keeps | **holds** | `respawnFlags` keep every composed flag; resumes ran with the same agent, mode, effort, model, window (180000). Any flag on a resume forks, even of a stopped session. |
-| 6 | Stop and resume states, the three traps | **holds, with corrections** | Stopped row: no `pid` key, `state: stopped` (or `done` kept). Killed row: no `pid`, `state: working`, then **the CLI restarts the session itself** ~16 s later and re-runs the interrupted command. Live resume and flagged resume start copies; the flagged copy takes the same name. |
+| 5 | What a bare `--resume` keeps | **holds** | `respawnFlags` keep every composed flag; resumes ran with the same agent, mode, effort, model, window (180000). A resume with the full composed flag set forks, even of a stopped session (fewer flags untested). |
+| 6 | Stop and resume states, the three traps | **holds, with corrections** | Stopped row: no `pid` key, `state: stopped` (or `done` kept). Killed row: no `pid`, `state: working`, then **the CLI restarted the session itself** 16 s later and re-ran the interrupted command (one kill observed). Live resume and flagged resume start copies; the flagged copy carried the name passed with `-n` (reuse without `-n` untested). |
 | 7 | `claudeMdExcludes`, `autoMemoryEnabled: false`, `enabledPlugins: {}`, permission mode | **holds** | `Loaded 1 CLAUDE.md/rules files: [Project] <clone>/CLAUDE.md`; no memory written (an empty `memory/` directory did appear); 0 user plugins; payload `permission_mode: auto`. |
 | 8 | Worktree trust | **a worktree needs no entry of its own** | Worktree entry removed, clone entry kept: session ran to `done`. Clone entry removed too: `Workspace not trusted. Run claude in <worktree> ...`. |
 | 9 | Hook mechanics | **holds** | Exit 2 blocks Bash; the model saw `PreToolUse:Bash hook error: [<hook command>]: <stderr>`. Only `hookSpecificOutput.additionalContext` reaches the model. Fires for `mcp__probe__ping` and a subagent's Bash (`agent_id` set). Project `disableAllHooks: true` did not stop the `--settings` hooks. |
@@ -31,17 +31,18 @@ at the end, plus the two copies the fork tests made.
 
 **Sessions (step 8) and supervisor (step 9):**
 
-1. **Never pass flags on a resume.** Bare resume carries all of them (check 5); any flag forks, and the
-   copy reuses the `-n` name.
+1. **Never pass flags on a resume.** Bare resume carries all of them (check 5); the full composed
+   flag set (with `-n <same name>`) forked. Fewer flags, and a copy's name without `-n`, are untested.
 2. **Crash restarts are the CLI's.** A killed `--bg` session comes back by itself, same id, with
    "Continue from where you left off. Note: this session was automatically restarted after its
-   process exited unexpectedly; ..." and redoes the interrupted step. Reconcile must give a pid-less
-   session it did not stop time to reappear (spec now says 60 s) before a guarded resume; otherwise the
-   guard's `claude stop` kills the CLI's own restart.
+   process exited unexpectedly; ..." and, in the one kill observed, redid the interrupted step 16 s
+   later. Reconcile must give a pid-less session it did not stop a restart window to reappear (spec:
+   configurable, default 30 s) before a guarded resume; otherwise the guard's `claude stop` kills the
+   CLI's own restart. Window and re-run rest on a single kill.
 3. **Read the roster by the `pid` key's presence**, never `pid: null` and never `state`: `state` and
    `detail` are written by an LLM classifier (`[classifier] working (llm) · background sleep 25
    running`), e.g. `blocked` after the model said a command was refused, `idle`/`working` after the
-   last turn. Names are not unique (item 1), so adopt by name only while no `id` is recorded.
+   last turn. Names can repeat (item 1: a copy started with the same `-n`), so adopt by name only while no `id` is recorded.
 4. **Check the agent.** A missing definition starts silently with the default prompt. The first hook
    payload's `agent_type` must be `cluster-<role>`; if absent or different, stop the session, `lost`.
 5. **Usage:** skip assistant entries whose model is `<synthetic>` (written for an interrupted call).
@@ -74,7 +75,7 @@ lead (cwd: clone) and the worker (cwd: worktree), `cluster_bin` set to the stub 
 (a probe aid), environment `harness.scrub_env` + the composed env.
 
 ```bash
-CLUSTER_HOME=<scratch>/home uv run python scripts/probes/step6_setup.py <scratch>/painforwisdom.git <worktree>/scripts/probes/stub_cluster.py
+CLUSTER_HOME=<scratch>/home uv run python scripts/probes/step6_setup.py <scratch>/painforwisdom.git <worktree>/scripts/probes/stub_cluster.py <scratch>
 uv run python scripts/probes/step6_spawn.py <scratch>/launch-lead.json cluster-probe6-1 "Probe, not a real order. Run this as a BACKGROUND Bash command (run_in_background true): sleep 25; echo 'event e-1 task t-1 delivered pr 12'. Then end your turn at once without polling. When it completes the first time, start the same background command once more and end your turn. When it completes the second time, reply with the single word ack." --debug-file <scratch>/debug-1.log
 # worker: launch-worker.json, cluster-probe6-2, the same prompt with "message from lead: carry on"
 ```
@@ -93,7 +94,7 @@ reads = input + cache read + cache write):
 | worker | start (prompt) | 2 | **13,260** (2 + 0 + 13,258) | 13,743 | 1.00 |
 | worker | wake 1 | 2 | 14,157 (4 + 13,741 + 412) | 14,523 | 1.07 |
 | worker | wake 2 | 1 | 14,946 (4 + 14,521 + 421) | | 1.13 |
-| worker, lean variant (`-3`) | start | 1 | **10,254** | | |
+| worker, lean variant (`-3`: also `SendFeedback`, `Skill`, `advisor` denied; `easel`, `diff` off) | start | 1 | **10,254** | | |
 
 Model `claude-opus-5-5` on every call. Each wake opens with a `<task-notification>` user turn whose
 cache write is about 420 tokens; the rest of the growth is the previous turn. Wake cost while warm
@@ -239,8 +240,10 @@ claude --bg -n cluster-probe6-1 <composed flags> --resume <lead session id> -- "
 note: background session 800d063c keeps its own saved options, so the flags you passed started a copy as 9e7d3f63. Without flags, the same command continues 800d063c itself.
 ```
 
-The roster then held two rows named `cluster-probe6-1` (`800d063c` and `9e7d3f63`). The copy was
-stopped and removed. Verdict: holds; flags on resume fork here too.
+The roster then held two rows named `cluster-probe6-1` (`800d063c` and `9e7d3f63`); the command
+passed `-n cluster-probe6-1` itself, so the copy's name is the one passed, and whether a copy reuses
+the name without `-n` is untested. Only the full flag set was tried. The copy was stopped and
+removed. Verdict: holds; the full flag set on a resume forks here too.
 
 ## 6. Stop and resume states, and the traps
 
@@ -267,13 +270,15 @@ Resume of each (bare, same id every time):
   where you left off. Note: this session was automatically restarted after its process exited
   unexpectedly; the user has not sent a new message since the restart. Re-verify anything
   time-sensitive (branch state, running processes, prior partial work) before continuing.` The model
-  ran the same 151 s command again. `claude stop` then stopped that restart (`state: stopped`), and a
+  ran the same 151 s command again. (One kill was made: the 16 s delay and the re-run are a single
+  observation.) `claude stop` then stopped that restart (`state: stopped`), and a
   bare resume continued as the same id.
 
 The three traps:
 1. **Resume of a live session** (idle, pid present): `note: session e5933595 is already running in
    the background, so this started a copy as b03f002e.` Guard 3 (stop first) is needed.
-2. **Resume with flags**: forks even when stopped (check 5), and the copy shares the name.
+2. **Resume with flags**: the full composed flag set forked even a stopped session (check 5); the
+   copy carried the name passed with `-n` (reuse without `-n`, and fewer flags, untested).
 3. **A pid-less session not stopped by us**: it may be the CLI's own crash restart in progress (above);
    guard 3's `claude stop` would cancel it. Stop then resume still worked. `claude stop` returned only
    after the pid was gone in every case here (no race seen).

@@ -2,7 +2,11 @@
 
 Run with CLUSTER_HOME set to a scratch directory:
 
-    CLUSTER_HOME=<scratch>/home uv run python scripts/probes/step6_setup.py <bare-mirror> <stub-bin>
+    CLUSTER_HOME=<scratch>/home uv run python scripts/probes/step6_setup.py \
+        <bare-mirror> <stub-bin> <scratch>
+
+It refuses to run unless CLUSTER_HOME is set and lies inside `<scratch>`, the scratch directory
+named explicitly on the command line (it trusts directories in the user's real Claude config).
 
 It records an order at `starting`, runs `clones.setup_clone` (clone, cluster branch, hooks,
 role definitions, trust) and `worktrees.add_task_worktree` (one task worktree, trusted), then
@@ -16,6 +20,7 @@ CLUSTER_HOME; nothing else of that file is printed).
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -30,8 +35,14 @@ def ours(cfg: Path, root: Path) -> list[str]:
 
 
 def main() -> None:
-    bare, stub = sys.argv[1], sys.argv[2]
+    if len(sys.argv) != 4:
+        sys.exit("usage: step6_setup.py <bare-mirror> <stub-bin> <scratch>")
+    bare, stub, scratch = sys.argv[1], sys.argv[2], Path(sys.argv[3]).resolve()
+    if not os.environ.get(home.ENV):
+        sys.exit(f"refused: {home.ENV} is not set")
     root = home.cluster_home().resolve()
+    if root == scratch or scratch not in root.parents:
+        sys.exit(f"refused: {home.ENV}={root} is not inside the scratch directory {scratch}")
     cfg = trust.config_path()
     before = ours(cfg, root)
     conn = db.connect()

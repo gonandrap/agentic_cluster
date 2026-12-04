@@ -279,11 +279,12 @@ after 60 s is respawned once, then `lost`.
 **Reconcile and restart** (also at every start). Per non-terminal session: has a pid: keep. Should
 be working but has none: guarded resume, "You were interrupted; continue." Refused or forked:
 `lost` (task `failed`, observed edges to it dropped; a lead: see 2.4). A live session that matches no
-row by id or name is reported, never adopted or killed. **Fact (step 6):** a `--bg` session whose
-process dies (SIGKILL) is restarted by the CLI itself, same id, about 16 s later, with the message
-"Continue from where you left off ... automatically restarted after its process exited
-unexpectedly"; it re-ran the interrupted command. So a session with no pid that the supervisor did
-not stop gets 60 s to reappear with a pid (then: keep) before the guarded resume.
+row by id or name is reported, never adopted or killed. **Fact (step 6, one kill observed):** a
+`--bg` session whose process died (SIGKILL) was restarted by the CLI itself, same id, 16 s later,
+with the message "Continue from where you left off ... automatically restarted after its process
+exited unexpectedly"; in that one case it re-ran the interrupted command. So a session with no pid
+that the supervisor did not stop gets the **restart window** (configurable, default 30 s, about
+twice the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
 wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait).
@@ -332,14 +333,15 @@ only a debug-log warning, so the supervisor checks the first hook payload's `age
 1. Not in the roster: resume with the full flag set, same id.
 2. Saved `respawnFlags` (`~/.claude/jobs/<short>/state.json`) lack `--settings <our file>`: refuse;
    `lost`.
-3. Any pid-less session not confirmed stopped by us, or with a pid: `claude stop`, wait until the pid
-   is gone. **Fact (step 6, correcting probe C):** a stopped session's row has no `pid` key (not
+3. Any pid-less session not confirmed stopped by us, once the restart window (3.2, default 30 s)
+   has passed without a pid, or with a pid: `claude stop`, wait until the pid is gone. **Fact (step 6, correcting probe C):** a stopped session's row has no `pid` key (not
    `pid: null`) and `state: stopped`, or keeps `state: done` if it had finished; a killed one has no
    `pid` and keeps its state (`working`) until the CLI restarts it (3.2).
 4. Resume bare (`--bg --resume <id> -- <msg>`); if the printed short id differs, stop and `rm` the
    copy and refuse. **Fact (step 6):** a resume of a live session, and a resume with any flags even
-   of a stopped one, starts a copy under a new id and says so; the flagged copy also takes the
-   original's `-n` name, so two roster rows can share a name.
+   of a stopped one, starts a copy under a new id and says so (tested only with the full composed
+   flag set plus `-n <same name>`, so the copy's shared name is the one passed; whether a copy
+   reuses the name without `-n` is untested). Adopt by name only while no `id` is recorded.
 
 **Mailbox.** Working sessions get messages mid-turn from PostToolUse; idle or parked ones by guarded
 resume.
@@ -362,7 +364,9 @@ about 61K context: 6 input, 122,528 cache-read, 1,614 cache-write, 184 output to
 no lean bundle.
 
 **Start-context target** (`start_context_target`): lead 18,000 (measured 6,642), worker 20,000
-(measured 13,260; 10,254 with `SendFeedback` and `Skill` denied, as the default bundle now does).
+(measured 13,260; about 10,250 with `SendFeedback`, `Skill` and `advisor` denied and the built-in
+`easel` and `diff` plugins off, a variant close to but not the shipped bundle, which was not
+re-measured).
 **The wake rule** (step 6's pass rule, and step 16's): start context within target; at most 2 API
 calls per wake; first-call reads grow at most 1,500 tokens per wake. A bound relative to the start
 context does not hold: growth is cumulative while v0 does not rotate, and a lean start makes any
@@ -409,7 +413,7 @@ the cluster into the settings file (and flags):
 | `auto_mode` | object of string lists (above), may be `{}` | `autoMode` |
 | `user_memory` | `exclude` \| `include` | `claudeMdExcludes` |
 | `connectors`, `bundled_skills`, `git_instructions` | bool, all `false` | `disableClaudeAiConnectors`, `disableBundledSkills`, `includeGitInstructions` |
-| `plugins` | map id to bool, `{}` = all off | `enabledPlugins` |
+| `plugins` | map id to bool; `{}` turns off the user's marketplace plugins only, built-ins (`cc-plugin-*@builtin`) stay on unless named `false` | `enabledPlugins` |
 | `tool_search` | bool, `true` | `env.ENABLE_TOOL_SEARCH` |
 | `chrome` | bool, `false` | `--no-chrome` |
 | `rotation` | `{soft_pct: 50, hard_pct: 75}` | (v1) |

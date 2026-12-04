@@ -4,7 +4,8 @@
 
 A turn starts at a `user` entry that is not only tool results (the prompt, a
 `<task-notification>`, a resumed message). An API call is a distinct assistant `message.id`;
-its usage is taken from the last entry carrying that id. Reads = input + cache_read +
+its usage is taken from the last entry carrying that id; entries with model `<synthetic>` are
+skipped. Reads = input + cache_read +
 cache_write. Prints one line per call and a total per turn; nothing of the content.
 """
 
@@ -43,7 +44,8 @@ def main() -> None:
         elif e.get("type") == "assistant" and turns:
             msg = e.get("message", {})
             mid, usage = msg.get("id"), msg.get("usage")
-            if mid and usage:
+            # `<synthetic>` entries close an interrupted call; they are not API calls
+            if mid and usage and msg.get("model") != "<synthetic>":
                 turns[-1]["calls"][mid] = (usage, msg.get("model"))
     for i, t in enumerate(turns):
         print(f"turn {i} {t['kind']} {t['start']} calls={len(t['calls'])}")
