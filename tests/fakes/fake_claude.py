@@ -11,8 +11,11 @@ CLAUDE_CONFIG_DIR, as with the real CLI:
     $CLAUDE_CONFIG_DIR/jobs/<short>/state.json            {"respawnFlags": [...]}
     $CLAUDE_CONFIG_DIR/projects/<cwd, dashed>/<id>.jsonl  transcripts
 
-A session's process is a `sleep` holder, so its pid is real: `stop` kills it and `crash()` kills
-it without the CLI knowing. A session does nothing by itself; a test scripts every turn.
+Roster rows as the real `agents --json --all` prints them (checked against 2.1.337): a row
+without a process has NO `pid` and NO `status` key; `state` is one of working, blocked, done,
+stopped, failed. A session's process is a `sleep` holder, so its pid is real: `stop` kills it
+and `crash()` kills it without the CLI knowing. A session does nothing by itself; a test
+scripts every turn.
 """
 
 import contextlib
@@ -38,6 +41,11 @@ BOOL_FLAGS = {"--bg", "--background", "--no-chrome"}
 PERMISSION_MODES = {"acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"}
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 SETTING_SOURCES = {"user", "project", "local"}
+#: `claude --help`: "--autocompact <auto|tokens>  ... (auto, or at least 100k tokens)"
+MIN_AUTOCOMPACT = 100_000
+#: States a stop leaves as they are; a stop of anything else reads `stopped`. Inferred: the
+#: probe saw `done` after stopping finished sessions; the real roster also holds `stopped` rows.
+SETTLED_STATES = {"done", "failed", "stopped"}
 
 
 class CliError(Exception):
@@ -77,6 +85,11 @@ def _alive(pid) -> bool:
     return stat.rsplit(")", 1)[-1].split()[0] != "Z"
 
 
+def _no_process(row: dict) -> None:
+    row.pop("pid", None)
+    row.pop("status", None)
+
+
 class State:
     def __init__(self, state_dir: Path, config_dir: Path):
         self.dir = Path(state_dir)
@@ -92,15 +105,14 @@ class State:
 
     @contextlib.contextmanager
     def sessions(self):
-        """The roster under the fake's lock, saved on exit; dead pids are cleared on read"""
+        """The roster under the fake's lock, saved on exit; dead processes drop their pid"""
         self.dir.mkdir(parents=True, exist_ok=True)
         with open(self.dir / "sessions.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             rows = _read_json(self.dir / "sessions.json", [])
             for row in rows:
-                if row.get("pid") is not None and not _alive(row["pid"]):
-                    row["pid"] = None
-                    row.pop("status", None)
+                if "pid" in row and not _alive(row["pid"]):
+                    _no_process(row)
             yield rows
             _write_json(self.dir / "sessions.json", rows)
 
@@ -168,6 +180,46 @@ def _user(text: str) -> dict:
     return {"type": "user", "message": {"role": "user", "content": text}}
 
 
+# -- settings, as a session started with these flags in this cwd sees them
+
+
+def _flag(flags: list[str], name: str) -> str | None:
+    return next((b for a, b in zip(flags, flags[1:], strict=False) if a == name), None)
+
+
+def _load_json_arg(value: str):
+    try:
+        return json.loads(value if value.lstrip().startswith("{") else Path(value).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _sources(flags: list[str]) -> set[str]:
+    given = _flag(flags, "--setting-sources")
+    return set(given.split(",")) if given is not None else set(SETTING_SOURCES)
+
+
+def settings_layers(flags: list[str], cwd: str) -> list[dict]:
+    """Project, then local, then the `--settings` file: the layers that carry hooks and env
+    (user settings are not modelled)"""
+    layers = []
+    files = {"project": "settings.json", "local": "settings.local.json"}
+    for source in ("project", "local"):
+        if source in _sources(flags):
+            layers.append(_read_json(Path(cwd) / ".claude" / files[source], {}))
+    layers.append(_load_json_arg(_flag(flags, "--settings") or "{}") or {})
+    return layers
+
+
+def _agent_defined(name: str, flags: list[str], cwd: str, config_dir: Path) -> bool:
+    inline = _load_json_arg(_flag(flags, "--agents") or "{}") or {}
+    if name in inline:
+        return True
+    sources = _sources(flags)
+    return (("project" in sources and (Path(cwd) / ".claude" / "agents" / f"{name}.md").exists())
+            or ("user" in sources and (config_dir / "agents" / f"{name}.md").exists()))
+
+
 # -- the CLI
 
 
@@ -214,19 +266,13 @@ def _validate(opts: dict[str, str]) -> None:
     if sources is not None and not set(sources.split(",")) <= SETTING_SOURCES:
         raise CliError(f"error: invalid setting sources '{sources}'")
     window = opts.get("--autocompact")
-    if window is not None and window != "auto" and not window.isdigit():
-        raise CliError(f"error: invalid --autocompact value '{window}'")
+    if window is not None and window != "auto" and (
+            not window.isdigit() or int(window) < MIN_AUTOCOMPACT):
+        raise CliError(f"error: --autocompact must be auto or at least 100k tokens: {window}")
     for flag in ("--settings", "--agents"):
         value = opts.get(flag)
         if value is not None and _load_json_arg(value) is None:
             raise CliError(f"error: {flag}: not JSON and not a readable JSON file: {value}")
-
-
-def _load_json_arg(value: str):
-    try:
-        return json.loads(value if value.lstrip().startswith("{") else Path(value).read_text())
-    except (OSError, ValueError):
-        return None
 
 
 def _in_git(path: str) -> bool:
@@ -234,24 +280,36 @@ def _in_git(path: str) -> bool:
     return any((d / ".git").exists() for d in (p, *p.parents))
 
 
-def _check_trust(state: State, cwd: str) -> None:
+def _check_start(state: State, cwd: str, flags: list[str]) -> None:
     if _in_git(cwd) and not state.trusted(cwd):
         raise CliError(f"Workspace not trusted. Run `claude` in {cwd} once and accept the "
                        "trust prompt, then retry.")
+    agent = _flag(flags, "--agent")
+    if agent is not None and not _agent_defined(agent, flags, cwd, state.config_dir):
+        raise CliError(f"error: agent '{agent}' not found")  # wording is the fake's
 
 
 def _save_flags(state: State, short: str, flags: list[str]) -> None:
+    """As the real CLI saves them: not in the order given (`--model` goes last)"""
+    model = _flag(flags, "--model")
+    if model is not None:
+        i = flags.index("--model")
+        flags = flags[:i] + flags[i + 2:] + ["--model", model]
     path = state.job_state(short)
     data = _read_json(path, {})
     data["respawnFlags"] = flags
     _write_json(path, data)
 
 
+def _saved(state: State, short: str) -> list[str]:
+    return _read_json(state.job_state(short), {}).get("respawnFlags", [])
+
+
 def _new_row(state: State, sid: str, cwd: str, name: str, flags: list[str]) -> dict:
     return {"id": sid[:8], "sessionId": sid, "cwd": cwd, "kind": "background",
             "name": name, "pid": _holder(), "status": "busy", "state": "working",
             "startedAt": int(time.time() * 1000), "_flags": flags, "_stopped": False,
-            "_transcript": str(state.transcript(sid, cwd))}
+            "_env": dict(os.environ), "_transcript": str(state.transcript(sid, cwd))}
 
 
 def _backgrounded(row: dict) -> str:
@@ -262,7 +320,7 @@ def _backgrounded(row: dict) -> str:
 def spawn(state: State, args: list[str]) -> str:
     flags, opts, prompt = parse_bg(args)
     cwd = os.getcwd()
-    _check_trust(state, cwd)
+    _check_start(state, cwd, flags)
     sid = str(uuid.uuid4())
     row = _new_row(state, sid, cwd, opts.get("-n") or opts.get("--name") or "", flags)
     with state.sessions() as rows:
@@ -279,19 +337,20 @@ def resume(state: State, args: list[str]) -> tuple[str, str]:
     if not target:
         raise CliError("error: --resume needs a session id")
     cwd = os.getcwd()
-    _check_trust(state, cwd)
     bare = not flags
     forced_fork = state.config().get("resume") == "fork"
     with state.sessions() as rows:
         orig = find(rows, target)
+        _check_start(state, cwd, flags if orig is None or not bare else _saved(state,
+                                                                             orig["id"]))
         if orig is None:
             return _revive_removed(state, rows, target, cwd, flags, prompt)
-        held = orig["pid"] is not None or not orig["_stopped"]
+        held = "pid" in orig or not orig["_stopped"]
         if forced_fork or held or not bare:
             return _fork(state, rows, orig, flags, prompt)
-        orig.update(pid=_holder(), status="busy", state="working", _stopped=False)
-        saved = _read_json(state.job_state(orig["id"]), {}).get("respawnFlags", [])
-        orig["_flags"] = saved
+        saved = _saved(state, orig["id"])
+        orig.update(pid=_holder(), status="busy", state="working", _stopped=False,
+                    _flags=saved, _env=dict(os.environ))
         row = dict(orig)
     _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [_user(prompt)])
     names = ", ".join(f for f in saved if f.startswith("-"))
@@ -316,8 +375,8 @@ def _revive_removed(state, rows, target, cwd, flags, prompt) -> tuple[str, str]:
 def _fork(state, rows, orig, flags, prompt) -> tuple[str, str]:
     """A copy of the conversation under a new id: what the guards exist to prevent"""
     sid = str(uuid.uuid4())
-    saved = _read_json(state.job_state(orig["id"]), {}).get("respawnFlags", [])
-    row = _new_row(state, sid, orig["cwd"], orig.get("name", ""), flags or saved)
+    row = _new_row(state, sid, orig["cwd"], orig.get("name", ""),
+                   flags or _saved(state, orig["id"]))
     rows.append(row)
     _save_flags(state, row["id"], row["_flags"])
     path = Path(row["_transcript"])
@@ -325,7 +384,7 @@ def _fork(state, rows, orig, flags, prompt) -> tuple[str, str]:
     with contextlib.suppress(OSError):
         path.write_text(Path(orig["_transcript"]).read_text())
     _append(path, sid, row["cwd"], [_user(prompt)])
-    if orig["pid"] is not None:
+    if "pid" in orig:
         why = f"session {orig['id']} is already running in the background"
     elif not orig["_stopped"]:
         why = f"session {orig['id']} is still held by the background service"
@@ -340,9 +399,11 @@ def stop(state: State, key: str) -> str:
         row = find(rows, key)
         if row is None:
             raise CliError(f"No background session {key}")
-        _kill(row["pid"])
-        row.update(pid=None, state="done", _stopped=True)
-        row.pop("status", None)
+        _kill(row.get("pid"))
+        _no_process(row)
+        row["_stopped"] = True
+        if row["state"] not in SETTLED_STATES:
+            row["state"] = "stopped"
     return f"stopped {row['id']}"
 
 
@@ -351,7 +412,7 @@ def remove(state: State, key: str) -> str:
         row = find(rows, key)
         if row is None:
             raise CliError(f"No background session {key}")
-        _kill(row["pid"])
+        _kill(row.get("pid"))
         rows.remove(row)
     job = state.job_state(row["id"])
     job.unlink(missing_ok=True)
@@ -360,14 +421,18 @@ def remove(state: State, key: str) -> str:
     return f"removed {row['id']}"
 
 
+def _under(path: str, root: str) -> bool:
+    root = root.rstrip("/") or "/"
+    return path == root or path.startswith(root if root == "/" else root + "/")
+
+
 def agents(state: State, args: list[str]) -> str:
     if "--json" not in args:
         raise CliError("fake claude: only `agents --json` is modelled")
     cwd = args[args.index("--cwd") + 1] if "--cwd" in args else None
     with state.sessions() as rows:
         out = [public(r) for r in rows
-               if ("--all" in args or r["pid"] is not None)
-               and (cwd is None or r["cwd"].startswith(cwd))]
+               if ("--all" in args or "pid" in r) and (cwd is None or _under(r["cwd"], cwd))]
     return json.dumps(out)
 
 
@@ -424,6 +489,12 @@ class ToolCall:
     hooks: list[HookRun] = field(default_factory=list)
 
 
+def bash_result(stdout: str = "", stderr: str = "") -> dict:
+    """Bash's `tool_response` / transcript `toolUseResult`, shaped as the real one"""
+    return {"stdout": stdout, "stderr": stderr, "interrupted": False, "isImage": False,
+            "noOutputExpected": False}
+
+
 class FakeClaude:
     """The fake's state, plus what a test makes a session do"""
 
@@ -443,6 +514,24 @@ class FakeClaude:
         """"normal": the modelled rules; "fork": every resume starts a copy"""
         _write_json(self.state.dir / "config.json", {**self.state.config(), "resume": mode})
 
+    def add_interactive(self, cwd: Path | str, name: str = "") -> str:
+        """A terminal session in the roster. `kind: "interactive"` is assumed: only
+        background rows were on the real roster when this was checked"""
+        sid = str(uuid.uuid4())
+        row = _new_row(self.state, sid, str(cwd), name, [])
+        row.update(kind="interactive", status="idle")
+        with self.state.sessions() as rows:
+            rows.append(row)
+        return row["id"]
+
+    def set_state(self, key: str, state: str, status: str | None = None) -> None:
+        """Script a roster state the fake does not reach by itself (`blocked`, `failed`)"""
+        with self.state.sessions() as rows:
+            row = get(rows, key)
+            row["state"] = state
+            if status is not None and "pid" in row:
+                row["status"] = status
+
     def rows(self) -> list[dict]:
         with self.state.sessions() as rows:
             return [public(r) for r in rows]
@@ -455,6 +544,9 @@ class FakeClaude:
         path = self.state.dir / "calls.jsonl"
         return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
+    def job_state_path(self, short: str) -> Path:
+        return self.state.job_state(short)
+
     def respawn_flags(self, key: str) -> list[str] | None:
         return _read_json(self.state.job_state(self.row(key)["id"]), {}).get("respawnFlags")
 
@@ -465,34 +557,40 @@ class FakeClaude:
     def kill_all(self) -> None:
         with self.state.sessions() as rows:
             for row in rows:
-                _kill(row["pid"])
+                _kill(row.get("pid"))
 
     # what a session does
 
     def crash(self, key: str) -> None:
-        """The process dies mid-turn: the roster keeps the row, pid null, still `working`"""
-        _kill(self.row(key)["pid"])
+        """The process dies mid-turn: the row loses its pid and keeps its state"""
+        _kill(self.row(key).get("pid"))
 
     def usage(self, key: str, *, input: int = 3, output: int = 100, cache_read: int = 0,
-              cache_write: int = 0, text: str = "", content: list | None = None) -> None:
-        """One API call's assistant line, with the usage numbers the supervisor reads"""
+              cache_write: int = 0, text: str = "", content: list | None = None) -> str:
+        """One API call. As the real transcript: one line per content block, each repeating
+        the message id and the same `usage`. Returns the message id"""
         row = self.row(key)
+        blocks = content or [{"type": "text", "text": text or "..."}]
+        message_id = f"msg_{uuid.uuid4().hex[:12]}"
+        usage = {"input_tokens": input, "output_tokens": output,
+                 "cache_read_input_tokens": cache_read, "cache_creation_input_tokens": cache_write}
         model = _flag(row["_flags"], "--model") or "claude-fake"
-        message = {"id": f"msg_{uuid.uuid4().hex[:12]}", "model": model, "role": "assistant",
-                   "content": content or [{"type": "text", "text": text or "..."}],
-                   "stop_reason": "tool_use" if content else "end_turn",
-                   "usage": {"input_tokens": input, "output_tokens": output,
-                             "cache_read_input_tokens": cache_read,
-                             "cache_creation_input_tokens": cache_write}}
-        _append(Path(row["_transcript"]), row["sessionId"], row["cwd"],
-                [{"type": "assistant", "message": message}])
+        stop = "tool_use" if blocks[-1].get("type") == "tool_use" else "end_turn"
+        _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [
+            {"type": "assistant", "message": {
+                "id": message_id, "model": model, "role": "assistant", "content": [block],
+                "stop_reason": stop if i == len(blocks) - 1 else None, "usage": usage}}
+            for i, block in enumerate(blocks)])
+        return message_id
 
-    def tool(self, key: str, name: str, tool_input: dict, response: str = "ok") -> ToolCall:
+    def tool(self, key: str, name: str, tool_input: dict, response: str | dict = "ok",
+             thinking: str | None = None) -> ToolCall:
         """A tool call: PreToolUse hooks (exit 2 or a deny refuses it), then PostToolUse"""
         row = self.row(key)
         use_id = f"toolu_{uuid.uuid4().hex[:12]}"
-        self.usage(key, content=[{"type": "tool_use", "id": use_id, "name": name,
-                                  "input": tool_input}])
+        blocks = [{"type": "thinking", "thinking": thinking}] if thinking else []
+        self.usage(key, content=[*blocks, {"type": "tool_use", "id": use_id, "name": name,
+                                           "input": tool_input}])
         base = {"tool_name": name, "tool_input": tool_input, "tool_use_id": use_id}
         call = ToolCall(name, tool_input, blocked=False)
         call.hooks = self._hooks(row, "PreToolUse", base, matcher=name)
@@ -501,46 +599,70 @@ class FakeClaude:
             if run.returncode == 2 or denied is not None:
                 call.blocked, call.reason = True, denied or run.stderr.strip()
                 break
-        result = call.reason if call.blocked else response
-        _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [{
-            "type": "user", "message": {"role": "user", "content": [{
-                "type": "tool_result", "tool_use_id": use_id, "content": result,
-                "is_error": call.blocked}]}}])
+        text = response.get("stdout", "") if isinstance(response, dict) else response
+        line: dict = {"type": "user", "message": {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": use_id,
+            "content": call.reason if call.blocked else text, "is_error": call.blocked}]}}
+        if not call.blocked:
+            line["toolUseResult"] = response
+        _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [line])
         if not call.blocked:
             call.hooks += self._hooks(row, "PostToolUse", {**base, "tool_response": response},
                                       matcher=name)
         return call
 
-    def bash(self, key: str, command: str, background: bool = False) -> ToolCall:
+    def bash(self, key: str, command: str, background: bool = False,
+             stdout: str = "") -> ToolCall:
         tool_input: dict = {"command": command}
         if background:
             tool_input["run_in_background"] = True
-        call = self.tool(key, "Bash", tool_input,
-                         response="Command running in background" if background else "")
+            stdout = stdout or "Command running in background"
+        call = self.tool(key, "Bash", tool_input, response=bash_result(stdout))
         if background and not call.blocked:
             with self.state.sessions() as rows:
                 get(rows, key)["_background"] = command
         return call
 
     def end_turn(self, key: str, text: str = "done") -> list[HookRun]:
-        """The turn ends: Stop hooks run; idle unless a background command is in flight,
-        which keeps the session `busy`/`working` (probe B)"""
+        """The model stops: Stop hooks run. One exiting 2 keeps the turn going (the session
+        stays working; the next Stop has `stop_hook_active: true`). Otherwise idle, unless a
+        background command is in flight, which keeps it `busy`/`working` (probe B)"""
         self.usage(key, text=text)
         row = self.row(key)
-        _append(Path(row["_transcript"]), row["sessionId"], row["cwd"],
-                [{"type": "system", "subtype": "turn_duration", "durationMs": 1000}])
-        runs = self._hooks(row, "Stop", {"stop_hook_active": False})
-        if not row.get("_background"):
-            with self.state.sessions() as rows:
-                get(rows, key).update(status="idle", state="done")
+        runs = self._hooks(row, "Stop", {"stop_hook_active": bool(row.get("_stop_blocked"))})
+        blocked = next((r for r in runs if r.returncode == 2), None)
+        with self.state.sessions() as rows:
+            live = get(rows, key)
+            live["_stop_blocked"] = blocked is not None
+            if blocked is None and not live.get("_background"):
+                live.update(state="done")
+                if "pid" in live:
+                    live["status"] = "idle"
+        if blocked is not None:
+            _append(Path(row["_transcript"]), row["sessionId"], row["cwd"],
+                    [_user(f"Stop hook feedback:\n{blocked.stderr.strip()}")])
+        else:
+            _append(Path(row["_transcript"]), row["sessionId"], row["cwd"],
+                    [{"type": "system", "subtype": "turn_duration", "durationMs": 1000}])
         return runs
 
-    def fail_turn(self, key: str, error: str = "API Error: 500") -> list[HookRun]:
-        """The turn ends on an API error: StopFailure hooks instead of Stop"""
+    def fail_turn(self, key: str, status: int = 500, roster_state: str = "failed"
+                  ) -> list[HookRun]:
+        """The turn ends on an API error: the synthetic assistant line the real transcript
+        writes, then StopFailure hooks. `roster_state` is a switch: which state the real
+        roster shows after an API error was not established (`failed` exists on it)"""
         row = self.row(key)
+        error = f"API Error: {status}"
+        _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [{
+            "type": "assistant", "isApiErrorMessage": True, "apiErrorStatus": status,
+            "error": "server_error", "message": {
+                "id": f"msg_{uuid.uuid4().hex[:12]}", "model": "<synthetic>",
+                "role": "assistant", "content": [{"type": "text", "text": error}],
+                "stop_reason": "stop_sequence",
+                "usage": {"input_tokens": 0, "output_tokens": 0,
+                          "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}])
         runs = self._hooks(row, "StopFailure", {"error": error})
-        with self.state.sessions() as rows:
-            get(rows, key).update(status="idle", state="done")
+        self.set_state(key, roster_state, status="idle")
         return runs
 
     def finish_background(self, key: str, timeout: float = 60) -> str:
@@ -558,38 +680,41 @@ class FakeClaude:
             _user(f"<task-notification><status>completed</status><exit-code>{proc.returncode}"
                   f"</exit-code><output>{output}</output></task-notification>")])
         with self.state.sessions() as rows:
-            get(rows, key).update(status="busy", state="working", _background=None)
+            live = get(rows, key)
+            live.update(state="working", _background=None)
+            if "pid" in live:
+                live["status"] = "busy"
         return output
 
     def _hooks(self, row: dict, event: str, extra: dict, matcher: str | None = None
                ) -> list[HookRun]:
-        settings = _load_json_arg(_flag(row["_flags"], "--settings") or "{}") or {}
         payload = {"session_id": row["sessionId"], "transcript_path": row["_transcript"],
                    "cwd": row["cwd"], "permission_mode": _flag(row["_flags"],
                                                               "--permission-mode") or "manual",
                    "hook_event_name": event, **extra}
         runs = []
-        for group in (settings.get("hooks") or {}).get(event, []):
-            pattern = group.get("matcher") or "*"
-            if matcher is not None and pattern != "*" and not re.fullmatch(pattern, matcher):
-                continue
-            for hook in group.get("hooks", []):
-                proc = subprocess.run(hook["command"], shell=True, cwd=row["cwd"],
-                                      env={**_env(row), "CLAUDE_PROJECT_DIR": row["cwd"]},
-                                      input=json.dumps(payload), capture_output=True,
-                                      text=True, timeout=hook.get("timeout", 60))
-                runs.append(HookRun(event, hook["command"], proc.returncode, proc.stdout,
-                                    proc.stderr))
+        for layer in settings_layers(row["_flags"], row["cwd"]):
+            for group in (layer.get("hooks") or {}).get(event, []):
+                pattern = group.get("matcher") or "*"
+                if matcher is not None and pattern != "*" and not re.fullmatch(pattern,
+                                                                                matcher):
+                    continue
+                for hook in group.get("hooks", []):
+                    proc = subprocess.run(hook["command"], shell=True, cwd=row["cwd"],
+                                          env={**_env(row), "CLAUDE_PROJECT_DIR": row["cwd"]},
+                                          input=json.dumps(payload), capture_output=True,
+                                          text=True, timeout=hook.get("timeout", 60))
+                    runs.append(HookRun(event, hook["command"], proc.returncode, proc.stdout,
+                                        proc.stderr))
         return runs
 
 
-def _flag(flags: list[str], name: str) -> str | None:
-    return next((b for a, b in zip(flags, flags[1:], strict=False) if a == name), None)
-
-
 def _env(row: dict) -> dict:
-    settings = _load_json_arg(_flag(row["_flags"], "--settings") or "{}") or {}
-    return {**os.environ, **{k: str(v) for k, v in (settings.get("env") or {}).items()}}
+    """The environment the session process was started with, plus its settings' `env`"""
+    env = dict(row.get("_env") or {})
+    for layer in settings_layers(row["_flags"], row["cwd"]):
+        env.update({k: str(v) for k, v in (layer.get("env") or {}).items()})
+    return env
 
 
 def _denies(stdout: str) -> str | None:
