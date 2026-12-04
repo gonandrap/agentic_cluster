@@ -16,6 +16,7 @@ import signal
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +25,19 @@ from ..client_verbs import ArgsError, Parser
 from . import config as config_mod
 from . import judge as judge_mod
 from . import orderfile
-from .client import Client, deliver, record_answer, state_dir
+from .client import (
+    Backoff,
+    Client,
+    checked,
+    deliver,
+    new_order,
+    new_question,
+    record_answer,
+    state_dir,
+)
 from .notify import DefaultNotifier
 from .state import StateFile
-from .transport import GhCli, InProcessTransport, SubprocessTransport, Transport
+from .transport import ContractMismatch, GhCli, InProcessTransport, SubprocessTransport, Transport
 
 LOCK = "client.lock"
 
@@ -44,68 +54,92 @@ def build(cfg: config_mod.Config, transport: Transport | None = None, **kw: Any)
                   **kw)
 
 
+def _mismatch(exc: ContractMismatch) -> dict[str, Any]:
+    return {"ok": False, "error": "contract_mismatch", "detail": str(exc)}
+
+
 def push(path: Path, transport: Transport, state: StateFile) -> dict[str, Any]:
     """Validate an order file, push it, and remember its title and repo for notices"""
     order = orderfile.load(path)
     with tempfile.TemporaryDirectory() as tmp:
         brief = Path(tmp) / "brief.md"
         brief.write_text(order.full_brief(), encoding="utf-8")
-        code, out = transport.call(*order.push_argv(brief))
+        try:
+            code, out = checked(transport)("push", options=order.push_options(brief))
+        except ContractMismatch as exc:
+            return _mismatch(exc)
     if out.get("ok"):
         with state.transaction() as data:
-            rec = data["orders"].setdefault(order.order_id, {
-                "project": order.project, "seq": None, "state": "held", "pr": None,
-                "url": None, "head_sha": None, "last_poll": 0.0, "reviews_relayed": [],
-                "feedback": {}, "reason": None, "stalled": None})
+            rec = data["orders"].setdefault(order.order_id, new_order(order.project))
+            rec["state"] = rec["state"] or "held"
             rec.update(title=order.title, repo=order.repo, kind=order.kind)
     return {**out, "order_id": order.order_id, "kind": order.kind}
 
 
-def answer(qid: str, text: str, transport: Transport, state: StateFile) -> dict[str, Any]:
+def answer(qid: str, text: str, transport: Transport, state: StateFile,
+           cfg: config_mod.Config | None = None,
+           clock: Callable[[], float] = time.time) -> dict[str, Any]:
     """Record the user's answer first, then deliver it; the loop retries an undelivered one"""
     if not text.strip():
         return {"ok": False, "error": "bad_args", "detail": "answer text is empty"}
-    clock = time.time
     with state.transaction() as data:
-        q = data["questions"].setdefault(qid, {
-            "order_id": None, "project": None, "text": None, "state": "awaiting",
-            "asked_at": clock(), "notified_at": clock(), "reminders": 0, "judged": True,
-            "answer": None, "by": None, "answered_at": None, "delivered_at": None,
-            "error": None})
+        q = data["questions"].setdefault(qid, {**new_question(None, None, None, clock()),
+                                               "judged": True})
         if q["state"] in ("delivered", "closed"):
             return {"ok": False, "error": "invalid_state", "question_id": qid,
                     "state": q["state"]}
         record_answer(q, text, "user", clock())
-    out = deliver(state, transport, qid, clock, lambda m: print(m, file=sys.stderr))
+    backoff = Backoff((cfg or config_mod.Config()).backoff_max_seconds)
+    try:
+        out = deliver(state, checked(transport), qid, clock,
+                      lambda m: print(m, file=sys.stderr), backoff)
+    except ContractMismatch as exc:
+        return _mismatch(exc)
     rec = state.read()["questions"][qid]
     if out.get("ok"):
         return {"ok": True, "question_id": qid, "state": rec["state"]}
-    if rec["state"] == "refused":
-        return {**out, "question_id": qid, "state": "refused"}
+    if rec["state"] == "failed":
+        return {**out, "question_id": qid, "state": "failed", "reason": rec["error"]}
     return {"ok": True, "question_id": qid, "state": "answered", "delivered": False,
             "detail": f"recorded; `client run` will deliver it ({out.get('error')})"}
 
 
-def inbox(state: StateFile) -> dict[str, Any]:
+def inbox(state: StateFile, cfg: config_mod.Config | None = None) -> dict[str, Any]:
     """The client's view of what needs the user, ready PRs oldest-pushed first"""
+    cfg = cfg or config_mod.Config()
     data = state.read()
     orders = data["orders"]
     questions = [{"question_id": qid, "order_id": q["order_id"], "text": q["text"],
                   "state": q["state"], **({"error": q["error"]} if q.get("error") else {})}
                  for qid, q in data["questions"].items()
-                 if q["state"] in ("awaiting", "answered", "refused")]
+                 if q["state"] in ("awaiting", "answered", "failed")]
     ready = sorted(((o.get("seq") or 0, oid, o) for oid, o in orders.items()
                     if o.get("state") == "ready"), key=lambda x: (x[0], x[1]))
-    return {"ok": True,
-            "questions": questions,
-            "ready": [{"order_id": oid, "title": o.get("title"), "pr": o.get("pr"),
-                       "url": o.get("url")} for _, oid, o in ready],
-            "failed": [{"order_id": oid, "title": o.get("title"), "reason": o.get("reason")}
-                       for oid, o in orders.items() if o.get("state") == "failed"],
-            "stalled": [{"order_id": oid, **o["stalled"]} for oid, o in orders.items()
-                        if o.get("stalled") and o.get("state") in (
-                            "starting", "running", "paused", "finishing")],
-            "unsent_notices": len(data["outbox"]), "unfiled_learnings": len(data["learnings"])}
+    out: dict[str, Any] = {
+        "ok": True,
+        "questions": questions,
+        "ready": [{"order_id": oid, "title": o.get("title"), "pr": o.get("pr"),
+                   "url": o.get("url")} for _, oid, o in ready],
+        "ready_waiting": len(ready),
+        "failed": [{"order_id": oid, "title": o.get("title"), "reason": o.get("reason")}
+                   for oid, o in orders.items() if o.get("state") == "failed"],
+        "stalled": [{"order_id": oid, **o["stalled"]} for oid, o in orders.items()
+                    if o.get("stalled") and o.get("state") in (
+                        "starting", "running", "paused", "finishing")],
+        "releases_held": data.get("holds") or {},
+        "unsent_notices": len(data["outbox"]),
+        "unfiled_learnings": len(data["learnings"]),
+        "failing_learnings": [{"key": x["key"], "error": x.get("error"),
+                               "attempts": x.get("attempts")}
+                              for x in data["learnings"] if x.get("attempts")]}
+    if cfg.max_ready and len(ready) >= cfg.max_ready:
+        out["warning"] = (f"{len(ready)} PRs await your merge (max_ready = {cfg.max_ready});"
+                          " further held orders are not released until you merge or close one")
+    if data.get("halted"):
+        out["halted"] = data["halted"]
+    if data.get("recovered"):
+        out["recovered"] = data["recovered"]
+    return out
 
 
 def run_loop(cfg: config_mod.Config, once: bool, transport: Transport | None = None
@@ -120,7 +154,11 @@ def run_loop(cfg: config_mod.Config, once: bool, transport: Transport | None = N
                     "detail": f"another `cluster client run` holds {LOCK}"}
         client = build(cfg, transport)
         if once:
-            client.tick()
+            try:
+                client.tick()
+            except ContractMismatch as exc:
+                client.halt(str(exc))
+                return _mismatch(exc)
             return {"ok": True, "ticks": 1}
         stop = {"now": False}
 
@@ -129,10 +167,12 @@ def run_loop(cfg: config_mod.Config, once: bool, transport: Transport | None = N
 
         previous = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
-            client.run(lambda: stop["now"])
+            halted = client.run(lambda: stop["now"])
         finally:
             for s, h in previous.items():
                 signal.signal(s, h)
+        if halted:
+            return {"ok": False, "error": "contract_mismatch", "detail": halted}
         return {"ok": True, "stopped": True}
 
 
@@ -181,9 +221,9 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
             return {"ok": True, "order_id": order.order_id, "kind": order.kind, "checked": True}
         return push(Path(ns.file), t, state)
     if ns.sub == "answer":
-        return answer(ns.question_id, ns.text, t, state)
+        return answer(ns.question_id, ns.text, t, state, cfg)
     if ns.sub == "inbox":
-        return inbox(state)
+        return inbox(state, cfg)
     return run_loop(cfg, ns.once, transport)
 
 

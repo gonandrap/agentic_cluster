@@ -36,6 +36,10 @@ class Config:
     judge: str = "user"
     gh: str = "gh"
     cluster_cmd: str | None = None
+    max_ready: int = 3
+    review_marker: str = "/cluster"
+    review_login: str | None = None
+    backoff_max_seconds: float = 300.0
 
     @property
     def files_learnings(self) -> bool:
@@ -80,7 +84,19 @@ def parse(raw: dict[str, Any]) -> Config:
     gh = raw.get("gh", "gh")
     if not isinstance(gh, str) or not gh:
         raise ConfigError("gh must be a non-empty string")
-    return Config(cap=cap, notify_cmd=_template(raw, "notify_cmd"),
+    max_ready = raw.get("max_ready", 3)
+    if isinstance(max_ready, bool) or not isinstance(max_ready, int) or max_ready < 0:
+        raise ConfigError("max_ready must be an integer >= 0 (0 disables the hold)")
+    marker = raw.get("review_marker", "/cluster")
+    if not isinstance(marker, str) or not marker.strip():
+        raise ConfigError("review_marker must be a non-empty string")
+    login = raw.get("review_login")
+    if login is not None and (not isinstance(login, str) or not login.strip()):
+        raise ConfigError("review_login must be a non-empty string")
+    return Config(cap=cap, max_ready=max_ready, review_marker=marker.strip(),
+                  review_login=login,
+                  backoff_max_seconds=_number(raw, "backoff_max_seconds", 300.0),
+                  notify_cmd=_template(raw, "notify_cmd"),
                   learn_cmd=_template(raw, "learn_cmd"),
                   tick_seconds=_number(raw, "tick_seconds", 2.0),
                   poll_seconds=_number(raw, "poll_seconds", 60.0),

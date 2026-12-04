@@ -1,7 +1,11 @@
 """How the client reaches the cluster and GitHub: public verbs and `gh`, nothing else
 
-The client stands in for a future external client, so it never opens `cluster.db`: every read
+The client stands in for a future external client, so it never opens the store: every read
 and write is a `cluster <verb> --json` call and its one printed object (design 2).
+
+Every verb's argv is built by `command`: options as `--name=value` (so a value starting with a
+dash stays a value), then `--json`, then `--`, then the positionals (so an answer such as
+`--json` or `-h` is text, never an option).
 """
 
 import contextlib
@@ -10,12 +14,38 @@ import json
 import shlex
 import subprocess
 import sys
+from collections.abc import Sequence
 from typing import Any, Protocol
+
+from .. import CONTRACT
+
+Options = Sequence[tuple[str, str | int | None]]
+
+
+class ContractMismatch(Exception):
+    """The cluster speaks another contract (or its store is newer than its code): stop"""
+
+
+def command(verb: str, positionals: Sequence[str] = (), options: Options = ()) -> list[str]:
+    opts = [f"--{name}={value}" for name, value in options if value is not None]
+    # argparse refuses a bare trailing `--` when the verb takes no positionals
+    return [verb, *opts, "--json", *(["--", *positionals] if positionals else [])]
+
+
+def check_contract(out: dict[str, Any]) -> None:
+    """Raise `ContractMismatch` unless a reply the cluster printed carries our contract"""
+    if out.get("error") == "schema_too_new":
+        raise ContractMismatch(f"schema_too_new: {out.get('detail')}")
+    if not out.get("transport") and out.get("contract") != CONTRACT:
+        raise ContractMismatch(f"cluster replied with contract {out.get('contract')!r},"
+                               f" this client speaks {CONTRACT}")
 
 
 class Transport(Protocol):
-    def call(self, *argv: str) -> tuple[int, dict[str, Any]]:
-        """Run `cluster <argv> --json`; (exit code, the printed object)"""
+    def call(self, verb: str, positionals: Sequence[str] = (),
+             options: Options = ()) -> tuple[int, dict[str, Any]]:
+        """Run `cluster <verb> ... --json -- <positionals>`; (exit code, the printed object).
+        A reply the transport made itself (nothing printed) carries `transport: true`"""
         ...
 
 
@@ -27,7 +57,7 @@ def _parse(code: int, out: str) -> tuple[int, dict[str, Any]]:
         obj = None
     if not isinstance(obj, dict):
         return 4, {"ok": False, "error": "internal", "detail": "no JSON object printed",
-                   "exit": code}
+                   "exit": code, "transport": True}
     return code, obj
 
 
@@ -38,24 +68,26 @@ class SubprocessTransport:
         self.prefix = shlex.split(cmd) if cmd else [sys.executable, "-m", "cluster"]
         self.timeout = timeout
 
-    def call(self, *argv: str) -> tuple[int, dict[str, Any]]:
+    def call(self, verb: str, positionals: Sequence[str] = (),
+             options: Options = ()) -> tuple[int, dict[str, Any]]:
         try:
-            p = subprocess.run([*self.prefix, *argv, "--json"], capture_output=True,
-                               text=True, timeout=self.timeout)
+            p = subprocess.run([*self.prefix, *command(verb, positionals, options)],
+                               capture_output=True, text=True, timeout=self.timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return 4, {"ok": False, "error": "internal", "detail": str(exc)}
+            return 4, {"ok": False, "error": "internal", "detail": str(exc), "transport": True}
         return _parse(p.returncode, p.stdout)
 
 
 class InProcessTransport:
     """The same verbs through `cluster.cli.main` in this process, output captured"""
 
-    def call(self, *argv: str) -> tuple[int, dict[str, Any]]:
+    def call(self, verb: str, positionals: Sequence[str] = (),
+             options: Options = ()) -> tuple[int, dict[str, Any]]:
         from ..cli import main
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = main([*argv, "--json"])
+            code = main(command(verb, positionals, options))
         return _parse(code, buf.getvalue())
 
 

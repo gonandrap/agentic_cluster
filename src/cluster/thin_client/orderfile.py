@@ -66,22 +66,16 @@ class Order:
     def full_brief(self) -> str:
         return HEADERS[self.kind].format(order_id=self.order_id) + "\n\n" + self.brief
 
-    def push_argv(self, brief_path: Path) -> list[str]:
-        """`cluster push` arguments; the brief is passed as `@brief_path`"""
-        argv = ["push", "--order-id", self.order_id, "--project", self.project,
-                "--repo", self.repo, "--default-branch", self.default_branch,
-                "--title", self.title, "--brief", f"@{brief_path}",
-                "--kind", self.contract_kind]
-        if self.depends_on:
-            argv += ["--depends-on", ",".join(self.depends_on)]
-        for check in self.ci_checks:
-            argv += ["--ci-check", check]
-        for flag, value in (("--test-cmd", self.test_cmd), ("--ci-timeout", self.ci_timeout_min),
-                            ("--pr", self.pr), ("--bundle", self.bundle),
-                            ("--model", self.model), ("--effort", self.effort)):
-            if value is not None:
-                argv += [flag, str(value)]
-        return argv
+    def push_options(self, brief_path: Path) -> list[tuple[str, str | int | None]]:
+        """`cluster push` options (each sent as `--name=value`); the brief as `@brief_path`"""
+        return [("order-id", self.order_id), ("project", self.project), ("repo", self.repo),
+                ("default-branch", self.default_branch), ("title", self.title),
+                ("brief", f"@{brief_path}"), ("kind", self.contract_kind),
+                ("depends-on", ",".join(self.depends_on) or None),
+                *[("ci-check", check) for check in self.ci_checks],
+                ("test-cmd", self.test_cmd), ("ci-timeout", self.ci_timeout_min),
+                ("pr", self.pr), ("bundle", self.bundle), ("model", self.model),
+                ("effort", self.effort)]
 
 
 def _str(raw: dict[str, Any], key: str, required: bool = False) -> str | None:

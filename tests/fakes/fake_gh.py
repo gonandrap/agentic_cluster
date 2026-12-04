@@ -158,7 +158,8 @@ def _pick(obj: dict, fields: str, known: set[str]) -> dict:
 
 PR_FIELDS = {"number", "title", "body", "state", "url", "isDraft", "baseRefName",
              "headRefName", "headRefOid", "baseRefOid", "mergeable", "mergeStateStatus",
-             "mergeCommit", "statusCheckRollup", "reviews"}
+             "mergeCommit", "statusCheckRollup", "reviews",
+             "comments"}
 
 
 # -- the CLI

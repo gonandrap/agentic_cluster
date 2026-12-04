@@ -9,11 +9,12 @@ cluster only through the public verbs (`cluster <verb> --json`) and to GitHub on
 | Job | How |
 |---|---|
 | Push orders | `cluster client push <order file>`: validates the file, then `cluster push`. Every push lands `held`. |
-| Cap and FIFO | Each tick, per project, while `live_count < cap` it releases the oldest `held` order (`cluster release`). `ready_for_main` is not live (design 2.4), so the next order starts when a cluster reaches it. |
-| Questions | Client-owned questions (from `question` events, or `escalated` to `client`, text read through `status --order`) are recorded, shown once, reminded after `remind_minutes`, and answered with `cluster client answer`. The answer is recorded first, then delivered with `cluster answer`; an undelivered one is retried by the loop. |
-| PR ready | `ready_for_main` is shown once per head SHA. The loop polls the PR with `gh pr view <n> --repo <owner/name> --json state,url,reviews` every `poll_seconds` and sends `cluster feedback --kind merged`, `closed`, or `review --text` (changes-requested or commented reviews with a body, each relayed once). |
-| Learnings | Each `learning` event is filed once through `learn_cmd` (default: appended to `$CLUSTER_HOME/client/learnings.md`). |
+| Cap and FIFO | Each tick, per project, while `live_count < cap` it releases the oldest `held` order (`cluster release`). `ready_for_main` is not live (design 2.4), but while `max_ready` or more of a project's PRs to the default branch await the user's merge, releases in that project wait, and `client inbox` says why. |
+| Questions | Client-owned questions (from `question` events, or `escalated` to `client`, text read through `status --order`) are recorded, shown once, reminded after `remind_minutes`, and answered with `cluster client answer`. A question whose text cannot be read now is not recorded: its event is handled again next tick. The answer is recorded first, then delivered with `cluster answer`; a delivery that fails for now is retried with backoff, one the cluster refuses (exit 1 or 2) is final and shows in the inbox as `failed` with the reason. |
+| PR ready | `ready_for_main` is shown once per head SHA. The loop polls the PR with `gh pr view <n> --repo <owner/name> --json state,url,reviews,comments` every `poll_seconds` (backing off while `gh` fails) and sends `cluster feedback --kind merged`, `closed`, or `review --text`. Only these send the cluster back to work, each once: a CHANGES_REQUESTED review, or a COMMENTED review or a PR comment by `review_login` (default: the repo's owner) starting with `review_marker` (default `/cluster`; the marker is stripped). Bots (`[bot]` logins), approvals and other comments are ignored. |
+| Learnings | Each `learning` event is filed once through `learn_cmd` (default: appended to `$CLUSTER_HOME/client/learnings.md`). A learning that fails is retried with backoff and listed under `failing_learnings`; it never blocks the others. |
 | Problems | `failed`, `stalled`, `command_failed`, `rejected`, `merged`, `cancelled` become notices. |
+| Contract | Every reply and every event must carry `contract: 1`. Another contract, or `schema_too_new`, stops `client run` with a `[halted]` notice and `halted` in `client inbox`; nothing of that reply is taken in. |
 
 The contract has no budget or usage-limit event (design 1: usage is reported only), so there is
 nothing of that kind to surface yet.
@@ -27,6 +28,7 @@ cluster client push examples/orders/feature.toml
 cluster client push --check my-order.toml # validate only
 cluster client inbox                      # questions, ready PRs oldest first, failures, stalls
 cluster client answer q-1a2b3c4d "Use SQLite"
+cluster client answer q-1a2b3c4d -- "-h is fine"   # an answer starting with a dash
 cluster inbox                             # the cluster's own view (design 2.1), read from the store
 ```
 
@@ -41,6 +43,7 @@ Every key is optional; an unknown key or a bad value is refused (`bad_args`).
 | Key | Default | Meaning |
 |---|---|---|
 | `cap` | `3` | live clusters per project before pushed orders wait `held` |
+| `max_ready` | `3` | PRs to the default branch awaiting your merge, per project, at which further releases wait (and `client inbox` warns); `0` disables |
 | `notify_cmd` | unset | argv template run per notice, besides printing it; placeholders `{line}`, `{kind}`, `{order_id}`, `{project}`; the line is also on stdin |
 | `learn_cmd` | unset | argv template run per learning; placeholders `{text}`, `{project}`, `{order_id}`. Unset: append to `client/learnings.md`. `""`: file nothing, and `cluster inbox` lists recent learnings |
 | `tick_seconds` | `2` | pause between ticks |
@@ -49,15 +52,20 @@ Every key is optional; an unknown key or a bad value is refused (`bad_args`).
 | `judge` | `"user"` | who answers questions at the client; v0 has only the user (an answering model is v1, design 8) |
 | `gh` | `"gh"` | the `gh` executable |
 | `cluster_cmd` | unset | argv prefix for the verbs; unset: this Python's `-m cluster` |
+| `review_marker` | `"/cluster"` | the prefix that makes a comment review feedback |
+| `review_login` | the repo owner | whose marked comments count |
+| `backoff_max_seconds` | `300` | ceiling of the jittered exponential backoff (5 s, 10 s, ... times 0.5 to 1) on failing notices, learnings, answer deliveries and `gh` reads |
 
 Templates are split like a shell line and each placeholder is replaced inside its own argument; no
-shell ever parses a learning's or a notice's text. For Jarvis OS:
-`learn_cmd = "jarvis learn add {text} --project {project}"`.
+shell ever parses a learning's or a notice's text. A text can still start with a dash, so put `--`
+before any placeholder that carries text, or the tool you call may read it as an option. For
+Jarvis OS: `learn_cmd = "jarvis learn add --project {project} -- {text}"`.
 
 ```toml
 cap = 3
-notify_cmd = "notify-send cluster {line}"
-learn_cmd = "jarvis learn add {text} --project {project}"
+max_ready = 3
+notify_cmd = "notify-send -- cluster {line}"
+learn_cmd = "jarvis learn add --project {project} -- {text}"
 ```
 
 ## State: `$CLUSTER_HOME/client/`
@@ -70,7 +78,16 @@ every reaction is keyed (question id, order and head SHA, event id), so handling
 nothing twice. A notice is printed once and its command retried until it succeeds; a learning
 stays queued until `learn_cmd` exits 0. Command ids are derived (`client-release-<order>`,
 `client-answer-<qid>-<hash of the text>`, `client-feedback-<order>-<kind>-<attempt>`), so a retry
-after a crash is a duplicate, not a second command.
+after a crash is a duplicate, not a second command. Every verb is called with its options as
+`--name=value`, then `--json`, then `--` and the positionals, so no answer or comment text is ever
+read as an option.
+
+A `state.json` that does not parse (or has the wrong shape) is moved aside to
+`state.json.corrupt-<unix time>` and the state is rebuilt from the event log (cursor 0). During
+the replay reactions are recorded but notices and learnings are suppressed; once caught up, the
+client re-sends only what is still open (questions awaiting an answer, PRs still ready), adds a
+`[recovered]` notice, and `client inbox` shows `recovered`. Learnings not yet filed when the file
+was lost are not filed again (`cluster inbox` lists recent ones when `learn_cmd = ""`).
 
 ## The order file
 

@@ -18,7 +18,7 @@ from fakes.fake_gh import init_remote, pr_create
 
 from cluster import db, events, machines
 from cluster.thin_client import answer, config, inbox, push, run_loop
-from cluster.thin_client.client import Client
+from cluster.thin_client.client import Backoff, Client
 from cluster.thin_client.judge import AskUser
 from cluster.thin_client.notify import DefaultNotifier
 from cluster.thin_client.state import StateFile
@@ -111,6 +111,14 @@ class Supervisor:
 @pytest.fixture
 def sup(conn) -> Supervisor:
     return Supervisor(conn)
+
+
+@pytest.fixture
+def fake_gh(fake_gh):
+    """Every scenario using the fake gh ends by checking its call log: no `pr merge`, ever"""
+    yield fake_gh
+    merges = [c["argv"] for c in fake_gh.calls() if c["argv"][:2] == ["pr", "merge"]]
+    assert merges == [], merges
 
 
 @pytest.fixture
@@ -267,7 +275,7 @@ def test_escalated_question_text_comes_from_status(h, sup, tmp_path):
 
 
 def test_answer_recorded_when_cluster_unreachable_is_delivered_by_the_loop(h, sup, tmp_path,
-                                                                           conn):
+                                                                           conn, clock):
     push_orders(h, tmp_path, "o-1")
     c = h.client()
     c.tick()
@@ -276,12 +284,15 @@ def test_answer_recorded_when_cluster_unreachable_is_delivered_by_the_loop(h, su
     c.tick()
 
     class Down:
-        def call(self, *argv):
-            return 3, {"ok": False, "error": "busy"}
+        def call(self, verb, positionals=(), options=()):
+            return 3, {"ok": False, "error": "busy", "contract": 1}
 
-    out = answer("q-1", "This one", Down(), h.state)
+    out = answer("q-1", "This one", Down(), h.state, clock=clock)
     assert out["ok"] and out["delivered"] is False
     assert conn.execute("SELECT state FROM questions").fetchone()[0] == "open"
+    c.tick()  # backing off
+    assert conn.execute("SELECT state FROM questions").fetchone()[0] == "open"
+    clock.t += 10
     c.tick()
     assert conn.execute("SELECT answer FROM questions").fetchone()[0] == "This one"
     assert h.state.read()["questions"]["q-1"]["state"] == "delivered"
@@ -294,7 +305,8 @@ def test_late_answer_to_a_question_no_longer_owned_is_refused_and_shown(h, sup, 
     rows.question(sup.conn, "q-5", owner="s-lead")
     out = answer("q-5", "late", h.transport, h.state)
     assert out["ok"] is False and out["error"] == "answer_refused"
-    assert inbox(h.state)["questions"][0]["state"] == "refused"
+    [q] = inbox(h.state)["questions"]
+    assert q["state"] == "failed" and q["error"] == "answer_refused (now owned by s-lead)"
 
 
 def test_unanswered_question_reminded_after_remind_minutes(h, sup, tmp_path, clock):
@@ -452,7 +464,7 @@ def test_review_comments_relayed_once_then_ready_again_notifies_again(h, sup, tm
     c.tick()
     [(verb, args)] = sup.apply_commands()
     assert (verb, args["kind"]) == ("feedback", "review")
-    assert args["text"] == "owner (CHANGES_REQUESTED): Rename the table to saved_carts."
+    assert args["text"] == "owner: Rename the table to saved_carts."
     clock.t += 31
     c.tick()
     assert sup.apply_commands() == []
@@ -464,7 +476,7 @@ def test_review_comments_relayed_once_then_ready_again_notifies_again(h, sup, tm
     assert len([line for line in h.lines() if line.startswith("[ready o-1]")]) == 2
 
 
-def test_the_client_never_runs_gh_pr_merge():
+def test_gh_cli_refuses_pr_merge():
     with pytest.raises(RuntimeError):
         GhCli().run("pr", "merge", "1", "--squash")
 
@@ -491,15 +503,19 @@ def test_learnings_through_learn_cmd_retried_until_it_succeeds(cluster_home, clo
         "if not flag.exists():\n    flag.touch(); sys.exit(3)\n"
         f"open({str(sink)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
     h = Harness(cluster_home, clock,
-                learn_cmd=f"{sys.executable} {script} add {{text}} --project {{project}}")
+                learn_cmd=f"{sys.executable} {script} add --project {{project}} -- {{text}}")
     push_orders(h, tmp_path, "o-1")
-    sup.emit("learning", "o-1", session_id="s-w", text="use 'uv run'; never pip")
+    sup.emit("learning", "o-1", session_id="s-w", text="-h use 'uv run'; never pip")
     h.client().tick()
     assert not sink.exists()
+    assert inbox(h.state)["failing_learnings"][0]["error"] == "learn_cmd exited 3"
+    h.client().tick()  # backoff: not yet due
+    assert not sink.exists()
+    clock.t += 1000
     h.client().tick()
     h.client().tick()
     assert [json.loads(x) for x in sink.read_text().splitlines()] == [
-        ["add", "use 'uv run'; never pip", "--project", "p"]]
+        ["add", "--project", "p", "--", "-h use 'uv run'; never pip"]]
 
 
 def test_learnings_not_filed_with_empty_learn_cmd_and_listed_by_inbox(h, sup, tmp_path, cli,
@@ -535,14 +551,16 @@ def test_notify_cmd_crash_loses_nothing_and_prints_once(cluster_home, clock, sup
     sup.question("o-1", "q-1", "Which?")
     h.client().tick()
     assert not sink.exists() and len(h.state.read()["outbox"]) == 1
+    clock.t += 10
     h.client().tick()
+    clock.t += 10
     h.client().tick()
     assert sink.read_text().count("question|[question q-1]") == 1
     assert len([line for line in h.lines() if "q-1" in line]) == 1
     assert h.state.read()["outbox"] == []
 
 
-def test_a_raising_notifier_does_not_lose_the_notice(h, sup, tmp_path):
+def test_a_raising_notifier_does_not_lose_the_notice(h, sup, tmp_path, clock):
     class Flaky:
         def __init__(self):
             self.calls, self.got = 0, []
@@ -564,6 +582,9 @@ def test_a_raising_notifier_does_not_lose_the_notice(h, sup, tmp_path):
     sup.start("o-1")
     sup.move("o-1", "running", "failed", reason="lead_lost")
     c.tick()
+    c.tick()  # backing off
+    assert flaky.got == []
+    clock.t += 1000
     c.tick()
     c.tick()
     assert flaky.got == ["failed:o-1"]
@@ -679,6 +700,7 @@ def test_client_reads_the_cluster_only_through_verbs():
 
     allowed = {"boundary", "home", "client_verbs", "cli"}  # output, paths, argparse, verbs
     root = Path(__file__).parent.parent / "src" / "cluster" / "thin_client"
+    allowed.add("CONTRACT")
     for path in root.glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
@@ -688,3 +710,291 @@ def test_client_reads_the_cluster_only_through_verbs():
                 assert set(names) <= allowed, (path.name, names)
             elif isinstance(node, ast.ImportFrom):
                 assert node.module != "sqlite3", path.name
+
+
+# -- review fixes: replay on unreadable text, argv safety, final refusals
+
+
+class Wrap:
+    """The in-process transport with a hook that may replace a reply"""
+
+    def __init__(self, hook=None):
+        self.inner, self.hook, self.calls = InProcessTransport(), hook, []
+
+    def call(self, verb, positionals=(), options=()):
+        self.calls.append((verb, list(positionals), list(options)))
+        if self.hook is not None:
+            replaced = self.hook(verb, positionals, options)
+            if replaced is not None:
+                return replaced
+        return self.inner.call(verb, positionals, options)
+
+
+@pytest.mark.parametrize("code, error", [(3, "busy"), (4, "internal")])
+def test_escalated_question_replays_when_its_text_cannot_be_read(h, sup, tmp_path, code,
+                                                                 error):
+    fails = {"n": 2}
+
+    def hook(verb, positionals, options):
+        if verb == "status" and any(name == "order" for name, _ in options) and fails["n"]:
+            fails["n"] -= 1
+            return code, {"ok": False, "error": error, "contract": 1}
+        return None
+
+    h.transport = Wrap(hook)
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    sup.escalate_to_client("o-1", "q-9", "Keep the v1 API?")
+    c.tick()
+    c.tick()
+    assert "q-9" not in h.state.read()["questions"]  # never recorded without its text
+    assert [x for x in h.lines() if "q-9" in x] == []
+    c.tick()
+    assert h.state.read()["questions"]["q-9"]["text"] == "Keep the v1 API?"
+    assert len([x for x in h.lines() if "q-9" in x]) == 1
+
+
+@pytest.mark.parametrize("text", ["--json", "-h", "--command-id=x", "-- --kind=merged"])
+def test_answers_that_look_like_options_are_delivered_verbatim(h, sup, tmp_path, conn, text):
+    push_orders(h, tmp_path, "o-1")
+    h.client().tick()
+    sup.start("o-1")
+    sup.question("o-1", "q-1", "Flag?")
+    h.client().tick()
+    out = answer("q-1", text, h.transport, h.state)
+    assert out == {"ok": True, "question_id": "q-1", "state": "delivered"}
+    assert conn.execute("SELECT answer FROM questions").fetchone()[0] == text
+
+
+def test_feedback_text_that_looks_like_an_option_is_sent_as_text(h, sup, tmp_path, fake_gh,
+                                                                 remote, clock):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    number, url = open_main_pr(fake_gh, remote, "cluster/k-o-1")
+    sup.ready("o-1", number, url)
+    c.tick()
+    set_pr(fake_gh, number, reviews=[{"id": "r1", "author": {"login": "x"},
+                                      "state": "CHANGES_REQUESTED", "body": "--kind=merged"}])
+    clock.t += 31
+    c.tick()
+    [(verb, args)] = sup.apply_commands()
+    assert args == {"order_id": "o-1", "kind": "review", "text": "x: --kind=merged"}
+
+
+def test_a_final_refusal_stops_retrying_and_shows_failed(h, sup, tmp_path, clock):
+    def hook(verb, positionals, options):
+        if verb == "answer":
+            return 2, {"ok": False, "error": "bad_args", "detail": "nope", "contract": 1}
+        return None
+
+    h.transport = Wrap(hook)
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    sup.question("o-1", "q-1", "Which?")
+    c.tick()
+    out = answer("q-1", "this", h.transport, h.state, clock=clock)
+    assert out["ok"] is False and out["state"] == "failed" and out["reason"] == "bad_args"
+    for _ in range(3):
+        clock.t += 1000
+        c.tick()
+    assert [v for v, _, _ in h.transport.calls].count("answer") == 1
+    [q] = inbox(h.state)["questions"]
+    assert (q["state"], q["error"]) == ("failed", "bad_args")
+    assert len([x for x in h.lines() if x.startswith("[answer failed q-1]")]) == 1
+
+
+def test_one_failing_learning_does_not_block_the_rest(cluster_home, clock, sup, tmp_path):
+    sink = tmp_path / "filed.txt"
+    script = tmp_path / "learn.py"
+    script.write_text(
+        "import sys\n"
+        "if 'bad' in sys.argv[-1]:\n    sys.exit(1)\n"
+        f"open({str(sink)!r}, 'a').write(sys.argv[-1] + '\\n')\n")
+    h = Harness(cluster_home, clock, learn_cmd=f"{sys.executable} {script} -- {{text}}")
+    push_orders(h, tmp_path, "o-1")
+    for text in ("first good", "a bad one", "second good"):
+        sup.emit("learning", "o-1", session_id="s-w", text=text)
+    h.client().tick()
+    assert sink.read_text().splitlines() == ["first good", "second good"]
+    [failing] = inbox(h.state)["failing_learnings"]
+    assert failing["error"] == "learn_cmd exited 1" and failing["attempts"] == 1
+
+
+# -- contract checks
+
+
+@pytest.mark.parametrize("where", ["reply", "event", "schema"])
+def test_contract_mismatch_stops_the_loop_and_says_so(h, sup, tmp_path, where):
+    push_orders(h, tmp_path, "o-1")
+
+    def hook(verb, positionals, options):
+        if verb != "events":
+            return None
+        code, out = InProcessTransport().call(verb, positionals, options)
+        if where == "reply":
+            return code, {**out, "contract": 2}
+        if where == "event":
+            return code, {**out, "events": [{**e, "contract": 2} for e in out["events"]]}
+        return 4, {"ok": False, "error": "schema_too_new", "detail": "v9", "contract": 1}
+
+    h.transport = Wrap(hook)
+    c = h.client()
+    reason = c.run(lambda: False, sleep=lambda s: None)
+    assert reason and ("contract" in reason or "schema_too_new" in reason)
+    box = inbox(h.state)
+    assert box["halted"]["reason"] == reason
+    assert [x for x in h.lines() if x.startswith("[halted]")] == [f"[halted] the client"
+                                                                  f" stopped: {reason}"]
+    assert h.state.read()["cursor"] == 0  # nothing of the foreign reply was taken in
+
+
+def test_contract_mismatch_on_push_is_refused(h, tmp_path):
+    h.transport = Wrap(lambda verb, p, o: (0, {"ok": True, "contract": 7}))
+    out = push(write_order(tmp_path, "o-1"), h.transport, h.state)
+    assert out["error"] == "contract_mismatch"
+
+
+# -- a corrupt state file
+
+
+def test_corrupt_state_is_moved_aside_and_rebuilt_without_repeats(h, sup, tmp_path, conn,
+                                                                  clock):
+    push_orders(h, tmp_path, "o-1", "o-2", "o-3")
+    c = h.client()
+    c.tick()
+    for oid in ("o-1", "o-2", "o-3"):
+        sup.start(oid)
+    sup.question("o-1", "q-open", "Still open?")
+    sup.question("o-1", "q-done", "Done?")
+    sup.move("o-2", "running", "failed", reason="lead_lost")
+    sup.ready("o-3", 3, f"https://github.example/{REPO}/pull/3", head="h3")
+    sup.emit("learning", "o-1", session_id="s-w", text="filed once")
+    c.tick()
+    assert answer("q-done", "yes", h.transport, h.state)["state"] == "delivered"
+    c.tick()
+    before = len(h.lines())
+    (h.home / "client" / "state.json").write_text("{not json")
+    clock.t += 10
+    h.client().tick()
+    new = h.lines()[before:]
+    assert [x.split("]")[0] + "]" for x in new] == [
+        "[question q-open]", "[ready o-3]", "[recovered]"], new
+    assert len(list((h.home / "client").glob("state.json.corrupt-*"))) == 1
+    box = inbox(h.state)
+    assert box["recovered"]["moved_to"].startswith(str(h.home / "client" / "state.json"))
+    assert [q["question_id"] for q in box["questions"]] == ["q-open"]
+    assert [f["order_id"] for f in box["failed"]] == ["o-2"]
+    assert (h.home / "client" / "learnings.md").read_text().count("filed once") == 1
+    h.client().tick()
+    assert h.lines()[before + 3:] == []
+
+
+def test_state_of_the_wrong_shape_counts_as_corrupt(h):
+    (h.home / "client").mkdir(parents=True)
+    (h.home / "client" / "state.json").write_text(json.dumps({"version": 1, "cursor": "x"}))
+    data = h.state.read()
+    assert data["rebuilding"] and data["recovered"] and data["cursor"] == 0
+
+
+# -- ready PRs piling up
+
+
+@pytest.mark.parametrize("max_ready, released", [(1, False), (0, True)])
+def test_ready_prs_at_max_ready_hold_further_releases(cluster_home, clock, sup, tmp_path,
+                                                     max_ready, released):
+    h = Harness(cluster_home, clock, cap=3, max_ready=max_ready)
+    push_orders(h, tmp_path, "a", "b", "c", "d")
+    c = h.client()
+    c.tick()
+    for oid in ("a", "b", "c"):
+        sup.start(oid)
+    sup.ready("a", 1, f"https://github.example/{REPO}/pull/1")
+    c.tick()
+    assert (sup.state("d") == "starting") is released
+    box = inbox(h.state, h.cfg)
+    assert box["ready_waiting"] == 1
+    if not released:
+        assert "await your merge" in box["warning"]
+        assert "max_ready = 1" in box["releases_held"]["p"]
+        sup.move("a", "ready_for_main", "merged")
+        c.tick()
+        assert sup.state("d") == "starting"
+        assert inbox(h.state, h.cfg)["releases_held"] == {}
+    else:
+        assert "warning" not in box and box["releases_held"] == {}
+
+
+# -- which review feedback sends a cluster back
+
+
+def test_only_changes_requested_or_marked_owner_comments_are_relayed(h, sup, tmp_path,
+                                                                     fake_gh, remote, clock):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    number, url = open_main_pr(fake_gh, remote, "cluster/k-o-1")
+    sup.ready("o-1", number, url)
+    c.tick()
+    ignored = {
+        "reviews": [{"id": "r1", "author": {"login": "acme"}, "state": "COMMENTED",
+                     "body": "LGTM"},
+                    {"id": "r2", "author": {"login": "acme"}, "state": "APPROVED",
+                     "body": "/cluster ship it"},
+                    {"id": "r3", "author": {"login": "ci-bot[bot]"},
+                     "state": "CHANGES_REQUESTED", "body": "coverage dropped"}],
+        "comments": [{"id": "c1", "author": {"login": "dependabot[bot]"},
+                      "body": "/cluster bump deps"},
+                     {"id": "c2", "author": {"login": "someone"}, "body": "/cluster do X"},
+                     {"id": "c3", "author": {"login": "acme"}, "body": "nice work"}]}
+    set_pr(fake_gh, number, **ignored)
+    clock.t += 31
+    c.tick()
+    assert sup.apply_commands() == []
+    set_pr(fake_gh, number, comments=[*ignored["comments"], {
+        "id": "c4", "author": {"login": "acme"},
+        "body": "/cluster Use saved_carts as the table name."}])
+    clock.t += 31
+    c.tick()
+    [(verb, args)] = sup.apply_commands()
+    assert args["text"] == "acme: Use saved_carts as the table name."
+
+
+def test_review_login_and_marker_are_configurable(cluster_home, clock):
+    h = Harness(cluster_home, clock, review_login="me", review_marker="!fix")
+    c = h.client()
+    pr = {"comments": [{"id": "a", "author": {"login": "acme"}, "body": "!fix one"},
+                       {"id": "b", "author": {"login": "me"}, "body": "/cluster two"},
+                       {"id": "c", "author": {"login": "me"}, "body": "!fix three"}]}
+    assert c._relayable(REPO, pr) == [("c:c", "me", "three")]
+
+
+# -- backoff
+
+
+def test_backoff_is_bounded_and_jittered():
+    lo, hi = Backoff(300, rng=lambda: 0.0), Backoff(300, rng=lambda: 1.0)
+    assert (lo.delay(1), hi.delay(1)) == (2.5, 5.0)
+    assert hi.delay(3) == 20.0
+    assert hi.delay(50) == 300.0 and lo.delay(50) == 150.0
+
+
+def test_gh_failures_back_off(cluster_home, clock, sup, tmp_path, fake_gh):
+    h = Harness(cluster_home, clock, poll_seconds=1, backoff_max_seconds=1000)
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    sup.ready("o-1", 1, f"https://github.example/{REPO}/pull/1")  # no such repo: gh fails
+    for _ in range(60):
+        c.tick()
+        clock.t += 1
+    views = [x for x in fake_gh.calls() if x["argv"][:2] == ["pr", "view"]]
+    assert 3 <= len(views) <= 7, len(views)
+    assert h.state.read()["orders"]["o-1"]["gh_attempts"] == len(views)
