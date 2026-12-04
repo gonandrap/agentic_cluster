@@ -1,0 +1,147 @@
+"""The fake `gh` models the pull-request calls the merge queue makes"""
+
+import json
+import subprocess
+
+import pytest
+from fakes.fake_gh import EXIT_PENDING, init_remote
+
+REPO = "owner/project"
+
+
+def gh(*args, cwd=None, check=True):
+    p = subprocess.run(["gh", *args, "--repo", REPO] if args[0] == "pr" else ["gh", *args],
+                       cwd=cwd, capture_output=True, text=True)
+    if check:
+        assert p.returncode == 0, p.stderr
+    return p
+
+
+def git(*args, cwd):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], cwd=cwd,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def remote(tmp_path, fake_gh):
+    bare = init_remote(tmp_path / "remote.git", {"a.txt": "one\n"})
+    fake_gh.add_repo(REPO, bare)
+    clone = tmp_path / "clone"
+    git("clone", "-q", str(bare), str(clone), cwd=tmp_path)
+    git("push", "-q", "origin", "HEAD:cluster/k-1", cwd=clone)
+    return bare, clone
+
+
+def branch(clone, name, path, text, base="origin/cluster/k-1"):
+    git("checkout", "-q", "-B", name, base, cwd=clone)
+    (clone / path).write_text(text)
+    git("add", path, cwd=clone)
+    git("commit", "-qm", name, cwd=clone)
+    git("push", "-q", "origin", f"HEAD:{name}", cwd=clone)
+    return git("rev-parse", "HEAD", cwd=clone)
+
+
+def create(head, base="cluster/k-1"):
+    out = gh("pr", "create", "--base", base, "--head", head, "--title", head, "--body", "b")
+    return out.stdout.strip().rsplit("/", 1)[-1]
+
+
+def view(n, fields):
+    return json.loads(gh("pr", "view", n, "--json", fields).stdout)
+
+
+def test_create_and_view(remote, fake_gh):
+    sha = branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    pr = view(n, "number,state,baseRefName,headRefName,headRefOid,mergeable,url")
+    assert pr["state"] == "OPEN" and pr["headRefOid"] == sha
+    assert pr["baseRefName"] == "cluster/k-1" and pr["mergeable"] == "MERGEABLE"
+    dup = gh("pr", "create", "--base", "cluster/k-1", "--head", "work/k-1/t-1", "--title",
+             "x", "--body", "y", check=False)
+    assert dup.returncode == 1 and "already exists" in dup.stderr
+
+
+def test_checks_by_head_sha(remote, fake_gh):
+    sha = branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    assert gh("pr", "checks", n, check=False).returncode == 1  # none reported
+    fake_gh.set_checks(sha, {"ci": "PENDING"})
+    p = gh("pr", "checks", n, "--json", "name,state,bucket", check=False)
+    assert p.returncode == EXIT_PENDING
+    assert json.loads(p.stdout) == [{"name": "ci", "state": "PENDING", "bucket": "pending"}]
+    fake_gh.set_checks(sha, {"ci": "FAILURE"})
+    assert gh("pr", "checks", n, "--json", "bucket", check=False).returncode == 1
+    fake_gh.set_checks(sha, {"ci": "SUCCESS"})
+    assert json.loads(gh("pr", "checks", n, "--json", "bucket").stdout) == [{"bucket": "pass"}]
+
+
+def test_squash_merge_matches_the_head(remote, fake_gh):
+    bare, clone = remote
+    sha = branch(clone, "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    stale = gh("pr", "merge", n, "--squash", "--match-head-commit", "0" * 40, check=False)
+    assert stale.returncode == 1 and "Head branch was modified" in stale.stderr
+    gh("pr", "merge", n, "--squash", "--match-head-commit", sha)
+    pr = view(n, "state,mergeCommit")
+    assert pr["state"] == "MERGED"
+    git("fetch", "-q", cwd=clone)
+    assert git("rev-parse", "origin/cluster/k-1", cwd=clone) == pr["mergeCommit"]["oid"]
+    assert git("show", "origin/cluster/k-1:b.txt", cwd=clone) == "two"
+    assert git("rev-list", "--count", "origin/cluster/k-1", cwd=clone) == "2"  # squashed
+
+
+def test_conflict_blocks_merge_and_update_branch(remote, fake_gh):
+    _, clone = remote
+    first = branch(clone, "work/k-1/t-1", "a.txt", "left\n")
+    branch(clone, "work/k-1/t-2", "a.txt", "right\n")
+    n1, n2 = create("work/k-1/t-1"), create("work/k-1/t-2")
+    gh("pr", "merge", n1, "--squash", "--match-head-commit", first)
+    assert view(n2, "mergeable")["mergeable"] == "CONFLICTING"
+    up = gh("pr", "update-branch", n2, check=False)
+    assert up.returncode == 1 and "conflict" in up.stderr
+    p = gh("pr", "merge", n2, "--squash", check=False)
+    assert p.returncode == 1 and "not mergeable" in p.stderr
+
+
+def test_update_branch_moves_the_head(remote, fake_gh):
+    _, clone = remote
+    first = branch(clone, "work/k-1/t-1", "b.txt", "b\n")
+    branch(clone, "work/k-1/t-2", "c.txt", "c\n")
+    n1, n2 = create("work/k-1/t-1"), create("work/k-1/t-2")
+    before = view(n2, "headRefOid")["headRefOid"]
+    gh("pr", "merge", n1, "--squash", "--match-head-commit", first)
+    gh("pr", "update-branch", n2)
+    assert view(n2, "headRefOid")["headRefOid"] != before
+
+
+def test_edit_base(remote, fake_gh):
+    branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    gh("pr", "edit", n, "--base", "main")
+    assert view(n, "baseRefName") == {"baseRefName": "main"}
+    assert gh("pr", "edit", n, "--base", "nope", check=False).returncode == 1
+
+
+@pytest.mark.parametrize("status", [200, 403, 404])
+def test_api_ruleset_read(fake_gh, status):
+    path = f"repos/{REPO}/rulesets"
+    if status != 404:
+        fake_gh.set_api(path, status, [{"id": 1, "name": "main"}] if status == 200 else
+                        {"message": "Upgrade to GitHub Pro"})
+    p = gh("api", path, check=False)
+    assert p.returncode == (0 if status == 200 else 1)
+    if status == 200:
+        assert json.loads(p.stdout)[0]["name"] == "main"
+    else:
+        assert f"(HTTP {status})" in p.stderr
+
+
+def test_calls_are_recorded(fake_gh):
+    gh("api", "repos/x/y/rulesets", check=False)
+    assert fake_gh.calls()[-1]["argv"] == ["api", "repos/x/y/rulesets"]
+
+
+def test_only_squash_merges(remote, fake_gh):
+    branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    assert gh("pr", "merge", n, "--merge", check=False).returncode == 1
