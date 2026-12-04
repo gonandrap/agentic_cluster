@@ -153,6 +153,11 @@ def _update(path: Path, mutate: Mutation, done: Check, home: Path | None) -> boo
         for attempt in range(ATTEMPTS):
             raw = _bytes(path)
             try:
+                if raw is not None and not raw.strip():
+                    # An existing file with no content is a writer between truncate and write
+                    # (an in-place writer), not an empty config: writing `{}`-plus-ours over it
+                    # would drop every key that writer is about to put back
+                    raise _Unreadable(f"{path} is empty")
                 data = _parse(raw, path)
             except _Unreadable as exc:
                 last = str(exc)

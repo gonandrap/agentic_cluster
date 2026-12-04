@@ -644,10 +644,15 @@ class Composed:
         return path
 
 
-def hook_entries(cluster_bin: str = "cluster") -> dict[str, list[dict[str, Any]]]:
+def hook_entries(cluster_bin: str = "cluster", identity: Mapping[str, str] | None = None
+                 ) -> dict[str, list[dict[str, Any]]]:
     """The settings file's only hooks: `cluster hook` on each event. PreToolUse has no matcher,
-    so it sees every tool, Bash, file writes and `mcp__*` included (3.7)"""
+    so it sees every tool, Bash, file writes and `mcp__*` included (3.7). The session's
+    identity rides on the hook's own command line (`--home --session --role --branch`): a
+    `--bg` session's hooks inherit the daemon's environment, not the spawner's"""
     command = f"{_quote(cluster_bin)} hook"
+    for flag, value in (identity or {}).items():
+        command += f" --{flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command", "command": command}]}]
             for event in HOOK_EVENTS}
 
@@ -701,7 +706,9 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
         "effortLevel": effort,
         "env": {**env, "ENABLE_TOOL_SEARCH": "true" if m["tool_search"] else "false"},
         "disableAllHooks": False,
-        "hooks": hook_entries(ctx.cluster_bin),
+        "hooks": hook_entries(ctx.cluster_bin, {
+            "home": ctx.cluster_home, "session": ctx.session_id, "role": role,
+            "branch": ctx.branch}),
     }
     settings = deep_merge(deep_merge(m["settings"], spec["settings"]), cluster_part)
     # Replaced, not merged: nothing below the cluster may add to these

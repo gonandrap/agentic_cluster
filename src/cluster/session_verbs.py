@@ -75,7 +75,7 @@ def authenticate(conn: sqlite3.Connection, verb: str, argv: Sequence[str],
                  now: float | None = None) -> Caller:
     caller = identity.authenticate(conn, verb, argv, env, client_ok=client_ok, now=now)
     if not caller.is_client:
-        identity.require_role(conn, caller, verb, tuple(sorted(VERB_ROLES[verb])), now)
+        identity.require_role(conn, caller, verb, VERB_ROLES[verb], now)
     return caller
 
 

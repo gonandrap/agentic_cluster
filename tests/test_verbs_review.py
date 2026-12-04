@@ -122,13 +122,13 @@ def pre_tool_use(role, command, cluster_home, tmp_path):
 
 def test_the_table_covers_every_recorded_verb_and_guards_uses_it():
     assert guards.ROLE_VERBS is roleverbs.ROLE_VERBS
-    assert guards.RECORDED_VERBS is roleverbs.RECORDED_VERBS
-    assert set(CALLS) == set(roleverbs.RECORDED_VERBS)
+    assert guards.RECORDED_VERBS == frozenset(roleverbs.VERB_ROLES)
+    assert set(CALLS) == set(roleverbs.VERB_ROLES)
     for role in ("lead", "worker", "integrator"):
         assert {"send", "inbox", "wait", "question"} <= roleverbs.ROLE_VERBS[role]
 
 
-@pytest.mark.parametrize("verb", sorted(roleverbs.RECORDED_VERBS))
+@pytest.mark.parametrize("verb", sorted(roleverbs.VERB_ROLES))
 def test_every_verb_runs_for_every_allowed_role_through_the_real_hook(
         verb, ready, cli, cluster_home, tmp_path, monkeypatch):
     monkeypatch.setattr(delivery, "gh_pr_view", lambda repo, n: {"number": n, "state": "OPEN",
@@ -153,10 +153,10 @@ def test_every_verb_runs_for_every_allowed_role_through_the_real_hook(
         assert used == 0, (verb, role)
 
 
-@pytest.mark.parametrize("verb", sorted(roleverbs.RECORDED_VERBS))
+@pytest.mark.parametrize("verb", sorted(roleverbs.VERB_ROLES))
 def test_every_verb_is_refused_by_the_hook_for_every_other_role(verb, ready, cluster_home,
                                                                 tmp_path):
-    for role in sorted(set(SESSIONS) - roleverbs.VERB_ROLES[verb]):
+    for role in sorted(set(SESSIONS) - set(roleverbs.VERB_ROLES[verb])):
         args = args_for(verb, role) if role in CALLS[verb] or "*" in CALLS[verb] else \
             next(iter(CALLS[verb].values()))
         command = " ".join(["cluster", *(f"'{a}'" if " " in a else a for a in args)])

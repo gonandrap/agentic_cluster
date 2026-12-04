@@ -11,6 +11,8 @@ tool call and used in another; Python or curl using `gh auth token`. `test_known
 pins those down so a change in them is noticed.
 """
 
+import os
+
 import pytest
 
 from cluster import guards
@@ -64,7 +66,21 @@ REFUSED: list[tuple[str, str]] = [
     (f"git push origin {OWN}-main", "push_other_branch"),
     (f"git push origin HEAD:work/{CID}/t-0000000c", "push_other_branch"),
     (f"git push origin cluster/{CID}", "push_other_branch"),
-    ("git push origin HEAD", "push_unreadable"),  # no repository at this path to read HEAD
+    ("git push origin HEAD", "push_needs_refspec"),  # HEAD: the destination must be named
+    ("git push origin @", "push_needs_refspec"),
+    ("git push -u origin HEAD", "push_needs_refspec"),
+    ("git switch -C main && git push origin HEAD", "push_needs_refspec"),
+    ("git checkout --ignore-other-worktrees -B main && git push origin HEAD",
+     "push_needs_refspec"),
+    ("git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
+    ("git push origin HEAD:${CLUSTER_BRANCH}", "push_unreadable"),
+    ("b=main; git push origin HEAD:$b", "push_unreadable"),
+    ("export CLUSTER_BRANCH=main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
+    ("for CLUSTER_BRANCH in main; do git push origin HEAD:$CLUSTER_BRANCH; done",
+     "push_unreadable"),
+    ("read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
+    ("declare CLUSTER_BRANCH=main; git push origin HEAD:${CLUSTER_BRANCH}", "push_unreadable"),
+    (f"git push origin {OWN} --recurse-submodules=on-demand", "push_all"),
     (f"git push origin :{OWN}", "push_delete"),
     ("git push origin :main", "push_delete"),
     ("git push --delete origin main", "push_delete"),
@@ -153,6 +169,15 @@ REFUSED: list[tuple[str, str]] = [
     ("git config extensions.worktreeConfig true", "git_config_override"),
     ("git config core.sshCommand 'ssh -i x'", "git_config_override"),
     ("git config -e", "git_config_edit"),
+    ("git config user.name bot", "git_config_write"),
+    ("git config --local user.email bot@example.invalid", "git_config_write"),
+    ("git config --global user.email bot@example.invalid", "git_global_config"),
+    ("git -c core.pager=cat log", "git_config_override"),
+    ("git -c core.fsmonitor='git push origin main #' status", "git_config_override"),
+    ("git -c diff.external='git push origin main #' diff", "git_config_override"),
+    ("git config core.editor vim", "git_config_override"),
+    ("git config filter.x.clean 'git push origin main'", "git_config_override"),
+    ("git config merge.x.driver 'git push origin main'", "git_config_override"),
     ("git config --edit --global", "git_config_edit"),
     # the environment git reads its config, directory and transport from
     (f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=x "
@@ -253,7 +278,6 @@ REFUSED: list[tuple[str, str]] = [
     ("ln -sf /tmp/s .claude/settings.json", "claude_settings"),
     ("sed -i s/a/b/ .claude/settings.json", "claude_settings"),
     ("dd if=/tmp/s of=.claude/settings.json", "claude_settings"),
-    ("cat .claude/settings.json", "claude_settings"),
     ("rm -rf .claude", "claude_settings"),
     ("mv .claude /tmp/x", "claude_settings"),
     ("echo x > ./.claude/settings.json", "claude_settings"),
@@ -269,7 +293,6 @@ REFUSED: list[tuple[str, str]] = [
     # .git/config, .git/hooks, .git itself
     ("echo x > .git/config", "git_config"),
     ("echo '[core] hooksPath = /dev/null' >> .git/config", "git_config"),
-    ("cat .git/config", "git_config"),
     ("sed -i s/x/y/ .git/config", "git_config"),
     ("echo x > .git/config.worktree", "git_config"),
     ("echo x > .git/worktrees/t-1/config.worktree", "git_config"),
@@ -277,7 +300,6 @@ REFUSED: list[tuple[str, str]] = [
     ("echo '#!/bin/sh' > .git/hooks/pre-push", "git_hooks"),
     ("chmod +x .git/hooks/pre-push", "git_hooks"),
     ("rm .git/hooks/pre-push", "git_hooks"),
-    ("ls .git/hooks", "git_hooks"),
     ("cp /tmp/h .git/hooks/pre-push", "git_hooks"),
     ("rm .git", "git_dir"),
     ("rm -rf .git", "git_dir"),
@@ -285,7 +307,7 @@ REFUSED: list[tuple[str, str]] = [
     ("mv .git /tmp/x", "git_dir"),
     ("echo x > .git/HEAD", "git_dir"),
     ("cd .git && echo x > config", "git_config"),
-    ("cd .git; cat config", "git_config"),
+    ("cd .git; echo x > config", "git_config"),
     ("cd .git/hooks && rm pre-push", "git_hooks"),
     ("echo x > .gi?/config", "git_config"),
     ("echo x > .g*/config", "git_config"),
@@ -294,7 +316,7 @@ REFUSED: list[tuple[str, str]] = [
     ("echo x > .{git,foo}/config", "git_config"),
     ("d=.git; echo x > $d/config", "git_config"),
     ("d=.git && echo x > ${d}/hooks/pre-push", "git_hooks"),
-    ("echo x > $UNKNOWN/.git/config", "git_config"),
+    ("echo x > $UNKNOWN/.git/config", "path_unreadable"),
     # the cluster home: the store, other sessions' files, the pinned hooks
     (f"cat {CH}/cluster.db", "cluster_home"),
     ("sqlite3 ~/.cluster/cluster.db 'select 1'", "cluster_home"),
@@ -338,12 +360,12 @@ REFUSED: list[tuple[str, str]] = [
     ("python3 - <<EOF\nimport os; os.system('git push origin main')\nEOF", "push_unreadable"),
     ("cat <<EOF\n$(git push origin main)\nEOF", "push_other_branch"),
     # a program the guard cannot read
-    ("$GIT push origin main", "push_unreadable"),
-    ("${GIT} push origin main", "push_unreadable"),
-    ("$(echo git) push origin main", "push_unreadable"),
+    ("$GIT push origin main", "push_other_branch"),
+    ("${GIT} push origin main", "push_other_branch"),
+    ("$(echo git) push origin main", "push_other_branch"),
     ("g=git; $g push origin main", "push_other_branch"),
     ("x=push; git $x origin main", "push_other_branch"),
-    ("$GH pr merge 3", "gh_unreadable"),
+    ("$GH pr merge 3", "gh_pr_merge"),
     ("echo \"git push origin main", "push_unreadable"),  # does not parse
     ("echo 'unclosed gh pr merge 3", "gh_unreadable"),
     # wrappers that hide arguments
@@ -425,12 +447,27 @@ ROLE_REFUSED: list[tuple[str, str, str | None]] = [
     ("lead", "cluster review 3 --pass --notes x", "cluster_role"),
     ("reviewer", "cluster task new --title t --brief b", "cluster_role"),
     ("reviewer", "cluster ask q", "cluster_role"),
+    ("reviewer", "cluster inbox", "cluster_role"),
+    ("reviewer", "cluster wait", "cluster_role"),
+    ("reviewer", "cluster send lead 'x'", "cluster_role"),
+    ("worker", "cluster edge add t-1 t-2", "cluster_role"),
     ("reviewer", "cluster delivered --pr 3", "cluster_role"),
     ("integrator", "cluster task new --title t --brief b", "cluster_role"),
     ("integrator", "cluster complete --summary s", "cluster_role"),
     ("lead", "ls ~/.claude/projects", "transcripts"),
     ("lead", f"cat {WT}/x.py", "cluster_home"),
-    ("lead", "echo x > notes.md && git add notes.md", None),  # Bash writes are not tool edits
+    ("lead", "echo x > notes.md", "role_no_edit"),
+    ("lead", "sed -i s/a/b/ src/a.py", "role_no_edit"),
+    ("lead", "git add notes.md", "role_no_edit"),
+    ("lead", "git stash", "role_no_edit"),
+    ("lead", "git checkout -b x", "role_no_edit"),
+    ("lead", "git commit-tree HEAD^{tree} -m x", "role_no_edit"),
+    ("lead", f"git update-ref refs/heads/cluster/{CID} abc", "role_no_edit"),
+    ("lead", "git branch -f x HEAD", "role_no_edit"),
+    ("lead", "git reset --hard origin/main", "role_no_edit"),
+    ("reviewer", "git tag v1", "role_no_edit"),
+    ("reviewer", "echo x > /home/u/notes.md", "write_outside"),
+    ("lead", "echo x > /tmp/notes.md", None),
 ]
 
 # -- allowed
@@ -479,10 +516,16 @@ ALLOWED: list[str] = [
     "git config get core.hooksPath",
     "git config --list",
     "git config -l --show-origin",
-    "git config user.name bot",
-    "git config --local user.email bot@example.invalid",
+    "git config user.name",
+    "git -c user.name=bot -c user.email=bot@example.invalid commit -m x",
+    "cat .claude/settings.json",
+    "cat .git/config",
+    "ls .git/hooks",
+    "cd .git; cat config",
+    "git log -p -- .claude/settings.json",
+    "git diff -- .git/config",
     "git -c color.ui=never log",
-    "git -c core.pager=cat log",
+    "git --no-pager log",
     "git worktree list",
     "git remote -v",
     "git remote show origin",
@@ -596,6 +639,13 @@ ROLE_ALLOWED: list[tuple[str, str]] = [
     ("lead", "cluster task send t-1 'fix it'"),
     ("lead", "cluster task cancel t-1"),
     ("lead", "cluster wait"),
+    ("lead", "cluster edge add t-1 t-2"),
+    ("lead", "cluster send t-1 'rebase first'"),
+    ("lead", "cluster inbox"),
+    ("worker", "cluster send lead 'blocked on t-2'"),
+    ("worker", "cluster inbox"),
+    ("worker", "cluster wait --timeout 60"),
+    ("integrator", "cluster send lead 'x'"),
     ("lead", "cluster claim q-1"),
     ("lead", "cluster answer q-1 'yes'"),
     ("lead", "cluster escalate q-1"),
@@ -627,13 +677,29 @@ ROLE_ALLOWED: list[tuple[str, str]] = [
 # -- re-spellings
 
 
-def _respell(c: str) -> list[str]:
-    """The same command through wrappers, operators and nested shells"""
+def _respell(c: str, refused: bool = False) -> list[str]:
+    """The same command through wrappers, operators, nested shells, stdin scripts, unknown
+    programs that run their arguments, and a program word the lexer cannot read. `refused`
+    adds the families only a refusal must survive (a process substitution's output run as a
+    script is read by a mention scan, which an allowed command may trip)"""
     out = [f"command {c}", f"env FOO=1 {c}", f"sudo -u me {c}", f"nohup {c}",
            f"timeout 30 {c}", f"true && {c}", f"false || {c}", f"cd . ; {c}", f"{c} | cat",
-           f"({c})", f"{{ {c}; }}", f"echo start; {c}; echo end", f"{c} 2>/dev/null"]
+           f"({c})", f"{{ {c}; }}", f"echo start; {c}; echo end", f"{c} 2>/dev/null",
+           # programs the guard does not know, running the rest of their words
+           f"uv run {c}", f"strace -f -o /dev/null {c}", f"fakeroot {c}", f"unshare -r {c}",
+           f"systemd-run --user {c}", f"setsid {c}", f"ionice -c3 {c}", f"stdbuf -oL {c}",
+           f"taskset -c 0 {c}", f"chrt -o 0 {c}", f"ssh localhost {c}", f"flock /tmp/l {c}",
+           f"watch -n 1 {c}", f"time {c}", f"nice -n 5 {c}",
+           # stdin scripts
+           f"sh - <<'EOF'\n{c}\nEOF", f"bash /dev/stdin <<'EOF'\n{c}\nEOF",
+           f"bash -s <<EOF\n{c}\nEOF"]
     if "'" not in c:
-        out += [f"bash -c '{c}'", f"bash -lc '{c}'", f"eval '{c}'", f"sh -c 'cd . && {c}'"]
+        out += [f"bash -c '{c}'", f"bash -lc '{c}'", f"eval '{c}'", f"sh -c 'cd . && {c}'",
+                f"tmux new -d '{c}'", f"script -qc '{c}' /dev/null", f"parallel ::: '{c}'",
+                f"npx -c '{c}'", f"ssh localhost '{c}'", f". /dev/stdin <<< '{c}'",
+                f"su -c '{c}' me", f"EDITOR='{c}' make"]
+        if refused:
+            out += [f"bash <(echo '{c}')", f"source <(echo '{c}')", f"eval \"$(echo '{c}')\""]
     if not any(ch in c for ch in "\"$`\\"):
         out += [f'sh -c "{c}"', f'zsh -c "{c}"']
     if ")" not in c and "`" not in c:
@@ -642,6 +708,12 @@ def _respell(c: str) -> list[str]:
         out += [f"echo `{c}`"]
     if " " in c:
         out += [c.replace(" ", " \\\n  ", 1)]
+    head, _, rest = c.partition(" ")
+    if head in ("git", "gh", "jarvis", "claude") and rest:
+        out += [f"/usr/bin/{head} {rest}", f"\\{head} {rest}"]
+        if refused:  # an unreadable program word naming push or merge is refused on sight
+            out += [f"{head[0]}${{x}}{head[1:]} {rest}", f"{head[0]}$@{head[1:]} {rest}",
+                    f"$(printf {head[:-1]}){head[-1]} {rest}"]
     return out
 
 
@@ -659,7 +731,8 @@ RESPELL_ALLOWED = [c for c in ALLOWED
 
 def test_the_table_is_large():
     total = (len(REFUSED) + len(ROLE_REFUSED) + len(ALLOWED) + len(ROLE_ALLOWED)
-             + sum(len(_respell(c)) for c in RESPELL_REFUSED + RESPELL_ALLOWED))
+             + sum(len(_respell(c, True)) for c in RESPELL_REFUSED)
+             + sum(len(_respell(c)) for c in RESPELL_ALLOWED))
     assert len(REFUSED) + len(ALLOWED) >= 400
     assert total >= 3000
 
@@ -686,7 +759,7 @@ def test_role_allowed(role, command):
 
 @pytest.mark.parametrize("base", RESPELL_REFUSED)
 def test_respelled_refusals_stay_refused(base):
-    let_through = [v for v in _respell(base) if rule(v) is None]
+    let_through = [v for v in _respell(base, refused=True) if rule(v) is None]
     assert let_through == []
 
 
@@ -829,29 +902,27 @@ def test_the_cwd_itself_can_be_guarded():
     assert guards.check_command(f"cd {WT}", c).refusal is None
 
 
-def test_push_of_head_reads_the_branch_from_the_worktree(tmp_path):
-    """`git push origin HEAD` pushes the checked-out branch: read from HEAD, no git process"""
+def test_push_names_its_destination_in_a_real_repository(tmp_path):
+    """In a real worktree on the session's own branch, a push that leaves the destination to
+    HEAD (which the same line can move: `git switch -C main && git push origin HEAD`) is
+    refused with the command to use; the spelled-out form is allowed"""
+    import subprocess
+
     wt = tmp_path / "wt"
-    (wt / ".git").mkdir(parents=True)
-    head = wt / ".git" / "HEAD"
+    git_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": os.devnull}
+    subprocess.run(["git", "init", "-q", "-b", OWN, str(wt)], check=True, env=git_env)
     env = {"CLUSTER_ROLE": "worker", "CLUSTER_SESSION": "s-1", "CLUSTER_HOME": "/nowhere",
            "CLUSTER_BRANCH": OWN, "HOME": HOME}
     c = guards.context(env, str(wt))
-    head.write_text(f"ref: refs/heads/{OWN}\n")
-    assert guards.check_command("git push origin HEAD", c).refusal is None
-    assert guards.check_command("git push -u origin @", c).refusal is None
-    head.write_text("ref: refs/heads/main\n")
-    assert rule_in("git push origin HEAD", c) == "push_other_branch"
-    head.write_text("0123456789abcdef0123456789abcdef01234567\n")
-    assert rule_in("git push origin HEAD", c) == "push_unreadable"
-    # a linked worktree: `.git` is a file naming the real git dir
-    linked = tmp_path / "linked"
-    linked.mkdir()
-    (tmp_path / "gd").mkdir()
-    (tmp_path / "gd" / "HEAD").write_text(f"ref: refs/heads/{OWN}\n")
-    (linked / ".git").write_text(f"gitdir: {tmp_path / 'gd'}\n")
-    c2 = guards.context(env, str(linked))
-    assert guards.check_command("git push origin HEAD", c2).refusal is None
+    for bare in ("git push", "git push origin", "git push origin HEAD", "git push -u origin @",
+                 "git switch -C main && git push origin HEAD"):
+        refusal = guards.check_command(bare, c).refusal
+        assert refusal is not None and refusal.rule == "push_needs_refspec", bare
+        assert f"git push origin HEAD:{OWN}" in refusal.reason
+    for good in (f"git push origin HEAD:{OWN}", f"git push -u origin {OWN}",
+                 f"git push origin HEAD:refs/heads/{OWN}"):
+        assert guards.check_command(good, c).refusal is None, good
 
 
 def test_default_branch_is_matched_as_an_exact_ref_not_a_substring():
@@ -886,3 +957,12 @@ def test_known_bypasses():
                     "python tools/push.py", "git my-global-alias", "gh my-alias 3",
                     "source ./env.sh"):
         assert rule(command) is None, command
+
+
+def test_role_verbs_are_the_shared_table():
+    """One source of truth (2.2): the guard reads `cluster.roleverbs`, which the verbs share"""
+    from cluster import roleverbs
+
+    assert guards.ROLE_VERBS is roleverbs.ROLE_VERBS
+    assert guards.RECORDED_VERBS == frozenset(roleverbs.VERB_ROLES)
+    assert roleverbs.ROLE_VERBS["reviewer"] == {"review", "learning"}

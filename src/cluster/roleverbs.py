@@ -1,37 +1,28 @@
-"""Who may call which `cluster` verb from a session (design 2.2): the ONE table
+"""Who may call which session verb (design 2.2): the one table the hook's guard and the verbs
+themselves both read"""
 
-Imported by the hook (`guards`, which refuses a verb the role may not call and records the
-ones in `RECORDED_VERBS`) and by the verbs (`session_verbs`, which check the role again from
-the authenticated caller). Change it here only.
-"""
+SESSION_ROLES = ("lead", "worker", "integrator")
+ALL_ROLES = ("lead", "worker", "integrator", "reviewer")
 
-#: Verb -> the roles that may call it from a session. `status` is a read every role may run
-#: and needs no verb record.
-VERB_ROLES: dict[str, frozenset[str]] = {
-    "task": frozenset({"lead"}),
-    "edge": frozenset({"lead"}),
-    "complete": frozenset({"lead"}),
-    "claim": frozenset({"lead"}),
-    "answer": frozenset({"lead"}),
-    "escalate": frozenset({"lead"}),
-    "withdraw": frozenset({"lead"}),
-    "ask": frozenset({"lead", "worker", "integrator"}),
-    "send": frozenset({"lead", "worker", "integrator"}),
-    "inbox": frozenset({"lead", "worker", "integrator"}),
-    "question": frozenset({"lead", "worker", "integrator"}),
-    "wait": frozenset({"lead", "worker", "integrator"}),
-    "delivered": frozenset({"worker", "integrator"}),
-    "review": frozenset({"reviewer"}),
-    "learning": frozenset({"lead", "worker", "integrator", "reviewer"}),
-    "status": frozenset({"lead", "worker", "integrator", "reviewer"}),
+#: verb -> the roles that may call it (`task new|send|cancel` and `edge add|drop` are the lead's)
+VERB_ROLES: dict[str, tuple[str, ...]] = {
+    "task": ("lead",),
+    "edge": ("lead",),
+    "complete": ("lead",),
+    "claim": ("lead",),
+    "answer": ("lead",),
+    "escalate": ("lead",),
+    "withdraw": ("lead",),
+    "question": SESSION_ROLES,
+    "ask": SESSION_ROLES,
+    "send": SESSION_ROLES,
+    "inbox": SESSION_ROLES,
+    "wait": SESSION_ROLES,
+    "delivered": ("worker", "integrator"),
+    "review": ("reviewer",),
+    "learning": ALL_ROLES,
 }
 
-ROLES = ("lead", "worker", "reviewer", "integrator")
-
-#: Role -> the verbs it may call (the hook's view of the same table)
+#: role -> the verbs it may call
 ROLE_VERBS: dict[str, frozenset[str]] = {
-    role: frozenset(v for v, roles in VERB_ROLES.items() if role in roles) for role in ROLES
-}
-
-#: Verbs whose call PreToolUse records in `verb_calls` (the verb takes identity from it)
-RECORDED_VERBS = frozenset(v for v in VERB_ROLES if v != "status")
+    role: frozenset(v for v, roles in VERB_ROLES.items() if role in roles) for role in ALL_ROLES}

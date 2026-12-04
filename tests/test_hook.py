@@ -139,7 +139,7 @@ def test_locked_store_fails_closed_for_a_verb_record(env, wt, conn, monkeypatch)
     try:
         t0 = time.monotonic()
         code, _, err = run(env, payload(cwd=wt, command="cluster ask 'q'"))
-        assert code == 2 and "locked" in err
+        assert code == 2 and "Busy: busy" in err
         assert time.monotonic() - t0 < 3
         # a decision that needs no record does not wait on the lock
         assert run(env, payload(cwd=wt, command="git status"))[0] == 0
@@ -160,7 +160,7 @@ def test_locked_store_never_blocks_post_or_stop(env, wt, conn, monkeypatch):
     try:
         for event in ("PostToolUse", "Stop", "StopFailure"):
             code, out, err = run(env, payload(event, cwd=wt, command="ls"))
-            assert code == 0 and out == "" and "locked" in err
+            assert code == 0 and out == "" and "Busy: busy" in err
     finally:
         holder.rollback()
         holder.close()
@@ -288,7 +288,7 @@ def test_post_delivers_unaddressed_messages_to_the_lead(env, conn, cluster_home)
         conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
                      " VALUES ('o-1', NULL, 'client', 'prioritise the API task', 1)")
     out = run(lead_env, payload("PostToolUse", command="ls"))[1]
-    assert "[from client] prioritise the API task" in out
+    assert "[message 1 from client] prioritise the API task" in out
 
 
 def test_post_ignores_a_forked_copy(env, wt, conn):
@@ -312,6 +312,86 @@ def test_post_records_touched_paths_for_write_tools(env, wt, conn):
     assert [tuple(r) for r in got] == [(TID, "src/a.py", SID), (TID, "src/b.py", SID)]
 
 
+
+def test_delivery_is_marked_only_after_the_text_is_written(env, wt, conn):
+    """A write to stdout that fails leaves the messages pending: the next call delivers them,
+    each carrying its id so a repeat after a failed commit can be recognised"""
+    session_row(conn)
+    with db.write(conn):
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES ('o-1', ?, 's-lead', 'rebase first', 1)", (SID,))
+
+    class Broken(io.StringIO):
+        def write(self, s):
+            raise OSError("stdout closed")
+
+    code = hook.run([], json.dumps(payload("PostToolUse", cwd=wt, command="ls")), env,
+                    Broken(), io.StringIO(), ())
+    assert code == 0
+    assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is None
+    out = run(env, payload("PostToolUse", cwd=wt, command="ls"))[1]
+    mid = conn.execute("SELECT id FROM messages").fetchone()[0]
+    assert f"[message {mid} from s-lead] rebase first" in out
+    assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is not None
+
+
+def test_two_hook_processes_deliver_each_message_exactly_once(env, wt, conn):
+    """Two PostToolUse hooks of the same session racing (parallel tool calls): every message
+    reaches exactly one of them"""
+    session_row(conn)
+    with db.write(conn):
+        for k in range(40):
+            conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body,"
+                         " created_at) VALUES ('o-1', ?, 's-lead', ?, 1)", (SID, f"note-{k}"))
+    full_env = {**os.environ, **env}
+    seen: list[str] = []
+    for _ in range(5):
+        text = json.dumps(payload("PostToolUse", cwd=wt, command="ls"))
+        procs = [subprocess.Popen([sys.executable, "-m", "cluster", "hook"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, env=full_env)
+                 for _ in range(2)]
+        for p in procs:
+            assert p.stdin is not None
+            p.stdin.write(text)
+            p.stdin.close()
+        for p in procs:
+            out = p.stdout.read() if p.stdout else ""
+            assert p.wait(timeout=30) == 0
+            if out.strip():
+                body = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+                seen += [w for w in body.split() if w.startswith("note-")]
+        with db.write(conn):
+            for k in range(40, 48):
+                conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body,"
+                             " created_at) VALUES ('o-1', ?, 's-lead', ?, 1)",
+                             (SID, f"note-{k}-{_}"))
+    total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    pending = conn.execute("SELECT COUNT(*) FROM messages WHERE delivered_at IS NULL"
+                           ).fetchone()[0]
+    assert len(seen) == len(set(seen)) == total - pending
+    assert {f"note-{k}" for k in range(40)} <= set(seen)
+
+
+def test_the_hook_never_creates_the_store(env, wt, cluster_home):
+    """No store: a verb call is refused (its record cannot be written), the other events do
+    nothing, and the file is never created"""
+    db_file = cluster_home / "cluster.db"
+    code, _, err = run(env, payload(cwd=wt, command="cluster ask 'which?'"))
+    assert code == 2 and "store" in err
+    assert run(env, payload(cwd=wt, command="git push origin main"))[0] == 2
+    for event in ("PostToolUse", "Stop", "StopFailure"):
+        assert run(env, payload(event, cwd=wt, command="ls"))[0] == 0
+    assert not db_file.exists()
+
+
+def test_an_unknown_event_fails_closed_when_shaped_like_a_tool_call(env, wt):
+    code, _, err = run(env, payload("PreToolUseV2", cwd=wt, command="git push origin main"))
+    assert code == 2 and "unknown event" in err
+    code, _, err = run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Notification",
+                             "message": "x"})
+    assert code == 0 and "unknown event" in err
+
 def _git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
                    env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
@@ -334,6 +414,30 @@ def test_post_records_the_worktrees_changed_names_after_bash(env, wt, conn):
     assert paths == {"kept.py", "new dir/n.py", "renamed.py", "old.py"}
 
 
+
+def test_post_git_status_runs_no_repository_program(env, wt, conn, tmp_path):
+    """The worktree's own configuration names programs (`core.fsmonitor`, a hooks path with
+    `post-index-change`): the hook's `git status` runs none of them"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker = tmp_path / "ran"
+    prog = tmp_path / "prog.sh"
+    prog.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    prog.chmod(0o755)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "post-index-change").write_text(prog.read_text())
+    (hooks / "post-index-change").chmod(0o755)
+    _git("config", "core.fsmonitor", str(prog), cwd=wt)
+    _git("config", "core.hooksPath", str(hooks), cwd=wt)
+    (wt / "a.py").write_text("b\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists()
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"a.py"}
+
 def test_post_flags_a_changed_hooks_path_without_blocking(env, wt, conn, cluster_home):
     session_row(conn)
     git_dir = cluster_home / "clusters" / CID / "clone" / ".git"
@@ -355,60 +459,31 @@ def test_post_without_a_session_row_does_nothing(env, wt, conn):
 # -- Stop and StopFailure: turn end, usage from the transcript
 
 
-def _assistant(mid: str, inp: int, out: int, read: int, write: int, n_blocks: int = 1) -> str:
-    usage = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": read,
-             "cache_creation_input_tokens": write}
-    return "".join(json.dumps({"type": "assistant", "message": {
-        "id": mid, "role": "assistant", "content": [{"type": "text", "text": "x"}],
-        "usage": usage}}) + "\n" for _ in range(n_blocks))
-
-
-def test_stop_sums_usage_per_distinct_message_and_keeps_its_offset(env, wt, conn, tmp_path):
+def test_stop_ends_the_turn_and_writes_no_usage(env, wt, conn, tmp_path):
+    """Stop records the turn's end and the transcript's path; the usage columns and the
+    transcript offset belong to the sessions step's `record_usage`, their only writer"""
     session_row(conn)
     tx = tmp_path / "t.jsonl"
-    tx.write_text(json.dumps({"type": "user", "message": {"content": "go"}}) + "\n"
-                  + _assistant("m1", 3, 10, 1000, 200, n_blocks=3)
-                  + _assistant("m2", 2, 20, 1200, 50, n_blocks=2)
-                  + json.dumps({"type": "assistant", "isApiErrorMessage": True, "message": {
-                      "id": "m3", "usage": {"input_tokens": 99}}}) + "\n")
+    tx.write_text(json.dumps({"type": "assistant", "message": {
+        "id": "m1", "usage": {"input_tokens": 3, "output_tokens": 10}}}) + "\n")
     p = {"session_id": CLAUDE_SID, "hook_event_name": "Stop", "transcript_path": str(tx),
          "cwd": str(wt)}
     assert run(env, p) == (0, "", "")
     row = conn.execute("SELECT * FROM sessions").fetchone()
     assert row["state"] == "idle" and row["last_turn_at"] > 0
-    assert row["transcript_offset"] == tx.stat().st_size
     assert row["transcript_path"] == str(tx)
-    assert row["start_context"] == 1203 and row["last_wake_calls"] == 2
-    assert row["last_wake_reads"] == 1203
-    assert json.loads(row["usage"]) == {"input": 5, "output": 30, "cache_read": 2200,
-                                        "cache_write": 250, "api_calls": 2}
+    assert row["usage"] is None and row["transcript_offset"] == 0
+    assert row["start_context"] is None and row["last_wake_calls"] is None
     [ev] = events_of(conn, "session")
-    assert ev["state"] == "idle" and ev["api_calls"] == 2
-    assert ev["first_call_reads"] == 1203 and ev["last_call_reads"] == 1252
-    assert ev["usage"] == {"input": 5, "output": 30, "cache_read": 2200, "cache_write": 250}
-
-    # the next turn: only what came after the offset; a partial last line waits
-    with tx.open("a") as f:
-        f.write(_assistant("m4", 1, 5, 1300, 0, n_blocks=2) + '{"type": "assist')
-    with db.write(conn):
-        conn.execute("UPDATE sessions SET state = 'working'")
-    assert run(env, p)[0] == 0
-    row = conn.execute("SELECT * FROM sessions").fetchone()
-    assert row["start_context"] == 1203 and row["last_wake_calls"] == 1
-    assert row["last_wake_reads"] == 1301
-    assert json.loads(row["usage"])["api_calls"] == 3
-    assert row["transcript_offset"] == tx.stat().st_size - len('{"type": "assist')
+    assert ev["state"] == "idle" and "usage" not in ev and "api_calls" not in ev
 
 
-def test_stop_keeps_a_parked_session_parked_and_still_reports_usage(env, wt, conn, tmp_path):
+def test_stop_keeps_a_parked_session_parked(env, wt, conn, tmp_path):
     session_row(conn, state="parked")
-    tx = tmp_path / "t.jsonl"
-    tx.write_text(_assistant("m1", 1, 1, 100, 0))
     assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
-                     "transcript_path": str(tx)})[0] == 0
+                     "transcript_path": str(tmp_path / "t.jsonl")})[0] == 0
     assert conn.execute("SELECT state FROM sessions").fetchone()["state"] == "parked"
-    [ev] = events_of(conn, "session")
-    assert ev["state"] == "parked" and ev["api_calls"] == 1
+    assert events_of(conn, "session") == []
 
 
 def test_stop_failure_ends_the_turn_and_never_blocks(env, wt, conn, tmp_path):
@@ -461,6 +536,35 @@ def test_allow_path_imports_no_sqlite(env, wt):
                           capture_output=True, text=True, env={**os.environ, **env}, timeout=30)
     assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"rc": 0, "sqlite3": False}
 
+
+def test_identity_comes_from_the_hook_command_line_not_the_inherited_environment(env, wt):
+    """A `--bg` session's hooks run in the daemon's environment: the flags compose writes on
+    the hook command replace every inherited CLUSTER_* name"""
+    inherited = {**env, "CLUSTER_ROLE": "lead", "CLUSTER_BRANCH": "cluster/k-0000000a",
+                 "CLUSTER_SESSION": "s-daemon", "CLUSTER_EXTRA": "x"}
+    rest, got = hook.identity_env(
+        ["--home", env["CLUSTER_HOME"], "--session", SID, "--role", "worker",
+         "--branch", OWN, "PreToolUse"], inherited)
+    assert rest == ["PreToolUse"]
+    assert (got["CLUSTER_ROLE"], got["CLUSTER_SESSION"], got["CLUSTER_BRANCH"]) == (
+        "worker", SID, OWN)
+    assert "CLUSTER_EXTRA" not in got and got["HOME"] == env["HOME"]
+    assert hook.identity_env([], inherited)[1] == inherited  # no flags: the settings env
+    for bad in (["--role"], ["--role", "worker", "--role", "lead"]):
+        with pytest.raises(ValueError):
+            hook.identity_env(bad, inherited)
+    full = {**os.environ, **inherited}
+    text = json.dumps(payload(cwd=wt, command=f"git push origin HEAD:{OWN}"))
+    proc = subprocess.run([sys.executable, "-m", "cluster", "hook", "--home",
+                           env["CLUSTER_HOME"], "--session", SID, "--role", "worker",
+                           "--branch", OWN], input=text, capture_output=True, text=True,
+                          env=full, timeout=30)
+    assert proc.returncode == 0, proc.stderr  # a worker may push its branch; a lead may not
+    # without the flags the inherited lead identity decides (from the lead's own clone)
+    lead_text = json.dumps(payload(command=f"git push origin HEAD:{OWN}"))
+    proc = subprocess.run([sys.executable, "-m", "cluster", "hook"], input=lead_text,
+                          capture_output=True, text=True, env=full, timeout=30)
+    assert proc.returncode == 2 and "push_role" in proc.stderr
 
 def test_cli_routes_the_hook_verb(env, wt, monkeypatch, capsys):
     for k, v in env.items():
@@ -530,8 +634,6 @@ def test_end_to_end_through_the_fake_session(fake_claude: FakeClaude, tmp_path, 
 
     fake_claude.end_turn(name)
     row = conn.execute("SELECT * FROM sessions").fetchone()
-    assert row["state"] == "idle" and row["last_wake_calls"] > 0
-    calls = {line["message"]["id"] for line in fake_claude.transcript(name)
-             if line.get("type") == "assistant"}
-    assert json.loads(row["usage"])["api_calls"] == len(calls)
+    assert row["state"] == "idle" and row["last_turn_at"] > 0
+    assert row["usage"] is None  # record_usage's, not the hook's
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"src/x.py"}
