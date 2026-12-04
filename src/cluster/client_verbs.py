@@ -1,17 +1,15 @@
 """Argument parsing and output for the client verbs this step implements (design 2.1)
 
 Each verb prints one object, `{ok, ...}` or `{ok: false, error, ...}`, carrying `"contract": 1`;
-with `--json` on one line, otherwise indented.
+with `--json` on one line, otherwise indented. Exit codes: `boundary`.
 """
 
 import argparse
-import json
 import sqlite3
 from collections.abc import Callable
 from typing import Any, NoReturn
 
-from . import CONTRACT, client_commands, db, events, orders, status
-from .errors import VerbError
+from . import CONTRACT, boundary, client_commands, db, events, orders, status
 
 Handler = Callable[[sqlite3.Connection, argparse.Namespace], dict[str, Any]]
 
@@ -38,16 +36,28 @@ def _with_command_id(p: Parser) -> Parser:
     return p
 
 
-def _int(value: str) -> int:
-    try:
-        return int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+INT64_MAX = 2**63 - 1
+
+
+def _int(lo: int, hi: int) -> Callable[[str], int]:
+    """An integer argument in [lo, hi]; anything else is `bad_args`, never an overflow"""
+
+    def parse(value: str) -> int:
+        try:
+            n = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+        if not lo <= n <= hi:
+            raise argparse.ArgumentTypeError(f"{value} is outside {lo}..{hi}")
+        return n
+
+    return parse
 
 
 def _push(conn: sqlite3.Connection, a: argparse.Namespace) -> dict[str, Any]:
     args = orders.normalise(
-        order_id=a.order_id, project=a.project, repo=a.repo, title=a.title,
+        order_id=a.order_id, project=a.project, repo=a.repo,
+        default_branch=a.default_branch, title=a.title,
         brief=orders.read_brief(a.brief), kind=a.kind, pr=a.pr, depends_on=a.depends_on,
         model=a.model, effort=a.effort, ci_checks=a.ci_check, test_cmd=a.test_cmd,
         ci_timeout_min=a.ci_timeout, bundle=a.bundle)
@@ -59,16 +69,18 @@ def _push_parser() -> Parser:
     p.add_argument("--order-id", required=True, help="the client's id; push's idempotency key")
     p.add_argument("--project", required=True)
     p.add_argument("--repo", required=True, help="owner/name")
+    p.add_argument("--default-branch", required=True,
+                   help="the repository's default branch; no cluster branch may contain it")
     p.add_argument("--title", required=True)
     p.add_argument("--brief", required=True, help="text, or @file (read now, <= 64 KiB)")
     p.add_argument("--kind", default="work", choices=orders.KINDS)
-    p.add_argument("--pr", type=_int)
+    p.add_argument("--pr", type=_int(1, 2**31 - 1))
     p.add_argument("--depends-on", action="append", help="order_id[,order_id...]")
     p.add_argument("--model")
     p.add_argument("--effort")
     p.add_argument("--ci-check", action="append", help="a required check name; repeatable")
     p.add_argument("--test-cmd")
-    p.add_argument("--ci-timeout", type=_int, help="minutes, default 45")
+    p.add_argument("--ci-timeout", type=_int(1, 7 * 24 * 60), help="minutes, default 45")
     p.add_argument("--bundle", help="name@version")
     return p
 
@@ -121,12 +133,12 @@ def _status() -> tuple[Parser, Handler]:
 
 def _events() -> tuple[Parser, Handler]:
     p = _parser("events", "events after a cursor, in id order")
-    p.add_argument("--after", required=True, type=int, help="the last event id you handled")
-    p.add_argument("--limit", type=int, default=100, help=f"at most {events.MAX_LIMIT}")
+    p.add_argument("--after", required=True, type=_int(0, INT64_MAX),
+                   help="the last event id you handled")
+    p.add_argument("--limit", type=_int(1, events.MAX_LIMIT), default=100,
+                   help=f"at most {events.MAX_LIMIT}")
 
     def run(conn: sqlite3.Connection, a: argparse.Namespace) -> dict[str, Any]:
-        if a.after < 0 or a.limit < 1:
-            raise VerbError("bad_args", detail="--after >= 0 and --limit >= 1")
         return {"ok": True, "contract": CONTRACT, **events.read_after(conn, a.after, a.limit)}
 
     return p, run
@@ -146,36 +158,23 @@ VERBS: dict[str, Callable[[], tuple[Parser, Handler]]] = {
 }
 
 
-def emit(result: dict[str, Any], as_json: bool) -> None:
-    result = {**result, "contract": CONTRACT}
-    print(json.dumps(result, sort_keys=True) if as_json else json.dumps(result, indent=2,
-                                                                        sort_keys=True))
-
-
 def run(verb: str, argv: list[str]) -> int:
-    """Parse, run and print one client verb; exit 0 when ok, 1 when refused, 2 on bad args"""
+    """Parse, run and print one client verb; exit codes as `boundary`"""
     parser, handler = VERBS[verb]()
     as_json = "--json" in argv
     try:
         ns = parser.parse_args(argv)
     except ArgsError as exc:
-        emit({"ok": False, "error": "bad_args", "detail": str(exc)}, as_json)
-        return 2
+        boundary.emit({"ok": False, "error": "bad_args", "detail": str(exc)}, as_json)
+        return boundary.BAD_ARGS
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
-    try:
+
+    def body() -> dict[str, Any]:
         conn = db.connect()
         try:
-            result = handler(conn, ns)
+            return handler(conn, ns)
         finally:
             conn.close()
-    except VerbError as exc:
-        emit(exc.payload(), ns.json)
-        return 1
-    except sqlite3.OperationalError as exc:
-        if "locked" not in str(exc) and "busy" not in str(exc):
-            raise
-        emit({"ok": False, "error": "busy", "detail": str(exc)}, ns.json)
-        return 1
-    emit(result, ns.json)
-    return 0 if result.get("ok") else 1
+
+    return boundary.guarded(body, ns.json)

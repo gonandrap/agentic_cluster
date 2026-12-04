@@ -36,9 +36,9 @@ def claim(home: str, i: int, start: float) -> Any:
 
     def go() -> Any:
         with db.write(conn):
-            machines.move_question(conn, "q-1", "open", "claimed",
-                                   guards=(("owner", "=", "s-lead"),),
-                                   sets={"claimed_by": f"s-{i}", "deadline": time.time() + 300},
+            machines.move_question(conn, "q-1", "open", "claimed", owner="s-lead",
+                                   sets={"claimed_by": f"s-{i}", "claimed_at": time.time(),
+                                         "deadline": time.time() + 300},
                                    fields={"owner": "s-lead"})
         return {"ok": True, "claimed_by": f"s-{i}"}
 
@@ -52,26 +52,37 @@ def answer_or_escalate(home: str, i: int, start: float) -> Any:
     def go() -> Any:
         with db.write(conn):
             if i % 2:
-                machines.move_question(conn, "q-1", "open", "answered",
-                                       guards=(("owner", "=", "s-lead"),),
+                machines.move_question(conn, "q-1", "open", "answered", owner="s-lead",
                                        sets={"answer": f"a{i}", "answered_by": "s-lead"},
                                        fields={"by": "s-lead"})
                 return {"ok": True, "did": "answer"}
-            machines.move_question(conn, "q-1", "open", "open",
-                                   guards=(("owner", "=", "s-lead"), ("deadline", "<",
-                                                                      time.time())),
-                                   sets={"owner": "client", "level": 3, "deadline": None},
-                                   fields={"from_owner": "s-lead", "to_owner": "client",
-                                           "level": 3, "cause": "timeout"})
+            machines.move_question(conn, "q-1", "open", "open", owner="s-lead",
+                                   cause="timeout",
+                                   sets={"owner": "client", "level": 3, "deadline": None})
             return {"ok": True, "did": "escalate"}
+
+    return _guarded(go)
+
+
+def escalate(home: str, i: int, start: float) -> Any:
+    """Half the processes are the deadline tick, half an explicit `escalate`"""
+    conn = db.connect(Path(home) / "cluster.db")
+    _at(start)
+
+    def go() -> Any:
+        with db.write(conn):
+            machines.move_question(conn, "q-1", "open", "open", owner="s-lead",
+                                   cause="timeout" if i % 2 else "explicit",
+                                   sets={"owner": "client", "level": 3, "deadline": None})
+        return {"ok": True}
 
     return _guarded(go)
 
 
 def push_same(home: str, i: int, start: float) -> Any:
     conn = db.connect(Path(home) / "cluster.db")
-    args = orders.normalise(order_id="o-same", project="p", repo="a/b", title="t", brief="b",
-                            ci_checks=["ci"])
+    args = orders.normalise(order_id="o-same", project="p", repo="a/b", default_branch="main",
+                            title="t", brief="b", ci_checks=["ci"])
     _at(start)
     return _guarded(lambda: orders.push(conn, args))
 
@@ -89,8 +100,8 @@ def hammer(home: str, i: int, start: float, n: int) -> list[Any]:
     out = []
     for k in range(n):
         oid = f"o-{i}-{k}"
-        args = orders.normalise(order_id=oid, project=f"p{i % 3}", repo="a/b", title="t",
-                                brief="b", test_cmd="true")
+        args = orders.normalise(order_id=oid, project=f"p{i % 3}", repo="a/b",
+                                default_branch="main", title="t", brief="b", test_cmd="true")
         out.append(_guarded(lambda a=args: orders.push(conn, a)))
         out.append(_guarded(lambda o=oid: orders.release(conn, o, f"r-{o}")))
     return out

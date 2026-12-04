@@ -14,7 +14,7 @@ from . import CONTRACT, db
 TYPES = frozenset({
     "accepted", "rejected", "command_failed", "cluster_state", "task_state", "session",
     "question", "claimed", "escalated", "answered", "answer_refused", "question_withdrawn",
-    "edge", "edge_dropped", "pr_opened", "integrated", "needs_repair", "synced",
+    "edge", "edge_dropped", "pr_opened", "pr_state", "integrated", "needs_repair", "synced",
     "ready_for_main", "merged", "guard_refused", "learning", "stalled", "cleaned",
 })
 MAX_LIMIT = 1000

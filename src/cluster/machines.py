@@ -4,7 +4,9 @@ Every state change is a compare-and-set `UPDATE ... SET state=:to WHERE key=:id 
 state=:from` plus any owner or deadline guards, inside the caller's BEGIN IMMEDIATE
 transaction, with its event appended in that same transaction. A move the table does not list
 raises `IllegalTransition`; a compare-and-set that matches no row raises `StateChanged` with the
-current state. Nothing else in the package writes a `state` column.
+current state. A move that keeps the state (question escalation, `open -> open`) is a
+compare-and-set only through its owner, so it must be guarded on the current owner and change
+it. Nothing else in the package writes a `state` column.
 """
 
 import json
@@ -22,7 +24,7 @@ from .errors import IllegalTransition, StateChanged
 class Machine:
     name: str
     table: str
-    key: str
+    key: tuple[str, ...]
     moves: Mapping[str, frozenset[str]]
     stamps_updated_at: bool = False
 
@@ -47,35 +49,35 @@ def _table(**moves: Sequence[str]) -> dict[str, frozenset[str]]:
 
 
 #: Cluster (one per order; the order's state is the cluster's), design 2.4
-CLUSTER = Machine("cluster", "orders", "order_id", _table(
+CLUSTER = Machine("cluster", "orders", ("order_id",), _table(
     held=("starting", "cancelled"),
     starting=("running", "failed", "cancelled"),
     running=("paused", "finishing", "cancelled", "failed"),
     paused=("running", "cancelled"),
-    finishing=("ready_for_main", "running", "cancelled", "failed"),
+    finishing=("ready_for_main", "running", "merged", "cancelled", "failed"),
     ready_for_main=("merged", "finishing", "running", "cancelled"),
     merged=(), cancelled=(), failed=(),
 ), stamps_updated_at=True)
 
-#: Task, design 2.4
-TASK = Machine("task", "tasks", "task_id", _table(
+#: Task, design 2.4. `asking` returns to the state it was entered from (`asked_from`)
+TASK = Machine("task", "tasks", ("task_id",), _table(
     pending=("running", "failed", "cancelled"),
     running=("asking", "in_queue", "failed", "cancelled"),
-    asking=("running", "failed", "cancelled"),
+    asking=("running", "repair", "failed", "cancelled"),
     in_queue=("repair", "integrated", "failed", "cancelled"),
-    repair=("in_queue", "failed", "cancelled"),
+    repair=("in_queue", "asking", "failed", "cancelled"),
     integrated=(), failed=(), cancelled=(),
 ), stamps_updated_at=True)
 
 #: Question, design 2.4: `open -> open` is escalation to the owner's parent
-QUESTION = Machine("question", "questions", "question_id", _table(
+QUESTION = Machine("question", "questions", ("question_id",), _table(
     open=("claimed", "answered", "open", "withdrawn"),
     claimed=("answered", "open", "withdrawn"),
     answered=(), withdrawn=(),
 ))
 
-#: Session, design 2.4 names the states only; the moves are this step's choice
-SESSION = Machine("session", "sessions", "session_id", _table(
+#: Session, design 2.4
+SESSION = Machine("session", "sessions", ("session_id",), _table(
     spawning=("working", "idle", "parked", "ended", "lost"),
     working=("idle", "parked", "ended", "lost"),
     idle=("working", "ended", "lost"),
@@ -84,24 +86,32 @@ SESSION = Machine("session", "sessions", "session_id", _table(
 ))
 
 #: Command, design 3.1: the supervisor applies `pending` rows
-COMMAND = Machine("command", "commands", "command_id", _table(
+COMMAND = Machine("command", "commands", ("command_id",), _table(
     pending=("applied", "failed"),
     applied=(), failed=(),
 ))
 
 #: Edge: dropped when its target dies or the lead overrides it (design 3.9)
-EDGE = Machine("edge", "edges", "edge_id", _table(
+EDGE = Machine("edge", "edges", ("edge_id",), _table(
     active=("dropped",),
     dropped=(),
 ))
 
-MACHINES = (CLUSTER, TASK, QUESTION, SESSION, COMMAND, EDGE)
+#: Internal PR, a mirror of GitHub written only by the supervisor's polling (design 3.10)
+PR = Machine("pr", "prs", ("order_id", "number"), _table(
+    open=("merged", "closed"),
+    closed=("open",),
+    merged=(),
+), stamps_updated_at=True)
+
+MACHINES = (CLUSTER, TASK, QUESTION, SESSION, COMMAND, EDGE, PR)
 
 _IDENT = re.compile(r"^[a-z_]+$")
 _OPS = frozenset({"=", "!=", "<", "<=", ">", ">=", "IS", "IS NOT"})
 
 #: An extra compare-and-set condition: (column, operator, value)
 Guard = tuple[str, str, Any]
+Key = str | tuple[Any, ...]
 
 
 def _ident(name: str) -> str:
@@ -110,16 +120,31 @@ def _ident(name: str) -> str:
     return name
 
 
-def _cas(conn: sqlite3.Connection, m: Machine, key: str, frm: str, to: str,
+def _owner_guard(guards: Sequence[Guard]) -> Any:
+    for column, op, value in guards:
+        if column == "owner" and op == "=":
+            return value
+    return None
+
+
+def _cas(conn: sqlite3.Connection, m: Machine, key: Key, frm: str, to: str,
          guards: Sequence[Guard], sets: Mapping[str, Any], now: float) -> sqlite3.Row:
     """The compare-and-set every transition goes through; returns the row after the move"""
     m.check(frm, to)
+    if frm == to:
+        owner = _owner_guard(guards)
+        if owner is None or sets.get("owner") in (None, owner):
+            raise IllegalTransition(m.name, frm, to)
     db.require_write(conn)
+    keyvals = key if isinstance(key, tuple) else (key,)
+    if len(keyvals) != len(m.key):
+        raise ValueError(f"{m.name} is keyed by {m.key}")
     assignments: dict[str, Any] = {**sets, "state": to}
     if m.stamps_updated_at:
         assignments.setdefault("updated_at", now)
-    where = [f"{m.key} = ?", "state = ?"]
-    params: list[Any] = [*assignments.values(), key, frm]
+    by_key = " AND ".join(f"{k} = ?" for k in m.key)
+    where = [by_key, "state = ?"]
+    params: list[Any] = [*assignments.values(), *keyvals, frm]
     for column, op, value in guards:
         if op not in _OPS:
             raise ValueError(f"bad guard operator {op!r}")
@@ -128,9 +153,9 @@ def _cas(conn: sqlite3.Connection, m: Machine, key: str, frm: str, to: str,
     set_sql = ", ".join(f"{_ident(c)} = ?" for c in assignments)
     cur = conn.execute(f"UPDATE {m.table} SET {set_sql} WHERE {' AND '.join(where)}", params)
     if cur.rowcount != 1:
-        row = conn.execute(f"SELECT state FROM {m.table} WHERE {m.key} = ?", (key,)).fetchone()
+        row = conn.execute(f"SELECT state FROM {m.table} WHERE {by_key}", keyvals).fetchone()
         raise StateChanged(row["state"] if row else None)
-    return conn.execute(f"SELECT * FROM {m.table} WHERE {m.key} = ?", (key,)).fetchone()
+    return conn.execute(f"SELECT * FROM {m.table} WHERE {by_key}", keyvals).fetchone()
 
 
 def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
@@ -147,9 +172,17 @@ def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
 def move_task(conn: sqlite3.Connection, task_id: str, frm: str, to: str, *,
               reason: str | None = None, guards: Sequence[Guard] = (),
               sets: Mapping[str, Any] | None = None, now: float | None = None) -> sqlite3.Row:
-    """The task machine's transition; emits `task_state`"""
+    """The task machine's transition; emits `task_state`. Entering `asking` records where
+    from; leaving it is guarded to go back exactly there (`running` or `repair`)"""
     ts = db.now() if now is None else now
-    row = _cas(conn, TASK, task_id, frm, to, guards, {"reason": reason, **(sets or {})}, ts)
+    extra: dict[str, Any] = {"reason": reason, **(sets or {})}
+    all_guards = list(guards)
+    if to == "asking":
+        extra["asked_from"] = frm
+    elif frm == "asking" and to in ("running", "repair"):
+        all_guards.append(("asked_from", "=", to))
+        extra["asked_from"] = None
+    row = _cas(conn, TASK, task_id, frm, to, all_guards, extra, ts)
     events.append_for_order(conn, "task_state", row["order_id"], ts=ts, task_id=task_id,
                             reason=reason, pr=row["pr"], **{"from": frm, "to": to})
     return row
@@ -157,18 +190,36 @@ def move_task(conn: sqlite3.Connection, task_id: str, frm: str, to: str, *,
 
 _QUESTION_EVENT = {"claimed": "claimed", "answered": "answered", "open": "escalated",
                    "withdrawn": "question_withdrawn"}
+ESCALATION_CAUSES = ("timeout", "explicit")
 
 
 def move_question(conn: sqlite3.Connection, question_id: str, frm: str, to: str, *,
-                  guards: Sequence[Guard] = (), sets: Mapping[str, Any] | None = None,
+                  owner: str, cause: str | None = None, guards: Sequence[Guard] = (),
+                  sets: Mapping[str, Any] | None = None,
                   fields: Mapping[str, Any] | None = None,
                   now: float | None = None) -> sqlite3.Row:
-    """The question machine's transition; emits `claimed`, `answered`, `escalated` or
-    `question_withdrawn` with `question_id` plus the caller's `fields` (design 2.3)"""
+    """The question machine's transition, always guarded on the current `owner`.
+
+    Emits `claimed`, `answered`, `escalated` or `question_withdrawn` with `question_id` plus
+    the caller's `fields` (design 2.3). An escalation (`to == "open"`) needs a `cause`, must
+    set a new owner, and with `timeout` is also guarded on the deadline having passed `now`.
+    """
     ts = db.now() if now is None else now
-    row = _cas(conn, QUESTION, question_id, frm, to, guards, sets or {}, ts)
+    all_guards: list[Guard] = [("owner", "=", owner), *guards]
+    payload = dict(fields or {})
+    if to == "open":
+        if cause not in ESCALATION_CAUSES:
+            raise ValueError(f"an escalation needs a cause in {ESCALATION_CAUSES}")
+        if cause == "timeout":
+            all_guards += [("deadline", "IS NOT", None), ("deadline", "<=", ts)]
+        payload.setdefault("from_owner", owner)
+        payload["cause"] = cause
+    row = _cas(conn, QUESTION, question_id, frm, to, all_guards, sets or {}, ts)
+    if to == "open":
+        payload.setdefault("to_owner", row["owner"])
+        payload.setdefault("level", row["level"])
     events.append_for_order(conn, _QUESTION_EVENT[to], row["order_id"], ts=ts,
-                            question_id=question_id, **(fields or {}))
+                            question_id=question_id, **payload)
     return row
 
 
@@ -182,7 +233,7 @@ def move_session(conn: sqlite3.Connection, session_id: str, frm: str, to: str, *
     events.append_for_order(
         conn, "session", row["order_id"], ts=ts, session_id=session_id, role=row["role"],
         task_id=row["task_id"], parent_session_id=row["parent_session_id"], state=to,
-        transcript_path=row["transcript_path"], **(fields or {}))
+        model=row["model"], transcript_path=row["transcript_path"], **(fields or {}))
     return row
 
 
@@ -210,4 +261,15 @@ def move_edge(conn: sqlite3.Connection, edge_id: str, frm: str, to: str, *, reas
     row = _cas(conn, EDGE, edge_id, frm, to, (), {"reason": reason}, ts)
     events.append(conn, "edge_dropped", project=row["project"], ts=ts, edge_id=edge_id,
                   reason=reason)
+    return row
+
+
+def move_pr(conn: sqlite3.Connection, order_id: str, number: int, frm: str, to: str, *,
+            sets: Mapping[str, Any] | None = None, now: float | None = None) -> sqlite3.Row:
+    """The internal PR machine's transition (GitHub mirror, supervisor only); emits
+    `pr_state`"""
+    ts = db.now() if now is None else now
+    row = _cas(conn, PR, (order_id, number), frm, to, (), sets or {}, ts)
+    events.append_for_order(conn, "pr_state", order_id, ts=ts, task_id=row["task_id"],
+                            pr=number, **{"from": frm, "to": to})
     return row

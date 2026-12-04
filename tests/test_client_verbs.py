@@ -12,7 +12,7 @@ from cluster import db
 
 def push(cli, order_id="o-1", *extra, project="p", brief="do it"):
     return cli("push", "--order-id", order_id, "--project", project, "--repo", "acme/app",
-               "--title", f"title {order_id}", "--brief", brief, *extra)
+               "--default-branch", "main", "--title", f"title {order_id}", "--brief", brief, *extra)
 
 
 def ok_push(cli, order_id="o-1", *extra, **kw):
@@ -69,8 +69,8 @@ def test_push_hash_is_of_brief_content_not_path(cli, tmp_path):
 def test_push_canonicalises_list_order(cli):
     ok_push(cli, "o-1", "--ci-check", "lint")
     code, dup = cli("push", "--order-id", "o-1", "--project", "p", "--repo", "acme/app",
-                    "--title", "title o-1", "--brief", "do it", "--ci-check", "lint",
-                    "--ci-check", "ci")
+                    "--default-branch", "main", "--title", "title o-1", "--brief", "do it",
+                    "--ci-check", "lint", "--ci-check", "ci")
     assert code == 0 and dup["duplicate"]
 
 
@@ -78,7 +78,7 @@ def test_push_brief_file_limits(cli, tmp_path, conn):
     big = tmp_path / "big.md"
     big.write_bytes(b"x" * (64 * 1024 + 1))
     code, out = push(cli, "o-1", "--ci-check", "ci", brief=f"@{big}")
-    assert (code, out["error"]) == (1, "bad_args")
+    assert (code, out["error"]) == (2, "bad_args")
     bad = tmp_path / "bad.md"
     bad.write_bytes(b"\xff\xfe")
     assert push(cli, "o-1", "--ci-check", "ci", brief=f"@{bad}")[1]["error"] == "bad_args"
@@ -105,10 +105,13 @@ def test_push_without_ci_is_rejected_with_event(cli, conn):
     ("--pr", "4"),                              # work with --pr
     ("--pr", "0", "--kind", "review"),
     ("--ci-timeout", "0"),
+    ("--ci-timeout", "99999999999999999999999"),   # overflow is bad_args, not a crash
+    ("--pr", "99999999999999999999999", "--kind", "review"),
+    ("--default-branch", "cluster"),            # every cluster branch would contain it
 ])
 def test_push_bad_args(cli, extra):
     code, out = push(cli, "o-1", "--ci-check", "ci", *extra)
-    assert (code, out["error"]) == (1, "bad_args")
+    assert (code, out["error"]) == (2, "bad_args")
 
 
 def test_push_review_order(cli, conn):
@@ -124,23 +127,38 @@ def test_push_missing_required_flag_is_bad_args(cli):
     assert (code, out["ok"], out["error"]) == (2, False, "bad_args")
 
 
-def test_push_cycle_rejected(cli, conn):
+def test_push_rejection_is_stored_once(cli, conn):
+    assert push(cli, "o-1")[1]["error"] == "no_ci"
+    code, again = push(cli, "o-1")
+    assert (code, again["error"], again["duplicate"]) == (1, "no_ci", True)
+    assert [e["type"] for e in all_events(cli)] == ["rejected"]  # no second event
+    ok_push(cli, "o-1")                                  # corrected push, same order id
+    assert [e["type"] for e in all_events(cli)] == ["rejected", "accepted"]
+
+
+def test_push_dependencies(cli, conn):
     assert push(cli, "a", "--ci-check", "ci", "--depends-on", "a")[1]["error"] == "cycle"
-    ok_push(cli, "a", "--depends-on", "b")             # forward reference to b
-    ok_push(cli, "c", "--depends-on", "a")
-    code, out = push(cli, "b", "--ci-check", "ci", "--depends-on", "c")  # b -> c -> a -> b
-    assert (code, out["error"]) == (1, "cycle")
-    ok_push(cli, "b", "--depends-on", "x")
-    edges = conn.execute("SELECT from_id, to_id FROM edges ORDER BY from_id").fetchall()
-    assert [tuple(e) for e in edges] == [("a", "b"), ("b", "x"), ("c", "a")]
-    types = [e["type"] for e in all_events(cli)]
-    assert types.count("rejected") == 2 and types.count("edge") == 3
+    code, out = push(cli, "a", "--ci-check", "ci", "--depends-on", "nope")
+    assert (code, out["error"]) == (2, "bad_args") and "not a pushed order" in out["detail"]
+    ok_push(cli, "b")
+    ok_push(cli, "a", "--depends-on", "b")
+    edges = conn.execute("SELECT from_id, to_id, kind FROM edges").fetchall()
+    assert [tuple(e) for e in edges] == [("a", "b", "declared")]
+    for dead in ("cancelled", "failed"):
+        rows.order(conn, f"d-{dead}", dead)
+        code, out = push(cli, f"x-{dead}", "--ci-check", "ci", "--depends-on", f"d-{dead}")
+        assert out["error"] == "bad_args" and dead in out["detail"]
 
 
 def test_push_dependency_in_another_project(cli):
     ok_push(cli, "a", project="p1")
     code, out = push(cli, "b", "--ci-check", "ci", "--depends-on", "a", project="p2")
     assert out["error"] == "bad_args"
+
+
+def test_push_records_default_branch(cli, conn):
+    ok_push(cli, "o-1")
+    assert conn.execute("SELECT default_branch FROM orders").fetchone()[0] == "main"
 
 
 # release
@@ -156,6 +174,8 @@ def test_release_and_its_idempotency(cli, conn):
     assert (code, other["error"]) == (1, "command_id_reused")
     code, again = cli("release", "o-1", "--command-id", "c-2")
     assert (code, again["error"], again["state"]) == (1, "state_changed", "starting")
+    code, replay = cli("release", "o-1", "--command-id", "c-2")  # the refusal is replayed
+    assert (replay["error"], replay["duplicate"]) == ("state_changed", True)
     row = conn.execute("SELECT state, released_at FROM orders").fetchone()
     assert row["state"] == "starting" and row["released_at"] is not None
     states = [(e["from"], e["to"]) for e in all_events(cli) if e["type"] == "cluster_state"]
@@ -189,7 +209,8 @@ def test_mode_a_verbs_validate_then_record(cli, conn, verb, state, accepted):
         assert count == 1
     else:
         assert (code, out["error"], out["state"]) == (1, "invalid_state", state)
-        assert count == 0
+        cmd = conn.execute("SELECT state, mode FROM commands").fetchone()
+        assert count == 1 and tuple(cmd) == ("failed", "A")  # the refusal is stored
     # recording a command never changes the order: the supervisor applies it
     assert conn.execute("SELECT state FROM orders").fetchone()[0] == state
 
@@ -213,26 +234,50 @@ def test_sync_by_project(cli, conn):
     code, out = cli("sync", "--project", "p", "--command-id", "c-1")
     assert code == 0 and out["order_id"] is None
     assert json.loads(conn.execute("SELECT args FROM commands").fetchone()[0]) == {"project": "p"}
-    assert cli("sync", "--command-id", "c-2")[1]["error"] == "bad_args"
+    assert cli("sync", "--command-id", "c-2")[0] == 2
     rows.order(conn, "o-1", "running")
     assert cli("sync", "o-1", "--project", "p", "--command-id", "c-3")[1]["error"] == "bad_args"
 
 
-def test_feedback(cli, conn):
-    rows.order(conn, "o-1", "ready_for_main")
-    rows.order(conn, "o-2", "running")
+def test_pause_then_resume_straight_after(cli, conn):
+    rows.order(conn, "o-1", "running")
+    assert cli("pause", "o-1", "--command-id", "c-1")[0] == 0
+    assert cli("resume", "o-1", "--command-id", "c-2")[0] == 0     # projected: paused
+    assert cli("resume", "o-1", "--command-id", "c-3")[1]["error"] == "invalid_state"
+    assert cli("pause", "o-1", "--command-id", "c-4")[0] == 0      # projected: running
+    assert cli("cancel", "o-1", "--command-id", "c-5")[0] == 0
+    out = cli("pause", "o-1", "--command-id", "c-6")[1]
+    assert (out["error"], out["state"], out["projected"]) == (
+        "invalid_state", "running", "cancelled")
+
+
+@pytest.mark.parametrize("state", ["ready_for_main", "finishing"])
+def test_feedback(cli, conn, state):
+    rows.order(conn, "o-1", state, main_pr=9)
+    rows.order(conn, "o-2", "running", main_pr=9)
+    rows.order(conn, "o-3", "finishing")                       # no PR to main yet
     code, out = cli("feedback", "o-1", "--kind", "review", "--text", "rename x",
                     "--command-id", "c-1")
     assert code == 0 and out["verb"] == "feedback"
     args = json.loads(conn.execute("SELECT args FROM commands").fetchone()[0])
     assert args == {"order_id": "o-1", "kind": "review", "text": "rename x"}
-    assert cli("feedback", "o-1", "--kind", "merged", "--command-id", "c-2")[0] == 0
+    # review projects the cluster to running, where merged can no longer arrive
+    assert cli("feedback", "o-1", "--kind", "merged", "--command-id", "c-2")[1]["error"] == (
+        "invalid_state")
     assert cli("feedback", "o-1", "--kind", "review", "--command-id", "c-3")[1]["error"] == (
         "bad_args")
     assert cli("feedback", "o-2", "--kind", "closed", "--command-id", "c-4")[1]["error"] == (
         "invalid_state")
+    assert cli("feedback", "o-3", "--kind", "merged", "--command-id", "c-6")[1]["error"] == (
+        "invalid_state")
     assert cli("feedback", "o-1", "--kind", "nope", "--command-id", "c-5")[1]["error"] == (
         "bad_args")
+
+
+@pytest.mark.parametrize("kind", ["merged", "closed"])
+def test_feedback_merged_or_closed_during_resync(cli, conn, kind):
+    rows.order(conn, "o-1", "finishing", main_pr=9)
+    assert cli("feedback", "o-1", "--kind", kind, "--command-id", "c-1")[0] == 0
 
 
 # answer
@@ -258,9 +303,11 @@ def test_answer_on_someone_elses_question_is_refused(cli, conn):
     rows.question(conn, "q-1", owner="s-lead")
     code, out = cli("answer", "q-1", "x", "--command-id", "c-1")
     assert (code, out["error"], out["current_owner"]) == (1, "answer_refused", "s-lead")
-    [e] = all_events(cli)
+    code, again = cli("answer", "q-1", "x", "--command-id", "c-1")
+    assert (again["error"], again["duplicate"]) == ("answer_refused", True)
+    [e] = all_events(cli)                                       # one event for both tries
     assert (e["type"], e["by"], e["current_owner"]) == ("answer_refused", "client", "s-lead")
-    assert conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+    assert conn.execute("SELECT state FROM commands").fetchone()[0] == "failed"
     assert cli("answer", "q-9", "x", "--command-id", "c-2")[1]["error"] == "unknown_question"
 
 
@@ -314,14 +361,34 @@ def test_events_cursor_through_cli(cli):
     assert [e["order_id"] for e in page2["events"]] == ["o-3"]
     code, empty = cli("events", "--after", str(page2["next_after"]))
     assert empty["events"] == [] and empty["next_after"] == page2["next_after"]
-    assert cli("events")[1]["error"] == "bad_args"
-    assert cli("events", "--after", "-1")[1]["error"] == "bad_args"
+    for bad in ([], ["--after", "-1"], ["--after", "99999999999999999999999"],
+                ["--after", "0", "--limit", "0"], ["--after", "0", "--limit", "1001"]):
+        code, out = cli("events", *bad)
+        assert (code, out["error"]) == (2, "bad_args"), bad
+
+
+def test_too_new_schema_is_reported_not_crashed(cli, conn):
+    conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+    code, out = cli("status")
+    assert (code, out["ok"], out["error"]) == (4, False, "schema_too_new")
+
+
+def test_a_crash_is_internal_not_a_refusal(cli, monkeypatch, capsys):
+    from cluster import status
+
+    def boom(*_a, **_k):
+        raise KeyError("bug")
+
+    monkeypatch.setattr(status, "status", boom)
+    code, out = cli("status")
+    assert (code, out["error"], out["exception"]) == (4, "internal", "KeyError")
 
 
 def test_human_output_and_subprocess_entry(cluster_home):
     out = subprocess.run(
         [sys.executable, "-m", "cluster", "push", "--order-id", "o-1", "--project", "p",
-         "--repo", "a/b", "--title", "t", "--brief", "b", "--test-cmd", "true"],
+         "--repo", "a/b", "--default-branch", "trunk", "--title", "t", "--brief", "b",
+         "--test-cmd", "true"],
         capture_output=True, text=True, check=True).stdout
     assert json.loads(out)["state"] == "held"
     assert (cluster_home / "cluster.db").exists()

@@ -14,6 +14,8 @@ MAX_BRIEF_BYTES = 64 * 1024
 DEFAULT_CI_TIMEOUT_MIN = 45
 KINDS = ("work", "review")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
+DEAD = ("cancelled", "failed")
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class PushArgs:
     order_id: str
     project: str
     repo: str
+    default_branch: str
     title: str
     brief: str
     kind: str = "work"
@@ -64,13 +67,15 @@ def _split(values: list[str] | None) -> list[str]:
     return sorted(item for item in out if item)
 
 
-def normalise(*, order_id: str, project: str, repo: str, title: str, brief: str,
+def normalise(*, order_id: str, project: str, repo: str, default_branch: str, title: str,
+              brief: str,
               kind: str = "work", pr: int | None = None, depends_on: list[str] | None = None,
               model: str | None = None, effort: str | None = None,
               ci_checks: list[str] | None = None, test_cmd: str | None = None,
               ci_timeout_min: int | None = None, bundle: str | None = None) -> PushArgs:
     """Normalised push arguments; the brief is already resolved to its content"""
     return PushArgs(order_id=order_id.strip(), project=project.strip(), repo=repo.strip(),
+                    default_branch=default_branch.strip(),
                     title=title.strip(), brief=brief, kind=kind, pr=pr,
                     depends_on=_split(depends_on), model=model, effort=effort,
                     ci_checks=_split(ci_checks), test_cmd=test_cmd or None,
@@ -85,6 +90,8 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
             return "bad_args", f"{name} is empty"
     if not _REPO.match(a.repo):
         return "bad_args", "repo must be <owner/name>"
+    if not _BRANCH.match(a.default_branch) or a.default_branch in "cluster/k-":
+        return "bad_args", "default branch is not a usable branch name"
     if a.kind not in KINDS:
         return "bad_args", f"kind must be one of {', '.join(KINDS)}"
     if a.kind == "review" and a.pr is None:
@@ -119,11 +126,20 @@ def _would_cycle(conn: sqlite3.Connection, order_id: str, depends_on: list[str])
     return False
 
 
-def _store_rejection(conn: sqlite3.Connection, a: PushArgs, reason: str,
-                     detail: str) -> VerbError:
+def rejection_key(order_id: str) -> str:
+    """The `commands` row that stores a push's rejection, so an identical retry replays it"""
+    return f"push/{order_id}"
+
+
+def _store_rejection(conn: sqlite3.Connection, a: PushArgs, digest: str, reason: str,
+                     detail: str, ts: float) -> VerbError:
+    refusal = VerbError(reason, order_id=a.order_id, detail=detail)
     events.append(conn, "rejected", project=a.project or None, order_id=a.order_id or None,
-                  reason=reason)
-    return VerbError(reason, order_id=a.order_id, detail=detail)
+                  reason=reason, ts=ts)
+    idempotency.record_command(conn, command_id=rejection_key(a.order_id), verb="push",
+                               mode="S", args=asdict(a), digest=digest, order_id=a.order_id,
+                               state="failed", result=refusal.payload(), error=reason, now=ts)
+    return refusal
 
 
 def accepted(order_id: str, cluster_id: str) -> dict[str, Any]:
@@ -132,7 +148,12 @@ def accepted(order_id: str, cluster_id: str) -> dict[str, Any]:
 
 
 def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dict[str, Any]:
-    """Record an order `held`, or refuse it; a refusal is recorded as a `rejected` event"""
+    """Record an order `held`, or refuse it with a `rejected` event.
+
+    The key is the order id. An accepted order: same arguments replay it, others are
+    `order_id_reused`. A rejected push is stored too: the identical retry replays the
+    rejection without a new event; a corrected push under the same id is evaluated afresh.
+    """
     ts = db.now() if now is None else now
     digest = a.digest()
     refusal: VerbError | None = None
@@ -144,12 +165,22 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
             if existing["args_hash"] != digest:
                 raise VerbError("order_id_reused", order_id=a.order_id)
             return {**accepted(a.order_id, existing["cluster_id"]), "duplicate": True}
+        key = rejection_key(a.order_id)
+        prior = conn.execute("SELECT args_hash, result FROM commands WHERE command_id = ?",
+                             (key,)).fetchone()
+        if prior is not None and prior["args_hash"] == digest:
+            stored = json.loads(prior["result"])
+            raise VerbError(stored.pop("error"),
+                            **{k: v for k, v in stored.items() if k != "ok"}, duplicate=True)
+        if prior is not None:
+            conn.execute("DELETE FROM commands WHERE command_id = ?", (key,))
         problem = _invalid(a) or _against_store(conn, a)
         if problem is not None:
-            refusal = _store_rejection(conn, a, *problem)
+            refusal = _store_rejection(conn, a, digest, *problem, ts=ts)
         else:
-            cluster_id = ids.new_cluster_id(taken=lambda cid: conn.execute(
-                "SELECT 1 FROM orders WHERE cluster_id = ?", (cid,)).fetchone() is not None)
+            cluster_id = ids.new_cluster_id(
+                a.default_branch, taken=lambda cid: conn.execute(
+                    "SELECT 1 FROM orders WHERE cluster_id = ?", (cid,)).fetchone() is not None)
             _insert(conn, a, cluster_id, digest, ts)
     if refusal is not None:
         raise refusal
@@ -157,15 +188,16 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
 
 
 def _against_store(conn: sqlite3.Connection, a: PushArgs) -> tuple[str, str] | None:
+    """Dependencies must be pushed already, in this project, and not dead (design 2.1)"""
     for dep in a.depends_on:
-        row = conn.execute("SELECT project FROM orders WHERE order_id = ?", (dep,)).fetchone()
-        if row is not None and row["project"] != a.project:
+        row = conn.execute("SELECT project, state FROM orders WHERE order_id = ?",
+                           (dep,)).fetchone()
+        if row is None:
+            return "bad_args", f"dependency {dep} is not a pushed order"
+        if row["project"] != a.project:
             return "bad_args", f"dependency {dep} is in another project"
-    referrer = conn.execute(
-        "SELECT project FROM edges WHERE to_type = 'order' AND to_id = ? AND project != ?",
-        (a.order_id, a.project)).fetchone()
-    if referrer is not None:
-        return "bad_args", "an order in another project depends on this order id"
+        if row["state"] in DEAD:
+            return "bad_args", f"dependency {dep} is {row['state']}"
     if _would_cycle(conn, a.order_id, a.depends_on):
         return "cycle", "depends_on closes a cycle"
     return None
@@ -175,12 +207,12 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
             ts: float) -> None:
     conn.execute(
         "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, pr, title,"
-        " brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, state,"
-        " created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?)",
+        " brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle,"
+        " default_branch, state, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?)",
         (a.order_id, cluster_id, digest, a.project, a.repo, a.kind, a.pr, a.title, a.brief,
          json.dumps(a.depends_on), json.dumps(a.ci_checks), a.test_cmd, a.ci_timeout_min,
-         a.model, a.effort, a.bundle, ts, ts))
+         a.model, a.effort, a.bundle, a.default_branch, ts, ts))
     envelope = {"project": a.project, "order_id": a.order_id, "cluster_id": cluster_id, "ts": ts}
     events.append(conn, "accepted", state="held", **envelope)
     for dep in a.depends_on:
@@ -205,18 +237,13 @@ def release(conn: sqlite3.Connection, order_id: str, command_id: str,
             now: float | None = None) -> dict[str, Any]:
     """`held` to `starting` by compare-and-set; the supervisor sets it up (design 2.1)"""
     ts = db.now() if now is None else now
-    args = {"order_id": order_id}
-    digest = idempotency.command_hash("release", args)
-    with db.write(conn):
-        stored = idempotency.replay_command(conn, command_id, digest)
-        if stored is not None:
-            return stored
+
+    def apply() -> dict[str, Any]:
         order_row(conn, order_id)
         row = machines.move_order(conn, order_id, "held", "starting", reason="release",
                                   sets={"released_at": ts}, now=ts)
-        result = {"ok": True, "contract": CONTRACT, "command_id": command_id,
-                  "order_id": order_id, "cluster_id": row["cluster_id"], "state": "starting"}
-        idempotency.record_command(conn, command_id=command_id, verb="release", mode="S",
-                                   args=args, digest=digest, order_id=order_id, result=result,
-                                   now=ts)
-    return result
+        return {"ok": True, "contract": CONTRACT, "command_id": command_id,
+                "order_id": order_id, "cluster_id": row["cluster_id"], "state": "starting"}
+
+    return idempotency.run(conn, command_id=command_id, verb="release", mode="S",
+                           args={"order_id": order_id}, order_id=order_id, apply=apply, now=ts)

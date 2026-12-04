@@ -10,19 +10,24 @@ from cluster import db, events, home, schema
 SPEC_COLUMNS = {
     "meta": "key value",
     "orders": "order_id cluster_id args_hash project repo kind pr title brief depends_on"
-              " ci_checks test_cmd ci_timeout_min model effort bundle state reason lead_respawns"
-              " main_pr main_pr_head created_at released_at updated_at",
-    "tasks": "task_id order_id kind title brief state reason branch pr delivered_at created_at"
-             " updated_at",
+              " ci_checks test_cmd ci_timeout_min model effort bundle default_branch state"
+              " reason lead_respawns main_pr main_pr_head synced_main_sha created_at"
+              " released_at paused_at cleaned_at updated_at",
+    "tasks": "task_id order_id kind title brief state reason branch asked_from pr delivered_at"
+             " created_at updated_at",
     "edges": "edge_id project kind from_type from_id to_type to_id paths state reason created_at",
     "sessions": "session_id name claude_session_id short_id order_id task_id role"
                 " parent_session_id cwd settings_path transcript_path state start_context"
-                " last_wake_calls last_wake_reads usage last_turn_at created_at",
+                " last_wake_calls last_wake_reads usage last_turn_at bundle model effort"
+                " respawns last_hook_at transcript_offset events_after events_after_at"
+                " waiting_since stopped_at stalled_at created_at",
     "questions": "question_id order_id asker_session_id owner level text state deadline"
-                 " claimed_by answer answered_by created_at",
-    "messages": "id to_session_id body created_at delivered_at via",
+                 " claimed_by claimed_at answer answered_by answered_at answer_delivered_at"
+                 " created_at",
+    "messages": "id order_id to_session_id sender body created_at delivered_at via",
     "prs": "order_id number task_id base head_sha verified_sha ci_state ci_deadline"
-           " review_state reviewer_session_id state",
+           " review_state reviewer_session_id state url test_state review_notes merge_sha"
+           " queued_at created_at updated_at",
     "touched_paths": "task_id path session_id",
     "verb_calls": "tool_use_id claude_session_id session_id command created_at consumed_at",
     "commands": "command_id verb issuer order_id mode args args_hash state result error"

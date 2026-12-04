@@ -33,7 +33,8 @@ def test_concurrent_release_one_wins(conn, cluster_home):
     assert all(r["error"] == "state_changed" and r["state"] == "starting" for r in losers)
     assert conn.execute("SELECT COUNT(*) FROM events WHERE type = 'cluster_state'"
                         ).fetchone()[0] == 1
-    assert conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 1
+    states = Counter(r[0] for r in conn.execute("SELECT state FROM commands"))
+    assert states == {"applied": 1, "failed": N - 1}  # each refusal stored under its own id
 
 
 def test_concurrent_claim_no_double_claim(conn, cluster_home):
@@ -60,6 +61,19 @@ def test_answer_and_deadline_escalation_race(conn, cluster_home):
         assert (row["state"], row["owner"]) == ("open", "client")
     types = Counter(r[0] for r in conn.execute("SELECT type FROM events"))
     assert types["answered"] + types["escalated"] == 1
+
+
+def test_concurrent_escalations_one_wins(conn, cluster_home):
+    """A deadline tick racing explicit escalates of one question: one level up, once"""
+    rows.order(conn, "o-1", "running")
+    rows.question(conn, "q-1", owner="s-lead", deadline=time.time() - 1, level=2)
+    results = _no_crash(_race(race_workers.escalate, cluster_home))
+    assert sum(1 for r in results if r.get("ok")) == 1
+    assert all(r["error"] == "state_changed" for r in results if not r.get("ok"))
+    row = conn.execute("SELECT owner, level FROM questions").fetchone()
+    assert (row["owner"], row["level"]) == ("client", 3)
+    assert conn.execute("SELECT COUNT(*) FROM events WHERE type = 'escalated'"
+                        ).fetchone()[0] == 1
 
 
 def test_concurrent_push_same_order_id(conn, cluster_home):

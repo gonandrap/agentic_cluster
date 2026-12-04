@@ -1,0 +1,63 @@
+"""The CLI boundary: one printed object per verb and distinct exit codes (design 2)
+
+| Exit | Meaning | Printed |
+|---|---|---|
+| 0 | ok | `{ok: true, ...}` |
+| 1 | refused: the contract's own error (`state_changed`, `no_ci`, ...) | `{ok: false, error}` |
+| 2 | bad arguments (`bad_args`) | `{ok: false, error: "bad_args"}` |
+| 3 | busy: the store stayed locked past `busy_timeout` | `{ok: false, error: "busy"}` |
+| 4 | internal: a crash or an unusable store (`internal`, `schema_too_new`) | `{ok: false, error}` |
+
+A crash never looks like a refusal: every exception reaching the boundary prints `internal`
+(the traceback goes to stderr) and exits 4.
+"""
+
+import json
+import sqlite3
+import sys
+import traceback
+from collections.abc import Callable
+from typing import Any
+
+from . import CONTRACT
+from .errors import VerbError
+from .schema import SchemaTooNew
+
+OK, REFUSED, BAD_ARGS, BUSY, INTERNAL = 0, 1, 2, 3, 4
+
+
+def emit(result: dict[str, Any], as_json: bool) -> None:
+    result = {**result, "contract": CONTRACT}
+    print(json.dumps(result, sort_keys=True) if as_json
+          else json.dumps(result, indent=2, sort_keys=True))
+
+
+def code_for(result: dict[str, Any]) -> int:
+    if result.get("ok"):
+        return OK
+    return {"bad_args": BAD_ARGS, "busy": BUSY, "internal": INTERNAL,
+            "schema_too_new": INTERNAL}.get(str(result.get("error")), REFUSED)
+
+
+def guarded(fn: Callable[[], dict[str, Any]], as_json: bool) -> int:
+    """Run a verb body, print its one object, return its exit code; nothing escapes"""
+    try:
+        result = fn()
+    except VerbError as exc:
+        result = exc.payload()
+    except SchemaTooNew as exc:
+        result = {"ok": False, "error": "schema_too_new", "detail": str(exc)}
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc) or "busy" in str(exc):
+            result = {"ok": False, "error": "busy", "detail": str(exc)}
+        else:
+            result = _internal(exc)
+    except Exception as exc:  # noqa: BLE001 - the boundary: a crash is reported, not raised
+        result = _internal(exc)
+    emit(result, as_json)
+    return code_for(result)
+
+
+def _internal(exc: BaseException) -> dict[str, Any]:
+    traceback.print_exception(exc, file=sys.stderr)
+    return {"ok": False, "error": "internal", "exception": type(exc).__name__}

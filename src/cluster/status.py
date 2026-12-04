@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, machines
+from . import CONTRACT, db, machines
 from .errors import VerbError
 
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
@@ -82,7 +82,13 @@ def _project(conn: sqlite3.Connection, project: str, order_id: str | None) -> di
 def status(conn: sqlite3.Connection, project: str | None = None,
            order_id: str | None = None) -> dict[str, Any]:
     """Every project (or one), its live count, held queue, non-terminal clusters and edges;
-    `order_id` narrows to that one cluster, terminal or not"""
+    `order_id` narrows to that one cluster, terminal or not. One read snapshot."""
+    with db.read(conn):
+        return _status(conn, project, order_id)
+
+
+def _status(conn: sqlite3.Connection, project: str | None,
+            order_id: str | None) -> dict[str, Any]:
     if order_id is not None:
         row = conn.execute("SELECT project FROM orders WHERE order_id = ?",
                            (order_id,)).fetchone()

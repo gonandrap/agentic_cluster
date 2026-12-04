@@ -28,19 +28,37 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+#: Connections inside `write` (a read snapshot is a transaction too, but not a write)
+_writing: set[int] = set()
+
+
 @contextmanager
 def write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """One write transaction: BEGIN IMMEDIATE, commit on success, roll back on any exception"""
     conn.execute("BEGIN IMMEDIATE")
+    _writing.add(id(conn))
     try:
         yield conn
     except BaseException:
         conn.rollback()
         raise
-    conn.commit()
+    else:
+        conn.commit()
+    finally:
+        _writing.discard(id(conn))
+
+
+@contextmanager
+def read(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """One read snapshot: every query inside sees the same committed state (WAL)"""
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        conn.rollback()
 
 
 def require_write(conn: sqlite3.Connection) -> None:
     """State changes and events happen only inside `write`"""
-    if not conn.in_transaction:
+    if id(conn) not in _writing or not conn.in_transaction:
         raise RuntimeError("a state change or event must be written inside db.write()")
