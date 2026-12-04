@@ -47,7 +47,7 @@
     "reviewer": {
       "agent": "agents/reviewer.md",
       "model": "opus",
-      "effort": "high",
+      "effort": "medium",
       "deny_tools": [
         "Agent", "Edit", "Write", "NotebookEdit", "Monitor", "WebFetch", "WebSearch",
         "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree", "ListAgents",

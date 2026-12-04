@@ -60,30 +60,61 @@ FIRST_CLASS_SETTINGS = {
     "agent": "roles.<role>.agent",
     "model": "roles.<role>.model",
     "effortLevel": "roles.<role>.effort",
+    "autoMemoryEnabled": "the cluster (always false)",
 }
-#: Settings keys refused because they could disable or bypass the cluster's guards
-GUARD_SETTINGS = {
+#: Settings keys refused with a named reason; every other key off the pass-through
+#: allowlist is refused too, with a generic one
+REFUSED_SETTINGS = {
     "disableAllHooks": "would switch off `cluster hook`",
     "hooks": "the only hook is `cluster hook`, registered by the cluster",
     "apiKeyHelper": "runs a command outside the hook and swaps the session's credentials",
     "skipDangerousModePermissionPrompt": "only serves a bypass permission mode",
+    "otelHeadersHelper": "runs a command outside the hook",
+    "awsCredentialExport": "runs a command outside the hook",
+    "awsAuthRefresh": "runs a command outside the hook",
+    "gcpAuthRefresh": "runs a command outside the hook",
+    "statusLine": "runs a command outside the hook",
+    "fileSuggestion": "runs a command outside the hook",
+    "enableAllProjectMcpServers": "starts the repository's own MCP servers",
+    "enabledMcpjsonServers": "starts the repository's own MCP servers",
+    "cleanupPeriodDays": "deletes the user's transcripts",
 }
-#: Env names refused in any `settings.env`, with why
+#: The pass-through allowlist: `settings` may hold only these keys (3.6)
+PASS_THROUGH_KEYS = ("permissions", "env")
+PASS_THROUGH_PERMISSIONS = ("allow", "ask", "deny")
+#: `settings.env` may hold only these names
+PASS_THROUGH_ENV = ("LANG", "LC_ALL", "NO_COLOR", "TZ")
+#: `auto_mode` fields (CLI 2.1.337: `autoMode.{environment, allow, soft_deny, hard_deny,
+#: deny}`), each a list of strings
+AUTO_MODE_KEYS = ("allow", "deny", "environment", "hard_deny", "soft_deny")
+#: Env names refused with a named reason (all are off the allowlist anyway)
 REFUSED_ENV = {
     "PATH": "decides which `cluster`, `git` and `gh` the session and its hook run",
     "HOME": "moves user memory, git config and the Claude config the guards rely on",
     "BASH_ENV": "runs a file before every shell command, the hook's included",
     "ENV": "runs a file before every sh command, the hook's included",
-    "CLAUDE_CONFIG_DIR": "moves trust, jobs and transcripts away from the supervisor",
     "GITHUB_TOKEN": "a different GitHub identity for gh",
+    "ENABLE_TOOL_SEARCH": "the cluster writes it from `tool_search`",
 }
 REFUSED_ENV_PREFIXES = {
+    "CLAUDE_": "configures Claude Code itself (hooks, shell, memory, compaction)",
+    "ANTHROPIC_": "overrides models and credentials the manifest sets",
+    "NODE_": "changes how the Claude Code runtime loads",
     "CLUSTER_": "the cluster's own identity variables",
     "GH_": "gh's configuration and identity",
     "GIT_": "git's configuration, hooks and directories",
     "LD_": "loads code into every process, the hook's included",
     "PYTHON": "loads code into the Python running `cluster hook`",
 }
+#: Removed from the environment the supervisor spawns a session with (`*`: a prefix):
+#: names from the user's own shell that would switch off or reroute the hook, or override
+#: what the settings file sets
+SCRUB_ENV = (
+    "ANTHROPIC_DEFAULT_*", "ANTHROPIC_MODEL", "BASH_ENV", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_SAFE_MODE", "CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_CODE_SIMPLE",
+    "CLAUDE_ENV_FILE", "CLUSTER_*", "ENV", "GIT_CONFIG_*", "GIT_DIR", "LD_AUDIT",
+    "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP",
+)
 #: Agent-file frontmatter keys a role definition may carry; others could set a permission
 #: mode, register hooks or MCP servers, or fight the manifest's model and effort
 AGENT_KEYS = ("name", "description", "tools", "disallowedTools")
@@ -108,45 +139,81 @@ def _ident(v: Any) -> bool:
     return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", v) is not None
 
 
+def _str_list(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
 def _check_env(where: str, env: Any, errors: list[str]) -> None:
     if not isinstance(env, dict):
         errors.append(f"{where}: must be an object")
         return
-    for key, value in env.items():
+    for key in sorted(env):
+        prefix = next((p for p in REFUSED_ENV_PREFIXES if key.startswith(p)), None)
         if key in REFUSED_ENV:
             errors.append(f"{where}.{key}: refused: {REFUSED_ENV[key]}")
-        elif key == "ENABLE_TOOL_SEARCH":
-            errors.append(f"{where}.{key}: refused: the cluster writes it from `tool_search`")
-        else:
-            prefix = next((p for p in REFUSED_ENV_PREFIXES if key.startswith(p)), None)
-            if prefix is not None:
-                errors.append(f"{where}.{key}: refused: {prefix}* is "
-                              f"{REFUSED_ENV_PREFIXES[prefix]}")
-            elif not isinstance(value, str):
-                errors.append(f"{where}.{key}: must be a string")
+        elif prefix is not None:
+            errors.append(f"{where}.{key}: refused: {prefix}* "
+                          f"{REFUSED_ENV_PREFIXES[prefix]}")
+        elif key not in PASS_THROUGH_ENV:
+            errors.append(f"{where}.{key}: refused: not on the env allowlist "
+                          f"({', '.join(PASS_THROUGH_ENV)})")
+        elif not isinstance(env[key], str):
+            errors.append(f"{where}.{key}: must be a string")
 
 
 def check_settings(where: str, settings: Any) -> list[str]:
-    """Problems with a pass-through `settings` object (bundle or role overlay)"""
+    """Problems with a pass-through `settings` object (bundle, role overlay, or a project's
+    tracked `.claude/settings.json`). Allowlist only: `permissions.{allow, ask, deny}` and
+    `env` names on PASS_THROUGH_ENV; every other key is refused, by name"""
     if not isinstance(settings, dict):
         return [f"{where}: must be an object"]
     errors: list[str] = []
     for key in sorted(settings):
         value = settings[key]
-        if key in GUARD_SETTINGS:
-            errors.append(f"{where}.{key}: refused: {GUARD_SETTINGS[key]}")
+        if key in REFUSED_SETTINGS:
+            errors.append(f"{where}.{key}: refused: {REFUSED_SETTINGS[key]}")
         elif key in FIRST_CLASS_SETTINGS:
             errors.append(f"{where}.{key}: refused: the cluster writes it from "
                           f"`{FIRST_CLASS_SETTINGS[key]}`")
         elif key == "permissions":
             if not isinstance(value, dict):
                 errors.append(f"{where}.permissions: must be an object")
-            elif "defaultMode" in value:
-                errors.append(f"{where}.permissions.defaultMode: refused: the cluster writes it "
-                              "from `permission_mode`")
+                continue
+            for sub in sorted(value):
+                if sub == "defaultMode":
+                    errors.append(f"{where}.permissions.defaultMode: refused: the cluster "
+                                  "writes it from `permission_mode`")
+                elif sub not in PASS_THROUGH_PERMISSIONS:
+                    errors.append(f"{where}.permissions.{sub}: refused: not on the "
+                                  "pass-through allowlist (permissions.allow, ask, deny)")
+                elif not _str_list(value[sub]):
+                    errors.append(f"{where}.permissions.{sub}: must be a list of rules")
         elif key == "env":
             _check_env(f"{where}.env", value, errors)
+        else:
+            errors.append(f"{where}.{key}: refused: not on the pass-through allowlist "
+                          "(permissions.allow, permissions.ask, permissions.deny, env)")
     return errors
+
+
+def check_tracked_settings(path: Path | str) -> list[str]:
+    """The same check over a project's tracked `.claude/settings.json` (absent: no problem),
+    for the supervisor to run before it spawns in a tree"""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        return [f"{path.name}: unreadable or not JSON: {e}"]
+    return check_settings(path.name, data)
+
+
+def scrub_env(base: Mapping[str, str]) -> dict[str, str]:
+    """`base` without the SCRUB_ENV names"""
+    exact = {n for n in SCRUB_ENV if not n.endswith("*")}
+    prefixes = tuple(n[:-1] for n in SCRUB_ENV if n.endswith("*"))
+    return {k: v for k, v in base.items() if k not in exact and not k.startswith(prefixes)}
 
 
 def parse_agent(text: str) -> tuple[dict[str, str], str]:
@@ -270,8 +337,17 @@ def validate(manifest: Any, agents: Mapping[str, str | None] | None = None) -> l
                 "tool_search", "chrome"):
         if key in m and not isinstance(m[key], bool):
             errors.append(f"{key}: must be true or false")
-    if "auto_mode" in m and not isinstance(m["auto_mode"], dict):
-        errors.append("auto_mode: must be an object (may be {})")
+    if "auto_mode" in m:
+        auto = m["auto_mode"]
+        if not isinstance(auto, dict):
+            errors.append("auto_mode: must be an object (may be {})")
+        else:
+            for key in sorted(auto):
+                if key not in AUTO_MODE_KEYS:
+                    errors.append(f"auto_mode.{key}: refused: not an autoMode field "
+                                  f"({', '.join(AUTO_MODE_KEYS)})")
+                elif not _str_list(auto[key]):
+                    errors.append(f"auto_mode.{key}: must be a list of strings")
     if "user_memory" in m and m["user_memory"] not in USER_MEMORY:
         errors.append("user_memory: must be exclude or include")
     if "plugins" in m:
@@ -512,6 +588,12 @@ class Composed:
     flags: list[str]
     env: dict[str, str]
     settings_path: str
+    #: Names (`*`: prefix) to remove from the spawning environment before adding `env`
+    unset: tuple[str, ...] = SCRUB_ENV
+
+    def process_env(self, base: Mapping[str, str]) -> dict[str, str]:
+        """The environment to spawn the session with, from the supervisor's own"""
+        return {**scrub_env(base), **self.env}
 
     @property
     def settings_text(self) -> str:
@@ -576,6 +658,8 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
         "disableClaudeAiConnectors": not m["connectors"],
         "disableBundledSkills": not m["bundled_skills"],
         "includeGitInstructions": m["git_instructions"],
+        # auto-memory writes under ~/.claude/projects, which the hook keeps sessions out of
+        "autoMemoryEnabled": False,
         "enabledPlugins": m["plugins"],
         "agent": agent,
         "model": model,

@@ -2,6 +2,7 @@
   "agent": "cluster-reviewer",
   "autoCompactWindow": 200000,
   "autoContinueAtUsageLimit": true,
+  "autoMemoryEnabled": false,
   "autoMode": {},
   "claudeMdExcludes": [
     "/home/u/.claude/CLAUDE.md",
@@ -24,7 +25,7 @@
   "disableAllHooks": false,
   "disableBundledSkills": true,
   "disableClaudeAiConnectors": true,
-  "effortLevel": "high",
+  "effortLevel": "medium",
   "enabledPlugins": {},
   "env": {
     "CLUSTER_BRANCH": "cluster/k-0000000a",

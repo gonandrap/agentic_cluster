@@ -23,5 +23,24 @@
     "--autocompact",
     "200000",
     "--no-chrome"
+  ],
+  "unset": [
+    "ANTHROPIC_DEFAULT_*",
+    "ANTHROPIC_MODEL",
+    "BASH_ENV",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_SAFE_MODE",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_SIMPLE",
+    "CLAUDE_ENV_FILE",
+    "CLUSTER_*",
+    "ENV",
+    "GIT_CONFIG_*",
+    "GIT_DIR",
+    "LD_AUDIT",
+    "LD_PRELOAD",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP"
   ]
 }

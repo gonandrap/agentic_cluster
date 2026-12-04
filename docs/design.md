@@ -335,7 +335,7 @@ the cluster into the settings file (and flags):
 | `permission_mode` | enum | `permissions.defaultMode`, `--permission-mode` |
 | `autocompact_window` | int ≥ 100000 | `autoCompactWindow`, `--autocompact` |
 | `auto_continue` | bool | `autoContinueAtUsageLimit` |
-| `auto_mode` | object, may be `{}` | `autoMode` |
+| `auto_mode` | object of string lists (above), may be `{}` | `autoMode` |
 | `user_memory` | `exclude` \| `include` | `claudeMdExcludes` |
 | `connectors`, `bundled_skills`, `git_instructions` | bool, all `false` | `disableClaudeAiConnectors`, `disableBundledSkills`, `includeGitInstructions` |
 | `plugins` | map id to bool, `{}` = all off | `enabledPlugins` |
@@ -351,13 +351,24 @@ Each `roles.<role>` holds `agent` (path to `agents/<role>.md`), `model`, `effort
 setting and flag: `agent`, `model`, `effortLevel`), `deny_tools` (into `permissions.deny`) and
 `settings` (overlay). `integrator` may be `{"inherit": "worker"}`.
 
-**Refused** in any `settings`: every key a first-class key writes, plus `disableAllHooks, hooks,
-apiKeyHelper`; in any `env`: `PATH, HOME`, and keys starting `CLUSTER_`, `GH_`, `GIT_`.
+**Pass-through is an allowlist.** Any `settings` (the bundle's, a role's) may hold only
+`permissions.allow`, `permissions.ask`, `permissions.deny` and `env`; `env` only the names `LANG,
+LC_ALL, NO_COLOR, TZ`. Every other key is refused by name, among them every key a first-class key
+writes, `autoMemoryEnabled`, `disableAllHooks, hooks, apiKeyHelper`, command-running keys
+(`statusLine`, `otelHeadersHelper`, `awsAuthRefresh`, ...), MCP enabling keys and
+`cleanupPeriodDays`, and in `env` `PATH, HOME` and names starting `CLAUDE_`, `ANTHROPIC_`, `NODE_`,
+`CLUSTER_`, `GH_`, `GIT_`. `auto_mode` holds only `environment, allow, soft_deny, hard_deny, deny`
+(string lists). The supervisor runs the same check (`harness.check_tracked_settings`) over a
+tree's tracked `.claude/settings.json`.
 
 **Per-session settings file**, by deep merge (objects merge, lists concatenate without duplicates,
 scalars replace), later wins: bundle `settings`; `roles.<role>.settings`; the cluster's part:
 first-class keys, `deny_tools`, `env` (`CLUSTER_HOME, CLUSTER_SESSION, CLUSTER_ROLE,
-CLUSTER_BRANCH`), `disableAllHooks: false`, the hooks.
+CLUSTER_BRANCH`), `autoMemoryEnabled: false` (auto-memory writes under `~/.claude/projects`),
+`disableAllHooks: false`, the hooks. The spawn environment is the supervisor's own less a scrub
+list of names that would switch off or reroute the hook or override the settings file
+(`CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_SAFE_MODE`, `CLAUDE_CODE_SHELL_PREFIX`, `CLAUDE_ENV_FILE`,
+`ANTHROPIC_DEFAULT_*`, `BASH_ENV`, `PYTHONPATH`, ...: `harness.SCRUB_ENV`), plus that `env`.
 
 **Setting sources:** `project` only (a session can write `.claude/settings.local.json`). **Fact
 (probes, A, `project,local`):** user plugin hooks dropped; the `--settings` hook ran; auth worked;
@@ -442,8 +453,9 @@ Per cluster, one PR at a time. The supervisor takes the **first ready** PR in `d
    <sha>:refs/heads/cluster/<id>`, fast-forward only, so `main` stays a parent. Then `integrated`;
    delete the task branch; end the worker.
 
-**Repair.** `needs_repair` goes to the PR's worker, resumed, or a fresh integrator if it is gone;
-then back to `in_queue`.
+**Repair.** `needs_repair` goes to the PR's worker, resumed, or a fresh integrator if it is gone,
+spawned in a worktree on the PR's own head branch (its `CLUSTER_BRANCH`, the one branch it may
+push); then back to `in_queue`.
 
 **To `main`** (`finishing`): predecessors merged; in `wt/_sync` merge `origin/main` into the cluster
 branch (a real merge commit), push fast-forward; on conflict, a `main_sync` task. CI green on the

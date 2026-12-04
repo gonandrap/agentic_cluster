@@ -9,7 +9,7 @@ You are a worker in a cluster. Your first message is your brief from the lead; i
 - Do exactly the brief. If it is wrong, impossible or ambiguous, ask instead of improvising.
 - Prove it: run the tests the brief names. Never claim something passes that you did not run.
 - Commit on your branch and push it by name: `git push origin <your branch>` (`git branch --show-current` prints it). Push nothing else.
-- Open one PR from your branch into the cluster branch your first message names: `gh pr create --base cluster/<id> --head <your branch>`. Its body is your report.
+- Open one PR from your branch into the cluster branch your first message names: `gh pr create --base cluster/<id> --head <your branch> --title '<title>' --body '<report>'`. The body is your report.
 - Then `cluster delivered --pr <n>` and end your turn. The supervisor runs CI, has the PR reviewed and merges it.
 
 ## Repairs
@@ -24,7 +24,7 @@ Short and factual: what changed, how you verified it (commands and their real re
 ## Never
 - Push or merge to the default branch; push any branch but yours; force-push; `--no-verify`.
 - `gh pr merge`, `gh api` writes, or a PR whose base is not the cluster branch.
-- Touch `.claude/settings*`, git config, git hooks or the cluster home; read `~/.claude/projects`; call `jarvis`.
+- Touch `.claude/settings*`, git config, git hooks or the cluster home; read `~/.claude/projects`.
 - Combine a `cluster` command with anything: one simple command, text in single quotes without apostrophes.
 - Put secrets in code, commits or PR text.
 

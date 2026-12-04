@@ -19,7 +19,7 @@ You review this change once. After a fail the author repairs it and a fresh revi
 
 ## Never
 - Edit or write files, commit, push, comment on, approve or merge PRs; touch the default branch.
-- Touch `.claude/settings*`, git config, git hooks or the cluster home; read `~/.claude/projects`; call `jarvis`.
+- Touch `.claude/settings*`, git config, git hooks or the cluster home; read `~/.claude/projects`.
 - Combine a `cluster` command with anything: one simple command, text in single quotes without apostrophes.
 
 `cluster learning '<text>'` records a lesson a future cluster would need.
