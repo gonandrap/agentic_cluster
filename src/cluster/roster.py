@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-#: Session names the cluster gives: `<cluster_id>-<role>-<task_id or lead>-<n>` (design 3.1)
-NAME = re.compile(r"^k-[0-9a-f]{8}-")
+#: The one filter for the cluster's sessions: every name the cluster gives,
+#: `<cluster_id>-<role>-<task_id or lead>-<n>` (design 3.1), starts this way
+NAME_PREFIX = re.compile(r"^k-[0-9a-f]{8}-")
 #: Seconds `claude agents` may take
 LIST_TIMEOUT_S = 60
 
@@ -113,7 +114,7 @@ def list_all(env: Mapping[str, str] | None = None, timeout: float = LIST_TIMEOUT
     return parse(p.stdout)
 
 
-def read(ids: Iterable[str] = (), *, names: re.Pattern[str] = NAME,
+def read(ids: Iterable[str] = (), *, names: re.Pattern[str] = NAME_PREFIX,
          env: Mapping[str, str] | None = None) -> list[Row]:
     """One roster call; the background rows that are the cluster's: a name the cluster gives,
     or a Claude session id in `ids` (the store's recorded ids)"""

@@ -64,8 +64,8 @@ def test_wakes_are_turns_and_reading_is_incremental(tmp_path):
           assistant("c", input=4, read=6965, write=420, blocks=2),
           user("Stop hook feedback:\nno"),  # continues the same turn
           assistant("d", input=1, read=7389))
-    later = transcript.usage(path, first.offset)
-    assert later.from_offset == first.offset and later.start_context is None
+    later = transcript.usage(path, first.offset, last_message_id=first.last_message_id)
+    assert later.from_offset == first.offset and later.start_context == 7389
     assert [t.started_by for t in later.turns] == ["notification"]
     wake = later.last_wake
     assert wake is not None
@@ -94,8 +94,34 @@ def test_a_partial_last_line_waits_and_a_missing_file_is_empty(tmp_path):
     assert transcript.usage(tmp_path / "none.jsonl", 10).api_calls == 0
 
 
-def test_a_rewritten_shorter_file_is_read_from_the_start(tmp_path):
+def test_a_shorter_file_adds_nothing_and_resumes_at_its_end(tmp_path):
+    """Review 3: re-reading from 0 would add everything again"""
     path = tmp_path / "t.jsonl"
     write(path, user("start"), assistant("a", input=5))
-    u = transcript.usage(path, 10_000)
-    assert u.from_offset == 0 and u.start_context == 5
+    u = transcript.usage(path, 10_000, last_message_id="a")
+    assert u.reset and u.api_calls == 0 and u.offset == path.stat().st_size
+    assert u.last_message_id == "a"
+
+
+def test_a_message_split_across_two_reads_counts_once(tmp_path):
+    """Review 3 (reproduction): the second read starts inside the same call's lines"""
+    path = tmp_path / "t.jsonl"
+    write(path, user("go"), assistant("m1", input=10))
+    u1 = transcript.usage(path, 0)
+    write(path, assistant("m1", input=10))
+    u2 = transcript.usage(path, u1.offset, last_message_id=u1.last_message_id)
+    assert u1.api_calls + u2.api_calls == 1 and u2.last_message_id == "m1"
+    write(path, assistant("m2", input=1))
+    u3 = transcript.usage(path, u2.offset, last_message_id=u2.last_message_id)
+    assert u3.api_calls == 1 and u3.last_message_id == "m2"
+
+
+def test_a_compaction_summary_continues_the_turn(tmp_path):
+    """Compaction appends a summary entry to the same file (it never shrinks it)"""
+    path = tmp_path / "t.jsonl"
+    write(path, user("start"), assistant("a", input=1),
+          {"type": "user", "isCompactSummary": True,
+           "message": {"role": "user", "content": "This session is being continued ..."}},
+          assistant("b", input=2))
+    u = transcript.usage(path)
+    assert [(t.started_by, t.api_calls) for t in u.turns] == [("prompt", 2)]
