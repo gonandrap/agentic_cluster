@@ -346,7 +346,10 @@ def test_two_hook_processes_deliver_each_message_exactly_once(env, wt, conn):
     full_env = {**os.environ, **env}
     seen: list[str] = []
     for _ in range(5):
-        text = json.dumps(payload("PostToolUse", cwd=wt, command="ls"))
+        # agent_type as the real session sends it: the first hook's role check passes, so
+        # no `claude stop` is ever run from this test
+        text = json.dumps({**payload("PostToolUse", cwd=wt, command="ls"),
+                           "agent_type": "cluster-worker"})
         procs = [subprocess.Popen([sys.executable, "-m", "cluster", "hook"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, env=full_env)
@@ -565,6 +568,50 @@ def test_identity_comes_from_the_hook_command_line_not_the_inherited_environment
     proc = subprocess.run([sys.executable, "-m", "cluster", "hook"], input=lead_text,
                           capture_output=True, text=True, env=full, timeout=30)
     assert proc.returncode == 2 and "push_role" in proc.stderr
+
+def test_the_first_main_thread_hook_feeds_the_role_check(env, wt, conn):
+    """`sessions.check_agent` gets the session's first payload's `agent_type`, once, and
+    never a subagent's"""
+    session_row(conn)
+    calls = []
+
+    def check(c, sid, agent_type):
+        calls.append((sid, agent_type))
+        return True
+
+    def post(**extra):
+        p = {**payload("PostToolUse", cwd=wt, command="ls"), **extra}
+        return hook.run([], json.dumps(p), env, io.StringIO(), io.StringIO(), (), check)
+
+    assert post(agent_id="a-1", agent_type="Explore") == 0  # a subagent's: not the cue
+    assert calls == []
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET last_hook_at = NULL")
+    assert post(agent_type="cluster-worker") == 0
+    assert post(agent_type="cluster-worker") == 0
+    assert calls == [(SID, "cluster-worker")]
+
+
+def test_identity_errors_never_block_post_or_stop(env, wt):
+    broken = {k: v for k, v in env.items() if k != "CLUSTER_ROLE"}
+    for event in ("PostToolUse", "Stop", "StopFailure"):
+        code, _, err = run(broken, payload(event, cwd=wt, command="ls"))
+        assert code == 0 and "identity" in err
+    assert run(broken, payload(cwd=wt, command="ls"))[0] == 2
+
+
+def test_guarded_dirs_come_from_the_hook_command_line(env, wt, tmp_path):
+    """The user's home and Claude's config dir ride on the hook command; an inherited HOME
+    elsewhere only adds guarded dirs"""
+    real = tmp_path / "real-home"
+    rest, got = hook.identity_env(
+        ["--home", env["CLUSTER_HOME"], "--session", SID, "--role", "worker", "--branch", OWN,
+         "--user-home", str(real), "--config-dir", str(real / ".claude")],
+        {**env, "HOME": "/elsewhere"})
+    for target in (f"{real}/.claude/settings.json", f"{real}/.claude.json",
+                   "/elsewhere/.claude/CLAUDE.md"):
+        code, _, err = run(got, payload(cwd=wt, tool="Write", file_path=target, content="x"))
+        assert code == 2, target
 
 def test_cli_routes_the_hook_verb(env, wt, monkeypatch, capsys):
     for k, v in env.items():

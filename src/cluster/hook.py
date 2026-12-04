@@ -39,7 +39,7 @@ refused, and the other events do nothing.
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -59,7 +59,8 @@ MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 
 #: `cluster hook --<flag> <value>`: the identity `harness.hook_entries` registers
 IDENTITY_FLAGS = {"--home": "CLUSTER_HOME", "--session": "CLUSTER_SESSION",
-                  "--role": "CLUSTER_ROLE", "--branch": "CLUSTER_BRANCH"}
+                  "--role": "CLUSTER_ROLE", "--branch": "CLUSTER_BRANCH",
+                  "--user-home": "CLUSTER_USER_HOME", "--config-dir": "CLUSTER_CONFIG_DIR"}
 
 
 def identity_env(argv: Sequence[str], environ: Mapping[str, str]
@@ -83,7 +84,10 @@ def identity_env(argv: Sequence[str], environ: Mapping[str, str]
         i += 1
     env = dict(environ)
     if given:
-        env = {k: v for k, v in env.items() if not k.startswith("CLUSTER_")}
+        # flags replace the inherited names; role and branch the settings `env` supplies
+        # (compose writes both), when the command line leaves them out
+        keep = ("CLUSTER_ROLE", "CLUSTER_BRANCH")
+        env = {k: v for k, v in env.items() if not k.startswith("CLUSTER_") or k in keep}
         env.update(given)
     return rest, env
 
@@ -92,15 +96,40 @@ def main(verb: str, argv: list[str]) -> int:
     """`cluster hook [--home --session --role --branch] [<event>]`: the payload on stdin"""
     try:
         raw = sys.stdin.read()
-        rest, env = identity_env(argv, os.environ)
     except Exception as e:  # noqa: BLE001 - fail closed, whatever the event
-        print(f"cluster: refused (identity): {e}", file=sys.stderr)
+        print(f"cluster hook: unreadable stdin: {e}", file=sys.stderr)
         return 2
-    return run(rest, raw, env, sys.stdout, sys.stderr)
+    try:
+        rest, env = identity_env(argv, os.environ)
+    except ValueError as e:
+        print(f"cluster: refused (identity): {e}", file=sys.stderr)
+        return 2 if _event_of(argv, raw) in (PRE, None) else 0
+    return run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+
+
+def _check_agent(conn: Any, session_id: str, agent_type: str | None) -> Any:
+    from . import sessions  # imported only off the allow path
+
+    return sessions.check_agent(conn, session_id, agent_type)
+
+
+def _event_of(argv: Sequence[str], raw: str) -> str | None:
+    """The event, best effort, for deciding how an early failure exits"""
+    try:
+        named = json.loads(raw).get("hook_event_name")
+    except (ValueError, AttributeError):
+        named = None
+    return named or next((a for a in argv if a in EVENTS), None)
+
+
+#: `sessions.check_agent`: the role check fed with the session's first payload's
+#: `agent_type` (the CLI passes it; direct callers of `run` may leave it out)
+AgentCheck = Callable[..., Any]
 
 
 def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err: IO[str],
-        pre_steps: Sequence[guards.PreStep] = ()) -> int:
+        pre_steps: Sequence[guards.PreStep] = (), check_agent: AgentCheck | None = None
+        ) -> int:
     arg_event = argv[0] if argv else None
     try:
         payload = json.loads(raw)
@@ -127,10 +156,17 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
         err.write(f"cluster hook: unknown event {event!r} ignored\n")
         return 0
     try:
-        if event == POST:
-            post_tool_use(payload, env, out)
-        else:
-            stop(payload, env)
+        first = (post_tool_use(payload, env, out) if event == POST
+                 else stop_event(payload, env))
+        if first is not None and check_agent is not None and "agent_id" not in payload:
+            # the session's first hook from its main thread: does it run as its role?
+            conn = _connect(first.cluster_home, HOOK_BUSY_MS)
+            try:
+                check_agent(conn, first.session, payload.get("agent_type"))
+            finally:
+                conn.close()
+    except guards.IdentityError as e:
+        err.write(f"cluster hook {event}: identity: {e}\n")
     except Exception as e:  # noqa: BLE001 - these events never block (3.7)
         err.write(f"cluster hook {event}: {type(e).__name__}: {e}\n")
     return 0
@@ -326,7 +362,9 @@ def clone_hooks_path(ctx: guards.Context) -> str | None:
     return value
 
 
-def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]) -> None:
+def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
+                  ) -> guards.Context | None:
+    """Returns the context when this was the session's first hook (the role check's cue)"""
     from . import db, events, machines
 
     ctx = guards.context(env, payload.get("cwd"))
@@ -338,8 +376,9 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str])
         with db.write(conn):
             row = _session(conn, ctx, payload)
             if row is None:
-                return
+                return None
             now = db.now()
+            first = row["last_hook_at"] is None
             conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?",
                          (now, ctx.session))
             if row["state"] in ("spawning", "idle"):
@@ -363,6 +402,7 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str])
                 out.flush()
     finally:
         conn.close()
+    return ctx if first else None
 
 
 def _deliver(conn: Any, row: Any, now: float) -> str | None:
@@ -387,7 +427,7 @@ def _deliver(conn: Any, row: Any, now: float) -> str | None:
 # -- Stop, StopFailure
 
 
-def stop(payload: dict[str, Any], env: Mapping[str, str]) -> None:
+def stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> guards.Context | None:
     """The turn's end: `last_turn_at`, the transcript's path when first seen, and `working` to
     `idle` (a `parked` session stays parked). Usage is not read here: the sessions step's
     `record_usage` is its only writer"""
@@ -401,6 +441,7 @@ def stop(payload: dict[str, Any], env: Mapping[str, str]) -> None:
             if row is None:
                 return
             now = db.now()
+            first = row["last_hook_at"] is None
             sets: dict[str, Any] = {"last_turn_at": now, "last_hook_at": now}
             given = payload.get("transcript_path")
             if isinstance(given, str) and given.startswith("/") and not row["transcript_path"]:
@@ -412,3 +453,4 @@ def stop(payload: dict[str, Any], env: Mapping[str, str]) -> None:
                 machines.move_session(conn, ctx.session, row["state"], "idle", now=now)
     finally:
         conn.close()
+    return ctx if first else None

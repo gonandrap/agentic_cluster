@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 import pytest
 
@@ -112,7 +113,7 @@ def test_untrusted_git_directory_is_refused_until_trusted(tmp_path, fake_claude)
 @pytest.mark.parametrize("args", [["--bogus"], ["--permission-mode", "default"],
                                   ["--setting-sources", "user,remote"],
                                   ["--settings", "/nonexistent.json"],
-                                  ["--autocompact", "99999"], ["--agent", "nobody"]])
+                                  ["--autocompact", "99999"]])
 def test_bad_flags_are_refused(work, fake_claude, args):
     p = claude("--bg", "-n", "x", *args, "--", "hi", cwd=work, check=False)
     assert p.returncode == 1 and p.stderr
@@ -121,11 +122,46 @@ def test_bad_flags_are_refused(work, fake_claude, args):
 def test_agent_defined_by_the_project_is_accepted_under_project_source(work, fake_claude):
     (work / ".claude" / "agents").mkdir(parents=True)
     (work / ".claude" / "agents" / "cluster-lead.md").write_text("---\nname: cluster-lead\n---\n")
-    claude("--bg", "-n", "x", "--setting-sources", "project", "--agent", "cluster-lead", "--",
-           "hi", cwd=work)
-    p = claude("--bg", "-n", "y", "--setting-sources", "user", "--agent", "cluster-lead",
-               "--", "hi", cwd=work, check=False)
-    assert p.returncode == 1 and "cluster-lead" in p.stderr
+    x = short_of(claude("--bg", "-n", "x", "--setting-sources", "project", "--agent",
+                        "cluster-lead", "--", "hi", cwd=work).stdout)
+    assert fake_claude.hook_payload(x)["agent_type"] == "cluster-lead"
+    # step 6: a definition found nowhere starts anyway, silently, with no `agent_type`
+    y = short_of(claude("--bg", "-n", "y", "--setting-sources", "user", "--agent",
+                        "cluster-lead", "--", "hi", cwd=work).stdout)
+    assert "agent_type" not in fake_claude.hook_payload(y)
+
+
+def test_inline_agents_set_agent_type(work, settings, fake_claude):
+    short = spawn(work, settings[0])
+    assert fake_claude.hook_payload(short)["agent_type"] == "cluster-worker"
+
+
+def test_start_error_switch(work, fake_claude):
+    fake_claude.configure(start_error="Claude usage limit reached. Your limit resets 5pm")
+    p = claude("--bg", "-n", "x", "--", "hi", cwd=work, check=False)
+    assert p.returncode == 1 and "usage limit" in p.stderr
+    assert fake_claude.rows() == []
+
+
+def test_crashed_session_is_restarted_by_the_cli_same_id(work, settings, fake_claude):
+    fake_claude.configure(crash_restart_s=0.2)
+    short = spawn(work, settings[0])
+    fake_claude.crash(short)
+    assert "pid" not in roster(work)[0]
+    time.sleep(0.3)
+    row = roster(work)[0]
+    assert row["id"] == short and isinstance(row["pid"], int) and row["state"] == "working"
+    assert "automatically restarted" in json.dumps(fake_claude.transcript(short)[-1])
+
+
+def test_stop_cancels_the_cli_restart(work, settings, fake_claude):
+    fake_claude.configure(crash_restart_s=0.2)
+    short = spawn(work, settings[0])
+    fake_claude.crash(short)
+    claude("stop", short, cwd=work)
+    time.sleep(0.3)
+    row = roster(work)[0]
+    assert "pid" not in row and row["state"] == "stopped"
 
 
 # Roster states, as the real `agents --json --all` shows them
