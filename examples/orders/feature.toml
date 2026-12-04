@@ -1,0 +1,17 @@
+# A feature: big enough that the lead plans it into several tasks.
+kind = "feature"
+order_id = "shop-saved-carts"
+project = "shop"
+repo = "acme/shop"
+default_branch = "main"
+title = "Saved carts"
+ci_checks = ["ci"]
+brief = """
+Signed-in users can save their cart and restore it on another device.
+
+- Store saved carts server side, keyed by user; at most 5 per user.
+- A "Save cart" button on the cart page; a "Saved carts" list on the account page.
+- Restoring a cart merges it into the current one; prices are re-read, never copied.
+
+Done when: the flow works end to end and the new code is covered by tests.
+"""

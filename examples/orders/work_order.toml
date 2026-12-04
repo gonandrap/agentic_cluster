@@ -1,0 +1,13 @@
+# A work order: one focused change, whose PR to main waits for the feature above to merge.
+kind = "work_order"
+order_id = "shop-cart-badge"
+project = "shop"
+repo = "acme/shop"
+default_branch = "main"
+title = "Show the saved-cart count in the header"
+depends_on = ["shop-saved-carts"]
+ci_checks = ["ci"]
+test_cmd = "make test"
+model = "claude-sonnet-5"
+effort = "medium"
+brief = "Add a badge with the number of saved carts next to the cart icon in the header."

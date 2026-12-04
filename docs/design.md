@@ -48,7 +48,7 @@ refusal.
 | 0 | ok | |
 | 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused`; session verbs (3.7): `no_verb_record`, `ambiguous_verb_record`, `forged_session`, `role_refused`, `pr_mismatch`, `message_refused`, `gh_failed`; `wait`: `timed_out` |
 | 2 | bad arguments (integers range-checked) | `bad_args` |
-| 3 | the store stayed locked past `busy_timeout` | `busy` |
+| 3 | the store stayed locked past the caller's busy deadline (jittered retry over `busy_timeout`; default 30 s, `$CLUSTER_BUSY_DEADLINE`) | `busy` |
 | 4 | internal: a crash (traceback on stderr) or a store newer than the code | `internal`, `schema_too_new` |
 
 **Write discipline.** SQLite in WAL mode, `busy_timeout` 5000 ms, every write in `BEGIN IMMEDIATE`.
@@ -525,12 +525,15 @@ cluster/<id>`; `ready_for_main`. Main is synced here and, for every other open c
 
 ## 4. The thin client
 
-`cluster client` uses public verbs only; `$CLUSTER_HOME/client.toml` holds `cap = 3`, `notify_cmd`,
-`learn_cmd`. Every push lands `held`. `cluster client run` is the only releaser (`flock` on
-`client.lock`): each tick, per project, while `live_count < cap`, it releases the oldest `held`
-order, so releases never race. It runs `notify_cmd` with one line per client event (2.3) and
-`learn_cmd` per `learning` (for Jarvis: `jarvis learn add "<text>" --project <p>`); the cluster never
-calls `jarvis`. The user works through `cluster inbox` and `cluster answer`.
+`cluster client` uses public verbs only; `$CLUSTER_HOME/client.toml` holds `cap = 3`,
+`max_ready = 3`, `notify_cmd`, `learn_cmd` (all keys: `docs/client.md`). Every push lands `held`.
+`cluster client run` is the only releaser (`flock` on `client.lock`): each tick, per project, while
+`live_count < cap` and fewer than `max_ready` of the project's orders are `ready_for_main` (0
+disables this hold), it releases the oldest `held` order, so releases never race and PRs to `main`
+do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
+runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
+`jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
+through `cluster inbox` and `cluster answer`.
 
 ## 5. The UI
 
