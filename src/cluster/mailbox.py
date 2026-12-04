@@ -140,6 +140,22 @@ def inbox(conn: sqlite3.Connection, caller: Caller, now: float) -> dict[str, Any
             "recent": [view(m) for m in reversed(recent) if m["id"] not in marked][-RECENT:]}
 
 
+def read_one(conn: sqlite3.Connection, caller: Caller, message_id: int,
+             now: float) -> dict[str, Any]:
+    """`cluster inbox --id <id>`, inside the caller's write: one of the caller's own messages
+    whole; reading it is its delivery (`via='inbox'`). Anyone else's: `unknown_message`"""
+    session = conn.execute("SELECT * FROM sessions WHERE session_id = ?",
+                           (caller.session_id,)).fetchone()
+    m = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+    if (m is None or session is None or m["order_id"] != session["order_id"]
+            or not (m["to_session_id"] == session["session_id"]
+                    or (m["to_session_id"] is None and session["role"] == "lead"))):
+        raise VerbError("unknown_message", message_id=message_id)
+    marked = bool(mark_delivered(conn, [message_id], "inbox", now))
+    return {"ok": True, "contract": CONTRACT, "id": m["id"], "from": m["sender"],
+            "body": m["body"], "at": m["created_at"], "delivered": marked}
+
+
 # -- the CLI
 
 

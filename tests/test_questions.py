@@ -46,7 +46,8 @@ def tick(conn, now):
 
 def answer(conn, qid, by, text="use orders", now=T0):
     with db.write(conn):
-        return questions.apply_answer(conn, qid, text, by, now)
+        return questions.apply_answer(conn, qid, text, by, now,
+                                      order_id=None if by == "client" else w.ORDER)
 
 
 def test_worker_to_lead_to_client_and_back_down(ready, cli):
@@ -59,7 +60,7 @@ def test_worker_to_lead_to_client_and_back_down(ready, cli):
     assert tick(conn, T0 + 299) == {"escalated": [], "withdrawn": []}
     out = tick(conn, T0 + 300)
     assert out["escalated"] == [{"question_id": qid, "from_owner": w.LEAD,
-                                 "to_owner": "client", "level": 2}]
+                                 "to_owner": "client", "level": 2, "cause": "timeout"}]
     row = q(conn, qid)
     assert (row["state"], row["owner"], row["level"], row["deadline"]) == (
         "open", "client", 2, None)
@@ -268,7 +269,7 @@ def test_claim_loses_to_an_escalation_that_came_first(ready):
 def test_through_the_cli(ready, cli):
     conn = ready
     as_ = w.caller(conn, cli)
-    code, out = as_(w.WORKER, "ask", "which table?", "--blocking")
+    code, out = as_(w.WORKER, "ask", "which table?")
     assert (code, out["owner"]) == (0, w.LEAD)
     qid = out["question_id"]
     assert as_(w.LEAD, "claim", qid)[1]["state"] == "claimed"

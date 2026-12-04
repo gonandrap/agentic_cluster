@@ -128,7 +128,8 @@ def test_an_escalation_reaches_the_new_owner_and_tells_the_old(ready):
         qid = questions.ask(ready, Caller("worker", w.WORKER, w.ORDER, w.T1, w.LEAD, "x"),
                             "which?", 1.0)["question_id"]
     first = run_wait(w.LEAD)
-    assert f"question {qid} from {w.T1}: which?" in first["digest"]
+    assert f"question {qid} from {w.T1} (claim/answer/escalate; whole: cluster question show" \
+        f" {qid}): which?" in first["digest"]
     questions.tick(ready, 302.0)
     out = run_wait(w.LEAD)
     assert out["digest"] == f"question {qid} moved up from you to client (timeout)"
@@ -136,7 +137,7 @@ def test_an_escalation_reaches_the_new_owner_and_tells_the_old(ready):
 
 def test_digest_is_bounded_and_the_rest_waits(ready):
     for i in range(40):
-        message(ready, w.WORKER, f"{i:02d} " + "x" * 190)
+        message(ready, w.WORKER, f"{i:02d} " + "x" * 150)
     out = run_wait(w.WORKER)
     assert len(out["digest"]) <= waitverb.DIGEST_MAX
     assert out["more"] and out["digest"].endswith("start cluster wait again")

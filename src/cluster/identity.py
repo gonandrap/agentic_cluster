@@ -6,8 +6,11 @@ environment, the command) before an allowed `cluster` command runs. The verb the
 
 1. takes every unconsumed record from the last `RECORD_WINDOW_S` seconds whose shell-split
    command, past the program word, equals the verb's own argv;
-2. with several, keeps those whose session is the process's `CLUSTER_SESSION` (a hint that
-   only narrows: it never names a caller on its own); still not exactly one: refused;
+2. none or several: refused (several means two sessions ran the identical command within
+   the window; the caller retries). The process's own `CLUSTER_SESSION` never picks a record
+   or names a caller: under `--bg` a session's process environment is not a trustworthy
+   source. It only detects a mismatch: set and different from the record's session, the call
+   is refused (`forged_session`);
 3. consumes it by compare-and-set (`consumed_at IS NULL`), so a record serves one call: a
    replay finds nothing;
 4. takes identity and role from the `sessions` row the record names, which must be live and,
@@ -97,12 +100,18 @@ def _find(conn: sqlite3.Connection, argv: Sequence[str], env: Mapping[str, str],
         " ORDER BY created_at", (now - RECORD_WINDOW_S,)).fetchall()
     matches = [r for r in rows if _argv_of(r["command"]) == list(argv)]
     if len(matches) > 1:
-        hint = env.get("CLUSTER_SESSION")
-        matches = [r for r in matches if hint and r["session_id"] == hint]
-        if len(matches) != 1:
-            raise VerbError("ambiguous_verb_record",
-                            detail="several sessions ran this exact command just now; retry")
+        raise VerbError("ambiguous_verb_record",
+                        detail="several sessions ran this exact command just now; retry")
     return matches[0] if matches else None
+
+
+def has_record(conn: sqlite3.Connection, verb: str, argv: Sequence[str],
+               now: float | None = None) -> bool:
+    """Whether a verb record matches this call (read only: decides which handler runs)"""
+    ts = db.now() if now is None else now
+    rows = conn.execute("SELECT command FROM verb_calls WHERE consumed_at IS NULL AND"
+                        " created_at >= ?", (ts - RECORD_WINDOW_S,)).fetchall()
+    return any(_argv_of(r["command"]) == [verb, *argv] for r in rows)
 
 
 def authenticate(conn: sqlite3.Connection, verb: str, argv: Sequence[str],
@@ -131,7 +140,11 @@ def authenticate(conn: sqlite3.Connection, verb: str, argv: Sequence[str],
             row = conn.execute("SELECT * FROM sessions WHERE session_id = ?",
                                (session_id,)).fetchone()
             # the record stays consumed (committed) whatever follows: a replay finds nothing
-            if row is None or row["state"] not in LIVE_SESSION:
+            hint = env.get("CLUSTER_SESSION")
+            if hint and hint != session_id:
+                refusal = VerbError("forged_session", session_id=session_id,
+                                    detail="the process names another session than its record")
+            elif row is None or row["state"] not in LIVE_SESSION:
                 refusal = VerbError("unknown_session", session_id=session_id)
             elif (row["claude_session_id"]
                   and row["claude_session_id"] != rec["claude_session_id"]):
