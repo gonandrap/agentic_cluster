@@ -1,0 +1,52 @@
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fakes.fake_claude import FakeClaude
+from fakes.fake_gh import FakeGh
+
+FAKES = Path(__file__).parent / "fakes"
+BLOCKED = ("claude", "gh")
+
+
+@pytest.fixture(autouse=True)
+def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
+    """Every test: `claude` and `gh` on PATH are stubs that fail loudly, until a test asks for
+    a fake; the Claude and gh config directories point at empty scratch directories"""
+    root = tmp_path_factory.mktemp("guard")
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    for name in BLOCKED:
+        stub = bin_dir / name
+        stub.write_text(f"#!/bin/sh\necho 'the real {name} is blocked in tests: use the "
+                        f"fake_{name} fixture' >&2\nexit 127\n")
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-config"))
+    monkeypatch.setenv("GH_CONFIG_DIR", str(root / "gh-config"))
+    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO"):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch) -> Iterator[FakeClaude]:
+    """The fake `claude` first on PATH, with its own state and Claude config directory"""
+    state, config = tmp_path / "fake-claude", tmp_path / "claude-config"
+    monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_CLAUDE_STATE", str(state))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    fake = FakeClaude(state, config)
+    yield fake
+    fake.kill_all()
+
+
+@pytest.fixture
+def fake_gh(tmp_path, monkeypatch) -> FakeGh:
+    """The fake `gh` first on PATH, with its own state; repositories are added per test"""
+    state = tmp_path / "fake-gh"
+    state.mkdir()
+    monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_GH_STATE", str(state))
+    monkeypatch.delenv("GH_REPO", raising=False)
+    return FakeGh(state)
