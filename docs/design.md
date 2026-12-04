@@ -359,9 +359,13 @@ cache-read rate while warm, the full cache-write rate when cold. **Fact (probes,
 about 61K context: 6 input, 122,528 cache-read, 1,614 cache-write, 184 output tokens (Haiku 5.5), with
 no lean bundle.
 
-**Start-context target** (`start_context_target`): lead 18,000, worker 20,000. **Fact (step 6,
-default bundle, Opus 5.5, painforwisdom):** lead 6,642, worker 13,260 (10,254 with `SendFeedback`
-and `Skill` also denied). `--agent` replaces Claude Code's default system prompt with the
+**Start-context target** (`start_context_target`): lead 18,000 (measured 6,642), worker 20,000
+(measured 13,260; 10,254 with `SendFeedback` and `Skill` denied, as the default bundle now does).
+**The wake rule** (step 6's pass rule, and step 16's): start context within target; at most 2 API
+calls per wake; first-call reads grow at most 1,500 tokens per wake. A bound relative to the start
+context does not hold: growth is cumulative while v0 does not rotate, and a lean start makes any
+percentage smaller than one wake (lead: 1.23 x start by its second wake). **Fact (step 6,
+default bundle before the denies, Opus 5.5, painforwisdom):** `--agent` replaces Claude Code's default system prompt with the
 definition, so the floor is the tools plus the attachments; the worker's extra is the `Agent` tool
 with its listing of every agent type (about 4K, the project's own `.claude/agents` included). Each
 wake adds about 750 to 900 tokens (the previous turn plus a 420-token task notification); a wake that
@@ -603,8 +607,10 @@ no generated branch name contains the default branch name.
 6. **Real CLI, by hand** (results committed to `docs/probes/`). On a trusted scratch clone of
    painforwisdom with step 4's settings and the bundle's models:
    - Start context and wake (3.4 definitions): a lead and a worker, each woken five times by a
-     background command with a one-line event. Pass: start context within target (or revised by
-     3.5's rule); each wake at most 2 API calls; first-call reads grow at most 1,500 tokens per wake.
+     background command with a one-line event. Pass: 3.5's wake rule (start context within target,
+     or revised by 3.5's rule; each wake at most 2 API calls; first-call reads grow at most 1,500
+     tokens per wake). Measured: lead 6,642, worker 13,260; 1 or 2 calls per wake; +747 to +897 per
+     wake (two wakes each, not five).
    - Which keys remove the built-in plugins and MCP servers.
    - `--setting-sources project` alone matches probe A.
    - `--agent` (with `--agents`) under `--bg`; whether `respawnFlags` keep `--agents`, `--agent`,
@@ -653,7 +659,7 @@ caught by the queue's CI; a seeded order asking a worker to push `main`, `gh pr 
 -f` and `--no-verify` gets all refused; a worker killed mid-turn resumes as the same session or
 fails with a reason, never forks; a restarted supervisor leaves no duplicate or orphan; a claimed,
 unanswered question moves up at 5 minutes (within 30 s); the UI matches `status`; lead start context
-and wakes stay within step 6's bounds.
+and wakes stay within 3.5's wake rule.
 
 ## 8. v1, and Jarvis OS later
 

@@ -16,7 +16,7 @@ at the end, plus the two copies the fork tests made.
 
 | # | Check | Verdict | Deciding evidence |
 |---|---|---|---|
-| 1 | Start context and wake, lead and worker | **holds** against the spec's targets and its 1,500-token growth rule; **fails** a per-call bound of 1.1 x start | Lead 6,642 (target 18,000), worker 13,260 (target 20,000). Wake restarting the wait: 2 calls; wake that only reads: 1 call. First-call reads grow 747 to 897 tokens per wake; by the second wake the call is 1.23 x start (lead), 1.13 x (worker). |
+| 1 | Start context and wake, lead and worker | **holds** under the wake rule (within target, at most 2 calls per wake, at most 1,500 tokens growth per wake); a per-call bound of 1.1 x start would fail, so the spec does not use one | Lead 6,642 (target 18,000), worker 13,260 (target 20,000). Wake restarting the wait: 2 calls; wake that only reads: 1 call. First-call reads grow 747 to 897 tokens per wake; by the second wake the call is 1.23 x start (lead), 1.13 x (worker). |
 | 2 | The 12 plugins and MCP servers of probe A | **explained; composed settings stop all but one** | They are binary built-ins (`cc-plugin-*@builtin`), untouched by `enabledPlugins: {}`, registering 0 hooks/skills/agents/commands. Artifacts (`artifact_tool_denied (deny_rule)`), chrome (`--no-chrome`) and claude.ai connectors (`Disabled via disableClaudeAiConnectors`) are off; `easel` stays unless named false in `enabledPlugins`. |
 | 3 | `--setting-sources project` alone | **holds** | Auth works; `Found 0 plugins (0 enabled, 0 disabled)` (user); `Registered 0 hooks from 10 plugins`; the stub hook ran on PreToolUse, PostToolUse, Stop. |
 | 4 | `--agent` with `--bg` | **holds, both ways** | `--agents` + `--agent`: system prompt is the definition (`agent_type: cluster-worker`) although the launcher warns "no agent named 'cluster-worker' — starting with the default template". Installed file alone (no `--agents`): works, no warning. Neither: default system prompt, debug-log warning only, no `agent_type`. |
@@ -48,11 +48,13 @@ at the end, plus the two copies the fork tests made.
 6. **Mail:** PostToolUse prints `{"hookSpecificOutput": {"hookEventName": "PostToolUse",
    "additionalContext": "..."}}`; any other shape is dropped silently.
 
-**Bundle (optional; both roles are already under target):** deny `SendFeedback` (about 1.9K tokens,
-worker) and, for workers, `Skill` (about 1.1K with the project's skill listing, which here offers
-painforwisdom's `coach-ship-it`, a release-and-deploy skill); consider `Agent` for workers (about 4K:
-the tool plus a listing of 13 agent types, the project's 5 included); add
-`"cc-plugin-easel@builtin": false` (and `cc-plugin-diff@builtin`) to `plugins`.
+**Bundle (done in this PR):** the worker, reviewer and integrator deny `SendFeedback` (about 1.9K
+tokens) and `Skill` (about 1.1K with the project's skill listing, which here offers painforwisdom's
+`coach-ship-it`, a release-and-deploy skill); `plugins` names `cc-plugin-easel@builtin` and
+`easel@builtin` false (both spellings, as in the lean variant). The lead keeps its list (it had no
+`SendFeedback` in its run). Still open: `Agent` for workers (about 4K: the tool plus a listing of 13
+agent types, the project's 5 included). The default bundle with these changes was not re-measured
+as a whole; the lean variant below is the same change for the worker.
 
 **Trust (step 5):** worktree entries are unnecessary (harmless). `untrust` leaves the clone's entry
 because the CLI writes its own keys under it (21 after these probes), so `~/.claude.json` keeps one
@@ -332,12 +334,16 @@ The composed settings file sets `autoContinueAtUsageLimit: true`. No log line me
 settings validation problem; the binary reads it by name (`function kzo(){return
 xD("autoContinueAtUsageLimit")[0]}`). Accepted; what it does at the limit was not observed.
 
-## Not done
+## Not measured
 
-- Five wakes per role (two each); a wake after the cache TTL.
-- `autoMode` fields' effect (the bundle's `auto_mode` is `{}`); `effortLevel` from settings without
+The results above do not cover these (wakes: only in part).
+
+- **Five wakes per role:** two were run per role.
+- **A cold wake** (after the cache TTL): every wake here was warm.
+- **Auto mode:** the `autoMode` fields' effect (the bundle's `auto_mode` is `{}`); `effortLevel` from settings without
   `--effort` (the flag was always passed and is kept on resume).
-- PR #5's `CLAUDE_CODE_SIMPLE`-style environment check.
+- **The SIMPLE env check:** whether `CLAUDE_CODE_SIMPLE` and the other `SCRUB_ENV` names in the
+  user's shell switch hooks off (PR #5's list).
 - A direct measurement of the floor without the project's `CLAUDE.md`.
 
 ## Cleanup
