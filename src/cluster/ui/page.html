@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>cluster status</title>
+<style>
+:root {
+  --bg: #ffffff; --fg: #1b1d21; --muted: #5d636e; --line: #d9dce1; --panel: #f5f6f8;
+  --bad: #b3261e; --bad-bg: #fbe9e7; --warn: #8a5a00; --warn-bg: #fff4d6;
+  --ok: #1e6b35; --ok-bg: #e5f4e9; --info: #1d4f91; --info-bg: #e6eefb;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171a; --fg: #e4e6ea; --muted: #9aa1ab; --line: #2e3238; --panel: #1d2024;
+    --bad: #ff8a80; --bad-bg: #3a1d1b; --warn: #ffcc66; --warn-bg: #352a12;
+    --ok: #7fd49a; --ok-bg: #16301f; --info: #8ab4f8; --info-bg: #1a2638;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
+main { max-width: 1200px; margin: 0 auto; padding: 12px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline;
+  border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+header h1 { font-size: 16px; margin: 0; }
+h2 { font-size: 15px; margin: 20px 0 6px; }
+h3 { font-size: 14px; margin: 0; }
+h4 { font-size: 12px; margin: 10px 0 4px; color: var(--muted); text-transform: uppercase;
+  letter-spacing: .04em; }
+.muted { color: var(--muted); }
+.mono, code { font-family: var(--mono); font-size: 12px; }
+.banner { margin: 10px 0; padding: 8px 10px; border-radius: 4px; }
+.banner.bad { background: var(--bad-bg); color: var(--bad); }
+.banner.warn { background: var(--warn-bg); color: var(--warn); }
+.needs { border: 2px solid var(--bad); border-radius: 6px; padding: 6px 10px; margin: 12px 0; }
+.needs h2 { margin: 2px 0 6px; color: var(--bad); }
+.needs ul { margin: 0; padding-left: 18px; }
+.needs li { margin: 3px 0; }
+.cluster { border: 1px solid var(--line); border-radius: 6px; margin: 8px 0;
+  background: var(--panel); }
+.cluster > summary { cursor: pointer; padding: 8px 10px; list-style: none; }
+.cluster > summary::-webkit-details-marker { display: none; }
+.cluster > summary::before { content: "\25B8"; color: var(--muted); margin-right: 6px; }
+.cluster[open] > summary::before { content: "\25BE"; }
+.cluster .body { padding: 0 10px 10px; }
+.meta { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--muted); font-size: 12px;
+  margin-top: 2px; }
+.flagged { border-color: var(--bad); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line);
+  vertical-align: top; white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; }
+td.wrap { white-space: normal; min-width: 16ch; }
+.badge { display: inline-block; padding: 0 6px; border-radius: 9px; font-size: 11px;
+  font-weight: 600; background: var(--line); color: var(--fg); white-space: nowrap; }
+.badge.bad { background: var(--bad-bg); color: var(--bad); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.info { background: var(--info-bg); color: var(--info); }
+.over { color: var(--bad); font-weight: 600; }
+.tree { font-family: var(--mono); font-size: 12px; margin: 0; padding: 0; list-style: none; }
+.tree li { padding: 1px 0; }
+.tree .edge { color: var(--muted); }
+.tree .dropped { text-decoration: line-through; }
+.empty { padding: 24px 0; color: var(--muted); }
+time { border-bottom: 1px dotted var(--muted); cursor: help; }
+details.events > summary { cursor: pointer; }
+a { color: var(--info); }
+@media (max-width: 640px) {
+  main { padding: 8px 10px 40px; }
+  th, td { padding: 3px 4px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>cluster</h1>
+    <span id="asof" class="muted">loading&hellip;</span>
+    <span id="reconcile" class="muted"></span>
+    <span id="conn" class="muted"></span>
+  </header>
+  <div id="root"><p class="empty">Loading status&hellip;</p></div>
+</main>
+<script>
+"use strict";
+(function () {
+  var SOURCE = "api/status";
+  var POLL_MS = 4000;
+  var root = document.getElementById("root");
+  var openState = {};  // which clusters the viewer collapsed, kept across polls
+
+  var BAD = ["failed", "lost", "red", "timeout", "fail", "cancelled", "closed", "stalled"];
+  var WARN = ["paused", "asking", "repair", "pending", "held", "parked", "starting",
+              "spawning", "finishing", "claimed", "assigned", "open"];
+  var OK = ["integrated", "green", "pass", "merged", "ready_for_main", "ended"];
+  var INFO = ["running", "working", "in_queue", "idle"];
+
+  function el(tag, attrs) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      for (var k in attrs) {
+        if (attrs[k] === null || attrs[k] === undefined) continue;
+        if (k === "text") node.textContent = attrs[k];
+        else if (k === "cls") node.className = attrs[k];
+        else node.setAttribute(k, attrs[k]);
+      }
+    }
+    for (var i = 2; i < arguments.length; i++) add(node, arguments[i]);
+    return node;
+  }
+  function add(node, child) {
+    if (child === null || child === undefined || child === false) return;
+    if (Array.isArray(child)) { child.forEach(function (c) { add(node, c); }); return; }
+    node.appendChild(typeof child === "object" ? child : document.createTextNode(String(child)));
+  }
+  function tone(state) {
+    if (BAD.indexOf(state) >= 0) return "bad";
+    if (WARN.indexOf(state) >= 0) return "warn";
+    if (OK.indexOf(state) >= 0) return "ok";
+    if (INFO.indexOf(state) >= 0) return "info";
+    return "";
+  }
+  function badge(state, label) {
+    if (state === null || state === undefined) return el("span", {cls: "muted", text: "–"});
+    return el("span", {cls: "badge " + tone(state), text: label || state});
+  }
+  function num(n) {
+    if (n === null || n === undefined) return "–";
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e4) return (n / 1e3).toFixed(1) + "K";
+    return String(n);
+  }
+  var nowS = Date.now() / 1000;
+  function rel(ts) {
+    if (ts === null || ts === undefined) return el("span", {cls: "muted", text: "–"});
+    var d = Math.round(nowS - ts), future = d < 0, a = Math.abs(d), s;
+    if (a < 60) s = a + "s";
+    else if (a < 3600) s = Math.floor(a / 60) + "m";
+    else if (a < 86400) s = Math.floor(a / 3600) + "h" + (a < 36000 ? " " + Math.floor(a % 3600 / 60) + "m" : "");
+    else s = Math.floor(a / 86400) + "d";
+    var abs = new Date(ts * 1000);
+    return el("time", {datetime: abs.toISOString(), title: abs.toLocaleString(),
+                       text: future ? "in " + s : s + " ago"});
+  }
+  function table(headers, rows) {
+    if (!rows.length) return null;
+    return el("div", {cls: "scroll"}, el("table", null,
+      el("thead", null, el("tr", null, headers.map(function (h) { return el("th", {text: h}); }))),
+      el("tbody", null, rows)));
+  }
+  function td(content, cls) { return el("td", {cls: cls || null}, content); }
+  function prLink(number, url) {
+    if (number === null || number === undefined) return el("span", {cls: "muted", text: "–"});
+    if (url) return el("a", {href: url, rel: "noreferrer noopener", target: "_blank", text: "#" + number});
+    return el("span", {text: "#" + number});
+  }
+
+  // -- sessions: start context against target, last wake cost
+  function sessionRows(sessions) {
+    return sessions.map(function (s) {
+      var over = s.start_context !== null && s.start_context_target && s.start_context > s.start_context_target;
+      var u = s.usage || {};
+      var flags = [];
+      if (s.stalled_at !== null && s.state !== "ended" && s.state !== "lost") flags.push(badge("stalled"));
+      if (s.waiting_since !== null) flags.push(el("span", {cls: "muted", text: " waiting"}));
+      return el("tr", null,
+        td(s.role), td(el("code", {text: s.session_id})), td([badge(s.state), " ", flags]),
+        td(s.task_id ? [el("code", {text: s.task_id}), " ", s.task_title || ""] : el("span", {cls: "muted", text: "–"}), "wrap"),
+        td(rel(s.last_activity)),
+        td(el("span", {cls: over ? "over" : null, title: "start context / target (tokens)",
+                       text: num(s.start_context) + " / " + num(s.start_context_target)})),
+        td(el("span", {title: "API calls, reads (input + cache read + cache write)",
+                       text: (s.last_wake_calls === null ? "–" : s.last_wake_calls) + " calls, " + num(s.last_wake_reads)})),
+        td(el("span", {cls: "mono", title: "last turn: input / cache read / cache write / output",
+                       text: [u.input, u.cache_read, u.cache_write, u.output].map(num).join(" / ")})),
+        td(String(s.respawns || 0)));
+    });
+  }
+  var SESSION_HEAD = ["role", "session", "state", "task", "last activity", "start ctx / target",
+                      "last wake", "wake tokens in / cr / cw / out", "respawns"];
+
+  function taskRows(tasks) {
+    return tasks.map(function (t) {
+      return el("tr", null,
+        td(el("code", {text: t.task_id})),
+        td([t.title || "", t.kind !== "work" ? el("span", {cls: "muted", text: " (" + t.kind + ")"}) : null], "wrap"),
+        td([badge(t.state), t.reason ? el("span", {cls: "muted", text: " " + t.reason}) : null,
+            t.asked_from ? el("span", {cls: "muted", text: " from " + t.asked_from}) : null]),
+        td(t.branch ? el("code", {text: t.branch}) : el("span", {cls: "muted", text: "–"})),
+        td([prLink(t.pr), " ", t.pr_state ? badge(t.pr_state) : null]),
+        td([t.ci_state ? ["ci ", badge(t.ci_state)] : null, t.test_state ? [" test ", badge(t.test_state)] : null]),
+        td(t.review_state ? badge(t.review_state) : el("span", {cls: "muted", text: "–"})),
+        td(t.queue_position ? "#" + t.queue_position : el("span", {cls: "muted", text: "–"})),
+        td(rel(t.updated_at)));
+    });
+  }
+  var TASK_HEAD = ["task", "title", "state", "branch", "PR", "checks", "review", "queue", "updated"];
+
+  function questionRows(questions) {
+    return questions.map(function (q) {
+      return el("tr", null,
+        td(el("code", {text: q.question_id})),
+        td(q.owner === "client" ? el("strong", {text: "you"}) : el("code", {text: q.owner})),
+        td(badge(q.state)), td("L" + q.level), td(rel(q.created_at)),
+        td(q.deadline === null ? el("span", {cls: "muted", text: "none"}) : rel(q.deadline)),
+        td(q.text, "wrap"));
+    });
+  }
+
+  function clusterView(c, project) {
+    var key = project + "/" + c.order_id;
+    var all = c.sessions.slice();
+    c.tasks.forEach(function (t) { all = all.concat(t.sessions); });
+    var stalled = all.some(function (s) { return s.stalled_at !== null && s.state !== "ended" && s.state !== "lost"; });
+    var mine = c.questions.some(function (q) { return q.owner === "client"; });
+    var flagged = stalled || mine || ["paused", "ready_for_main"].indexOf(c.state) >= 0;
+    var d = el("details", {cls: "cluster" + (flagged ? " flagged" : "")});
+    if (openState[key] !== false) d.open = true;
+    d.addEventListener("toggle", function () { openState[key] = d.open; });
+    var live = all.filter(function (s) { return s.state !== "ended" && s.state !== "lost"; }).length;
+    d.appendChild(el("summary", null,
+      el("h3", null, c.title + " ", badge(c.state), c.reason ? el("span", {cls: "muted", text: " " + c.reason}) : null,
+         stalled ? [" ", badge("stalled")] : null, mine ? [" ", badge("failed", "question for you")] : null),
+      el("div", {cls: "meta"},
+        el("span", null, el("code", {text: c.order_id})),
+        el("span", null, "age ", rel(c.created_at)),
+        el("span", null, el("code", {text: c.branch})),
+        el("span", null, "PR to ", c.default_branch, ": ",
+           c.main_pr === null ? el("span", {text: "not yet"}) : [prLink(c.main_pr), " ", badge(c.main_pr_state)]),
+        el("span", {text: c.tasks.length + " tasks, " + live + " live sessions"}),
+        c.lead_respawns ? el("span", {text: "lead respawns " + c.lead_respawns}) : null,
+        c.depends_on.length ? el("span", {text: "after " + c.depends_on.join(", ")}) : null)));
+    var body = el("div", {cls: "body"});
+    var sess = table(SESSION_HEAD, sessionRows(all));
+    var tasks = table(TASK_HEAD, taskRows(c.tasks));
+    if (!sess && !tasks) add(body, el("p", {cls: "muted", text: "No sessions or tasks yet."}));
+    if (sess) add(body, [el("h4", {text: "sessions"}), sess]);
+    if (tasks) add(body, [el("h4", {text: "tasks"}), tasks]);
+    if (c.questions.length) add(body, [el("h4", {text: "open questions"}),
+      table(["question", "owner", "state", "level", "age", "deadline", "text"], questionRows(c.questions))]);
+    d.appendChild(body);
+    return d;
+  }
+
+  // -- the dependency graph: layered, prerequisites first, dependents indented below
+  function graphView(g) {
+    if (!g.edges.length) return null;
+    var byId = {};
+    g.nodes.forEach(function (n) { byId[n.type + ":" + n.id] = n; });
+    var active = g.edges.filter(function (e) { return e.state === "active"; });
+    var outs = {};  // from -> edges (from depends on to)
+    g.edges.forEach(function (e) { (outs[e.from_type + ":" + e.from] = outs[e.from_type + ":" + e.from] || []).push(e); });
+    var depth = {};
+    function depthOf(k, seen) {
+      if (depth[k] !== undefined) return depth[k];
+      if (seen[k]) return 0;
+      seen[k] = true;
+      var d = 0;
+      active.forEach(function (e) {
+        if (e.from_type + ":" + e.from === k) d = Math.max(d, 1 + depthOf(e.to_type + ":" + e.to, seen));
+      });
+      depth[k] = d;
+      return d;
+    }
+    var keys = {};
+    g.edges.forEach(function (e) { keys[e.from_type + ":" + e.from] = 1; keys[e.to_type + ":" + e.to] = 1; });
+    var list = Object.keys(keys);
+    list.forEach(function (k) { depthOf(k, {}); });
+    list.sort(function (a, b) { return depth[a] - depth[b] || (a < b ? -1 : 1); });
+    var ul = el("ul", {cls: "tree"});
+    list.forEach(function (k) {
+      var n = byId[k], pad = depth[k] * 2;
+      var id = k.split(":").slice(1).join(":");
+      ul.appendChild(el("li", {style: "padding-left:" + pad + "ch"},
+        "● ", el("code", {text: id}), " ", n ? [n.title + " ", badge(n.state)] : el("span", {cls: "muted", text: "(not in view)"})));
+      (outs[k] || []).forEach(function (e) {
+        var why = e.kind + (e.paths && e.paths.length ? ": " + e.paths.join(", ") : "") +
+                  (e.state !== "active" ? "; dropped" + (e.reason ? " (" + e.reason + ")" : "") : (e.reason ? "; " + e.reason : ""));
+        ul.appendChild(el("li", {cls: "edge" + (e.state !== "active" ? " dropped" : ""), style: "padding-left:" + (pad + 2) + "ch"},
+          "└ waits on ", el("code", {text: e.to}), " (" + why + ") ", el("span", {cls: "muted", text: e.edge_id})));
+      });
+    });
+    return [el("h4", {text: "dependency graph (" + active.length + " active edges)"}), ul];
+  }
+
+  var NEEDS = {
+    question: function (n) { return ["question for you ", el("code", {text: n.question_id}), ": ", n.text, " (answer: cluster answer " + n.question_id + " …)"]; },
+    ready_for_main: function (n) { return ["PR #" + n.main_pr + " to main is ready: review and merge it"]; },
+    failed: function (n) { return ["failed" + (n.reason ? ": " + n.reason : "")]; },
+    stalled: function (n) { return [n.role + " ", el("code", {text: n.session_id}), " stalled"]; },
+    paused: function () { return ["paused: resume or cancel"]; }
+  };
+  function needsView(items) {
+    if (!items.length) return null;
+    return el("section", {cls: "needs"}, el("h2", {text: "Needs you (" + items.length + ")"}),
+      el("ul", null, items.map(function (n) {
+        return el("li", null, badge(n.kind === "ready_for_main" ? "ready_for_main" : n.kind === "question" ? "open" : n.kind === "failed" ? "failed" : n.kind === "stalled" ? "stalled" : "paused", n.kind.replace(/_/g, " ")),
+          " ", el("strong", {text: n.project}), " / ", n.title, " ", el("code", {text: n.order_id}), " — ",
+          NEEDS[n.kind] ? NEEDS[n.kind](n) : "", " ", n.since ? rel(n.since) : null);
+      })));
+  }
+
+  function projectView(name, p) {
+    var sec = el("section", null);
+    sec.appendChild(el("h2", null, name + " ",
+      el("span", {cls: "muted", text: "· live " + p.live_count + (p.cap === null || p.cap === undefined ? "" : " / " + p.cap) +
+                 " · held " + p.held.length})));
+    if (p.held_orders.length) sec.appendChild(el("div", {cls: "meta"}, "held (released oldest first): ",
+      p.held_orders.map(function (h, i) { return [i ? ", " : "", "#" + h.position + " ", el("code", {text: h.order_id}), " " + h.title + " (", rel(h.created_at), ")"]; })));
+    // held orders are the line above; a card is for a cluster that has started
+    var started = p.clusters.filter(function (c) { return c.state !== "held"; });
+    if (!started.length) sec.appendChild(el("p", {cls: "muted", text: "No started clusters."}));
+    started.forEach(function (c) { sec.appendChild(clusterView(c, name)); });
+    add(sec, graphView(p.graph));
+    if (p.finished.length) add(sec, [el("h4", {text: "finished (failed until purged; others for a day)"}),
+      table(["order", "title", "state", "reason", "PR to main", "when"], p.finished.map(function (f) {
+        return el("tr", null, td(el("code", {text: f.order_id})), td(f.title, "wrap"), td(badge(f.state)),
+          td(f.reason || ""), td(prLink(f.main_pr)), td(rel(f.updated_at)));
+      }))]);
+    return sec;
+  }
+
+  function eventsView(events) {
+    if (!events.length) return null;
+    return el("details", {cls: "events"}, el("summary", null, el("h2", {style: "display:inline", text: "Recent events (" + events.length + ")"})),
+      table(["id", "when", "type", "order", "details"], events.map(function (e) {
+        var parts = Object.keys(e.fields).sort().map(function (k) {
+          var v = e.fields[k];
+          return k + "=" + (typeof v === "object" ? JSON.stringify(v) : v);
+        });
+        return el("tr", null, td(String(e.id)), td(rel(e.ts)), td(badge(e.type === "stalled" || e.type === "guard_refused" ? "failed" : "", e.type)),
+          td(e.order_id ? el("code", {text: e.order_id}) : ""), td(parts.join("  "), "wrap mono"));
+      })));
+  }
+
+  function render(data) {
+    nowS = Date.now() / 1000;
+    var asof = document.getElementById("asof"), rec = document.getElementById("reconcile");
+    asof.textContent = ""; rec.textContent = "";
+    add(asof, ["as of ", rel(data.snapshot_at)]);
+    add(rec, ["· supervisor last reconciled ", rel(data.last_reconcile)]);
+    var out = [];
+    if (data.store === "missing") {
+      out.push(el("p", {cls: "empty", text: "No store yet: nothing has been pushed on this host."}));
+    } else {
+      if (data.reconcile_stale) out.push(el("div", {cls: "banner warn"},
+        data.last_reconcile === null ? "The supervisor has never reconciled: states below may not be current."
+          : ["The supervisor's last reconcile was ", rel(data.last_reconcile), ": is it running?"]));
+      out.push(needsView(data.needs_you));
+      var names = Object.keys(data.projects);
+      if (!names.length) out.push(el("p", {cls: "empty", text: "No orders yet."}));
+      names.forEach(function (n) { out.push(projectView(n, data.projects[n])); });
+      out.push(eventsView(data.events));
+    }
+    var keepEvents = root.querySelector("details.events");
+    var eventsOpen = keepEvents ? keepEvents.open : false;
+    root.textContent = "";
+    add(root, out);
+    var ev = root.querySelector("details.events");
+    if (ev) ev.open = eventsOpen;
+  }
+
+  function showError(text) {
+    var c = document.getElementById("conn");
+    c.textContent = "";
+    if (text) add(c, el("span", {cls: "badge bad", text: text}));
+  }
+
+  function poll() {
+    fetch(SOURCE, {cache: "no-store", credentials: "omit"}).then(function (r) {
+      return r.json().then(function (body) { return {status: r.status, body: body}; });
+    }).then(function (res) {
+      if (!res.body.ok) { showError("store: " + res.body.error); return; }
+      showError(null);
+      render(res.body);
+    }).catch(function () {
+      showError("cannot reach cluster ui");
+    }).then(function () { setTimeout(poll, POLL_MS); });
+  }
+  poll();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,234 @@
+"""The UI's JSON: `status` (design 2.5) plus what the page needs to answer "what is each
+cluster doing right now, and what is blocked on me", read in one snapshot
+
+The object is a superset of `cluster status --json`: every key `status` returns is here with
+the same value, and the UI's additions are extra keys beside them. Never settings, env,
+prompts, transcript paths or text, briefs, review notes, answers, message bodies or file
+contents: every added field is picked by name below, never copied wholesale from a row.
+"""
+
+import json
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .. import CONTRACT, db, harness, machines, status
+from . import graph_read
+
+#: Spec 3.5 targets, used when a session's bundle cannot be read
+DEFAULT_TARGETS = {"lead": 18_000, "worker": 20_000}
+#: A reconcile older than this is flagged (the supervisor reconciles every 30 s, design 3.2)
+RECONCILE_STALE_S = 120
+#: Terminal clusters still listed: every unpurged `failed`, and others this recent
+FINISHED_WINDOW_S = 24 * 3600
+FINISHED_MAX = 20
+EVENTS_TAIL = 40
+TEXT_MAX = 200
+TITLE_MAX = 120
+#: Event payload fields the UI never forwards (a path into the user's transcripts)
+EVENT_HIDDEN = frozenset({"transcript_path"})
+
+TargetFor = Callable[[str | None, str], int | None]
+
+
+def _clip(value: Any, limit: int = TEXT_MAX) -> Any:
+    if isinstance(value, str) and len(value) > limit:
+        return value[: limit - 1] + "…"
+    return value
+
+
+def _json(value: str | None) -> Any:
+    return None if value is None else json.loads(value)
+
+
+def target_reader(cluster_home: Path) -> TargetFor:
+    """`(bundle ref, role) -> start-context target`: only the manifest's
+    `start_context_target` is read, never any other setting; lead uses `lead`, every other
+    role `worker`"""
+    cache: dict[str, dict[str, int]] = {}
+
+    def targets(ref: str | None) -> dict[str, int]:
+        ref = ref or harness.DEFAULT_REF
+        if ref not in cache:
+            found: dict[str, int] = {}
+            try:
+                manifest = json.loads(
+                    (harness.bundle_dir(cluster_home, ref) / "manifest.json").read_text())
+                raw = manifest.get("start_context_target", {})
+                found = {k: int(raw[k]) for k in DEFAULT_TARGETS if isinstance(raw.get(k), int)}
+            except (OSError, ValueError, AttributeError, harness.BundleError):
+                found = {}
+            cache[ref] = {**DEFAULT_TARGETS, **found}
+        return cache[ref]
+
+    def target_for(ref: str | None, role: str) -> int | None:
+        return targets(ref)["lead" if role == "lead" else "worker"]
+
+    return target_for
+
+
+def _session_extra(row: sqlite3.Row, task_titles: dict[str, str], bundle: str | None,
+                   target_for: TargetFor) -> dict[str, Any]:
+    times = [t for t in (row["last_hook_at"], row["last_turn_at"], row["created_at"])
+             if t is not None]
+    return {"task_id": row["task_id"],
+            "task_title": _clip(task_titles.get(row["task_id"] or ""), TITLE_MAX),
+            "parent_session_id": row["parent_session_id"],
+            "model": row["model"], "effort": row["effort"], "respawns": row["respawns"],
+            "created_at": row["created_at"], "last_turn_at": row["last_turn_at"],
+            "last_hook_at": row["last_hook_at"], "last_activity": max(times),
+            "waiting_since": row["waiting_since"], "stalled_at": row["stalled_at"],
+            "start_context_target": target_for(row["bundle"] or bundle, row["role"])}
+
+
+def _pr_extra(row: sqlite3.Row) -> dict[str, Any]:
+    url = row["url"]
+    return {"test_state": row["test_state"], "queued_at": row["queued_at"],
+            "url": url if isinstance(url, str) and url.startswith("https://") else None,
+            "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+
+def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
+                    target_for: TargetFor) -> None:
+    """Add the UI's fields to one `status` cluster object, in place; nothing of status's own
+    values changes"""
+    oid = c["order_id"]
+    o = conn.execute("SELECT * FROM orders WHERE order_id = ?", (oid,)).fetchone()
+    tasks = {t["task_id"]: t for t in conn.execute(
+        "SELECT * FROM tasks WHERE order_id = ?", (oid,))}
+    titles = {tid: t["title"] for tid, t in tasks.items()}
+    sessions = {s["session_id"]: s for s in conn.execute(
+        "SELECT * FROM sessions WHERE order_id = ?", (oid,))}
+    prs = {p["number"]: p for p in conn.execute("SELECT * FROM prs WHERE order_id = ?", (oid,))}
+    queue = sorted((t for t in tasks.values() if t["state"] == "in_queue"),
+                   key=lambda t: (t["delivered_at"] is None, t["delivered_at"] or 0,
+                                  t["created_at"]))
+    position = {t["task_id"]: i for i, t in enumerate(queue, 1)}
+
+    main_pr = c["main_pr"]
+    main_row = prs.get(main_pr) if main_pr is not None else None
+    if main_row is not None:
+        main_state = main_row["state"]
+    elif main_pr is None:
+        main_state = None
+    else:  # the PR to main is mirrored on the order, not in `prs`: its state follows the order
+        main_state = {"merged": "merged", "cancelled": "closed"}.get(c["state"], "open")
+    c.update({
+        "branch": f"cluster/{c['cluster_id']}", "kind": o["kind"], "repo": o["repo"],
+        "default_branch": o["default_branch"], "depends_on": _json(o["depends_on"]) or [],
+        "created_at": o["created_at"], "released_at": o["released_at"],
+        "paused_at": o["paused_at"], "updated_at": o["updated_at"],
+        "lead_respawns": o["lead_respawns"], "main_pr_state": main_state,
+    })
+    for s in c["sessions"]:
+        s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for))
+    for t in c["tasks"]:
+        row = tasks[t["task_id"]]
+        pr = prs.get(t["pr"]) if t["pr"] is not None else None
+        t.update({"title": _clip(row["title"], TITLE_MAX), "reason": row["reason"],
+                  "branch": row["branch"], "asked_from": row["asked_from"],
+                  "delivered_at": row["delivered_at"], "queue_position":
+                  position.get(t["task_id"]), "created_at": row["created_at"],
+                  "updated_at": row["updated_at"],
+                  "pr_state": pr["state"] if pr else None,
+                  "ci_state": pr["ci_state"] if pr else None,
+                  "test_state": pr["test_state"] if pr else None,
+                  "review_state": pr["review_state"] if pr else None})
+        for s in t["sessions"]:
+            s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for))
+    questions = {q["question_id"]: q for q in conn.execute(
+        "SELECT question_id, created_at, claimed_by, claimed_at FROM questions"
+        " WHERE order_id = ?", (oid,))}
+    for q in c["questions"]:
+        row = questions[q["question_id"]]
+        q.update({"created_at": row["created_at"], "claimed_by": row["claimed_by"],
+                  "claimed_at": row["claimed_at"]})
+    for p in c["prs"]:
+        p.update(_pr_extra(prs[p["number"]]))
+
+
+def _held(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT order_id, title, created_at, depends_on FROM orders"
+                        " WHERE project = ? AND state = 'held' ORDER BY created_at, rowid",
+                        (project,))
+    return [{"order_id": r["order_id"], "title": _clip(r["title"], TITLE_MAX),
+             "created_at": r["created_at"], "depends_on": _json(r["depends_on"]) or [],
+             "position": i} for i, r in enumerate(rows, 1)]
+
+
+def _finished(conn: sqlite3.Connection, project: str, now: float) -> list[dict[str, Any]]:
+    terminal = sorted(machines.CLUSTER.terminal)
+    marks = ", ".join("?" for _ in terminal)
+    rows = conn.execute(
+        f"SELECT * FROM orders WHERE project = ? AND state IN ({marks})"
+        " AND ((state = 'failed' AND cleaned_at IS NULL) OR updated_at >= ?)"
+        " ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+        (project, *terminal, now - FINISHED_WINDOW_S, FINISHED_MAX))
+    return [{"order_id": r["order_id"], "cluster_id": r["cluster_id"],
+             "title": _clip(r["title"], TITLE_MAX), "state": r["state"], "reason": r["reason"],
+             "main_pr": r["main_pr"], "updated_at": r["updated_at"]} for r in rows]
+
+
+def _event(row: sqlite3.Row) -> dict[str, Any]:
+    payload = json.loads(row["payload"])
+    fields = {k: _clip(v) for k, v in payload.items() if k not in EVENT_HIDDEN}
+    return {"id": row["id"], "ts": row["ts"], "type": row["type"], "project": row["project"],
+            "order_id": row["order_id"], "cluster_id": row["cluster_id"], "fields": fields}
+
+
+def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
+    """What waits on the user, most urgent first: client-owned questions, PRs ready for main,
+    failed clusters, stalled sessions, paused clusters"""
+    found: list[tuple[int, dict[str, Any]]] = []
+    for name, p in projects.items():
+        for c in p["clusters"]:
+            base = {"project": name, "order_id": c["order_id"], "title": c["title"]}
+            for q in c["questions"]:
+                if q["owner"] == "client":
+                    found.append((0, {**base, "kind": "question", "question_id":
+                                      q["question_id"], "text": _clip(q["text"]),
+                                      "since": q["created_at"]}))
+            if c["state"] == "ready_for_main":
+                found.append((1, {**base, "kind": "ready_for_main", "main_pr": c["main_pr"],
+                                  "since": c["updated_at"]}))
+            every = c["sessions"] + [s for t in c["tasks"] for s in t["sessions"]]
+            for s in every:
+                if s["stalled_at"] is not None and s["state"] not in ("ended", "lost"):
+                    found.append((3, {**base, "kind": "stalled", "session_id": s["session_id"],
+                                      "role": s["role"], "since": s["stalled_at"]}))
+            if c["state"] == "paused":
+                found.append((4, {**base, "kind": "paused", "since": c["paused_at"]}))
+        for f in p["finished"]:
+            if f["state"] == "failed":
+                found.append((2, {"project": name, "order_id": f["order_id"],
+                                  "title": f["title"], "kind": "failed", "reason": f["reason"],
+                                  "since": f["updated_at"]}))
+    found.sort(key=lambda item: (item[0], item[1]["since"] or now))
+    return [item for _, item in found]
+
+
+def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) -> dict[str, Any]:
+    """The UI's one object, read in one snapshot; `conn` None means no store yet"""
+    if conn is None:
+        return {"ok": True, "contract": CONTRACT, "store": "missing", "snapshot_at": now,
+                "as_of": None, "last_reconcile": None, "reconcile_stale": True,
+                "projects": {}, "needs_you": [], "events": []}
+    target_for = target_reader(cluster_home)
+    with db.read(conn):
+        out = status._status(conn, None, None)  # noqa: SLF001 - inside our own snapshot
+        for name, p in out["projects"].items():
+            for c in p["clusters"]:
+                _enrich_cluster(conn, c, target_for)
+            p["cap"] = None  # the cap lives in the client's config, not in the store
+            p["held_orders"] = _held(conn, name)
+            p["finished"] = _finished(conn, name, now)
+            p["graph"] = graph_read.read_graph(conn, name)
+        tail = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?",
+                            (EVENTS_TAIL,)).fetchall()
+    as_of = out["as_of"]
+    out.update({"store": "ok", "snapshot_at": now, "last_reconcile": as_of,
+                "reconcile_stale": as_of is None or now - as_of > RECONCILE_STALE_S,
+                "needs_you": _needs_you(out["projects"], now),
+                "events": [_event(r) for r in tail]})
+    return out
