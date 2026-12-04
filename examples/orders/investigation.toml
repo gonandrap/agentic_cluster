@@ -1,0 +1,10 @@
+# An investigation: findings, not code. Its brief lives in its own file; no order_id, so the
+# client derives one from the project, the title and this file's content.
+kind = "investigation"
+project = "shop"
+repo = "acme/shop"
+default_branch = "main"
+title = "Why checkout p95 doubled last week"
+brief_file = "investigation-brief.md"
+ci_checks = ["ci"]
+ci_timeout_min = 30

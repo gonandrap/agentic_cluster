@@ -10,7 +10,7 @@
   "connectors": false,
   "bundled_skills": false,
   "git_instructions": false,
-  "plugins": {},
+  "plugins": {"cc-plugin-easel@builtin": false, "easel@builtin": false},
   "tool_search": true,
   "chrome": false,
   "rotation": {"soft_pct": 50, "hard_pct": 75},
@@ -40,7 +40,8 @@
       "deny_tools": [
         "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree", "ListAgents",
         "SendMessage", "ReportFindings", "ScheduleWakeup", "Workflow",
-        "Artifact", "ArtifactComments", "ArtifactData"
+        "Artifact", "ArtifactComments", "ArtifactData",
+        "SendFeedback", "Skill"
       ],
       "settings": {}
     },
@@ -52,7 +53,8 @@
         "Agent", "Edit", "Write", "NotebookEdit", "Monitor", "WebFetch", "WebSearch",
         "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree", "ListAgents",
         "SendMessage", "ReportFindings", "ScheduleWakeup", "Workflow",
-        "Artifact", "ArtifactComments", "ArtifactData"
+        "Artifact", "ArtifactComments", "ArtifactData",
+        "SendFeedback", "Skill"
       ],
       "settings": {}
     },
