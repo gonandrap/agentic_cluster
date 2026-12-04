@@ -31,6 +31,8 @@ GROUPS: dict[str, dict[str, str]] = {
         "ask": "ask your parent a question",
         "claim": "claim a question",
         "escalate": "send a question up",
+        "withdraw": "withdraw a question (lead or client)",
+        "question": "show <qid>: a question and its whole answer",
         "wait": "block until events for this lead exist",
         "complete": "declare the order complete",
         "learning": "emit a learning",
@@ -56,8 +58,9 @@ VERBS = {verb for group in GROUPS.values() for verb in group}
 HANDLERS: dict[str, tuple[str, int]] = {
     "push": ("cluster.client_verbs:run", 3),
     "release": ("cluster.client_verbs:run", 3),
-    # `answer` is also a lead verb (2.2); step 10 routes a session's call by its verb record
-    "answer": ("cluster.client_verbs:run", 3),
+    # `answer` is a lead verb (2.2) and a client verb (2.1): the caller's verb record decides,
+    # and both reach `questions.apply_answer`
+    "answer": ("cluster.session_verbs:answer_verb", 10),
     "feedback": ("cluster.client_verbs:run", 3),
     "cancel": ("cluster.client_verbs:run", 3),
     "pause": ("cluster.client_verbs:run", 3),
@@ -67,11 +70,15 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "events": ("cluster.client_verbs:run", 3),
     "send": ("cluster.mailbox:send_verb", 10),
     "purge": ("cluster.cleanup:purge_verb", 9),
-    "inbox": ("cluster.inbox:inbox_verb", 13),
+    # `inbox` is a client verb (2.1, step 13) and a session verb (2.2): a verb record routes
+    # it to the session's own messages, else step 13's client inbox runs
+    "inbox": ("cluster.session_verbs:inbox_verb", 13),
     "task": ("cluster.session_verbs:run", 10),
     "ask": ("cluster.session_verbs:run", 10),
     "claim": ("cluster.session_verbs:run", 10),
     "escalate": ("cluster.session_verbs:run", 10),
+    "withdraw": ("cluster.session_verbs:withdraw_verb", 10),
+    "question": ("cluster.session_verbs:run", 10),
     "wait": ("cluster.session_verbs:run", 10),
     "complete": ("cluster.session_verbs:run", 10),
     "learning": ("cluster.session_verbs:run", 10),

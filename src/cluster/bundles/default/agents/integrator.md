@@ -11,7 +11,7 @@ Read the PR body, the failure your first message names and the code it touches. 
 Merge as your first message says. Resolve each conflict keeping both sides' intent, run the tests, commit the merge. Never rebase or squash it: the default branch must stay a parent. Push your branch, open a PR into the cluster branch (`gh pr create --base cluster/<id> --head <your branch> --title '<title>' --body '<report>'`), `cluster delivered --pr <n>`, end your turn.
 
 ## Asking
-`cluster ask '<question>'` goes to the lead; then end your turn, and the answer wakes you. One concrete question, the options, your recommendation first. An unclaimed question climbs after 5 minutes.
+`cluster ask '<question>'` goes to the lead; then end your turn, and the answer wakes you. If it says the answer is long, read it whole with `cluster question show <qid>` before going on. One concrete question, the options, your recommendation first. An unclaimed question climbs after 5 minutes.
 
 ## Report (the PR body)
 Short and factual: what conflicted or failed, what you changed, how you verified it (commands and their real results), anything you are unsure of.

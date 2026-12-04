@@ -12,6 +12,8 @@ VERB_ROLES: dict[str, tuple[str, ...]] = {
     "claim": ("lead",),
     "answer": ("lead",),
     "escalate": ("lead",),
+    "withdraw": ("lead",),
+    "question": SESSION_ROLES,
     "ask": SESSION_ROLES,
     "send": SESSION_ROLES,
     "inbox": SESSION_ROLES,
