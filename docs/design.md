@@ -396,8 +396,13 @@ writes, `autoMemoryEnabled`, `disableAllHooks, hooks, apiKeyHelper`, command-run
 (`statusLine`, `otelHeadersHelper`, `awsAuthRefresh`, ...), MCP enabling keys and
 `cleanupPeriodDays`, and in `env` `PATH, HOME` and names starting `CLAUDE_`, `ANTHROPIC_`, `NODE_`,
 `CLUSTER_`, `GH_`, `GIT_`. `auto_mode` holds only `environment, allow, soft_deny, hard_deny, deny`
-(string lists). The supervisor runs the same check (`harness.check_tracked_settings`) over a
-tree's tracked `.claude/settings.json`.
+(string lists). A tree's tracked `.claude/settings.json` (and `.claude/settings.local.json` if
+tracked) gets a narrower check, `harness.guard_breaking_keys`: only keys that break the guards
+refuse it (`disableAllHooks`, `apiKeyHelper` and the other command-running helpers, MCP
+auto-enable keys, a bypass `permissions.defaultMode`, and `env` names the scrub list or the
+prefixes above cover). Tracked `hooks`, `permissions` and other keys are allowed and reported
+(`tracked_settings`: files, keys, hook events) for an event. At clone time the check reads
+`origin/<default>` before `cluster/<id>` is pushed, so a refused order pushes nothing.
 
 **Per-session settings file**, by deep merge (objects merge, lists concatenate without duplicates,
 scalars replace), later wins: bundle `settings`; `roles.<role>.settings`; the cluster's part:
@@ -411,8 +416,8 @@ list of names that would switch off or reroute the hook or override the settings
 **Setting sources:** `project` only (a session can write `.claude/settings.local.json`). **Fact
 (probes, A, `project,local`):** user plugin hooks dropped; the `--settings` hook ran; auth worked;
 permission mode stayed `auto` from an unfound source, hence explicit. A tracked
-`.claude/settings.json` still applies; the supervisor refuses a tree whose tracked settings set
-`disableAllHooks` or `apiKeyHelper`.
+`.claude/settings.json` still applies; the supervisor refuses a tree whose tracked settings break
+the guards (above).
 
 **User memory.** **Fact (probes, A):** `~/.claude/CLAUDE.md` and `~/.claude/rules/*` load for any cwd
 under home without the user source. With `exclude`, they and every `CLAUDE.md` above `CLUSTER_HOME`
@@ -457,7 +462,12 @@ PostToolUse (paths, mail), Stop (turn end, usage) and StopFailure never block; f
 **Pre-push hooks.** The clone's hook refuses any remote ref but `refs/heads/work/<cluster_id>/*`. The
 supervisor pushes with `-c core.hooksPath=$CLUSTER_HOME/hooks/supervisor`, whose hook refuses a
 remote ref equal to `refs/heads/<default>`. Every guard on `main`, here and in PreToolUse, compares
-the exact ref, never a substring.
+the exact ref, never a substring. A project script can repoint `core.hooksPath` for the whole
+clone, so `prepush.ensure_guard` re-pins it, rewrites the hook files and refuses a clone whose
+config sets `include.*`, `includeIf.*`, `extensions.worktreeConfig` or a worktree-level
+`core.hooksPath`; the supervisor runs it before every spawn, resume and reconcile tick and emits
+an event when it repaired something. The pinned directory chains the standard client-side hooks
+to the clone's `.git/hooks` (pre-push after the cluster's check).
 
 ### 3.8 Questions
 
@@ -522,7 +532,10 @@ Sessions run as the user's `gh` login, so the guard on `main` is local: the hook
 hooks, the supervisor as sole internal merger. Role identity comes from hook records. Not stopped in
 v0: a script, Makefile or test that pushes or merges; a git alias in the user's global config;
 Python or curl using `gh auth token`; a `claude -p` child loading user settings; a tracked project
-settings hook. A session can read the user's credentials.
+settings hook. A session can read the user's credentials. A project's own git hooks run only from
+the clone's `.git/hooks`: hooks kept elsewhere and reached through `core.hooksPath` (a
+`.husky`-style directory) do not run, since the pin replaces that value. A hooksPath change made
+between two `ensure_guard` runs is open until the next one.
 
 Optional, costs nothing, where the plan allows: a ruleset on `main` requiring a pull request (no new
 identity; it stops direct pushes by anything, scripts included), and one on `cluster/*` requiring
