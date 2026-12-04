@@ -1,10 +1,16 @@
+import json
 import os
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fakes.fake_claude import FakeClaude
 from fakes.fake_gh import FakeGh
+
+from cluster import db
+from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
 BLOCKED = ("claude", "gh")
@@ -27,6 +33,36 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("GH_CONFIG_DIR", str(root / "gh-config"))
     for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO"):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def cluster_home(tmp_path, monkeypatch) -> Path:
+    """Every test gets its own `$CLUSTER_HOME`; nothing touches `~/.cluster`"""
+    home = tmp_path / "cluster-home"
+    monkeypatch.setenv("CLUSTER_HOME", str(home))
+    return home
+
+
+@pytest.fixture
+def conn(cluster_home) -> Iterator[sqlite3.Connection]:
+    """A connection to this test's store, created and migrated"""
+    c = db.connect()
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def cli(capsys) -> Callable[..., tuple[int, dict[str, Any]]]:
+    """Run `cluster <args> --json` in process; returns (exit code, the one printed object)"""
+
+    def run(*args: str) -> tuple[int, dict[str, Any]]:
+        capsys.readouterr()
+        code = main([*args, "--json"])
+        lines = capsys.readouterr().out.strip().splitlines()
+        assert len(lines) == 1, lines
+        return code, json.loads(lines[0])
+
+    return run
 
 
 @pytest.fixture

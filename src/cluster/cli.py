@@ -1,6 +1,10 @@
 """The `cluster` command: every verb the design names, as a stub until its build step lands"""
 
+import importlib
+import importlib.util
 import sys
+from collections.abc import Callable
+from typing import cast
 
 from . import CONTRACT, __version__
 
@@ -16,6 +20,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "pause": "pause an order",
         "resume": "resume a paused order",
         "sync": "merge current main into a cluster branch",
+        "purge": "delete what a failed cluster kept",
         "status": "what the UI shows",
         "events": "events after a cursor",
         "inbox": "client-owned questions, ready and failed orders",
@@ -45,6 +50,52 @@ GROUPS: dict[str, dict[str, str]] = {
 
 VERBS = {verb for group in GROUPS.values() for verb in group}
 
+#: Every verb's handler, `module:function` with signature `(verb, argv) -> exit code`, and the
+#: build step that implements it (design 7). A step creates its module and function; it never
+#: edits this table. A module or function that does not exist yet is "not implemented".
+HANDLERS: dict[str, tuple[str, int]] = {
+    "push": ("cluster.client_verbs:run", 3),
+    "release": ("cluster.client_verbs:run", 3),
+    # `answer` is also a lead verb (2.2); step 10 routes a session's call by its verb record
+    "answer": ("cluster.client_verbs:run", 3),
+    "feedback": ("cluster.client_verbs:run", 3),
+    "cancel": ("cluster.client_verbs:run", 3),
+    "pause": ("cluster.client_verbs:run", 3),
+    "resume": ("cluster.client_verbs:run", 3),
+    "sync": ("cluster.client_verbs:run", 3),
+    "status": ("cluster.client_verbs:run", 3),
+    "events": ("cluster.client_verbs:run", 3),
+    "send": ("cluster.mailbox:send_verb", 10),
+    "purge": ("cluster.cleanup:purge_verb", 9),
+    "inbox": ("cluster.inbox:inbox_verb", 13),
+    "task": ("cluster.session_verbs:run", 10),
+    "ask": ("cluster.session_verbs:run", 10),
+    "claim": ("cluster.session_verbs:run", 10),
+    "escalate": ("cluster.session_verbs:run", 10),
+    "wait": ("cluster.session_verbs:run", 10),
+    "complete": ("cluster.session_verbs:run", 10),
+    "learning": ("cluster.session_verbs:run", 10),
+    "delivered": ("cluster.session_verbs:run", 10),
+    "review": ("cluster.session_verbs:run", 10),
+    "edge": ("cluster.graph:edge_verb", 11),
+    "harness": ("cluster.harness:harness_verb", 4),
+    "hook": ("cluster.hook:main", 7),
+    "supervisor": ("cluster.supervisor:main", 9),
+    "client": ("cluster.thin_client:main", 13),
+    "ui": ("cluster.ui:main", 14),
+}
+
+Handler = Callable[[str, list[str]], int]
+
+
+def handler_for(verb: str) -> Handler | None:
+    """The verb's handler, or None while its build step has not landed"""
+    module_name, _, function = HANDLERS[verb][0].partition(":")
+    if importlib.util.find_spec(module_name) is None:
+        return None
+    found = getattr(importlib.import_module(module_name), function, None)
+    return cast(Handler, found) if callable(found) else None
+
 
 def usage() -> str:
     lines = ["usage: cluster [--version] [--help] <verb> [args...]", ""]
@@ -68,7 +119,10 @@ def main(argv: list[str] | None = None) -> int:
     if verb not in VERBS:
         print(f"cluster: unknown verb {verb!r}\n\n{usage()}", file=sys.stderr)
         return 2
-    print(f"cluster {verb}: not implemented", file=sys.stderr)
+    handler = handler_for(verb)
+    if handler is not None:
+        return handler(verb, args[1:])
+    print(f"cluster {verb}: not implemented (build step {HANDLERS[verb][1]})", file=sys.stderr)
     return 1
 
 

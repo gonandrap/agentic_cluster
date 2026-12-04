@@ -1,0 +1,67 @@
+"""Minimal rows for tests, inserted straight into the store in a given state"""
+
+import sqlite3
+
+from cluster import db
+
+
+def order(conn: sqlite3.Connection, order_id: str = "o-1", state: str = "held",
+          project: str = "p", cluster_id: str | None = None, main_pr: int | None = None) -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+            " brief, ci_timeout_min, default_branch, state, main_pr, created_at, updated_at)"
+            " VALUES (?, ?, 'h', ?, 'o/r', 'work', 't', 'b', 45, 'main', ?, ?, 1, 1)",
+            (order_id, cluster_id or f"k-{order_id}", project, state, main_pr))
+
+
+def task(conn: sqlite3.Connection, task_id: str, state: str, order_id: str = "o-1",
+         asked_from: str | None = None) -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO tasks (task_id, order_id, kind, title, brief, state, asked_from,"
+            " created_at, updated_at) VALUES (?, ?, 'work', 't', 'b', ?, ?, 1, 1)",
+            (task_id, order_id, state, asked_from))
+
+
+def question(conn: sqlite3.Connection, question_id: str, state: str = "open",
+             owner: str = "client", order_id: str = "o-1", deadline: float | None = None,
+             level: int = 2) -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO questions (question_id, order_id, asker_session_id, owner, level, text,"
+            " state, deadline, created_at) VALUES (?, ?, 's-asker', ?, ?, 'why?', ?, ?, 1)",
+            (question_id, order_id, owner, level, state, deadline))
+
+
+def session(conn: sqlite3.Connection, session_id: str, state: str, order_id: str = "o-1",
+            task_id: str | None = None, role: str = "worker") -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO sessions (session_id, name, order_id, task_id, role, state, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 1)",
+            (session_id, f"name-{session_id}", order_id, task_id, role, state))
+
+
+def command(conn: sqlite3.Connection, command_id: str, state: str,
+            order_id: str | None = "o-1") -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO commands (command_id, verb, issuer, order_id, mode, args, args_hash,"
+            " state, created_at) VALUES (?, 'cancel', 'client', ?, 'A', '{}', 'h', ?, 1)",
+            (command_id, order_id, state))
+
+
+def edge(conn: sqlite3.Connection, edge_id: str, state: str) -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO edges (edge_id, project, kind, from_type, from_id, to_type, to_id,"
+            " state, created_at) VALUES (?, 'p', 'observed', 'task', 't-b', 'task', 't-a', ?, 1)",
+            (edge_id, state))
+
+
+def pr(conn: sqlite3.Connection, number: int, state: str, order_id: str = "o-1") -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO prs (order_id, number, task_id, base, state, created_at, updated_at)"
+            " VALUES (?, ?, 't-1', 'cluster/k-1', ?, 1, 1)", (order_id, number, state))

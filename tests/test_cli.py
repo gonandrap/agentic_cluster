@@ -3,7 +3,8 @@ import sys
 
 import pytest
 
-from cluster.cli import VERBS, main
+from cluster import client_verbs
+from cluster.cli import HANDLERS, VERBS, handler_for, main
 
 
 def test_version_names_the_contract(capsys):
@@ -20,10 +21,17 @@ def test_help_lists_every_verb_group(capsys):
         assert f"  {verb} " in out
 
 
-@pytest.mark.parametrize("verb", sorted(VERBS))
-def test_every_verb_is_a_stub(verb, capsys):
+def test_every_verb_has_a_handler_and_a_build_step():
+    assert set(HANDLERS) == VERBS
+    assert {v for v, (target, step) in HANDLERS.items() if step == 3} == set(client_verbs.VERBS)
+    for target, step in HANDLERS.values():
+        assert target.startswith("cluster.") and ":" in target and 3 <= step <= 14
+
+
+@pytest.mark.parametrize("verb", sorted(v for v in VERBS if handler_for(v) is None))
+def test_verbs_of_steps_not_landed_are_stubs(verb, capsys):
     assert main([verb, "--json"]) == 1
-    assert "not implemented" in capsys.readouterr().err
+    assert "not implemented (build step" in capsys.readouterr().err
 
 
 def test_unknown_verb_is_refused(capsys):

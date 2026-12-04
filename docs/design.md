@@ -40,37 +40,56 @@ error, ...}`. State: `$CLUSTER_HOME/cluster.db` (default `~/.cluster`). Events a
 increasing `id`; consumers read `events --after <id>` and own their cursor (at-least-once). Every
 payload carries `"contract": 1`.
 
+**Exit codes.** Every verb prints its one object whatever happens; a crash never looks like a
+refusal.
+
+| Exit | Meaning | `error` |
+|---|---|---|
+| 0 | ok | |
+| 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused` |
+| 2 | bad arguments (integers range-checked) | `bad_args` |
+| 3 | the store stayed locked past `busy_timeout` | `busy` |
+| 4 | internal: a crash (traceback on stderr) or a store newer than the code | `internal`, `schema_too_new` |
+
 **Write discipline.** SQLite in WAL mode, `busy_timeout` 5000 ms, every write in `BEGIN IMMEDIATE`.
 Every state change is a compare-and-set: `UPDATE ... SET state=:to WHERE id=:id AND state=:from`
 (plus owner or deadline conditions where stated); rowcount 0 returns `{ok: false, error:
 "state_changed", state: <current>}`. Claim, answer and deadline escalation race only through these
-updates, so exactly one wins.
+updates, so exactly one wins. Each state machine has one transition function that refuses a move
+its table does not list and appends the move's event in the same transaction. A move that keeps the
+state (escalation, `open` to `open`) must be guarded on the current owner and change it; every
+question move is guarded on the owner, a `timeout` escalation also on the deadline.
 
 **Idempotency.** Mutating client verbs require `--command-id <id>`; `push` uses `--order-id`. The
 key is stored with `args_hash` (sha256 of the canonical JSON of the arguments, a brief file's
 content rather than its path). Same key, same hash: the stored result with `duplicate: true`. Same
-key, different hash: refused (`command_id_reused`, `order_id_reused`). Session verbs use the tool
-call's `tool_use_id` (3.7) as their key.
+key, different hash: refused (`command_id_reused`, `order_id_reused`). A command id names one
+attempt: a refusal is stored under it too (`commands.state` `failed`) and replayed with `duplicate:
+true` and no new event. A rejected push is stored under `push/<order_id>`: the identical retry
+replays it; a corrected push under the same order id is evaluated afresh. The hash covers the verb.
+Session verbs use the tool call's `tool_use_id` (3.7) as their key.
 
 **Modes.** S: validated and applied in the verb's own transaction. A: validated synchronously, then
 recorded as a `commands` row the supervisor applies; the outcome arrives as events, a failure as
-`command_failed`.
+`command_failed`. A is validated against the order's **projected** state: its state with its
+`pending` commands applied oldest first, each where the cluster table allows it (as the supervisor
+will). So `pause` then `resume` is accepted at once, and nothing after a pending `cancel`.
 
 ### 2.1 Client verbs
 
 | Verb | Arguments | Mode | Effect |
 |---|---|---|---|
-| `push` | `--order-id --project --repo <owner/name> --title --brief <text or @file>` `[--kind work\|review] [--pr <n>] [--depends-on <order_id,...>] [--model] [--effort] [--ci-check <name>]... [--test-cmd <cmd>] [--ci-timeout <min>] [--bundle <name@version>]` | S | Order `held`. `@file` is read at push and its content stored (UTF-8, at most 64 KiB). Rejects `no_ci` (neither CI flag), `cycle`, `bad_args`, `bad_bundle`. |
+| `push` | `--order-id --project --repo <owner/name> --default-branch <name> --title --brief <text or @file>` `[--kind work\|review] [--pr <n>] [--depends-on <order_id,...>] [--model] [--effort] [--ci-check <name>]... [--test-cmd <cmd>] [--ci-timeout <min>] [--bundle <name@version>]` | S | Order `held`. `@file` is read at push and its content stored (UTF-8, at most 64 KiB). Rejects `no_ci` (neither CI flag), `cycle`, `bad_args`, `bad_bundle`. Each `--depends-on` must name an order already pushed, in the same project, not `cancelled` or `failed` (else `bad_args`). `--default-branch` is recorded; no generated branch may contain it (3.1); the supervisor fails the cluster at `starting` if the repository's default branch differs (`default_branch_mismatch`). |
 | `release` | `<order_id>` | S | `held` to `starting`; the supervisor sets it up. |
 | `answer` | `<question_id> <text>` | S | Answers a question owned by `client`. |
-| `send` | `<order_id> <text>` | S | Message to the lead (delivered A). |
-| `feedback` | `<order_id> --kind review\|merged\|closed [--text]` | A | `review`: change requests on the `main` PR, to the lead; cluster to `running`. `merged`, `closed`: to `merged`, `cancelled` (also detected by polling). |
+| `send` | `<order_id> <text>` | S | Message to the lead (delivered A). Step 10. |
+| `feedback` | `<order_id> --kind review\|merged\|closed [--text]` | A | Only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`). `review` (needs `--text`): change requests on the `main` PR, to the lead; cluster to `running`. `merged`, `closed`: to `merged`, `cancelled` (also detected by polling). |
 | `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. |
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
-| `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. |
+| `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
 | `events` | `--after <id> [--limit n]` | read | Events in id order. |
-| `inbox` | | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`. |
+| `inbox` | | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`. Step 13. |
 
 ### 2.2 Session verbs
 
@@ -112,6 +131,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `edge` | `edge_id, kind` (`declared`, `observed`), `from, to, paths` |
 | `edge_dropped` | `edge_id, reason` (`target_dead`, `lead_override`) |
 | `pr_opened` | `task_id, pr, base, head_sha` |
+| `pr_state` | `task_id, pr, from, to` (internal PR mirror, 2.4) |
 | `integrated` | `task_id, pr, merge_sha, method` (`squash`, `fast_forward`) |
 | `needs_repair` | `task_id, pr, cause` (`sync_conflict`, `ci_red`, `ci_timeout`, `review_fail`, `main_conflict`), `repairer_session_id` |
 | `synced` | `main_sha, cluster_sha` |
@@ -137,7 +157,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `starting` | Clone, branch, trust, lead spawn | `running`, `failed`, `cancelled` |
 | `running` | Lead and workers working | `paused`, `finishing`, `cancelled`, `failed` |
 | `paused` | Sessions stopped, question deadlines frozen | `running`, `cancelled` |
-| `finishing` | Predecessors merged, `main` synced in, CI, PR to `main` | `ready_for_main`, `running` (CI red on the cluster branch), `cancelled`, `failed` |
+| `finishing` | Predecessors merged, `main` synced in, CI, PR to `main` | `ready_for_main`, `running` (CI red on the cluster branch, `feedback review`), `merged` (the user merged during a re-sync), `cancelled`, `failed` |
 | `ready_for_main` | PR to `main` green; sessions stopped | `merged`, `finishing` (re-sync after another merge), `running` (`feedback review`), `cancelled` (`feedback closed`, `cancel`) |
 | `merged`, `cancelled`, `failed` | Terminal | |
 
@@ -157,9 +177,9 @@ which runs nothing. One sent back re-enters live even over the cap; the cap gove
 |---|---|
 | `pending` | `running`, `failed` (a declared dependency failed: `dependency_failed`), `cancelled` |
 | `running` | `asking`, `in_queue`, `failed`, `cancelled` |
-| `asking` | `running`, `failed`, `cancelled` |
+| `asking` | back to where it came from (`running` or `repair`, kept in `asked_from`), `failed`, `cancelled` |
 | `in_queue` | `repair`, `integrated`, `failed`, `cancelled` |
-| `repair` | `in_queue`, `failed`, `cancelled` |
+| `repair` | `in_queue`, `asking` (a repairer asks), `failed`, `cancelled` |
 | `integrated`, `failed`, `cancelled` | Terminal |
 
 A failed declared dependency fails its dependents and tells the lead, who may create replacements.
@@ -171,13 +191,30 @@ Only observed edges to dead targets are dropped.
 of 5 sends a question to `client` at level 5; v0 chains have two levels (worker, lead), so it binds
 only with v1 sub-leads.
 
-**Session:** `spawning`, `working`, `idle`, `parked`, `ended`, `lost`.
+**Session:**
+
+| State | Next |
+|---|---|
+| `spawning` | `working`, `idle`, `parked`, `ended`, `lost` |
+| `working` | `idle`, `parked`, `ended`, `lost` |
+| `idle`, `parked` | `working`, `ended`, `lost` |
+| `ended`, `lost` | Terminal |
+
+**Command:** `pending` to `applied` or `failed` (`command_failed`); a synchronous refusal is
+inserted `failed`. **Edge:** `active` to `dropped` (`edge_dropped`).
+
+**Internal PR** (`prs.state`, a mirror of GitHub written only by the supervisor's polling;
+`pr_state`): `open` to `merged` or `closed`; `closed` to `open` (reopened); `merged` terminal.
+`ci_state` (`pending`, `green`, `red`, `timeout`), `test_state` (same values) and `review_state`
+(`none`, `assigned`, `pass`, `fail`) are supervisor-written columns without a machine.
 
 ### 2.5 `status`
 
 `{contract, as_of, projects: {<p>: {live_count, held: [order_id, oldest first], clusters: [{order_id,
 cluster_id, title, state, reason, main_pr, tasks: [{task_id, kind, state, pr, sessions}],
-questions, prs}], edges}}}`. A session object: `{session_id, role, state, start_context,
+sessions, questions, prs}], edges}}}`; a cluster's `sessions` are those without a task (the
+lead). `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
+not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage}`. Never settings, env, prompts or transcript text.
 
 ## 3. Internals
@@ -200,20 +237,21 @@ Ids: `k-`, `t-`, `q-`, `e-`, `s-` + 8 hex. Session names: `<cluster_id>-<role>-<
 lead>-<n>`. Task branches `work/<cluster_id>/<task_id>` stay outside `cluster/` (no ref-path clash).
 **No branch name may contain the project's default branch name** (e.g. `main`): a host deny rule on
 pushes to the default branch matches by substring (reported by the OS coding lead, not re-tested
-here). The id generator redraws any id whose branch would contain it; a test covers it.
+here). The id generator redraws any id whose branch would contain it, against the order's
+recorded `default_branch` (never an assumed `main`); a test covers it.
 
 **Schema, frozen in build step 3** (later steps add no tables or columns without a spec change):
 
 | Table | Columns |
 |---|---|
 | `meta` | `key` PK, `value` (`schema_version`, `as_of`) |
-| `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, state, reason, lead_respawns, main_pr, main_pr_head, created_at, released_at, updated_at`; index (`project, state, created_at`) |
-| `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, pr, delivered_at, created_at, updated_at` |
+| `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
+| `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
-| `sessions` | `session_id` PK, `name` UNIQUE, `claude_session_id, short_id, order_id, task_id, role, parent_session_id, cwd, settings_path, transcript_path, state, start_context, last_wake_calls, last_wake_reads, usage, last_turn_at, created_at` |
-| `questions` | `question_id` PK, `order_id, asker_session_id, owner, level, text, state, deadline, claimed_by, answer, answered_by, created_at` |
-| `messages` | `id` PK, `to_session_id, body, created_at, delivered_at, via` |
-| `prs` | (`order_id, number`) PK, `task_id, base, head_sha, verified_sha, ci_state, ci_deadline, review_state, reviewer_session_id, state` |
+| `sessions` | `session_id` PK, `name` UNIQUE, `claude_session_id, short_id, order_id, task_id, role, parent_session_id, cwd, settings_path, transcript_path, state, start_context, last_wake_calls, last_wake_reads, usage, last_turn_at` (Stop), `bundle, model, effort` (what it ran with), `respawns, last_hook_at` (any hook: stall detection), `transcript_offset` (bytes of the transcript already counted), `events_after` (the lead's `wait` cursor), `events_after_at` (when it last advanced: the unread fallback), `waiting_since` (an unfinished `cluster wait`), `stopped_at` (stop confirmed by us: resume guard 3), `stalled_at, created_at` |
+| `questions` | `question_id` PK, `order_id, asker_session_id, owner, level, text, state, deadline` (open deadline or claim lease), `claimed_by, claimed_at, answer, answered_by, answered_at, answer_delivered_at` (the parked asker resumed with it), `created_at` |
+| `messages` | `id` PK, `order_id, to_session_id` (NULL: the order's current lead), `sender` (`client` or a session id), `body, created_at, delivered_at` (handed to the session by hook or resume; there is no separate read mark), `via` |
+| `prs` | (`order_id, number`) PK, `task_id, base, head_sha, verified_sha, ci_state, ci_deadline, review_state, reviewer_session_id, state` (2.4), `url, test_state, review_notes, merge_sha, queued_at, created_at, updated_at` |
 | `touched_paths` | (`task_id, path`) PK, `session_id` |
 | `verb_calls` | `tool_use_id` PK, `claude_session_id, session_id, command, created_at, consumed_at` |
 | `commands` | `command_id` TEXT PK; `verb` NOT NULL; `issuer` NOT NULL (`client` or a session id); `order_id`; `mode` (`S`, `A`); `args` NOT NULL; `args_hash` NOT NULL; `state` NOT NULL (`pending`, `applied`, `failed`); `result, error, created_at` NOT NULL, `applied_at`; index (`state, created_at`) |
@@ -531,9 +569,10 @@ no generated branch name contains the default branch name.
 8. **Sessions.** Accept (fake): no fork in any case; `lost` when settings are not carried; adopt by
    name after a crash between record and spawn.
 9. **Supervisor.** Accept: killed mid-run and restarted, states consistent, no duplicate session;
-   lead respawn from records.
+   lead respawn from records. Also the `purge` verb (2.1).
 10. **Session verbs, questions, wait, mailbox.** Accept (injected clock): unclaimed and
     claimed-unanswered move up at 5 minutes; late answer refused; a forged `CLUSTER_SESSION` refused.
+    Also the `send` verb (2.1).
 11. **Graph.** Accept: shared paths give one edge, later to earlier; dead targets dropped; declared
     failure fails dependents.
 12. **Merge queue and PR to `main`.** The fake `gh` (squash and `pr update-branch` today) gains
@@ -541,7 +580,8 @@ no generated branch name contains the default branch name.
     Accept: first-ready skips a blocked head; base change or moved head blocks a merge;
     `ci_timeout`; a `main_sync` repair lands by fast-forward, keeping `main` as a parent, and the
     cluster branch then merges cleanly into `main`.
-13. **Thin client.** Accept: four pushes, three released, the fourth when one leaves live.
+13. **Thin client.** Also the `inbox` verb (2.1). Accept: four pushes, three released, the fourth
+    when one leaves live.
 14. **UI.** Accept: bad `Host` refused; matches `status`; no settings or env in output.
 15. **End-to-end on fakes.** Accept: an order goes `held` to `merged` with two tasks, one question,
     one sync conflict, one main conflict.
