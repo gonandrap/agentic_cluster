@@ -183,7 +183,9 @@ which runs nothing. One sent back re-enters live even over the cap; the cap gove
 | `integrated`, `failed`, `cancelled` | Terminal |
 
 A failed declared dependency fails its dependents and tells the lead, who may create replacements.
-Only observed edges to dead targets are dropped.
+Only observed edges to dead targets are dropped. Between orders, a dead declared dependency cancels a
+`held` dependent; a running one is `paused` and asked (owner `client`) to continue without it
+(`resume`: the edge is dropped, `target_dead`) or `cancel`.
 
 **Question:** `open` (deadline now + 5 min) to `claimed` (lease: deadline = claim + 5 min) or
 `answered`; `open` or `claimed` past its deadline becomes `open` at the owner's parent
@@ -250,7 +252,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
 | `sessions` | `session_id` PK, `name` UNIQUE, `claude_session_id, short_id, order_id, task_id, role, parent_session_id, cwd, settings_path, transcript_path, state, start_context, last_wake_calls, last_wake_reads, usage, last_turn_at` (Stop), `bundle, model, effort` (what it ran with), `respawns, last_hook_at` (any hook: stall detection), `transcript_offset` (bytes of the transcript already counted), `events_after` (the lead's `wait` cursor), `events_after_at` (when it last advanced: the unread fallback), `waiting_since` (an unfinished `cluster wait`), `stopped_at` (stop confirmed by us: resume guard 3), `stalled_at, created_at` |
 | `questions` | `question_id` PK, `order_id, asker_session_id, owner, level, text, state, deadline` (open deadline or claim lease), `claimed_by, claimed_at, answer, answered_by, answered_at, answer_delivered_at` (the parked asker resumed with it), `created_at` |
-| `messages` | `id` PK, `order_id, to_session_id` (NULL: the order's current lead), `sender` (`client` or a session id), `body, created_at, delivered_at` (handed to the session by hook or resume; there is no separate read mark), `via` |
+| `messages` | `id` PK, `order_id, to_session_id` (NULL: the order's current lead), `sender` (`client`, `supervisor` (the graph, 3.9) or a session id), `body, created_at, delivered_at` (handed to the session by hook or resume; there is no separate read mark), `via` |
 | `prs` | (`order_id, number`) PK, `task_id, base, head_sha, verified_sha, ci_state, ci_deadline, review_state, reviewer_session_id, state` (2.4), `url, test_state, review_notes, merge_sha, queued_at, created_at, updated_at` |
 | `touched_paths` | (`task_id, path`) PK, `session_id` |
 | `verb_calls` | `tool_use_id` PK, `claude_session_id, session_id, command, created_at, consumed_at` |
@@ -396,8 +398,13 @@ writes, `autoMemoryEnabled`, `disableAllHooks, hooks, apiKeyHelper`, command-run
 (`statusLine`, `otelHeadersHelper`, `awsAuthRefresh`, ...), MCP enabling keys and
 `cleanupPeriodDays`, and in `env` `PATH, HOME` and names starting `CLAUDE_`, `ANTHROPIC_`, `NODE_`,
 `CLUSTER_`, `GH_`, `GIT_`. `auto_mode` holds only `environment, allow, soft_deny, hard_deny, deny`
-(string lists). The supervisor runs the same check (`harness.check_tracked_settings`) over a
-tree's tracked `.claude/settings.json`.
+(string lists). A tree's tracked `.claude/settings.json` (and `.claude/settings.local.json` if
+tracked) gets a narrower check, `harness.guard_breaking_keys`: only keys that break the guards
+refuse it (`disableAllHooks`, `apiKeyHelper` and the other command-running helpers, MCP
+auto-enable keys, a bypass `permissions.defaultMode`, and `env` names the scrub list or the
+prefixes above cover). Tracked `hooks`, `permissions` and other keys are allowed and reported
+(`tracked_settings`: files, keys, hook events) for an event. At clone time the check reads
+`origin/<default>` before `cluster/<id>` is pushed, so a refused order pushes nothing.
 
 **Per-session settings file**, by deep merge (objects merge, lists concatenate without duplicates,
 scalars replace), later wins: bundle `settings`; `roles.<role>.settings`; the cluster's part:
@@ -411,8 +418,8 @@ list of names that would switch off or reroute the hook or override the settings
 **Setting sources:** `project` only (a session can write `.claude/settings.local.json`). **Fact
 (probes, A, `project,local`):** user plugin hooks dropped; the `--settings` hook ran; auth worked;
 permission mode stayed `auto` from an unfound source, hence explicit. A tracked
-`.claude/settings.json` still applies; the supervisor refuses a tree whose tracked settings set
-`disableAllHooks` or `apiKeyHelper`.
+`.claude/settings.json` still applies; the supervisor refuses a tree whose tracked settings break
+the guards (above).
 
 **User memory.** **Fact (probes, A):** `~/.claude/CLAUDE.md` and `~/.claude/rules/*` load for any cwd
 under home without the user source. With `exclude`, they and every `CLAUDE.md` above `CLUSTER_HOME`
@@ -457,7 +464,12 @@ PostToolUse (paths, mail), Stop (turn end, usage) and StopFailure never block; f
 **Pre-push hooks.** The clone's hook refuses any remote ref but `refs/heads/work/<cluster_id>/*`. The
 supervisor pushes with `-c core.hooksPath=$CLUSTER_HOME/hooks/supervisor`, whose hook refuses a
 remote ref equal to `refs/heads/<default>`. Every guard on `main`, here and in PreToolUse, compares
-the exact ref, never a substring.
+the exact ref, never a substring. A project script can repoint `core.hooksPath` for the whole
+clone, so `prepush.ensure_guard` re-pins it, rewrites the hook files and refuses a clone whose
+config sets `include.*`, `includeIf.*`, `extensions.worktreeConfig` or a worktree-level
+`core.hooksPath`; the supervisor runs it before every spawn, resume and reconcile tick and emits
+an event when it repaired something. The pinned directory chains the standard client-side hooks
+to the clone's `.git/hooks` (pre-push after the cluster's check).
 
 ### 3.8 Questions
 
@@ -469,11 +481,15 @@ Owner chain: worker or integrator, lead, `client` (states in 2.4). A former owne
 
 Nodes: orders and tasks. Edges are `depends_on`, `declared` or `observed`, project-wide.
 - **Declared** between tasks: blocks spawn; between orders: blocks the later cluster's PR to `main`
-  until the earlier merges. A cycle is refused. A failed target fails the dependent (2.4).
+  until the earlier merges. A cycle is refused. A failed target fails a dependent task; a dependent
+  order is cancelled if `held`, else paused with a question to the client (2.4).
 - **Observed:** at each Stop, `touched_paths` plus `git diff --name-only <base>` and `git status
-  --porcelain`. Two open tasks in the project sharing a path get an edge, later-created to earlier;
-  it blocks the later merge (across clusters, the later PR to `main`). `ignore_paths` default:
-  lockfiles, `*.log`, `CHANGELOG*`. An edge to a `failed` or `cancelled` target is dropped.
+  --porcelain`. Two open tasks in the project sharing a path get an edge, later-created to earlier
+  (across clusters, later cluster to earlier), except that the one already delivered (PR queued or
+  integrated; across clusters, at its PR to `main`) goes first; it blocks the later merge (across
+  clusters, the later PR to `main`). `ignore_paths` default: lockfiles, `*.log`, `CHANGELOG*`. A
+  task past 500 paths overlaps every live task. An edge to a `failed` or `cancelled` target is
+  dropped.
 
 ### 3.10 Merge queue
 
@@ -512,9 +528,10 @@ calls `jarvis`. The user works through `cluster inbox` and `cluster answer`.
 
 ## 5. The UI
 
-`cluster ui [--port 8790]`: binds 127.0.0.1; answers 421 unless `Host` is `127.0.0.1:<port>` or
-`localhost:<port>`; GET only; renders `status` (2.5), each session's start context and last wake
-beside its target, and "as of".
+`cluster ui [--port 8790] [--host 127.0.0.1]`: binds 127.0.0.1 (`--host` takes loopback addresses
+only); answers 421 unless `Host` is `127.0.0.1:<port>`, `localhost:<port>` or the bound address;
+GET only; renders `status` (2.5), each session's start context and last wake beside its target,
+and "as of".
 
 ## 6. Safety: what is enforced and what is not
 
@@ -522,7 +539,10 @@ Sessions run as the user's `gh` login, so the guard on `main` is local: the hook
 hooks, the supervisor as sole internal merger. Role identity comes from hook records. Not stopped in
 v0: a script, Makefile or test that pushes or merges; a git alias in the user's global config;
 Python or curl using `gh auth token`; a `claude -p` child loading user settings; a tracked project
-settings hook. A session can read the user's credentials.
+settings hook. A session can read the user's credentials. A project's own git hooks run only from
+the clone's `.git/hooks`: hooks kept elsewhere and reached through `core.hooksPath` (a
+`.husky`-style directory) do not run, since the pin replaces that value. A hooksPath change made
+between two `ensure_guard` runs is open until the next one.
 
 Optional, costs nothing, where the plan allows: a ruleset on `main` requiring a pull request (no new
 identity; it stops direct pushes by anything, scripts included), and one on `cluster/*` requiring
