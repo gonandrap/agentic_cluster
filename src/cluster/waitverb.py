@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from . import CONTRACT, db, home, mailbox, questions
+from .errors import Busy
 
 POLL_S = 2.0
 #: Look for items at least this often even when `data_version` did not move
@@ -258,6 +259,8 @@ def wait(session_id: str, timeout: float | None = None, *, poll: float = POLL_S,
                             return {"ok": True, "contract": CONTRACT, "items": d.items,
                                     "more": d.more, "digest": d.text()}
                         version = None  # look again next tick: the scan may have stopped short
+            except Busy:
+                pass  # locked past the deadline: look again next tick
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     if conn is not None:
