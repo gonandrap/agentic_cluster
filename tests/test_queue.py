@@ -1,0 +1,571 @@
+"""The merge queue on a local bare remote and the fake `gh` (design 3.10, step 12)"""
+
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+import pytest
+from gitfix import git
+from queue_fix import (
+    BRANCH,
+    CID,
+    DEFAULT,
+    OID,
+    REPO,
+    USER_DESK,
+    World,
+    complete,
+    contains,
+    default_branch_violations,
+    parents,
+    qs,
+    world,
+)
+
+from cluster import db, graph, mainsync, queue
+
+W = f"work/{CID}"
+
+
+@pytest.fixture(autouse=True)
+def _default_branch_untouched(fake_gh):
+    """After every test here: nothing the cluster ran merged, closed, re-based or wrote via the
+    API against the default branch (from the fake gh's call log)"""
+    yield
+    assert default_branch_violations(fake_gh) == []
+
+
+@pytest.fixture
+def w(conn, tmp_path, fake_gh) -> World:
+    return world(conn, tmp_path, fake_gh)
+
+
+def merges(w: World) -> list[list[str]]:
+    return w.gh.merge_calls()
+
+
+def num(argv: list[str]) -> str:
+    """The PR number of a `pr <verb>` call, wherever `--repo` sits"""
+    rest = argv[2:]
+    if "--repo" in rest:
+        i = rest.index("--repo")
+        rest = rest[:i] + rest[i + 2:]
+    return next(a for a in rest if a.isdigit())
+
+
+# -- the happy path and ordering ----------------------------------------------------------------
+
+
+def test_two_independent_prs_merge_in_delivery_order(w):
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    two = w.work("t-00000002", {"two.txt": "2\n"})
+    r = w.tick()
+    assert r.waiting["t-00000001"].startswith("CI on")  # no check reported: not green
+    w.drive(w.integrated("t-00000001", "t-00000002"))
+    integrated = w.events("integrated")
+    assert [(e["task_id"], e["pr"], e["method"]) for e in integrated] == [
+        ("t-00000001", one, "squash"), ("t-00000002", two, "squash")]
+    tip = w.head(BRANCH)
+    assert tip == integrated[-1]["merge_sha"]
+    files = subprocess.run(["git", "--git-dir", str(w.bare), "ls-tree", "--name-only", tip],
+                           capture_output=True, text=True).stdout.split()
+    assert {"one.txt", "two.txt"} <= set(files)
+    # every merge matched the verified head; the second PR was brought up to date first
+    assert all("--match-head-commit" in m for m in merges(w)) and len(merges(w)) == 2
+    assert any(c["argv"][:2] == ["pr", "update-branch"] and num(c["argv"]) == str(two)
+               for c in w.gh.calls())
+    # remote task branches gone, workers ended, lead told, prs mirrored
+    assert w.head(f"{W}/t-00000001") is None and w.head(f"{W}/t-00000002") is None
+    assert ("end", "t-00000001") in w.sessions.calls
+    assert sum("integrated" in m for m in w.messages()) == 2
+    assert w.pr_row(one)["state"] == "merged" and w.pr_row(two)["merge_sha"] == tip
+    # repeated ticks change nothing
+    before = len(w.gh.calls())
+    w.tick()
+    assert len(merges(w)) == 2 and len(w.events("integrated")) == 2
+    assert not any(c["argv"][:2] == ["pr", "merge"] for c in w.gh.calls()[before:])
+
+
+def test_first_ready_skips_a_blocked_head(w):
+    w.add_task("t-00000000")  # still running: not integrated
+    blocked = w.work("t-00000001", {"one.txt": "1\n"})
+    w.work("t-00000002", {"two.txt": "2\n"})
+    with db.write(w.conn):
+        graph.add_edge(w.conn, kind="declared", from_type="task", from_id="t-00000001",
+                       to_type="task", to_id="t-00000000")
+    w.drive(w.integrated("t-00000002"))
+    assert w.task("t-00000001")["state"] == "in_queue"
+    assert "to integrate" in w.results[-1].waiting["t-00000001"]
+    assert all(num(m) != str(blocked) for m in merges(w))
+
+
+def test_same_file_second_is_synced_retested_and_merged_after(w):
+    base = "".join(f"line {i}\n" for i in range(20))
+    w.commit(DEFAULT, {"shared.txt": base})
+    w.commit(BRANCH, {"shared.txt": base})
+    one = w.work("t-00000001", {"shared.txt": base.replace("line 1\n", "line one\n")})
+    two = w.work("t-00000002", {"shared.txt": base.replace("line 18\n", "line eighteen\n")})
+    old_head = w.green(two)
+    w.drive(w.integrated("t-00000001"))
+    assert w.task("t-00000002")["state"] == "in_queue"
+    w.tick()  # taken: synced onto the new integration head; the old green does not count
+    new_head = w.pr(two)["headRefOid"]
+    assert new_head != old_head
+    w.tick()
+    assert w.pr_row(two)["verified_sha"] == new_head and w.pr_row(two)["ci_state"] == "pending"
+    w.drive(w.integrated("t-00000002"))
+    text = subprocess.run(["git", "--git-dir", str(w.bare), "show", f"{BRANCH}:shared.txt"],
+                          capture_output=True, text=True).stdout
+    assert "line one" in text and "line eighteen" in text
+    assert [num(m) for m in merges(w)] == [str(one), str(two)]
+    assert "--match-head-commit" in merges(w)[1] and new_head in merges(w)[1]
+
+
+def test_sync_conflict_goes_to_repair_with_the_file_list(w):
+    w.commit(BRANCH, {"shared.txt": "base\n"})
+    w.work("t-00000001", {"shared.txt": "left\n"})
+    two = w.work("t-00000002", {"shared.txt": "right\n"})
+    w.drive(w.integrated("t-00000001"))
+    w.drive(lambda: w.task("t-00000002")["state"] == "repair")
+    assert w.task("t-00000002")["reason"] == "sync_conflict"
+    [needs] = w.events("needs_repair")
+    assert needs == {"task_id": "t-00000002", "pr": two, "cause": "sync_conflict",
+                     "repairer_session_id": "s-w00000002"}
+    assert "shared.txt" in w.messages("s-w00000002")[-1]
+    assert len(merges(w)) == 1
+
+
+def test_semantic_conflict_red_after_sync_goes_to_repair_and_the_queue_moves_on(
+        conn, tmp_path, fake_gh):
+    check = f"{sys.executable} -c 'import caller'"
+    w = world(conn, tmp_path, fake_gh, ci_checks=[], test_cmd=check,
+              files={"api.py": "def old():\n    return 1\n", "caller.py": "import api\n"})
+    w.work("t-00000001", {"api.py": "def new():\n    return 1\n"})
+    two = w.work("t-00000002", {"caller.py": "from api import old\n"})
+    w.work("t-00000003", {"other.txt": "x\n"})
+    w.drive(w.integrated("t-00000001", "t-00000003"), green=False)
+    assert w.task("t-00000002")["state"] == "repair"
+    assert w.task("t-00000002")["reason"] == "ci_red"
+    assert "test command red" in w.messages("s-w00000002")[-1]
+    assert all(num(m) != str(two) for m in merges(w))
+
+
+def test_ci_timeout_pauses_the_pr_tells_the_lead_once_and_retries_on_new_activity(
+        conn, tmp_path, fake_gh):
+    w = world(conn, tmp_path, fake_gh, ci_timeout_min=1)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.tick()
+    assert w.task("t-00000001")["state"] == "in_queue"
+    w.tick(advance=90)
+    assert w.task("t-00000001")["state"] == "in_queue"  # paused, not sent to repair
+    assert w.messages("s-w00000001") == []
+    told = [m for m in w.messages() if "CI timed out" in m]
+    assert len(told) == 1 and "no green result within 1 min" in told[0]
+    # the queue moves on meanwhile
+    two = w.work("t-00000002", {"two.txt": "2\n"})
+    for _ in range(25):  # only t2's heads turn green: t1's CI shows no activity
+        if w.task("t-00000002")["state"] == "integrated":
+            break
+        w.green(two)
+        w.approve(two)
+        w.tick()
+    assert w.task("t-00000002")["state"] == "integrated"
+    for _ in range(3):
+        w.tick(advance=120)
+    assert len([m for m in w.messages() if "CI timed out" in m]) == 1
+    assert w.task("t-00000001")["state"] == "in_queue"
+    assert "waiting for new CI activity" in w.results[-1].waiting["t-00000001"]
+    # new CI activity: unpaused, verified with a fresh deadline, merged
+    w.green(one)
+    w.tick(advance=queue.PAUSE_RECHECK_S + 1)  # a paused PR is re-read once a minute
+    assert "unpaused" in " ".join(w.results[-1].actions)
+    w.drive(w.integrated("t-00000001"))
+
+
+def test_red_check_and_failed_review_go_to_repair(w):
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.gh.set_checks(w.pr(one)["headRefOid"], {"ci": "FAILURE"})
+    w.tick()
+    assert w.task("t-00000001")["reason"] == "ci_red"
+    w.deliver("t-00000001", one)  # repaired (nothing changed) and delivered again
+    w.green(one)
+    w.tick()
+    assert w.pr_row(one)["review_state"] == "assigned"
+    w.approve(one, "fail")
+    w.tick()
+    assert w.task("t-00000001")["reason"] == "review_fail"
+    assert "fail: notes" in w.messages("s-w00000001")[-1]
+    assert merges(w) == []
+
+
+def test_a_gone_worker_is_replaced_by_an_integrator_on_the_prs_own_branch(w):
+    one = w.work("t-00000001", {"one.txt": "1\n"}, worker=False)
+    w.gh.set_checks(w.pr(one)["headRefOid"], {"ci": "FAILURE"})
+    w.tick()
+    [call] = [c for c in w.sessions.calls if c[0] == "integrator"]
+    assert call[1:3] == ("t-00000001", f"{W}/t-00000001")
+    [needs] = w.events("needs_repair")
+    assert needs["cause"] == "ci_red" and needs["repairer_session_id"].startswith("s-")
+    w.tick()  # the integrator is alive: not spawned twice
+    assert len([c for c in w.sessions.calls if c[0] == "integrator"]) == 1
+
+
+# -- what blocks a merge ------------------------------------------------------------------------
+
+
+def test_head_moved_after_ci_is_refused_by_match_head_and_reverified(w, monkeypatch):
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    pushed = {}
+
+    def author_pushes(name):
+        if name == "queue.merge" and not pushed:
+            pushed["sha"] = w.commit(f"{W}/t-00000001", {"late.txt": "late\n"})
+
+    monkeypatch.setattr(qs, "HOOK", author_pushes)
+    w.drive(lambda: bool(pushed))
+    w.tick()
+    assert w.task("t-00000001")["state"] == "in_queue"
+    refused = merges(w)[0]
+    assert refused[refused.index("--match-head-commit") + 1] != pushed["sha"]
+    assert w.pr(one)["state"] == "OPEN"
+    w.drive(w.integrated("t-00000001"))
+    last = merges(w)[-1]
+    assert last[last.index("--match-head-commit") + 1] == pushed["sha"]
+    assert len(w.sessions.reviewers(one)) == 2  # the author's new head gets a fresh review
+
+
+def test_base_change_blocks_the_merge(w, monkeypatch):
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+
+    def edit_base(name):
+        if name == "queue.merge":
+            pytest.fail("merge attempted after the base changed")
+
+    w.drive(lambda: w.pr_row(one) is not None and w.pr_row(one)["review_state"] == "assigned",
+            approve=False)
+    desk = w.tmp / USER_DESK  # someone else re-bases it, not the cluster
+    desk.mkdir()
+    subprocess.run(["gh", "pr", "edit", str(one), "--repo", REPO, "--base", DEFAULT],
+                   check=True, capture_output=True, cwd=desk)
+    w.approve(one)
+    monkeypatch.setattr(qs, "HOOK", edit_base)
+    w.tick()
+    assert w.task("t-00000001")["state"] == "repair"
+    assert w.task("t-00000001")["reason"] == "bad_pr"
+    assert merges(w) == []
+
+
+def test_a_pr_against_the_default_branch_is_refused_and_flagged(w):
+    w.work("t-00000001", {"one.txt": "1\n"}, base=DEFAULT)
+    w.drive(lambda: w.task("t-00000001")["state"] == "repair")
+    assert w.task("t-00000001")["reason"] == "bad_pr"
+    [needs] = w.events("needs_repair")
+    assert needs["cause"] == "bad_pr"
+    assert any("default branch" in m for m in w.messages())
+    assert merges(w) == []
+    assert w.head(DEFAULT) == w.head(BRANCH)  # nothing reached either branch
+
+
+def test_a_pr_from_another_branch_is_refused(w):
+    w.add_task("t-00000001")
+    w.commit(f"{W}/t-00000009", {"x.txt": "x\n"}, start=BRANCH)
+    number = w.open_pr(f"{W}/t-00000009")
+    w.deliver("t-00000001", number)
+    w.tick()
+    assert w.task("t-00000001")["reason"] == "bad_pr"
+    assert "not the task's branch" in w.messages("s-w00000001")[-1]
+
+
+# -- merge methods ------------------------------------------------------------------------------
+
+
+def test_squash_only_repository_squashes(w):
+    w.gh.set_merge_methods(REPO, squash=True, merge=False, rebase=False)
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    assert "--squash" in merges(w)[0] and "--merge" not in merges(w)[0]
+    assert len(parents(w.bare, BRANCH)) == 1
+
+
+def test_merge_commit_only_repository_uses_merge_commits(w):
+    w.gh.set_merge_methods(REPO, squash=False, merge=True, rebase=False)
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    assert "--merge" in merges(w)[0]
+    assert w.events("integrated")[0]["method"] == "merge"
+    assert len(parents(w.bare, BRANCH)) == 2
+
+
+@pytest.mark.parametrize("how", ["configured", "nothing_allowed"])
+def test_local_merge_pushed_by_the_supervisor(w, how):
+    if how == "configured":
+        queue.set_merge_method(w.conn, OID, "local")
+    else:
+        w.gh.set_merge_methods(REPO, squash=False, merge=False, rebase=False)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    head = w.pr(one)["headRefOid"]
+    w.drive(w.integrated("t-00000001"))
+    assert merges(w) == []
+    [ev] = w.events("integrated")
+    assert ev["method"] == "local" and ev["merge_sha"] == w.head(BRANCH)
+    assert parents(w.bare, BRANCH)[1] == head
+    assert w.pr(one)["state"] == "MERGED"  # GitHub marks it merged once its head is in
+
+
+def test_merge_method_is_validated(w):
+    with pytest.raises(Exception, match="bad_args"):
+        queue.set_merge_method(w.conn, OID, "rebase")
+    assert queue.merge_method(w.conn, OID) == "auto"
+
+
+# -- crash safety and concurrency ---------------------------------------------------------------
+
+
+class Crash(Exception):
+    pass
+
+
+POINTS = ["queue.update_branch", "queue.update_branch.done", "queue.merge", "queue.merged",
+          "queue.recorded", "queue.delete_branch"]
+
+
+@pytest.mark.parametrize("method", ["squash", "local"])
+@pytest.mark.parametrize("point", POINTS)
+def test_a_crash_at_any_external_action_is_finished_by_the_next_tick(w, monkeypatch, point,
+                                                                      method):
+    queue.set_merge_method(w.conn, OID, method)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    two = w.work("t-00000002", {"two.txt": "2\n"})
+    fired = []
+
+    def crash(name):
+        # crash at the second PR's step where there is one (it is the one synced)
+        if name == point and not fired and (w.task("t-00000001")["state"] == "integrated"
+                                            or point not in POINTS[:2]):
+            fired.append(name)
+            raise Crash(name)
+
+    monkeypatch.setattr(qs, "HOOK", crash)
+    for _ in range(30):
+        if w.integrated("t-00000001", "t-00000002")():
+            break
+        for p in w.gh.prs(REPO):
+            if p["state"] == "OPEN" and p["headRefOid"]:
+                w.gh.set_checks(p["headRefOid"], {"ci": "SUCCESS"})
+        for n in (one, two):
+            if w.pr_row(n) is not None:
+                w.approve(n)
+        try:
+            w.tick(advance=60)  # past an unfinished update-branch's grace
+        except Crash:
+            pass
+    assert fired == [point]
+    assert w.integrated("t-00000001", "t-00000002")()
+    assert len(w.events("integrated")) == 2
+    assert [p["state"] for p in w.gh.prs(REPO)] == ["MERGED", "MERGED"]
+    succeeded = [m for m in merges(w)]
+    assert len(succeeded) == (2 if method == "squash" else 0)
+    assert w.head(f"{W}/t-00000001") is None and w.head(f"{W}/t-00000002") is None
+    # one commit per PR on the integration branch, nothing doubled
+    count = subprocess.run(["git", "--git-dir", str(w.bare), "rev-list", "--count",
+                            "--first-parent", BRANCH], capture_output=True,
+                           text=True).stdout.strip()
+    assert int(count) == 3
+
+
+def test_two_ticks_at_once_merge_once(w, cluster_home):
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(lambda: w.pr_row(1) is not None and w.pr_row(1)["review_state"] == "pass")
+    w.green(1)
+    barrier = threading.Barrier(2)
+    out, errors = [], []
+
+    def one_tick():
+        c = db.connect()
+        try:
+            barrier.wait()
+            out.append(queue.tick(c, OID, sessions=w.sessions, now=w.now + 5))
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=one_tick) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    w.tick(advance=10)
+    assert len(merges(w)) == 1 and len(w.events("integrated")) == 1
+
+
+def test_a_lease_held_by_a_dead_owner_expires(w):
+    assert qs.claim(w.conn, OID, "dead", now=w.now)
+    assert queue.tick(w.conn, OID, sessions=w.sessions, now=w.now + 1).busy
+    assert not queue.tick(w.conn, OID, sessions=w.sessions,
+                          now=w.now + qs.CLAIM_LEASE_S + 1).busy
+
+
+# -- the default branch into the integration branch ---------------------------------------------
+
+
+def test_start_records_the_synced_default_branch(w):
+    w.tick()
+    assert w.order()["synced_main_sha"] == w.head(DEFAULT)
+    assert w.events("synced") == [{"main_sha": w.head(DEFAULT), "cluster_sha": w.head(BRANCH)}]
+    w.tick()
+    assert len(w.events("synced")) == 1
+
+
+def test_default_branch_sync_by_merge_commit(w):
+    w.tick()
+    w.commit(BRANCH, {"mine.txt": "x\n"})
+    moved = w.commit(DEFAULT, {"theirs.txt": "y\n"})
+    w.tick()
+    assert w.order()["synced_main_sha"] != moved  # running: not synced unasked
+    mainsync.request_sync(w.conn, OID, "client sync")
+    w.tick()
+    tip = w.head(BRANCH)
+    assert parents(w.bare, BRANCH)[1] == moved and contains(w.bare, moved, tip)
+    assert w.order()["synced_main_sha"] == moved
+    assert w.events("synced")[-1] == {"main_sha": moved, "cluster_sha": tip}
+    assert w.head(DEFAULT) == moved  # the default branch is never written
+
+
+def test_default_branch_conflict_lands_through_a_main_sync_task_by_fast_forward(w):
+    w.tick()
+    w.commit(BRANCH, {"README.md": "cluster side\n"})
+    main_sha = w.commit(DEFAULT, {"README.md": "default side\n"})
+    mainsync.request_sync(w.conn, OID, "client sync")
+    w.tick()
+    [task] = w.conn.execute("SELECT * FROM tasks WHERE kind = 'main_sync'").fetchall()
+    tid = task["task_id"]
+    assert task["state"] == "running"
+    [call] = [c for c in w.sessions.calls if c[0] == "integrator"]
+    assert "README.md" in call[3]
+    assert w.events("needs_repair")[-1]["cause"] == "main_conflict"
+    # the integrator merges the default branch on its own branch and delivers
+    with tempfile.TemporaryDirectory() as tmp:
+        git("clone", "-q", "-b", BRANCH, str(w.bare), tmp)
+        git("checkout", "-q", "-b", task["branch"], cwd=tmp)
+        git("merge", "-q", f"origin/{DEFAULT}", cwd=tmp, check=False)
+        (Path(tmp) / "README.md").write_text("both sides\n")
+        git("commit", "-qam", "merge default", cwd=tmp)
+        git("push", "-q", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=tmp)
+        resolved = git("rev-parse", "HEAD", cwd=tmp).stdout.strip()
+    number = w.open_pr(task["branch"])
+    w.deliver(tid, number)
+    w.drive(w.integrated(tid))
+    assert w.head(BRANCH) == resolved
+    assert w.events("integrated")[-1]["method"] == "fast_forward"
+    assert merges(w) == []  # a fast-forward push, never a GitHub merge
+    assert contains(w.bare, main_sha, resolved)
+    assert w.order()["synced_main_sha"] == main_sha
+    clean = subprocess.run(["git", "--git-dir", str(w.bare), "merge-tree", "--write-tree",
+                            DEFAULT, BRANCH], capture_output=True, text=True)
+    assert clean.returncode == 0  # the cluster branch now merges cleanly into the default
+
+
+# -- the PR to the default branch ---------------------------------------------------------------
+
+
+def _finished_cluster(w: World) -> None:
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w)
+
+
+def _main_merges(w: World) -> list[list[str]]:
+    """Every merge attempted on a PR whose base is the default branch"""
+    main_numbers = {str(p["number"]) for p in w.gh.prs(REPO) if p["baseRefName"] == DEFAULT}
+    return [m for m in merges(w) if num(m) in main_numbers]
+
+
+def test_final_pr_created_once_resynced_never_merged(w):
+    _finished_cluster(w)
+    w.tick()
+    main = w.order()["main_pr"]
+    assert main is not None and w.order()["state"] == "finishing"
+    pr = w.pr(main)
+    assert pr["baseRefName"] == DEFAULT and pr["headRefName"] == BRANCH
+    assert pr["title"] == "The order" and "Summary of the work" in pr["body"]
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+    [ready] = w.events("ready_for_main")
+    assert ready["pr"] == main and ready["head_sha"] == w.head(BRANCH)
+    # the default branch moves: re-sync, re-verify, same PR
+    moved = w.commit(DEFAULT, {"other.txt": "o\n"})
+    w.tick()
+    assert w.order()["state"] == "finishing"
+    w.tick()
+    assert contains(w.bare, moved, w.head(BRANCH))
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+    assert len(w.events("ready_for_main")) == 2
+    creates = [c for c in w.gh.calls() if c["argv"][:2] == ["pr", "create"]
+               and f"--base={DEFAULT}" in c["argv"]]
+    assert len(creates) == 1
+    for _ in range(3):
+        w.tick()
+    assert w.order()["state"] == "ready_for_main"
+    assert _main_merges(w) == []
+    assert w.head(DEFAULT) == moved
+
+
+@pytest.mark.parametrize("how", ["--merge", "--squash"])
+def test_the_users_merge_ends_the_order_and_siblings_sync(w, conn, how):
+    from rows import order as row_order
+    row_order(conn, "o-2", state="running", project="p")
+    _finished_cluster(w)
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+    main = w.order()["main_pr"]
+    desk = w.tmp / USER_DESK
+    desk.mkdir()
+    subprocess.run(["gh", "pr", "merge", str(main), "--repo", REPO, how], check=True,
+                   capture_output=True, cwd=desk)  # the user, not the cluster
+    w.tick()
+    assert w.order()["state"] == "merged"
+    [merged] = w.events("merged")
+    assert merged["pr"] == main
+    assert qs.get(conn, qs.key("o-2", "sync")) is not None
+    assert len(_main_merges(w)) == 1  # the user's own call above, nothing from the cluster
+    assert all("--repo" in m for m in merges(w))
+
+
+def test_red_ci_on_the_final_pr_goes_back_to_the_lead(w):
+    _finished_cluster(w)
+    w.tick()
+    main = w.order()["main_pr"]
+    w.gh.set_checks(w.pr(main)["headRefOid"], {"ci": "FAILURE"})
+    w.tick()
+    assert w.order()["state"] == "running" and w.order()["reason"] == "ci_red"
+    assert "not green" in w.messages()[-1]
+
+
+@pytest.mark.parametrize("point", ["final.create", "final.created", "main_sync.push",
+                                   "main_sync.pushed"])
+def test_a_crash_around_the_final_pr_and_the_sync(w, monkeypatch, point):
+    _finished_cluster(w)
+    w.commit(DEFAULT, {"other.txt": "o\n"})
+    fired = []
+
+    def crash(name):
+        if name == point and not fired:
+            fired.append(name)
+            raise Crash(name)
+
+    monkeypatch.setattr(qs, "HOOK", crash)
+    for _ in range(10):
+        if w.order()["state"] == "ready_for_main":
+            break
+        for p in w.gh.prs(REPO):
+            if p["state"] == "OPEN" and p["headRefOid"]:
+                w.gh.set_checks(p["headRefOid"], {"ci": "SUCCESS"})
+        try:
+            w.tick()
+        except Crash:
+            pass
+    assert fired == [point] and w.order()["state"] == "ready_for_main"
+    assert len([p for p in w.gh.prs(REPO) if p["baseRefName"] == DEFAULT]) == 1
+    assert len(parents(w.bare, BRANCH)) == 2 and len(w.events("ready_for_main")) == 1

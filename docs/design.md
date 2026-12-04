@@ -132,11 +132,12 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `edge_dropped` | `edge_id, reason` (`target_dead`, `lead_override`) |
 | `pr_opened` | `task_id, pr, base, head_sha` |
 | `pr_state` | `task_id, pr, from, to` (internal PR mirror, 2.4) |
-| `integrated` | `task_id, pr, merge_sha, method` (`squash`, `fast_forward`) |
-| `needs_repair` | `task_id, pr, cause` (`sync_conflict`, `ci_red`, `ci_timeout`, `review_fail`, `main_conflict`), `repairer_session_id` |
+| `integrated` | `task_id, pr, merge_sha, method` (`squash`, `merge`, `local`, `fast_forward`) |
+| `needs_repair` | `task_id, pr, cause` (`sync_conflict`, `ci_red`, `review_fail`, `main_conflict`, `bad_pr`), `repairer_session_id` |
 | `synced` | `main_sha, cluster_sha` |
 | `ready_for_main` | `pr, url, head_sha` |
 | `merged` | `pr, merge_sha` |
+| `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes` |
@@ -246,7 +247,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, re-sync interval and last re-sync, things told once, sync request, repair brief) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -269,8 +270,8 @@ a reader never skips one. Events are kept for the store's life in v0.
 
 `cluster supervisor run`: one foreground process per host (`flock` on `supervisor.lock`), under a
 systemd user unit (`cluster supervisor unit` prints it). A 2-second tick applies new `commands`,
-question deadlines and the merge queue; every 30 s it polls `gh pr checks --json` and
-**reconciles** against `claude agents --json --all`, writing `as_of`.
+question deadlines and the merge queue (which reads a PR's checks from its status rollup,
+3.10); every 30 s it **reconciles** against `claude agents --json --all`, writing `as_of`.
 
 **Spawn is recorded first.** The session row (state `spawning`, its `name`) is committed before
 `claude --bg` runs; reconcile adopts a roster entry by name. A `spawning` row with no roster entry
@@ -541,29 +542,63 @@ Nodes: orders and tasks. Edges are `depends_on`, `declared` or `observed`, proje
 
 ### 3.10 Merge queue
 
-**CI green:** every `--ci-check` succeeds on the head SHA (`gh pr checks --json`), and `--test-cmd`,
-if set, exits 0 in `wt/_verify` at that SHA. A check not reported within `ci_timeout` (default 45
-minutes) is `ci_timeout`.
+**CI green:** every `--ci-check` passes on the head SHA, read from the `statusCheckRollup` of the
+same `gh pr view --json` that returns `headRefOid` (so the checks are that head's); skipped and
+neutral pass, as GitHub counts a required check; a check not reported is pending. `--test-cmd` runs
+only if the order opts in (`queue.set_local_tests`; off by default, since the project's hosted CI,
+`ci_checks`, is the preferred signal): detached in `wt/_verify` at that SHA, recorded in `meta`
+(pid, log under the cluster home), polled by later ticks, killed at the deadline, one at a time per
+order, with credentials stripped (6). An order with neither signal waits, the lead told once. Not
+green within `ci_timeout` (default 45 minutes): the PR is paused with cause `ci_timeout`, the lead
+told once, never sent to repair; the queue moves on and retries it when its CI shows new activity
+(a new check result or a new head).
 
 Per cluster, one PR at a time. The supervisor takes the **first ready** PR in `delivered` order:
 `in_queue`, every edge target `integrated`. Blocked PRs are skipped, not waited on.
 1. `gh pr update-branch`. Conflict: `sync_conflict`.
-2. CI green on the new head, else `ci_red` or `ci_timeout`.
+2. CI green on the new head, else `ci_red` (repair) or `ci_timeout` (paused).
 3. A fresh reviewer reads the diff and calls `cluster review`. Fail: `review_fail`.
 4. Re-read the PR: base still `cluster/<id>`, head equal to the verified SHA. A `work` task:
-   `gh pr merge <n> --squash --match-head-commit <sha>`. A `main_sync` task: `git push origin
+   `gh pr merge <n> --<method> --match-head-commit <sha>`. A `main_sync` task: `git push origin
    <sha>:refs/heads/cluster/<id>`, fast-forward only, so `main` stays a parent. Then `integrated`;
    delete the task branch; end the worker.
+
+A PR is synced only when it is taken; the others go stale and wait. CI results belong to a head
+SHA, so a PR already containing the cluster head keeps its green. A review verdict is bound to the
+head the reviewer was given (`meta`); a later head keeps it only if it is that head plus the
+queue's own syncs: each a merge commit whose first parent leads back to the reviewed head, whose
+second parent is on `cluster/<id>`, and whose tree equals a clean `git merge-tree` of the two.
+Anything else, or the PR leaving the queue's hand (blocked again, repaired, paused), resets the
+review. A PR whose base is not exactly `cluster/<id>` (above all `main`), whose head is not its
+task's branch, that another task delivered, or that is closed, is never merged: `needs_repair`
+`bad_pr`; this check runs before a PR GitHub reports merged counts as landed. A task branch is
+deleted only when its tip is on `cluster/<id>` or is the head of that task's PR recorded merged
+(a squash); else it is kept and the lead told. A cancelled task's PR is never taken and is closed
+(`ghcmd.close_pr`, the only close: a PR based on `cluster/<id>`, never the PR to `main`). **Merge method** per order (`queue.set_merge_method`):
+`auto` asks `gh repo view` what the repository allows: `squash` if allowed (a squash-only
+repository included), else `merge`, else `local`: the supervisor merges in `wt/_sync` with
+`--no-ff` and pushes `cluster/<id>` fast-forward (GitHub marks the PR merged). Each external
+action is preceded by a recorded intent and verified against GitHub and git; the next tick
+finishes what a crash interrupted, never twice. One tick per order at a time (a lease in `meta`).
 
 **Repair.** `needs_repair` goes to the PR's worker, resumed, or a fresh integrator if it is gone,
 spawned in a worktree on the PR's own head branch (its `CLUSTER_BRANCH`, the one branch it may
 push); then back to `in_queue`.
 
-**To `main`** (`finishing`): predecessors merged; in `wt/_sync` merge `origin/main` into the cluster
-branch (a real merge commit), push fast-forward; on conflict, a `main_sync` task. CI green on the
-cluster branch, else `running` with the lead told. Then `gh pr create --base main --head
-cluster/<id>`; `ready_for_main`. Main is synced here and, for every other open cluster, after each
-`merged` in the project. The supervisor polls the PR for the user's merge or close.
+**To `main`** (`finishing`): every task terminal, predecessors merged; in `wt/_sync` merge
+`origin/main` into the cluster branch (a real merge commit), push fast-forward; on conflict, a
+`main_sync` task. Then `gh pr create --base main --head cluster/<id>` (once; an existing one is
+adopted, its title and body set from the lead's summary), and CI green on its head, which is the
+cluster branch (project CI runs on `pull_request`), else `running` with the lead told; then
+`ready_for_main`. Main is synced at start (recorded only), here, on `sync`, and, for every other
+open cluster, after each `merged` in the project; a `ready_for_main` order whose `main` moved goes
+back to `finishing` to re-sync and re-verify ("re-syncing with `main`"), at most once per re-sync
+interval (`queue.set_resync_interval`, default 10 minutes) unless the PR now conflicts. Its title
+and body go by `--title=<v>` and `--body-file` (a file under the cluster home), cut to GitHub's
+limits (256 and 65536 characters). The supervisor polls the PR for the user's merge or close; it
+never merges or closes it. Every `gh` and `git` call has a timeout and a retry budget below the
+queue lease; a failure inside a tick is a `queue_error` event, told to the lead once, never a
+crash.
 
 ## 4. The thin client
 
@@ -596,6 +631,14 @@ the clone's `.git/hooks`: hooks kept elsewhere and reached through `core.hooksPa
 between two `ensure_guard` runs is open until the next one. The spawn environment's scrub list
 (3.6) holds only when the cluster's call starts the daemon: a session takes the environment of
 whichever client started it, the user's own included.
+
+The local test command (`--test-cmd`, opt-in per order, 3.10) runs worker-written code on the
+supervisor's machine. It is **credential stripping, not a sandbox**: a scratch `HOME` (no user git
+or `gh` config), no `GH_*`, `GITHUB_*`, `SSH_*` or agent variables, `GIT_TERMINAL_PROMPT=0`,
+`GIT_ASKPASS` failing, no system or global git config, `credential.helper` emptied and
+`remote.origin.pushurl` pointed nowhere through `GIT_CONFIG_*` for that process. The network stays
+on, and the code can read any file the user can (a token file included) and use it. The project's
+hosted CI (`ci_checks`) is the preferred signal.
 
 Optional, costs nothing, where the plan allows: a ruleset on `main` requiring a pull request (no new
 identity; it stops direct pushes by anything, scripts included), and one on `cluster/*` requiring
@@ -688,7 +731,7 @@ sessions. Later the OS becomes the client (pushes, Neo answers, `learn_cmd`, its
 
 ## 9. Open questions
 
-1. Internal `work` merges squash (one commit per task in the `main` PR); merge commits where allowed?
+1. Internal `work` merges squash where allowed (one commit per task in the `main` PR); merge commits or a local merge per order (step 12). A `push` flag for the method needs a contract change.
 2. A reviewer on every internal PR, or only above a diff size?
 
 ## 10. Not verified

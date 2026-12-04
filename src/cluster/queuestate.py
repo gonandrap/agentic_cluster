@@ -1,0 +1,462 @@
+"""What the merge queue keeps between ticks, and the seams it shares with `mainsync` (design 3.10)
+
+The schema is frozen, so the queue's own bookkeeping lives in `meta` under `queue/<id>/...`
+keys, one JSON value each:
+
+    queue/<order_id>/claim           {owner, until}: single flight per order (a lease)
+    queue/<order_id>/current         {task_id, pr, intent}: the PR being taken now
+    queue/<order_id>/merge_method    "auto" | "squash" | "merge" | "local"
+    queue/<order_id>/local_tests     true: run the order's `test_cmd` here (opt-in)
+    queue/<order_id>/tests           {pr, sha, pid, log, exit_file, deadline}: the running one
+    queue/<order_id>/sync            {why, at}: a default-branch sync was asked for
+    queue/<order_id>/intent          {action, ...}: a default-branch merge about to be pushed
+    queue/<order_id>/review/<pr>     {sha}: the head the assigned reviewer was given
+    queue/<order_id>/ci_timeout/<pr> {sha, sig, checked}: a PR paused on `ci_timeout`
+    queue/<order_id>/told/<topic>    the last text told to the lead on that topic (once each)
+    queue/<order_id>/resync_at       when `ready_for_main` last went back to re-sync
+    queue/<order_id>/resync_interval seconds between two such re-syncs (default 600)
+    queue/<order_id>/closed/<pr>     a cancelled task's PR seen closed (or merged)
+    queue/<task_id>/repair           {cause, pr, brief}: what a repairer is told (re-spawn)
+
+An intent is committed before every external action and cleared once the action is verified
+against GitHub or git; each tick first re-reads both, so a crash anywhere is finished by the
+next tick, never done twice. Every git call has a timeout; the lease outlasts any one call.
+
+`Sessions` is the seam to session management (steps 8 and 9): the queue never runs `claude`.
+"""
+
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from . import clones, db, events, gitcmd, layout, prepush
+
+CLAIM_LEASE_S = 900.0
+#: Timeouts of one git call: local work, and talking to the remote
+GIT_TIMEOUT_S = 60.0
+GIT_REMOTE_TIMEOUT_S = 180.0
+SENDER = "supervisor"
+#: Identity of the merge commits the supervisor makes itself
+IDENT = ("user.name=cluster supervisor", "user.email=cluster", "commit.gpgsign=false")
+LIVE_SESSION = ("spawning", "working", "idle", "parked")
+TERMINAL_TASK = ("integrated", "failed", "cancelled")
+#: Push URL of the verify worktree's `origin` while the test command runs: never reachable
+NO_PUSH_URL = "cluster-test-command-may-not-push://disabled"
+#: Environment names the test command never sees (credentials and agent sockets)
+TEST_ENV_DROP_PREFIXES = ("GH_", "GITHUB_", "GIT_", "SSH_", "GPG_", "CLUSTER_", "CLAUDE_",
+                          "ANTHROPIC_")
+TEST_ENV_DROP = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+                 "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "NETRC", "AWS_PROFILE",
+                 "KRB5CCNAME")
+
+
+class LeaseLost(RuntimeError):
+    """Another tick holds this order's lease now; stop without acting"""
+
+
+class Sessions(Protocol):
+    """What the queue needs from session management; each call is idempotent (step 8 records a
+    spawn by name first and adopts it), made outside any write transaction"""
+
+    def spawn_reviewer(self, conn: sqlite3.Connection, order_id: str, pr: int, head_sha: str,
+                       brief: str) -> str | None:
+        """A fresh reviewer for `pr` at `head_sha`; its session id, or None if not now"""
+        ...
+
+    def spawn_integrator(self, conn: sqlite3.Connection, order_id: str, task_id: str,
+                         branch: str, brief: str) -> str | None:
+        """An integrator in a worktree on `branch` (`worktrees.add_task_worktree`), the one
+        branch it may push; its session id, or None if not now"""
+        ...
+
+    def end_task(self, conn: sqlite3.Connection, order_id: str, task_id: str) -> None:
+        """Stop and remove the sessions of an integrated task"""
+        ...
+
+
+def _no_hook(_name: str) -> None:
+    return None
+
+
+#: Called at each named point around an external action; tests replace it to crash there
+HOOK: Callable[[str], None] = _no_hook
+
+
+def checkpoint(name: str) -> None:
+    HOOK(name)
+
+
+@dataclass
+class TickResult:
+    """What one tick did: `actions` in order, `waiting` reasons by task or order id"""
+
+    order_id: str
+    state: str | None = None
+    busy: bool = False
+    actions: list[str] = field(default_factory=list)
+    waiting: dict[str, str] = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass
+class Ctx:
+    conn: sqlite3.Connection
+    order_id: str
+    cluster_id: str
+    project: str
+    repo: str
+    default_branch: str
+    branch: str
+    clone: Path
+    sessions: Sessions
+    home: Path | None
+    now: float
+    owner: str
+    result: TickResult
+    resync_interval_s: float = 600.0
+
+    def order(self) -> sqlite3.Row:
+        return self.conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                                 (self.order_id,)).fetchone()
+
+    def did(self, action: str) -> None:
+        self.result.actions.append(action)
+
+    def wait(self, key: str, why: str) -> None:
+        self.result.waiting[key] = why
+
+
+# -- meta keys ----------------------------------------------------------------------------------
+
+
+def key(owner_id: str, what: str) -> str:
+    return f"queue/{owner_id}/{what}"
+
+
+def get(conn: sqlite3.Connection, k: str) -> Any:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (k,)).fetchone()
+    return json.loads(row["value"]) if row and row["value"] is not None else None
+
+
+def put(conn: sqlite3.Connection, k: str, value: Any) -> None:
+    """Inside the caller's write; None deletes the key"""
+    db.require_write(conn)
+    if value is None:
+        conn.execute("DELETE FROM meta WHERE key = ?", (k,))
+    else:
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                     (k, json.dumps(value, sort_keys=True)))
+
+
+def store(conn: sqlite3.Connection, k: str, value: Any) -> None:
+    """`put` in a write of its own"""
+    with db.write(conn):
+        put(conn, k, value)
+
+
+def claim(conn: sqlite3.Connection, order_id: str, owner: str, now: float,
+          lease: float = CLAIM_LEASE_S) -> bool:
+    """Take or renew the order's queue lease; False while another owner holds an unexpired
+    one. Renewal is only ever as the same owner."""
+    with db.write(conn):
+        held = get(conn, key(order_id, "claim"))
+        if held and held.get("owner") != owner and float(held.get("until", 0)) > now:
+            return False
+        put(conn, key(order_id, "claim"), {"owner": owner, "until": now + lease})
+    return True
+
+
+def renew(ctx: Ctx) -> None:
+    """Extend this tick's lease before a long step; `LeaseLost` if it is somebody else's"""
+    with db.write(ctx.conn):
+        held = get(ctx.conn, key(ctx.order_id, "claim"))
+        if not held or held.get("owner") != ctx.owner:
+            raise LeaseLost(ctx.order_id)
+        put(ctx.conn, key(ctx.order_id, "claim"),
+            {"owner": ctx.owner, "until": max(float(held.get("until", 0)),
+                                              ctx.now + CLAIM_LEASE_S)})
+
+
+def release(conn: sqlite3.Connection, order_id: str, owner: str) -> None:
+    with db.write(conn):
+        held = get(conn, key(order_id, "claim"))
+        if held and held.get("owner") == owner:
+            put(conn, key(order_id, "claim"), None)
+
+
+def tell(conn: sqlite3.Connection, order_id: str, body: str, now: float,
+         to: str | None = None) -> None:
+    """A mailbox message (inside the caller's write); `to` None: the order's current lead"""
+    db.require_write(conn)
+    conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                 " VALUES (?, ?, ?, ?, ?)", (order_id, to, SENDER, body, now))
+
+
+def tell_once(ctx: Ctx, topic: str, body: str) -> bool:
+    """Tell the lead `body` unless it was the last thing said on `topic`; True if told"""
+    with db.write(ctx.conn):
+        k = key(ctx.order_id, f"told/{topic}")
+        if get(ctx.conn, k) == body:
+            return False
+        put(ctx.conn, k, body)
+        tell(ctx.conn, ctx.order_id, body, ctx.now)
+    return True
+
+
+def forget_told(ctx: Ctx, topic: str) -> None:
+    store(ctx.conn, key(ctx.order_id, f"told/{topic}"), None)
+
+
+def record_error(ctx: Ctx, stage: str, error: str) -> None:
+    """A failed external call inside a tick: one `queue_error` event and one message to the
+    lead per distinct error, never an exception out of `tick`"""
+    text = error.strip()[:500]
+    with db.write(ctx.conn):
+        k = key(ctx.order_id, "told/error")
+        if get(ctx.conn, k) == text:
+            return
+        put(ctx.conn, k, text)
+        events.append_for_order(ctx.conn, "queue_error", ctx.order_id, ts=ctx.now, stage=stage,
+                                error=text)
+        tell(ctx.conn, ctx.order_id, f"merge queue {stage} failed (retrying): {text}", ctx.now)
+
+
+def clear_error(ctx: Ctx) -> None:
+    if get(ctx.conn, key(ctx.order_id, "told/error")) is not None:
+        store(ctx.conn, key(ctx.order_id, "told/error"), None)
+
+
+def live_session(conn: sqlite3.Connection, task_id: str,
+                 roles: tuple[str, ...] = ("worker", "integrator")) -> sqlite3.Row | None:
+    marks = ", ".join("?" for _ in roles)
+    states = ", ".join("?" for _ in LIVE_SESSION)
+    return conn.execute(
+        f"SELECT * FROM sessions WHERE task_id = ? AND role IN ({marks}) AND state IN"
+        f" ({states}) ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (task_id, *roles, *LIVE_SESSION)).fetchone()
+
+
+def session_live(conn: sqlite3.Connection, session_id: str | None) -> bool:
+    if not session_id:
+        return False
+    row = conn.execute("SELECT state FROM sessions WHERE session_id = ?",
+                       (session_id,)).fetchone()
+    return row is not None and row["state"] in LIVE_SESSION
+
+
+# -- git, every call bounded --------------------------------------------------------------------
+
+
+def git(*args: str, cwd: Path, check: bool = True, config: Sequence[str] = (),
+        timeout: float = GIT_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+    """`gitcmd.run` with a timeout: a hung git raises `GitError` (code 124), never blocks"""
+    argv = ["git"]
+    for item in config:
+        argv += ["-c", item]
+    argv += list(args)
+    try:
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=gitcmd.env(),
+                           timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise gitcmd.GitError(argv[1:], 124, f"timed out after {int(timeout)} s") from exc
+    if check and p.returncode != 0:
+        raise gitcmd.GitError(argv[1:], p.returncode, p.stderr)
+    return p
+
+
+def out(*args: str, cwd: Path, config: Sequence[str] = ()) -> str:
+    return git(*args, cwd=cwd, config=config).stdout.strip()
+
+
+def fetch(ctx: Ctx) -> None:
+    git("fetch", "-q", "--prune", "origin", cwd=ctx.clone, timeout=GIT_REMOTE_TIMEOUT_S)
+
+
+def push(ctx: Ctx, cwd: Path, *args: str) -> None:
+    """The supervisor's push (its own pre-push hook: never the default branch), bounded"""
+    prepush.ensure_hooks(ctx.home)
+    git("push", *args, cwd=cwd, config=prepush.supervisor_config(ctx.home),
+        timeout=GIT_REMOTE_TIMEOUT_S)
+
+
+def rev(ctx: Ctx, ref: str) -> str | None:
+    p = git("rev-parse", "-q", "--verify", f"{ref}^{{commit}}", cwd=ctx.clone, check=False)
+    if p.returncode != 0:
+        return None
+    return p.stdout.strip() or None
+
+
+def contains(ctx: Ctx, ancestor: str, tip: str) -> bool:
+    """`ancestor` is reachable from `tip` (or equal to it)"""
+    return git("merge-base", "--is-ancestor", ancestor, tip, cwd=ctx.clone,
+               check=False).returncode == 0
+
+
+def parents(ctx: Ctx, sha: str) -> list[str]:
+    return out("rev-list", "--parents", "-n", "1", sha, cwd=ctx.clone).split()[1:]
+
+
+def tree(ctx: Ctx, sha: str) -> str:
+    return out("rev-parse", f"{sha}^{{tree}}", cwd=ctx.clone)
+
+
+def clean_merge_tree(ctx: Ctx, a: str, b: str) -> str | None:
+    """The tree a clean merge of `a` and `b` makes, or None on a conflict"""
+    p = git("merge-tree", "--write-tree", "--no-messages", a, b, cwd=ctx.clone, check=False)
+    return p.stdout.split()[0] if p.returncode == 0 and p.stdout.strip() else None
+
+
+def cluster_ref(ctx: Ctx) -> str:
+    return f"refs/remotes/origin/{ctx.branch}"
+
+
+def default_ref(ctx: Ctx) -> str:
+    return f"refs/remotes/origin/{ctx.default_branch}"
+
+
+def refresh_lead(ctx: Ctx) -> None:
+    """`clones.refresh_lead_checkout` with bounded git: guard, detach the lead's clone at the
+    fetched integration head (the lead edits nothing)"""
+    prepush.ensure_guard(ctx.clone, ctx.home)
+    sha = rev(ctx, cluster_ref(ctx))
+    if sha is None:
+        return
+    clones.tracked_settings(ctx.clone, sha)
+    git("checkout", "-q", "--force", "--detach", sha, cwd=ctx.clone)
+
+
+def aux_worktree(ctx: Ctx, name: str, sha: str) -> Path:
+    """`wt/_sync` or `wt/_verify`, detached and clean at `sha` (whatever a crash left)"""
+    if name not in ("_sync", "_verify"):
+        raise ValueError(name)
+    path = layout.worktrees_dir(ctx.cluster_id, ctx.home) / name
+    listed = out("worktree", "list", "--porcelain", cwd=ctx.clone)
+    registered = {str(Path(line[9:]).resolve()) for line in listed.splitlines()
+                  if line.startswith("worktree ")}
+    if str(path.resolve()) not in registered:
+        if path.exists():
+            shutil.rmtree(path)
+        git("worktree", "prune", cwd=ctx.clone)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        git("worktree", "add", "-q", "--force", "--detach", str(path), sha, cwd=ctx.clone)
+    else:
+        git("reset", "-q", "--hard", cwd=path)  # also ends a merge a crash left
+        git("checkout", "-q", "--force", "--detach", sha, cwd=path)
+    git("clean", "-q", "-ffdx", cwd=path)
+    return path
+
+
+def conflicted(cwd: Path) -> list[str]:
+    text = out("diff", "--name-only", "--diff-filter=U", cwd=cwd)
+    return sorted({line for line in text.splitlines() if line})
+
+
+# -- the local test command: detached, credential-stripped -------------------------------------
+
+
+def tests_dir(ctx: Ctx) -> Path:
+    return layout.cluster_dir(ctx.cluster_id, ctx.home) / "tests"
+
+
+def test_env(ctx: Ctx, scratch_home: Path) -> dict[str, str]:
+    """The test command's environment: the supervisor's, less every credential and agent
+    socket, with a scratch HOME (no user git or gh config), no credential helper, no system git
+    config, and `origin`'s push URL pointing nowhere. Credential stripping, not a sandbox: the
+    network stays on, and the code can still read any file the user can."""
+    base = {k: v for k, v in gitcmd.env().items()
+            if k not in TEST_ENV_DROP and not k.startswith(TEST_ENV_DROP_PREFIXES)}
+    config = {"credential.helper": "", "remote.origin.pushurl": NO_PUSH_URL,
+              "core.askPass": "", "core.sshCommand": "false"}
+    env = {**base, "HOME": str(scratch_home), "XDG_CONFIG_HOME": str(scratch_home / ".config"),
+           "GH_CONFIG_DIR": str(scratch_home / ".config" / "gh"), "GIT_TERMINAL_PROMPT": "0",
+           "GIT_ASKPASS": shutil.which("false") or "/bin/false", "SSH_ASKPASS": "",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "CI": "1",
+           "GIT_CONFIG_COUNT": str(len(config))}
+    for i, (k, v) in enumerate(config.items()):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
+    return env
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie child of this process is not alive
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        return done == 0
+    except ChildProcessError:
+        return True
+
+
+def kill_tests(ctx: Ctx) -> None:
+    """Stop the order's running test command, if any, and forget it"""
+    run = get(ctx.conn, key(ctx.order_id, "tests"))
+    if run and run.get("pid") and _alive(int(run["pid"])):
+        try:
+            os.killpg(int(run["pid"]), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    store(ctx.conn, key(ctx.order_id, "tests"), None)
+
+
+def start_tests(ctx: Ctx, pr: int, sha: str, command: str, deadline: float) -> None:
+    """Start `command` detached in `wt/_verify` at `sha` (one per order), recorded in meta"""
+    kill_tests(ctx)
+    wt = aux_worktree(ctx, "_verify", sha)
+    root = tests_dir(ctx)
+    scratch = root / "home"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    (scratch / ".config" / "gh").mkdir(parents=True)
+    log, exit_file = root / f"pr-{pr}-{sha[:12]}.log", root / f"pr-{pr}-{sha[:12]}.exit"
+    exit_file.unlink(missing_ok=True)
+    with open(log, "w") as f:
+        proc = subprocess.Popen(
+            ["sh", "-c", 'sh -c "$1"; echo $? > "$2"', "cluster-test", command, str(exit_file)],
+            cwd=wt, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            env={**test_env(ctx, scratch), "PWD": str(wt)}, start_new_session=True)
+    store(ctx.conn, key(ctx.order_id, "tests"),
+          {"pr": pr, "sha": sha, "pid": proc.pid, "log": str(log), "exit_file": str(exit_file),
+           "deadline": deadline, "started": ctx.now})
+
+
+def poll_tests(ctx: Ctx, pr: int, sha: str) -> tuple[str, str] | None:
+    """The recorded run for (`pr`, `sha`): (`green` | `red` | `timeout` | `pending`, the log's
+    last lines), or None if no run for that head is recorded"""
+    run = get(ctx.conn, key(ctx.order_id, "tests"))
+    if not run or run.get("pr") != pr or run.get("sha") != sha:
+        return None
+    exit_file, log = Path(run["exit_file"]), Path(run["log"])
+
+    def tail() -> str:
+        try:
+            return "\n".join(log.read_text(errors="replace").strip().splitlines()[-15:])
+        except OSError:
+            return ""
+
+    if exit_file.exists():
+        code = exit_file.read_text().strip()
+        if code:
+            store(ctx.conn, key(ctx.order_id, "tests"), None)
+            return ("green" if code == "0" else "red"), tail()
+    if ctx.now > float(run["deadline"]):
+        kill_tests(ctx)
+        return "timeout", f"test command still running at the CI deadline\n{tail()}"
+    if not _alive(int(run["pid"])) and not exit_file.exists():
+        store(ctx.conn, key(ctx.order_id, "tests"), None)
+        return "red", f"the test runner ended without an exit status\n{tail()}"
+    return "pending", ""
+
+
+def short(sha: str | None) -> str:
+    return (sha or "")[:12]
