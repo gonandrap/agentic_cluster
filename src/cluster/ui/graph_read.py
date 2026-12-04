@@ -1,0 +1,95 @@
+"""The dependency graph as the UI reads it (design 3.9): nodes and edges of one project
+
+Step 11 builds the graph module (`cluster.graph`); until its read function is in place this is
+the UI's own read of the `orders`, `tasks` and `edges` tables, behind one function so it can be
+swapped for step 11's without touching the rest of the UI.
+
+Only what bears on open work, and bounded (the page polls it every few seconds): active edges
+with at least one open end, dropped edges whose both ends are still open, the newest
+`MAX_EDGES`; nodes are the open orders, their tasks, and whatever a kept edge names, at most
+`MAX_NODES`. An order is open while it is not terminal; a task while it is not terminal and its
+order is open.
+"""
+
+import json
+import sqlite3
+from typing import Any
+
+from .. import machines
+
+OPEN_ORDER_STATES = tuple(sorted(machines.CLUSTER.states - machines.CLUSTER.terminal))
+OPEN_TASK_STATES = tuple(sorted(machines.TASK.states - machines.TASK.terminal))
+MAX_EDGES = 300
+MAX_NODES = 500
+TITLE_MAX = 120
+
+
+def _clip(title: str) -> str:
+    return title if len(title) <= TITLE_MAX else title[: TITLE_MAX - 1] + "…"
+
+
+def _marks(values: tuple[str, ...]) -> str:
+    return ", ".join("?" for _ in values)
+
+
+def read_graph(conn: sqlite3.Connection, project: str) -> dict[str, Any]:
+    """`{nodes: [{type, id, order_id, title, state}], edges: [{edge_id, kind, state, reason,
+    from_type, from, to_type, to, paths, created_at}], truncated}` for `project`; the caller
+    holds the read snapshot. Edges oldest first."""
+    oo, ot = _marks(OPEN_ORDER_STATES), _marks(OPEN_TASK_STATES)
+    open_cte = (
+        f"WITH oo AS (SELECT order_id AS id FROM orders WHERE project = ? AND state IN ({oo})),"
+        f" ot AS (SELECT task_id AS id FROM tasks WHERE order_id IN (SELECT id FROM oo)"
+        f" AND state IN ({ot}))")
+    is_open = ("(({side}_type = 'order' AND {side}_id IN (SELECT id FROM oo))"
+               " OR ({side}_type = 'task' AND {side}_id IN (SELECT id FROM ot)))")
+    frm, to = is_open.format(side="from"), is_open.format(side="to")
+    rows = conn.execute(
+        f"{open_cte} SELECT * FROM edges WHERE project = ? AND ("
+        f" (state = 'active' AND ({frm} OR {to}))"
+        f" OR (state = 'dropped' AND {frm} AND {to}))"
+        " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        (project, *OPEN_ORDER_STATES, *OPEN_TASK_STATES, project, MAX_EDGES + 1)).fetchall()
+    truncated = len(rows) > MAX_EDGES
+    edges = [{"edge_id": e["edge_id"], "kind": e["kind"], "state": e["state"],
+              "reason": e["reason"], "from_type": e["from_type"], "from": e["from_id"],
+              "to_type": e["to_type"], "to": e["to_id"],
+              "paths": json.loads(e["paths"]) if e["paths"] else [],
+              "created_at": e["created_at"]}
+             for e in reversed(rows[:MAX_EDGES])]
+
+    nodes: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def node(type_: str, id_: str, order_id: str, title: str, state: str) -> None:
+        nonlocal truncated
+        if (type_, id_) in seen:
+            return
+        if len(nodes) >= MAX_NODES:
+            truncated = True
+            return
+        seen.add((type_, id_))
+        nodes.append({"type": type_, "id": id_, "order_id": order_id,
+                      "title": _clip(title), "state": state})
+
+    for o in conn.execute(f"SELECT order_id, title, state FROM orders WHERE project = ?"
+                          f" AND state IN ({oo}) ORDER BY created_at, rowid",
+                          (project, *OPEN_ORDER_STATES)).fetchall():
+        node("order", o["order_id"], o["order_id"], o["title"], o["state"])
+        for t in conn.execute("SELECT task_id, title, state FROM tasks WHERE order_id = ?"
+                              " ORDER BY created_at, rowid", (o["order_id"],)):
+            node("task", t["task_id"], o["order_id"], t["title"], t["state"])
+    for e in edges:  # an end outside the open set that a kept edge still names
+        for side in ("from", "to"):
+            type_, id_ = e[side + "_type"], e[side]
+            if (type_, id_) in seen:
+                continue
+            if type_ == "order":
+                r = conn.execute("SELECT order_id, title, state FROM orders WHERE order_id = ?",
+                                 (id_,)).fetchone()
+            else:
+                r = conn.execute("SELECT order_id, title, state FROM tasks WHERE task_id = ?",
+                                 (id_,)).fetchone()
+            if r is not None:
+                node(type_, id_, r["order_id"], r["title"], r["state"])
+    return {"nodes": nodes, "edges": edges, "truncated": truncated}
