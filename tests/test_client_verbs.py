@@ -116,10 +116,18 @@ def test_push_bad_args(cli, extra):
 
 def test_push_review_order(cli, conn):
     ok_push(cli, "o-1", "--kind", "review", "--pr", "12", "--model", "m", "--effort", "high",
-            "--ci-timeout", "10", "--bundle", "lean@1")
+            "--ci-timeout", "10", "--bundle", "default@1")
     row = conn.execute("SELECT * FROM orders").fetchone()
     assert (row["kind"], row["pr"], row["ci_timeout_min"], row["bundle"]) == (
-        "review", 12, 10, "lean@1")
+        "review", 12, 10, "default@1")
+
+
+@pytest.mark.parametrize("ref", ["lean@1", "not a ref"])
+def test_push_bad_bundle(cli, conn, ref):
+    code, out = push(cli, "o-1", "--ci-check", "ci", "--bundle", ref)
+    assert (code, out["error"]) == (1, "bad_bundle")
+    [e] = all_events(cli)
+    assert (e["type"], e["reason"]) == ("rejected", "bad_bundle")
 
 
 def test_push_missing_required_flag_is_bad_args(cli):

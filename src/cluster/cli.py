@@ -78,7 +78,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "delivered": ("cluster.session_verbs:run", 10),
     "review": ("cluster.session_verbs:run", 10),
     "edge": ("cluster.graph:edge_verb", 11),
-    "harness": ("cluster.bundle:harness_verb", 4),
+    "harness": ("cluster.harness:harness_verb", 4),
     "hook": ("cluster.hook:main", 7),
     "supervisor": ("cluster.supervisor:main", 9),
     "client": ("cluster.thin_client:main", 13),

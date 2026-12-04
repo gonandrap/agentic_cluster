@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import CONTRACT, db, events, idempotency, ids, machines
+from . import CONTRACT, db, events, harness, home, idempotency, ids, machines
 from .errors import VerbError
 
 MAX_BRIEF_BYTES = 64 * 1024
@@ -156,6 +156,7 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
     """
     ts = db.now() if now is None else now
     digest = a.digest()
+    bundle_problems = harness.ref_errors(home.cluster_home(), a.bundle)  # files, not the store
     refusal: VerbError | None = None
     cluster_id = ""
     with db.write(conn):
@@ -174,7 +175,9 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
                             **{k: v for k, v in stored.items() if k != "ok"}, duplicate=True)
         if prior is not None:
             conn.execute("DELETE FROM commands WHERE command_id = ?", (key,))
-        problem = _invalid(a) or _against_store(conn, a)
+        problem = (_invalid(a)
+                   or (("bad_bundle", "; ".join(bundle_problems)) if bundle_problems else None)
+                   or _against_store(conn, a))
         if problem is not None:
             refusal = _store_rejection(conn, a, digest, *problem, ts=ts)
         else:
