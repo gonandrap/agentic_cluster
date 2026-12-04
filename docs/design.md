@@ -518,9 +518,10 @@ calls `jarvis`. The user works through `cluster inbox` and `cluster answer`.
 
 ## 5. The UI
 
-`cluster ui [--port 8790]`: binds 127.0.0.1; answers 421 unless `Host` is `127.0.0.1:<port>` or
-`localhost:<port>`; GET only; renders `status` (2.5), each session's start context and last wake
-beside its target, and "as of".
+`cluster ui [--port 8790] [--host 127.0.0.1]`: binds 127.0.0.1 (`--host` takes loopback addresses
+only); answers 421 unless `Host` is `127.0.0.1:<port>`, `localhost:<port>` or the bound address;
+GET only; renders `status` (2.5), each session's start context and last wake beside its target,
+and "as of".
 
 ## 6. Safety: what is enforced and what is not
 
