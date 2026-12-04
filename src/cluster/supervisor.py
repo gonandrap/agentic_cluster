@@ -19,7 +19,6 @@ Stages, in tick order (what each calls outside the store in brackets):
   `claude --bg`).
 - `guards`: `ensure_guard` on every clone; a second repair pauses the order (`git config`).
 - `reconcile`: one roster read, `reconcile_one` per session, then `as_of` (`claude agents`).
-- `agents`: `check_agent` once a session's `agent_type` is on record (`claude stop`).
 - `lost`: a lost worker respawned with what was done, up to a cap; a lost lead replaced with
   a handover from the records (`git log`, `claude --bg`).
 - `questions`: `questions.tick`.
@@ -27,7 +26,7 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `mail`: an idle session's mail by resume; an idle lead's unread items (`claude --resume`).
 - `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`).
 - `turns`: at each turn end, `record_usage` and `refresh_from_worktree` (`git diff`).
-- `stalled`: no hook for `stall_s` (or roster `blocked`): an event and one nudge, later a
+- `stalled`: what reconcile flagged stalled or blocked gets one nudge, later a
   second event for the client.
 - `graph`: `graph.tick`.
 - `tasks`: ready tasks get a worktree and a worker; sessions of ended tasks and reviewers with
@@ -95,7 +94,7 @@ from .errors import VerbError
 from .lead_verbs import task_overrides
 from .orders import order_row
 
-STAGES = ("commands", "limits", "hold", "starting", "guards", "reconcile", "agents", "lost",
+STAGES = ("commands", "limits", "hold", "starting", "guards", "reconcile", "lost",
           "questions", "answers", "mail", "unpause", "turns", "stalled", "graph", "tasks",
           "queue", "cleanup")
 LOCK_NAME = "supervisor.lock"
@@ -158,9 +157,9 @@ class Config:
     worker_respawns: int = 2
     #: Replacements of a lost lead before the order fails (`lead_lost`, design 2.4)
     lead_replacements: int = 2
-    stall_s: float = 1800.0
+    stall_s: float = sessions.STALL_S
     stall_surface_s: float = 1800.0
-    blocked_s: float = 300.0
+    blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
     #: Transient setup failures (git) before a `starting` order fails
     setup_retries: int = 3
@@ -210,7 +209,6 @@ class Supervisor:
         self.pidless_since: dict[str, float] = {}
         self.blocked_since: dict[str, float] = {}
         self.turns: dict[str, float] = {}
-        self.agents_checked: set[str] = set()
         self.threads: dict[str, threading.Thread] = {}
         self.queue_results: dict[str, Any] = {}
         self.ticks = 0
@@ -426,9 +424,12 @@ class Supervisor:
             try:
                 with self._timed(oid):
                     d = sessions.reconcile_one(
-                        conn, sid, rows, pidless_since=self.pidless_since, now=now,
+                        conn, sid, rows, pidless_since=self.pidless_since,
+                        blocked_since=self.blocked_since, now=now,
                         restart_window=self.config.restart_window,
                         spawn_timeout=self.config.spawn_timeout,
+                        stall_after=self.config.stall_s,
+                        blocked_window=self.config.blocked_s,
                         cluster_bin=self.rt.cluster_bin, env=self.rt.env,
                         config=self.rt.claude_config, home=self.rt.home)
             except sessions.SessionError as exc:
@@ -437,7 +438,7 @@ class Supervisor:
                 continue
             if d.action in ("error", "lost") and d.reason in ENV_FAILURES:
                 note_start_failure(conn, oid, d.reason, "", now)
-            if d.action not in ("keep", "none"):
+            if d.action not in ("keep", "none", "wait"):
                 out[sid] = {"action": d.action, "reason": d.reason, "copies": d.copies}
         with db.write(conn):
             qs.put(conn, "as_of", now)
@@ -446,29 +447,6 @@ class Supervisor:
     def _env_failure(self, conn: sqlite3.Connection, oid: str, exc: sessions.SessionError,
                      now: float) -> bool:
         return note_start_failure(conn, oid, exc.code, exc.detail, now) is not None
-
-    def stage_agents(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        """The role check (3.6, step 6) needs the first hook payload's `agent_type`; it is
-        read from the session's `session` events. While the hook records none (see the PR),
-        nothing is checked"""
-        out: dict[str, Any] = {}
-        for s in live_sessions(conn):
-            sid = s["session_id"]
-            if sid in self.agents_checked or s["state"] == "spawning":
-                continue
-            seen, agent = False, None
-            for r in conn.execute("SELECT payload FROM events WHERE type = 'session' AND"
-                                  " order_id = ? ORDER BY id", (s["order_id"],)):
-                p = json.loads(r["payload"])
-                if p.get("session_id") == sid and "agent_type" in p:
-                    seen, agent = True, p["agent_type"]
-                    break
-            if not seen:
-                continue
-            self.agents_checked.add(sid)
-            if not sessions.check_agent(conn, sid, agent, env=self.rt.env):
-                out[sid] = {"agent_missing": agent}
-        return out
 
     # -- lost sessions
 
@@ -634,7 +612,8 @@ class Supervisor:
                 text = (f"Answer to your question {q['question_id']} from "
                         f"{q['answered_by']}:\n{q['answer']}")
                 try:
-                    sessions.resume(conn, s["session_id"], text, env=self.rt.env,
+                    sessions.resume(conn, s["session_id"], text, cluster_bin=self.rt.cluster_bin,
+                                    env=self.rt.env,
                                     config=self.rt.claude_config, home=self.rt.home)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, o["order_id"], exc, now)
@@ -657,14 +636,16 @@ class Supervisor:
                     continue
                 try:
                     with self._timed(oid):
-                        got = sessions.send(conn, s["session_id"], env=self.rt.env,
+                        got = sessions.send(conn, s["session_id"], cluster_bin=self.rt.cluster_bin,
+                                            env=self.rt.env,
                                             config=self.rt.claude_config, home=self.rt.home)
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
                                                 or s["created_at"]) >= self.config.lead_unread_s
                                 and waitverb.has_items(conn, s["session_id"])):
-                            sessions.resume(conn, s["session_id"], LEAD_ITEMS, env=self.rt.env,
+                            sessions.resume(conn, s["session_id"], LEAD_ITEMS,
+                                            cluster_bin=self.rt.cluster_bin, env=self.rt.env,
                                             config=self.rt.claude_config, home=self.rt.home)
                             got = ["items"]
                 except sessions.SessionError as exc:
@@ -688,7 +669,8 @@ class Supervisor:
                     continue
                 try:
                     with self._timed(oid):
-                        sessions.resume(conn, s["session_id"], UNPAUSED, env=self.rt.env,
+                        sessions.resume(conn, s["session_id"], UNPAUSED,
+                                        cluster_bin=self.rt.cluster_bin, env=self.rt.env,
                                         config=self.rt.claude_config, home=self.rt.home)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
@@ -727,54 +709,43 @@ class Supervisor:
         return out
 
     def stage_stalled(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        """`working` with no hook for `stall_s` (a lead inside `cluster wait` excepted), or
-        `blocked` on the roster for `blocked_s`: a `stalled` event and one nudge; still so
-        `stall_surface_s` later: a second `stalled` event for the client"""
+        """Reconcile flags a stalled or blocked session (`stalled_at`, one `stalled` event);
+        the supervisor sends it one nudge, and `stall_surface_s` later, still flagged, a
+        second `stalled` event (`surfaced: true`) for the client"""
         out: dict[str, Any] = {}
-        blocked = {r.session_id for r in (self._roster or []) if r.state == "blocked"}
         for s in live_sessions(conn):
             sid = s["session_id"]
+            if s["stalled_at"] is None or not s["claude_session_id"]:
+                continue  # (on a row with no Claude id `stalled_at` is a start claim)
             o = conn.execute("SELECT state FROM orders WHERE order_id = ?",
                              (s["order_id"],)).fetchone()
             if o["state"] not in ACTIVE:
                 continue
-            if s["claude_session_id"] in blocked:
-                self.blocked_since.setdefault(sid, now)
-            else:
-                self.blocked_since.pop(sid, None)
-            last = max(float(s["last_hook_at"] or 0), float(s["last_turn_at"] or 0),
-                       float(s["created_at"]))
-            quiet = (s["state"] == "working" and s["stopped_at"] is None
-                     and not (s["role"] == "lead" and s["waiting_since"] is not None)
-                     and now - last >= self.config.stall_s)
-            is_blocked = sid in self.blocked_since and (
-                now - self.blocked_since[sid] >= self.config.blocked_s)
-            if not (quiet or is_blocked):
-                if s["stalled_at"] is not None:
-                    with db.write(conn):
-                        conn.execute("UPDATE sessions SET stalled_at = NULL WHERE session_id = ?",
-                                     (sid,))
-                        qs.put(conn, _key(sid, "stall"), None)
-                continue
-            why = "blocked" if is_blocked else "no_hooks"
-            minutes = int((now - (self.blocked_since[sid] if is_blocked else last)) // 60)
             with db.write(conn):
-                cur = sessions.session_row(conn, sid)
-                if cur["stalled_at"] is None:
-                    conn.execute("UPDATE sessions SET stalled_at = ? WHERE session_id = ?",
-                                 (now, sid))
-                    events.append_for_order(conn, "stalled", s["order_id"], ts=now,
-                                            session_id=sid, minutes=minutes, reason=why,
-                                            surfaced=False)
+                mark = qs.get(conn, _key(sid, "stall")) or {}
+                if mark.get("at") != s["stalled_at"]:
+                    mark = {"at": s["stalled_at"]}
+                if not mark.get("nudged"):
+                    minutes = max(1, int((now - float(s["last_hook_at"] or s["created_at"]))
+                                         // 60))
                     qs.tell(conn, s["order_id"], NUDGE.format(minutes=minutes), now, to=sid)
+                    mark["nudged"] = now
                     out[sid] = "nudged"
-                elif (now - float(cur["stalled_at"]) >= self.config.stall_surface_s
-                      and not qs.get(conn, _key(sid, "stall"))):
-                    qs.put(conn, _key(sid, "stall"), {"surfaced_at": now})
-                    events.append_for_order(conn, "stalled", s["order_id"], ts=now,
-                                            session_id=sid, minutes=minutes, reason=why,
-                                            surfaced=True)
+                elif (not mark.get("surfaced")
+                      and now - float(s["stalled_at"]) >= self.config.stall_surface_s):
+                    first = next((json.loads(r["payload"]) for r in conn.execute(
+                        "SELECT payload FROM events WHERE type = 'stalled' AND order_id = ?"
+                        " ORDER BY id DESC", (s["order_id"],))
+                        if json.loads(r["payload"]).get("session_id") == sid), {})
+                    events.append_for_order(
+                        conn, "stalled", s["order_id"], ts=now, session_id=sid,
+                        minutes=int((now - float(s["stalled_at"])) // 60) + int(
+                            first.get("minutes") or 0),
+                        reason=first.get("reason") or "stalled", role=s["role"],
+                        task_id=s["task_id"], surfaced=True)
+                    mark["surfaced"] = now
                     out[sid] = "surfaced"
+                qs.put(conn, _key(sid, "stall"), mark)
         return out
 
     # -- graph, tasks

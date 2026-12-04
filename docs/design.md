@@ -143,7 +143,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `learning` | `session_id, text` |
-| `stalled` | `session_id, minutes, reason, surfaced` |
+| `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`), `role, task_id`; `surfaced: true` on the second |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
 
 `owner` is a session id or `client`.
@@ -295,8 +295,9 @@ four times the one observed delay) to reappear with a pid (then: keep) before th
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
 wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait), or
-`blocked` on the roster for 5 minutes: a `stalled` event and one nudge message; still stalled 30
-minutes later, a second `stalled` event (`surfaced: true`) for the client.
+`blocked` on the roster for a minute: reconcile sets `stalled_at` and emits one `stalled` event;
+the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
+event (`surfaced: true`) for the client.
 
 **Usage limit** (likewise an expired login or a missing CLI): a start that fails so never counts
 as a respawn. A `running` order is paused with that reason; nothing of the order starts before

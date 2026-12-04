@@ -43,6 +43,8 @@ def with_task(w, oid=ORDER, brief="Write a.txt"):
 def vanish(w, sid):
     """The session's process and roster entry go, as a removed or never-restarted one"""
     short = w.session(sid)["short_id"]
+    w.claude.tool(short, "Read", {"file_path": "x"})  # mid-turn: reconcile must act on it
+    w.claude.configure(removed_resume="fork")  # guard 1's resume then starts a copy: lost
     subprocess.run(["claude", "rm", short], capture_output=True, check=True)
 
 
@@ -446,7 +448,7 @@ def test_a_stalled_session_gets_an_event_a_nudge_then_reaches_the_client(w):
     assert w.session(worker)["state"] == "working"
     w.tick(advance=w.sup.config.stall_s + 60)
     ev = [e for e in w.events("stalled") if e["session_id"] == worker]
-    assert len(ev) == 1 and ev[0]["surfaced"] is False and ev[0]["minutes"] >= 30
+    assert len(ev) == 1 and not ev[0].get("surfaced") and ev[0]["minutes"] >= 30
     nudges = w.conn.execute("SELECT body FROM messages WHERE to_session_id = ?",
                             (worker,)).fetchall()
     assert len(nudges) == 1
@@ -454,7 +456,7 @@ def test_a_stalled_session_gets_an_event_a_nudge_then_reaches_the_client(w):
     assert len([e for e in w.events("stalled") if e["session_id"] == worker]) == 1
     w.tick(advance=w.sup.config.stall_surface_s)
     ev = [e for e in w.events("stalled") if e["session_id"] == worker]
-    assert [e["surfaced"] for e in ev] == [False, True]
+    assert [bool(e.get("surfaced")) for e in ev] == [False, True]
 
 
 def test_each_reconcile_writes_the_heartbeat_status_reads(w):
@@ -462,23 +464,6 @@ def test_each_reconcile_writes_the_heartbeat_status_reads(w):
     w.tick()
     code, out = w.cli("status")
     assert code == 0 and out["as_of"] == pytest.approx(w.now)
-
-
-def test_the_role_is_checked_once_an_agent_type_is_on_record(w):
-    lead = running(w)
-    w.claude.tool(w.session(lead)["short_id"], "Read", {"file_path": "a.txt"})
-    with db.write(w.conn):
-        from cluster import events
-        events.append_for_order(w.conn, "session", ORDER, session_id=lead, role="lead",
-                                state="working", agent_type=None)
-    w.tick()
-    assert w.session(lead)["state"] == "lost"
-
-
-def test_the_role_check_waits_while_no_agent_type_is_recorded(w):
-    lead = running(w)
-    w.tick()
-    assert w.session(lead)["state"] in ("spawning", "working")
 
 
 # -- setup failures
