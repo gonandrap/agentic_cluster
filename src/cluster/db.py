@@ -25,7 +25,7 @@ BUSY_TIMEOUT_MS = 5000
 DEADLINE_ENV = "CLUSTER_BUSY_DEADLINE"
 DEFAULT_BUSY_DEADLINE_S = 30.0
 _BACKOFF_FIRST_S, _BACKOFF_MAX_S = 0.005, 0.25
-_SQLITE_BUSY, _SQLITE_LOCKED = 5, 6
+_SQLITE_BUSY = 5
 
 
 
@@ -45,14 +45,14 @@ def now() -> float:
 
 
 def is_busy(exc: BaseException) -> bool:
-    """A busy or locked error from SQLite (primary code 5 or 6, or its message)"""
+    """SQLITE_BUSY (primary code 5: another connection holds the lock). SQLITE_LOCKED (6, a
+    table lock on the same connection) is a bug, never retried: it surfaces as `internal`"""
     if not isinstance(exc, sqlite3.OperationalError):
         return False
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int):
-        return code & 0xFF in (_SQLITE_BUSY, _SQLITE_LOCKED)
-    text = str(exc)
-    return "locked" in text or "busy" in text
+        return code & 0xFF == _SQLITE_BUSY
+    return str(exc) == "database is locked"
 
 
 def default_deadline() -> float:
@@ -63,29 +63,51 @@ def default_deadline() -> float:
     return value if value > 0 else DEFAULT_BUSY_DEADLINE_S
 
 
-def retrying[T](step: Callable[[], T], deadline_s: float, what: str) -> T:
-    """Run `step`; while SQLite says busy or locked, back off (jittered, doubling) and retry
-    until `deadline_s` has passed since the first try, then raise `Busy`"""
-    try:
-        return step()  # the uncontended path: one call, no clock read
-    except sqlite3.OperationalError as exc:
-        if not is_busy(exc):
-            raise
-        last = exc
+def retrying[T](step: Callable[[], T], deadline_s: float, what: str,
+                conn: sqlite3.Connection | None = None) -> T:
+    """Run `step`; while SQLite says busy, back off (jittered, doubling) and retry, all within
+    `deadline_s` from the first try, then raise `Busy`.
+
+    With `conn`, SQLite's own wait on each try is capped by the time remaining: a deadline
+    shorter than the connection's busy timeout caps the first try, and every retry is capped by
+    what is left. The connection's busy timeout is restored afterwards. The uncontended path
+    is one call and one clock read."""
     start = time.monotonic()
-    pause = _BACKOFF_FIRST_S
-    while True:
-        waited = time.monotonic() - start
-        if waited >= deadline_s:
-            raise Busy(waited, f"{what}: {last}") from last
-        time.sleep(min(random.uniform(0, pause), max(0.0, deadline_s - waited)))
-        pause = min(pause * 2, _BACKOFF_MAX_S)
+    base = getattr(conn, "busy_timeout_ms", BUSY_TIMEOUT_MS)
+    changed = False
+    try:
+        if conn is not None and _timeout_ms(deadline_s) < base:
+            conn.execute(f"PRAGMA busy_timeout = {_timeout_ms(deadline_s)}")
+            changed = True
         try:
             return step()
         except sqlite3.OperationalError as exc:
             if not is_busy(exc):
                 raise
             last = exc
+        pause = _BACKOFF_FIRST_S
+        while True:
+            remaining = deadline_s - (time.monotonic() - start)
+            if remaining <= 0:
+                break
+            time.sleep(min(random.uniform(0, pause), remaining))
+            pause = min(pause * 2, _BACKOFF_MAX_S)
+            remaining = deadline_s - (time.monotonic() - start)
+            if remaining <= 0:
+                break
+            if conn is not None:
+                conn.execute(f"PRAGMA busy_timeout = {min(base, _timeout_ms(remaining))}")
+                changed = True
+            try:
+                return step()
+            except sqlite3.OperationalError as exc:
+                if not is_busy(exc):
+                    raise
+                last = exc
+        raise Busy(time.monotonic() - start, f"{what}: {last}") from last
+    finally:
+        if changed and conn is not None:
+            conn.execute(f"PRAGMA busy_timeout = {base}")
 
 
 def connect(path: Path | None = None, busy_deadline: float | None = None) -> StoreConnection:
@@ -108,14 +130,14 @@ def connect(path: Path | None = None, busy_deadline: float | None = None) -> Sto
             if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                 conn.execute("PRAGMA journal_mode = WAL")
 
-        retrying(wal, deadline, "open")
+        retrying(wal, deadline, "open", conn)
 
         def migrate() -> None:
             if conn.in_transaction:  # a commit that hit busy leaves it open
                 conn.rollback()
             schema.migrate(conn)
 
-        retrying(migrate, deadline, "migrate")
+        retrying(migrate, deadline, "migrate", conn)
     except BaseException:
         conn.close()
         raise
@@ -127,29 +149,12 @@ def _timeout_ms(deadline: float) -> int:
     return max(1, min(BUSY_TIMEOUT_MS, int(deadline * 1000)))
 
 
-def _deadline(conn: sqlite3.Connection, override: float | None) -> float:
+def deadline_of(conn: sqlite3.Connection, override: float | None = None) -> float:
+    """The busy deadline for a call on `conn`: the override, else the connection's own"""
     if override is not None:
         return override
     found = getattr(conn, "busy_deadline", None)
     return found if isinstance(found, float | int) else default_deadline()
-
-
-def _acquire(conn: sqlite3.Connection, override: float | None, step: Callable[[], object],
-             what: str) -> float:
-    """Run `step` (a BEGIN) under the deadline; returns the deadline used. A per-transaction
-    deadline shorter than the connection's also shortens SQLite's wait, for that call only."""
-    deadline = _deadline(conn, override)
-    current = getattr(conn, "busy_timeout_ms", BUSY_TIMEOUT_MS)
-    shorter = _timeout_ms(deadline)
-    if override is None or shorter >= current:
-        retrying(step, deadline, what)
-        return deadline
-    conn.execute(f"PRAGMA busy_timeout = {shorter}")
-    try:
-        retrying(step, deadline, what)
-    finally:
-        conn.execute(f"PRAGMA busy_timeout = {current}")
-    return deadline
 
 
 @contextmanager
@@ -157,7 +162,8 @@ def write(conn: sqlite3.Connection,
           busy_deadline: float | None = None) -> Iterator[sqlite3.Connection]:
     """One write transaction: BEGIN IMMEDIATE, commit on success, roll back on any exception.
     Taking the lock and committing retry up to `busy_deadline`, then raise `Busy`."""
-    deadline = _acquire(conn, busy_deadline, lambda: conn.execute("BEGIN IMMEDIATE"), "begin")
+    deadline = deadline_of(conn, busy_deadline)
+    retrying(lambda: conn.execute("BEGIN IMMEDIATE"), deadline, "begin", conn)
     _writing.add(id(conn))
     try:
         try:
@@ -171,7 +177,7 @@ def write(conn: sqlite3.Connection,
             conn.rollback()
             raise
         try:
-            retrying(conn.commit, deadline, "commit")
+            retrying(conn.commit, deadline, "commit", conn)
         except BaseException:
             if conn.in_transaction:
                 conn.rollback()
@@ -183,17 +189,11 @@ def write(conn: sqlite3.Connection,
 @contextmanager
 def read(conn: sqlite3.Connection,
          busy_deadline: float | None = None) -> Iterator[sqlite3.Connection]:
-    """One read snapshot: every query inside sees the same committed state (WAL). Opening the
-    snapshot retries while busy; a busy error inside the body becomes `Busy`."""
-    def begin() -> None:
-        conn.execute("BEGIN")
-        try:
-            conn.execute("SELECT 1 FROM meta LIMIT 1").fetchall()  # the snapshot starts here
-        except BaseException:
-            conn.rollback()
-            raise
-
-    _acquire(conn, busy_deadline, begin, "read")
+    """One read snapshot: every query inside sees the same committed state (WAL). A deferred
+    BEGIN takes no lock; the body's first query starts the snapshot, and a busy error inside
+    the body (rare under WAL) becomes `Busy`. `busy_deadline` is accepted for symmetry."""
+    del busy_deadline
+    conn.execute("BEGIN")
     try:
         yield conn
     except sqlite3.OperationalError as exc:

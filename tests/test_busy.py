@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import rows
 
 from cluster import db
 from cluster.errors import Busy
@@ -61,30 +62,29 @@ def test_lock_held_past_busy_timeout_but_within_deadline_others_succeed(conn, cl
 
 def test_lock_held_past_the_deadline_is_busy_exit_3(conn, cluster_home):
     with lock_held(cluster_home / "cluster.db", 4.0):
-        start = time.monotonic()
         proc = push_cli("o-1", CLUSTER_BUSY_DEADLINE="1")
         out, err = proc.communicate(timeout=30)
-        elapsed = time.monotonic() - start
     result = json.loads(out)
     assert (proc.returncode, result["ok"], result["error"]) == (3, False, "busy"), err
     assert "Traceback" not in err
-    assert elapsed < 3.5  # the deadline, not SQLite's 5 s wait, bounded it
+    assert 1.0 <= result["waited_s"] < 1.0 + 0.3  # the deadline bounds the whole wait
 
 
 def test_short_deadline_fails_fast_in_process(conn, cluster_home):
     """The hook's case: a short `busy_deadline` also shortens SQLite's own wait"""
     fast = db.connect(busy_deadline=0.3)
-    with lock_held(cluster_home / "cluster.db", 3.0):
-        start = time.monotonic()
-        with pytest.raises(Busy) as err, db.write(fast):
-            pass
-        assert time.monotonic() - start < 1.5
-        assert err.value.payload()["error"] == "busy"
-        start = time.monotonic()
-        with pytest.raises(Busy), db.write(conn, busy_deadline=0.2):
-            pass
-        assert time.monotonic() - start < 1.5
+    one = db.connect(busy_deadline=1.0)
+    with lock_held(cluster_home / "cluster.db", 4.0):
+        for c, override, deadline in ((fast, None, 0.3), (one, None, 1.0), (conn, 0.2, 0.2)):
+            start = time.monotonic()
+            with pytest.raises(Busy) as err, db.write(c, busy_deadline=override):
+                pass
+            assert deadline <= time.monotonic() - start < deadline + 0.3
+            assert err.value.payload()["error"] == "busy"
+        # the connection's own busy timeout is restored after a capped wait
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == db.BUSY_TIMEOUT_MS
     fast.close()
+    one.close()
 
 
 def _busy() -> sqlite3.OperationalError:
@@ -120,7 +120,69 @@ def test_retrying_passes_other_errors_and_bounds_busy():
     start = time.monotonic()
     with pytest.raises(Busy):
         db.retrying(always, 0.2, "x")
-    assert 0.2 <= time.monotonic() - start < 1.0
+    assert 0.2 <= time.monotonic() - start < 0.2 + 0.3
+
+
+def _locked() -> sqlite3.OperationalError:
+    exc = sqlite3.OperationalError("database table is locked")
+    exc.sqlite_errorcode = 6  # type: ignore[attr-defined]
+    return exc
+
+
+def test_sqlite_locked_is_not_retried_and_is_internal(conn, cli, monkeypatch):
+    calls = []
+
+    def locked() -> None:
+        calls.append(1)
+        raise _locked()
+
+    with pytest.raises(sqlite3.OperationalError, match="table is locked"):
+        db.retrying(locked, 5.0, "x")
+    assert calls == [1]
+    with pytest.raises(sqlite3.OperationalError), db.write(conn):
+        raise _locked()
+    from cluster import status
+
+    def boom(*_a, **_k):
+        raise _locked()
+
+    monkeypatch.setattr(status, "status", boom)
+    code, out = cli("status")
+    assert (code, out["error"]) == (4, "internal")
+
+
+def test_busy_is_never_stored_as_a_command_outcome(conn):
+    from cluster import idempotency
+
+    rows.order(conn, "o-1", "running")
+
+    def busy() -> dict:
+        raise Busy(1.0, "begin: database is locked")
+
+    with pytest.raises(Busy):
+        idempotency.run(conn, command_id="c-1", verb="cancel", mode="A",
+                        args={"order_id": "o-1"}, order_id="o-1", apply=busy)
+    assert conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+    out = idempotency.run(conn, command_id="c-1", verb="cancel", mode="A",
+                          args={"order_id": "o-1"}, order_id="o-1", apply=lambda: {})
+    assert out["ok"] and out["state"] == "pending" and "duplicate" not in out
+
+
+def test_event_reads_use_the_connections_deadline(cluster_home, monkeypatch):
+    from cluster import events
+
+    seen = []
+    real = db.retrying
+
+    def spy(step, deadline_s, what, conn=None):
+        seen.append((what, deadline_s))
+        return real(step, deadline_s, what, conn)
+
+    c = db.connect(busy_deadline=0.7)
+    monkeypatch.setattr(db, "retrying", spy)
+    events.read_after(c, 0)
+    assert ("events", 0.7) in seen
+    c.close()
 
 
 def test_busy_inside_a_body_never_escapes_raw(conn):

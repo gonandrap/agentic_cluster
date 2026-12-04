@@ -57,6 +57,6 @@ def read_after(conn: sqlite3.Connection, after: int, limit: int = 100) -> dict[s
     rows = db.retrying(lambda: conn.execute(
         "SELECT id, ts, type, project, order_id, cluster_id, payload FROM events"
         " WHERE id > ? ORDER BY id LIMIT ?", (after, limit)).fetchall(),
-        db.default_deadline(), "events")
+        db.deadline_of(conn), "events", conn)
     items = [envelope(r) for r in rows]
     return {"events": items, "next_after": items[-1]["id"] if items else after}

@@ -20,6 +20,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import CONTRACT
+from .db import is_busy
 from .errors import VerbError
 from .schema import SchemaTooNew
 
@@ -48,7 +49,7 @@ def guarded(fn: Callable[[], dict[str, Any]], as_json: bool) -> int:
     except SchemaTooNew as exc:
         result = {"ok": False, "error": "schema_too_new", "detail": str(exc)}
     except sqlite3.OperationalError as exc:
-        if "locked" in str(exc) or "busy" in str(exc):
+        if is_busy(exc):  # SQLITE_LOCKED and every other error is internal
             result = {"ok": False, "error": "busy", "detail": str(exc)}
         else:
             result = _internal(exc)
