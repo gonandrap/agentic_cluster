@@ -48,7 +48,7 @@ refusal.
 | 0 | ok | |
 | 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused` |
 | 2 | bad arguments (integers range-checked) | `bad_args` |
-| 3 | the store stayed locked past `busy_timeout` | `busy` |
+| 3 | the store stayed locked past the caller's busy deadline (jittered retry over `busy_timeout`; default 30 s, `$CLUSTER_BUSY_DEADLINE`) | `busy` |
 | 4 | internal: a crash (traceback on stderr) or a store newer than the code | `internal`, `schema_too_new` |
 
 **Write discipline.** SQLite in WAL mode, `busy_timeout` 5000 ms, every write in `BEGIN IMMEDIATE`.
@@ -183,7 +183,9 @@ which runs nothing. One sent back re-enters live even over the cap; the cap gove
 | `integrated`, `failed`, `cancelled` | Terminal |
 
 A failed declared dependency fails its dependents and tells the lead, who may create replacements.
-Only observed edges to dead targets are dropped.
+Only observed edges to dead targets are dropped. Between orders, a dead declared dependency cancels a
+`held` dependent; a running one is `paused` and asked (owner `client`) to continue without it
+(`resume`: the edge is dropped, `target_dead`) or `cancel`.
 
 **Question:** `open` (deadline now + 5 min) to `claimed` (lease: deadline = claim + 5 min) or
 `answered`; `open` or `claimed` past its deadline becomes `open` at the owner's parent
@@ -250,7 +252,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
 | `sessions` | `session_id` PK, `name` UNIQUE, `claude_session_id, short_id, order_id, task_id, role, parent_session_id, cwd, settings_path, transcript_path, state, start_context, last_wake_calls, last_wake_reads, usage, last_turn_at` (Stop), `bundle, model, effort` (what it ran with), `respawns, last_hook_at` (any hook: stall detection), `transcript_offset` (bytes of the transcript already counted), `events_after` (the lead's `wait` cursor), `events_after_at` (when it last advanced: the unread fallback), `waiting_since` (an unfinished `cluster wait`), `stopped_at` (stop confirmed by us: resume guard 3), `stalled_at, created_at` |
 | `questions` | `question_id` PK, `order_id, asker_session_id, owner, level, text, state, deadline` (open deadline or claim lease), `claimed_by, claimed_at, answer, answered_by, answered_at, answer_delivered_at` (the parked asker resumed with it), `created_at` |
-| `messages` | `id` PK, `order_id, to_session_id` (NULL: the order's current lead), `sender` (`client` or a session id), `body, created_at, delivered_at` (handed to the session by hook or resume; there is no separate read mark), `via` |
+| `messages` | `id` PK, `order_id, to_session_id` (NULL: the order's current lead), `sender` (`client`, `supervisor` (the graph, 3.9) or a session id), `body, created_at, delivered_at` (handed to the session by hook or resume; there is no separate read mark), `via` |
 | `prs` | (`order_id, number`) PK, `task_id, base, head_sha, verified_sha, ci_state, ci_deadline, review_state, reviewer_session_id, state` (2.4), `url, test_state, review_notes, merge_sha, queued_at, created_at, updated_at` |
 | `touched_paths` | (`task_id, path`) PK, `session_id` |
 | `verb_calls` | `tool_use_id` PK, `claude_session_id, session_id, command, created_at, consumed_at` |
@@ -519,11 +521,15 @@ Owner chain: worker or integrator, lead, `client` (states in 2.4). A former owne
 
 Nodes: orders and tasks. Edges are `depends_on`, `declared` or `observed`, project-wide.
 - **Declared** between tasks: blocks spawn; between orders: blocks the later cluster's PR to `main`
-  until the earlier merges. A cycle is refused. A failed target fails the dependent (2.4).
+  until the earlier merges. A cycle is refused. A failed target fails a dependent task; a dependent
+  order is cancelled if `held`, else paused with a question to the client (2.4).
 - **Observed:** at each Stop, `touched_paths` plus `git diff --name-only <base>` and `git status
-  --porcelain`. Two open tasks in the project sharing a path get an edge, later-created to earlier;
-  it blocks the later merge (across clusters, the later PR to `main`). `ignore_paths` default:
-  lockfiles, `*.log`, `CHANGELOG*`. An edge to a `failed` or `cancelled` target is dropped.
+  --porcelain`. Two open tasks in the project sharing a path get an edge, later-created to earlier
+  (across clusters, later cluster to earlier), except that the one already delivered (PR queued or
+  integrated; across clusters, at its PR to `main`) goes first; it blocks the later merge (across
+  clusters, the later PR to `main`). `ignore_paths` default: lockfiles, `*.log`, `CHANGELOG*`. A
+  task past 500 paths overlaps every live task. An edge to a `failed` or `cancelled` target is
+  dropped.
 
 ### 3.10 Merge queue
 
