@@ -332,7 +332,9 @@ def test_compose_invariants(role):
     assert s["disableAllHooks"] is False
     assert set(s["hooks"]) == set(harness.HOOK_EVENTS)
     for event, groups in s["hooks"].items():
-        command = f"cluster hook --home {CLUSTER_HOME} --session {ctx(role).session_id}"
+        c = ctx(role)
+        command = (f"cluster hook --home {CLUSTER_HOME} --session {c.session_id} --role {role}"
+                   f" --branch {c.branch} --user-home {c.home} --config-dir {c.home}/.claude")
         assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
     assert s["permissions"]["defaultMode"] == m["permission_mode"]
@@ -469,7 +471,7 @@ def test_fake_session_runs_the_registered_hook(fake_claude: FakeClaude, tmp_path
         ("PreToolUse", "mcp__github__merge_pull_request"),
         ("PostToolUse", "mcp__github__merge_pull_request"),
         ("Stop", None), ("StopFailure", None)]
-    assert all(r["argv"] == ["hook", "--home", CLUSTER_HOME, "--session", "s-00000002"]
+    assert all(r["argv"][:5] == ["hook", "--home", CLUSTER_HOME, "--session", "s-00000002"]
                and r["session"] == "s-00000002" and r["role"] == "worker" for r in runs)
     saved = fake_claude.respawn_flags(key) or []
     assert saved[saved.index("--settings") + 1] == out.settings_path
