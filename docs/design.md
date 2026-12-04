@@ -48,7 +48,7 @@ refusal.
 | 0 | ok | |
 | 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused` |
 | 2 | bad arguments (integers range-checked) | `bad_args` |
-| 3 | the store stayed locked past `busy_timeout` | `busy` |
+| 3 | the store stayed locked past the caller's busy deadline (jittered retry over `busy_timeout`; default 30 s, `$CLUSTER_BUSY_DEADLINE`) | `busy` |
 | 4 | internal: a crash (traceback on stderr) or a store newer than the code | `internal`, `schema_too_new` |
 
 **Write discipline.** SQLite in WAL mode, `busy_timeout` 5000 ms, every write in `BEGIN IMMEDIATE`.

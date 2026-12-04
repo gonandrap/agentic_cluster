@@ -23,6 +23,13 @@ class StateChanged(VerbError):
         self.state = state
 
 
+class Busy(VerbError):
+    """The store stayed locked past the caller's `busy_deadline` (design 2; exit code 3)"""
+
+    def __init__(self, waited_s: float, detail: str) -> None:
+        super().__init__("busy", waited_s=round(waited_s, 3), detail=detail)
+
+
 class IllegalTransition(ValueError):
     """A move the state machine's table does not list; a bug in the caller, never a race"""
 
