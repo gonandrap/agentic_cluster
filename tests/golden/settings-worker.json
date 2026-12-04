@@ -26,7 +26,10 @@
   "disableBundledSkills": true,
   "disableClaudeAiConnectors": true,
   "effortLevel": "high",
-  "enabledPlugins": {},
+  "enabledPlugins": {
+    "cc-plugin-easel@builtin": false,
+    "easel@builtin": false
+  },
   "env": {
     "CLUSTER_BRANCH": "work/k-0000000a/t-0000000b",
     "CLUSTER_HOME": "/home/u/.cluster",
@@ -92,7 +95,9 @@
       "Workflow",
       "Artifact",
       "ArtifactComments",
-      "ArtifactData"
+      "ArtifactData",
+      "SendFeedback",
+      "Skill"
     ]
   }
 }
