@@ -3,6 +3,7 @@
 import http.client
 import json
 import re
+import shlex
 import socket
 import sqlite3
 import time
@@ -31,7 +32,7 @@ def insert(conn: sqlite3.Connection, table: str, **cols: Any) -> None:
 def order(conn: sqlite3.Connection, order_id: str, state: str, project: str = "p",
           created_at: float = NOW - 3600, **extra: Any) -> None:
     insert(conn, "orders", order_id=order_id, cluster_id=f"k-{order_id[2:]}", args_hash="h",
-           project=project, repo="o/r", kind="work", title=f"title {order_id}",
+           project=project, repo="o/r", kind="work", title=extra.pop("title", f"title {order_id}"),
            brief=f"{SECRET} brief", ci_timeout_min=45, default_branch="main", state=state,
            test_cmd=f"{SECRET} test", created_at=created_at,
            updated_at=extra.pop("updated_at", created_at), **extra)
@@ -115,6 +116,9 @@ def build_rich(conn: sqlite3.Connection) -> None:
                       state="idle")
         events.append(conn, "learning", project="p", order_id="o-run", cluster_id="k-run",
                       ts=NOW - 10, session_id="s-w1", text="y" * 500)
+        events.append(conn, "ready_for_main", project="p", order_id="o-ready",
+                      cluster_id="k-ready", ts=NOW - 120, pr=40, head_sha="abc",
+                      url="https://example.invalid/pr/40")
 
 
 def snap(cluster_home: Path) -> dict[str, Any]:
@@ -197,9 +201,10 @@ def test_rich_cluster(conn, cluster_home):
     qs = {q["question_id"]: q for q in c["questions"]}
     assert qs["q-lead"]["deadline"] == NOW + 120 and qs["q-lead"]["claimed_by"] == "s-lead"
     graph = p["graph"]
+    # e-3 is dropped and names a task that is not open: left out
     assert {(e["edge_id"], e["kind"], e["state"], e["reason"]) for e in graph["edges"]} == {
-        ("e-1", "observed", "active", None), ("e-2", "declared", "active", None),
-        ("e-3", "observed", "dropped", "target_dead")}
+        ("e-1", "observed", "active", None), ("e-2", "declared", "active", None)}
+    assert graph["truncated"] is False
     assert {"t-a", "t-b", "o-run"} <= {n["id"] for n in graph["nodes"]}
     assert [h["order_id"] for h in p["held_orders"]] == ["o-held", "o-held2"] == p["held"]
     assert [f["order_id"] for f in p["finished"]] == ["o-fail"]  # o-old is too old
@@ -213,6 +218,45 @@ def test_needs_you_order(conn, cluster_home):
         ("stalled", "o-run"), ("paused", "o-pause")]
     assert needs[0]["question_id"] == "q-client" and needs[1]["main_pr"] == 40
     assert needs[2]["reason"] == "lead_lost" and needs[3]["session_id"] == "s-w1"
+    assert needs[0]["answer_command"] == (
+        'cluster answer q-client "<your answer>" --command-id answer-q-client')
+    assert needs[1]["url"] == "https://example.invalid/pr/40"  # from the ready_for_main event
+
+
+def test_answer_command_is_the_real_verb(conn, cluster_home, cli):
+    build_rich(conn)
+    command = snap(cluster_home)["needs_you"][0]["answer_command"]
+    argv = [w.replace("<your answer>", "v2") for w in shlex.split(command)]
+    assert argv[0] == "cluster"
+    code, out = cli(*argv[1:])
+    assert code == 0 and out["ok"], out
+
+
+def test_main_pr_url_from_prs_row(conn, cluster_home):
+    rows.order(conn, "o-1", state="ready_for_main", main_pr=7)
+    insert(conn, "prs", order_id="o-1", number=7, base="main", state="open",
+           url="https://example.invalid/pr/7", created_at=NOW, updated_at=NOW)
+    out = snap(cluster_home)
+    assert out["projects"]["p"]["clusters"][0]["main_pr_url"] == "https://example.invalid/pr/7"
+    assert out["needs_you"][0]["url"] == "https://example.invalid/pr/7"
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "http://example.invalid/pr/1",
+                                 "//example.invalid/pr/1", "https://x.invalid/a b",
+                                 'https://x.invalid/"onmouseover=1', " https://x.invalid/",
+                                 "JAVASCRIPT:alert(1)", None])
+def test_unsafe_pr_urls_become_null(conn, cluster_home, url):
+    rows.order(conn, "o-1", state="ready_for_main", main_pr=7)
+    rows.task(conn, "t-1", "in_queue")
+    with db.write(conn):
+        conn.execute("UPDATE tasks SET pr = 3 WHERE task_id = 't-1'")
+    for number in (3, 7):
+        insert(conn, "prs", order_id="o-1", number=number, task_id="t-1", base="b",
+               state="open", url=url, created_at=NOW, updated_at=NOW)
+    c = snap(cluster_home)["projects"]["p"]["clusters"][0]
+    assert c["main_pr_url"] is None and c["tasks"][0]["pr_url"] is None
+    assert [p["url"] for p in c["prs"]] == [None, None]
+    assert snapshot.safe_url(url) is None
 
 
 def test_ready_for_main_pr_state(conn, cluster_home):
@@ -233,8 +277,21 @@ def test_held_pushes(conn, cluster_home):
 def test_events_tail_drops_transcript_path_and_clips_text(conn, cluster_home):
     build_rich(conn)
     ev = snap(cluster_home)["events"]
-    assert [e["type"] for e in ev] == ["learning", "session"]
-    assert "transcript_path" not in ev[1]["fields"] and len(ev[0]["fields"]["text"]) <= 200
+    assert [e["type"] for e in ev] == ["ready_for_main", "learning", "session"]
+    assert "transcript_path" not in ev[2]["fields"] and len(ev[1]["fields"]["text"]) <= 200
+
+
+def test_hidden_event_fields_are_dropped_at_any_depth(conn, cluster_home):
+    from cluster import events
+    with db.write(conn):
+        events.append(conn, "cleaned", project="p", order_id="o-1", ts=NOW,
+                      removed=["sessions"],
+                      detail={"transcript_path": f"/x/{SECRET}",
+                              "list": [{"transcript_path": f"/y/{SECRET}", "keep": "z" * 400}]})
+    fields = snap(cluster_home)["events"][0]["fields"]
+    assert SECRET not in json.dumps(fields)
+    assert fields["detail"]["list"][0] == {"keep": "z" * 199 + "…"}
+    assert fields["removed"] == ["sessions"]
 
 
 def test_never_shows_settings_env_briefs_transcripts(conn, cluster_home):
@@ -267,8 +324,56 @@ def test_graph_read_alone(conn):
            created_at=NOW)
     with db.read(conn):
         g = graph_read.read_graph(conn, "p")
-    assert [n["id"] for n in g["nodes"]] == ["o-1", "o-2", "o-3"]  # o-2 named by an edge
+    assert [n["id"] for n in g["nodes"]] == ["o-1", "o-3", "o-2"]  # o-2 named by an edge
     assert g["edges"][0]["from"] == "o-3" and g["edges"][0]["to"] == "o-2"
+
+
+def test_graph_is_bounded_and_skips_dead_edges(conn):
+    order(conn, "o-old", "merged")
+    order(conn, "o-1", "running", title="t" * 400)
+    for i in range(4):
+        insert(conn, "tasks", task_id=f"t-old{i}", order_id="o-old", kind="work", title="x",
+               brief="b", state="integrated", created_at=NOW, updated_at=NOW)
+        insert(conn, "tasks", task_id=f"t-{i}", order_id="o-1", kind="work", title="y" * 300,
+               brief="b", state="running" if i else "failed", created_at=NOW + i,
+               updated_at=NOW)
+
+    def edge(eid: str, frm: str, to: str, state: str, at: float = NOW) -> None:
+        insert(conn, "edges", edge_id=eid, project="p", kind="observed", from_type="task",
+               from_id=frm, to_type="task", to_id=to, paths="[]", state=state,
+               reason="target_dead" if state == "dropped" else None, created_at=at)
+
+    with db.write(conn):
+        conn.executemany(
+            "INSERT INTO edges (edge_id, project, kind, from_type, from_id, to_type, to_id,"
+            " paths, state, reason, created_at) VALUES (?, 'p', 'observed', 'task', ?, 'task',"
+            " ?, '[]', ?, ?, ?)",
+            [(f"e-dead{i}", "t-old1", "t-old0", "dropped", "target_dead", NOW)
+             for i in range(5000)]
+            + [(f"e-half{i}", "t-1", "t-0", "dropped", "target_dead", NOW) for i in range(50)]
+            + [(f"e-gone{i}", "t-old2", "t-old3", "active", None, NOW) for i in range(50)])
+    edge("e-live", "t-2", "t-1", "active")
+    edge("e-drop", "t-3", "t-2", "dropped")
+    edge("e-toold", "t-3", "t-old0", "active")
+    with db.read(conn):
+        g = graph_read.read_graph(conn, "p")
+    kept = {e["edge_id"] for e in g["edges"]}
+    assert kept == {"e-live", "e-drop", "e-toold"} and g["truncated"] is False
+    assert "t-old0" in {n["id"] for n in g["nodes"]}  # named by an active edge
+    assert "t-old1" not in {n["id"] for n in g["nodes"]}
+    assert all(len(n["title"]) <= graph_read.TITLE_MAX for n in g["nodes"])
+
+    with db.write(conn):
+        conn.executemany(
+            "INSERT INTO edges (edge_id, project, kind, from_type, from_id, to_type, to_id,"
+            " paths, state, created_at) VALUES (?, 'p', 'observed', 'task', 't-2', 'task',"
+            " 't-1', '[]', 'active', ?)",
+            [(f"e-many{i}", NOW + 10 + i) for i in range(graph_read.MAX_EDGES + 20)])
+    with db.read(conn):
+        g = graph_read.read_graph(conn, "p")
+    assert len(g["edges"]) == graph_read.MAX_EDGES and g["truncated"] is True
+    assert g["edges"][-1]["edge_id"] == f"e-many{graph_read.MAX_EDGES + 19}"  # newest kept
+    assert len(json.dumps(g)) < 200_000
 
 
 # -- the store is read-only
@@ -301,6 +406,17 @@ def test_page_has_no_external_urls():
     assert "<link" not in html and not re.search(r"<script[^>]*\bsrc=", html)
     assert "@import" not in html and "url(" not in html
     assert "api/status" in html  # it reads only the JSON route
+
+
+def test_page_never_writes_markup_from_strings():
+    html = server.page_html().decode()
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
+                 "new Function"):
+        assert sink not in html, sink
+
+
+def test_handler_socket_timeout():
+    assert server.Handler.timeout == 30
 
 
 # -- the server
@@ -383,7 +499,9 @@ def test_missing_host_header_is_421(running):
     port, _ = running
     with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
         s.sendall(b"GET /api/status HTTP/1.0\r\n\r\n")
-        reply = s.recv(200)
+        reply = b""
+        while chunk := s.recv(4096):  # the server closes after a 421
+            reply += chunk
     assert reply.startswith(b"HTTP/1.1 421") or reply.startswith(b"HTTP/1.0 421")
 
 

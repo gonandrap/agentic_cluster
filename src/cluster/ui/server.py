@@ -58,6 +58,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "cluster-ui"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    timeout = 30  # seconds: a stalled or idle client socket is dropped
     # set per server by `make_server`
     db_path: Path
     cluster_home: Path
@@ -65,6 +66,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib name
         pass
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (ConnectionError, TimeoutError):
+            pass  # the client hung up or went silent past `timeout`: nothing to answer
 
     def _send(self, code: int, body: bytes, content_type: str,
               extra: dict[str, str] | None = None) -> None:

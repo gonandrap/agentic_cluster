@@ -8,6 +8,7 @@ contents: every added field is picked by name below, never copied wholesale from
 """
 
 import json
+import shlex
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -40,6 +41,49 @@ def _clip(value: Any, limit: int = TEXT_MAX) -> Any:
 
 def _json(value: str | None) -> Any:
     return None if value is None else json.loads(value)
+
+
+def safe_url(value: Any) -> str | None:
+    """A link the page may render: an `https://` URL without spaces or control characters;
+    anything else (`javascript:`, `http:`, relative, junk) is None"""
+    if not isinstance(value, str) or not value.startswith("https://") or len(value) > 2048:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ch in "\"'<>\\`" for ch in value):
+        return None
+    return value
+
+
+def answer_command(question_id: str) -> str:
+    """The exact command that answers a client-owned question (2.1 `answer`); the command id
+    names this one answer, so a repeat is a harmless duplicate"""
+    qid, cid = shlex.quote(question_id), shlex.quote(f"answer-{question_id}")
+    return f'cluster answer {qid} "<your answer>" --command-id {cid}'
+
+
+def _scrub(value: Any) -> Any:
+    """An event payload with hidden fields removed at every depth and long strings clipped"""
+    if isinstance(value, dict):
+        return {k: _scrub(v) for k, v in value.items() if k not in EVENT_HIDDEN}
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    return _clip(value)
+
+
+def _main_pr_url(conn: sqlite3.Connection, order_id: str, main_pr: int | None,
+                 prs: dict[int, sqlite3.Row]) -> str | None:
+    """The PR to the default branch: its `prs` row's URL, else the newest `ready_for_main`
+    event's (2.3 carries `url`)"""
+    if main_pr is None:
+        return None
+    row = prs.get(main_pr)
+    if row is not None and safe_url(row["url"]):
+        return safe_url(row["url"])
+    for ev in conn.execute("SELECT payload FROM events WHERE order_id = ? AND"
+                           " type = 'ready_for_main' ORDER BY id DESC LIMIT 5", (order_id,)):
+        payload = json.loads(ev["payload"])
+        if payload.get("pr") == main_pr and safe_url(payload.get("url")):
+            return safe_url(payload.get("url"))
+    return None
 
 
 def target_reader(cluster_home: Path) -> TargetFor:
@@ -83,9 +127,8 @@ def _session_extra(row: sqlite3.Row, task_titles: dict[str, str], bundle: str | 
 
 
 def _pr_extra(row: sqlite3.Row) -> dict[str, Any]:
-    url = row["url"]
     return {"test_state": row["test_state"], "queued_at": row["queued_at"],
-            "url": url if isinstance(url, str) and url.startswith("https://") else None,
+            "url": safe_url(row["url"]),
             "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
 
@@ -120,6 +163,7 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
         "created_at": o["created_at"], "released_at": o["released_at"],
         "paused_at": o["paused_at"], "updated_at": o["updated_at"],
         "lead_respawns": o["lead_respawns"], "main_pr_state": main_state,
+        "main_pr_url": _main_pr_url(conn, oid, main_pr, prs),
     })
     for s in c["sessions"]:
         s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for))
@@ -132,6 +176,7 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
                   position.get(t["task_id"]), "created_at": row["created_at"],
                   "updated_at": row["updated_at"],
                   "pr_state": pr["state"] if pr else None,
+                  "pr_url": safe_url(pr["url"]) if pr else None,
                   "ci_state": pr["ci_state"] if pr else None,
                   "test_state": pr["test_state"] if pr else None,
                   "review_state": pr["review_state"] if pr else None})
@@ -167,12 +212,13 @@ def _finished(conn: sqlite3.Connection, project: str, now: float) -> list[dict[s
         (project, *terminal, now - FINISHED_WINDOW_S, FINISHED_MAX))
     return [{"order_id": r["order_id"], "cluster_id": r["cluster_id"],
              "title": _clip(r["title"], TITLE_MAX), "state": r["state"], "reason": r["reason"],
-             "main_pr": r["main_pr"], "updated_at": r["updated_at"]} for r in rows]
+             "main_pr": r["main_pr"], "updated_at": r["updated_at"],
+             "main_pr_url": _main_pr_url(conn, r["order_id"], r["main_pr"], {})}
+            for r in rows.fetchall()]
 
 
 def _event(row: sqlite3.Row) -> dict[str, Any]:
-    payload = json.loads(row["payload"])
-    fields = {k: _clip(v) for k, v in payload.items() if k not in EVENT_HIDDEN}
+    fields = _scrub(json.loads(row["payload"]))
     return {"id": row["id"], "ts": row["ts"], "type": row["type"], "project": row["project"],
             "order_id": row["order_id"], "cluster_id": row["cluster_id"], "fields": fields}
 
@@ -188,10 +234,11 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
                 if q["owner"] == "client":
                     found.append((0, {**base, "kind": "question", "question_id":
                                       q["question_id"], "text": _clip(q["text"]),
+                                      "answer_command": answer_command(q["question_id"]),
                                       "since": q["created_at"]}))
             if c["state"] == "ready_for_main":
                 found.append((1, {**base, "kind": "ready_for_main", "main_pr": c["main_pr"],
-                                  "since": c["updated_at"]}))
+                                  "url": c["main_pr_url"], "since": c["updated_at"]}))
             every = c["sessions"] + [s for t in c["tasks"] for s in t["sessions"]]
             for s in every:
                 if s["stalled_at"] is not None and s["state"] not in ("ended", "lost"):
