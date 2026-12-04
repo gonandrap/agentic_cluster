@@ -248,14 +248,16 @@ def pr_view(data: dict, args: list[str]) -> str:
 
 
 def pr_list(data: dict, args: list[str]) -> str:
-    opts, _ = _opts(args, REPO | {"--json", "--head", "-H", "--base", "-B", "--state", "-s"})
+    opts, _ = _opts(args, REPO | {"--json", "--head", "-H", "--base", "-B", "--state", "-s",
+                                  "--limit", "-L"})
     repo, _ = _repo(data, opts)
+    limit = int(opts.get("--limit") or opts.get("-L") or 30)  # gh's default: 30
     head, base = opts.get("--head") or opts.get("-H"), opts.get("--base") or opts.get("-B")
     state = (opts.get("--state") or opts.get("-s") or "open").upper()
     prs = [view(data, repo, p) for p in data["prs"].get(repo, [])
            if (head is None or p["headRefName"] == head)
            and (base is None or p["baseRefName"] == base)
-           and state in ("ALL", p["state"])]
+           and state in ("ALL", p["state"])][:limit]
     if "--json" not in opts:
         return "\n".join(f"{p['number']}\t{p['title']}\t{p['headRefName']}\t{p['state']}"
                          for p in prs)

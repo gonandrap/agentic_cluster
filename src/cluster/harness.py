@@ -209,6 +209,41 @@ def check_tracked_settings(path: Path | str) -> list[str]:
     return check_settings(path.name, data)
 
 
+#: Tracked project settings keys that break the cluster's guards (3.6): they switch the hook
+#: off, run commands outside it, or start the repository's own MCP servers. Unlike the
+#: bundle allowlist above, a project's tracked `hooks`, `permissions` and ordinary keys pass.
+GUARD_BREAKING_SETTINGS = (
+    "disableAllHooks", "apiKeyHelper", "otelHeadersHelper", "awsCredentialExport",
+    "awsAuthRefresh", "gcpAuthRefresh", "statusLine", "fileSuggestion",
+    "enableAllProjectMcpServers", "enabledMcpjsonServers", "skipDangerousModePermissionPrompt",
+)
+#: Tracked `env` names that reroute the hook, the shell it runs in, or git (`*`: a prefix)
+GUARD_BREAKING_ENV = (
+    "PATH", "HOME", "BASH_ENV", "ENV", "NODE_OPTIONS", "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_ENV_FILE", "CLUSTER_*", "GIT_*",
+    "LD_*", "PYTHON*",
+)
+
+
+def guard_breaking_keys(settings: Any, where: str = "settings") -> list[str]:
+    """Problems with a project's tracked settings file that break the guards (empty: none).
+    Not the bundle allowlist (`check_settings`): tracked hooks and permissions are allowed."""
+    if not isinstance(settings, dict):
+        return [f"{where}: must be an object"]
+    errors = [f"{where}.{k}: refused: {REFUSED_SETTINGS[k]}"
+              for k in GUARD_BREAKING_SETTINGS if k in settings]
+    perms = settings.get("permissions")
+    if isinstance(perms, dict) and perms.get("defaultMode") in BYPASS_MODES:
+        errors.append(f"{where}.permissions.defaultMode: refused: bypasses every guard")
+    env = settings.get("env")
+    if isinstance(env, dict):
+        exact = {n for n in GUARD_BREAKING_ENV if not n.endswith("*")}
+        prefixes = tuple(n[:-1] for n in GUARD_BREAKING_ENV if n.endswith("*"))
+        errors += [f"{where}.env.{k}: refused: reroutes the hook, its shell or git"
+                   for k in sorted(env) if k in exact or k.startswith(prefixes)]
+    return errors
+
+
 def scrub_env(base: Mapping[str, str]) -> dict[str, str]:
     """`base` without the SCRUB_ENV names"""
     exact = {n for n in SCRUB_ENV if not n.endswith("*")}
