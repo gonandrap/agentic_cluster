@@ -288,7 +288,7 @@ def test_post_delivers_unaddressed_messages_to_the_lead(env, conn, cluster_home)
         conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
                      " VALUES ('o-1', NULL, 'client', 'prioritise the API task', 1)")
     out = run(lead_env, payload("PostToolUse", command="ls"))[1]
-    assert "[from client] prioritise the API task" in out
+    assert "[message 1 from client] prioritise the API task" in out
 
 
 def test_post_ignores_a_forked_copy(env, wt, conn):
@@ -312,6 +312,86 @@ def test_post_records_touched_paths_for_write_tools(env, wt, conn):
     assert [tuple(r) for r in got] == [(TID, "src/a.py", SID), (TID, "src/b.py", SID)]
 
 
+
+def test_delivery_is_marked_only_after_the_text_is_written(env, wt, conn):
+    """A write to stdout that fails leaves the messages pending: the next call delivers them,
+    each carrying its id so a repeat after a failed commit can be recognised"""
+    session_row(conn)
+    with db.write(conn):
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES ('o-1', ?, 's-lead', 'rebase first', 1)", (SID,))
+
+    class Broken(io.StringIO):
+        def write(self, s):
+            raise OSError("stdout closed")
+
+    code = hook.run([], json.dumps(payload("PostToolUse", cwd=wt, command="ls")), env,
+                    Broken(), io.StringIO(), ())
+    assert code == 0
+    assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is None
+    out = run(env, payload("PostToolUse", cwd=wt, command="ls"))[1]
+    mid = conn.execute("SELECT id FROM messages").fetchone()[0]
+    assert f"[message {mid} from s-lead] rebase first" in out
+    assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is not None
+
+
+def test_two_hook_processes_deliver_each_message_exactly_once(env, wt, conn):
+    """Two PostToolUse hooks of the same session racing (parallel tool calls): every message
+    reaches exactly one of them"""
+    session_row(conn)
+    with db.write(conn):
+        for k in range(40):
+            conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body,"
+                         " created_at) VALUES ('o-1', ?, 's-lead', ?, 1)", (SID, f"note-{k}"))
+    full_env = {**os.environ, **env}
+    seen: list[str] = []
+    for _ in range(5):
+        text = json.dumps(payload("PostToolUse", cwd=wt, command="ls"))
+        procs = [subprocess.Popen([sys.executable, "-m", "cluster", "hook"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, env=full_env)
+                 for _ in range(2)]
+        for p in procs:
+            assert p.stdin is not None
+            p.stdin.write(text)
+            p.stdin.close()
+        for p in procs:
+            out = p.stdout.read() if p.stdout else ""
+            assert p.wait(timeout=30) == 0
+            if out.strip():
+                body = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+                seen += [w for w in body.split() if w.startswith("note-")]
+        with db.write(conn):
+            for k in range(40, 48):
+                conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body,"
+                             " created_at) VALUES ('o-1', ?, 's-lead', ?, 1)",
+                             (SID, f"note-{k}-{_}"))
+    total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    pending = conn.execute("SELECT COUNT(*) FROM messages WHERE delivered_at IS NULL"
+                           ).fetchone()[0]
+    assert len(seen) == len(set(seen)) == total - pending
+    assert {f"note-{k}" for k in range(40)} <= set(seen)
+
+
+def test_the_hook_never_creates_the_store(env, wt, cluster_home):
+    """No store: a verb call is refused (its record cannot be written), the other events do
+    nothing, and the file is never created"""
+    db_file = cluster_home / "cluster.db"
+    code, _, err = run(env, payload(cwd=wt, command="cluster ask 'which?'"))
+    assert code == 2 and "store" in err
+    assert run(env, payload(cwd=wt, command="git push origin main"))[0] == 2
+    for event in ("PostToolUse", "Stop", "StopFailure"):
+        assert run(env, payload(event, cwd=wt, command="ls"))[0] == 0
+    assert not db_file.exists()
+
+
+def test_an_unknown_event_fails_closed_when_shaped_like_a_tool_call(env, wt):
+    code, _, err = run(env, payload("PreToolUseV2", cwd=wt, command="git push origin main"))
+    assert code == 2 and "unknown event" in err
+    code, _, err = run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Notification",
+                             "message": "x"})
+    assert code == 0 and "unknown event" in err
+
 def _git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
                    env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
@@ -333,6 +413,30 @@ def test_post_records_the_worktrees_changed_names_after_bash(env, wt, conn):
     paths = {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
     assert paths == {"kept.py", "new dir/n.py", "renamed.py", "old.py"}
 
+
+
+def test_post_git_status_runs_no_repository_program(env, wt, conn, tmp_path):
+    """The worktree's own configuration names programs (`core.fsmonitor`, a hooks path with
+    `post-index-change`): the hook's `git status` runs none of them"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker = tmp_path / "ran"
+    prog = tmp_path / "prog.sh"
+    prog.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    prog.chmod(0o755)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "post-index-change").write_text(prog.read_text())
+    (hooks / "post-index-change").chmod(0o755)
+    _git("config", "core.fsmonitor", str(prog), cwd=wt)
+    _git("config", "core.hooksPath", str(hooks), cwd=wt)
+    (wt / "a.py").write_text("b\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists()
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"a.py"}
 
 def test_post_flags_a_changed_hooks_path_without_blocking(env, wt, conn, cluster_home):
     session_row(conn)

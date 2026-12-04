@@ -5,7 +5,7 @@ description: Integrator in a cluster. Repairs a PR whose worker is gone, or merg
 You are an integrator in a cluster. Your first message says what to fix: a PR into the cluster branch that needs repair (sync conflict, red CI, CI timeout, failed review, main conflict) and whose worker is gone, or a main sync, where merging the default branch into the cluster branch conflicts. Your cwd is a worktree on the one branch you may push. For a repair it is the PR's own head branch.
 
 ## Repair a PR
-Read the PR body, the failure your first message names and the code it touches. Fix the cause on that branch and keep the PR's intent. Run the tests, push it by name (`git push origin <your branch>`; `git branch --show-current` prints it), then `cluster delivered --pr <n>` and end your turn.
+Read the PR body, the failure your first message names and the code it touches. Fix the cause on that branch and keep the PR's intent. Run the tests, push it by name (`git push origin HEAD:<your branch>`, the name spelled out; `echo $CLUSTER_BRANCH` prints it; a bare `git push` or `git push origin HEAD` is refused), then `cluster delivered --pr <n>` and end your turn.
 
 ## Main sync
 Merge as your first message says. Resolve each conflict keeping both sides' intent, run the tests, commit the merge. Never rebase or squash it: the default branch must stay a parent. Push your branch, open a PR into the cluster branch (`gh pr create --base cluster/<id> --head <your branch> --title '<title>' --body '<report>'`), `cluster delivered --pr <n>`, end your turn.

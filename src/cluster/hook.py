@@ -20,12 +20,17 @@ settings file puts in the hook's environment, never by anything the command line
   worktree's changed names from one bounded `git status`), flags a cluster clone whose
   `core.hooksPath` no longer names the pinned hooks (`guard_refused`, rule
   `hooks_path_changed`: recorded, not blocked), and hands the session its pending
-  mailbox messages as `additionalContext`, marking them delivered in the same transaction.
+  mailbox messages as `additionalContext`, marking them delivered in a transaction that
+  commits only after the text is flushed (each message carries its id, so a repeat after a
+  failed commit is recognisable).
 - **Stop**, **StopFailure** record the turn's end and usage: the transcript from the stored
   offset, one API call per distinct assistant `message.id`; the session goes `working` to
   `idle` (a `parked` one stays parked) with a `session` event carrying the turn's usage.
 
 PostToolUse, Stop and StopFailure never block: a failure is one line on stderr and exit 0.
+An event name the hook does not know exits 2 when the payload is shaped like a PreToolUse
+(fail closed), 0 otherwise. The hook never creates the store: without one a verb call is
+refused, and the other events do nothing.
 """
 
 import json
@@ -82,6 +87,11 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
         if event is None:
             err.write("cluster: refused (malformed): no hook event\n")
             return 2
+        if "tool_input" in payload and "tool_response" not in payload:
+            # shaped like a PreToolUse: an event name the hook does not know must not allow it
+            err.write(f"cluster: refused (malformed): unknown event {event!r}\n")
+            return 2
+        err.write(f"cluster hook: unknown event {event!r} ignored\n")
         return 0
     try:
         if event == POST:
@@ -138,10 +148,17 @@ def pre_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str], 
         return 2
 
 
+class StoreAbsent(RuntimeError):
+    """The cluster store does not exist: the hook never creates it"""
+
+
 def _connect(cluster_home: str, busy_ms: int) -> Any:
     from . import db, home
 
-    conn = db.connect(home.db_path(Path(cluster_home)))
+    path = home.db_path(Path(cluster_home))
+    if not path.is_file():
+        raise StoreAbsent(f"no cluster store at {path}")
+    conn = db.connect(path)
     conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
     return conn
 
@@ -188,6 +205,8 @@ def _record_refusal(ctx: guards.Context, tool: Any, rule: str, err: IO[str]) -> 
                     events.append(conn, "guard_refused", **fields)
         finally:
             conn.close()
+    except StoreAbsent:
+        return  # no store, nothing to record into; the refusal stands and is already explained
     except Exception as e:  # noqa: BLE001 - best effort, the refusal stands
         err.write(f"cluster hook: guard_refused not recorded: {type(e).__name__}: {e}\n")
 
@@ -223,11 +242,18 @@ def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context) -> list[str]:
         return []
     import subprocess
 
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # no repository-controlled program may run: no fsmonitor, no hooks, no global or system
+    # configuration, a minimal environment
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": ctx.home, "LC_ALL": "C",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_TERMINAL_PROMPT": "0"}
     try:
         proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", root, "status", "--porcelain=v1", "-z",
-             "--untracked-files=all"], capture_output=True, timeout=STATUS_TIMEOUT_S, env=env)
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+             "-c", f"core.hooksPath={os.devnull}", "-c", "core.untrackedCache=false",
+             "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+             "--ignore-submodules=all"],
+            capture_output=True, timeout=STATUS_TIMEOUT_S, env=env, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
@@ -297,7 +323,9 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str])
                                         rule="hooks_path_changed")
             context = _deliver(conn, row, now)
             if context is not None:
-                # written before the commit: a failed commit redelivers, never loses
+                # marked in this transaction, which commits only after the text is flushed:
+                # a failed write rolls the marks back; a failed commit redelivers, and the
+                # message ids in the text let the session see a repeat for what it is
                 out.write(json.dumps({"hookSpecificOutput": {
                     "hookEventName": POST, "additionalContext": context}}) + "\n")
                 out.flush()
@@ -320,7 +348,7 @@ def _deliver(conn: Any, row: Any, now: float) -> str | None:
                        f" WHERE delivered_at IS NULL AND id IN ({marks})", (now, *ids))
     if cur.rowcount != len(ids):
         raise RuntimeError("a message was delivered twice")
-    parts = [f"[from {m['sender']}] {m['body']}" for m in msgs]
+    parts = [f"[message {m['id']} from {m['sender']}] {m['body']}" for m in msgs]
     return MAILBOX_HEADER + "\n\n" + "\n\n".join(parts)
 
 

@@ -84,11 +84,12 @@ def assignment(text: str) -> tuple[str, str] | None:
 
 
 class _Lexer:
-    def __init__(self, src: str, variables: dict[str, str]):
+    def __init__(self, src: str, variables: dict[str, str], untracked: frozenset[str]):
         self.s = src
         self.n = len(src)
         self.i = 0
-        self.vars = dict(variables)
+        self.vars = {k: v for k, v in variables.items() if k not in untracked}
+        self.untracked = untracked
         self.commands: list[Command] = []
         self.nested: list[str] = []
         self.separators: list[str] = []
@@ -139,7 +140,7 @@ class _Lexer:
             if cmd.words and all(assignment(w.text) for w in cmd.words):
                 for w in cmd.words:
                     name, value = assignment(w.text) or ("", "")
-                    if OPAQUE in value:
+                    if OPAQUE in value or name in self.untracked:
                         self.vars.pop(name, None)
                     else:
                         self.vars[name] = value
@@ -397,11 +398,11 @@ def _balanced(s: str, i: int) -> int:
 
 
 def substitutions(text: str) -> list[str]:
-    """The `$(...)` and backtick bodies in an expanding here-document"""
+    """The `$(...)`, `<(...)`, `>(...)` and backtick bodies in a text"""
     out: list[str] = []
     i, n = 0, len(text)
     while i < n:
-        if text.startswith("$(", i):
+        if text.startswith(("$(", "<(", ">("), i):
             end = _balanced(text, i + 1)
             out.append(text[i + 2:end])
             i = end + 1
@@ -418,9 +419,34 @@ def substitutions(text: str) -> list[str]:
     return out
 
 
-def parse(src: str, variables: dict[str, str] | None = None) -> Parsed:
-    """Split a command line; ParseError when it cannot be split with confidence"""
-    return _Lexer(src, variables or {}).run()
+def parse(src: str, variables: dict[str, str] | None = None,
+          untracked: frozenset[str] = frozenset()) -> Parsed:
+    """Split a command line; ParseError when it cannot be split with confidence. A name in
+    `untracked` never expands to a value: the line may set it in a way the lexer cannot follow
+    (a loop, `read`, `export`, a second assignment)"""
+    return _Lexer(src, variables or {}, untracked).run()
+
+
+def unstable_names(src: str, seeded: frozenset[str] = frozenset()) -> frozenset[str]:
+    """Names the line expands whose value the lexer cannot follow: any name that appears
+    bare (not as `$NAME` / `${NAME}`) more than once, a seeded name that appears bare at all,
+    and a name whose one bare appearance is not a `NAME=value` assignment (`for NAME in`,
+    `read NAME`, `export NAME=`, `${NAME:=x}`...)"""
+    names = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", src))
+    if "~" in src:
+        names.add("HOME")
+    out = set()
+    for name in names:
+        e = re.escape(name)
+        total = len(re.findall(rf"(?<![A-Za-z0-9_]){e}(?![A-Za-z0-9_])", src))
+        refs = len(re.findall(rf"\$(?:{e}(?![A-Za-z0-9_])|\{{{e}\}})", src))
+        bare = total - refs
+        if bare == 0:
+            continue
+        simple = re.findall(rf"(?:^|[\s;&|(]){e}\+?=", src)
+        if name in seeded or bare > 1 or len(simple) != 1:
+            out.add(name)
+    return frozenset(out)
 
 
 def expand_braces(text: str, limit: int = 64) -> list[str]:

@@ -3,64 +3,95 @@ call and the hook's own environment, before any database is touched.
 
 Refused, for every tool call of every cluster session (subagents included):
 
-- `git push` except by a worker or integrator, naming exactly its own `CLUSTER_BRANCH` as the
-  destination (`<b>`, `HEAD:<b>`, `HEAD:refs/heads/<b>`, `+<b>`); never `--all`, `--mirror`,
-  `--branches`, `--tags`, `--delete`/`-d`, `--prune`, a `:ref` deletion, a wildcard, a push
-  with no refspec (it would follow `push.default`), a destination other than the remote named
-  `origin` (a URL or path), `--receive-pack`/`--exec`, or a refspec the guard cannot read.
-  The project's default branch is refused because it is not the session's own branch, and the
-  check compares exact refs, so `work/k-1/t-maintain` is not `main`. `git send-pack` and
-  `git http-push` (they run no pre-push hook) are refused outright, as are `git clone` (a
-  fresh clone has no pinned hooks), `git worktree add|move|repair` (only the supervisor makes
-  worktrees), `git remote add|set-url|rename`, and `git update-ref` / `git symbolic-ref`
-  writing any ref but `refs/heads/<own branch>`. This holds through `git -C`, `--git-dir`, `command
-  git`, `/usr/bin/git`, `env`, `sudo`, `nohup`, `timeout`, `xargs` (whose appended arguments
-  the guard cannot see), `find -exec`, `bash -c`, `eval`, `$(...)`, backticks, subshells and
-  every quoting and line-continuation spelling the lexer (`hook_shell`) reads.
-- `--no-verify` anywhere, and any unambiguous abbreviation of it (git accepts `--no-verif`).
-- `git -c`, `git --config-env` or `git config` (anything but a read: `--get*`, `--list`, `get`,
-  `list`) on a key matched case-insensitively against `core.hookspath`, `core.sshcommand`,
-  `extensions.worktreeconfig`, `alias.*`, `credential.*`, `url.*` (insteadOf,
-  pushInsteadOf), `include.*`, `includeif.*`, `remote.*` (pushurl), in any scope (`--file`,
-  `--worktree`, `--global`); `git config --edit`; an assignment or `export` of
-  `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`, `GIT_CONFIG_PARAMETERS`,
-  `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_SSH`,
-  `GIT_SSH_COMMAND`.
+- `git push` except by a worker or integrator, to the remote named `origin`, naming its own
+  `CLUSTER_BRANCH` as the destination in so many words: `<b>`, `HEAD:<b>`,
+  `HEAD:refs/heads/<b>`, `+<b>`. A bare `git push`, `git push origin`, `git push origin HEAD`
+  or `@` is refused (the destination would come from HEAD, `push.default`, an upstream or
+  `remote.origin.push`, which the same line can change: `git switch -C main && git push
+  origin HEAD`), as is a refspec holding any expansion (`HEAD:$B`), `--all`, `--mirror`,
+  `--branches`, `--tags`, `--delete`/`-d`, `--prune`, a `:ref` deletion, a wildcard, a URL or
+  path as the destination, `--repo` other than origin, `--receive-pack`/`--exec`. The default
+  branch is refused because it is not the session's own branch; the check compares exact
+  refs. `git send-pack`, `http-push`, `receive-pack`, `git clone`, `git worktree add|move|
+  repair`, `git remote add|set-url|rename`, `git filter-branch`, `git credential*`, and
+  `git update-ref` / `symbolic-ref` / `branch -f|-m|-c` on any ref but the session's own are
+  refused; the lead and the reviewer run only git's reads (`status`, `log`, `diff`, `show`,
+  `fetch`, listings...).
+- `--no-verify` anywhere, and any unambiguous abbreviation of it.
+- Git configuration: `git -c` and `--config-env` take only an allowlist of harmless keys
+  (`user.name`, `user.email`, `color.*`, `advice.*`, `core.quotepath`, `log.*`...); `git
+  config` writes nothing in any scope (reads stay allowed). A session needs no configuration
+  change, and every key that runs a command (`core.pager`, `core.fsmonitor`, `core.editor`,
+  `diff.external`, `filter.*`, `alias.*`, `credential.*`, `url.*`, `include*`, `remote.*`...)
+  is out. The value of an exec-style option (`difftool -x`, `rebase -x`, `grep -O`,
+  `send-email --*-cmd`, `bisect run`, `submodule foreach`) is checked as a command;
+  `--upload-pack` / `--exec` on fetch, pull, ls-remote and archive is refused. The
+  environment: `GIT_CONFIG_*`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_SSH*`, `GIT_EXEC_PATH`,
+  `GIT_TEMPLATE_DIR` may not be set; any other assignment value that reads as a command
+  (`EDITOR='git push ...'`) is checked as one.
 - `gh pr merge`; `gh pr create` whose `--base` is not `cluster/<cluster_id>` (no `--base` is
-  the repository's default branch, so it is refused too); `gh pr edit --base` to anything else;
-  `gh api` unless a read (no `-f`, `-F`, `--field`, `--raw-field`, `--input`, no method but
-  GET, not `graphql`); `gh alias set|import`; `gh repo edit --default-branch`, `gh repo
-  delete|rename|archive`.
-- An MCP tool (`mcp__*`) whose name matches merge, push, update_ref, delete_ref, create_ref,
-  create_or_update_file, delete_file or protection; any MCP call naming a guarded path.
-- Edit, Write, MultiEdit, NotebookEdit, or a Bash command naming the path (any word, a
-  redirection target, a glob or brace expansion that can match it, a path reached by `cd`):
-  `.claude/settings*`, `.git/config*`, `.git/hooks`, `.git/worktrees/*/config*`, the pinned
-  hooks `$CLUSTER_HOME/hooks`, and anything in `$CLUSTER_HOME` outside the session's own area
-  (a worker's or integrator's worktree `clusters/<id>/wt/<task>`, the lead's clone, the
-  reviewer's clone and worktrees). Writes (a write tool, `>`, `tee`, `cp`, `mv`, `rm`, `ln`,
-  `sed -i`, `dd of=`...) also to `.git` itself or anything under it, and to `.claude`.
-- Reading the transcripts directory (`~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects`) with
-  any tool, Bash included.
-- `jarvis`, in any position; starting `claude` (anything but `--version`/`--help`), or
-  `@anthropic-ai/claude-code` through `npx` and the like: an unharnessed child session.
-- Role rules: the lead and the reviewer edit nothing (no write tool, no `git commit`, `merge`,
-  `rebase`, `cherry-pick`, `revert`, `am`, `apply`, `pull`, no `gh pr create|edit|close|
-  reopen|ready|review|comment`); only workers and integrators push; a `cluster` command must
-  be one simple command (no operator, redirection, substitution, assignment or wrapper) whose
-  verb the role may call (2.2).
-- A one-liner in an interpreter (`python -c`, `node -e`, `perl -e`, `ruby -e`, ...), a shell
-  or interpreter reading a here-document or a pipe, a command whose program is a `$variable`,
-  or a command line the lexer cannot split: refused if its text mentions any guarded target
-  (git and push, gh with merge or api, a guarded path, hooksPath, `--no-verify`,
-  `GIT_CONFIG_*`, jarvis, claude); otherwise allowed.
+  the default branch); `gh pr edit --base` to anything else; `gh api` unless a read (no
+  fields, no `--input`, GET only, no `graphql`, no method-override header); `gh alias
+  set|import`; `gh repo edit|delete|rename|archive|sync`; `gh workflow run|enable|disable`;
+  `gh secret|variable set|delete`; `gh release create|edit|delete|upload`; `gh auth token`,
+  `gh auth status -t`, `gh auth git-credential`. `curl`, `wget`, `http` and `xh` writing to
+  `api.github.com` / `uploads.github.com` (a method other than GET, or data).
+- An MCP tool whose name matches merge, push, update_ref, delete_ref, create_ref,
+  create_or_update_file, delete_file or protection; an MCP call whose `base` is not the cluster
+  branch, or whose `branch` / `ref` / `head` is not the session's own on a tool that is not a
+  read; an MCP call naming a guarded path.
+- Writes, through Edit/Write/MultiEdit/NotebookEdit or Bash (a redirection, `tee`, `cp`, `mv`,
+  `rm`, `ln`, `sed -i`, `dd of=`, `chmod`...): anywhere outside the session's write area,
+  which is a worker's or integrator's own worktree plus `/tmp`-like directories (the lead and
+  the reviewer: only those). Inside it, `.git` and everything under it, `.claude` itself,
+  `.claude/settings*`, `.claude/agents/cluster-*` and `.mcp.json`. Named for the reader: the
+  home's Claude configuration (`~/.claude.json`, `~/.claude/**`) and git's global
+  configuration (`~/.gitconfig`, `~/.config/git/**`, `$XDG_CONFIG_HOME/git/**`,
+  `/etc/gitconfig`). Paths resolve against the working directory the line has reached by `cd`
+  (options skipped; CDPATH, `-` or an expansion make it unknown), through symlinks on disk;
+  an `ln` (or `cp -s|-l`) whose source is guarded is refused, since the link would be. A write
+  whose target holds an unknown expansion, or a relative one after an unknown `cd`, is refused
+  when the line names a guarded name.
+- Reads: the transcripts directory (`~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects`), with
+  any tool; a recursive reader (`grep -r`, `rg`, `find`, `tar`, `cp -r`, `zip`, `rsync`...)
+  aimed at it or any directory above it; credentials (`~/.config/gh`, `~/.git-credentials`,
+  `~/.config/git/credentials`, `~/.netrc`, `~/.ssh`); anything in `$CLUSTER_HOME` outside the
+  session's own area (a worker's or integrator's worktree, the lead's clone, the reviewer's
+  clone and worktrees) and the pinned hooks. The project's `.claude/settings.json` and
+  `.git/config` may be read.
+- `jarvis` and `claude` (anything but `--version`/`--help`; also a binary under
+  `claude/versions/`, `@anthropic-ai/claude-code`), `python -m jarvis|cluster`.
+- Role rules: the lead and the reviewer edit nothing; only workers and integrators push; a
+  `cluster` command must be one simple command whose verb the role may call (2.2).
+
+How a command is read: `hook_shell` splits the line (operators, subshells, quoting,
+substitutions, here-documents); every nested command is checked in turn. A program the guard
+knows (`git`, `gh`, a shell, an interpreter, a wrapper such as `env`, `sudo`, `xargs`,
+`find -exec`, `eval`) is read by its own rules. Any other program is checked for the commands
+it may run: every later word whose basename is git, gh, claude, jarvis, cluster, a `git-*`
+binary or `send-pack` is checked as a command from there (`uv run git push`, `strace git
+push`, `ssh host git push`), and every argument holding spaces or operators is parsed as a
+command line (`tmux new '...'`, `script -qc '...'`, `parallel ::: '...'`), unless the program
+only prints or reads data (`echo`, `cat`, `grep`...). A shell or `source` reading its script
+from stdin, `-`, `/dev/stdin`, `/dev/fd/*`, a here-document, a here-string or a process
+substitution has that text checked as commands. A program word holding an expansion is checked
+with the expansion removed, and refused if the line mentions push, merge, a ref write or a
+guarded target, or if its arguments would be refused to git or gh. A variable the line may
+set in a way the lexer cannot follow (a loop, `read`, `export`, `declare`, a second
+assignment, any assignment to a `CLUSTER_*` or `HOME` name) is unknown. Text that cannot
+be split as commands (an interpreter's `-c` code or here-document, a pipe into a shell, an
+unparseable line) is refused when it mentions a guarded target.
 
 What this cannot stop (design 6), and does not pretend to: a script file, Makefile, test or
 package script that pushes or merges (`bash push.sh`, `make release`, `npm test`), since only
-the command line is read, not the files it runs; a git or gh alias already in the user's
-global config; a variable or file built in one tool call and used in another; Python or curl
-using `gh auth token`; anything a program decides at run time. The pre-push hooks, the
-supervisor as sole merger and (where the plan allows) a ruleset on `main` are the other layers.
+the command line is read, not the files it runs; a git or gh alias already in the user's global
+configuration; a value built in one tool call and used in another (a file written now, run
+later); a write target or `cd` built from an expansion on a line that names no guarded name;
+an extraction (`tar x`, `unzip`) or a program's own output file; a token already in the
+environment (`$GH_TOKEN`) used by Python or curl; anything a program decides at run time.
+Interpreter code fed from a here-document that only mentions `git push` as text is refused
+anyway: the guard cannot tell data from code there. The pre-push hooks, the supervisor as sole
+merger and (where the plan allows) a ruleset on `main` are the other layers.
 """
 
 import os
@@ -70,7 +101,17 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .hook_shell import OPAQUE, WRITE_REDIRECTS, Command, ParseError, Word, assignment, parse
+from .hook_shell import (
+    OPAQUE,
+    WRITE_REDIRECTS,
+    Command,
+    ParseError,
+    Word,
+    assignment,
+    parse,
+    substitutions,
+    unstable_names,
+)
 from .hook_shell import expand_braces as _braces
 
 ROLES = ("lead", "worker", "reviewer", "integrator")
@@ -95,36 +136,44 @@ RULES: dict[str, str] = {
     "malformed": "the tool call is not what the hook expects",
     "push_role": "only a worker or integrator pushes",
     "push_other_branch": "a session pushes only its own branch",
-    "push_needs_refspec": "name the branch: git push origin <your branch>",
+    "push_needs_refspec": "name your branch as the destination",
     "push_delete": "deleting a remote ref",
     "push_all": "--all, --mirror, --branches, --tags or --prune",
     "push_unreadable": "a push whose arguments the guard cannot read",
     "push_plumbing": "git send-pack / http-push / --receive-pack / --exec run no pre-push hook",
     "push_remote": "a session pushes only to the remote named origin",
-    "git_ref_write": "git update-ref / symbolic-ref outside the session's own branch",
+    "git_ref_write": "a ref write outside the session's own branch",
     "git_clone": "git clone",
     "git_worktree": "only the supervisor makes worktrees",
     "git_remote": "git remote add / set-url / rename",
     "no_verify": "--no-verify skips the hooks",
-    "git_config_override": "a git config key that reroutes hooks, aliases, credentials or remotes",
+    "git_config_override": "a git config key outside the allowlist",
+    "git_config_write": "sessions change no git configuration",
     "git_config_edit": "git config --edit",
-    "git_env": "GIT_CONFIG_* or GIT_DIR in the environment",
+    "git_global_config": "git's global or system configuration",
+    "git_env": "GIT_CONFIG_*, GIT_DIR, GIT_SSH* or GIT_EXEC_PATH in the environment",
     "gh_pr_merge": "only the supervisor merges",
     "gh_pr_base": "a PR's base must be the cluster branch",
-    "gh_api_write": "gh api is read-only here",
+    "gh_api_write": "GitHub's API is read-only here",
     "gh_alias": "gh aliases",
-    "gh_repo_admin": "repository settings",
+    "gh_repo_admin": "repository settings, workflows, secrets or releases",
     "gh_unreadable": "a gh command the guard cannot read",
+    "credentials": "tokens and credentials",
     "mcp_write": "an MCP tool that pushes, merges or writes refs or files",
     "claude_settings": ".claude/settings*",
+    "claude_config": "Claude's configuration (~/.claude, .claude/agents/cluster-*, .mcp.json)",
     "git_config": ".git/config",
     "git_hooks": ".git/hooks",
     "git_dir": "writing inside .git",
     "pinned_hooks": "the cluster's pinned hooks",
     "cluster_home": "the cluster home outside the session's own area",
+    "write_outside": "a write outside the session's worktree and /tmp",
+    "path_unreadable": "a write whose target the guard cannot read, on a line naming a "
+                       "guarded path",
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
     "claude_child": "an unharnessed claude session",
+    "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
     "cluster_not_simple": "a cluster command must be one simple command",
@@ -158,6 +207,12 @@ class Decision:
     verb: str | None = None
 
 
+TMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+_DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/fd",
+            "/proc/self/fd")
+_SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/nix", "/snap")
+
+
 @dataclass(frozen=True)
 class Context:
     role: str
@@ -168,8 +223,12 @@ class Context:
     cwd: str
     cluster_id: str
     task_id: str | None
-    own: tuple[str, ...]
+    own: tuple[str, ...]          # where the session may read in the cluster home
     transcripts: tuple[str, ...]
+    write_area: tuple[str, ...] = TMP_ROOTS
+    claude_dirs: tuple[str, ...] = ()
+    git_config_dirs: tuple[str, ...] = ()
+    cdpath: bool = False
 
     @property
     def variables(self) -> dict[str, str]:
@@ -205,17 +264,27 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     base = f"{ch}/clusters/{cluster_id}"
     if role in PUSHERS:
         own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
+        write_area = (own[0], *TMP_ROOTS)
     elif role == "lead":
         own = (f"{base}/clone",)
+        write_area = TMP_ROOTS
     else:
         own = (f"{base}/clone", f"{base}/wt")
+        write_area = TMP_ROOTS
     user_home = _norm(env.get("HOME") or os.path.expanduser("~"))
-    transcripts = [f"{user_home}/.claude/projects"]
+    claude_dirs = [f"{user_home}/.claude"]
     if env.get("CLAUDE_CONFIG_DIR", "").startswith("/"):
-        transcripts.append(_norm(env["CLAUDE_CONFIG_DIR"]) + "/projects")
+        claude_dirs.append(_norm(env["CLAUDE_CONFIG_DIR"]))
+    git_dirs = [f"{user_home}/.config/git"]
+    if env.get("XDG_CONFIG_HOME", "").startswith("/"):
+        git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
-    return Context(role, session, branch, ch, user_home, here, cluster_id, task_id, own,
-                   tuple(dict.fromkeys(transcripts)))
+    return Context(
+        role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
+        cluster_id=cluster_id, task_id=task_id, own=own,
+        transcripts=tuple(dict.fromkeys(d + "/projects" for d in claude_dirs)),
+        write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
+        git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")))
 
 
 # -- paths
@@ -225,33 +294,55 @@ def _under(p: str, root: str) -> bool:
     return p == root or p.startswith(root.rstrip("/") + "/")
 
 
+def _credentials(p: str, ctx: Context) -> bool:
+    h = ctx.home
+    return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
+        f"{h}/.git-credentials", f"{h}/.netrc")
+        or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs))
+
+
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
     """The rule an absolute (or opaque-prefixed) path breaks, if any"""
     for t in ctx.transcripts:
         if _under(p, t):
             return "transcripts"
-    comps = p.split("/")
-    for i, c in enumerate(comps):
-        rest = comps[i + 1:]
-        if c == ".claude":
-            if rest and rest[0].startswith("settings"):
-                return "claude_settings"
-            if write and (not rest or rest == [""]):
-                return "claude_settings"
-        elif c == ".git":
-            if rest and rest[0].startswith("config"):
-                return "git_config"
-            if rest and rest[0] == "hooks":
-                return "git_hooks"
-            if len(rest) >= 3 and rest[0] == "worktrees" and rest[2].startswith("config"):
-                return "git_config"
-            if write:
+    if _credentials(p, ctx):
+        return "credentials"
+    if write:
+        comps = p.split("/")
+        for i, c in enumerate(comps):
+            rest = [x for x in comps[i + 1:] if x]
+            if c == ".claude":
+                if not rest or rest[0].startswith("settings"):
+                    return "claude_settings"
+                if rest[0] == "agents" and len(rest) > 1 and rest[1].startswith("cluster-"):
+                    return "claude_config"
+            elif c == ".git":
+                if rest and rest[0].startswith("config"):
+                    return "git_config"
+                if rest and rest[0] == "hooks":
+                    return "git_hooks"
+                if len(rest) >= 3 and rest[0] == "worktrees" and rest[2].startswith("config"):
+                    return "git_config"
                 return "git_dir"
+            elif c in (".mcp.json", ".claude.json") and not rest:
+                return "claude_config"
+            elif c == ".gitconfig" and not rest:
+                return "git_global_config"
+        if any(_under(p, d) for d in ctx.claude_dirs):
+            return "claude_config"
+        if any(_under(p, d) for d in ctx.git_config_dirs) or p == "/etc/gitconfig":
+            return "git_global_config"
     if _under(p, ctx.cluster_home):
         if _under(p, ctx.cluster_home + "/hooks"):
             return "pinned_hooks"
         if not any(_under(p, o) for o in ctx.own):
             return "cluster_home"
+    if write and not p.startswith(OPAQUE) and not any(_under(p, d) for d in _DEVICES):
+        if not any(_under(p, a) for a in ctx.write_area):
+            if ctx.role in READ_ONLY_ROLES and any(_under(p, o) for o in ctx.own):
+                return "role_no_edit"
+            return "write_outside"
     return None
 
 
@@ -286,11 +377,20 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
     roots = dict.fromkeys([cwd, *ctx.own, f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"])
     out = [f"{ctx.cluster_home}/cluster.db", f"{ctx.cluster_home}/hooks/session/pre-push",
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
+           f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
+           f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
            *(t + "/x" for t in ctx.transcripts), *ctx.transcripts]
     for r in roots:
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
-                f"{r}/.claude", f"{r}/.claude/settings.json", f"{r}/.claude/settings.local.json"]
+                f"{r}/.claude", f"{r}/.claude/settings.json", f"{r}/.claude/settings.local.json",
+                f"{r}/.mcp.json"]
     return out
+
+
+def _resolve(text: str, cwd: str) -> str:
+    if text.startswith(OPAQUE):
+        return text
+    return _norm(text if text.startswith("/") else f"{cwd}/{text}")
 
 
 def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
@@ -299,10 +399,7 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
     if not text or "\n" in text or len(text) > 4096:
         return None
     for variant in (_braces(text) if "{" in text else [text]):
-        if variant.startswith(OPAQUE):
-            p = variant  # unknown prefix: the component rules still apply
-        else:
-            p = _norm(variant if variant.startswith("/") else f"{cwd}/{variant}")
+        p = _resolve(variant, cwd)
         if glob and any(ch in p for ch in "*?["):
             rx = _glob_regex(p.replace(OPAQUE, "*"))
             for probe in _probes(ctx, cwd):
@@ -310,8 +407,17 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
                     rule = path_rule(probe, ctx, write)
                     if rule:
                         return rule
+            if write:
+                cut = min(p.find(c) for c in "*?[" if c in p)
+                rule = path_rule(p[:cut].rsplit("/", 1)[0] or "/", ctx, write)
+                if rule:
+                    return rule
             continue
         rule = path_rule(p, ctx, write)
+        if rule is None and write and OPAQUE not in p:
+            real = os.path.realpath(p)
+            if real != p:
+                rule = path_rule(real, ctx, write)
         if rule:
             return rule
     return None
@@ -325,18 +431,27 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("git_hooks", re.compile(r"\.git[/\\]+hooks")),
     ("transcripts", re.compile(r"\.claude[/\\]+projects")),
     ("cluster_home", re.compile(r"CLUSTER_HOME|cluster\.db")),
-    ("git_config_override", re.compile(r"hookspath|sshcommand", re.I)),
+    ("git_config_override", re.compile(r"hookspath|sshcommand|fsmonitor", re.I)),
     ("no_verify", re.compile(r"--no-verif|no_verify", re.I)),
-    ("git_env", re.compile(r"GIT_CONFIG_|GIT_DIR|GIT_WORK_TREE|GIT_SSH")),
-    ("push_plumbing", re.compile(r"send-pack|http-push")),
+    ("git_env", re.compile(r"GIT_CONFIG_|GIT_DIR|GIT_WORK_TREE|GIT_SSH|GIT_EXEC_PATH")),
+    ("push_plumbing", re.compile(r"send-pack|http-push|receive-pack")),
+    ("git_global_config", re.compile(r"\.gitconfig|\.config/git")),
+    ("credentials", re.compile(r"git-credentials|\.config/gh|gh\s+auth\s+token|credential\s+fill")),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
-    ("claude_child", re.compile(r"(?<![\w./-])claude(?![\w.-])|claude-code")),
+    ("claude_child", re.compile(r"(?<![\w./-])claude(?![\w.-])|claude-code|claude/versions")),
 )
 _GIT = re.compile(r"\bgit\b", re.I)
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
 _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
+#: With a program the guard cannot read, these words on the line refuse it
+_ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
+                           r"jarvis|claude|filter-branch)\b", re.I)
+#: With a write target or directory the guard cannot read, these names on the line refuse it
+_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
+                            r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
+                            r"\.ssh|\.netrc|projects")
 
 
 def mention_rule(text: str, ctx: Context) -> str | None:
@@ -388,24 +503,49 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
     "command": ("",), "builtin": ("",), "exec": ("-a",), "nohup": ("",), "time": ("-f", "-o"),
     "nice": ("-n", "--adjustment"), "ionice": ("-c", "-n", "-p", "-t"), "setsid": ("",),
     "stdbuf": ("-i", "-o", "-e"), "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
-    "timeout": ("-s", "-k", "--signal", "--kill-after"), "taskset": ("",), "chrt": ("",),
+    "timeout": ("-s", "-k", "--signal", "--kill-after"),
     "xargs": ("-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--arg-file", "--delimiter",
               "--max-args", "--max-procs", "--max-lines", "--eof", "--max-chars",
               "--replace", "-e", "-l"),
 }
-_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox"})
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
+                     "source", "."})
 _INTERPRETERS = re.compile(r"(python|pypy)[0-9.]*|node(js)?|bun|deno|perl[0-9.]*|ruby|php|lua"
                            r"[0-9.]*|osascript|Rscript|tclsh|awk|gawk|mawk")
 _CODE_FLAGS = ("-c", "-e", "-E", "--eval", "-p", "--print", "-r", "--exec")
 _CHANGES_DIR = frozenset({"cd", "pushd", "popd"})
 _WRITERS_ALL = frozenset({"tee", "mv", "rm", "rmdir", "unlink", "shred", "truncate", "touch",
                           "chmod", "chown", "chgrp", "mkdir", "mkfifo", "sed", "perl"})
-_WRITERS_LAST = frozenset({"cp", "install", "ln", "rsync", "scp"})
-_GIT_ENV = re.compile(r"(GIT_CONFIG_(COUNT|KEY_\w*|VALUE_\w*|PARAMETERS|GLOBAL|SYSTEM)|GIT_DIR"
-                      r"|GIT_WORK_TREE|GIT_SSH_COMMAND|GIT_SSH)$")
-_DANGEROUS_KEY_EXACT = frozenset({"core.hookspath", "core.sshcommand", "extensions.worktreeconfig"})
-_DANGEROUS_KEY_PREFIX = ("alias.", "credential.", "url.", "include.", "includeif.", "remote.")
-_DANGEROUS_SECTIONS = frozenset({"alias", "credential", "url", "include", "includeif", "remote"})
+_WRITERS_LAST = frozenset({"cp", "install", "ln", "link", "rsync", "scp"})
+#: Programs that only print, compare or read data: their arguments never run
+_DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more", "wc", "sort",
+                   "uniq", "cut", "tr", "nl", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls",
+                   "test", "[", "true", "false", ":", "jq", "yq", "diff", "cmp", "comm",
+                   "basename", "dirname", "realpath", "readlink", "stat", "file", "touch",
+                   "mkdir", "rm", "rmdir", "cp", "mv", "ln", "chmod", "tee", "column", "fold",
+                   "fmt", "od", "xxd", "hexdump", "md5sum", "sha256sum", "sha1sum", "date",
+                   "pwd", "which", "type", "printenv", "base64", "paste", "join", "expand",
+                   "unexpand", "rev", "seq", "sleep", "wait", "exit", "return", "shift",
+                   "set", "unset", "shopt", "alias", "unalias", "hash", "history", "help",
+                   "mypy", "ruff", "pyright", "black", "isort", "tsc", "eslint", "prettier"})
+#: Programs that read whole trees: aimed at a directory above the transcripts they read them
+_RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", "scp", "rgrep",
+                        "fd", "fdfind", "du", "tree", "cpio", "bsdtar"})
+_HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
+_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
+                               "receive-pack", "upload-pack"})
+_GIT_ENV = re.compile(r"(GIT_CONFIG_(COUNT|KEY_\w*|VALUE_\w*|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
+                      r"|GIT_CONFIG|GIT_DIR|GIT_WORK_TREE|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH"
+                      r"|GIT_TEMPLATE_DIR|GIT_COMMON_DIR)$")
+#: `git -c` keys a session may set for one command; nothing that runs a program or reroutes
+_SAFE_KEYS = frozenset({"user.name", "user.email", "core.quotepath", "commit.gpgsign",
+                        "tag.gpgsign", "gc.auto", "init.defaultbranch", "protocol.version",
+                        "fetch.prune", "column.ui", "pull.rebase", "rebase.autosquash",
+                        "rebase.autostash", "merge.conflictstyle", "diff.renames",
+                        "diff.algorithm", "diff.noprefix", "diff.mnemonicprefix",
+                        "core.autocrlf", "core.safecrlf", "maintenance.auto",
+                        "push.autosetupremote", "status.showuntrackedfiles"})
+_SAFE_KEY_PREFIX = ("color.", "advice.", "log.", "i18n.", "format.pretty")
 _PUSH_REFUSED_OPTS = ("--all", "--branches", "--mirror", "--delete", "--tags", "--prune",
                       "--no-verify")
 _GH_VALUE_OPTS = frozenset({
@@ -419,19 +559,34 @@ _GH_VALUE_OPTS = frozenset({
 })
 _GIT_VALUE_GLOBALS = frozenset({"--git-dir", "--work-tree", "--namespace", "--super-prefix",
                                 "--attr-source"})
-_LEAD_GIT_REFUSED = frozenset({"commit", "merge", "rebase", "cherry-pick", "revert", "am",
-                               "apply", "pull"})
+#: The git subcommands the lead and the reviewer may run: reads
+_READ_GIT = frozenset({"status", "log", "diff", "show", "fetch", "ls-files", "ls-tree",
+                       "ls-remote", "rev-parse", "rev-list", "cat-file", "blame", "annotate",
+                       "grep", "shortlog", "describe", "merge-base", "name-rev", "for-each-ref",
+                       "show-ref", "help", "version", "count-objects", "range-diff",
+                       "whatchanged", "show-branch", "cherry", "var", "check-ignore",
+                       "check-attr", "verify-commit", "verify-tag", "diff-tree", "diff-files",
+                       "diff-index", "config", "remote", "branch", "tag", "worktree", "stash",
+                       "reflog", "notes", "push", "symbolic-ref", "--version", "--help"})
 _LEAD_GH_PR_REFUSED = frozenset({"create", "edit", "close", "reopen", "ready", "review",
                                  "comment", "merge"})
+#: Options whose value git runs as a command, per subcommand
+_GIT_EXEC_OPTS: dict[str, tuple[str, ...]] = {
+    "difftool": ("-x", "--extcmd"), "rebase": ("-x", "--exec"),
+    "grep": ("-O", "--open-files-in-pager"), "fetch": ("--upload-pack",),
+    "pull": ("--upload-pack",), "ls-remote": ("--upload-pack", "--exec"),
+    "archive": ("--exec",), "send-email": ("--to-cmd", "--cc-cmd", "--header-cmd",
+                                           "--smtp-server"),
+}
 MAX_DEPTH = 8
 _RESERVED = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while",
-                       "until", "function", "coproc", "[[", "]]"})
+                       "until", "function", "coproc", "[[", "]]", "for", "select", "case", "in",
+                       "esac"})
 
 
-def _dangerous_key(key: str) -> bool:
+def _safe_key(key: str) -> bool:
     k = key.casefold()
-    return (k in _DANGEROUS_KEY_EXACT or k.startswith(_DANGEROUS_KEY_PREFIX)
-            or k in _DANGEROUS_SECTIONS)
+    return k in _SAFE_KEYS or k.startswith(_SAFE_KEY_PREFIX)
 
 
 def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
@@ -442,49 +597,79 @@ def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
     return next((o for o in options if o.startswith(name)), None)
 
 
-def _current_branch(cwd: str, git_dir: str | None) -> str | None:
-    """The branch HEAD names, read from the files (no git process)"""
-    try:
-        if git_dir is None:
-            d = cwd
-            while True:
-                dot = f"{d}/.git"
-                if os.path.isdir(dot):
-                    git_dir = dot
-                    break
-                if os.path.isfile(dot):
-                    with open(dot) as f:
-                        line = f.read(4096).strip()
-                    if not line.startswith("gitdir:"):
-                        return None
-                    target = line[7:].strip()
-                    git_dir = _norm(target if target.startswith("/") else f"{d}/{target}")
-                    break
-                if d in ("/", ""):
-                    return None
-                d = posixpath.dirname(d)
-        with open(f"{git_dir}/HEAD") as f:
-            head = f.read(4096).strip()
-    except OSError:
+def _guarded_program(text: str) -> bool:
+    if OPAQUE in text:
+        return False
+    b = posixpath.basename(text)
+    return (b in _GUARDED_PROGRAMS or b.startswith("git-") or "claude/versions/" in text
+            or "@anthropic-ai/claude-code" in text)
+
+
+_RULED = (_WRITERS_ALL | _WRITERS_LAST | (_SHELLS - {".", "source"}) | _HTTP | _RECURSIVE
+          | frozenset(_WRAPPERS)
+          | frozenset({"dd", "eval", "find", "export", "declare", "typeset"}))
+
+
+def _ruled_program(text: str) -> bool:
+    """A word naming a program the guard has rules for, or an assignment it checks: an unknown
+    program's later word of this kind is checked as a command from there (`uv run rm -rf
+    .git`, `uv run GIT_DIR=x git status`)"""
+    if OPAQUE in text or text.startswith("-"):
+        return False
+    if assignment(text):
+        return True
+    b = posixpath.basename(text)
+    return b in _RULED or bool(_INTERPRETERS.fullmatch(b))
+
+
+_PRINT_SUB = re.compile(r"\$\((?:echo|printf)\s+(?:-n\s+)?(['\"]?)([\w./-]*)\1\s*\)"
+                        r"|`(?:echo|printf)\s+(?:-n\s+)?(['\"]?)([\w./-]*)\3\s*`")
+
+
+def _printed_literal(raw: str) -> str | None:
+    """A program word whose substitutions only print a literal, read as that literal:
+    `$(printf gi)t` is `git`"""
+    if not _PRINT_SUB.search(raw):
         return None
-    return head[16:] if head.startswith("ref: refs/heads/") else None
+    out = _PRINT_SUB.sub(lambda m: m.group(2) if m.group(2) is not None else m.group(4), raw)
+    out = out.replace('"', "").replace("'", "")
+    return None if re.search(r"[$`\\]", out) else out
+
+
+def _option_values(args: list[Word], names: tuple[str, ...]) -> list[Word]:
+    """The values given to any of `names` (`-x v`, `-xv`, `--opt=v`, `--opt v`)"""
+    out = []
+    for k, w in enumerate(args):
+        t = w.text
+        for n in names:
+            if t == n and k + 1 < len(args):
+                out.append(args[k + 1])
+            elif n.startswith("--") and t.startswith(n + "="):
+                out.append(Word(t[len(n) + 1:], w.raw))
+            elif not n.startswith("--") and t.startswith(n) and len(t) > len(n):
+                out.append(Word(t[len(n):], w.raw))
+    return out
 
 
 class _Checker:
-    """One tool call's shell check; `first` is the first refusal found"""
+    """One tool call's shell check"""
 
     def __init__(self, ctx: Context, top_src: str):
         self.ctx = ctx
         self.top_src = top_src
         self.cluster_calls: list[tuple[int, Command, bool]] = []  # depth, command, wrapped
+        self.cdpath = ctx.cdpath or "CDPATH" in top_src
 
     # entry
 
     def shell(self, src: str, cwd: str, depth: int) -> Refusal | None:
         if depth > MAX_DEPTH:
             return Refusal("too_deep")
+        seeds = {**self.ctx.variables, "PWD": cwd}
+        if OPAQUE in cwd:
+            seeds.pop("PWD")
         try:
-            parsed = parse(src, {**self.ctx.variables, "PWD": cwd})
+            parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
         except ParseError as e:
             rule = mention_rule(src, self.ctx) or (
                 "cluster_not_simple" if re.search(r"\bcluster\b", src) else None)
@@ -496,11 +681,50 @@ class _Checker:
                 return refusal
         here = cwd
         for cmd in parsed.commands:
-            refusal, here = self.command(cmd, here, depth, src)
+            refusal, here = self.command(cmd, here, depth)
             if refusal:
                 return refusal
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
+        return None
+
+    def text(self, text: str, cwd: str, depth: int, raw: str = "") -> Refusal | None:
+        """A string some program runs as a command line"""
+        if OPAQUE in text:
+            return self.generated(raw or text, cwd, depth)
+        return self.shell(text, cwd, depth + 1)
+
+    def generated(self, raw: str, cwd: str, depth: int) -> Refusal | None:
+        """Code that a substitution prints (`eval "$(echo ...)"`, `bash <(printf ...)`): what
+        each command in the substitution is given to print is checked as a command line, and
+        the text is refused if it mentions a guarded target"""
+        rule = mention_rule(raw, self.ctx)
+        if rule is None and _ACTION_WORDS.search(raw):
+            rule = "program_unreadable"
+        if rule:
+            return Refusal(rule, "command not readable")
+        if depth > MAX_DEPTH:
+            return Refusal("too_deep")
+        try:
+            bodies = substitutions(raw)
+        except ParseError:
+            return None
+        for body in bodies:
+            try:
+                parsed = parse(body, {}, unstable_names(body))
+            except ParseError:
+                continue
+            for cmd in parsed.commands:
+                printed = " ".join(w.text for w in cmd.words[1:] if not w.text.startswith("-"))
+                printed = printed.replace("\\n", "\n")
+                if printed and OPAQUE not in printed:
+                    refusal = self.shell(printed, cwd, depth + 1)
+                    if refusal:
+                        return refusal
+                for h in cmd.heredocs:
+                    refusal = self.shell(h, cwd, depth + 1)
+                    if refusal:
+                        return refusal
         return None
 
     def cluster_rule(self, simple: bool, count: int) -> Refusal | None:
@@ -513,15 +737,21 @@ class _Checker:
             return Refusal("cluster_not_simple")
         return None
 
+    def write_target(self, w: Word, cwd: str) -> Refusal | None:
+        p = _resolve(w.text, cwd)
+        if OPAQUE in p and _GUARDED_NAMES.search(self.top_src):
+            return Refusal("path_unreadable", w.raw)
+        rule = _word_rule(w.text, self.ctx, cwd, write=True, glob=w.glob)
+        return Refusal(rule) if rule else None
+
     # one simple command
 
-    def command(self, cmd: Command, cwd: str, depth: int, src: str
-                ) -> tuple[Refusal | None, str]:
+    def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
         ctx = self.ctx
         words = cmd.words
         # reserved words before the command they introduce: `{ git push; }`, `if`, `do`...
         while words and words[0].text in _RESERVED and not words[0].opaque:
-            words = words[2:] if words[0].text == "function" else words[1:]
+            words = words[2:] if words[0].text in ("function", "for", "select") else words[1:]
         # every word, assignment value and redirection target, read as a path; a bare
         # program name is looked up on PATH, not in the working directory
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
@@ -533,8 +763,13 @@ class _Checker:
                 if rule:
                     return Refusal(rule), cwd
         for r in cmd.redirects:
-            rule = _word_rule(r.target.text, ctx, cwd, write=r.op in WRITE_REDIRECTS,
-                              glob=r.target.glob)
+            if r.op == "<<<":
+                continue
+            if r.op in WRITE_REDIRECTS:
+                refusal = self.write_target(r.target, cwd)
+                if refusal:
+                    return refusal, cwd
+            rule = _word_rule(r.target.text, ctx, cwd, write=False, glob=r.target.glob)
             if rule:
                 return Refusal(rule), cwd
         for w in words:
@@ -542,31 +777,44 @@ class _Checker:
                 return Refusal("no_verify"), cwd
             if "@anthropic-ai/claude-code" in w.text:
                 return Refusal("claude_child"), cwd
-        # leading assignments: `X=y cmd`
-        i = 0
-        while i < len(words) and (a := assignment(words[i].text)):
-            if _GIT_ENV.match(a[0]):
-                return Refusal("git_env", a[0]), cwd
-            i += 1
-        rest = words[i:]
-        if not rest:
+        if not words:
             return None, cwd
-        return self.program(rest, cmd, cwd, depth, src, wrapped=i > 0, tail_opaque=False)
+        return self.program(words, cmd, cwd, depth, wrapped=False, tail_opaque=False)
 
-    def program(self, words: list[Word], cmd: Command, cwd: str, depth: int, src: str,
+    def assignments(self, words: list[Word], cwd: str, depth: int
+                    ) -> tuple[Refusal | None, list[Word], bool]:
+        """Leading `NAME=value` words: refused names, values that read as commands"""
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if not w.opaque and w.text in _RESERVED and i < len(words) - 1:
+                i += 1
+                continue
+            a = assignment(w.text)
+            if not a:
+                break
+            if _GIT_ENV.match(a[0]):
+                return Refusal("git_env", a[0]), [], True
+            value = a[1]
+            if re.search(r"[\s;&|]", value) or _guarded_program(value):
+                refusal = self.text(value, cwd, depth, w.raw)
+                if refusal:
+                    return refusal, [], True
+            i += 1
+        return None, words[i:], i > 0
+
+    def program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
                 wrapped: bool, tail_opaque: bool) -> tuple[Refusal | None, str]:
         ctx = self.ctx
-        # after a wrapper: `sudo VAR=x cmd`, and reserved words in odd places
-        while len(words) > 1 and not words[0].opaque and (
-                words[0].text in _RESERVED or assignment(words[0].text)):
-            a = assignment(words[0].text)
-            if a and _GIT_ENV.match(a[0]):
-                return Refusal("git_env", a[0]), cwd
-            words = words[1:]
+        refusal, words, assigned = self.assignments(words, cwd, depth)
+        if refusal:
+            return refusal, cwd
+        if not words:
+            return None, cwd
+        wrapped = wrapped or assigned
         head = words[0]
         if head.opaque:
-            rule = mention_rule(" ".join(w.raw for w in words), ctx)
-            return (Refusal(rule, "program not readable") if rule else None), cwd
+            return self.opaque_program(words, cmd, cwd, depth, tail_opaque), cwd
         prog = _base(head)
         args = words[1:]
         if tail_opaque:
@@ -574,30 +822,16 @@ class _Checker:
 
         # the session's own directory changes
         if prog in _CHANGES_DIR:
-            if not args or args[0].text == "~":
-                return None, ctx.home
-            target = args[0].text
-            if prog == "popd" or target == "-" or OPAQUE in target:
-                return None, cwd
-            return None, _norm(target if target.startswith("/") else f"{cwd}/{target}")
-        cwd_rule = path_rule(cwd, ctx, write=False)
+            return None, self.cd(prog, args, cwd)
+        cwd_rule = path_rule(cwd, ctx, write=False) if OPAQUE not in cwd else None
         if cwd_rule:
             return Refusal(cwd_rule, "the working directory"), cwd
 
-        # writes to `.git` / `.claude` themselves
-        targets: list[Word] = []
-        if prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
-                w.text.startswith(("-i", "--in-place")) for w in args)):
-            targets = [w for w in args if not w.text.startswith("-")]
-        elif prog in _WRITERS_LAST:
-            plain = [w for w in args if not w.text.startswith("-")]
-            targets = plain[-1:]
-        elif prog == "dd":
-            targets = [Word(w.text[3:], w.raw) for w in args if w.text.startswith("of=")]
-        for w in targets:
-            rule = _word_rule(w.text, ctx, cwd, write=True, glob=w.glob)
-            if rule:
-                return Refusal(rule), cwd
+        refusal = self.writes(prog, args, cwd) or self.recursive_read(prog, args, cwd)
+        if refusal:
+            return refusal, cwd
+        if prog in _HTTP:
+            return self.http(args), cwd
 
         # wrappers: the command they run
         if prog in ("export", "declare", "typeset", "local", "readonly"):
@@ -605,6 +839,11 @@ class _Checker:
                 name = w.text.split("=", 1)[0]
                 if _GIT_ENV.match(name):
                     return Refusal("git_env", name), cwd
+                a = assignment(w.text)
+                if a and (re.search(r"[\s;&|]", a[1]) or _guarded_program(a[1])):
+                    refusal = self.text(a[1], cwd, depth, w.raw)
+                    if refusal:
+                        return refusal, cwd
             return None, cwd
         if prog == "env":
             j = 0
@@ -613,21 +852,15 @@ class _Checker:
                 if t in ("-S", "--split-string") or t.startswith(("-S", "--split-string=")):
                     s = args[j + 1].text if t in ("-S", "--split-string") and j + 1 < len(
                         args) else t.split("=", 1)[1] if "=" in t else t[2:]
-                    return self.shell(s + " " + " ".join(w.text for w in args[j + 2:]), cwd,
-                                      depth + 1), cwd
+                    return self.text(s + " " + " ".join(w.text for w in args[j + 2:]), cwd,
+                                     depth), cwd
                 if t.startswith("-") and t != "-":
                     j += 2 if t in _WRAPPERS["env"] else 1
-                    continue
-                a = assignment(t)
-                if a:
-                    if _GIT_ENV.match(a[0]):
-                        return Refusal("git_env", a[0]), cwd
-                    j += 1
                     continue
                 break
             if j >= len(args):
                 return None, cwd
-            return self.program(args[j:], cmd, cwd, depth, src, True, tail_opaque)
+            return self.program(args[j:], cmd, cwd, depth, True, tail_opaque)
         if prog in _WRAPPERS:
             if prog == "command" and any(w.text in ("-v", "-V") for w in args[:1]):
                 return None, cwd
@@ -636,22 +869,18 @@ class _Checker:
                 j += 1  # the duration
             if j >= len(args):
                 return None, cwd
-            return self.program(args[j:], cmd, cwd, depth, src, True,
+            return self.program(args[j:], cmd, cwd, depth, True,
                                 tail_opaque or prog == "xargs")
-        if prog in ("watch", "eval"):
-            j = _skip_opts(args, 0, ("-n", "--interval", "-d")) if prog == "watch" else 0
-            return self.inline(args[j:], cwd, depth), cwd
-        if prog in ("su", "script", "flock", "ssh"):
-            if prog == "ssh":
-                return None, cwd  # a remote host's shell, not this one
-            for j, w in enumerate(args):
-                if w.text in ("-c", "--command") and j + 1 < len(args):
-                    return self.inline(args[j + 1:j + 2], cwd, depth), cwd
-            if prog == "flock":
-                j = _skip_opts(args, 0, ("-w", "--timeout", "-E", "--conflict-exit-code"))
-                if j + 1 < len(args):
-                    return self.program(args[j + 1:], cmd, cwd, depth, src, True, tail_opaque)
+        if prog == "alias":
+            for w in args:
+                if "=" in w.text:
+                    refusal = self.text(w.text.split("=", 1)[1], cwd, depth, w.raw)
+                    if refusal:
+                        return refusal, cwd
             return None, cwd
+        if prog == "eval":
+            return self.text(" ".join(w.text for w in args), cwd, depth,
+                             " ".join(w.raw for w in args)), cwd
         if prog == "find":
             for j, w in enumerate(args):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -660,64 +889,18 @@ class _Checker:
                     sub = [Word(OPAQUE, x.raw) if "{}" in x.text else x
                            for x in args[j + 1:end]]
                     if sub:
-                        refusal, _ = self.program(sub, cmd, cwd, depth, src, True, False)
+                        refusal, _ = self.program(sub, cmd, cwd, depth, True, False)
                         if refusal:
                             return refusal, cwd
             return None, cwd
         if prog in _SHELLS:
-            if prog == "busybox" and args:
-                return self.program(args, cmd, cwd, depth, src, True, tail_opaque)
-            j = 0
-            while j < len(args) and args[j].text.startswith("-") and args[j].text != "-":
-                t = args[j].text
-                if t == "--":
-                    j += 1
-                    break
-                if t in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-                    j += 2
-                    continue
-                if not t.startswith("--") and "c" in t[1:]:
-                    if j + 1 < len(args):
-                        return self.inline(args[j + 1:j + 2], cwd, depth), cwd
-                    return Refusal("too_deep", "shell -c without a command"), cwd
-                j += 1
-            if j < len(args):
-                return None, cwd  # a script file: not readable here (module docstring)
-            for body in cmd.heredocs:
-                refusal = self.shell(body, cwd, depth + 1)
-                if refusal:
-                    return refusal, cwd
-            if not cmd.heredocs:  # reads a pipe: whatever produced it is in this line
-                rule = mention_rule(self.top_src, ctx)
-                if rule:
-                    return Refusal(rule, "a shell reading a pipe"), cwd
-            return None, cwd
+            return self.shell_program(prog, args, cmd, cwd, depth, tail_opaque), cwd
         if _INTERPRETERS.fullmatch(prog):
-            if prog.startswith(("python", "pypy")) and any(
-                    w.text == "-m" and k + 1 < len(args) and args[k + 1].text == "cluster"
-                    for k, w in enumerate(args)):
-                return Refusal("cluster_not_simple", "python -m cluster"), cwd
-            code = [args[k + 1].text for k, w in enumerate(args[:-1])
-                    if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
-                                                 w.text.startswith("--") and w.text[-1:] in "ce"
-                                                 and len(w.text) <= 4)]
-            texts = code + cmd.heredocs
-            if prog in ("awk", "gawk", "mawk"):
-                texts += [w.text for w in args if not w.text.startswith("-")][:1]
-            for text in texts:
-                rule = mention_rule(text, ctx)
-                if rule:
-                    return Refusal(rule, f"{prog} code"), cwd
-            if not code and not cmd.heredocs and not [w for w in args
-                                                      if not w.text.startswith("-")]:
-                rule = mention_rule(self.top_src, ctx)
-                if rule:
-                    return Refusal(rule, f"{prog} reading a pipe"), cwd
-            return None, cwd
+            return self.interpreter(prog, args, cmd), cwd
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
-        if prog == "claude":
+        if prog == "claude" or "claude/versions/" in head.text:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
@@ -727,22 +910,235 @@ class _Checker:
             return None, cwd
         if prog == "git":
             return self.git(args, cwd, depth), cwd
+        if prog.startswith("git-") and len(prog) > 4:
+            return self.git([Word(prog[4:], head.raw), *args], cwd, depth), cwd
+        if prog in ("send-pack", "receive-pack", "upload-pack"):
+            return Refusal("push_plumbing"), cwd
         if prog == "gh":
             return self.gh(args), cwd
-        return None, cwd
+        if prog in _DATA:
+            return None, cwd
+        return self.later_words(args, cmd, cwd, depth), cwd
 
-    def inline(self, words: list[Word], cwd: str, depth: int) -> Refusal | None:
-        """Words that a wrapper runs as a shell command string"""
-        if any(w.opaque for w in words):
-            rule = mention_rule(" ".join(w.raw for w in words), self.ctx)
-            return Refusal(rule, "command not readable") if rule else None
-        return self.shell(" ".join(w.text for w in words), cwd, depth + 1)
+    def opaque_program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
+                       tail_opaque: bool) -> Refusal | None:
+        """`g${x}it push`, `$(printf gi)t push`, `$GIT push`"""
+        head = words[0]
+        literal = _printed_literal(head.raw)
+        if literal and OPAQUE not in literal:
+            refusal, _ = self.program([Word(literal, head.raw), *words[1:]], cmd, cwd, depth,
+                                      True, tail_opaque)
+            if refusal:
+                return refusal
+        stripped = head.text.replace(OPAQUE, "")
+        if stripped:
+            refusal, _ = self.program([Word(stripped, head.raw), *words[1:]], cmd, cwd, depth,
+                                      True, tail_opaque)
+            if refusal:
+                return refusal
+        # it may be git or gh: the arguments are checked as either
+        for guess in ("git", "gh"):
+            refusal, _ = self.program([Word(guess, head.raw), *words[1:]], cmd, cwd, depth,
+                                      True, tail_opaque)
+            if refusal:
+                return Refusal(refusal.rule, f"an unreadable program word ({refusal.reason})")
+        raw = " ".join(w.raw for w in words)
+        rule = mention_rule(raw, self.ctx)
+        if rule is None and _ACTION_WORDS.search(raw):
+            rule = "program_unreadable"
+        return Refusal(rule, "program not readable") if rule else None
+
+    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int
+                    ) -> Refusal | None:
+        """An unknown program: any later word that names a guarded program runs it from there
+        (`uv run git push`, `strace git push`, `ssh host git push`); an argument holding a
+        command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
+        for j, w in enumerate(args):
+            if w.opaque and OPAQUE in w.text:
+                rest = " ".join(x.raw for x in args[j:])
+                if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
+                    refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
+                    if refusal:
+                        return refusal
+                continue
+            if (_guarded_program(w.text) or _ruled_program(w.text)
+                    or (not w.opaque and w.text in _DATA)):
+                # the command from here on is the known program's: its rules read the rest
+                refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
+                return refusal
+            elif re.search(r"[\s;&|`]", w.text) or (w.opaque and "$(" in w.raw):
+                refusal = self.text(w.text, cwd, depth, w.raw)
+                if refusal:
+                    return refusal
+        return None
+
+    def cd(self, prog: str, args: list[Word], cwd: str) -> str:
+        """The working directory after `cd` / `pushd` / `popd`; OPAQUE when unknown"""
+        if prog == "popd":
+            return OPAQUE
+        targets = [w for w in args if not (w.text.startswith("-") and w.text != "-")]
+        if not targets:
+            return self.ctx.home
+        t = targets[0].text
+        if t == "-" or OPAQUE in t or (OPAQUE in cwd and not t.startswith("/")):
+            return OPAQUE
+        if self.cdpath and not t.startswith(("/", ".")):
+            return OPAQUE
+        return _norm(t if t.startswith("/") else f"{cwd}/{t}")
+
+    def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        targets: list[Word] = []
+        plain = [w for w in args if not w.text.startswith("-")]
+        if prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
+                w.text.startswith(("-i", "--in-place")) or (
+                    prog == "perl" and w.text.startswith("-") and "i" in w.text[1:])
+                for w in args)):
+            targets = plain
+        elif prog in _WRITERS_LAST:
+            explicit = _option_values(args, ("-t", "--target-directory"))
+            targets = explicit or plain[-1:]
+            links = prog in ("ln", "link") or any(
+                w.text in ("-s", "-l", "--symbolic-link", "--link") for w in args)
+            if links:
+                for w in (plain if explicit else plain[:-1]) or plain:
+                    rule = _word_rule(w.text, self.ctx, cwd, write=True, glob=w.glob)
+                    if rule and not (rule == "write_outside" and any(
+                            _under(_resolve(w.text, cwd), s) for s in _SYSTEM)):
+                        return Refusal(rule, f"{prog}: a link to it")
+        elif prog == "dd":
+            targets = [Word(w.text[3:], w.raw) for w in args if w.text.startswith("of=")]
+        for w in targets:
+            refusal = self.write_target(w, cwd)
+            if refusal:
+                return refusal
+        return None
+
+    def recursive_read(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        """A tree reader aimed at the transcripts or a directory above them"""
+        short = [w.text[1:] for w in args if w.text.startswith("-") and not w.text.startswith(
+            "--")]
+        recursive = prog in _RECURSIVE or (
+            prog in ("grep", "egrep", "fgrep") and (
+                any(w.text in ("--recursive", "--dereference-recursive") for w in args)
+                or any("r" in s or "R" in s for s in short))) or (
+            prog in ("cp", "scp") and (
+                any(w.text in ("--recursive", "--archive") for w in args)
+                or any(set(s) & set("rRa") for s in short)))
+        if not recursive:
+            return None
+        paths = [w for w in args if not w.text.startswith("-")]
+        if prog in ("rg", "ag", "ack", "grep", "egrep", "fgrep", "rgrep") and paths:
+            paths = paths[1:]  # the pattern
+        if prog in ("find", "rg", "ag", "ack", "grep", "egrep", "fgrep", "rgrep", "fd",
+                    "fdfind", "du", "tree") and not paths:
+            paths = [Word(".", ".")]
+        for w in paths:
+            p = _resolve(w.text, cwd)
+            if OPAQUE in p:
+                if re.search(r"\.claude|projects|~|\bHOME\b", self.top_src):
+                    return Refusal("transcripts", f"{prog} on an unreadable path")
+                continue
+            for t in self.ctx.transcripts:
+                if _under(t, p) or _under(p, t):
+                    return Refusal("transcripts", f"{prog} reads {p} whole")
+        return None
+
+    def http(self, args: list[Word]) -> Refusal | None:
+        """curl / wget / http / xh writing to GitHub's API"""
+        texts = [w.text for w in args]
+        github = any(re.search(r"(api|uploads)\.github\.com", t) for t in texts) or (
+            any(OPAQUE in t for t in texts) and "github" in self.top_src)
+        if not github:
+            return None
+        write = False
+        for k, t in enumerate(texts):
+            if t in ("-X", "--request", "--method") and k + 1 < len(texts):
+                write = write or texts[k + 1].upper() != "GET"
+            elif t.startswith(("--request=", "--method=")):
+                write = write or t.split("=", 1)[1].upper() != "GET"
+            elif t.startswith("-X") and len(t) > 2:
+                write = write or t[2:].upper() != "GET"
+            elif t.startswith(("-d", "--data", "-F", "--form", "-T", "--upload-file", "--json",
+                               "--post-data", "--post-file", "--body-data", "--body-file")):
+                write = True
+            elif t.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+                write = True
+            elif re.fullmatch(r"[\w.-]+:?=.*|[\w.-]+=@.*", t) and "github.com" not in t:
+                write = True  # httpie / xh data items
+        return Refusal("gh_api_write", "an HTTP write to GitHub") if write else None
+
+    def shell_program(self, prog: str, args: list[Word], cmd: Command, cwd: str, depth: int,
+                      tail_opaque: bool) -> Refusal | None:
+        if prog == "busybox" and args:
+            refusal, _ = self.program(args, cmd, cwd, depth, True, tail_opaque)
+            return refusal
+        j = 0
+        while prog not in ("source", ".") and j < len(args) and args[j].text.startswith(
+                ("-", "+")) and args[j].text not in ("-", "+"):
+            t = args[j].text
+            if t == "--":
+                j += 1
+                break
+            if t in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                j += 2
+                continue
+            if not t.startswith("--") and "c" in t[1:]:
+                if j + 1 < len(args):
+                    return self.text(args[j + 1].text, cwd, depth, args[j + 1].raw)
+                return Refusal("too_deep", "shell -c without a command")
+            j += 1
+        script = args[j] if j < len(args) else None
+        if script is not None and not script.opaque and script.text not in (
+                "-", "/dev/stdin") and not script.text.startswith(("/dev/fd/", "/proc/self/fd/")):
+            return None  # a script file: not readable here (module docstring)
+        if script is not None and script.opaque:
+            refusal = self.generated(script.raw, cwd, depth)
+            if refusal:
+                return refusal
+        codes = list(cmd.heredocs) + [r.target.text for r in cmd.redirects if r.op == "<<<"]
+        for body in codes:
+            refusal = self.text(body, cwd, depth)
+            if refusal:
+                return refusal
+        if not codes:  # reads a pipe or a file descriptor: whatever fills it is in this line
+            rule = mention_rule(self.top_src, self.ctx)
+            if rule:
+                return Refusal(rule, f"{prog} reading its script from stdin")
+        return None
+
+    def interpreter(self, prog: str, args: list[Word], cmd: Command) -> Refusal | None:
+        ctx = self.ctx
+        for k, w in enumerate(args[:-1]):
+            if w.text == "-m":
+                module = args[k + 1].text.split(".")[0]
+                if module == "cluster":
+                    return Refusal("cluster_not_simple", f"{prog} -m cluster")
+                if module == "jarvis":
+                    return Refusal("jarvis")
+        code = [args[k + 1].text for k, w in enumerate(args[:-1])
+                if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
+                                             w.text.startswith("--") and w.text[-1:] in "ce"
+                                             and len(w.text) <= 4)]
+        texts = code + cmd.heredocs + [r.target.text for r in cmd.redirects if r.op == "<<<"]
+        if prog in ("awk", "gawk", "mawk"):
+            texts += [w.text for w in args if not w.text.startswith("-")][:1]
+        for text in texts:
+            rule = mention_rule(text, ctx)
+            if rule:
+                return Refusal(rule, f"{prog} code")
+        plain = [w for w in args if not w.text.startswith("-")]
+        if not code and not cmd.heredocs and (not plain or plain[0].text in (
+                "-", "/dev/stdin") or plain[0].opaque):
+            rule = mention_rule(self.top_src, ctx)
+            if rule:
+                return Refusal(rule, f"{prog} reading its code from stdin")
+        return None
 
     # git
 
     def git(self, words: list[Word], cwd: str, depth: int) -> Refusal | None:
         ctx = self.ctx
-        i, here, git_dir = 0, cwd, None
+        i, here = 0, cwd
         while i < len(words) and words[i].text.startswith("-"):
             t = words[i].text
             nxt = words[i + 1] if i + 1 < len(words) else None
@@ -754,22 +1150,20 @@ class _Checker:
                 i += 2 if t == "-C" else 1
             elif t == "-c" or (t.startswith("-c") and len(t) > 2):
                 value = nxt.text if t == "-c" and nxt else t[2:]
-                if OPAQUE in value or _dangerous_key(value.split("=", 1)[0]):
+                if OPAQUE in value or not _safe_key(value.split("=", 1)[0]):
                     return Refusal("git_config_override", value.split("=", 1)[0])
                 i += 2 if t == "-c" else 1
             elif t.startswith("--config-env"):
                 value = t.split("=", 1)[1] if "=" in t else (nxt.text if nxt else "")
-                if OPAQUE in value or _dangerous_key(value.split("=", 1)[0]):
+                if OPAQUE in value or not _safe_key(value.split("=", 1)[0]):
                     return Refusal("git_config_override", value.split("=", 1)[0])
                 i += 1 if "=" in t else 2
             elif t.split("=", 1)[0] in _GIT_VALUE_GLOBALS:
-                name, _, value = t.partition("=")
-                if not value:
-                    value = nxt.text if nxt else ""
+                if "=" not in t:
                     i += 1
-                if name == "--git-dir":
-                    git_dir = _norm(value if value.startswith("/") else f"{here}/{value}")
                 i += 1
+            elif t.startswith("--exec-path="):
+                return Refusal("git_env", "--exec-path")
             else:
                 i += 1
         if i >= len(words):
@@ -778,14 +1172,28 @@ class _Checker:
         args = words[i + 1:]
         if OPAQUE in sub:
             return Refusal("git_unreadable", "subcommand")
-        if ctx.role in READ_ONLY_ROLES and sub in _LEAD_GIT_REFUSED:
-            return Refusal("role_no_edit", f"git {sub}")
+        if sub == "credential" or sub.startswith("credential-"):
+            return Refusal("credentials", f"git {sub}")
+        if ctx.role in READ_ONLY_ROLES:
+            refusal = self.read_only_git(sub, args)
+            if refusal:
+                return refusal
+        for w in _option_values(args, _GIT_EXEC_OPTS.get(sub, ())):
+            if sub in ("fetch", "pull", "ls-remote", "archive"):
+                return Refusal("push_plumbing", f"git {sub} with a remote program")
+            refusal = self.text(w.text, here, depth, w.raw)
+            if refusal:
+                return refusal
         if sub == "push":
-            return self.push(args, here, git_dir)
-        if sub in ("send-pack", "http-push", "receive-pack"):
+            return self.push(args)
+        if sub in ("send-pack", "http-push", "receive-pack", "upload-pack"):
             return Refusal("push_plumbing")
         if sub in ("update-ref", "symbolic-ref"):
             return self.ref_write(sub, args)
+        if sub == "branch":
+            return self.branch(args)
+        if sub == "filter-branch":
+            return Refusal("git_ref_write", "git filter-branch")
         if sub == "clone":
             return Refusal("git_clone", "a fresh clone has no pinned hooks")
         if sub == "worktree" and args and args[0].text in ("add", "move", "repair"):
@@ -796,33 +1204,50 @@ class _Checker:
             return self.git_config(args)
         if sub == "submodule" and args and args[0].text == "foreach":
             rest = [w for w in args[1:] if not w.text.startswith("--")]
-            return self.inline(rest, here, depth)
-        if sub == "rebase":
-            for k, w in enumerate(args):
-                if w.text in ("-x", "--exec") and k + 1 < len(args):
-                    return self.inline(args[k + 1:k + 2], here, depth)
-                if w.text.startswith("--exec="):
-                    return self.inline([Word(w.text[7:], w.raw)], here, depth)
+            return self.text(" ".join(w.text for w in rest), here, depth,
+                             " ".join(w.raw for w in rest))
         if sub == "bisect" and args and args[0].text == "run" and len(args) > 1:
-            refusal, _ = self.program(args[1:], Command(args[1:]), here, depth, "", True, False)
+            refusal, _ = self.program(args[1:], Command(args[1:]), here, depth, True, False)
             return refusal
         return None
 
-    def push(self, args: list[Word], cwd: str, git_dir: str | None) -> Refusal | None:
+    def read_only_git(self, sub: str, args: list[Word]) -> Refusal | None:
+        """The lead and the reviewer run git's reads only"""
+        texts = [w.text for w in args]
+        plain = [t for t in texts if not t.startswith("-")]
+        listing = any(t in ("-l", "--list", "--contains", "--merged", "--no-merged",
+                            "--points-at", "-v", "--verify") for t in texts)
+        if sub == "branch":
+            bad = any(t in ("-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy",
+                            "-f", "--force", "-u", "--unset-upstream", "--edit-description",
+                            "-t", "--track") or t.startswith("--set-upstream-to")
+                      for t in texts) or (bool(plain) and not listing)
+        elif sub == "tag":
+            bad = "-d" in texts or (bool(plain) and not listing)
+        elif sub in ("stash", "worktree", "notes"):
+            bad = not plain or plain[0] not in ("list", "show")
+        elif sub == "remote":
+            bad = bool(plain) and plain[0] not in ("show", "get-url")
+        elif sub == "reflog":
+            bad = bool(plain) and plain[0] != "show"
+        else:
+            bad = sub not in _READ_GIT
+        return Refusal("role_no_edit", f"git {sub}") if bad else None
+
+    def push(self, args: list[Word]) -> Refusal | None:
         ctx = self.ctx
         if ctx.role not in PUSHERS:
             return Refusal("push_role", ctx.role)
-        positionals: list[str] = []
+        positionals: list[Word] = []
         remote_given = False
         j = 0
         while j < len(args):
-            t = args[j].text
+            w = args[j]
+            t = w.text
             if OPAQUE in t:
                 return Refusal("push_unreadable")
             if t == "--":
-                positionals += [w.text for w in args[j + 1:]]
-                if any(OPAQUE in w.text for w in args[j + 1:]):
-                    return Refusal("push_unreadable")
+                positionals += args[j + 1:]
                 break
             if t.startswith("--"):
                 hit = _abbrev_of(t, _PUSH_REFUSED_OPTS)
@@ -843,6 +1268,9 @@ class _Checker:
                     continue
                 if _abbrev_of(name, ("--receive-pack", "--exec")):
                     return Refusal("push_plumbing", "--receive-pack / --exec")
+                if _abbrev_of(name, ("--recurse-submodules",)) and t.split("=", 1)[-1] in (
+                        "on-demand", "only"):
+                    return Refusal("push_all", "--recurse-submodules pushes other branches")
                 if name == "--push-option" and "=" not in t:
                     j += 2
                     continue
@@ -860,20 +1288,23 @@ class _Checker:
                     return Refusal("push_delete")
                 j += 1
                 continue
-            positionals.append(t)
+            positionals.append(w)
             j += 1
+        if any(OPAQUE in w.text or "$" in w.raw or "`" in w.raw for w in positionals):
+            return Refusal("push_unreadable", "an expansion in the push arguments")
         refspecs = positionals if remote_given else positionals[1:]
-        if not remote_given and positionals and positionals[0] != "origin":
-            return Refusal("push_remote", positionals[0])
+        if not remote_given and positionals and positionals[0].text != "origin":
+            return Refusal("push_remote", positionals[0].text)
+        use = f"git push origin HEAD:{ctx.branch}"
         if not refspecs:
-            return Refusal("push_needs_refspec")
+            return Refusal("push_needs_refspec", f"use: {use}")
         for spec in refspecs:
-            refusal = self.refspec(spec, cwd, git_dir)
+            refusal = self.refspec(spec.text, use)
             if refusal:
                 return refusal
         return None
 
-    def refspec(self, spec: str, cwd: str, git_dir: str | None) -> Refusal | None:
+    def refspec(self, spec: str, use: str) -> Refusal | None:
         ctx = self.ctx
         s = spec.lstrip("+")
         if any(c in s for c in "*^") or not s:
@@ -887,10 +1318,7 @@ class _Checker:
         else:
             dst = s
         if dst in ("HEAD", "@"):
-            current = _current_branch(cwd, git_dir)
-            if current is None:
-                return Refusal("push_unreadable", "HEAD is not on a branch the guard can read")
-            dst = current
+            return Refusal("push_needs_refspec", f"{spec} follows HEAD; use: {use}")
         if dst.startswith("refs/heads/"):
             name = dst[len("refs/heads/"):]
         elif dst.startswith("refs/"):
@@ -910,6 +1338,8 @@ class _Checker:
         if sub == "symbolic-ref":
             if len(plain) < 2 and not any(f in ("-d", "--delete") for f in flags):
                 return None  # a read
+            if self.ctx.role in READ_ONLY_ROLES:
+                return Refusal("role_no_edit", "git symbolic-ref")
             targets = plain[1:2]
         else:
             if "--stdin" in flags:
@@ -919,6 +1349,26 @@ class _Checker:
         for t in targets or ["?"]:
             if t != own:
                 return Refusal("git_ref_write", f"{t}; only {own}")
+        return None
+
+    def branch(self, args: list[Word]) -> Refusal | None:
+        """`git branch -f|-m|-c`: only onto the session's own branch"""
+        texts = [w.text for w in args]
+        if any(OPAQUE in t for t in texts):
+            return Refusal("git_unreadable", "git branch")
+        moving = any(t in ("-m", "-M", "--move", "-c", "-C", "--copy") for t in texts)
+        forcing = moving or any(
+            t in ("-f", "--force") or (t.startswith("-") and not t.startswith("--")
+                                       and "f" in t[1:]) for t in texts)
+        if not forcing:
+            return None
+        plain = [t for t in texts if not t.startswith("-")]
+        if moving:
+            target = plain[1] if len(plain) > 1 else (plain[0] if plain else "")
+        else:
+            target = plain[0] if plain else ""
+        if target != self.ctx.branch:
+            return Refusal("git_ref_write", f"git branch onto {target or '?'}")
         return None
 
     def git_config(self, args: list[Word]) -> Refusal | None:
@@ -931,6 +1381,7 @@ class _Checker:
                  "--get-color", "--get-colorbool")
         if any(t in reads for t in texts) or (texts and texts[0] in ("get", "list")):
             return None
+        plain: list[str] = []
         skip_next = False
         for t in texts:
             if skip_next:
@@ -939,11 +1390,23 @@ class _Checker:
             if t in ("-f", "--file", "--blob", "--type", "--default", "--comment"):
                 skip_next = True
                 continue
-            if t.startswith("-"):
-                continue
-            if _dangerous_key(t.split("=", 1)[0]) or _dangerous_key(t.split(".", 1)[0]):
-                return Refusal("git_config_override", t)
-        return None
+            if not t.startswith("-"):
+                plain.append(t)
+        if plain and plain[0] in ("set", "unset", "rename-section", "remove-section"):
+            plain = plain[1:]
+            writing = True
+        else:
+            writing = len(plain) >= 2 or any(
+                t.startswith(("--unset", "--add", "--replace-all", "--rename-section",
+                              "--remove-section")) for t in texts)
+        if not writing:
+            return None  # `git config <key>` reads it
+        key = plain[0] if plain else ""
+        if not key or not _safe_key(key.split("=", 1)[0]):
+            return Refusal("git_config_override", key)
+        if any(t in ("--global", "--system") for t in texts):
+            return Refusal("git_global_config", "git config --global / --system")
+        return Refusal("git_config_write", f"use `git -c {key}=...` for one command")
 
     # gh
 
@@ -962,8 +1425,10 @@ class _Checker:
             return None
         group = pos[0].text
         action = pos[1].text if len(pos) > 1 else ""
-        if OPAQUE in group or (group in ("pr", "alias", "repo") and OPAQUE in action):
+        if OPAQUE in group or (group in ("pr", "alias", "repo", "auth", "workflow", "secret",
+                                         "variable", "release") and OPAQUE in action):
             return Refusal("gh_unreadable")
+        texts = [w.text for w in words]
         if group == "pr":
             if action == "merge":
                 return Refusal("gh_pr_merge")
@@ -974,13 +1439,19 @@ class _Checker:
             return None
         if group == "api":
             return self.gh_api(words[words.index(pos[0]) + 1:])
+        if group == "auth" and (action in ("token", "git-credential") or (
+                action == "status" and any(t in ("-t", "--show-token") for t in texts))):
+            return Refusal("credentials", f"gh auth {action}")
         if group == "alias" and action in ("set", "import"):
             return Refusal("gh_alias")
-        if group == "repo":
-            if action in ("delete", "rename", "archive"):
-                return Refusal("gh_repo_admin", f"gh repo {action}")
-            if action == "edit" and any(w.text.startswith("--default-branch") for w in words):
-                return Refusal("gh_repo_admin", "--default-branch")
+        if group == "repo" and action in ("edit", "delete", "rename", "archive", "unarchive",
+                                          "sync"):
+            return Refusal("gh_repo_admin", f"gh repo {action}")
+        if (group == "workflow" and action in ("run", "enable", "disable")) or (
+                group in ("secret", "variable") and action in ("set", "delete", "remove")) or (
+                group == "release" and action in ("create", "edit", "delete", "upload")) or (
+                group == "ruleset" and action not in ("list", "view", "check", "")):
+            return Refusal("gh_repo_admin", f"gh {group} {action}")
         return None
 
     def gh_base(self, words: list[Word], required: bool) -> Refusal | None:
@@ -994,7 +1465,9 @@ class _Checker:
             elif t.startswith("--base="):
                 bases.append(t[len("--base="):])
             elif t.startswith("-B") and len(t) > 2:
-                bases.append(t[2:])
+                bases.append(t[2:].lstrip("="))
+            elif t.startswith("-") and not t.startswith("--") and "B" in t[1:]:
+                bases.append(nxt if t.endswith("B") else t[t.index("B") + 1:])
         if any(OPAQUE in w.text for w in words) and (required or bases):
             return Refusal("gh_unreadable", "gh pr arguments")
         if required and not bases:
@@ -1016,6 +1489,8 @@ class _Checker:
             if t in ("-X", "--method"):
                 method, j = nxt, j + 2
                 continue
+            if t in ("-H", "--header") and re.search(r"method-override", nxt, re.I):
+                return Refusal("gh_api_write", "a method-override header")
             if t.startswith("--method="):
                 method = t.split("=", 1)[1]
             elif t.startswith("-X") and len(t) > 2:
@@ -1024,6 +1499,8 @@ class _Checker:
                   or t.startswith(("--field=", "--raw-field=", "--input="))
                   or (t[:2] in ("-f", "-F") and len(t) > 2)):
                 return Refusal("gh_api_write", "fields make a write")
+            elif t.startswith("--header=") and re.search(r"method-override", t, re.I):
+                return Refusal("gh_api_write", "a method-override header")
             elif t.startswith("-") and t != "-":
                 j += 2 if t in _GH_VALUE_OPTS else 1
                 continue
@@ -1032,7 +1509,7 @@ class _Checker:
             j += 1
         if method.upper() != "GET":
             return Refusal("gh_api_write", f"method {method}")
-        if endpoint.strip("/").split("/")[-1:] == ["graphql"] or endpoint == "graphql":
+        if re.search(r"(^|/)graphql\b", endpoint.strip("/")):
             return Refusal("gh_api_write", "graphql")
         return None
 
@@ -1043,6 +1520,9 @@ WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 READ_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "NotebookRead"})
 _MCP_WRITE = re.compile(r"merge|push|update_ref|delete_ref|create_ref|create_or_update_file"
                         r"|delete_file|protection", re.I)
+_MCP_READ = re.compile(r"__(get|list|search|read|view|fetch|show|describe|query)[^_]*", re.I)
+_MCP_BASE_KEYS = ("base", "base_branch", "baseBranch", "baseRef", "base_ref", "baseRefName")
+_MCP_BRANCH_KEYS = ("branch", "ref", "head", "head_branch", "headBranch", "headRefName")
 
 
 def _strings(value: Any, limit: int = 200) -> list[str]:
@@ -1060,6 +1540,8 @@ def _strings(value: Any, limit: int = 200) -> list[str]:
 
 
 def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
+    if path.startswith("~"):
+        path = ctx.home + path[1:]
     p = _norm(path if path.startswith("/") else f"{ctx.cwd}/{path}")
     rule = path_rule(p, ctx, write)
     if rule is None:
@@ -1069,21 +1551,36 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
     return rule
 
 
+def _mcp(tool_name: str, tool_input: dict[str, Any], ctx: Context) -> Decision:
+    if _MCP_WRITE.search(tool_name):
+        return Decision(Refusal("mcp_write", tool_name))
+    want = f"cluster/{ctx.cluster_id}"
+    for key in _MCP_BASE_KEYS:
+        value = tool_input.get(key)
+        if value is not None and value != want:
+            return Decision(Refusal("gh_pr_base", f"{tool_name} {key}={value!r}; use {want}"))
+    if not _MCP_READ.search(tool_name):
+        for key in _MCP_BRANCH_KEYS:
+            value = tool_input.get(key)
+            if value is not None and value not in (ctx.branch, f"refs/heads/{ctx.branch}"):
+                return Decision(Refusal("push_other_branch", f"{tool_name} {key}={value!r}"))
+    write = not _MCP_READ.search(tool_name)
+    for s in _strings(tool_input):
+        if "/" in s:
+            rule = mention_rule(s, ctx) if " " in s else _tool_path_rule(s, ctx, write)
+            if rule in ("claude_settings", "claude_config", "git_config", "git_hooks",
+                        "git_dir", "git_global_config", "transcripts", "cluster_home",
+                        "pinned_hooks", "credentials"):
+                return Decision(Refusal(rule, tool_name))
+    return Decision()
+
+
 def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
-    """Allow, allow with a verb record, or refuse; pure but for reading a few files
-    (HEAD, a symlink's target)"""
+    """Allow, allow with a verb record, or refuse; pure but for reading a symlink's target"""
     if not isinstance(tool_name, str) or not tool_name or not isinstance(tool_input, dict):
         return Decision(Refusal("malformed"))
     if tool_name.startswith("mcp__"):
-        if _MCP_WRITE.search(tool_name):
-            return Decision(Refusal("mcp_write", tool_name))
-        for s in _strings(tool_input):
-            if "/" in s:
-                rule = mention_rule(s, ctx) if " " in s else _tool_path_rule(s, ctx, False)
-                if rule in ("claude_settings", "git_config", "git_hooks", "transcripts",
-                            "cluster_home", "pinned_hooks"):
-                    return Decision(Refusal(rule, tool_name))
-        return Decision()
+        return _mcp(tool_name, tool_input, ctx)
     if tool_name in WRITE_TOOLS:
         if ctx.role in READ_ONLY_ROLES:
             return Decision(Refusal("role_no_edit", tool_name))
@@ -1100,6 +1597,8 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     continue
                 value = ctx.home + value[1:] if value.startswith("~") else value
                 p = _norm(value if value.startswith("/") else f"{ctx.cwd}/{value}")
+                if _credentials(p, ctx) or _credentials(os.path.realpath(p), ctx):
+                    return Decision(Refusal("credentials", tool_name))
                 # a glob reaches whatever lies under its literal prefix; Grep and Glob
                 # recurse, so a directory above the transcripts reaches them too
                 cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
@@ -1111,6 +1610,8 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                         return Decision(Refusal("transcripts", tool_name))
         return Decision()
     command = tool_input.get("command")
+    if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
+        return Decision(Refusal("malformed", f"{tool_name} without a command"))
     if "command" in tool_input:
         if not isinstance(command, str):
             return Decision(Refusal("malformed", "command is not a string"))
