@@ -38,10 +38,15 @@ DEAD_ORDER = ("cancelled", "failed")
 TERMINAL_ORDER = ("merged", "cancelled", "failed")
 #: Tasks whose worktree can still change (pending has none yet)
 LIVE_TASK = ("running", "asking", "in_queue", "repair")
+#: A task whose PR is queued or merged, an order at its PR to main: they go first (overlap)
+DELIVERED_TASK = ("in_queue", "repair", "integrated")
+DELIVERED_ORDER = ("finishing", "ready_for_main")
 #: The `messages.sender` of what the graph tells a lead
 SENDER = "supervisor"
 #: Paths quoted in a message to the lead; the edge row keeps all of them
 MESSAGE_PATHS = 3
+#: The reason an edge carries when one side touched more paths than the cap
+EVERYTHING_REASON = "touches_everything"
 
 Level = Literal["task", "order"]
 
@@ -66,6 +71,8 @@ class Edge:
     to_order: str | None
     to_task_state: str | None
     to_order_state: str | None
+    from_task_state: str | None = None
+    from_order_state: str | None = None
 
     @property
     def level(self) -> Level:
@@ -88,11 +95,18 @@ class Edge:
         return self.to_order_state is None or self.to_order_state in DEAD_ORDER
 
     @property
+    def source_dead(self) -> bool:
+        """The dependent itself ended: a dead task, or a task or order whose order ended"""
+        if self.from_type == "task" and self.from_task_state in DEAD_TASK:
+            return True
+        return self.from_order_state in TERMINAL_ORDER
+
+    @property
     def satisfied(self) -> bool:
-        """The dependent no longer waits on it. A dropped edge never blocks; an observed edge
-        to a dead target does not either (the next tick drops it); a declared edge to a dead
-        target keeps blocking (its dependent fails)"""
-        if self.state != "active":
+        """The dependent no longer waits on it. A dropped edge never blocks, nor does one from
+        a dependent that ended; an observed edge to a dead target does not either (the next
+        tick drops it); a declared edge to a dead target keeps blocking (see `tick`)"""
+        if self.state != "active" or self.source_dead:
             return True
         if self.kind == "observed" and self.target_dead:
             return True
@@ -106,13 +120,19 @@ SELECT e.*,
        CASE WHEN e.from_type = 'order' THEN e.from_id ELSE ft.order_id END AS from_order,
        CASE WHEN e.to_type = 'order' THEN e.to_id ELSE tt.order_id END AS to_order,
        tt.state AS to_task_state,
-       tor.state AS to_order_state
+       tor.state AS to_order_state,
+       ft.state AS from_task_state,
+       fo.state AS from_order_state
 FROM edges e
 LEFT JOIN tasks ft ON e.from_type = 'task' AND ft.task_id = e.from_id
 LEFT JOIN tasks tt ON e.to_type = 'task' AND tt.task_id = e.to_id
 LEFT JOIN orders tor
   ON tor.order_id = CASE WHEN e.to_type = 'order' THEN e.to_id ELSE tt.order_id END
+LEFT JOIN orders fo
+  ON fo.order_id = CASE WHEN e.from_type = 'order' THEN e.from_id ELSE ft.order_id END
 """
+#: Edges whose dependent's order has not ended: what can still hold anything
+_LIVE_FROM = " AND fo.state NOT IN ('merged', 'cancelled', 'failed')"
 
 
 def _edge(row: sqlite3.Row) -> Edge:
@@ -121,11 +141,17 @@ def _edge(row: sqlite3.Row) -> Edge:
                 to_id=row["to_id"], paths=tuple(json.loads(row["paths"] or "[]")),
                 state=row["state"], reason=row["reason"], created_at=row["created_at"],
                 from_order=row["from_order"], to_order=row["to_order"],
-                to_task_state=row["to_task_state"], to_order_state=row["to_order_state"])
+                to_task_state=row["to_task_state"], to_order_state=row["to_order_state"],
+                from_task_state=row["from_task_state"],
+                from_order_state=row["from_order_state"])
 
 
-def edges(conn: sqlite3.Connection, project: str, *, active_only: bool = True) -> list[Edge]:
-    where = "WHERE e.project = ?" + (" AND e.state = 'active'" if active_only else "")
+def edges(conn: sqlite3.Connection, project: str, *, active_only: bool = True,
+          live_only: bool = False) -> list[Edge]:
+    """The project's edges in creation order. `live_only`: only those whose dependent's order
+    has not ended, so the cost follows live work, not the store's history"""
+    where = ("WHERE e.project = ?" + (" AND e.state = 'active'" if active_only else "")
+             + (_LIVE_FROM if live_only else ""))
     return [_edge(r) for r in conn.execute(
         f"{_EDGE_SQL} {where} ORDER BY e.created_at, e.rowid", (project,))]
 
@@ -190,12 +216,13 @@ def would_cycle(conn: sqlite3.Connection, from_type: str, from_id: str, to_type:
     a, b = (from_id, to_id) if level == "task" else (f["order_id"], t["order_id"])
     if a == b:
         return True
-    return _reaches(_adjacency(edges(conn, f["project"]), level), b, a)
+    # an ended order's edges hold nothing any more, so they cannot close a live cycle
+    return _reaches(_adjacency(edges(conn, f["project"], live_only=True), level), b, a)
 
 
 def add_edge(conn: sqlite3.Connection, *, kind: str, from_type: str, from_id: str,
              to_type: str, to_id: str, paths: Sequence[str] = (),
-             now: float | None = None) -> str:
+             now: float | None = None, reason: str | None = None) -> str:
     """Insert an active edge and its `edge` event inside the caller's write; refuses one that
     would close a cycle (`cycle`) or crosses projects (`bad_args`). Returns the edge id."""
     db.require_write(conn)
@@ -211,9 +238,9 @@ def add_edge(conn: sqlite3.Connection, *, kind: str, from_type: str, from_id: st
     listed = sorted(set(paths))
     conn.execute(
         "INSERT INTO edges (edge_id, project, kind, from_type, from_id, to_type, to_id, paths,"
-        " state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+        " state, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
         (edge_id, f["project"], kind, from_type, from_id, to_type, to_id, json.dumps(listed),
-         ts))
+         reason, ts))
     events.append_for_order(conn, "edge", f["order_id"], ts=ts, edge_id=edge_id, kind=kind,
                             paths=listed, **{"from": from_id, "to": to_id})
     return edge_id
@@ -297,9 +324,11 @@ def next_ready(conn: sqlite3.Connection, order_id: str) -> str | None:
 
 def order_blockers(conn: sqlite3.Connection, order_id: str) -> list[str]:
     """Edge ids that keep the order's PR to `main` waiting: declared order edges and observed
-    edges from its tasks into other orders, whose target order has not merged"""
+    edges from its live tasks into other orders, whose target order has not merged. A failed
+    or cancelled task's edges hold nothing: its work never reaches the cluster branch"""
     found = [e for e in _edges_from(conn, "order", order_id) if not e.satisfied]
-    for t in conn.execute("SELECT task_id FROM tasks WHERE order_id = ?", (order_id,)):
+    for t in conn.execute("SELECT task_id FROM tasks WHERE order_id = ? AND state NOT IN"
+                          " (?, ?)", (order_id, *DEAD_TASK)):
         found += [e for e in _edges_from(conn, "task", t["task_id"])
                   if e.level == "order" and not e.satisfied]
     return [e.edge_id for e in sorted(found, key=lambda e: (e.created_at, e.edge_id))]
@@ -324,6 +353,8 @@ class TickResult:
     tasks_failed: list[str] = field(default_factory=list)
     orders_failed: list[str] = field(default_factory=list)
     orders_cancelled: list[str] = field(default_factory=list)
+    orders_paused: list[str] = field(default_factory=list)
+    questions: list[str] = field(default_factory=list)
     messages: int = 0
 
     @property
@@ -337,7 +368,7 @@ class TickResult:
 def tick(conn: sqlite3.Connection, *, project: str | None = None,
          now: float | None = None) -> TickResult:
     """One pass of the graph over every project with a non-terminal order (or one project):
-    drop observed edges to dead targets, fail dependents of dead declared targets, add or
+    drop observed edges to dead targets, settle dependents of dead declared targets, add or
     widen observed edges from file overlap and tell the dependent's lead. One write
     transaction per project; safe to call concurrently and repeatedly."""
     ts = db.now() if now is None else now
@@ -366,19 +397,29 @@ def _drop_dead_targets(conn: sqlite3.Connection, project: str, ts: float,
             result.edges_dropped.append(e.edge_id)
 
 
-#: A dependent order's move when a declared target order dies. `held` cannot fail (2.4) and
-#: has created nothing, so it is cancelled; `paused` waits until resumed, then fails
-_ORDER_ON_DEAD_DEP = {"held": "cancelled", "starting": "failed", "running": "failed",
-                      "finishing": "failed"}
+#: Who answers the graph's questions, and the marker of a question the graph asked
+CLIENT = "client"
+#: The level of a client-owned question (as a lead's question that reached the client)
+QUESTION_LEVEL = 2
+
+
+def _question_prefix(dep: str) -> str:
+    return f"dependency {dep} ended as "
 
 
 def _fail_dependents(conn: sqlite3.Connection, project: str, ts: float,
                      result: TickResult) -> None:
-    """A failed declared dependency fails its dependents (2.4), to a fixpoint so a chain fails
-    in one tick. Declared edges stay: they say why."""
+    """Dead declared targets (2.4, 3.9), to a fixpoint so a chain settles in one tick.
+
+    A pending dependent task fails (`dependency_failed`); declared task edges stay, they say
+    why. A dependent order: `held` is cancelled (it cannot fail and has created nothing);
+    `running` (or `finishing`, sent back to `running` first) is paused and the client is
+    asked "continue without it, or cancel?"; `paused` gets the question without a move;
+    `starting` waits until it runs. Once the client resumes it, the edge is dropped
+    (`target_dead`) and the question marked answered; `cancel` ends it."""
     while True:
         moved = False
-        for e in edges(conn, project):
+        for e in edges(conn, project, live_only=True):
             if e.kind != "declared" or not e.target_dead:
                 continue
             if e.from_type == "task":
@@ -389,28 +430,94 @@ def _fail_dependents(conn: sqlite3.Connection, project: str, ts: float,
                                        reason="dependency_failed", now=ts)
                     result.tasks_failed.append(e.from_id)
                     moved = True
-            else:
-                row = conn.execute("SELECT state FROM orders WHERE order_id = ?",
-                                   (e.from_id,)).fetchone()
-                to = _ORDER_ON_DEAD_DEP.get(row["state"]) if row is not None else None
-                if row is not None and to is not None:
-                    machines.move_order(conn, e.from_id, row["state"], to,
-                                        reason="dependency_failed", now=ts)
-                    (result.orders_failed if to == "failed"
-                     else result.orders_cancelled).append(e.from_id)
-                    moved = True
+            elif _settle_order(conn, e, ts, result):
+                moved = True
         if not moved:
-            return
+            break
+    _withdraw_ended(conn, project, ts)
+
+
+def _graph_question(conn: sqlite3.Connection, order_id: str, dep: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM questions WHERE order_id = ? AND asker_session_id = ? AND owner = ?"
+        " AND substr(text, 1, ?) = ? ORDER BY created_at, rowid LIMIT 1",
+        (order_id, SENDER, CLIENT, len(_question_prefix(dep)), _question_prefix(dep))
+    ).fetchone()
+
+
+def _settle_order(conn: sqlite3.Connection, e: Edge, ts: float, result: TickResult) -> bool:
+    oid, dep = e.from_id, e.to_id
+    row = conn.execute("SELECT state FROM orders WHERE order_id = ?", (oid,)).fetchone()
+    state = row["state"] if row is not None else None
+    if state == "held":
+        machines.move_order(conn, oid, "held", "cancelled", reason="dependency_failed", now=ts)
+        result.orders_cancelled.append(oid)
+        return True
+    if state not in ("running", "finishing", "paused"):
+        return False  # starting: settled once it runs; ready_for_main: its deps merged
+    asked = _graph_question(conn, oid, dep)
+    if asked is None:
+        if state == "finishing":
+            machines.move_order(conn, oid, "finishing", "running", reason="dependency_failed",
+                                now=ts)
+            state = "running"
+        if state == "running":
+            machines.move_order(conn, oid, "running", "paused", reason="dependency_failed",
+                                sets={"paused_at": ts}, now=ts)
+            result.orders_paused.append(oid)
+        result.questions.append(_ask_client(conn, oid, dep, e.to_order_state, ts))
+        return True
+    if state == "paused":
+        return False  # waiting for the client's resume or cancel
+    # running (or finishing) again after the question: the client resumed without it
+    machines.move_edge(conn, e.edge_id, "active", "dropped", reason="target_dead", now=ts)
+    result.edges_dropped.append(e.edge_id)
+    if asked["state"] == "open":
+        machines.move_question(conn, asked["question_id"], "open", "answered", owner=CLIENT,
+                               sets={"answer": f"resumed: continue without {dep}",
+                                     "answered_by": CLIENT, "answered_at": ts},
+                               fields={"by": CLIENT}, now=ts)
+    return True
+
+
+def _ask_client(conn: sqlite3.Connection, oid: str, dep: str, dep_state: str | None,
+                ts: float) -> str:
+    title = conn.execute("SELECT title FROM orders WHERE order_id = ?", (dep,)).fetchone()
+    text = (f"{_question_prefix(dep)}{dep_state or 'unknown'}"
+            f"{f' ({title[0]})' if title else ''}: continue without it (cluster resume {oid})"
+            f" or cancel (cluster cancel {oid})?")
+    qid = ids.new_id("question")
+    conn.execute("INSERT INTO questions (question_id, order_id, asker_session_id, owner, level,"
+                 " text, state, deadline, created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', NULL, ?)",
+                 (qid, oid, SENDER, CLIENT, QUESTION_LEVEL, text, ts))
+    events.append_for_order(conn, "question", oid, ts=ts, question_id=qid,
+                            asker_session_id=SENDER, owner=CLIENT, level=QUESTION_LEVEL,
+                            text=text, deadline=None)
+    return qid
+
+
+def _withdraw_ended(conn: sqlite3.Connection, project: str, ts: float) -> None:
+    """The graph's open questions of orders that ended (cancelled by the client) go away"""
+    marks = ", ".join("?" for _ in TERMINAL_ORDER)
+    for q in conn.execute(
+            f"SELECT q.question_id FROM questions q JOIN orders o ON o.order_id = q.order_id"
+            f" WHERE o.project = ? AND o.state IN ({marks}) AND q.asker_session_id = ?"
+            f" AND q.state = 'open'", (project, *TERMINAL_ORDER, SENDER)).fetchall():
+        machines.move_question(conn, q["question_id"], "open", "withdrawn", owner=CLIENT,
+                               fields={"reason": "order_ended"}, now=ts)
 
 
 def _candidates(conn: sqlite3.Connection, project: str
                 ) -> tuple[list[overlap.Candidate], dict[str, set[str]]]:
-    """Tasks that may overlap, with their touched paths minus their order's ignore list"""
+    """Tasks that may overlap, with their touched paths (normalised again, as rows may come
+    from any writer) minus their order's ignore list"""
+    cap = overlap.max_paths()
     live = ", ".join("?" for _ in LIVE_TASK)
     terminal = ", ".join("?" for _ in TERMINAL_ORDER)
     rows = conn.execute(
         f"SELECT t.task_id, t.order_id, t.state, t.created_at, t.rowid AS trow,"
-        f" o.created_at AS ocreated, o.rowid AS orow, o.bundle, o.cluster_id"
+        f" o.created_at AS ocreated, o.rowid AS orow, o.bundle, o.cluster_id,"
+        f" o.state AS ostate"
         f" FROM tasks t JOIN orders o ON o.order_id = t.order_id"
         f" WHERE o.project = ? AND o.state NOT IN ({terminal})"
         f" AND (t.state IN ({live}) OR t.state = 'integrated')",
@@ -420,15 +527,20 @@ def _candidates(conn: sqlite3.Connection, project: str
     for r in rows:
         cands.append(overlap.Candidate(
             task_id=r["task_id"], order_id=r["order_id"], rank=(r["created_at"], r["trow"]),
-            order_rank=(r["ocreated"], r["orow"]), integrated=r["state"] == "integrated"))
+            order_rank=(r["ocreated"], r["orow"]), integrated=r["state"] == "integrated",
+            delivered=r["state"] in DELIVERED_TASK,
+            order_delivered=r["ostate"] in DELIVERED_ORDER))
         globs = overlap.ignore_for(r["bundle"])
         root = overlap.worktree_root(r["cluster_id"], r["task_id"])
         mine = paths.setdefault(r["task_id"], set())
         for p in conn.execute("SELECT path FROM touched_paths WHERE task_id = ?",
                               (r["task_id"],)):
-            n = overlap.normalise(p["path"], root)
-            if n is not None and not overlap.ignored(n, globs):
+            n = overlap.normalise_for_record(root, p["path"])
+            if n is not None and (n == overlap.EVERYTHING or not overlap.ignored(n, globs)):
                 mine.add(n)
+        if len(mine) > cap:  # rows written by something other than `record_paths`
+            mine.clear()
+            mine.add(overlap.EVERYTHING)
     return cands, paths
 
 
@@ -454,7 +566,8 @@ def _observe(conn: sqlite3.Connection, project: str, ts: float, result: TickResu
         else:
             reversed_ = False
         edge_id = add_edge(conn, kind="observed", from_type="task", from_id=dep,
-                           to_type="task", to_id=tgt, paths=ov.paths, now=ts)
+                           to_type="task", to_id=tgt, paths=ov.paths, now=ts,
+                           reason=EVERYTHING_REASON if ov.everything else None)
         result.edges_added.append(edge_id)
         if reversed_:
             result.edges_reversed.append(edge_id)
@@ -481,7 +594,11 @@ def _tell_lead(conn: sqlite3.Connection, edge_id: str, dep: str, tgt: str,
     """One message to the dependent's lead (`to_session_id` NULL: the order's current lead).
     The worker is not interrupted: it keeps working; the queue holds its PR."""
     d, t = _node(conn, "task", dep), _node(conn, "task", tgt)
-    shown = ", ".join(paths[:MESSAGE_PATHS]) + (" ..." if len(paths) > MESSAGE_PATHS else "")
+    real = [p for p in paths if p != overlap.EVERYTHING]
+    shown = ", ".join(real[:MESSAGE_PATHS]) + (" ..." if len(real) > MESSAGE_PATHS else "")
+    if overlap.EVERYTHING in paths:
+        shown = (f"one of them touched more than {overlap.max_paths()} paths, so it overlaps "
+                 f"every live task" + (f"; shared: {shown}" if shown else ""))
     if d["order_id"] == t["order_id"]:
         body = (f"edge {edge_id}: {dep} shares files with {tgt} ({shown}). {dep} keeps "
                 f"working; its PR merges only after {tgt} is integrated. Override: cluster "
@@ -503,11 +620,14 @@ def project_graph(conn: sqlite3.Connection, project: str, *, include_terminal: b
 
     `{contract, project, nodes, edges}`. A node: `{id, kind ("order" | "task" | "session"),
     state, reason, parent (an order's: None; a task's: its order; a session's: its task or
-    order), label, blocked, ready}`; `blocked` is true while an edge keeps it waiting,
-    `ready` (tasks only) is the merge queue's test. An edge: `{edge_id, kind ("declared" |
+    order), label, blocked, ready, waiting}`; `blocked` is true while an edge keeps it
+    waiting, `ready` (tasks only) is the merge queue's test, `waiting` the line of
+    `wait_reasons` or None. An edge: `{edge_id, kind ("declared" |
     "observed"), level ("task" | "order"), from, from_type, to, to_type, paths, state, reason,
-    blocking, created_at}`. Non-terminal orders with their tasks and live sessions; with
-    `include_terminal` every order; every edge endpoint is always present as a node.
+    blocking, created_at}`. By default the non-terminal orders with their tasks and live
+    sessions, the edges whose dependent's order has not ended, and those edges' endpoints
+    (an ended order shows only its endpoint tasks): the view follows live work, not history.
+    `include_terminal`: every order and edge; `include_dropped`: dropped edges too.
     """
     with db.read(conn):
         return _project_graph(conn, project, include_terminal, include_dropped)
@@ -515,47 +635,102 @@ def project_graph(conn: sqlite3.Connection, project: str, *, include_terminal: b
 
 def _project_graph(conn: sqlite3.Connection, project: str, include_terminal: bool,
                    include_dropped: bool) -> dict[str, Any]:
-    shown = edges(conn, project, active_only=not include_dropped)
+    # bounded by live work: by default only edges whose dependent's order has not ended
+    shown = edges(conn, project, active_only=not include_dropped,
+                  live_only=not include_terminal)
     marks = ", ".join("?" for _ in TERMINAL_ORDER)
     order_rows = conn.execute(
         "SELECT * FROM orders WHERE project = ?"
         + ("" if include_terminal else f" AND state NOT IN ({marks})")
         + " ORDER BY created_at, rowid",
         (project,) if include_terminal else (project, *TERMINAL_ORDER)).fetchall()
-    order_ids = [o["order_id"] for o in order_rows]
-    endpoint_orders = {e.from_order for e in shown} | {e.to_order for e in shown}
-    for oid in sorted(o for o in endpoint_orders if o and o not in order_ids):
+    full = {o["order_id"] for o in order_rows}
+    # an edge's endpoint outside that set is shown alone: its order, and the task itself
+    extra_tasks: dict[str, set[str]] = {}
+    for e in shown:
+        for typ, nid, oid in ((e.from_type, e.from_id, e.from_order),
+                              (e.to_type, e.to_id, e.to_order)):
+            if oid and oid not in full:
+                bucket = extra_tasks.setdefault(oid, set())
+                if typ == "task":
+                    bucket.add(nid)
+    for oid in sorted(extra_tasks):
         row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (oid,)).fetchone()
         if row is not None:
             order_rows.append(row)
-            order_ids.append(oid)
     blocking = {e.edge_id for e in shown if not e.satisfied}
     blocked_tasks = {e.from_id for e in shown if e.edge_id in blocking and e.level == "task"}
     blocked_orders = {e.from_order for e in shown if e.edge_id in blocking
                       and e.level == "order"}
+    waiting = wait_reasons(conn, project)
     nodes: list[dict[str, Any]] = []
     for o in order_rows:
         oid = o["order_id"]
         nodes.append({"id": oid, "kind": "order", "state": o["state"], "reason": o["reason"],
                       "parent": None, "label": o["title"], "cluster_id": o["cluster_id"],
-                      "blocked": oid in blocked_orders, "ready": None})
+                      "blocked": oid in blocked_orders, "ready": None,
+                      "waiting": waiting.get(oid)})
         for t in conn.execute("SELECT * FROM tasks WHERE order_id = ? ORDER BY created_at,"
                               " rowid", (oid,)):
             tid = t["task_id"]
+            if oid not in full and tid not in extra_tasks.get(oid, set()):
+                continue
             nodes.append({"id": tid, "kind": "task", "state": t["state"],
                           "reason": t["reason"], "parent": oid, "label": t["title"],
                           "pr": t["pr"], "blocked": tid in blocked_tasks,
-                          "ready": t["state"] == "in_queue" and tid not in blocked_tasks})
+                          "ready": t["state"] == "in_queue" and tid not in blocked_tasks,
+                          "waiting": waiting.get(tid)})
+        if oid not in full:
+            continue
         for s in conn.execute(
                 "SELECT * FROM sessions WHERE order_id = ?"
                 + ("" if include_terminal else " AND state NOT IN ('ended', 'lost')")
                 + " ORDER BY created_at, rowid", (oid,)):
             nodes.append({"id": s["session_id"], "kind": "session", "state": s["state"],
                           "reason": None, "parent": s["task_id"] or oid, "label": s["role"],
-                          "blocked": False, "ready": None})
+                          "blocked": False, "ready": None, "waiting": None})
     out_edges = [{"edge_id": e.edge_id, "kind": e.kind, "level": e.level, "from": e.from_id,
                   "from_type": e.from_type, "to": e.to_id, "to_type": e.to_type,
                   "paths": list(e.paths), "state": e.state, "reason": e.reason,
                   "blocking": e.edge_id in blocking, "created_at": e.created_at}
                  for e in shown]
     return {"contract": CONTRACT, "project": project, "nodes": nodes, "edges": out_edges}
+
+
+def wait_reasons(conn: sqlite3.Connection, project: str) -> dict[str, str]:
+    """One human line per waiting order or task of the project's live orders, keyed by id:
+    "waiting on task <title> to integrate", "waiting on <order title>'s merge to <default
+    branch>", or "dependency <title> ended as <state>: waiting for your answer". Several
+    reasons show the first and "(+n more)". Opens no transaction: call it inside the
+    caller's read snapshot (`status`, the UI) or alone."""
+    lines: dict[str, list[str]] = {}
+    titles: dict[str, sqlite3.Row | None] = {}
+
+    def title(table: str, key: str, id_: str) -> sqlite3.Row | None:
+        if id_ not in titles:
+            titles[id_] = conn.execute(
+                f"SELECT * FROM {table} WHERE {key} = ?", (id_,)).fetchone()
+        return titles[id_]
+
+    for e in edges(conn, project, live_only=True):
+        if e.satisfied:
+            continue
+        if e.level == "task":
+            t = title("tasks", "task_id", e.to_id)
+            name = t["title"] if t is not None else e.to_id
+            lines.setdefault(e.from_id, []).append(f"waiting on task {name} to integrate")
+            continue
+        target = title("orders", "order_id", e.to_order or e.to_id)
+        name = target["title"] if target is not None else (e.to_order or e.to_id)
+        dependent = e.from_order or e.from_id
+        if e.kind == "declared" and e.target_dead:
+            line = (f"dependency {name} ended as {e.to_order_state or 'unknown'}: waiting for "
+                    f"your answer")
+        else:
+            branch = target["default_branch"] if target is not None else "main"
+            line = f"waiting on {name}'s merge to {branch}"
+        bucket = lines.setdefault(dependent, [])
+        if line not in bucket:
+            bucket.append(line)
+    return {k: v[0] + (f" (+{len(v) - 1} more)" if len(v) > 1 else "")
+            for k, v in lines.items()}

@@ -261,24 +261,192 @@ def test_declared_order_dependency(conn):
     assert graph.order_ready_for_main(conn, "o-2")
 
 
-@pytest.mark.parametrize(("state", "after"), [
-    ("held", "cancelled"), ("starting", "failed"), ("running", "failed"),
-    ("finishing", "failed"), ("paused", "paused")])
-def test_declared_order_target_dead_fails_or_holds_the_dependent(conn, state, after):
+def _declare_order_dep(conn, dependent, target):
+    with db.write(conn):
+        return graph.add_edge(conn, kind="declared", from_type="order", from_id=dependent,
+                              to_type="order", to_id=target)
+
+
+def _order(conn, oid):
+    return conn.execute("SELECT * FROM orders WHERE order_id = ?", (oid,)).fetchone()
+
+
+def _graph_questions(conn, oid):
+    return conn.execute("SELECT * FROM questions WHERE order_id = ? AND asker_session_id ="
+                        " 'supervisor'", (oid,)).fetchall()
+
+
+def test_dead_declared_order_cancels_a_held_dependent(conn):
+    g.order(conn, "o-1")
+    g.order(conn, "o-2", state="held")
+    _declare_order_dep(conn, "o-2", "o-1")
+    g.move_order(conn, "o-1", "running", "failed")
+    assert graph.tick(conn).orders_cancelled == ["o-2"]
+    assert (_order(conn, "o-2")["state"], _order(conn, "o-2")["reason"]) == (
+        "cancelled", "dependency_failed")
+
+
+@pytest.mark.parametrize("state", ["running", "finishing"])
+def test_dead_declared_order_pauses_a_running_dependent_and_asks_the_client(conn, state):
     g.order(conn, "o-1")
     g.order(conn, "o-2", state=state)
-    with db.write(conn):
-        graph.add_edge(conn, kind="declared", from_type="order", from_id="o-2",
-                       to_type="order", to_id="o-1")
+    eid = _declare_order_dep(conn, "o-2", "o-1")
     g.move_order(conn, "o-1", "running", "failed")
+    result = graph.tick(conn)
+    assert result.orders_paused == ["o-2"] and len(result.questions) == 1
+    row = _order(conn, "o-2")
+    assert (row["state"], row["reason"]) == ("paused", "dependency_failed")
+    [q] = _graph_questions(conn, "o-2")
+    assert (q["owner"], q["state"], q["deadline"]) == ("client", "open", None)
+    assert q["text"].startswith("dependency o-1 ended as failed")
+    assert "cluster resume o-2" in q["text"] and "cluster cancel o-2" in q["text"]
+    assert g.events_of(conn, "question") == 1
+    assert not graph.tick(conn).changed  # waits for the client
+    assert graph.wait_reasons(conn, "p")["o-2"].startswith("dependency order o-1 ended")
+
+    # the client resumes: it continues without the dependency
+    g.move_order(conn, "o-2", "paused", "running")
+    result = graph.tick(conn)
+    assert result.edges_dropped == [eid] and _order(conn, "o-2")["state"] == "running"
+    [q] = _graph_questions(conn, "o-2")
+    assert (q["state"], q["answered_by"]) == ("answered", "client")
+    assert graph.order_ready_for_main(conn, "o-2")
+    assert not graph.tick(conn).changed
+
+
+def test_dead_declared_order_then_client_cancels(conn):
+    g.order(conn, "o-1")
+    g.order(conn, "o-2")
+    _declare_order_dep(conn, "o-2", "o-1")
+    g.move_order(conn, "o-1", "running", "cancelled")
     graph.tick(conn)
-    row = conn.execute("SELECT state, reason FROM orders WHERE order_id = 'o-2'").fetchone()
-    assert row["state"] == after
-    if after != state:
-        assert row["reason"] == "dependency_failed"
-    if state == "paused":  # held until resumed, then failed
-        g.move_order(conn, "o-2", "paused", "running")
-        assert graph.tick(conn).orders_failed == ["o-2"]
+    g.move_order(conn, "o-2", "paused", "cancelled")
+    graph.tick(conn, project="p")
+    [q] = _graph_questions(conn, "o-2")
+    assert q["state"] == "withdrawn"
+
+
+def test_dead_declared_order_asks_a_paused_dependent_without_moving_it(conn):
+    g.order(conn, "o-1")
+    g.order(conn, "o-2", state="paused")
+    _declare_order_dep(conn, "o-2", "o-1")
+    g.move_order(conn, "o-1", "running", "failed")
+    result = graph.tick(conn)
+    assert not result.orders_paused and len(result.questions) == 1
+    assert _order(conn, "o-2")["state"] == "paused"
+
+
+def test_a_starting_dependent_waits_until_it_runs(conn):
+    g.order(conn, "o-1")
+    g.order(conn, "o-2", state="starting")
+    _declare_order_dep(conn, "o-2", "o-1")
+    g.move_order(conn, "o-1", "running", "failed")
+    assert not graph.tick(conn).changed
+    g.move_order(conn, "o-2", "starting", "running")
+    assert graph.tick(conn).orders_paused == ["o-2"]
+
+
+def test_a_dead_tasks_edge_does_not_hold_its_clusters_pr(conn):
+    g.order(conn, "o-a")
+    g.order(conn, "o-b")
+    g.task(conn, "a1", "o-a")
+    g.task(conn, "b1", "o-b")
+    g.task(conn, "b2", "o-b")
+    g.touch(conn, "a1", "shared.py")
+    g.touch(conn, "b1", "shared.py")
+    g.touch(conn, "b2", "own.py")
+    graph.tick(conn)
+    assert graph.order_blockers(conn, "o-b")
+    g.move_task(conn, "b1", "running", "cancelled")
+    g.deliver(conn, "b2", at=1)
+    g.move_task(conn, "b2", "in_queue", "integrated")
+    assert graph.order_blockers(conn, "o-b") == []
+    assert "o-b" not in graph.wait_reasons(conn, "p")
+
+
+def test_read_view_and_cycle_check_follow_live_work_not_history(conn):
+    for i in range(30):
+        g.order(conn, f"o-{i}", created_at=float(i))
+        g.task(conn, f"t-{i}", f"o-{i}", created_at=float(i))
+        g.touch(conn, f"t-{i}", "hot.py")
+        graph.tick(conn)
+        if i:
+            g.deliver(conn, f"t-{i - 1}", at=float(i))
+            g.move_task(conn, f"t-{i - 1}", "in_queue", "integrated")
+            g.move_order(conn, f"o-{i - 1}", "running", "finishing", "merged")
+    assert g.count(conn, "SELECT COUNT(*) FROM edges") == 29
+    out = graph.project_graph(conn, "p")
+    assert [(e["from"], e["to"]) for e in out["edges"]] == [("t-29", "t-28")]
+    assert {n["id"] for n in out["nodes"]} == {"o-29", "t-29", "o-28", "t-28"}
+    assert len(graph.edges(conn, "p", live_only=True)) == 1
+    full = graph.project_graph(conn, "p", include_terminal=True)
+    assert len(full["edges"]) == 29
+
+
+def test_a_task_over_the_path_cap_overlaps_every_live_task(conn, monkeypatch):
+    from cluster import overlap
+    monkeypatch.setenv(overlap.MAX_PATHS_ENV, "5")
+    g.order(conn, "o-1")
+    g.order(conn, "o-2")
+    g.task(conn, "t-big", "o-1")
+    g.task(conn, "t-2", "o-1")
+    g.task(conn, "t-3", "o-2")
+    g.touch(conn, "t-big", *[f"gen/{i}.py" for i in range(9)])
+    g.touch(conn, "t-2", "unrelated.py")
+    graph.tick(conn)
+    found = {(e["from_id"], e["to_id"]): e for e in _edges(conn)}
+    assert set(found) == {("t-2", "t-big"), ("t-3", "t-big")}
+    assert all(e["reason"] == "touches_everything" for e in found.values())
+    assert all("more than 5 paths" in m["body"] for m in _messages(conn))
+
+
+def test_symlinked_cluster_home_does_not_hide_an_overlap(conn, cluster_home, tmp_path,
+                                                          monkeypatch):
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    g.task(conn, "t-2", "o-1")
+    real = cluster_home.resolve()
+    link = tmp_path / "home-link"
+    link.symlink_to(real)
+    with db.write(conn):  # raw rows as a hook might write them, through either spelling
+        conn.execute("INSERT INTO touched_paths (task_id, path) VALUES"
+                     " ('t-1', ?), ('t-2', ?)",
+                     (f"{link}/clusters/k-o-1/wt/t-1/src/a.py",
+                      f"{real}/clusters/k-o-1/wt/t-2/src/./a.py"))
+    monkeypatch.setenv("CLUSTER_HOME", str(link))
+    graph.tick(conn)
+    [e] = _edges(conn)
+    assert json.loads(e["paths"]) == ["src/a.py"]
+
+
+def test_the_earlier_delivered_goes_first_on_the_store(conn):
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    g.task(conn, "t-2", "o-1")
+    g.deliver(conn, "t-2", at=1)  # the later task's PR is queued; t-1 still running
+    g.touch(conn, "t-1", "f.py")
+    g.touch(conn, "t-2", "f.py")
+    graph.tick(conn)
+    [e] = _edges(conn)
+    assert (e["from_id"], e["to_id"]) == ("t-1", "t-2")
+    assert graph.next_ready(conn, "o-1") == "t-2"
+
+
+def test_wait_reasons_lines(conn):
+    g.order(conn, "o-1")
+    g.order(conn, "o-2")
+    g.task(conn, "t-1", "o-1")
+    g.task(conn, "t-2", "o-1")
+    g.task(conn, "t-3", "o-2")
+    for t in ("t-1", "t-2", "t-3"):
+        g.touch(conn, t, "f.py")
+    graph.tick(conn)
+    reasons = graph.wait_reasons(conn, "p")
+    assert reasons["t-2"] == "waiting on task task t-1 to integrate"
+    assert reasons["o-2"] == "waiting on order o-1's merge to main"
+    assert "t-1" not in reasons and "t-3" not in reasons
+    nodes = {n["id"]: n for n in graph.project_graph(conn, "p")["nodes"]}
+    assert nodes["t-2"]["waiting"] == reasons["t-2"] and nodes["t-1"]["waiting"] is None
 
 
 # -- refusals and cycles ---------------------------------------------------------------------

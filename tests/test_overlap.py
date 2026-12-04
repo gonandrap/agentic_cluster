@@ -42,12 +42,45 @@ def test_ignore_list_comes_from_the_orders_bundle(cluster_home, tmp_path):
     assert overlap.ignore_for("missing@9") == overlap.DEFAULT_IGNORE
 
 
-def test_normalise(tmp_path):
-    wt = tmp_path / "wt" / "t-1"
-    assert overlap.normalise(f"{wt}/src/a.py", wt) == "src/a.py"
-    assert overlap.normalise("./src/a.py") == "src/a.py"
-    assert overlap.normalise("/elsewhere/a.py", wt) == "/elsewhere/a.py"
+def test_normalise_git_paths():
+    assert overlap.normalise("./src/../src/a.py") == "src/a.py"
+    assert overlap.normalise("../outside.py") is None
     assert overlap.normalise("  ") is None
+
+
+def test_normalise_for_record(tmp_path):
+    wt = tmp_path / "wt" / "t-1"
+    (wt / "src").mkdir(parents=True)
+    assert overlap.normalise_for_record(wt, f"{wt}/src/a.py") == "src/a.py"
+    assert overlap.normalise_for_record(wt, "src/./b/../a.py") == "src/a.py"
+    assert overlap.normalise_for_record(wt, f"{wt}/src/../../t-2/x.py") is None
+    assert overlap.normalise_for_record(wt, "/elsewhere/a.py") is None
+    assert overlap.normalise_for_record(wt, "") is None
+
+
+def test_normalise_for_record_sees_through_a_symlinked_home(tmp_path):
+    real = tmp_path / "real"
+    (real / "wt" / "t-1" / "src").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    for root in (real / "wt" / "t-1", link / "wt" / "t-1"):
+        for path in (f"{real}/wt/t-1/src/a.py", f"{link}/wt/t-1/src/a.py", "src/a.py"):
+            assert overlap.normalise_for_record(root, path) == "src/a.py", (root, path)
+
+
+def test_cap_records_one_everything_row(conn, monkeypatch):
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    monkeypatch.setenv(overlap.MAX_PATHS_ENV, "3")
+    assert overlap.max_paths() == 3
+    g.touch(conn, "t-1", "a", "b")
+    g.touch(conn, "t-1", "c", "d")
+    rows = {r[0] for r in conn.execute("SELECT path FROM touched_paths WHERE task_id = 't-1'")}
+    assert overlap.EVERYTHING in rows
+    g.touch(conn, "t-1", "e")
+    assert g.count(conn, "SELECT COUNT(*) FROM touched_paths WHERE path = 'e'") == 0
+    monkeypatch.setenv(overlap.MAX_PATHS_ENV, "nonsense")
+    assert overlap.max_paths() == overlap.DEFAULT_MAX_PATHS
 
 
 def _c(tid, oid, rank, order_rank, integrated=False):
@@ -67,6 +100,31 @@ def test_pairs_direction_across_orders_is_by_order_creation():
     [ov] = overlap.pairs([early_task_late_order, late_task_early_order],
                          {"t-a": {"f"}, "t-b": {"f"}})
     assert (ov.dependent, ov.target) == ("t-a", "t-b")
+
+
+def test_the_earlier_delivered_goes_first_within_an_order():
+    early = _c("t-a", "o-1", 1, 1)  # still running
+    late_queued = Candidate("t-b", "o-1", (1.0, 2), (1.0, 1), delivered=True)
+    [ov] = overlap.pairs([early, late_queued], {"t-a": {"f"}, "t-b": {"f"}})
+    assert (ov.dependent, ov.target) == ("t-a", "t-b")
+    both = Candidate("t-a", "o-1", (1.0, 1), (1.0, 1), delivered=True)
+    [ov] = overlap.pairs([both, late_queued], {"t-a": {"f"}, "t-b": {"f"}})
+    assert (ov.dependent, ov.target) == ("t-b", "t-a")  # both delivered: creation order
+
+
+def test_the_earlier_delivered_goes_first_across_orders():
+    early = _c("t-a", "o-1", 1, 1)
+    late_finishing = Candidate("t-b", "o-2", (1.0, 2), (1.0, 2), order_delivered=True)
+    [ov] = overlap.pairs([early, late_finishing], {"t-a": {"f"}, "t-b": {"f"}})
+    assert (ov.dependent, ov.target) == ("t-a", "t-b")
+
+
+def test_everything_pairs_with_every_candidate():
+    big = _c("t-a", "o-1", 1, 1)
+    found = overlap.pairs([big, _c("t-b", "o-1", 2, 1), _c("t-c", "o-2", 3, 2)],
+                          {"t-a": {overlap.EVERYTHING}, "t-b": {"x"}, "t-c": set()})
+    assert {(o.dependent, o.target) for o in found} == {("t-b", "t-a"), ("t-c", "t-a")}
+    assert all(o.everything for o in found)
 
 
 def test_integrated_pairs_only_across_orders():
@@ -119,12 +177,13 @@ def test_worktree_paths_committed_uncommitted_untracked_and_renames(tmp_path, co
     assert overlap.refresh_from_worktree(conn, "t-1", repo, "base") == 0  # idempotent
 
 
-def test_worktree_paths_unknown_base_raises(tmp_path):
+def test_worktree_paths_missing_base_is_a_named_error(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
     _git(repo, "init", "-q")
     (repo / "x").write_text("x")
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "x")
-    with pytest.raises(overlap.GitError):
+    with pytest.raises(overlap.BaseMissing) as exc:
         overlap.worktree_paths(repo, "no-such-branch")
+    assert exc.value.base == "no-such-branch" and isinstance(exc.value, overlap.GitError)

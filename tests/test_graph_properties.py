@@ -1,6 +1,13 @@
-"""Property-style tests on random graphs (seeded, so a failure names its seed): no cycle is ever
-committed on either level, readiness agrees with the edges, and the merge order the queue
-would follow never merges a task before what it waits on"""
+"""Property-style tests on random histories (seeded, so a failure names its seed).
+
+Only edges that can occur are generated: declared task dependencies from a new task to
+existing ones of its order, declared order dependencies from a later order to an earlier one,
+and observed edges made by `tick` from touched paths, as tasks are created, touch files,
+deliver, integrate, fail and orders finish, in random interleavings. After every tick: no
+cycle on either level, readiness agrees with the edges, and the queue never integrates a task
+before what it waits on (the "earlier delivered goes first" rule included). At the end, with
+every live task delivered and the queue drained, nothing in a queue deadlocks.
+"""
 
 import random
 
@@ -8,42 +15,11 @@ import graph_rows as g
 import pytest
 
 from cluster import db, graph, machines
-from cluster.errors import VerbError
 
 SEEDS = range(40)
-PATHS = [f"src/m{i}.py" for i in range(8)] + ["uv.lock", "CHANGELOG.md"]
-STATES = ["pending", "running", "running", "running", "in_queue", "integrated", "failed",
-          "cancelled"]
-
-
-def _random_store(conn, rnd: random.Random) -> list[str]:
-    tasks: list[str] = []
-    orders = [f"o-{i}" for i in range(rnd.randint(1, 3))]
-    for oid in orders:
-        g.order(conn, oid)
-        for j in range(rnd.randint(2, 6)):
-            tid = f"t-{oid[2:]}{j}"
-            g.task(conn, tid, oid, state=rnd.choice(STATES), delivered_at=rnd.random())
-            g.touch(conn, tid, *rnd.sample(PATHS, rnd.randint(0, 3)))
-            tasks.append(tid)
-    for _ in range(rnd.randint(0, 3 * len(tasks))):  # random edges, many closing cycles
-        a, b = rnd.sample(tasks, 2)
-        kind = rnd.choice(["declared", "observed"])
-        try:
-            with db.write(conn):
-                graph.add_edge(conn, kind=kind, from_type="task", from_id=a, to_type="task",
-                               to_id=b)
-        except VerbError as exc:
-            assert exc.error == "cycle"
-    if len(orders) > 1 and rnd.random() < 0.5:
-        a, b = rnd.sample(orders, 2)
-        try:
-            with db.write(conn):
-                graph.add_edge(conn, kind="declared", from_type="order", from_id=a,
-                               to_type="order", to_id=b)
-        except VerbError as exc:
-            assert exc.error == "cycle"
-    return tasks
+STEPS = 60
+PATHS = [f"src/m{i}.py" for i in range(6)] + ["uv.lock"]
+WORKING = ("running", "asking", "in_queue", "repair")
 
 
 def _acyclic(edges: list[graph.Edge], level: str) -> bool:
@@ -68,70 +44,129 @@ def _acyclic(edges: list[graph.Edge], level: str) -> bool:
     return seen == len(indeg)
 
 
-def _state(conn, tid):
-    return conn.execute("SELECT state FROM tasks WHERE task_id = ?", (tid,)).fetchone()[0]
+def _state(conn, table, key, id_):
+    return conn.execute(f"SELECT state FROM {table} WHERE {key} = ?", (id_,)).fetchone()[0]
+
+
+def _tasks(conn, *states):
+    marks = ", ".join("?" for _ in states)
+    return [r[0] for r in conn.execute(
+        f"SELECT task_id FROM tasks WHERE state IN ({marks}) ORDER BY rowid", states)]
+
+
+def _integrate(conn, seed, tid):
+    """The queue's move: only a ready task, and then every task-level target is integrated"""
+    assert graph.task_ready(conn, tid), (seed, tid)
+    for e in graph.edges(conn, "p"):
+        if e.from_id == tid and e.level == "task":
+            assert e.to_task_state == "integrated" or (
+                e.kind == "observed" and e.target_dead), (seed, tid, e.edge_id)
+    with db.write(conn):
+        machines.move_task(conn, tid, "in_queue", "integrated")
+
+
+def _check(conn, seed):
+    every = graph.edges(conn, "p")
+    assert _acyclic(every, "task") and _acyclic(every, "order"), seed
+    for tid in [r[0] for r in conn.execute("SELECT task_id FROM tasks")]:
+        waits = [e for e in every if e.from_id == tid and e.level == "task"]
+        expected = _state(conn, "tasks", "task_id", tid) == "in_queue" and all(
+            e.satisfied for e in waits)
+        assert graph.task_ready(conn, tid) == expected, (seed, tid)
+
+
+def _step(conn, rnd: random.Random, seed: int, n: int, orders: list[str]) -> None:
+    live = [o for o in orders if _state(conn, "orders", "order_id", o) == "running"]
+    action = rnd.random()
+    if action < 0.25 and live:  # the lead creates a task, maybe on existing ones
+        oid = rnd.choice(live)
+        mine = [r[0] for r in conn.execute(
+            "SELECT task_id FROM tasks WHERE order_id = ? AND state NOT IN"
+            " ('failed', 'cancelled')", (oid,))]
+        deps = rnd.sample(mine, min(len(mine), rnd.randint(0, 2))) if rnd.random() < 0.4 else []
+        tid = f"t-{n}"
+        g.task(conn, tid, oid, state="pending", created_at=float(n))
+        with db.write(conn):
+            graph.add_declared_task_deps(conn, tid, deps)
+    elif action < 0.55:  # a working task touches files
+        working = _tasks(conn, *WORKING)
+        if working:
+            g.touch(conn, rnd.choice(working), *rnd.sample(PATHS, rnd.randint(1, 2)))
+    elif action < 0.65:  # a pending task spawns once its declared deps are integrated
+        for tid in _tasks(conn, "pending"):
+            if graph.task_spawnable(conn, tid):
+                g.move_task(conn, tid, "pending", "running")
+    elif action < 0.8:  # a worker delivers
+        running = _tasks(conn, "running")
+        if running:
+            g.deliver(conn, rnd.choice(running), at=float(n))
+    elif action < 0.92:  # the queue merges first-ready
+        for oid in live:
+            nxt = graph.next_ready(conn, oid)
+            if nxt is not None:
+                _integrate(conn, seed, nxt)
+    elif action < 0.96:  # a task dies
+        alive = _tasks(conn, "pending", "running", "in_queue")
+        if alive:
+            tid = rnd.choice(alive)
+            g.move_task(conn, tid, _state(conn, "tasks", "task_id", tid),
+                        rnd.choice(["failed", "cancelled"]))
+    else:  # an order whose tasks all ended goes to main once the graph allows it
+        for oid in live:
+            open_tasks = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE order_id = ? AND state NOT IN"
+                " ('integrated', 'failed', 'cancelled')", (oid,)).fetchone()[0]
+            if not open_tasks and graph.order_ready_for_main(conn, oid):
+                g.move_order(conn, oid, "running", "finishing", "merged")
+                break
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_random_graphs(conn, seed):
+def test_random_histories(conn, seed):
     rnd = random.Random(seed)
-    tasks = _random_store(conn, rnd)
-    graph.tick(conn)
-    graph.tick(conn)
-
-    every = graph.edges(conn, "p")
-    assert _acyclic(every, "task") and _acyclic(every, "order"), seed
-
-    # readiness agrees with the edges
-    for tid in tasks:
-        state = _state(conn, tid)
-        waits = [e for e in every if e.from_id == tid and e.level == "task"]
-        expected = state == "in_queue" and all(
-            e.to_task_state == "integrated" or (e.kind == "observed" and e.target_dead)
-            for e in waits)
-        assert graph.task_ready(conn, tid) == expected, (seed, tid)
-
-    # a second tick right after the first changes nothing
-    assert not graph.tick(conn).changed, seed
-
-    # every live task delivers; the queue then merges first-ready until none is ready
-    for tid in tasks:
-        state = _state(conn, tid)
-        if state in ("running",):
+    orders = [f"o-{i}" for i in range(rnd.randint(1, 3))]
+    for i, oid in enumerate(orders):
+        g.order(conn, oid, created_at=float(i))
+        if i and rnd.random() < 0.3:  # declared: a later order on an earlier one
             with db.write(conn):
-                machines.move_task(conn, tid, "running", "in_queue")
-    orders = [r[0] for r in conn.execute("SELECT order_id FROM orders")]
+                graph.add_edge(conn, kind="declared", from_type="order", from_id=oid,
+                               to_type="order", to_id=orders[rnd.randrange(i)])
+    for n in range(STEPS):
+        _step(conn, rnd, seed, n, orders)
+        graph.tick(conn)
+        _check(conn, seed)
+    assert not graph.tick(conn).changed, seed  # a repeated tick changes nothing
+
+    # drain: every task that can deliver does; the queue merges until nothing is ready
     progressed = True
     while progressed:
         progressed = False
+        for tid in _tasks(conn, "pending"):
+            if graph.task_spawnable(conn, tid):
+                g.move_task(conn, tid, "pending", "running")
+                progressed = True
+        for tid in _tasks(conn, "running"):
+            g.deliver(conn, tid, at=1e9)
+            progressed = True
         for oid in orders:
             nxt = graph.next_ready(conn, oid)
-            if nxt is None:
-                continue
-            for e in graph.edges(conn, "p"):
-                if e.from_id == nxt and e.level == "task":
-                    assert e.to_task_state == "integrated" or (
-                        e.kind == "observed" and e.target_dead), (seed, nxt, e.edge_id)
-            with db.write(conn):
-                machines.move_task(conn, nxt, "in_queue", "integrated")
-            progressed = True
+            if nxt is not None:
+                _integrate(conn, seed, nxt)
+                progressed = True
         graph.tick(conn)
+        _check(conn, seed)
 
-    # no deadlock inside the queue: whatever is still queued waits, directly or through other
-    # queued tasks, on a task outside the queue (pending, running, dead)
+    # whatever is still queued waits, directly or through other queued tasks, on a task
+    # outside the queue (pending on a dead dependency, or dead itself): never a queue deadlock
     final = graph.edges(conn, "p")
 
     def outside(tid: str, path: tuple[str, ...] = ()) -> bool:
-        assert tid not in path, (seed, path)  # a cycle among queued tasks
+        assert tid not in path, (seed, path)
         targets = {e.to_id for e in final
                    if e.from_id == tid and e.level == "task" and not e.satisfied}
         assert targets, (seed, tid)
-        return any(_state(conn, t) != "in_queue" or outside(t, (*path, tid))
-                   for t in targets)
+        return any(_state(conn, "tasks", "task_id", t) != "in_queue"
+                   or outside(t, (*path, tid)) for t in targets)
 
-    for tid in tasks:
-        if _state(conn, tid) == "in_queue":
-            assert outside(tid), (seed, tid)
-            assert all(_state(conn, t) != "integrated" for t in
-                       {e.to_id for e in final if e.from_id == tid and e.level == "task"
-                        and not e.satisfied}), seed
+    for tid in _tasks(conn, "in_queue"):
+        assert outside(tid), (seed, tid)

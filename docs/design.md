@@ -183,7 +183,9 @@ which runs nothing. One sent back re-enters live even over the cap; the cap gove
 | `integrated`, `failed`, `cancelled` | Terminal |
 
 A failed declared dependency fails its dependents and tells the lead, who may create replacements.
-Only observed edges to dead targets are dropped.
+Only observed edges to dead targets are dropped. Between orders, a dead declared dependency cancels a
+`held` dependent; a running one is `paused` and asked (owner `client`) to continue without it
+(`resume`: the edge is dropped, `target_dead`) or `cancel`.
 
 **Question:** `open` (deadline now + 5 min) to `claimed` (lease: deadline = claim + 5 min) or
 `answered`; `open` or `claimed` past its deadline becomes `open` at the owner's parent
@@ -469,11 +471,15 @@ Owner chain: worker or integrator, lead, `client` (states in 2.4). A former owne
 
 Nodes: orders and tasks. Edges are `depends_on`, `declared` or `observed`, project-wide.
 - **Declared** between tasks: blocks spawn; between orders: blocks the later cluster's PR to `main`
-  until the earlier merges. A cycle is refused. A failed target fails the dependent (2.4).
+  until the earlier merges. A cycle is refused. A failed target fails a dependent task; a dependent
+  order is cancelled if `held`, else paused with a question to the client (2.4).
 - **Observed:** at each Stop, `touched_paths` plus `git diff --name-only <base>` and `git status
-  --porcelain`. Two open tasks in the project sharing a path get an edge, later-created to earlier;
-  it blocks the later merge (across clusters, the later PR to `main`). `ignore_paths` default:
-  lockfiles, `*.log`, `CHANGELOG*`. An edge to a `failed` or `cancelled` target is dropped.
+  --porcelain`. Two open tasks in the project sharing a path get an edge, later-created to earlier
+  (across clusters, later cluster to earlier), except that the one already delivered (PR queued or
+  integrated; across clusters, at its PR to `main`) goes first; it blocks the later merge (across
+  clusters, the later PR to `main`). `ignore_paths` default: lockfiles, `*.log`, `CHANGELOG*`. A
+  task past 500 paths overlaps every live task. An edge to a `failed` or `cancelled` target is
+  dropped.
 
 ### 3.10 Merge queue
 
