@@ -1,0 +1,136 @@
+"""Cleanup of a finished cluster (design 2.4, "Cleanup")
+
+`merged` and `cancelled`: stop and remove sessions, close open PRs, delete task and cluster
+branches (remote and local), worktrees, the clone and trust entries; emit `cleaned`. `failed`
+keeps branches and clone until `purge`, which then removes the same things.
+
+Each part checks what is still there, so a re-run after a crash finishes the job; `cleaned`
+lists what this run removed and is emitted once more only if a re-run removed something.
+Order: sessions, PRs, remote branches (these need the clone), worktrees, local branches, trust,
+then the cluster directory, renamed aside before it is deleted so a half-deleted clone is never
+mistaken for a whole one.
+
+Sessions belong to step 8: `stop_sessions(order_id)` is its seam and returns the session ids it
+stopped and removed.
+"""
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from . import db, events, gitcmd, layout, prepush, trust
+from .errors import VerbError
+from .orders import order_row
+
+StopSessions = Callable[[str], list[str]]
+
+FULL = frozenset({"merged", "cancelled"})
+
+
+class GhError(RuntimeError):
+    pass
+
+
+def _gh(*args: str) -> str:
+    p = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise GhError(f"gh {' '.join(args[:3])} exited {p.returncode}: {p.stderr.strip()[:300]}")
+    return p.stdout
+
+
+def _close_prs(repo: str, cluster_id: str) -> list[int]:
+    """Close every open PR into or out of the cluster branch, or from a task branch"""
+    branch, work = f"cluster/{cluster_id}", f"work/{cluster_id}/"
+    listed = json.loads(_gh("pr", "list", "--repo", repo, "--state", "open", "--limit", "1000",
+                            "--json", "number,baseRefName,headRefName") or "[]")
+    mine = sorted(p["number"] for p in listed
+                  if branch in (p["baseRefName"], p["headRefName"])
+                  or p["headRefName"].startswith(work))
+    for number in mine:
+        _gh("pr", "close", str(number), "--repo", repo)
+    return mine
+
+
+def _remote_branches(clone: Path, cluster_id: str) -> list[str]:
+    out = gitcmd.out("ls-remote", "--heads", "origin", f"refs/heads/cluster/{cluster_id}",
+                     f"refs/heads/work/{cluster_id}/*", cwd=clone)
+    return sorted(line.split("\t", 1)[1] for line in out.splitlines() if "\t" in line)
+
+
+def _local_branches(clone: Path, cluster_id: str) -> list[str]:
+    out = gitcmd.out("for-each-ref", "--format=%(refname)", f"refs/heads/work/{cluster_id}/",
+                     f"refs/heads/cluster/{cluster_id}", cwd=clone)
+    return sorted(out.splitlines())
+
+
+def _worktrees(clone: Path, cluster_id: str, home: Path | None) -> list[str]:
+    root = layout.worktrees_dir(cluster_id, home)
+    removed = []
+    listing = gitcmd.out("worktree", "list", "--porcelain", cwd=clone)
+    for line in listing.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = Path(line[len("worktree "):]).resolve()
+        if path.parent == root:
+            gitcmd.run("worktree", "remove", "--force", str(path), cwd=clone)
+            removed.append(path.name)
+    gitcmd.run("worktree", "prune", cwd=clone)
+    return removed
+
+
+def _remove_dir(cluster_id: str, home: Path | None) -> bool:
+    target = layout.cluster_dir(cluster_id, home)
+    trash = target.with_name(f".trash-{cluster_id}")
+    if target.exists():
+        if trash.exists():
+            shutil.rmtree(trash)
+        os.replace(target, trash)
+    if trash.exists():
+        shutil.rmtree(trash)
+        return True
+    return False
+
+
+def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
+            stop_sessions: StopSessions | None = None, config: Path | None = None,
+            home: Path | None = None) -> dict[str, Any]:
+    """Remove what the finished cluster left; `purge` for a `failed` one. Returns `removed`."""
+    order = order_row(conn, order_id)
+    state, cluster_id = order["state"], order["cluster_id"]
+    if state == "failed" and not purge:
+        return {"ok": True, "order_id": order_id, "kept": True, "removed": {}}
+    if state not in FULL and state != "failed":
+        raise VerbError("state_changed", state=state)
+    layout.check_cluster_id(cluster_id)
+    clone = layout.clone_dir(cluster_id, home)
+    has_clone = (clone / ".git").is_dir()
+    removed: dict[str, Any] = {"sessions": [], "prs": [], "branches": [], "worktrees": [],
+                               "trust": [], "clone": False}
+    if stop_sessions is not None:
+        removed["sessions"] = stop_sessions(order_id)
+    if has_clone:  # no clone: never set up, or a previous run got past every remote step
+        removed["prs"] = _close_prs(order["repo"], cluster_id)
+        remote = _remote_branches(clone, cluster_id)
+        if remote:
+            prepush.supervisor_push(clone, "-q", "origin", "--delete", *remote, home=home)
+        removed["branches"] += [f"origin:{r.removeprefix('refs/heads/')}" for r in remote]
+        removed["worktrees"] = _worktrees(clone, cluster_id, home)
+        gitcmd.run("checkout", "-q", "--detach", cwd=clone, check=False)
+        local = _local_branches(clone, cluster_id)
+        for ref in local:
+            gitcmd.run("branch", "-q", "-D", ref.removeprefix("refs/heads/"), cwd=clone)
+        removed["branches"] += [r.removeprefix("refs/heads/") for r in local]
+    removed["trust"] = trust.untrust(conn, order_id, config=config, home=home)
+    removed["clone"] = _remove_dir(cluster_id, home)
+    anything = any(removed.values())
+    with db.write(conn):
+        seen = conn.execute("SELECT 1 FROM events WHERE type = 'cleaned' AND order_id = ?",
+                            (order_id,)).fetchone()
+        if anything or seen is None:
+            events.append_for_order(conn, "cleaned", order_id, removed=removed)
+    return {"ok": True, "order_id": order_id, "removed": removed}

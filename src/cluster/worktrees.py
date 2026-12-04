@@ -1,0 +1,100 @@
+"""Task worktrees (design 3.3, "Worktree base")
+
+Per task, after a fetch: `git -C clone worktree add -b work/<id>/<task_id> wt/<task_id>
+origin/cluster/<id>`. The worker starts there without `claude --worktree`, which would branch
+from `origin/<default-branch>` and miss integrated work. Worktrees are the clone's siblings and
+share its config, so the pinned `core.hooksPath` holds in them too.
+
+The lead has no worktree of its own: its cwd is the clone, HEAD detached at
+`origin/cluster/<id>` (`clones.refresh_lead_checkout`).
+"""
+
+import shutil
+import sqlite3
+from pathlib import Path
+
+from . import clones, gitcmd, layout, machines, prepush, trust
+from .errors import VerbError
+from .orders import order_row
+
+
+def _registered(clone: Path) -> dict[str, str | None]:
+    """Worktree path (real) -> its branch ref, from `git worktree list --porcelain`"""
+    out: dict[str, str | None] = {}
+    path: str | None = None
+    for line in gitcmd.out("worktree", "list", "--porcelain", cwd=clone).splitlines():
+        if line.startswith("worktree "):
+            path = str(Path(line[len("worktree "):]).resolve())
+            out[path] = None
+        elif line.startswith("branch ") and path is not None:
+            out[path] = line[len("branch "):]
+    return out
+
+
+def _has_branch(clone: Path, branch: str) -> bool:
+    return gitcmd.run("rev-parse", "-q", "--verify", f"refs/heads/{branch}", cwd=clone,
+                      check=False).returncode == 0
+
+
+def _context(conn: sqlite3.Connection, order_id: str,
+             home: Path | None) -> tuple[str, str, Path]:
+    order = order_row(conn, order_id)
+    if order["state"] in machines.CLUSTER.terminal:
+        raise VerbError("state_changed", state=order["state"])
+    cluster_id = order["cluster_id"]
+    clone = layout.clone_dir(cluster_id, home)
+    if not (clone / ".git").is_dir():
+        raise VerbError("no_clone", order_id=order_id)
+    return cluster_id, clones.recorded_default_branch(cluster_id, home), clone
+
+
+def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
+                      config: Path | None = None, home: Path | None = None) -> Path:
+    """Create (or find) the task's worktree on `work/<id>/<task_id>` from
+    `origin/cluster/<id>`, trust it, and return its path. Idempotent."""
+    cluster_id, default_branch, clone = _context(conn, order_id, home)
+    branch = layout.task_branch(cluster_id, task_id, default_branch)
+    path = layout.task_worktree(cluster_id, task_id, home)
+    prepush.ensure_hooks(home)
+    gitcmd.run("worktree", "prune", cwd=clone)
+    registered = _registered(clone)
+    key = str(path.resolve())
+    if key in registered:
+        if registered[key] != f"refs/heads/{branch}":
+            raise VerbError("worktree_mismatch", path=key, branch=registered[key])
+    else:
+        if path.exists():  # left by a crash before git registered it
+            shutil.rmtree(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if _has_branch(clone, branch):
+            gitcmd.run("worktree", "add", "-q", str(path), branch, cwd=clone)
+        else:
+            gitcmd.run("fetch", "-q", "--prune", "origin", cwd=clone)
+            gitcmd.run("worktree", "add", "-q", "-b", branch, str(path),
+                       f"origin/cluster/{cluster_id}", cwd=clone)
+    trust.trust_dirs(conn, order_id, [path], config=config, home=home)
+    return path
+
+
+def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
+                         config: Path | None = None, home: Path | None = None) -> bool:
+    """Remove the task's worktree, its local branch and its trust entry; True if anything
+    was there. The remote branch is the merge queue's or cleanup's."""
+    order = order_row(conn, order_id)
+    cluster_id = order["cluster_id"]
+    clone = layout.clone_dir(cluster_id, home)
+    path = layout.task_worktree(cluster_id, task_id, home)
+    removed = bool(trust.untrust(conn, order_id, [path], config=config, home=home))
+    if (clone / ".git").is_dir():
+        if str(path.resolve()) in _registered(clone):
+            gitcmd.run("worktree", "remove", "--force", str(path), cwd=clone)
+            removed = True
+        branch = f"work/{cluster_id}/{task_id}"
+        if _has_branch(clone, branch):
+            gitcmd.run("branch", "-q", "-D", branch, cwd=clone)
+            removed = True
+        gitcmd.run("worktree", "prune", cwd=clone)
+    if path.exists():
+        shutil.rmtree(path)
+        removed = True
+    return removed
