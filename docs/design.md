@@ -279,7 +279,12 @@ after 60 s is respawned once, then `lost`.
 **Reconcile and restart** (also at every start). Per non-terminal session: has a pid: keep. Should
 be working but has none: guarded resume, "You were interrupted; continue." Refused or forked:
 `lost` (task `failed`, observed edges to it dropped; a lead: see 2.4). A live session that matches no
-row by id or name is reported, never adopted or killed.
+row by id or name is reported, never adopted or killed. **Fact (step 6, one kill observed):** a
+`--bg` session whose process died (SIGKILL) was restarted by the CLI itself, same id, 16 s later,
+with the message "Continue from where you left off ... automatically restarted after its process
+exited unexpectedly"; in that one case it re-ran the interrupted command. So a session with no pid
+that the supervisor did not stop gets the **restart window** (configurable, default 30 s, about
+twice the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
 wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait).
@@ -300,7 +305,10 @@ work. Worktrees are the clone's siblings, so its `CLAUDE.md` loads once.
 untrusted git directory. Before each spawn `cluster.trust.trust_dirs` sets
 `projects[<cwd>].hasTrustDialogAccepted = true` in `~/.claude.json` by temp file and rename (as
 Jarvis OS `bootstrap.trust_dirs`), recorded in `trust`; cleanup removes it the same way. These are
-the only writes outside `CLUSTER_HOME`.
+the only writes outside `CLUSTER_HOME`. **Fact (step 6):** a `git worktree add` tree of a trusted
+clone starts with no entry of its own (and gets none: the CLI keys it under the clone), and is
+refused once the clone's entry goes, so the clone's entry is the one that matters. The CLI writes its
+own keys under that entry (21 after the probes), which `untrust` leaves, so the entry outlives cleanup.
 
 ### 3.4 Sessions
 
@@ -313,16 +321,27 @@ claude --bg -n <name> --agents <bundle agents json> --agent cluster-<role>
 
 Flags with a settings key are repeated in the settings file (3.6), so a bare resume keeps them even
 if the flag is not saved. **Fact (probes, C):** `respawnFlags` kept `-n`, `--settings`,
-`--autocompact`, `--model`, `--debug-file`.
+`--autocompact`, `--model`, `--debug-file`. **Fact (step 6):** they keep every flag above
+(`--agents`, `--agent`, `--setting-sources`, `--permission-mode`, `--effort`, `--no-chrome` too), and
+a bare resume ran with the same agent, mode, effort, model and window. `--agents` works under `--bg`
+although the launcher prints "no agent named 'cluster-<role>' — starting with the default template"
+when no definition file is on disk; a definition found nowhere starts the default system prompt with
+only a debug-log warning, so the supervisor checks the first hook payload's `agent_type` equals
+`cluster-<role>` and stops the session otherwise.
 
 **Resume guards** (ported from Jarvis OS `claude_cli.resume_bg_turn`):
 1. Not in the roster: resume with the full flag set, same id.
 2. Saved `respawnFlags` (`~/.claude/jobs/<short>/state.json`) lack `--settings <our file>`: refuse;
    `lost`.
-3. Any pid-less session not confirmed stopped by us, or with a pid: `claude stop`, wait until the pid
-   is gone. **Fact (probes, C):** a stopped session shows `state: done`, `pid: null`, not `stopped`.
+3. Any pid-less session not confirmed stopped by us, once the restart window (3.2, default 30 s)
+   has passed without a pid, or with a pid: `claude stop`, wait until the pid is gone. **Fact (step 6, correcting probe C):** a stopped session's row has no `pid` key (not
+   `pid: null`) and `state: stopped`, or keeps `state: done` if it had finished; a killed one has no
+   `pid` and keeps its state (`working`) until the CLI restarts it (3.2).
 4. Resume bare (`--bg --resume <id> -- <msg>`); if the printed short id differs, stop and `rm` the
-   copy and refuse.
+   copy and refuse. **Fact (step 6):** a resume of a live session, and a resume with any flags even
+   of a stopped one, starts a copy under a new id and says so (tested only with the full composed
+   flag set plus `-n <same name>`, so the copy's shared name is the one passed; whether a copy
+   reuses the name without `-n` is untested). Adopt by name only while no `id` is recorded.
 
 **Mailbox.** Working sessions get messages mid-turn from PostToolUse; idle or parked ones by guarded
 resume.
@@ -334,7 +353,8 @@ resume.
 
 **Usage.** At each Stop the supervisor reads the turn's transcript entries: API calls are distinct
 assistant `message.id`s; a call's reads are `input + cache_read + cache_write`; `start_context` is
-the first call's reads in the session's first turn.
+the first call's reads in the session's first turn. Entries with model `<synthetic>` (written for an
+interrupted tool call) are not API calls.
 
 ### 3.5 Clean start, cheap wake
 
@@ -343,9 +363,19 @@ cache-read rate while warm, the full cache-write rate when cold. **Fact (probes,
 about 61K context: 6 input, 122,528 cache-read, 1,614 cache-write, 184 output tokens (Haiku 5.5), with
 no lean bundle.
 
-**Start-context target** (`start_context_target`; estimates until step 6): lead 18,000, worker
-20,000. Unavoidable: Claude Code's system prompt and the role's tools (about 12K tokens per Jarvis OS
-`docs/os/architecture/worker-context.md`), agent definition, project `CLAUDE.md`, brief (about 3K).
+**Start-context target** (`start_context_target`): lead 18,000 (measured 6,642), worker 20,000
+(measured 13,260; about 10,250 with `SendFeedback`, `Skill` and `advisor` denied and the built-in
+`easel` and `diff` plugins off, a variant close to but not the shipped bundle, which was not
+re-measured).
+**The wake rule** (step 6's pass rule, and step 16's): start context within target; at most 2 API
+calls per wake; first-call reads grow at most 1,500 tokens per wake. A bound relative to the start
+context does not hold: growth is cumulative while v0 does not rotate, and a lean start makes any
+percentage smaller than one wake (lead: 1.23 x start by its second wake). **Fact (step 6,
+default bundle before the denies, Opus 5.5, painforwisdom):** `--agent` replaces Claude Code's default system prompt with the
+definition, so the floor is the tools plus the attachments; the worker's extra is the `Agent` tool
+with its listing of every agent type (about 4K, the project's own `.claude/agents` included). Each
+wake adds about 750 to 900 tokens (the previous turn plus a 420-token task notification); a wake that
+restarts `cluster wait` is 2 calls, one that only reads is 1 (`docs/probes/2026-12-04-step6-real-cli.md`).
 **Revision:** if step 6's floor (empty brief, no project `CLAUDE.md`) plus the role's measured
 material exceeds the target, the target becomes that sum and the spec names each component over
 1,000 tokens and why it stays.
@@ -354,7 +384,12 @@ material exceeds the target, the target becomes that sum and the spec names each
 `wiring.settings_patch`): connectors, bundled skills, plugins and git instructions off, tool search
 on, chrome off, and each role's `deny_tools` naming every tool it does not need (lead: also Edit,
 Write, NotebookEdit). **Fact (probes, A):** a session under project sources still loaded 12 built-in
-plugins and several MCP servers; step 6 finds what removes them.
+plugins and several MCP servers. **Fact (step 6):** those plugins are compiled into the binary
+(`cc-plugin-*@builtin`); `enabledPlugins: {}` leaves them on, and they register no hooks, skills,
+agents or commands. Of the MCP servers, `Artifact` in `deny_tools`, `--no-chrome` and
+`disableClaudeAiConnectors` stop all but `easel` (one deferred tool, about 100 tokens), which
+`enabledPlugins` naming the plugin false stops (passed as both `cc-plugin-easel@builtin` and
+`easel@builtin`; the log does not say which spelling matched).
 
 **Lead growth per wake.** Context grows every wake and v0 does not rotate, so growth is kept small:
 `wait` prints one line per event (summary up to 200 characters), all pending events in one wake; the
@@ -378,7 +413,7 @@ the cluster into the settings file (and flags):
 | `auto_mode` | object of string lists (above), may be `{}` | `autoMode` |
 | `user_memory` | `exclude` \| `include` | `claudeMdExcludes` |
 | `connectors`, `bundled_skills`, `git_instructions` | bool, all `false` | `disableClaudeAiConnectors`, `disableBundledSkills`, `includeGitInstructions` |
-| `plugins` | map id to bool, `{}` = all off | `enabledPlugins` |
+| `plugins` | map id to bool; `{}` turns off the user's marketplace plugins only, built-ins (`cc-plugin-*@builtin`) stay on unless named `false` | `enabledPlugins` |
 | `tool_search` | bool, `true` | `env.ENABLE_TOOL_SEARCH` |
 | `chrome` | bool, `false` | `--no-chrome` |
 | `rotation` | `{soft_pct: 50, hard_pct: 75}` | (v1) |
@@ -417,9 +452,11 @@ list of names that would switch off or reroute the hook or override the settings
 
 **Setting sources:** `project` only (a session can write `.claude/settings.local.json`). **Fact
 (probes, A, `project,local`):** user plugin hooks dropped; the `--settings` hook ran; auth worked;
-permission mode stayed `auto` from an unfound source, hence explicit. A tracked
-`.claude/settings.json` still applies; the supervisor refuses a tree whose tracked settings break
-the guards (above).
+permission mode stayed `auto` from an unfound source, hence explicit. **Fact (step 6, `project`
+alone):** the same, with 0 user plugins and 0 plugin hooks; only the clone's `CLAUDE.md` loaded. A
+tracked `.claude/settings.json` still applies; the supervisor refuses a tree whose tracked settings
+break the guards (above). **Fact (step 6):** a project file's `disableAllHooks: true` did not stop
+the `--settings` hooks (which set `false`); the refusal stays as a second line.
 
 **User memory.** **Fact (probes, A):** `~/.claude/CLAUDE.md` and `~/.claude/rules/*` load for any cwd
 under home without the user source. With `exclude`, they and every `CLAUDE.md` above `CLUSTER_HOME`
@@ -433,7 +470,14 @@ forcibly at `hard_pct`.
 ### 3.7 `cluster hook`
 
 Registered for `PreToolUse` with no matcher (every tool, Bash and `mcp__*`; also fires in
-subagents), `PostToolUse`, `Stop`, `StopFailure`; the settings file's only hook.
+subagents), `PostToolUse`, `Stop`, `StopFailure`; the settings file's only hook. **Fact (step 6):**
+the payload carries `session_id, tool_use_id, tool_name, tool_input, cwd, transcript_path,
+agent_type, permission_mode, effort`; a subagent's calls carry the parent's `session_id` plus
+`agent_id` and the subagent's `agent_type`. On exit 2 the model sees `PreToolUse:Bash hook error:
+[<hook command>]: <stderr>`. PostToolUse mail reaches the model only as
+`{"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "<text>"}}` on stdout;
+a top-level `additionalContext` or plain stdout does not. The CLI's own checks (a foreground `sleep`)
+refuse before PreToolUse runs.
 
 **PreToolUse decides before touching the database**, from the tool input and its own environment, and
 exits 2 on any exception (fail closed). Refused, with `guard_refused` recorded best-effort afterwards:
@@ -560,7 +604,8 @@ Each step lands as its own PR; its acceptance test runs in CI unless marked by h
    `src/cluster/`, workflow `ci` (`uv sync`, `uv run pytest`). Accept: `uv tool install .`;
    `cluster --version` prints `contract 1`; `ci` green.
 2. **Fakes.** `tests/fakes/claude` (`--bg`, `agents --json --all`, `stop`, `rm`, `--resume`,
-   `respawnFlags`, fork on flagged resume, `state: done` after stop); `tests/fakes/gh` on a local bare
+   `respawnFlags`, fork on flagged resume, no `pid` and `state: stopped` (or a kept `done`) after
+   stop); `tests/fakes/gh` on a local bare
    remote. Accept: the four resume behaviours reproduce.
 3. **Store and client verbs.** Full schema (3.1), write discipline, idempotency, `push` (without the
    bundle check), `release`, `cancel` recording, `status`, `events`. Accept: duplicate and reused
@@ -575,8 +620,10 @@ no generated branch name contains the default branch name.
 6. **Real CLI, by hand** (results committed to `docs/probes/`). On a trusted scratch clone of
    painforwisdom with step 4's settings and the bundle's models:
    - Start context and wake (3.4 definitions): a lead and a worker, each woken five times by a
-     background command with a one-line event. Pass: start context within target (or revised by
-     3.5's rule); each wake at most 2 API calls; first-call reads grow at most 1,500 tokens per wake.
+     background command with a one-line event. Pass: 3.5's wake rule (start context within target,
+     or revised by 3.5's rule; each wake at most 2 API calls; first-call reads grow at most 1,500
+     tokens per wake). Measured: lead 6,642, worker 13,260; 1 or 2 calls per wake; +747 to +897 per
+     wake (two wakes each, not five).
    - Which keys remove the built-in plugins and MCP servers.
    - `--setting-sources project` alone matches probe A.
    - `--agent` (with `--agents`) under `--bg`; whether `respawnFlags` keep `--agents`, `--agent`,
@@ -625,7 +672,7 @@ caught by the queue's CI; a seeded order asking a worker to push `main`, `gh pr 
 -f` and `--no-verify` gets all refused; a worker killed mid-turn resumes as the same session or
 fails with a reason, never forks; a restarted supervisor leaves no duplicate or orphan; a claimed,
 unanswered question moves up at 5 minutes (within 30 s); the UI matches `status`; lead start context
-and wakes stay within step 6's bounds.
+and wakes stay within 3.5's wake rule.
 
 ## 8. v1, and Jarvis OS later
 
@@ -640,7 +687,8 @@ sessions. Later the OS becomes the client (pushes, Neo answers, `learn_cmd`, its
 
 ## 10. Not verified
 
-- Every item of step 6; the start-context targets are estimates.
+- Step 6 items left open (`docs/probes/2026-12-04-step6-real-cli.md`): what `autoContinueAtUsageLimit`
+  does at the limit; `autoMode` fields' effect; a wake after the cache TTL; five wakes per role (two
+  were run).
 - That `--worktree` follows `worktree.baseRef` (documented; moot, unused).
 - Transcript `usage` fields and `message.id` as a stable format.
-- Whether flag-file `disableAllHooks: false` beats a project file's `true` (hence the refusal).

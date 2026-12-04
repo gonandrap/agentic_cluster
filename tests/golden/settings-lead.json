@@ -26,7 +26,10 @@
   "disableBundledSkills": true,
   "disableClaudeAiConnectors": true,
   "effortLevel": "high",
-  "enabledPlugins": {},
+  "enabledPlugins": {
+    "cc-plugin-easel@builtin": false,
+    "easel@builtin": false
+  },
   "env": {
     "CLUSTER_BRANCH": "cluster/k-0000000a",
     "CLUSTER_HOME": "/home/u/.cluster",

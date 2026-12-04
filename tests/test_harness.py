@@ -353,6 +353,11 @@ def test_compose_invariants(role):
     assert out.env == {k: v for k, v in s["env"].items() if k.startswith("CLUSTER_")}
     if role in ("lead", "reviewer"):
         assert {"Edit", "Write", "NotebookEdit"} <= set(s["permissions"]["deny"])
+    # step 6: the built-in easel plugin's MCP server is the only one the other keys leave on
+    assert s["enabledPlugins"]["cc-plugin-easel@builtin"] is False
+    if role != "lead":
+        # step 6: SendFeedback (~1.9K tokens) and Skill with the project's skill listing (~1.1K)
+        assert {"SendFeedback", "Skill"} <= set(s["permissions"]["deny"])
 
 
 def test_user_memory_include_writes_no_excludes(tmp_path):
