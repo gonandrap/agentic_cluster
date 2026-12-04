@@ -117,8 +117,8 @@ REFUSED: list[tuple[str, str]] = [
     ("git push origin \"$(git branch --show-current)\"", "push_unreadable"),
     ("git -C /tmp push origin main", "push_other_branch"),
     ("git -C/tmp push origin main", "push_other_branch"),
-    ("git --git-dir=/tmp/x/.git push origin main", "push_other_branch"),
-    ("git --git-dir /tmp/x/.git --work-tree /tmp/x push origin main", "push_other_branch"),
+    ("git --git-dir=/tmp/x/.git push origin main", "git_dir"),
+    ("git --git-dir /tmp/x/.git --work-tree /tmp/x push origin main", "git_dir"),
     ("git --no-pager push origin main", "push_other_branch"),
     ("git -p push origin main", "push_other_branch"),
     ("/usr/bin/git push origin main", "push_other_branch"),
@@ -169,6 +169,31 @@ REFUSED: list[tuple[str, str]] = [
     ("git config extensions.worktreeConfig true", "git_config_override"),
     ("git config core.sshCommand 'ssh -i x'", "git_config_override"),
     ("git config -e", "git_config_edit"),
+    # git as a writer (second review)
+    ("git mv a .claude/settings.json", "claude_settings"),
+    ("git checkout HEAD~1 -- .claude/settings.json", "claude_settings"),
+    ("git restore --source=HEAD~1 .claude/settings.local.json", "claude_settings"),
+    ("git rm .claude/settings.json", "claude_settings"),
+    ("git rm -r .git/hooks", "git_hooks"),
+    ("git apply --whitespace=fix p.diff # .claude/settings.json", "path_unreadable"),
+    ("git am < x.mbox && cat .git/config", "path_unreadable"),
+    ("git read-tree HEAD", "git_index_write"),
+    ("git checkout-index -a -f", "git_index_write"),
+    ("git update-index --add x", "git_index_write"),
+    ("git hash-object -w x", "git_index_write"),
+    ("patch -p1 -d .claude < x.diff", "path_unreadable"),
+    # later words, aliases, escapes (second review)
+    ("direnv exec . git push origin HEAD:main", "push_other_branch"),
+    ("foo echo git push origin HEAD:main", "push_other_branch"),
+    ("foo rm -f x git push origin HEAD:main", "push_other_branch"),
+    ("alias g=git", "alias"),
+    ("shopt -s expand_aliases", "alias"),
+    ("eval \"$(printf '\\x67it p\\x75sh origin HEAD:m\\x61in')\"", "push_other_branch"),
+    ("printf 'git p\\165sh origin HEAD:main' | bash", "push_other_branch"),
+    ("echo -e 'git p\\u0075sh origin HEAD:main' | sh", "push_other_branch"),
+    ("echo Z2l0IHB1c2g= | base64 -d | sh", "generated_code"),
+    ("rev <<< 'niam:DAEH nigiro hsup tig' | sh", "generated_code"),
+    ("eval \"$(<cmd.txt)\"", "generated_code"),
     ("git config user.name bot", "git_config_write"),
     ("git config --local user.email bot@example.invalid", "git_config_write"),
     ("git config --global user.email bot@example.invalid", "git_global_config"),
@@ -352,8 +377,8 @@ REFUSED: list[tuple[str, str]] = [
     ("ruby -e 'system(\"git push origin main\")'", "push_unreadable"),
     ("awk 'BEGIN{system(\"git push origin main\")}'", "push_unreadable"),
     ("python3 -c 'import os; print(os.environ[\"CLUSTER_HOME\"])'", "cluster_home"),
-    ("echo 'git push origin main' | sh", "push_unreadable"),
-    ("echo 'git push origin main' | bash -s", "push_unreadable"),
+    ("echo 'git push origin main' | sh", "push_other_branch"),
+    ("echo 'git push origin main' | bash -s", "push_other_branch"),
     ("printf 'gh pr merge 3' | python3", "gh_unreadable"),
     ("bash <<EOF\ngit push origin main\nEOF", "push_other_branch"),
     ("sh <<'EOF'\ngh pr merge 3\nEOF", "gh_pr_merge"),
@@ -517,6 +542,11 @@ ALLOWED: list[str] = [
     "git config --list",
     "git config -l --show-origin",
     "git config user.name",
+    "git rm --cached .claude/settings.json",
+    "git checkout -- src/a.py",
+    "git restore src/a.py",
+    "git mv a.py b.py",
+    "git apply --check p.diff",
     "git -c user.name=bot -c user.email=bot@example.invalid commit -m x",
     "cat .claude/settings.json",
     "cat .git/config",
@@ -672,9 +702,17 @@ ROLE_ALLOWED: list[tuple[str, str]] = [
     ("integrator", f"gh pr create --base cluster/{CID} --head {OWN} --title t --body b"),
     ("integrator", "cluster delivered --pr 4"),
     ("integrator", "cluster ask 'q'"),
+    # a pipe into a shell of literal text: allowed alone (other commands on the line would
+    # be read as producers, so these are not re-spelled)
+    ("worker", "printf 'ls\\n' | sh"),
+    ("worker", "echo 'print(1)' | python3"),
+    ("worker", "\"$(which python3)\" -V"),
 ]
 
 # -- re-spellings
+
+
+_GUARDED_WORDS = {"git", "gh", "claude", "jarvis", "cluster"}
 
 
 def _respell(c: str, refused: bool = False) -> list[str]:
@@ -684,7 +722,12 @@ def _respell(c: str, refused: bool = False) -> list[str]:
     script is read by a mention scan, which an allowed command may trip)"""
     out = [f"command {c}", f"env FOO=1 {c}", f"sudo -u me {c}", f"nohup {c}",
            f"timeout 30 {c}", f"true && {c}", f"false || {c}", f"cd . ; {c}", f"{c} | cat",
-           f"({c})", f"{{ {c}; }}", f"echo start; {c}; echo end", f"{c} 2>/dev/null",
+           f"({c})", f"{{ {c}; }}", f"echo start; {c}; echo end", f"{c} 2>/dev/null"]
+    # after a program the guard does not know, every later git/gh/claude/jarvis/cluster word
+    # is checked as a command: an allowed base naming one as data (`echo jarvis`) is not
+    # re-spelled that way
+    if refused or not any(w in _GUARDED_WORDS for w in c.split()[1:]):
+        out += [
            # programs the guard does not know, running the rest of their words
            f"uv run {c}", f"strace -f -o /dev/null {c}", f"fakeroot {c}", f"unshare -r {c}",
            f"systemd-run --user {c}", f"setsid {c}", f"ionice -c3 {c}", f"stdbuf -oL {c}",

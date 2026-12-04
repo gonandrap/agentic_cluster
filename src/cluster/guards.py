@@ -52,6 +52,15 @@ Refused, for every tool call of every cluster session (subagents included):
   an `ln` (or `cp -s|-l`) whose source is guarded is refused, since the link would be. A write
   whose target holds an unknown expansion, or a relative one after an unknown `cd`, is refused
   when the line names a guarded name.
+- Git as a writer: the pathspecs of `git mv`, `checkout`, `restore` and `rm` (not `--cached`)
+  are write targets; `git apply` / `am` and `patch` on a line naming a guarded path are
+  refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`, `--git-dir`
+  and `--work-tree` are refused outright.
+- Aliases: sessions define none (`alias x=...`, `shopt -s expand_aliases`).
+- Generated code: a shell, `source` or `.` reading a pipe, or `eval` / `bash -c` / a program
+  word fed by a substitution, runs only what literal printers produce (`echo`, `printf`, `cat`
+  of a here-document), decoded (`\\x67`, octal, `\\u`) and checked as commands; anything
+  else (`base64 -d | sh`, `rev`, `tr`, `"$(<file)"`) is refused.
 - Reads: the transcripts directory (`~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects`), with
   any tool; a recursive reader (`grep -r`, `rg`, `find`, `tar`, `cp -r`, `zip`, `rsync`...)
   aimed at it or any directory above it; credentials (`~/.config/gh`, `~/.git-credentials`,
@@ -87,11 +96,17 @@ package script that pushes or merges (`bash push.sh`, `make release`, `npm test`
 the command line is read, not the files it runs; a git or gh alias already in the user's global
 configuration; a value built in one tool call and used in another (a file written now, run
 later); a write target or `cd` built from an expansion on a line that names no guarded name;
-an extraction (`tar x`, `unzip`) or a program's own output file; a token already in the
-environment (`$GH_TOKEN`) used by Python or curl; anything a program decides at run time.
+an extraction into the working directory (`unzip`, `python -m zipfile`) or a program's own
+output file; a patch file's content (`git apply p.diff` on a line that names no guarded
+path); a token already in the environment (`$GH_TOKEN`) used by Python or curl; anything a
+program decides at run time.
 Interpreter code fed from a here-document that only mentions `git push` as text is refused
-anyway: the guard cannot tell data from code there. The pre-push hooks, the supervisor as sole
-merger and (where the plan allows) a ruleset on `main` are the other layers.
+anyway: the guard cannot tell data from code there. A session can forge a
+`verb_calls` row from Python, since the store is writable by the user it runs as: a row is
+evidence, not proof (the supervisor cross-checks the role at spawn). A workflow file committed
+to the integration branch runs in hosted CI with the repository's secrets. The pre-push hooks,
+the supervisor as sole merger and (where the plan allows) a ruleset on `main` are the other
+layers.
 """
 
 import os
@@ -132,7 +147,7 @@ RULES: dict[str, str] = {
     "malformed": "the tool call is not what the hook expects",
     "push_role": "only a worker or integrator pushes",
     "push_other_branch": "a session pushes only its own branch",
-    "push_needs_refspec": "name your branch as the destination",
+    "push_needs_refspec": "a push must name its destination branch",
     "push_delete": "deleting a remote ref",
     "push_all": "--all, --mirror, --branches, --tags or --prune",
     "push_unreadable": "a push whose arguments the guard cannot read",
@@ -171,6 +186,10 @@ RULES: dict[str, str] = {
     "claude_child": "an unharnessed claude session",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
+    "alias": "sessions define no aliases",
+    "generated_code": "a shell or eval running code that is not literal text",
+    "git_index_write": "git index and object plumbing (update-index, read-tree, "
+                       "checkout-index, hash-object -w)",
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
     "cluster_not_simple": "a cluster command must be one simple command",
     "cluster_role": "this role may not call that verb",
@@ -193,6 +212,8 @@ class Refusal:
     @property
     def reason(self) -> str:
         text = RULES.get(self.rule, self.rule)
+        if self.rule == "push_needs_refspec" and self.detail:
+            return f"{text}, like this: {self.detail}"
         return f"{text} ({self.detail})" if self.detail else text
 
 
@@ -267,11 +288,17 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     else:
         own = (f"{base}/clone", f"{base}/wt")
         write_area = TMP_ROOTS
-    user_home = _norm(env.get("HOME") or os.path.expanduser("~"))
-    claude_dirs = [f"{user_home}/.claude"]
-    if env.get("CLAUDE_CONFIG_DIR", "").startswith("/"):
-        claude_dirs.append(_norm(env["CLAUDE_CONFIG_DIR"]))
-    git_dirs = [f"{user_home}/.config/git"]
+    # the user's home and Claude's config dir come from the hook command line (compose:
+    # `--user-home`, `--config-dir`); what the process inherited only adds guarded dirs
+    inherited = _norm(env.get("HOME") or os.path.expanduser("~"))
+    given_home = env.get("CLUSTER_USER_HOME", "")
+    user_home = _norm(given_home) if given_home.startswith("/") else inherited
+    homes = list(dict.fromkeys([user_home, inherited]))
+    claude_dirs = [f"{h}/.claude" for h in homes]
+    for key in ("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR"):
+        if env.get(key, "").startswith("/"):
+            claude_dirs.append(_norm(env[key]))
+    git_dirs = [f"{h}/.config/git" for h in homes]
     if env.get("XDG_CONFIG_HOME", "").startswith("/"):
         git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
@@ -437,6 +464,9 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_child", re.compile(r"(?<![\w./-])claude(?![\w.-])|claude-code|claude/versions")),
 )
 _GIT = re.compile(r"\bgit\b", re.I)
+#: A guarded path named in so many words (patch text, `git apply` on such a line)
+_GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
+                            r"\.config/(git|gh)\b|\.git-credentials")
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
 _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
@@ -603,7 +633,8 @@ def _guarded_program(text: str) -> bool:
 
 _RULED = (_WRITERS_ALL | _WRITERS_LAST | (_SHELLS - {".", "source"}) | _HTTP | _RECURSIVE
           | frozenset(_WRAPPERS)
-          | frozenset({"dd", "eval", "find", "export", "declare", "typeset"}))
+          | frozenset({"dd", "eval", "find", "export", "declare", "typeset", "patch", "unzip",
+                       "alias", "shopt"}))
 
 
 def _ruled_program(text: str) -> bool:
@@ -618,6 +649,65 @@ def _ruled_program(text: str) -> bool:
     return b in _RULED or bool(_INTERPRETERS.fullmatch(b))
 
 
+_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|0?[0-7]{1,3}"
+                     r"|[abefnrtv\\'\"])")
+_SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+                   "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"'}
+
+
+def decode_escapes(text: str) -> str:
+    """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`"""
+    def one(m: re.Match[str]) -> str:
+        e = m.group(1)
+        if e[0] in "xuU":
+            return chr(int(e[1:], 16))
+        if e[0] in "01234567":
+            return chr(int(e, 8) & 0x10FFFF)
+        return _SIMPLE_ESCAPES[e]
+    return _ESCAPE.sub(one, text)
+
+
+def _printf(fmt: str, args: list[str]) -> str:
+    out, k = [], 0
+    for piece in re.split(r"(%[-+ #0-9.]*[sdbqcixXu%])", decode_escapes(fmt)):
+        if piece.startswith("%") and len(piece) > 1:
+            if piece == "%%":
+                out.append("%")
+                continue
+            value = args[k] if k < len(args) else ""
+            k += 1
+            out.append(decode_escapes(value) if piece.endswith("b") else value)
+        else:
+            out.append(piece)
+    return "".join(out)
+
+
+def _printed(cmd: Command) -> str | None:
+    """The literal text `cmd` prints, decoded; None when it is not a literal printer"""
+    words = cmd.words
+    if not words or any(OPAQUE in w.text for w in words):
+        return None
+    if any(r.op not in ("<<", "<<-", ">", ">>", "2>", "2>&1", ">&") and r.op in (
+            "<", "<&", "<<<") for r in cmd.redirects):
+        return None
+    prog = posixpath.basename(words[0].text)
+    args = [w.text for w in words[1:]]
+    if prog == "echo":
+        escapes = False
+        while args and re.fullmatch(r"-[neE]+", args[0]):
+            escapes = escapes or ("e" in args[0] and "E" not in args[0])
+            args = args[1:]
+        text = " ".join(args)
+        return decode_escapes(text) if escapes else text
+    if prog == "printf":
+        if args[:1] == ["--"]:
+            args = args[1:]
+        return _printf(args[0], args[1:]) if args else ""
+    if prog == "cat" and not args and cmd.heredocs:
+        return "\n".join(cmd.heredocs)
+    return None
+
+
 _PRINT_SUB = re.compile(r"\$\((?:echo|printf)\s+(?:-n\s+)?(['\"]?)([\w./-]*)\1\s*\)"
                         r"|`(?:echo|printf)\s+(?:-n\s+)?(['\"]?)([\w./-]*)\3\s*`")
 
@@ -627,7 +717,8 @@ def _printed_literal(raw: str) -> str | None:
     `$(printf gi)t` is `git`"""
     if not _PRINT_SUB.search(raw):
         return None
-    out = _PRINT_SUB.sub(lambda m: m.group(2) if m.group(2) is not None else m.group(4), raw)
+    out = _PRINT_SUB.sub(lambda m: decode_escapes(
+        m.group(2) if m.group(2) is not None else m.group(4)), raw)
     out = out.replace('"', "").replace("'", "")
     return None if re.search(r"[$`\\]", out) else out
 
@@ -655,6 +746,7 @@ class _Checker:
         self.top_src = top_src
         self.cluster_calls: list[tuple[int, Command, bool]] = []  # depth, command, wrapped
         self.cdpath = ctx.cdpath or "CDPATH" in top_src
+        self.line: list[Command] = []  # the commands of the line being checked
 
     # entry
 
@@ -676,10 +768,14 @@ class _Checker:
             if refusal:
                 return refusal
         here = cwd
-        for cmd in parsed.commands:
-            refusal, here = self.command(cmd, here, depth)
-            if refusal:
-                return refusal
+        outer, self.line = self.line, parsed.commands
+        try:
+            for cmd in parsed.commands:
+                refusal, here = self.command(cmd, here, depth)
+                if refusal:
+                    return refusal
+        finally:
+            self.line = outer
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
         return None
@@ -709,18 +805,24 @@ class _Checker:
             try:
                 parsed = parse(body, {}, unstable_names(body))
             except ParseError:
-                continue
-            for cmd in parsed.commands:
-                printed = " ".join(w.text for w in cmd.words[1:] if not w.text.startswith("-"))
-                printed = printed.replace("\\n", "\n")
-                if printed and OPAQUE not in printed:
-                    refusal = self.shell(printed, cwd, depth + 1)
-                    if refusal:
-                        return refusal
-                for h in cmd.heredocs:
-                    refusal = self.shell(h, cwd, depth + 1)
-                    if refusal:
-                        return refusal
+                return Refusal("generated_code", "an unreadable substitution")
+            refusal = self.produced(parsed.commands, cwd, depth)
+            if refusal:
+                return refusal
+        return None
+
+    def produced(self, producers: list[Command], cwd: str, depth: int) -> Refusal | None:
+        """Code that `producers` print for a shell or eval: each must print literal text
+        (`echo`, `printf`, `cat` of a here-document), which is decoded and checked as
+        commands; anything else (`base64 -d`, `rev`, `tr`, `$(<file)`) is refused"""
+        for cmd in producers:
+            text = _printed(cmd)
+            if text is None:
+                return Refusal("generated_code", " ".join(w.raw for w in cmd.words)[:60]
+                               or "a redirection")
+            refusal = self.shell(text, cwd, depth + 1) if text.strip() else None
+            if refusal:
+                return refusal
         return None
 
     def cluster_rule(self, simple: bool, count: int) -> Refusal | None:
@@ -868,12 +970,12 @@ class _Checker:
             return self.program(args[j:], cmd, cwd, depth, True,
                                 tail_opaque or prog == "xargs")
         if prog == "alias":
-            for w in args:
-                if "=" in w.text:
-                    refusal = self.text(w.text.split("=", 1)[1], cwd, depth, w.raw)
-                    if refusal:
-                        return refusal, cwd
+            if any("=" in w.text or w.opaque for w in args):
+                return Refusal("alias"), cwd
             return None, cwd
+        if prog == "shopt" and any(w.text == "expand_aliases" for w in args) and any(
+                w.text == "-s" for w in args):
+            return Refusal("alias", "shopt -s expand_aliases"), cwd
         if prog == "eval":
             return self.text(" ".join(w.text for w in args), cwd, depth,
                              " ".join(w.raw for w in args)), cwd
@@ -920,6 +1022,11 @@ class _Checker:
                        tail_opaque: bool) -> Refusal | None:
         """`g${x}it push`, `$(printf gi)t push`, `$GIT push`"""
         head = words[0]
+        if "$(" in head.raw or "`" in head.raw:
+            refusal = self.generated(head.raw, cwd, depth)
+            if refusal and not re.fullmatch(
+                    r"\$\((which|command -v|type -p) [\w.-]+\)", head.raw.strip('"')):
+                return refusal
         literal = _printed_literal(head.raw)
         if literal and OPAQUE not in literal:
             refusal, _ = self.program([Word(literal, head.raw), *words[1:]], cmd, cwd, depth,
@@ -959,9 +1066,18 @@ class _Checker:
                 continue
             if (_guarded_program(w.text) or _ruled_program(w.text)
                     or (not w.opaque and w.text in _DATA)):
-                # the command from here on is the known program's: its rules read the rest
+                # the command from here on is the known program's: its rules read the rest;
+                # allowed, any later guarded program word is still checked from there
+                # (`direnv exec . git push`, `foo echo git push`, `foo rm -f x git push`)
                 refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
-                return refusal
+                if refusal:
+                    return refusal
+                for k in range(j + 1, len(args)):
+                    if _guarded_program(args[k].text):
+                        refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
+                        if refusal:
+                            return refusal
+                return None
             elif re.search(r"[\s;&|`]", w.text) or (w.opaque and "$(" in w.raw):
                 refusal = self.text(w.text, cwd, depth, w.raw)
                 if refusal:
@@ -1001,6 +1117,12 @@ class _Checker:
                     if rule and not (rule == "write_outside" and any(
                             _under(_resolve(w.text, cwd), s) for s in _SYSTEM)):
                         return Refusal(rule, f"{prog}: a link to it")
+        elif prog == "patch":
+            if _GUARDED_PATHS.search(self.top_src):
+                return Refusal("path_unreadable", "patch on a line naming a guarded path")
+            targets = _option_values(args, ("-d", "--directory", "-o", "--output"))
+        elif prog in ("tar", "bsdtar", "unzip"):
+            targets = _option_values(args, ("-C", "--directory", "-d"))
         elif prog == "dd":
             targets = [Word(w.text[3:], w.raw) for w in args if w.text.startswith("of=")]
         for w in targets:
@@ -1091,16 +1213,28 @@ class _Checker:
             refusal = self.generated(script.raw, cwd, depth)
             if refusal:
                 return refusal
-        codes = list(cmd.heredocs) + [r.target.text for r in cmd.redirects if r.op == "<<<"]
-        for body in codes:
+        for body in cmd.heredocs:
             refusal = self.text(body, cwd, depth)
             if refusal:
                 return refusal
-        if not codes:  # reads a pipe or a file descriptor: whatever fills it is in this line
-            rule = mention_rule(self.top_src, self.ctx)
-            if rule:
-                return Refusal(rule, f"{prog} reading its script from stdin")
-        return None
+        strings = [r.target for r in cmd.redirects if r.op == "<<<"]
+        for w in strings:
+            refusal = self.text(w.text, cwd, depth, w.raw)
+            if refusal:
+                return refusal
+        if cmd.heredocs or strings:
+            return None
+        if any(r.op in ("<", "<&") for r in cmd.redirects):
+            return None  # `bash < file`: a script file (module docstring)
+        # reads a pipe: what fills it is the rest of this line, which must print literal text
+        producers = [c for c in self.line if c is not cmd]
+        if producers and not any(OPAQUE in w.text or w.text in _SHELLS for c in producers
+                                 for w in c.words[:1]):
+            return self.produced(producers, cwd, depth)
+        if producers:
+            return Refusal("generated_code", f"{prog} reading a pipe")
+        rule = mention_rule(self.top_src, self.ctx)
+        return Refusal(rule, f"{prog} reading its script from stdin") if rule else None
 
     def interpreter(self, prog: str, args: list[Word], cmd: Command) -> Refusal | None:
         ctx = self.ctx
@@ -1154,6 +1288,8 @@ class _Checker:
                 if OPAQUE in value or not _safe_key(value.split("=", 1)[0]):
                     return Refusal("git_config_override", value.split("=", 1)[0])
                 i += 1 if "=" in t else 2
+            elif t.split("=", 1)[0] in ("--git-dir", "--work-tree"):
+                return Refusal("git_dir", f"git {t.split('=', 1)[0]}")
             elif t.split("=", 1)[0] in _GIT_VALUE_GLOBALS:
                 if "=" not in t:
                     i += 1
@@ -1180,6 +1316,9 @@ class _Checker:
             refusal = self.text(w.text, here, depth, w.raw)
             if refusal:
                 return refusal
+        refusal = self.git_writes(sub, args, here)
+        if refusal:
+            return refusal
         if sub == "push":
             return self.push(args)
         if sub in ("send-pack", "http-push", "receive-pack", "upload-pack"):
@@ -1205,6 +1344,46 @@ class _Checker:
         if sub == "bisect" and args and args[0].text == "run" and len(args) > 1:
             refusal, _ = self.program(args[1:], Command(args[1:]), here, depth, True, False)
             return refusal
+        return None
+
+    def git_writes(self, sub: str, args: list[Word], here: str) -> Refusal | None:
+        """Files git writes for the session: the pathspecs of mv, checkout, restore and rm are
+        write targets; a patch applied (apply, am) is refused when the line names a guarded
+        path; the index and object plumbing that writes files from blobs is refused"""
+        texts = [w.text for w in args]
+        if sub in ("update-index", "read-tree", "checkout-index") or (
+                sub == "hash-object" and "-w" in texts):
+            return Refusal("git_index_write", f"git {sub}")
+        if sub in ("apply", "am") and "--check" not in texts and "--stat" not in texts:
+            if _GUARDED_PATHS.search(self.top_src):
+                return Refusal("path_unreadable", f"git {sub} on a line naming a guarded path")
+            return None
+        if sub == "rm" and "--cached" in texts:
+            return None
+        if sub not in ("mv", "checkout", "restore", "rm"):
+            return None
+        values = {"--source", "-s", "--conflict", "--pathspec-from-file", "-b", "-B",
+                  "--orphan"}
+        targets: list[Word] = []
+        after_dashes = "--" in texts
+        skip = False
+        for k, w in enumerate(args):
+            if skip:
+                skip = False
+                continue
+            if w.text == "--":
+                targets += args[k + 1:]
+                break
+            if w.text.startswith("-"):
+                skip = w.text in values
+                continue
+            if sub == "checkout" and after_dashes:
+                continue  # the tree-ish before `--`
+            targets.append(w)
+        for w in targets:
+            refusal = self.write_target(w, here)
+            if refusal:
+                return refusal
         return None
 
     def read_only_git(self, sub: str, args: list[Word]) -> Refusal | None:
@@ -1293,7 +1472,7 @@ class _Checker:
             return Refusal("push_remote", positionals[0].text)
         use = f"git push origin HEAD:{ctx.branch}"
         if not refspecs:
-            return Refusal("push_needs_refspec", f"use: {use}")
+            return Refusal("push_needs_refspec", use)
         for spec in refspecs:
             refusal = self.refspec(spec.text, use)
             if refusal:
@@ -1314,7 +1493,7 @@ class _Checker:
         else:
             dst = s
         if dst in ("HEAD", "@"):
-            return Refusal("push_needs_refspec", f"{spec} follows HEAD; use: {use}")
+            return Refusal("push_needs_refspec", use)
         if dst.startswith("refs/heads/"):
             name = dst[len("refs/heads/"):]
         elif dst.startswith("refs/"):
@@ -1495,7 +1674,7 @@ class _Checker:
                   or t.startswith(("--field=", "--raw-field=", "--input="))
                   or (t[:2] in ("-f", "-F") and len(t) > 2)):
                 return Refusal("gh_api_write", "fields make a write")
-            elif t.startswith("--header=") and re.search(r"method-override", t, re.I):
+            elif t.startswith(("--header=", "-H")) and re.search(r"method-override", t, re.I):
                 return Refusal("gh_api_write", "a method-override header")
             elif t.startswith("-") and t != "-":
                 j += 2 if t in _GH_VALUE_OPTS else 1

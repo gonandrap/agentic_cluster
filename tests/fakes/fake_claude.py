@@ -5,7 +5,10 @@ State lives in the directory named by FAKE_CLAUDE_STATE; the Claude config direc
 CLAUDE_CONFIG_DIR, as with the real CLI:
 
     $FAKE_CLAUDE_STATE/sessions.json   the roster; keys starting "_" are the fake's own
-    $FAKE_CLAUDE_STATE/config.json     per-test switches ({"resume": "normal" | "fork"})
+    $FAKE_CLAUDE_STATE/config.json     per-test switches: {"resume": "normal" | "fork",
+                                       "crash_restart_s": <seconds> | null,
+                                       "start_error": <stderr text> | null,
+                                       "removed_resume": "same" | "fork"}
     $FAKE_CLAUDE_STATE/calls.jsonl     every invocation: argv and cwd
     $CLAUDE_CONFIG_DIR/.claude.json    trust: projects[<dir>].hasTrustDialogAccepted
     $CLAUDE_CONFIG_DIR/jobs/<short>/state.json            {"respawnFlags": [...]}
@@ -16,6 +19,20 @@ without a process has NO `pid` and NO `status` key; `state` is one of working, b
 stopped, failed. A session's process is a `sleep` holder, so its pid is real: `stop` kills it
 and `crash()` kills it without the CLI knowing. A session does nothing by itself; a test
 scripts every turn.
+
+Step 6 (`docs/probes/2026-12-04-step6-real-cli.md`) behaviours modelled here:
+- `--agent` naming a definition found nowhere starts anyway with the default prompt; the hook
+  payloads then carry no `agent_type` (with a definition they carry `agent_type: <name>`).
+- A crashed (killed) session is restarted by the CLI itself, same id, `crash_restart_s` after the
+  kill (default 16, as measured; null: never), with the "Continue from where you left off" user
+  message; a `stop` before then cancels the restart. The restart happens lazily, at the first
+  roster access past the delay.
+- Trust of a linked worktree is its main checkout's: it needs no entry of its own.
+- `removed_resume`: a resume of a session no longer in the roster continues it under its own
+  id ("same", the default, as the probes saw for Jarvis OS) or starts a copy ("fork"), so both
+  outcomes of the spec's guard 1 can be tested.
+- `start_error`: a start (`--bg` without `--resume`) prints that text on stderr and exits 1, for
+  start failures the probes could not provoke (usage limit, authentication).
 """
 
 import contextlib
@@ -43,6 +60,12 @@ EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 SETTING_SOURCES = {"user", "project", "local"}
 #: `claude --help`: "--autocompact <auto|tokens>  ... (auto, or at least 100k tokens)"
 MIN_AUTOCOMPACT = 100_000
+#: Step 6: the CLI restarted a killed `--bg` session about 16 s after the kill
+CRASH_RESTART_S = 16.0
+RESTART_MESSAGE = ("Continue from where you left off. Note: this session was automatically "
+                   "restarted after its process exited unexpectedly; the user has not sent a new "
+                   "message since the restart. Re-verify anything time-sensitive (branch state, "
+                   "running processes, prior partial work) before continuing.")
 #: States a stop leaves as they are; a stop of anything else reads `stopped`. Inferred: the
 #: probe saw `done` after stopping finished sessions; the real roster also holds `stopped` rows.
 SETTLED_STATES = {"done", "failed", "stopped"}
@@ -110,9 +133,14 @@ class State:
         with open(self.dir / "sessions.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             rows = _read_json(self.dir / "sessions.json", [])
+            delay = self.config().get("crash_restart_s", CRASH_RESTART_S)
             for row in rows:
                 if "pid" in row and not _alive(row["pid"]):
                     _no_process(row)
+                crashed = row.get("_crashed_at")
+                if (crashed is not None and delay is not None and "pid" not in row
+                        and not row.get("_stopped") and time.time() >= crashed + delay):
+                    _self_restart(row)
             yield rows
             _write_json(self.dir / "sessions.json", rows)
 
@@ -125,8 +153,14 @@ class State:
             f.write(json.dumps({"argv": argv, "cwd": os.getcwd()}) + "\n")
 
     def trusted(self, path: str) -> bool:
+        """The directory's own entry, or for a `git worktree add` tree its main checkout's
+        (step 6: a worktree of a trusted clone needs no entry of its own)"""
         projects = _read_json(self.config_dir / ".claude.json", {}).get("projects", {})
-        return bool(projects.get(os.path.realpath(path), {}).get("hasTrustDialogAccepted"))
+        keys = [os.path.realpath(path)]
+        main = _main_checkout(path)
+        if main is not None:
+            keys.append(main)
+        return any(projects.get(k, {}).get("hasTrustDialogAccepted") for k in keys)
 
     def job_state(self, short: str) -> Path:
         return self.config_dir / "jobs" / short / "state.json"
@@ -134,6 +168,23 @@ class State:
     def transcript(self, session_id: str, cwd: str) -> Path:
         return self.config_dir / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / (
             session_id + ".jsonl")
+
+
+def _main_checkout(path: str) -> str | None:
+    """For a linked worktree (`.git` is a file `gitdir: <main>/.git/worktrees/<n>`), the main
+    checkout's real path"""
+    for d in (Path(path).resolve(), *Path(path).resolve().parents):
+        dotgit = d / ".git"
+        if dotgit.is_file():
+            text = dotgit.read_text().strip()
+            if text.startswith("gitdir:"):
+                gitdir = Path(text[len("gitdir:"):].strip())
+                if gitdir.parent.name == "worktrees":
+                    return os.path.realpath(gitdir.parent.parent.parent)
+            return None
+        if dotgit.exists():
+            return None
+    return None
 
 
 def find(rows: list[dict], key: str) -> dict | None:
@@ -281,12 +332,19 @@ def _in_git(path: str) -> bool:
 
 
 def _check_start(state: State, cwd: str, flags: list[str]) -> None:
+    """Trust only. A missing agent definition is not an error (step 6): the session starts
+    with the default system prompt and its hook payloads carry no `agent_type`"""
     if _in_git(cwd) and not state.trusted(cwd):
         raise CliError(f"Workspace not trusted. Run `claude` in {cwd} once and accept the "
                        "trust prompt, then retry.")
+
+
+def _agent_type(state: State, flags: list[str], cwd: str) -> str | None:
+    """The agent the session runs as: `--agent` when its definition is found, else None"""
     agent = _flag(flags, "--agent")
-    if agent is not None and not _agent_defined(agent, flags, cwd, state.config_dir):
-        raise CliError(f"error: agent '{agent}' not found")  # wording is the fake's
+    if agent is not None and _agent_defined(agent, flags, cwd, state.config_dir):
+        return agent
+    return None
 
 
 def _save_flags(state: State, short: str, flags: list[str]) -> None:
@@ -309,7 +367,15 @@ def _new_row(state: State, sid: str, cwd: str, name: str, flags: list[str]) -> d
     return {"id": sid[:8], "sessionId": sid, "cwd": cwd, "kind": "background",
             "name": name, "pid": _holder(), "status": "busy", "state": "working",
             "startedAt": int(time.time() * 1000), "_flags": flags, "_stopped": False,
-            "_env": dict(os.environ), "_transcript": str(state.transcript(sid, cwd))}
+            "_env": dict(os.environ), "_transcript": str(state.transcript(sid, cwd)),
+            "_agent": _agent_type(state, flags, cwd), "_crashed_at": None}
+
+
+def _self_restart(row: dict) -> None:
+    """The CLI's own restart of a crashed session: same id, a new process, and the interrupted
+    turn continued (step 6)"""
+    row.update(pid=_holder(), status="busy", state="working", _crashed_at=None)
+    _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [_user(RESTART_MESSAGE)])
 
 
 def _backgrounded(row: dict) -> str:
@@ -321,6 +387,9 @@ def spawn(state: State, args: list[str]) -> str:
     flags, opts, prompt = parse_bg(args)
     cwd = os.getcwd()
     _check_start(state, cwd, flags)
+    start_error = state.config().get("start_error")
+    if start_error:
+        raise CliError(start_error)
     sid = str(uuid.uuid4())
     row = _new_row(state, sid, cwd, opts.get("-n") or opts.get("--name") or "", flags)
     with state.sessions() as rows:
@@ -350,7 +419,8 @@ def resume(state: State, args: list[str]) -> tuple[str, str]:
             return _fork(state, rows, orig, flags, prompt)
         saved = _saved(state, orig["id"])
         orig.update(pid=_holder(), status="busy", state="working", _stopped=False,
-                    _flags=saved, _env=dict(os.environ))
+                    _flags=saved, _env=dict(os.environ), _crashed_at=None,
+                    _agent=_agent_type(state, saved, orig["cwd"]))
         row = dict(orig)
     _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [_user(prompt)])
     names = ", ".join(f for f in saved if f.startswith("-"))
@@ -364,7 +434,17 @@ def _revive_removed(state, rows, target, cwd, flags, prompt) -> tuple[str, str]:
     if not hits:
         raise CliError(f"No conversation found with session ID: {target}")
     sid = hits[0].stem
-    row = _new_row(state, sid, cwd, "", flags)
+    name = _flag(flags, "-n") or _flag(flags, "--name") or ""
+    if state.config().get("removed_resume") == "fork":
+        copy = str(uuid.uuid4())
+        row = _new_row(state, copy, cwd, name, flags)
+        Path(row["_transcript"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(row["_transcript"]).write_text(hits[0].read_text())
+        rows.append(row)
+        _save_flags(state, row["id"], flags)
+        _append(Path(row["_transcript"]), copy, cwd, [_user(prompt)])
+        return _backgrounded(row), f"note: started a copy as {row['id']}"
+    row = _new_row(state, sid, cwd, name, flags)
     row["_transcript"] = str(hits[0])
     rows.append(row)
     _save_flags(state, row["id"], flags)
@@ -402,6 +482,7 @@ def stop(state: State, key: str) -> str:
         _kill(row.get("pid"))
         _no_process(row)
         row["_stopped"] = True
+        row["_crashed_at"] = None  # a stop cancels the CLI's own restart (step 6)
         if row["state"] not in SETTLED_STATES:
             row["state"] = "stopped"
     return f"stopped {row['id']}"
@@ -512,7 +593,12 @@ class FakeClaude:
 
     def set_resume(self, mode: str) -> None:
         """"normal": the modelled rules; "fork": every resume starts a copy"""
-        _write_json(self.state.dir / "config.json", {**self.state.config(), "resume": mode})
+        self.configure(resume=mode)
+
+    def configure(self, **switches) -> None:
+        """Set config switches (`resume`, `crash_restart_s`, `start_error`,
+        `removed_resume`)"""
+        _write_json(self.state.dir / "config.json", {**self.state.config(), **switches})
 
     def add_interactive(self, cwd: Path | str, name: str = "") -> str:
         """A terminal session in the roster. `kind: "interactive"` is assumed: only
@@ -562,8 +648,24 @@ class FakeClaude:
     # what a session does
 
     def crash(self, key: str) -> None:
-        """The process dies mid-turn: the row loses its pid and keeps its state"""
-        _kill(self.row(key).get("pid"))
+        """The process dies mid-turn: the row loses its pid and keeps its state; the CLI
+        restarts it `crash_restart_s` later unless it is stopped first"""
+        with self.state.sessions() as rows:
+            row = get(rows, key)
+            _kill(row.get("pid"))
+            _no_process(row)
+            row["_crashed_at"] = time.time()
+
+    def hook_payload(self, key: str, event: str = "PreToolUse") -> dict:
+        """The common fields of the payload a hook of this session receives"""
+        row = self.row(key)
+        payload = {"session_id": row["sessionId"], "transcript_path": row["_transcript"],
+                   "cwd": row["cwd"], "permission_mode": _flag(row["_flags"],
+                                                              "--permission-mode") or "manual",
+                   "hook_event_name": event}
+        if row.get("_agent"):
+            payload["agent_type"] = row["_agent"]
+        return payload
 
     def usage(self, key: str, *, input: int = 3, output: int = 100, cache_read: int = 0,
               cache_write: int = 0, text: str = "", content: list | None = None) -> str:
@@ -688,10 +790,7 @@ class FakeClaude:
 
     def _hooks(self, row: dict, event: str, extra: dict, matcher: str | None = None
                ) -> list[HookRun]:
-        payload = {"session_id": row["sessionId"], "transcript_path": row["_transcript"],
-                   "cwd": row["cwd"], "permission_mode": _flag(row["_flags"],
-                                                              "--permission-mode") or "manual",
-                   "hook_event_name": event, **extra}
+        payload = {**self.hook_payload(row["id"], event), **extra}
         runs = []
         for layer in settings_layers(row["_flags"], row["cwd"]):
             for group in (layer.get("hooks") or {}).get(event, []):
