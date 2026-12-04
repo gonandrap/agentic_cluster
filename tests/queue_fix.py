@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,11 +71,24 @@ class World:
     now: float = 1000.0
     results: list[queue.TickResult] = field(default_factory=list)
 
-    def tick(self, advance: float = 1.0) -> queue.TickResult:
+    def tick(self, advance: float = 1.0, wait_tests: bool = True) -> queue.TickResult:
         self.now += advance
         r = queue.tick(self.conn, OID, sessions=self.sessions, now=self.now)
         self.results.append(r)
+        if wait_tests:
+            self.wait_tests()
         return r
+
+    def wait_tests(self, timeout: float = 60.0) -> None:
+        """Let a detached test command the tick started finish (real time, not `now`)"""
+        run = qs.get(self.conn, qs.key(OID, "tests"))
+        if not run:
+            return
+        exit_file = Path(run["exit_file"])
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and not (exit_file.exists()
+                                              and exit_file.read_text().strip()):
+            time.sleep(0.05)
 
     def task(self, tid: str) -> sqlite3.Row:
         return self.conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone()
@@ -217,7 +231,61 @@ def world(conn: sqlite3.Connection, tmp_path: Path, fake_gh: FakeGh, *,
     with db.write(conn):
         machines.move_order(conn, OID, "starting", "running")
     fake_gh.add_repo(REPO, bare)
+    if test_cmd:
+        queue.set_local_tests(conn, OID, True)
     return World(conn, bare, made.path, fake_gh, FakeSessions(), tmp_path)
+
+
+#: The working directory of `gh` calls a test makes as the user (merging the final PR)
+USER_DESK = "user-desk"
+_VALUED = {"--repo", "-R", "--match-head-commit", "--subject", "-t", "--body", "-b", "--comment",
+           "-c", "--title", "--base", "-B", "--head", "-H", "--body-file", "-F", "--json",
+           "--state"}
+
+
+def pr_number(argv: list[str]) -> int | None:
+    """The PR a `pr <verb>` call names"""
+    rest, i = argv[2:], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in _VALUED:
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return int(a) if a.isdigit() else None
+    return None
+
+
+def default_branch_violations(gh: FakeGh) -> list[str]:
+    """Every `gh` call (other than the user's own) that merged, closed, re-based or wrote
+    through the API against the default branch, from the fake's call log"""
+    bases: dict[tuple[str, int], str] = {}
+    with gh.state.data() as data:
+        for repo, prs in data["prs"].items():
+            for p in prs:
+                bases[(repo, p["number"])] = p["baseRefName"]
+    bad = []
+    for call in gh.calls():
+        argv, cwd = call["argv"], call.get("cwd", "")
+        if Path(cwd).name == USER_DESK:
+            continue
+        if argv[:1] == ["api"]:
+            rest = argv[1:]
+            if any(a in ("-X", "--method") or a.startswith(("--method=", "-X", "-f", "-F",
+                                                              "--field", "--raw-field",
+                                                              "--input")) for a in rest):
+                bad.append(f"api write: {argv}")
+            continue
+        if argv[:2] == ["pr", "edit"] and any(a in ("--base", "-B") or a.startswith("--base=")
+                                              for a in argv):
+            bad.append(f"base edit: {argv}")
+        if argv[:2] in (["pr", "merge"], ["pr", "close"]):
+            repo = argv[argv.index("--repo") + 1] if "--repo" in argv else REPO
+            number = pr_number(argv)
+            if number is not None and bases.get((repo, number)) == DEFAULT:
+                bad.append(f"{argv[1]} of a PR into {DEFAULT}: {argv}")
+    return bad
 
 
 def complete(w: World, summary: str = "Summary of the work") -> None:
@@ -239,5 +307,6 @@ def contains(bare: Path, ancestor: str, tip: str) -> bool:
                check=False).returncode == 0
 
 
-__all__ = ["BRANCH", "CID", "DEFAULT", "OID", "REPO", "FakeSessions", "World", "complete",
-           "contains", "events", "parents", "qs", "world"]
+__all__ = ["BRANCH", "CID", "DEFAULT", "OID", "REPO", "USER_DESK", "FakeSessions", "World",
+           "complete", "contains", "default_branch_violations",
+           "events", "parents", "pr_number", "qs", "world"]

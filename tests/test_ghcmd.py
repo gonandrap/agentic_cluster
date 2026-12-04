@@ -12,6 +12,7 @@ REPO = "owner/project"
 
 @pytest.mark.parametrize("argv", [
     ["pr", "merge", "1", "--squash"],
+    ["pr", "close", "1"],
     ["pr", "edit", "1", "--base", "main"],
     ["pr", "edit", "1", "-B", "main"],
     ["pr", "edit", "1", "--base=main"],
@@ -88,7 +89,7 @@ def test_a_merge_is_never_retried_blindly(monkeypatch):
     monkeypatch.setattr(ghcmd, "SLEEP", lambda _s: None)
     with pytest.raises(ghcmd.GhError):
         ghcmd.run(["pr", "merge", "1", "--squash", "--match-head-commit", "a" * 40], repo=REPO,
-                  _internal_merge=True)
+                  _internal=True)
     assert len(calls) == 1
 
 
@@ -109,5 +110,67 @@ def test_required_checks_missing_is_not_green():
     assert ghcmd.required_checks([running], ["ci"])[0] == "pending"
     status = {"__typename": "StatusContext", "context": "ci", "state": "SUCCESS"}
     assert ghcmd.required_checks([status], ["ci"])[0] == "green"
+    # as GitHub counts a required check: skipped and neutral pass
     skipped = {**run, "conclusion": "SKIPPED"}
-    assert ghcmd.required_checks([skipped], ["ci"])[0] == "pending"
+    assert ghcmd.required_checks([skipped], ["ci"]) == ("green", [], [])
+    neutral = {**run, "conclusion": "NEUTRAL"}
+    assert ghcmd.required_checks([neutral], ["ci"]) == ("green", [], [])
+
+
+def test_a_call_killed_at_its_time_limit_is_not_retried(monkeypatch):
+    calls = []
+
+    def hang(argv, **kw):
+        calls.append(kw["timeout"])
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    monkeypatch.setattr(ghcmd, "SLEEP", lambda _s: pytest.fail("slept"))
+    with pytest.raises(ghcmd.GhError, match="killed after its time limit") as err:
+        ghcmd.view(REPO, 1, "number")
+    assert calls == [ghcmd.TIMEOUT_S] and err.value.code == 124
+    assert not any(t in str(err.value).lower() for t in ("timed out", "timeout"))
+
+
+def test_retries_stop_at_the_calls_budget_below_the_lease(monkeypatch):
+    from cluster import queuestate
+    assert ghcmd.TIMEOUT_S <= ghcmd.TOTAL_S < queuestate.CLAIM_LEASE_S
+    clock = [0.0]
+    limits = []
+
+    def slow(argv, **kw):  # GitHub says "timed out" each time, after a long wait
+        limits.append(kw["timeout"])
+        clock[0] += kw["timeout"]
+        return subprocess.CompletedProcess(argv, 1, "", "HTTP 504: request timed out")
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    monkeypatch.setattr(ghcmd, "CLOCK", lambda: clock[0])
+    monkeypatch.setattr(ghcmd, "SLEEP", lambda s: clock.__setitem__(0, clock[0] + s))
+    with pytest.raises(ghcmd.GhError):
+        ghcmd.view(REPO, 1, "number")
+    assert clock[0] <= ghcmd.TOTAL_S
+    assert all(0 < t <= ghcmd.TIMEOUT_S for t in limits)
+
+
+@pytest.mark.parametrize("kw", [
+    {"base": "main", "default_branch": "main"},
+    {"base": "cluster/k-1", "default_branch": "main", "protected": [1]},
+])
+def test_close_pr_refuses_the_default_branch_and_the_final_pr(kw, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("gh ran"))
+    with pytest.raises(ghcmd.Refused):
+        ghcmd.close_pr(REPO, 1, **kw)
+
+
+def test_close_pr_reads_the_base_on_github_first(monkeypatch):
+    seen = []
+
+    def answer(argv, **kw):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, '{"baseRefName": "main", "state": "OPEN"}',
+                                           "")
+
+    monkeypatch.setattr(subprocess, "run", answer)
+    with pytest.raises(ghcmd.Refused, match="based on 'main'"):
+        ghcmd.close_pr(REPO, 4, base="cluster/k-1", default_branch="main")
+    assert [a[1:3] for a in seen] == [["pr", "view"]]

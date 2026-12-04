@@ -2,11 +2,16 @@
 
 - argv only, never a shell; `--repo <owner/name>` is always added here and may not be passed in;
 - JSON output parsed here (`json_call`, `view`, `list_prs`, `merge_methods`);
-- transient failures (rate limits, 5xx, timeouts) retried with backoff (`SLEEP` is patchable);
+- every call has a timeout (`TIMEOUT_S`), and transient failures (rate limits, 5xx, a network
+  timeout GitHub reports) are retried with backoff (`SLEEP` is patchable) only while the call's
+  total budget (`TOTAL_S`, below the queue's 900 s lease) lasts; a call this wrapper had to kill
+  is not retried;
 - hard-coded refusals (`Refused`, raised before anything runs): a `pr merge` built anywhere but
   `merge_pr`; a `merge_pr` whose base is the default branch, or is not exactly the integration
-  branch it was told, or that has no `--match-head-commit`; any `pr edit` of a PR's base; any
-  `api` call that is not a plain GET read; and any command not on the list below.
+  branch it was told, or that has no `--match-head-commit`; a `pr close` built anywhere but
+  `close_pr`, which closes only a PR based on the integration branch and never the PR to the
+  default branch; any `pr edit` of a PR's base; any `api` call that is not a plain GET read;
+  and any command not on the list below.
 
 `merge_pr` reads the PR first and checks its base: GitHub's `--match-head-commit` binds the
 head, not the base, so a base edited between that read and the merge is not caught here. No
@@ -31,13 +36,16 @@ RETRYABLE = ("rate limit", "secondary rate", "http 500", "http 502", "http 503",
              "timed out", "timeout", "connection reset", "eof", "temporarily unavailable")
 RETRIES = 4
 BACKOFF_S = 2.0
-TIMEOUT_S = 300
+#: One attempt's limit, and the whole call's (attempts and backoff), both under the lease
+TIMEOUT_S = 120.0
+TOTAL_S = 600.0
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 MERGE_METHODS = {"squash": "--squash", "merge": "--merge"}
 
-#: Patched by tests; the backoff between retries
+#: Patched by tests; the backoff between retries, and the clock the budget is measured on
 SLEEP: Callable[[float], None] = time.sleep
+CLOCK: Callable[[], float] = time.monotonic
 
 
 class Refused(RuntimeError):
@@ -58,7 +66,7 @@ def env() -> dict[str, str]:
     return out
 
 
-def _check(argv: Sequence[str], repo: str, internal_merge: bool) -> None:
+def _check(argv: Sequence[str], repo: str, internal: bool) -> None:
     if not _REPO.match(repo or ""):
         raise Refused(f"bad repository {repo!r}")
     if not argv:
@@ -69,8 +77,10 @@ def _check(argv: Sequence[str], repo: str, internal_merge: bool) -> None:
         raise Refused(f"gh {group} {command} is not a call the cluster makes")
     if any(a in ("--repo", "-R") or a.startswith("--repo=") for a in argv):
         raise Refused("--repo is added by the wrapper")
-    if (group, command) == ("pr", "merge") and not internal_merge:
+    if (group, command) == ("pr", "merge") and not internal:
         raise Refused("a merge is built only by merge_pr")
+    if (group, command) == ("pr", "close") and not internal:
+        raise Refused("a close is built only by close_pr")
     if (group, command) == ("pr", "edit") and any(
             a in ("--base", "-B") or a.startswith("--base=") for a in argv):
         raise Refused("the cluster never edits a PR's base")
@@ -105,24 +115,33 @@ def _transient(p: subprocess.CompletedProcess[str]) -> bool:
     return any(t in text for t in RETRYABLE)
 
 
+KILLED = "gh call killed after its time limit"
+
+
 def run(argv: Sequence[str], *, repo: str, ok_codes: Sequence[int] = (0,),
-        _internal_merge: bool = False) -> subprocess.CompletedProcess[str]:
+        _internal: bool = False) -> subprocess.CompletedProcess[str]:
     """`gh <argv> --repo <repo>`; raises `GhError` on an exit outside `ok_codes` once retries
-    of transient failures are spent"""
-    _check(argv, repo, _internal_merge)
+    of transient failures are spent or the call's `TOTAL_S` budget is"""
+    _check(argv, repo, _internal)
     full = ["gh", *_with_repo(argv, repo)]
+    deadline = CLOCK() + TOTAL_S
     attempt = 0
     while True:
+        limit = min(TIMEOUT_S, deadline - CLOCK())
+        if limit <= 0:
+            raise GhError(full[1:], 124, "", f"{KILLED}: the call's {int(TOTAL_S)} s budget")
         try:
-            p = subprocess.run(full, capture_output=True, text=True, env=env(),
-                               timeout=TIMEOUT_S)
+            p = subprocess.run(full, capture_output=True, text=True, env=env(), timeout=limit)
         except subprocess.TimeoutExpired:
-            p = subprocess.CompletedProcess(full, 124, "", "gh timed out")
+            raise GhError(full[1:], 124, "", f"{KILLED} ({int(limit)} s)") from None
         if p.returncode in ok_codes:
             return p
-        # a merge is never retried blindly: the caller re-reads the PR first
-        if attempt < RETRIES and _transient(p) and argv[:2] != ["pr", "merge"]:
-            SLEEP(BACKOFF_S * (2 ** attempt))
+        # a merge or a close is never retried blindly: the caller re-reads the PR first
+        backoff = BACKOFF_S * (2 ** attempt)
+        if (attempt < RETRIES and _transient(p) and argv[:2] not in (["pr", "merge"],
+                                                                      ["pr", "close"])
+                and CLOCK() + backoff < deadline):
+            SLEEP(backoff)
             attempt += 1
             continue
         raise GhError(full[1:], p.returncode, p.stdout, p.stderr)
@@ -182,12 +201,30 @@ def merge_pr(repo: str, number: int, *, method: str, match_head: str, base: str,
     if actual == default_branch or actual != base:
         raise Refused(f"PR {number} is based on {actual!r}, not {base!r}")
     return run(["pr", "merge", str(int(number)), MERGE_METHODS[method],
-                "--match-head-commit", match_head], repo=repo, _internal_merge=True)
+                "--match-head-commit", match_head], repo=repo, _internal=True)
+
+
+def close_pr(repo: str, number: int, *, base: str, default_branch: str,
+             protected: Sequence[int | None] = ()) -> subprocess.CompletedProcess[str]:
+    """The only close the cluster builds: an internal PR (a cancelled task's) based on `base`,
+    the integration branch. Refused when `base` is the default branch, when the PR's base on
+    GitHub is not exactly `base`, or when `number` is in `protected` (the PR to the default
+    branch)."""
+    if not base or not default_branch or base == default_branch:
+        raise Refused("the cluster never closes a PR into the default branch")
+    if int(number) in {int(p) for p in protected if p is not None}:
+        raise Refused(f"PR {number} is the PR to the default branch: only the user closes it")
+    pr = view(repo, number, "baseRefName,state")
+    actual = pr.get("baseRefName")
+    if actual == default_branch or actual != base:
+        raise Refused(f"PR {number} is based on {actual!r}, not {base!r}")
+    return run(["pr", "close", str(int(number))], repo=repo, _internal=True)
 
 
 # -- check rollups ----------------------------------------------------------------------------
 
-PASS = frozenset({"SUCCESS", "NEUTRAL"})
+#: As GitHub counts a required check: skipped and neutral pass
+PASS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 FAIL = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
                   "STARTUP_FAILURE", "STALE"})
 

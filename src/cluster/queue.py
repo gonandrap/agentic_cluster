@@ -4,27 +4,37 @@
 2-second loop. It is safe to call repeatedly and concurrently: a lease in `meta` (single flight
 per order) lets one caller act, the others return `busy`. Every external action is preceded
 by a committed intent and followed by verification against GitHub and git; every tick starts by
-re-reading both, so a crash at any point is finished by the next tick and never doubled.
+re-reading both, so a crash at any point is finished by the next tick and never doubled. A
+failed `gh` or `git` call is recorded (`queue_error`, the lead told once), never raised.
 
 Internal PRs (task branch -> `cluster/<id>`) merge without the client:
 
-- **Take**: the first ready PR (`graph.next_ready`: `in_queue`, every edge target
-  integrated), one at a time per cluster; blocked PRs are skipped, not waited on.
-- **Belongs**: base exactly `cluster/<id>` (never the default branch), head the task's own
-  branch, the PR recorded for that task only; else `needs_repair` `bad_pr`, never merged.
+- **Take**: the first ready PR (`graph.merge_order`: `in_queue`, every edge target
+  integrated), one at a time per cluster; blocked PRs are skipped, not waited on, and so are
+  PRs paused on `ci_timeout` until their CI shows new activity.
+- **Belongs**, checked before anything else, a merged PR included: base exactly
+  `cluster/<id>` (never the default branch), head the task's own branch, the PR recorded for
+  that task only; else `needs_repair` `bad_pr`, never merged or recorded as landed.
 - **Sync**: only the PR being taken is brought up to the integration head (`gh pr
   update-branch`); the others go stale and are synced when taken. Conflict: `sync_conflict`
   with the file list.
-- **CI** on the exact head SHA: every `ci_check` green in that head's rollup and `test_cmd`
-  green in `wt/_verify`; a check not reported is not green; past `ci_timeout`: `ci_timeout`.
-- **Review**: a fresh reviewer per take, its verdict read from `prs.review_state`; kept across
-  a sync the queue made itself, reset when the author's head changes. Fail: `review_fail`.
+- **CI** on the exact head SHA: every `ci_check` green (or skipped/neutral) in that head's
+  status rollup, and, only if the order opted in, `test_cmd` green in `wt/_verify` (detached,
+  credentials stripped, polled by later ticks). A check not reported is not green. Past
+  `ci_timeout`: the PR is paused (`ci_timeout`, the lead told once), not sent to repair.
+- **Review**: a fresh reviewer per take, its verdict read from `prs.review_state` and bound to
+  the head it was given (`queue/<id>/review/<pr>`). A later head keeps the verdict only if it
+  is that head plus the queue's own syncs: merge commits whose first parent is the reviewed
+  line, whose second parent is on the integration branch, and whose tree is what a clean merge
+  of the two makes. Anything else, or the PR leaving `current`, resets the review.
 - **Merge**: re-read; base and head must still be what was verified; `gh pr merge
   --match-head-commit`; a `main_sync` task by fast-forward push.
-- **After**: task `integrated`, remote task branch deleted, worker ended, lead told, lead
-  checkout refreshed.
+- **After**: task `integrated`, worker ended, lead told, lead checkout refreshed; the remote
+  task branch deleted only when its tip is on the integration branch or is the head of that
+  task's merged PR.
 - **Repair**: the worker if alive (mailbox), else an integrator on the PR's own head branch;
   the queue moves on.
+- **Cancelled tasks**: their PRs are never taken, and are closed (`ghcmd.close_pr`).
 
 Merge method per order (`set_merge_method`): `auto` (default) asks GitHub what the repository
 allows (`gh repo view`): squash if allowed (one commit per task, design 3.10), else a merge
@@ -34,10 +44,11 @@ integration branch by fast-forward through its pre-push hook; GitHub then marks 
 The PR to the default branch (`finishing`): every task terminal and the graph's predecessors
 merged; the default branch merged in (`mainsync`); the PR created once (or adopted, its title
 and body updated) from the lead's summary; its CI on the exact head: green -> `ready_for_main`,
-red or timeout -> `running` with the lead told. In `ready_for_main` the queue watches it: the
-user's merge -> `merged` (and every other open cluster of the project syncs), closed ->
-`cancelled`, the default branch moved -> `finishing` (re-sync, re-verify). The cluster never
-merges it, never pushes to or edits the default branch, never edits a PR's base (`ghcmd`).
+red -> `running` with the lead told, timeout -> waits, the lead told once. In `ready_for_main`
+the queue watches it: the user's merge -> `merged` (and every other open cluster of the project
+syncs), closed -> `cancelled`, the default branch moved -> `finishing` (re-sync, re-verify) at
+most once per `resync_interval` unless the PR now conflicts. The cluster never merges it, never
+pushes to or edits the default branch, never edits a PR's base, never closes it (`ghcmd`).
 """
 
 import json
@@ -45,7 +56,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from . import clones, db, events, ghcmd, gitcmd, graph, layout, machines, mainsync, prepush
+from . import db, events, ghcmd, gitcmd, graph, layout, machines, mainsync, prepush
 from . import queuestate as qs
 from .errors import StateChanged, VerbError
 from .orders import order_row
@@ -55,8 +66,16 @@ METHODS = ("auto", "squash", "merge", "local")
 QUEUE_STATES = ("running", "finishing")
 UPDATE_GRACE_S = 120.0
 HEAD_MOVED = "Head branch was modified"
+RESYNC_INTERVAL_S = 600.0
+#: How often a PR paused on `ci_timeout` is re-read for new CI activity
+PAUSE_RECHECK_S = 60.0
+#: GitHub's limits on a pull request's title and body, in characters
+TITLE_MAX, BODY_MAX = 256, 65536
+#: How many queue-made sync merges a reviewed head may carry
+MAX_SYNC_CHAIN = 50
 
-__all__ = ["METHODS", "Sessions", "TickResult", "merge_method", "set_merge_method", "tick"]
+__all__ = ["METHODS", "Sessions", "TickResult", "merge_method", "set_local_tests",
+           "set_merge_method", "set_resync_interval", "tick"]
 
 
 def set_merge_method(conn: sqlite3.Connection, order_id: str, method: str) -> None:
@@ -69,6 +88,27 @@ def set_merge_method(conn: sqlite3.Connection, order_id: str, method: str) -> No
 
 def merge_method(conn: sqlite3.Connection, order_id: str) -> str:
     return qs.get(conn, qs.key(order_id, "merge_method")) or "auto"
+
+
+def set_local_tests(conn: sqlite3.Connection, order_id: str, enabled: bool) -> None:
+    """Opt the order in (or out) of running its `test_cmd` on the supervisor's machine. Off by
+    default: the project's hosted CI (`ci_checks`) is the preferred signal, and the local run is
+    credential stripping, not a sandbox (design 3.10)."""
+    order_row(conn, order_id)
+    qs.store(conn, qs.key(order_id, "local_tests"), True if enabled else None)
+
+
+def local_tests(conn: sqlite3.Connection, order_id: str) -> bool:
+    return bool(qs.get(conn, qs.key(order_id, "local_tests")))
+
+
+def set_resync_interval(conn: sqlite3.Connection, order_id: str, seconds: float) -> None:
+    """The least time between two re-syncs of a `ready_for_main` order whose default branch
+    moved (a conflicting PR re-syncs at once)"""
+    if seconds < 0:
+        raise VerbError("bad_args", detail="the re-sync interval cannot be negative")
+    order_row(conn, order_id)
+    qs.store(conn, qs.key(order_id, "resync_interval"), float(seconds))
 
 
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
@@ -89,27 +129,43 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
         if not (clone / ".git").is_dir():
             result.waiting[order_id] = "no clone yet"
             return result
-        prepush.ensure_guard(clone, home)
+        interval = qs.get(conn, qs.key(order_id, "resync_interval"))
         ctx = Ctx(conn=conn, order_id=order_id, cluster_id=order["cluster_id"],
                   project=order["project"], repo=order["repo"],
                   default_branch=order["default_branch"],
                   branch=layout.cluster_branch(order["cluster_id"], order["default_branch"]),
-                  clone=clone, sessions=sessions, home=home, now=ts, result=result)
-        qs.fetch(ctx)
-        _tidy(ctx)
-        if order["state"] == "running":
-            mainsync.sync_main(ctx, force=False)
-        if order["state"] in QUEUE_STATES:
-            _queue_step(ctx)
-        state = ctx.order()["state"]
-        if state == "finishing":
-            _finish_step(ctx)
-        elif state == "ready_for_main":
-            _ready_step(ctx)
+                  clone=clone, sessions=sessions, home=home, now=ts, owner=owner,
+                  result=result,
+                  resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval))
+        try:
+            _run(ctx)
+            qs.clear_error(ctx)
+        except qs.LeaseLost:
+            result.busy = True
+        except (ghcmd.GhError, gitcmd.GitError) as exc:
+            result.error = str(exc)
+            qs.record_error(ctx, "gh" if isinstance(exc, ghcmd.GhError) else "git", str(exc))
         result.state = ctx.order()["state"]
         return result
     finally:
         qs.release(conn, order_id, owner)
+
+
+def _run(ctx: Ctx) -> None:
+    state = ctx.order()["state"]
+    prepush.ensure_guard(ctx.clone, ctx.home)
+    qs.fetch(ctx)
+    _tidy(ctx)
+    _close_cancelled(ctx)
+    if state == "running":
+        mainsync.sync_main(ctx, force=False)
+    if state in QUEUE_STATES:
+        _queue_step(ctx)
+    state = ctx.order()["state"]
+    if state == "finishing":
+        _finish_step(ctx)
+    elif state == "ready_for_main":
+        _ready_step(ctx)
 
 
 # -- the internal queue -----------------------------------------------------------------------
@@ -158,37 +214,119 @@ def _save_current(ctx: Ctx, cur: dict[str, Any] | None) -> None:
     qs.store(ctx.conn, qs.key(ctx.order_id, "current"), cur)
 
 
+def _reset_review(ctx: Ctx, number: int) -> None:
+    """Forget the review of `number`: the next take assigns a fresh reviewer"""
+    with db.write(ctx.conn):
+        ctx.conn.execute("UPDATE prs SET review_state = 'none', reviewer_session_id = NULL,"
+                         " updated_at = ? WHERE order_id = ? AND number = ? AND state = 'open'"
+                         " AND review_state IS NOT NULL AND review_state != 'none'",
+                         (ctx.now, ctx.order_id, number))
+        qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
+
+
+def _drop_current(ctx: Ctx, cur: dict[str, Any]) -> None:
+    """The taken PR leaves `current`: its review is reset and its test run stopped"""
+    number = int(cur["pr"])
+    _reset_review(ctx, number)
+    run = qs.get(ctx.conn, qs.key(ctx.order_id, "tests"))
+    if run and run.get("pr") == number:
+        qs.kill_tests(ctx)
+    _save_current(ctx, None)
+
+
 def _queue_step(ctx: Ctx) -> None:
     conn = ctx.conn
     cur = qs.get(conn, qs.key(ctx.order_id, "current"))
     if cur:
         task = _task(ctx, cur["task_id"])
         if task is None or task["state"] != "in_queue" or task["pr"] != cur["pr"]:
+            _drop_current(ctx, cur)
             cur = None
         elif graph.task_blockers(conn, task["task_id"]) and not cur.get("intent"):
             ctx.did(f"{task['task_id']} blocked again: skipped")
+            _drop_current(ctx, cur)
             cur = None
-        if cur is None:
-            _save_current(ctx, None)
     for tid, why in graph.wait_reasons(conn, ctx.project).items():
         t = _task(ctx, tid)
         if t is not None and t["order_id"] == ctx.order_id and t["state"] == "in_queue":
             ctx.wait(tid, why)
     if not cur:
-        tid = graph.next_ready(conn, ctx.order_id)
-        if tid is None:
+        task = _pick(ctx)
+        if task is None:
             return
+        cur = {"task_id": task["task_id"], "pr": task["pr"], "intent": None}
+        _save_current(ctx, cur)
+        ctx.did(f"take {task['task_id']} PR #{task['pr']}")
+    task = _task(ctx, cur["task_id"])
+    assert task is not None
+    qs.renew(ctx)
+    _take(ctx, task, cur)
+
+
+def _pick(ctx: Ctx) -> sqlite3.Row | None:
+    """The first ready task whose PR is not paused on `ci_timeout`"""
+    for tid in graph.merge_order(ctx.conn, ctx.order_id):
         task = _task(ctx, tid)
         assert task is not None
         if task["pr"] is None:
             _repair(ctx, task, None, "bad_pr", "delivered without a PR number")
-            return
-        cur = {"task_id": tid, "pr": task["pr"], "heads": [], "intent": None}
-        _save_current(ctx, cur)
-        ctx.did(f"take {tid} PR #{task['pr']}")
-    task = _task(ctx, cur["task_id"])
-    assert task is not None
-    _take(ctx, task, cur)
+            return None
+        if _paused(ctx, task):
+            continue
+        return task
+    return None
+
+
+# -- CI timeout pause ---------------------------------------------------------------------------
+
+
+def _rollup_sig(view: dict[str, Any]) -> str:
+    items = sorted((str(i.get("name") or i.get("context") or ""), str(i.get("status") or ""),
+                    str(i.get("conclusion") or i.get("state") or ""))
+                   for i in view.get("statusCheckRollup") or [])
+    return json.dumps(items)
+
+
+def _pause_ci(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], view: dict[str, Any],
+              detail: str) -> None:
+    number = int(cur["pr"])
+    qs.store(ctx.conn, qs.key(ctx.order_id, f"ci_timeout/{number}"),
+             {"sha": view.get("headRefOid"), "sig": _rollup_sig(view), "checked": ctx.now})
+    _drop_current(ctx, cur)
+    qs.tell_once(ctx, f"ci_timeout/{number}",
+                 f"task {task['task_id']} PR #{number}: CI timed out ({detail}). The PR is "
+                 "paused, not sent to repair; it is retried when its CI shows new activity "
+                 "(a new check result or a new push).")
+    ctx.did(f"PR #{number} paused: ci_timeout")
+
+
+def _paused(ctx: Ctx, task: sqlite3.Row) -> bool:
+    """True while `task`'s PR is paused on `ci_timeout` with no new CI activity"""
+    number = int(task["pr"])
+    k = qs.key(ctx.order_id, f"ci_timeout/{number}")
+    pause = qs.get(ctx.conn, k)
+    if not pause:
+        return False
+    why = f"CI timed out on {qs.short(pause.get('sha'))}; waiting for new CI activity"
+    if ctx.now - float(pause.get("checked", 0)) < PAUSE_RECHECK_S:
+        ctx.wait(task["task_id"], why)
+        return True
+    view = ghcmd.view(ctx.repo, number)
+    if view.get("headRefOid") == pause.get("sha") and _rollup_sig(view) == pause.get("sig"):
+        qs.store(ctx.conn, k, {**pause, "checked": ctx.now})
+        ctx.wait(task["task_id"], why)
+        return True
+    with db.write(ctx.conn):
+        qs.put(ctx.conn, k, None)
+        qs.put(ctx.conn, qs.key(ctx.order_id, f"told/ci_timeout/{number}"), None)
+        ctx.conn.execute("UPDATE prs SET verified_sha = NULL, ci_state = NULL, test_state = NULL,"
+                         " ci_deadline = NULL, updated_at = ? WHERE order_id = ? AND number = ?",
+                         (ctx.now, ctx.order_id, number))
+    ctx.did(f"PR #{number}: new CI activity, unpaused")
+    return False
+
+
+# -- one take -----------------------------------------------------------------------------------
 
 
 def _belongs(ctx: Ctx, task: sqlite3.Row, view: dict[str, Any], row: sqlite3.Row | None
@@ -211,10 +349,49 @@ def _belongs(ctx: Ctx, task: sqlite3.Row, view: dict[str, Any], row: sqlite3.Row
     return problems
 
 
+def _refuse(ctx: Ctx, task: sqlite3.Row, number: int, problems: list[str]) -> None:
+    _repair(ctx, task, number, "bad_pr", f"PR #{number} refused: " + "; ".join(problems))
+
+
+def _queue_synced(ctx: Ctx, reviewed: str, head: str) -> bool:
+    """`head` is `reviewed` plus only the queue's own syncs: each step back a merge commit whose
+    second parent is on the integration branch and whose tree is a clean merge of its parents"""
+    sha = head
+    try:
+        for _ in range(MAX_SYNC_CHAIN):
+            if sha == reviewed:
+                return True
+            ps = qs.parents(ctx, sha)
+            if len(ps) != 2 or not qs.contains(ctx, ps[1], qs.cluster_ref(ctx)):
+                return False
+            if qs.clean_merge_tree(ctx, ps[0], ps[1]) != qs.tree(ctx, sha):
+                return False
+            sha = ps[0]
+    except gitcmd.GitError:
+        return False
+    return False
+
+
+def _check_review_head(ctx: Ctx, number: int, head: str) -> None:
+    """Reset a verdict (or an assignment) that was not given for `head`'s content"""
+    row = _pr_row(ctx, number)
+    if row is None or (row["review_state"] or "none") == "none":
+        return
+    reviewed = (qs.get(ctx.conn, qs.key(ctx.order_id, f"review/{number}")) or {}).get("sha")
+    if reviewed and _queue_synced(ctx, reviewed, head):
+        return
+    _reset_review(ctx, number)
+    ctx.did(f"PR #{number}: head {qs.short(head)} is not the reviewed "
+            f"{qs.short(reviewed) or '(unknown)'} plus the queue's own sync: review reset")
+
+
 def _take(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any]) -> None:
     tid, number = task["task_id"], int(cur["pr"])
     view = ghcmd.view(ctx.repo, number)
-    row = _pr_row(ctx, number)
+    problems = _belongs(ctx, task, view, _pr_row(ctx, number))
+    if problems:  # before anything else: a merged PR of another branch is not this task's
+        _refuse(ctx, task, number, problems)
+        return
     if view.get("state") == "MERGED":
         _merged_on_github(ctx, task, cur, view)
         return
@@ -223,31 +400,17 @@ def _take(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any]) -> None:
         if qs.contains(ctx, intent["sha"], qs.cluster_ref(ctx)):
             _land(ctx, task, cur, intent["sha"], intent["method"], intent.get("merge_sha"))
             return
-    problems = _belongs(ctx, task, view, row)
     if view.get("state") == "CLOSED":
-        problems.append("it was closed")
-    if problems:
-        _repair(ctx, task, number, "bad_pr", f"PR #{number} refused: " + "; ".join(problems))
+        _refuse(ctx, task, number, ["it was closed"])
         return
     row = _ensure_pr_row(ctx, number, tid, view, task["delivered_at"])
     head = view["headRefOid"]
+    _check_review_head(ctx, number, head)
+    if intent.get("action") == "update_branch" and qs.contains(ctx, intent["base"], head):
+        cur["intent"] = None
+        _save_current(ctx, cur)
     base_sha = qs.rev(ctx, qs.cluster_ref(ctx))
     assert base_sha is not None
-    # whose head is this: ours (taken, or our sync) or an author's push mid-take
-    heads = cur.setdefault("heads", [])
-    if head not in heads:
-        ours = (not heads or (intent.get("action") == "update_branch"
-                              and qs.contains(ctx, intent["base"], head)))
-        if heads and not ours:
-            _set_pr(ctx, number, review_state="none", reviewer_session_id=None,
-                    verified_sha=None)
-            ctx.did(f"PR #{number}: head changed by its author, review reset")
-        heads.append(head)
-        if intent.get("action") == "update_branch":
-            cur["intent"] = None
-        _save_current(ctx, cur)
-        row = _pr_row(ctx, number)
-        assert row is not None
     # 1. sync onto the integration head
     if not qs.contains(ctx, base_sha, head):
         if not _sync(ctx, task, cur, number, base_sha):
@@ -257,12 +420,13 @@ def _take(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any]) -> None:
         if not qs.contains(ctx, base_sha, head):
             ctx.wait(tid, "update-branch in progress")
             return
-        cur["heads"].append(head)
+        _check_review_head(ctx, number, head)
         cur["intent"] = None
         _save_current(ctx, cur)
         ctx.did(f"PR #{number} synced to {qs.short(base_sha)}")
+        row = _pr_row(ctx, number) or row
     # 2. CI on this exact head
-    if not _ci(ctx, task, number, view, row):
+    if not _ci(ctx, task, cur, view, row):
         return
     # 3. the review verdict
     if not _review(ctx, task, number, head):
@@ -304,8 +468,8 @@ def _sync(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, base_sh
 
 def _conflicts(ctx: Ctx, base_sha: str, head_ref: str) -> list[str]:
     qs.fetch(ctx)
-    p = gitcmd.run("merge-tree", "--write-tree", "--name-only", "--no-messages", base_sha,
-                   head_ref, cwd=ctx.clone, check=False)
+    p = qs.git("merge-tree", "--write-tree", "--name-only", "--no-messages", base_sha, head_ref,
+               cwd=ctx.clone, check=False)
     if p.returncode != 1:
         return []
     return sorted({line for line in p.stdout.splitlines()[1:] if line.strip()})
@@ -313,36 +477,43 @@ def _conflicts(ctx: Ctx, base_sha: str, head_ref: str) -> list[str]:
 
 def _ci_state(ctx: Ctx, number: int, view: dict[str, Any], row: sqlite3.Row,
               ) -> tuple[str, str]:
-    """(`green` | `red` | `timeout` | `pending`, detail) of the checks and the test command on
-    `view`'s head, recording `verified_sha`, `ci_state`, `test_state` and `ci_deadline`"""
+    """(`green` | `red` | `timeout` | `pending`, detail) of the checks and, if opted in, the
+    test command on `view`'s head, recording `verified_sha`, `ci_state`, `test_state` and
+    `ci_deadline`. The test command runs detached; later ticks poll it."""
     order = ctx.order()
     head = view["headRefOid"]
     names = json.loads(order["ci_checks"] or "[]")
-    test_cmd = order["test_cmd"]
+    test_cmd = order["test_cmd"] if local_tests(ctx.conn, ctx.order_id) else None
+    if not names and not test_cmd:
+        detail = (f"no CI signal for {ctx.order_id}: no `ci_checks`, and its `test_cmd` is "
+                  "not enabled to run locally (`queue.set_local_tests`)")
+        qs.tell_once(ctx, "no_ci", detail)
+        return "pending", detail
     if row["verified_sha"] != head:
         _set_pr(ctx, number, verified_sha=head, head_sha=head, ci_state="pending",
                 test_state="pending" if test_cmd else None,
                 ci_deadline=ctx.now + 60.0 * int(order["ci_timeout_min"]))
         row = _pr_row(ctx, number) or row
     status, failing, waiting = ghcmd.required_checks(view.get("statusCheckRollup"), names)
-    detail = ""
-    if status == "red":
-        detail = f"checks failed on {qs.short(head)}: {', '.join(failing)}"
-    test_state = row["test_state"]
-    if test_cmd and test_state == "pending" and status != "red":
-        remaining = float(row["ci_deadline"] or ctx.now) - ctx.now
-        qs.claim(ctx.conn, ctx.order_id, _owner(ctx), ctx.now,
-                 lease=max(remaining, 0) + qs.CLAIM_LEASE_S)
-        test_state, tail = qs.run_tests(ctx, head, test_cmd, max(remaining, 1.0))
-        _set_pr(ctx, number, test_state=test_state)
-        if test_state != "green":
-            detail = f"test command {test_state} on {qs.short(head)}:\n{tail}"
-            return ("red" if test_state == "red" else "timeout"), detail
     if status == "red":
         _set_pr(ctx, number, ci_state="red")
-        return "red", detail
-    if test_state == "red":
-        return "red", f"test command red on {qs.short(head)}"
+        run = qs.get(ctx.conn, qs.key(ctx.order_id, "tests"))
+        if run and run.get("pr") == number:
+            qs.kill_tests(ctx)
+        return "red", f"checks failed on {qs.short(head)}: {', '.join(failing)}"
+    if test_cmd and row["test_state"] == "pending":
+        polled = qs.poll_tests(ctx, number, head)
+        if polled is None:
+            qs.start_tests(ctx, number, head, test_cmd, float(row["ci_deadline"] or ctx.now))
+            ctx.did(f"PR #{number}: test command started on {qs.short(head)}")
+            return "pending", f"test command running on {qs.short(head)}"
+        test_state, tail = polled
+        if test_state == "pending":
+            return "pending", f"test command running on {qs.short(head)}"
+        _set_pr(ctx, number, test_state=test_state)
+        if test_state != "green":
+            return ("red" if test_state == "red" else "timeout"), (
+                f"test command {test_state} on {qs.short(head)}:\n{tail}")
     if status == "pending":
         if ctx.now > float(row["ci_deadline"] or ctx.now):
             _set_pr(ctx, number, ci_state="timeout")
@@ -353,20 +524,18 @@ def _ci_state(ctx: Ctx, number: int, view: dict[str, Any], row: sqlite3.Row,
     return "green", ""
 
 
-def _owner(ctx: Ctx) -> str:
-    held = qs.get(ctx.conn, qs.key(ctx.order_id, "claim")) or {}
-    return str(held.get("owner", ""))
-
-
-def _ci(ctx: Ctx, task: sqlite3.Row, number: int, view: dict[str, Any], row: sqlite3.Row
-        ) -> bool:
+def _ci(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], view: dict[str, Any],
+        row: sqlite3.Row) -> bool:
+    number = int(cur["pr"])
     state, detail = _ci_state(ctx, number, view, row)
     if state == "pending":
         ctx.wait(task["task_id"], detail)
         return False
-    if state in ("red", "timeout"):
-        cause = "ci_red" if state == "red" else "ci_timeout"
-        _repair(ctx, task, number, cause,
+    if state == "timeout":
+        _pause_ci(ctx, task, cur, view, detail)
+        return False
+    if state == "red":
+        _repair(ctx, task, number, "ci_red",
                 f"PR #{number}: {detail}\nFix it on your branch, push, then `cluster delivered "
                 f"--pr {number}`.")
         return False
@@ -374,7 +543,8 @@ def _ci(ctx: Ctx, task: sqlite3.Row, number: int, view: dict[str, Any], row: sql
 
 
 def _review_brief(ctx: Ctx, number: int, head: str) -> str:
-    test_cmd = ctx.order()["test_cmd"]
+    order = ctx.order()
+    test_cmd = order["test_cmd"]
     return (f"Review PR #{number} into {ctx.branch} at {head}."
             + (f" Tests: `{test_cmd}`." if test_cmd else ""))
 
@@ -386,8 +556,11 @@ def _review(ctx: Ctx, task: sqlite3.Row, number: int, head: str) -> bool:
     if state == "assigned" and not qs.session_live(ctx.conn, row["reviewer_session_id"]):
         state = "none"  # the reviewer ended without a verdict, or its spawn never happened
     if state == "none":
-        _set_pr(ctx, number, review_state="assigned", reviewer_session_id=None,
-                review_notes=None)
+        with db.write(ctx.conn):
+            ctx.conn.execute("UPDATE prs SET review_state = 'assigned', reviewer_session_id ="
+                             " NULL, review_notes = NULL, updated_at = ? WHERE order_id = ? AND"
+                             " number = ?", (ctx.now, ctx.order_id, number))
+            qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), {"sha": head})
         sid = ctx.sessions.spawn_reviewer(ctx.conn, ctx.order_id, number, head,
                                           _review_brief(ctx, number, head))
         if sid:
@@ -419,13 +592,14 @@ def _resolve_method(ctx: Ctx, task: sqlite3.Row) -> str:
 def _merge(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, verified: str
            ) -> None:
     tid = task["task_id"]
+    qs.renew(ctx)
     view = ghcmd.view(ctx.repo, number)
-    if view.get("state") == "MERGED":
-        _merged_on_github(ctx, task, cur, view)
-        return
     problems = _belongs(ctx, task, view, _pr_row(ctx, number))
     if problems:
-        _repair(ctx, task, number, "bad_pr", f"PR #{number} refused: " + "; ".join(problems))
+        _refuse(ctx, task, number, problems)
+        return
+    if view.get("state") == "MERGED":
+        _merged_on_github(ctx, task, cur, view)
         return
     if view.get("headRefOid") != verified:
         ctx.wait(tid, "head moved after CI: re-verifying")
@@ -457,17 +631,15 @@ def _merge(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, verifi
             return
     elif method == "local":
         wt = qs.aux_worktree(ctx, "_sync", base_sha)
-        gitcmd.run("merge", "--no-ff", "--no-edit", "-m",
-                   f"Merge pull request #{number} from {_task_branch(ctx, task)}", verified,
-                   cwd=wt, config=qs.IDENT)
-        merge_sha = gitcmd.out("rev-parse", "HEAD", cwd=wt)
+        qs.git("merge", "--no-ff", "--no-edit", "-m",
+               f"Merge pull request #{number} from {_task_branch(ctx, task)}", verified, cwd=wt,
+               config=qs.IDENT)
+        merge_sha = qs.out("rev-parse", "HEAD", cwd=wt)
         cur["intent"]["merge_sha"] = merge_sha
         _save_current(ctx, cur)
-        prepush.supervisor_push(wt, "-q", "origin", f"{merge_sha}:refs/heads/{ctx.branch}",
-                                home=ctx.home)
+        qs.push(ctx, wt, "-q", "origin", f"{merge_sha}:refs/heads/{ctx.branch}")
     elif method == "fast_forward":
-        prepush.supervisor_push(ctx.clone, "-q", "origin", f"{verified}:refs/heads/{ctx.branch}",
-                                home=ctx.home)
+        qs.push(ctx, ctx.clone, "-q", "origin", f"{verified}:refs/heads/{ctx.branch}")
         merge_sha = verified
     else:
         raise VerbError("bad_args", detail=f"merge method {method!r}")
@@ -488,8 +660,8 @@ def _merge(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, verifi
 
 def _merged_on_github(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any],
                       view: dict[str, Any]) -> None:
-    """GitHub says merged (our merge, perhaps before a crash): verify it reached the
-    integration branch, then record it"""
+    """GitHub says this task's own PR merged (our merge, perhaps before a crash; `_belongs`
+    already held): verify it reached the integration branch, then record it"""
     qs.fetch(ctx)
     tip = qs.cluster_ref(ctx)
     oid = (view.get("mergeCommit") or {}).get("oid")
@@ -513,7 +685,7 @@ def _land(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], head: str, method: s
         row = _pr_row(ctx, number)
         if row is not None and row["state"] == "open":
             machines.move_pr(ctx.conn, ctx.order_id, number, "open", "merged",
-                             sets={"merge_sha": merge_sha}, now=ctx.now)
+                             sets={"merge_sha": merge_sha, "head_sha": head}, now=ctx.now)
         elif row is None:
             ctx.conn.execute(
                 "INSERT INTO prs (order_id, number, task_id, base, head_sha, state, merge_sha,"
@@ -527,12 +699,14 @@ def _land(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], head: str, method: s
                 f"task {tid} integrated: PR #{number} merged into {ctx.branch} at "
                 f"{qs.short(merge_sha)} ({method}).", ctx.now)
         qs.put(ctx.conn, qs.key(ctx.order_id, "current"), None)
+        qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
+        qs.put(ctx.conn, qs.key(ctx.order_id, f"ci_timeout/{number}"), None)
     ctx.did(f"integrated {tid} PR #{number} ({method})")
     qs.checkpoint("queue.recorded")
     _tidy(ctx)
     if task["kind"] == "main_sync":
         mainsync.record_synced(ctx)
-    clones.refresh_lead_checkout(ctx.clone, ctx.cluster_id, ctx.home)
+    qs.refresh_lead(ctx)
 
 
 # -- repair -----------------------------------------------------------------------------------
@@ -543,18 +717,24 @@ def _repair(ctx: Ctx, task: sqlite3.Row, number: int | None, cause: str, brief: 
     on to the next ready PR"""
     tid = task["task_id"]
     live = qs.live_session(ctx.conn, tid)
+    run = qs.get(ctx.conn, qs.key(ctx.order_id, "tests"))
+    if number is not None and run and run.get("pr") == number:
+        qs.kill_tests(ctx)
     with db.write(ctx.conn):
         try:
             machines.move_task(ctx.conn, tid, "in_queue", "repair", reason=cause, now=ctx.now)
         except StateChanged:
             qs.put(ctx.conn, qs.key(ctx.order_id, "current"), None)
             return
-        if number is not None and _pr_row(ctx, number) is not None:
+        pr_row = _pr_row(ctx, number) if number is not None else None
+        if pr_row is not None and pr_row["task_id"] in (None, tid):
+            # never touch the review of a PR another task owns
             ctx.conn.execute(
                 "UPDATE prs SET verified_sha = NULL, ci_state = NULL, test_state = NULL,"
                 " ci_deadline = NULL, review_state = 'none', reviewer_session_id = NULL,"
-                " updated_at = ? WHERE order_id = ? AND number = ?",
+                " updated_at = ? WHERE order_id = ? AND number = ? AND state = 'open'",
                 (ctx.now, ctx.order_id, number))
+            qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
         qs.put(ctx.conn, qs.key(ctx.order_id, "current"), None)
         qs.put(ctx.conn, qs.key(tid, "repair"), {"cause": cause, "pr": number, "brief": brief})
         lead_note = f"task {tid} PR #{number} needs repair ({cause})"
@@ -593,6 +773,20 @@ def _spawn_repairer(ctx: Ctx, task_id: str) -> None:
     ctx.did(f"integrator {sid} repairs {task_id}")
 
 
+def _branch_landed(ctx: Ctx, task: sqlite3.Row, tip: str) -> bool:
+    """The remote task branch at `tip` holds nothing unmerged: `tip` is on the integration
+    branch, or it is the exact head of that task's PR recorded merged into it (a squash)"""
+    try:
+        if qs.contains(ctx, tip, qs.cluster_ref(ctx)):
+            return True
+    except gitcmd.GitError:
+        pass
+    row = ctx.conn.execute(
+        "SELECT 1 FROM prs WHERE order_id = ? AND task_id = ? AND state = 'merged' AND base = ?"
+        " AND head_sha = ?", (ctx.order_id, task["task_id"], ctx.branch, tip)).fetchone()
+    return row is not None
+
+
 def _tidy(ctx: Ctx) -> None:
     """Finish what a crash may have left: remote branches of integrated tasks, their live
     sessions, repairs without a repairer, main syncs without an integrator"""
@@ -600,17 +794,22 @@ def _tidy(ctx: Ctx) -> None:
     tasks = conn.execute("SELECT * FROM tasks WHERE order_id = ?", (ctx.order_id,)).fetchall()
     integrated = [t for t in tasks if t["state"] == "integrated"]
     if integrated:
-        listed = gitcmd.out("ls-remote", "--heads", "origin", f"refs/heads/work/{ctx.cluster_id}/*",
-                            cwd=ctx.clone)
-        remote = {line.split("\t", 1)[1].removeprefix("refs/heads/")
+        listed = qs.git("ls-remote", "--heads", "origin", f"refs/heads/work/{ctx.cluster_id}/*",
+                        cwd=ctx.clone, timeout=qs.GIT_REMOTE_TIMEOUT_S).stdout
+        remote = {line.split("\t", 1)[1].removeprefix("refs/heads/"): line.split("\t", 1)[0]
                   for line in listed.splitlines() if "\t" in line}
         for t in integrated:
             branch = _task_branch(ctx, t)
-            if branch in remote:
-                qs.checkpoint("queue.delete_branch")
-                prepush.supervisor_push(ctx.clone, "-q", "origin", "--delete",
-                                        f"refs/heads/{branch}", home=ctx.home)
-                ctx.did(f"deleted {branch}")
+            tip = remote.get(branch)
+            if tip is not None:
+                if _branch_landed(ctx, t, tip):
+                    qs.checkpoint("queue.delete_branch")
+                    qs.push(ctx, ctx.clone, "-q", "origin", "--delete", f"refs/heads/{branch}")
+                    ctx.did(f"deleted {branch}")
+                else:
+                    qs.tell_once(ctx, f"kept/{t['task_id']}",
+                                 f"task {t['task_id']} is integrated but its branch {branch} "
+                                 f"has commits past what merged ({qs.short(tip)}): kept.")
             if qs.live_session(conn, t["task_id"]) is not None:
                 ctx.sessions.end_task(conn, ctx.order_id, t["task_id"])
     for t in tasks:
@@ -619,6 +818,34 @@ def _tidy(ctx: Ctx) -> None:
         elif (t["state"] == "pending" and t["kind"] == "main_sync"
               and qs.live_session(conn, t["task_id"]) is None):
             mainsync.spawn_main_sync(ctx, t["task_id"])
+
+
+def _close_cancelled(ctx: Ctx) -> None:
+    """A cancelled task's PR is never taken; close it on GitHub once (`ghcmd.close_pr`: only a
+    PR based on the integration branch, never the PR to the default branch)"""
+    rows = ctx.conn.execute("SELECT * FROM tasks WHERE order_id = ? AND state = 'cancelled' AND"
+                            " pr IS NOT NULL", (ctx.order_id,)).fetchall()
+    for task in rows:
+        number = int(task["pr"])
+        done = qs.key(ctx.order_id, f"closed/{number}")
+        if qs.get(ctx.conn, done):
+            continue
+        view = ghcmd.view(ctx.repo, number, "number,state,baseRefName,headRefName,headRefOid")
+        if view.get("state") == "OPEN":
+            if view.get("baseRefName") != ctx.branch:
+                qs.tell_once(ctx, f"closed/{number}",
+                             f"cancelled task {task['task_id']}: PR #{number} is not based on "
+                             f"{ctx.branch}; the cluster leaves it open.")
+                qs.store(ctx.conn, done, True)
+                continue
+            ghcmd.close_pr(ctx.repo, number, base=ctx.branch, default_branch=ctx.default_branch,
+                           protected=[ctx.order()["main_pr"]])
+            ctx.did(f"closed PR #{number} of cancelled task {task['task_id']}")
+        with db.write(ctx.conn):
+            row = _pr_row(ctx, number)
+            if row is not None and row["state"] == "open" and view.get("state") != "MERGED":
+                machines.move_pr(ctx.conn, ctx.order_id, number, "open", "closed", now=ctx.now)
+            qs.put(ctx.conn, done, True)
 
 
 # -- the PR to the default branch --------------------------------------------------------------
@@ -639,11 +866,25 @@ def _summary(ctx: Ctx) -> str:
     return ctx.order()["brief"]
 
 
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
+    """Title (one line) and body, within GitHub's limits"""
     order = ctx.order()
-    body = (f"{_summary(ctx)}\n\n---\nOpened by the cluster for order {ctx.order_id} "
-            f"({ctx.branch}). The cluster never merges this PR: you do.")
-    return order["title"], body
+    footer = (f"\n\n---\nOpened by the cluster for order {ctx.order_id} ({ctx.branch}). The "
+              "cluster never merges this PR: you do.")
+    title = " ".join(str(order["title"]).split()) or ctx.order_id
+    body = _clip(_summary(ctx), BODY_MAX - len(footer)) + footer
+    return _clip(title, TITLE_MAX), body
+
+
+def _body_file(ctx: Ctx, body: str) -> str:
+    path = layout.cluster_dir(ctx.cluster_id, ctx.home) / "main-pr-body.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    return str(path)
 
 
 def _main_pr(ctx: Ctx) -> int | None:
@@ -657,8 +898,8 @@ def _main_pr(ctx: Ctx) -> int | None:
         qs.store(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"),
                  {"action": "create", "at": ctx.now})
         qs.checkpoint("final.create")
-        ghcmd.run(["pr", "create", "--base", ctx.default_branch, "--head", ctx.branch,
-                   "--title", title, "--body", body], repo=ctx.repo)
+        ghcmd.run(["pr", "create", f"--base={ctx.default_branch}", f"--head={ctx.branch}",
+                   f"--title={title}", f"--body-file={_body_file(ctx, body)}"], repo=ctx.repo)
         qs.checkpoint("final.created")
         found = ghcmd.list_prs(ctx.repo, head=ctx.branch, base=ctx.default_branch)
         if not found:
@@ -674,6 +915,15 @@ def _main_pr(ctx: Ctx) -> int | None:
 
 
 def _finish_step(ctx: Ctx) -> None:
+    _finish(ctx)
+    order = ctx.order()
+    if order["state"] == "finishing" and order["reason"] == "resync":
+        prior = ctx.result.waiting.get(ctx.order_id)
+        ctx.wait(ctx.order_id, f"re-syncing with {ctx.default_branch}"
+                 + (f": {prior}" if prior else ""))
+
+
+def _finish(ctx: Ctx) -> None:
     conn = ctx.conn
     open_tasks = [r["task_id"] for r in conn.execute(
         "SELECT task_id FROM tasks WHERE order_id = ? AND state NOT IN (?, ?, ?)",
@@ -697,29 +947,50 @@ def _finish_step(ctx: Ctx) -> None:
         return
     title, body = _main_pr_text(ctx)
     if view.get("title") != title or (view.get("body") or "").strip() != body.strip():
-        ghcmd.run(["pr", "edit", str(number), "--title", title, "--body", body], repo=ctx.repo)
+        ghcmd.run(["pr", "edit", str(number), f"--title={title}",
+                   f"--body-file={_body_file(ctx, body)}"], repo=ctx.repo)
         ctx.did(f"PR #{number}: title and body updated")
     row = _ensure_pr_row(ctx, number, None, view, None)
     cluster_sha = qs.rev(ctx, qs.cluster_ref(ctx))
     if view.get("headRefOid") != cluster_sha:
         ctx.wait(ctx.order_id, "the PR to the default branch has not caught up with the branch")
         return
+    pause = qs.get(conn, qs.key(ctx.order_id, f"ci_timeout/{number}"))
+    if pause:
+        if (view.get("headRefOid") == pause.get("sha")
+                and _rollup_sig(view) == pause.get("sig")):
+            ctx.wait(ctx.order_id, f"CI timed out on {qs.short(pause.get('sha'))}; waiting for "
+                     "new CI activity")
+            return
+        with db.write(conn):
+            qs.put(conn, qs.key(ctx.order_id, f"ci_timeout/{number}"), None)
+            qs.put(conn, qs.key(ctx.order_id, f"told/ci_timeout/{number}"), None)
+            conn.execute("UPDATE prs SET verified_sha = NULL WHERE order_id = ? AND number = ?",
+                         (ctx.order_id, number))
+        row = _pr_row(ctx, number) or row
     state, detail = _ci_state(ctx, number, view, row)
     if state == "pending":
         ctx.wait(ctx.order_id, detail)
         return
-    if state in ("red", "timeout"):
-        cause = "ci_red" if state == "red" else "ci_timeout"
+    if state == "timeout":
+        qs.store(conn, qs.key(ctx.order_id, f"ci_timeout/{number}"),
+                 {"sha": view.get("headRefOid"), "sig": _rollup_sig(view), "checked": ctx.now})
+        qs.tell_once(ctx, f"ci_timeout/{number}",
+                     f"PR #{number} to {ctx.default_branch}: CI timed out ({detail}). It waits "
+                     "for new CI activity; nothing was sent back to work.")
+        ctx.wait(ctx.order_id, detail)
+        return
+    if state == "red":
         with db.write(conn):
-            machines.move_order(conn, ctx.order_id, "finishing", "running", reason=cause,
+            machines.move_order(conn, ctx.order_id, "finishing", "running", reason="ci_red",
                                 now=ctx.now)
             conn.execute("UPDATE prs SET verified_sha = NULL, ci_state = NULL, test_state = NULL,"
                          " ci_deadline = NULL WHERE order_id = ? AND number = ?",
                          (ctx.order_id, number))
             qs.tell(conn, ctx.order_id,
-                    f"PR #{number} to {ctx.default_branch} is not green ({cause}): {detail}\n"
+                    f"PR #{number} to {ctx.default_branch} is not green (ci_red): {detail}\n"
                     "Fix it with tasks, then `cluster complete` again.", ctx.now)
-        ctx.did(f"PR #{number} to {ctx.default_branch}: {cause}, back to running")
+        ctx.did(f"PR #{number} to {ctx.default_branch}: ci_red, back to running")
         return
     with db.write(conn):
         machines.move_order(conn, ctx.order_id, "finishing", "ready_for_main", reason="green",
@@ -753,6 +1024,7 @@ def _main_pr_settled(ctx: Ctx, view: dict[str, Any] | None = None) -> bool:
         if to == "merged":
             events.append_for_order(ctx.conn, "merged", ctx.order_id, ts=ctx.now, pr=number,
                                     merge_sha=merge_sha)
+        qs.put(ctx.conn, qs.key(ctx.order_id, "resync_at"), None)
     if to == "merged":
         mainsync.request_project_sync(ctx.conn, ctx.project, except_order=ctx.order_id,
                                       why=f"{ctx.order_id} merged", now=ctx.now)
@@ -765,8 +1037,19 @@ def _ready_step(ctx: Ctx) -> None:
         return
     main_sha = qs.rev(ctx, qs.default_ref(ctx))
     cluster_sha = qs.rev(ctx, qs.cluster_ref(ctx))
-    if main_sha and cluster_sha and not qs.contains(ctx, main_sha, cluster_sha):
-        with db.write(ctx.conn):
-            machines.move_order(ctx.conn, ctx.order_id, "ready_for_main", "finishing",
-                                reason="resync", now=ctx.now)
-        ctx.did(f"{ctx.default_branch} moved: re-sync and re-verify")
+    if not (main_sha and cluster_sha) or qs.contains(ctx, main_sha, cluster_sha):
+        return
+    last = qs.get(ctx.conn, qs.key(ctx.order_id, "resync_at"))
+    conflicting = qs.clean_merge_tree(ctx, cluster_sha, main_sha) is None
+    due_at = float(last or 0) + ctx.resync_interval_s
+    if last is not None and ctx.now < due_at and not conflicting:
+        ctx.wait(ctx.order_id, f"{ctx.default_branch} moved; re-syncing with "
+                 f"{ctx.default_branch} in {int(due_at - ctx.now)} s")
+        return
+    with db.write(ctx.conn):
+        machines.move_order(ctx.conn, ctx.order_id, "ready_for_main", "finishing",
+                            reason="resync", now=ctx.now)
+        qs.put(ctx.conn, qs.key(ctx.order_id, "resync_at"), ctx.now)
+    ctx.wait(ctx.order_id, f"re-syncing with {ctx.default_branch}")
+    ctx.did(f"{ctx.default_branch} moved: re-sync and re-verify"
+            + (" (the PR conflicts)" if conflicting else ""))

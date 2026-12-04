@@ -7,7 +7,8 @@ CLAUDE_CONFIG_DIR, as with the real CLI:
     $FAKE_CLAUDE_STATE/sessions.json   the roster; keys starting "_" are the fake's own
     $FAKE_CLAUDE_STATE/config.json     per-test switches: {"resume": "normal" | "fork",
                                        "crash_restart_s": <seconds> | null,
-                                       "start_error": <stderr text> | null}
+                                       "start_error": <stderr text> | null,
+                                       "removed_resume": "same" | "fork"}
     $FAKE_CLAUDE_STATE/calls.jsonl     every invocation: argv and cwd
     $CLAUDE_CONFIG_DIR/.claude.json    trust: projects[<dir>].hasTrustDialogAccepted
     $CLAUDE_CONFIG_DIR/jobs/<short>/state.json            {"respawnFlags": [...]}
@@ -27,6 +28,9 @@ Step 6 (`docs/probes/2026-12-04-step6-real-cli.md`) behaviours modelled here:
   message; a `stop` before then cancels the restart. The restart happens lazily, at the first
   roster access past the delay.
 - Trust of a linked worktree is its main checkout's: it needs no entry of its own.
+- `removed_resume`: a resume of a session no longer in the roster continues it under its own
+  id ("same", the default, as the probes saw for Jarvis OS) or starts a copy ("fork"), so both
+  outcomes of the spec's guard 1 can be tested.
 - `start_error`: a start (`--bg` without `--resume`) prints that text on stderr and exits 1, for
   start failures the probes could not provoke (usage limit, authentication).
 """
@@ -430,7 +434,17 @@ def _revive_removed(state, rows, target, cwd, flags, prompt) -> tuple[str, str]:
     if not hits:
         raise CliError(f"No conversation found with session ID: {target}")
     sid = hits[0].stem
-    row = _new_row(state, sid, cwd, "", flags)
+    name = _flag(flags, "-n") or _flag(flags, "--name") or ""
+    if state.config().get("removed_resume") == "fork":
+        copy = str(uuid.uuid4())
+        row = _new_row(state, copy, cwd, name, flags)
+        Path(row["_transcript"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(row["_transcript"]).write_text(hits[0].read_text())
+        rows.append(row)
+        _save_flags(state, row["id"], flags)
+        _append(Path(row["_transcript"]), copy, cwd, [_user(prompt)])
+        return _backgrounded(row), f"note: started a copy as {row['id']}"
+    row = _new_row(state, sid, cwd, name, flags)
     row["_transcript"] = str(hits[0])
     rows.append(row)
     _save_flags(state, row["id"], flags)
@@ -582,7 +596,8 @@ class FakeClaude:
         self.configure(resume=mode)
 
     def configure(self, **switches) -> None:
-        """Set config switches (`resume`, `crash_restart_s`, `start_error`)"""
+        """Set config switches (`resume`, `crash_restart_s`, `start_error`,
+        `removed_resume`)"""
         _write_json(self.state.dir / "config.json", {**self.state.config(), **switches})
 
     def add_interactive(self, cwd: Path | str, name: str = "") -> str:

@@ -136,10 +136,11 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `pr_opened` | `task_id, pr, base, head_sha` |
 | `pr_state` | `task_id, pr, from, to` (internal PR mirror, 2.4) |
 | `integrated` | `task_id, pr, merge_sha, method` (`squash`, `merge`, `local`, `fast_forward`) |
-| `needs_repair` | `task_id, pr, cause` (`sync_conflict`, `ci_red`, `ci_timeout`, `review_fail`, `main_conflict`, `bad_pr`), `repairer_session_id` |
+| `needs_repair` | `task_id, pr, cause` (`sync_conflict`, `ci_red`, `review_fail`, `main_conflict`, `bad_pr`), `repairer_session_id` |
 | `synced` | `main_sha, cluster_sha` |
 | `ready_for_main` | `pr, url, head_sha` |
 | `merged` | `pr, merge_sha` |
+| `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason, surfaced` |
@@ -249,7 +250,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, sync request, repair brief) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, re-sync interval and last re-sync, things told once, sync request, repair brief) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -272,9 +273,9 @@ a reader never skips one. Events are kept for the store's life in v0.
 
 `cluster supervisor run`: one foreground process per host (`flock` on `supervisor.lock`), under a
 systemd user unit (`cluster supervisor unit` prints it). A 2-second tick applies new `commands`,
-question deadlines and the merge queue (one thread per order, so a slow `test_cmd` never blocks
-the loop); every tick it **reconciles** against one `claude agents --json --all` read, writing
-`as_of`.
+question deadlines and the merge queue (which reads a PR's checks from its status rollup,
+3.10; one thread per order, so a slow `test_cmd` never blocks the loop); every tick it
+**reconciles** against one `claude agents --json --all` read, writing `as_of`.
 
 **Spawn is recorded first.** The session row (state `spawning`, its `name`) is committed before
 `claude --bg` runs; reconcile adopts a roster entry by name. A `spawning` row with no roster entry
@@ -289,8 +290,8 @@ row by id or name is reported, never adopted or killed. **Fact (step 6, one kill
 `--bg` session whose process died (SIGKILL) was restarted by the CLI itself, same id, 16 s later,
 with the message "Continue from where you left off ... automatically restarted after its process
 exited unexpectedly"; in that one case it re-ran the interrupted command. So a session with no pid
-that the supervisor did not stop gets the **restart window** (configurable, default 30 s, about
-twice the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
+that the supervisor did not stop gets the **restart window** (configurable, default 60 s, about
+four times the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
 wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait), or
@@ -346,7 +347,7 @@ only a debug-log warning, so the supervisor checks the first hook payload's `age
 1. Not in the roster: resume with the full flag set, same id.
 2. Saved `respawnFlags` (`~/.claude/jobs/<short>/state.json`) lack `--settings <our file>`: refuse;
    `lost`.
-3. Any pid-less session not confirmed stopped by us, once the restart window (3.2, default 30 s)
+3. Any pid-less session not confirmed stopped by us, once the restart window (3.2, default 60 s)
    has passed without a pid, or with a pid: `claude stop`, wait until the pid is gone. **Fact (step 6, correcting probe C):** a stopped session's row has no `pid` key (not
    `pid: null`) and `state: stopped`, or keeps `state: done` if it had finished; a killed one has no
    `pid` and keeps its state (`working`) until the CLI restarts it (3.2).
@@ -459,10 +460,14 @@ prefixes above cover). Tracked `hooks`, `permissions` and other keys are allowed
 scalars replace), later wins: bundle `settings`; `roles.<role>.settings`; the cluster's part:
 first-class keys, `deny_tools`, `env` (`CLUSTER_HOME, CLUSTER_SESSION, CLUSTER_ROLE,
 CLUSTER_BRANCH`), `autoMemoryEnabled: false` (auto-memory writes under `~/.claude/projects`),
-`disableAllHooks: false`, the hooks. The spawn environment is the supervisor's own less a scrub
-list of names that would switch off or reroute the hook or override the settings file
-(`CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_SAFE_MODE`, `CLAUDE_CODE_SHELL_PREFIX`, `CLAUDE_ENV_FILE`,
-`ANTHROPIC_DEFAULT_*`, `BASH_ENV`, `PYTHONPATH`, ...: `harness.SCRUB_ENV`), plus that `env`.
+`disableAllHooks: false`, the hooks (`cluster hook --home <home> --session <id>`). The environment
+of every `claude` call is the supervisor's own less a scrub list of names that would switch off or
+reroute the hook or override the settings file (`CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_SAFE_MODE`,
+`CLAUDE_CODE_SHELL_PREFIX`, `CLAUDE_ENV_FILE`, `ANTHROPIC_DEFAULT_*`, `BASH_ENV`, `PYTHONPATH`,
+`CLUSTER_*`, ...: `harness.SCRUB_ENV`), with no `CLUSTER_*` added: identity travels only in the
+settings file's `env` and the hook command. A `--bg` session inherits the environment of the daemon
+that hosts it, and a call that finds no daemon starts one with its own environment (Jarvis OS issue
+1869), so the scrub list cannot be relied on once a daemon runs.
 
 **Setting sources:** `project` only (a session can write `.claude/settings.local.json`). **Fact
 (probes, A, `project,local`):** user plugin hooks dropped; the `--settings` hook ran; auth worked;
@@ -554,14 +559,21 @@ Nodes: orders and tasks. Edges are `depends_on`, `declared` or `observed`, proje
 
 ### 3.10 Merge queue
 
-**CI green:** every `--ci-check` succeeds on the head SHA (`gh pr checks --json`), and `--test-cmd`,
-if set, exits 0 in `wt/_verify` at that SHA. A check not reported within `ci_timeout` (default 45
-minutes) is `ci_timeout`.
+**CI green:** every `--ci-check` passes on the head SHA, read from the `statusCheckRollup` of the
+same `gh pr view --json` that returns `headRefOid` (so the checks are that head's); skipped and
+neutral pass, as GitHub counts a required check; a check not reported is pending. `--test-cmd` runs
+only if the order opts in (`queue.set_local_tests`; off by default, since the project's hosted CI,
+`ci_checks`, is the preferred signal): detached in `wt/_verify` at that SHA, recorded in `meta`
+(pid, log under the cluster home), polled by later ticks, killed at the deadline, one at a time per
+order, with credentials stripped (6). An order with neither signal waits, the lead told once. Not
+green within `ci_timeout` (default 45 minutes): the PR is paused with cause `ci_timeout`, the lead
+told once, never sent to repair; the queue moves on and retries it when its CI shows new activity
+(a new check result or a new head).
 
 Per cluster, one PR at a time. The supervisor takes the **first ready** PR in `delivered` order:
 `in_queue`, every edge target `integrated`. Blocked PRs are skipped, not waited on.
 1. `gh pr update-branch`. Conflict: `sync_conflict`.
-2. CI green on the new head, else `ci_red` or `ci_timeout`.
+2. CI green on the new head, else `ci_red` (repair) or `ci_timeout` (paused).
 3. A fresh reviewer reads the diff and calls `cluster review`. Fail: `review_fail`.
 4. Re-read the PR: base still `cluster/<id>`, head equal to the verified SHA. A `work` task:
    `gh pr merge <n> --<method> --match-head-commit <sha>`. A `main_sync` task: `git push origin
@@ -569,10 +581,17 @@ Per cluster, one PR at a time. The supervisor takes the **first ready** PR in `d
    delete the task branch; end the worker.
 
 A PR is synced only when it is taken; the others go stale and wait. CI results belong to a head
-SHA, so a PR already containing the cluster head keeps its green; a review verdict survives a
-sync the queue made, not a new head from the author. A PR whose base is not exactly
-`cluster/<id>` (above all `main`), whose head is not its task's branch, or that is closed, is
-never merged: `needs_repair` `bad_pr`. **Merge method** per order (`queue.set_merge_method`):
+SHA, so a PR already containing the cluster head keeps its green. A review verdict is bound to the
+head the reviewer was given (`meta`); a later head keeps it only if it is that head plus the
+queue's own syncs: each a merge commit whose first parent leads back to the reviewed head, whose
+second parent is on `cluster/<id>`, and whose tree equals a clean `git merge-tree` of the two.
+Anything else, or the PR leaving the queue's hand (blocked again, repaired, paused), resets the
+review. A PR whose base is not exactly `cluster/<id>` (above all `main`), whose head is not its
+task's branch, that another task delivered, or that is closed, is never merged: `needs_repair`
+`bad_pr`; this check runs before a PR GitHub reports merged counts as landed. A task branch is
+deleted only when its tip is on `cluster/<id>` or is the head of that task's PR recorded merged
+(a squash); else it is kept and the lead told. A cancelled task's PR is never taken and is closed
+(`ghcmd.close_pr`, the only close: a PR based on `cluster/<id>`, never the PR to `main`). **Merge method** per order (`queue.set_merge_method`):
 `auto` asks `gh repo view` what the repository allows: `squash` if allowed (a squash-only
 repository included), else `merge`, else `local`: the supervisor merges in `wt/_sync` with
 `--no-ff` and pushes `cluster/<id>` fast-forward (GitHub marks the PR merged). Each external
@@ -590,8 +609,13 @@ adopted, its title and body set from the lead's summary), and CI green on its he
 cluster branch (project CI runs on `pull_request`), else `running` with the lead told; then
 `ready_for_main`. Main is synced at start (recorded only), here, on `sync`, and, for every other
 open cluster, after each `merged` in the project; a `ready_for_main` order whose `main` moved goes
-back to `finishing` to re-sync and re-verify. The supervisor polls the PR for the user's merge or
-close; it never merges it.
+back to `finishing` to re-sync and re-verify ("re-syncing with `main`"), at most once per re-sync
+interval (`queue.set_resync_interval`, default 10 minutes) unless the PR now conflicts. Its title
+and body go by `--title=<v>` and `--body-file` (a file under the cluster home), cut to GitHub's
+limits (256 and 65536 characters). The supervisor polls the PR for the user's merge or close; it
+never merges or closes it. Every `gh` and `git` call has a timeout and a retry budget below the
+queue lease; a failure inside a tick is a `queue_error` event, told to the lead once, never a
+crash.
 
 ## 4. The thin client
 
@@ -621,7 +645,17 @@ Python or curl using `gh auth token`; a `claude -p` child loading user settings;
 settings hook. A session can read the user's credentials. A project's own git hooks run only from
 the clone's `.git/hooks`: hooks kept elsewhere and reached through `core.hooksPath` (a
 `.husky`-style directory) do not run, since the pin replaces that value. A hooksPath change made
-between two `ensure_guard` runs is open until the next one.
+between two `ensure_guard` runs is open until the next one. The spawn environment's scrub list
+(3.6) holds only when the cluster's call starts the daemon: a session takes the environment of
+whichever client started it, the user's own included.
+
+The local test command (`--test-cmd`, opt-in per order, 3.10) runs worker-written code on the
+supervisor's machine. It is **credential stripping, not a sandbox**: a scratch `HOME` (no user git
+or `gh` config), no `GH_*`, `GITHUB_*`, `SSH_*` or agent variables, `GIT_TERMINAL_PROMPT=0`,
+`GIT_ASKPASS` failing, no system or global git config, `credential.helper` emptied and
+`remote.origin.pushurl` pointed nowhere through `GIT_CONFIG_*` for that process. The network stays
+on, and the code can read any file the user can (a token file included) and use it. The project's
+hosted CI (`ci_checks`) is the preferred signal.
 
 Optional, costs nothing, where the plan allows: a ruleset on `main` requiring a pull request (no new
 identity; it stops direct pushes by anything, scripts included), and one on `cluster/*` requiring

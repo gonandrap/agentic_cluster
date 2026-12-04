@@ -332,7 +332,10 @@ def test_compose_invariants(role):
     assert s["disableAllHooks"] is False
     assert set(s["hooks"]) == set(harness.HOOK_EVENTS)
     for event, groups in s["hooks"].items():
-        assert groups == [{"hooks": [{"type": "command", "command": "cluster hook"}]}], event
+        c = ctx(role)
+        command = (f"cluster hook --home {CLUSTER_HOME} --session {c.session_id} --role {role}"
+                   f" --branch {c.branch} --user-home {c.home} --config-dir {c.home}/.claude")
+        assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
     assert s["permissions"]["defaultMode"] == m["permission_mode"]
     assert s["autoCompactWindow"] == m["autocompact_window"]
@@ -468,8 +471,8 @@ def test_fake_session_runs_the_registered_hook(fake_claude: FakeClaude, tmp_path
         ("PreToolUse", "mcp__github__merge_pull_request"),
         ("PostToolUse", "mcp__github__merge_pull_request"),
         ("Stop", None), ("StopFailure", None)]
-    assert all(r["argv"] == ["hook"] and r["session"] == "s-00000002"
-               and r["role"] == "worker" for r in runs)
+    assert all(r["argv"][:5] == ["hook", "--home", CLUSTER_HOME, "--session", "s-00000002"]
+               and r["session"] == "s-00000002" and r["role"] == "worker" for r in runs)
     saved = fake_claude.respawn_flags(key) or []
     assert saved[saved.index("--settings") + 1] == out.settings_path
 
@@ -572,14 +575,16 @@ def test_auto_memory_is_off_in_every_session():
         assert out.settings["autoMemoryEnabled"] is False
 
 
-def test_process_env_scrubs_hook_disabling_names():
+def test_process_env_scrubs_hook_disabling_names_and_adds_no_identity():
+    """No CLUSTER_* in the process: a call that starts the daemon would hand it to every later
+    session, the user's own included; identity is in the settings file only"""
     out = harness.compose(harness.load_default(), "worker", ctx("worker"))
     base = {"PATH": "/usr/bin", "HOME": "/home/u", "GH_TOKEN": "t", "CLAUDE_CODE_SIMPLE": "1",
             "CLAUDE_CODE_SHELL_PREFIX": "/usr/bin/true", "CLAUDE_ENV_FILE": "/tmp/e",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "x", "CLUSTER_SESSION": "s-forged",
             "GIT_CONFIG_COUNT": "1", "PYTHONPATH": "/tmp", "BASH_ENV": "/tmp/b"}
-    assert out.process_env(base) == {"PATH": "/usr/bin", "HOME": "/home/u", "GH_TOKEN": "t",
-                                     **out.env}
+    assert out.process_env(base) == {"PATH": "/usr/bin", "HOME": "/home/u", "GH_TOKEN": "t"}
+    assert out.env.items() <= out.settings["env"].items()
 
 
 def test_default_reviewer_effort_is_medium():

@@ -12,7 +12,15 @@ continue the current turn. Reading from a stored offset, lines before the first 
 a turn that started earlier (`Turn.continued`).
 
 Reading is bounded (`MAX_BYTES` per call) and stops after the last complete line, so the
-returned `offset` is always a line boundary to store and resume from.
+returned `offset` is always a line boundary to store and resume from. Exact resumption: one
+message's lines can fall on both sides of a stored offset, so the caller also stores
+`last_message_id` (the last call counted; `sessions.record_usage` keeps it in the `usage` JSON)
+and passes it back; lines of that id are not counted again (every line of a call repeats the
+same usage, step 6). A file now shorter than the stored offset is not re-read from 0 (that
+would add everything again): the read counts nothing, returns the file's size as the new offset
+and sets `reset`. A compaction summary entry (`isCompactSummary`) continues the current turn;
+the probes did not measure a compaction's effect on the file (compaction is expected to append
+to it), so a shrink is handled as above whatever its cause.
 """
 
 import json
@@ -68,6 +76,10 @@ class Usage:
     from_offset: int
     offset: int
     turns: list[Turn]
+    #: The last call counted (this read's, else the one passed in): store it with `offset`
+    last_message_id: str | None = None
+    #: The file was shorter than `from_offset`: nothing was counted
+    reset: bool = False
 
     @property
     def calls(self) -> list[Call]:
@@ -82,9 +94,8 @@ class Usage:
 
     @property
     def start_context(self) -> int | None:
-        """The first call's reads of the session's first turn; only known reading from 0"""
-        if self.from_offset != 0:
-            return None
+        """The first call's reads in this read (the session's start context when nothing was
+        counted before: the caller keeps the first value it gets)"""
         first = next((t for t in self.turns if t.calls), None)
         return first.first_call_reads if first else None
 
@@ -112,7 +123,7 @@ def _int(v: Any) -> int:
 
 def _prompt_kind(obj: dict[str, Any]) -> str | None:
     """The kind of turn a user entry starts, or None if it continues the current one"""
-    if obj.get("isMeta"):
+    if obj.get("isMeta") or obj.get("isCompactSummary"):
         return None
     msg = obj.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
@@ -134,25 +145,26 @@ def _prompt_kind(obj: dict[str, Any]) -> str | None:
     return "prompt"
 
 
-def usage(path: Path | str, from_offset: int = 0, *, max_bytes: int = MAX_BYTES) -> Usage:
+def usage(path: Path | str, from_offset: int = 0, *, last_message_id: str | None = None,
+          max_bytes: int = MAX_BYTES) -> Usage:
     """Usage in the transcript at `path` past `from_offset` (a line boundary a previous call
-    returned). A missing file reads as nothing; a file shorter than the offset was rewritten
-    and is read from 0."""
+    returned), not counting `last_message_id` again. A missing file reads as nothing."""
     offset = max(0, int(from_offset))
     try:
         with open(path, "rb") as f:
             size = f.seek(0, 2)
             if size < offset:
-                offset = 0
+                return Usage(offset, size, [], last_message_id, reset=True)
             f.seek(offset)
             data = f.read(max_bytes)
     except OSError:
-        return Usage(offset, offset, [])
+        return Usage(offset, offset, [], last_message_id)
     end = data.rfind(b"\n")
     if end < 0:
-        return Usage(offset, offset, [])
+        return Usage(offset, offset, [], last_message_id)
     turns: list[Turn] = []
-    seen: set[str] = set()
+    seen: set[str] = {last_message_id} if last_message_id else set()
+    last = last_message_id
     for line in data[:end + 1].splitlines():
         try:
             obj = json.loads(line)
@@ -177,10 +189,11 @@ def usage(path: Path | str, from_offset: int = 0, *, max_bytes: int = MAX_BYTES)
         if not isinstance(u, dict):
             continue
         seen.add(mid)
+        last = mid
         if not turns:
             turns.append(Turn("continued" if offset else "prompt"))
         turns[-1].calls.append(Call(mid, str(model or ""), _int(u.get("input_tokens")),
                                     _int(u.get("output_tokens")),
                                     _int(u.get("cache_read_input_tokens")),
                                     _int(u.get("cache_creation_input_tokens"))))
-    return Usage(offset, offset + end + 1, turns)
+    return Usage(offset, offset + end + 1, turns, last)

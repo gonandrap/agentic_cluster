@@ -18,7 +18,8 @@ A worker sees only its brief: not the order, not your plan, not the other tasks.
 - A failed task: decide whether a replacement with a better brief is needed.
 - Repairs go to the worker by themselves; act only when one fails.
 - `cluster task send <task_id> '<text>'` corrects a running worker; `cluster task cancel <task_id>` stops one.
-- `cluster edge drop <edge_id> --reason '<why>'` only when you are sure two tasks do not conflict.
+- `cluster edge add <from> <to>` orders tasks; `cluster edge drop <edge_id> --reason '<why>'` only when sure they never conflict.
+- `cluster send <task_id> '<text>'` messages a worker.
 
 ## Keep your context small
 You live as long as the order, and everything you read stays with you. Read records only through `cluster status --order <order id>`. A delivery is a PR number: never read its diff, the code it changes, CI logs or session transcripts. Review is the reviewer's job.
