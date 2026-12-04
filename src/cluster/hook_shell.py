@@ -1,0 +1,437 @@
+"""A small POSIX-shell lexer for the PreToolUse guard (design 3.7)
+
+It does what the guard needs and no more: split a Bash tool command into simple commands at
+`;`, `&`, `&&`, `||`, `|`, `|&`, newlines, `(`, `)`; dequote words (single, double and `$'...'`
+quotes, backslashes, line continuations); collect redirections and here-documents; and hand
+back every nested command string (`$(...)`, backticks, `<(...)`, `>(...)`) for the guard to
+check in turn. `shlex` alone does not see command substitutions or redirections, so this is a
+character-level lexer with the same quoting rules.
+
+Expansions are resolved only where the value is known: `~`, and `$NAME` / `${NAME}` for the
+variables the caller passes plus any `NAME=value` assigned earlier in the same command line.
+Everything else (`$1`, `${x:-y}`, `$(...)`, arithmetic, an unknown variable) leaves OPAQUE in
+the word, so the guard can tell "this word is not what it looks like" from a literal.
+Unbalanced quotes or parentheses raise ParseError; the guard then falls back to a mention scan.
+"""
+
+import re
+from dataclasses import dataclass, field
+
+#: Stands in a word for an expansion whose value the lexer cannot know
+OPAQUE = "\x00"
+
+_OPERATORS = ("&&", "||", ";;", "|&", "&>>", "&>", ">>", ">|", ">&", "<<<", "<<-", "<<", "<>",
+              "<&", "<(", ">(", ";", "&", "|", "(", ")", "<", ">")
+_SEPARATORS = frozenset({"&&", "||", ";;", "|&", ";", "&", "|", "(", ")", "\n"})
+#: Redirections whose target is written to
+WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
+_REDIRECTS = WRITE_REDIRECTS | {"<", "<<<", ">&", "<&"}
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.S)
+_ANSI = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b",
+         "f": "\f", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+MAX_NESTED = 64
+
+
+class ParseError(ValueError):
+    """A command line the lexer cannot split with confidence"""
+
+
+@dataclass
+class Word:
+    text: str  # dequoted, known expansions applied, OPAQUE where unknown
+    raw: str   # the source text of the word
+    glob: bool = False  # an unquoted `*`, `?` or `[`: the shell expands it
+
+    @property
+    def opaque(self) -> bool:
+        return OPAQUE in self.text
+
+
+@dataclass
+class Redirect:
+    op: str
+    target: Word
+
+
+@dataclass
+class Command:
+    """One simple command: its words, redirections and here-document bodies"""
+
+    words: list[Word] = field(default_factory=list)
+    redirects: list[Redirect] = field(default_factory=list)
+    heredocs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Parsed:
+    commands: list[Command]
+    nested: list[str]          # command strings inside substitutions, to check in turn
+    separators: list[str]      # operators seen between commands, in order
+
+    @property
+    def simple(self) -> bool:
+        """Exactly one command: no operator, substitution, redirection or here-document"""
+        return (len(self.commands) == 1 and not self.nested
+                and not [s for s in self.separators if s != "\n"]
+                and not self.commands[0].redirects and not self.commands[0].heredocs)
+
+
+def assignment(text: str) -> tuple[str, str] | None:
+    """`NAME=value` as (name, value), else None"""
+    m = _ASSIGNMENT.fullmatch(text)
+    return (m.group(1), m.group(2)) if m else None
+
+
+class _Lexer:
+    def __init__(self, src: str, variables: dict[str, str]):
+        self.s = src
+        self.n = len(src)
+        self.i = 0
+        self.vars = dict(variables)
+        self.commands: list[Command] = []
+        self.nested: list[str] = []
+        self.separators: list[str] = []
+        self.cmd = Command()
+        self.buf: list[str] = []
+        self.started = False
+        self.word_start = 0
+        self.pending_redirect: str | None = None
+        self.pending_heredoc: str | None = None   # "<<" or "<<-": the next word is a delimiter
+        self.heredocs: list[tuple[str, bool, bool, Command]] = []  # delim, strip, expand, cmd
+        self.quoted_in_word = False
+        self.glob_in_word = False
+
+    # -- words
+
+    def add(self, text: str, quoted: bool = False) -> None:
+        if not self.started:
+            self.started = True
+            self.word_start = self.i
+        self.buf.append(text)
+        self.quoted_in_word = self.quoted_in_word or quoted
+
+    def end_word(self) -> None:
+        if not self.started:
+            return
+        word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word)
+        quoted = self.quoted_in_word
+        self.buf, self.started, self.quoted_in_word = [], False, False
+        self.glob_in_word = False
+        if self.pending_heredoc is not None:
+            strip = self.pending_heredoc == "<<-"
+            self.pending_heredoc = None
+            self.heredocs.append((word.text, strip, not quoted, self.cmd))
+        elif self.pending_redirect is not None:
+            self.cmd.redirects.append(Redirect(self.pending_redirect, word))
+            self.pending_redirect = None
+        else:
+            self.cmd.words.append(word)
+
+    def end_command(self, sep: str) -> None:
+        self.end_word()
+        if self.pending_redirect is not None or self.pending_heredoc is not None:
+            raise ParseError("redirection without a target")
+        cmd = self.cmd
+        if cmd.words or cmd.redirects or cmd.heredocs:
+            self.commands.append(cmd)
+            # `NAME=value` alone sets a shell variable later words may expand
+            if cmd.words and all(assignment(w.text) for w in cmd.words):
+                for w in cmd.words:
+                    name, value = assignment(w.text) or ("", "")
+                    if OPAQUE in value:
+                        self.vars.pop(name, None)
+                    else:
+                        self.vars[name] = value
+        self.cmd = Command()
+        self.separators.append(sep)
+
+    # -- the scan
+
+    def run(self) -> Parsed:
+        s, n = self.s, self.n
+        while self.i < n:
+            c = s[self.i]
+            if c == "\\":
+                if self.i + 1 < n and s[self.i + 1] == "\n":
+                    self.i += 2
+                    continue
+                self.add(s[self.i + 1] if self.i + 1 < n else "", quoted=True)
+                self.i += 2
+            elif c in " \t":
+                self.end_word()
+                self.i += 1
+            elif c == "\n":
+                self.end_command("\n")
+                self.i += 1
+                self.read_heredocs()
+            elif c == "#" and not self.started:
+                end = s.find("\n", self.i)
+                self.i = n if end < 0 else end
+            elif c == "'":
+                end = s.find("'", self.i + 1)
+                if end < 0:
+                    raise ParseError("unclosed single quote")
+                self.add(s[self.i + 1:end], quoted=True)
+                self.i = end + 1
+            elif c == '"':
+                self.double_quoted()
+            elif c == "$":
+                self.dollar(in_dq=False)
+            elif c == "`":
+                self.backtick()
+            elif c == "~" and (not self.started or (self.buf and self.buf[-1].endswith("="))):
+                nxt = s[self.i + 1] if self.i + 1 < n else ""
+                if nxt in ("", "/", " ", "\t", "\n", ";", "&", "|", ")", ":"):
+                    self.add(self.vars.get("HOME", OPAQUE))
+                else:
+                    self.add(OPAQUE)  # ~user
+                    while self.i + 1 < n and re.match(r"[\w.-]", s[self.i + 1]):
+                        self.i += 1
+                self.i += 1
+            elif c in ";&|()<>":
+                self.operator()
+            else:
+                self.add(c)
+                self.glob_in_word = self.glob_in_word or c in "*?["
+                self.i += 1
+        self.end_command("\n")
+        if self.heredocs:
+            raise ParseError("here-document without a body")
+        if self.pending_heredoc is not None:
+            raise ParseError("here-document without a delimiter")
+        return Parsed(self.commands, self.nested, [x for x in self.separators[:-1]])
+
+    def operator(self) -> None:
+        s = self.s
+        op = next(o for o in _OPERATORS if s.startswith(o, self.i))
+        if op in ("<(", ">("):
+            end = _balanced(s, self.i + 1)
+            self.nest(s[self.i + 2:end])
+            self.add(OPAQUE)
+            self.i = end + 1
+            return
+        if op in _REDIRECTS or op in ("<<", "<<-"):
+            # `2>` / `2>&1`: digits right before the operator name a descriptor, not a word
+            if self.started and "".join(self.buf).isdigit() and self.i == self.word_start + len(
+                    "".join(self.buf)):
+                self.buf, self.started = [], False
+            self.end_word()
+            if op in ("<<", "<<-"):
+                self.pending_heredoc = op
+            else:
+                self.pending_redirect = op
+            self.i += len(op)
+            return
+        self.i += len(op)
+        self.end_command(op)
+
+    def double_quoted(self) -> None:
+        s, n = self.s, self.n
+        self.add("", quoted=True)
+        self.i += 1
+        while True:
+            if self.i >= n:
+                raise ParseError("unclosed double quote")
+            c = s[self.i]
+            if c == '"':
+                self.i += 1
+                return
+            if c == "\\" and self.i + 1 < n and s[self.i + 1] in '$`"\\\n':
+                if s[self.i + 1] != "\n":
+                    self.add(s[self.i + 1], quoted=True)
+                self.i += 2
+            elif c == "$":
+                self.dollar(in_dq=True)
+            elif c == "`":
+                self.backtick()
+            else:
+                self.add(c, quoted=True)
+                self.i += 1
+
+    def dollar(self, in_dq: bool) -> None:
+        s, n, i = self.s, self.n, self.i
+        nxt = s[i + 1] if i + 1 < n else ""
+        if nxt == "(":
+            end = _balanced(s, i + 1)
+            body = s[i + 2:end]
+            if body.startswith("(") and body.endswith(")"):
+                body = body[1:-1]  # $(( arithmetic )): may still hold a $(...)
+            self.nest(body)
+            self.add(OPAQUE, quoted=in_dq)
+            self.i = end + 1
+        elif nxt == "{":
+            end = s.find("}", i + 2)
+            if end < 0:
+                raise ParseError("unclosed ${")
+            inner = s[i + 2:end]
+            if _NAME.fullmatch(inner) and inner in self.vars:
+                self.add(self.vars[inner], quoted=in_dq)
+            else:
+                if "$" in inner or "`" in inner:
+                    self.nest(inner)
+                self.add(OPAQUE, quoted=in_dq)
+            self.i = end + 1
+        elif nxt == "'" and not in_dq:
+            self.i = i + 2
+            self.add(self.ansi_c(), quoted=True)
+        elif nxt == '"' and not in_dq:
+            self.i = i + 1
+            self.double_quoted()
+        else:
+            m = _NAME.match(s, i + 1)
+            if m:
+                name = m.group(0)
+                self.add(self.vars[name] if name in self.vars else OPAQUE, quoted=in_dq)
+                self.i = m.end()
+            elif nxt and (nxt.isdigit() or nxt in "@*#?$!-"):
+                self.add(OPAQUE, quoted=in_dq)
+                self.i = i + 2
+            else:
+                self.add("$", quoted=in_dq)
+                self.i = i + 1
+
+    def ansi_c(self) -> str:
+        s, n = self.s, self.n
+        out: list[str] = []
+        while True:
+            if self.i >= n:
+                raise ParseError("unclosed $'")
+            c = s[self.i]
+            if c == "'":
+                self.i += 1
+                return "".join(out)
+            if c == "\\" and self.i + 1 < n:
+                e = s[self.i + 1]
+                m = (re.match(r"x([0-9a-fA-F]{1,2})", s[self.i + 1:])
+                     or re.match(r"([0-7]{1,3})", s[self.i + 1:]))
+                if e in _ANSI:
+                    out.append(_ANSI[e])
+                    self.i += 2
+                elif m and e == "x":
+                    out.append(chr(int(m.group(1), 16)))
+                    self.i += 1 + len(m.group(0))
+                elif m:
+                    out.append(chr(int(m.group(1), 8)))
+                    self.i += 1 + len(m.group(0))
+                else:
+                    out.append(OPAQUE)  # \u, \c...: not worth decoding; unknown
+                    self.i += 2
+            else:
+                out.append(c)
+                self.i += 1
+
+    def backtick(self) -> None:
+        s, n = self.s, self.n
+        j = self.i + 1
+        body: list[str] = []
+        while j < n and s[j] != "`":
+            if s[j] == "\\" and j + 1 < n:
+                body.append(s[j + 1] if s[j + 1] in "`$\\" else s[j:j + 2])
+                j += 2
+            else:
+                body.append(s[j])
+                j += 1
+        if j >= n:
+            raise ParseError("unclosed backtick")
+        self.nest("".join(body))
+        self.add(OPAQUE)
+        self.i = j + 1
+
+    def nest(self, body: str) -> None:
+        if len(self.nested) >= MAX_NESTED:
+            raise ParseError("too many substitutions")
+        self.nested.append(body)
+
+    def read_heredocs(self) -> None:
+        """Here-document bodies follow the line that declared them"""
+        while self.heredocs:
+            delim, strip, expand, cmd = self.heredocs.pop(0)
+            lines: list[str] = []
+            found = False
+            while self.i < self.n:
+                end = self.s.find("\n", self.i)
+                line = self.s[self.i:] if end < 0 else self.s[self.i:end]
+                self.i = self.n if end < 0 else end + 1
+                if (line.lstrip("\t") if strip else line) == delim:
+                    found = True
+                    break
+                lines.append(line)
+            if not found:
+                raise ParseError(f"here-document not closed by {delim!r}")
+            body = "\n".join(lines)
+            cmd.heredocs.append(body)
+            if expand:
+                for sub in substitutions(body):
+                    self.nest(sub)
+
+
+def _balanced(s: str, i: int) -> int:
+    """Index of the `)` closing the `(` at s[i], skipping quotes and escapes"""
+    depth, j, n = 0, i, len(s)
+    while j < n:
+        c = s[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "'":
+            end = s.find("'", j + 1)
+            if end < 0:
+                raise ParseError("unclosed single quote")
+            j = end + 1
+            continue
+        if c == '"':
+            j += 1
+            while j < n and s[j] != '"':
+                j += 2 if s[j] == "\\" else 1
+            if j >= n:
+                raise ParseError("unclosed double quote")
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    raise ParseError("unbalanced parentheses")
+
+
+def substitutions(text: str) -> list[str]:
+    """The `$(...)` and backtick bodies in an expanding here-document"""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("$(", i):
+            end = _balanced(text, i + 1)
+            out.append(text[i + 2:end])
+            i = end + 1
+        elif text[i] == "`":
+            end = text.find("`", i + 1)
+            if end < 0:
+                raise ParseError("unclosed backtick")
+            out.append(text[i + 1:end])
+            i = end + 1
+        elif text[i] == "\\":
+            i += 2
+        else:
+            i += 1
+    return out
+
+
+def parse(src: str, variables: dict[str, str] | None = None) -> Parsed:
+    """Split a command line; ParseError when it cannot be split with confidence"""
+    return _Lexer(src, variables or {}).run()
+
+
+def expand_braces(text: str, limit: int = 64) -> list[str]:
+    """`a{b,c}d` as `abd`, `acd` (one level at a time, at most `limit` results)"""
+    out, todo = [], [text]
+    while todo and len(out) + len(todo) <= limit:
+        t = todo.pop()
+        m = re.search(r"\{([^{}]*,[^{}]*)\}", t)
+        if not m:
+            out.append(t)
+            continue
+        for part in m.group(1).split(","):
+            todo.append(t[:m.start()] + part + t[m.end():])
+    return out + todo
