@@ -489,8 +489,10 @@ def test_fake_session_hook_exit_2_blocks_the_tool(fake_claude: FakeClaude, tmp_p
 
 
 @pytest.mark.parametrize("swap", ["cluster-nope", "cluster-reviewer"])
-def test_fake_session_refuses_an_undefined_agent(fake_claude: FakeClaude, tmp_path, swap):
-    """`--agents` carries only the session's own role, so another role's name is undefined"""
+def test_fake_session_with_an_undefined_agent_runs_without_agent_type(
+        fake_claude: FakeClaude, tmp_path, swap):
+    """`--agents` carries only the session's own role, so another role's name is undefined.
+    Step 6: the real CLI starts anyway, with the default prompt and no `agent_type`"""
     cwd = tmp_path / "wt"
     cwd.mkdir()
     out = harness.compose(harness.load_default(), "worker", ctx(
@@ -498,9 +500,8 @@ def test_fake_session_refuses_an_undefined_agent(fake_claude: FakeClaude, tmp_pa
     out.write()
     flags = copy.copy(out.flags)
     flags[flags.index("--agent") + 1] = swap
-    proc = _spawn(flags, cwd, "w-1")
-    assert proc.returncode == 1
-    assert fake_claude.rows() == []
+    assert _spawn(flags, cwd, "w-1").returncode == 0
+    assert "agent_type" not in fake_claude.hook_payload("w-1")
 
 
 def test_fake_session_finds_installed_agents_without_agents_flag(fake_claude, tmp_path):
@@ -512,9 +513,11 @@ def test_fake_session_finds_installed_agents_without_agents_flag(fake_claude, tm
     flags = list(out.flags)
     i = flags.index("--agents")
     del flags[i:i + 2]
-    assert _spawn(flags, cwd, "l-1").returncode == 1
+    assert _spawn(flags, cwd, "l-1").returncode == 0
+    assert "agent_type" not in fake_claude.hook_payload("l-1")
     harness.install_agents(bundle, cwd, ["lead"])
     assert _spawn(flags, cwd, "l-2").returncode == 0
+    assert fake_claude.hook_payload("l-2")["agent_type"] == "cluster-lead"
 
 
 # -- the pass-through allowlist (review of PR 5)
