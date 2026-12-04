@@ -1,0 +1,110 @@
+"""The client's own configuration: `$CLUSTER_HOME/client.toml` (design 4)
+
+The cap lives here, never in the cluster. Every key is optional; the table of keys, types and
+defaults is in docs/client.md. `learn_cmd` unset files learnings to `client/learnings.md`;
+`learn_cmd = ""` files nothing (then `cluster inbox` lists them).
+
+Templates are split like a shell line (`shlex`) and each placeholder is substituted inside its
+argument, so a learning's text is one argument and is never parsed by a shell.
+"""
+
+import shlex
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .. import home
+
+FILE = "client.toml"
+JUDGES = ("user",)
+DEFAULT_CAP = 3
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Config:
+    cap: int = DEFAULT_CAP
+    notify_cmd: str | None = None
+    learn_cmd: str | None = None
+    tick_seconds: float = 2.0
+    poll_seconds: float = 60.0
+    remind_minutes: float = 30.0
+    judge: str = "user"
+    gh: str = "gh"
+    cluster_cmd: str | None = None
+
+    @property
+    def files_learnings(self) -> bool:
+        """False only when `learn_cmd = ""`: learnings stay in `cluster inbox`"""
+        return self.learn_cmd != ""
+
+
+def path(base: Path | None = None) -> Path:
+    return (base or home.cluster_home()) / FILE
+
+
+def _number(raw: dict[str, Any], key: str, default: float) -> float:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        raise ConfigError(f"{key} must be a positive number")
+    return float(value)
+
+
+def _template(raw: dict[str, Any], key: str) -> str | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"{key} must be a string")
+    try:
+        shlex.split(value)
+    except ValueError as exc:
+        raise ConfigError(f"{key}: {exc}") from exc
+    return value
+
+
+def parse(raw: dict[str, Any]) -> Config:
+    unknown = set(raw) - set(Config.__dataclass_fields__)
+    if unknown:
+        raise ConfigError(f"unknown keys: {', '.join(sorted(unknown))}")
+    cap = raw.get("cap", DEFAULT_CAP)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        raise ConfigError("cap must be an integer >= 1")
+    judge = raw.get("judge", "user")
+    if judge not in JUDGES:
+        raise ConfigError(f"judge must be one of {', '.join(JUDGES)} (an answering model is v1)")
+    gh = raw.get("gh", "gh")
+    if not isinstance(gh, str) or not gh:
+        raise ConfigError("gh must be a non-empty string")
+    return Config(cap=cap, notify_cmd=_template(raw, "notify_cmd"),
+                  learn_cmd=_template(raw, "learn_cmd"),
+                  tick_seconds=_number(raw, "tick_seconds", 2.0),
+                  poll_seconds=_number(raw, "poll_seconds", 60.0),
+                  remind_minutes=_number(raw, "remind_minutes", 30.0),
+                  judge=judge, gh=gh, cluster_cmd=_template(raw, "cluster_cmd"))
+
+
+def load(base: Path | None = None) -> Config:
+    """The configuration, defaults where the file or a key is missing"""
+    p = path(base)
+    if not p.exists():
+        return Config()
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{p}: {exc}") from exc
+    return parse(raw)
+
+
+def render(template: str, values: dict[str, str]) -> list[str]:
+    """A template's argv with each `{name}` replaced inside its own argument"""
+    out = []
+    for arg in shlex.split(template):
+        for name, value in values.items():
+            arg = arg.replace("{" + name + "}", value)
+        out.append(arg)
+    return out
