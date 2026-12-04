@@ -8,11 +8,33 @@ from pathlib import Path
 
 import pytest
 from gitfix import git
-from queue_fix import BRANCH, CID, DEFAULT, OID, REPO, World, complete, contains, parents, qs, world
+from queue_fix import (
+    BRANCH,
+    CID,
+    DEFAULT,
+    OID,
+    REPO,
+    USER_DESK,
+    World,
+    complete,
+    contains,
+    default_branch_violations,
+    parents,
+    qs,
+    world,
+)
 
 from cluster import db, graph, mainsync, queue
 
 W = f"work/{CID}"
+
+
+@pytest.fixture(autouse=True)
+def _default_branch_untouched(fake_gh):
+    """After every test here: nothing the cluster ran merged, closed, re-based or wrote via the
+    API against the default branch (from the fake gh's call log)"""
+    yield
+    assert default_branch_violations(fake_gh) == []
 
 
 @pytest.fixture
@@ -130,15 +152,36 @@ def test_semantic_conflict_red_after_sync_goes_to_repair_and_the_queue_moves_on(
     assert all(num(m) != str(two) for m in merges(w))
 
 
-def test_ci_timeout(conn, tmp_path, fake_gh):
+def test_ci_timeout_pauses_the_pr_tells_the_lead_once_and_retries_on_new_activity(
+        conn, tmp_path, fake_gh):
     w = world(conn, tmp_path, fake_gh, ci_timeout_min=1)
-    w.work("t-00000001", {"one.txt": "1\n"})
+    one = w.work("t-00000001", {"one.txt": "1\n"})
     w.tick()
     assert w.task("t-00000001")["state"] == "in_queue"
     w.tick(advance=90)
-    assert w.task("t-00000001")["state"] == "repair"
-    assert w.task("t-00000001")["reason"] == "ci_timeout"
-    assert "no green result within 1 min" in w.messages("s-w00000001")[-1]
+    assert w.task("t-00000001")["state"] == "in_queue"  # paused, not sent to repair
+    assert w.messages("s-w00000001") == []
+    told = [m for m in w.messages() if "CI timed out" in m]
+    assert len(told) == 1 and "no green result within 1 min" in told[0]
+    # the queue moves on meanwhile
+    two = w.work("t-00000002", {"two.txt": "2\n"})
+    for _ in range(25):  # only t2's heads turn green: t1's CI shows no activity
+        if w.task("t-00000002")["state"] == "integrated":
+            break
+        w.green(two)
+        w.approve(two)
+        w.tick()
+    assert w.task("t-00000002")["state"] == "integrated"
+    for _ in range(3):
+        w.tick(advance=120)
+    assert len([m for m in w.messages() if "CI timed out" in m]) == 1
+    assert w.task("t-00000001")["state"] == "in_queue"
+    assert "waiting for new CI activity" in w.results[-1].waiting["t-00000001"]
+    # new CI activity: unpaused, verified with a fresh deadline, merged
+    w.green(one)
+    w.tick(advance=queue.PAUSE_RECHECK_S + 1)  # a paused PR is re-read once a minute
+    assert "unpaused" in " ".join(w.results[-1].actions)
+    w.drive(w.integrated("t-00000001"))
 
 
 def test_red_check_and_failed_review_go_to_repair(w):
@@ -202,8 +245,10 @@ def test_base_change_blocks_the_merge(w, monkeypatch):
 
     w.drive(lambda: w.pr_row(one) is not None and w.pr_row(one)["review_state"] == "assigned",
             approve=False)
+    desk = w.tmp / USER_DESK  # someone else re-bases it, not the cluster
+    desk.mkdir()
     subprocess.run(["gh", "pr", "edit", str(one), "--repo", REPO, "--base", DEFAULT],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, cwd=desk)
     w.approve(one)
     monkeypatch.setattr(qs, "HOOK", edit_base)
     w.tick()
@@ -459,7 +504,7 @@ def test_final_pr_created_once_resynced_never_merged(w):
     w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
     assert len(w.events("ready_for_main")) == 2
     creates = [c for c in w.gh.calls() if c["argv"][:2] == ["pr", "create"]
-               and DEFAULT in c["argv"]]
+               and f"--base={DEFAULT}" in c["argv"]]
     assert len(creates) == 1
     for _ in range(3):
         w.tick()
@@ -468,14 +513,17 @@ def test_final_pr_created_once_resynced_never_merged(w):
     assert w.head(DEFAULT) == moved
 
 
-def test_the_users_merge_ends_the_order_and_siblings_sync(w, conn):
+@pytest.mark.parametrize("how", ["--merge", "--squash"])
+def test_the_users_merge_ends_the_order_and_siblings_sync(w, conn, how):
     from rows import order as row_order
     row_order(conn, "o-2", state="running", project="p")
     _finished_cluster(w)
     w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
     main = w.order()["main_pr"]
-    subprocess.run(["gh", "pr", "merge", str(main), "--repo", REPO, "--merge"], check=True,
-                   capture_output=True)  # the user, not the cluster
+    desk = w.tmp / USER_DESK
+    desk.mkdir()
+    subprocess.run(["gh", "pr", "merge", str(main), "--repo", REPO, how], check=True,
+                   capture_output=True, cwd=desk)  # the user, not the cluster
     w.tick()
     assert w.order()["state"] == "merged"
     [merged] = w.events("merged")

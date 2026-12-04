@@ -188,7 +188,10 @@ def _opts(args: list[str], values: set[str], flags: frozenset[str] | set[str] = 
     opts, rest, i = {}, [], 0
     while i < len(args):
         a = args[i]
-        if a in values:
+        name, eq, value = a.partition("=")
+        if a.startswith("--") and eq and name in values:
+            opts[name], i = value, i + 1
+        elif a in values:
             if i + 1 >= len(args):
                 raise GhError(f"flag needs an argument: {a}")
             opts[a], i = args[i + 1], i + 2
@@ -314,9 +317,12 @@ def pr_checks(data: dict, args: list[str]) -> str:
 
 
 def pr_edit(data: dict, args: list[str]) -> str:
-    opts, rest = _opts(args, REPO | {"--base", "-B", "--title", "-t", "--body", "-b"})
+    opts, rest = _opts(args, REPO | {"--base", "-B", "--title", "-t", "--body", "-b",
+                                     "--body-file", "-F"})
     repo, bare = _repo(data, opts)
     pr = _find(data, repo, rest)
+    if opts.get("--body-file") or opts.get("-F"):
+        opts["--body"] = Path(opts.get("--body-file") or opts["-F"]).read_text()
     base = opts.get("--base") or opts.get("-B")
     if base is not None:
         if sha_of(bare, base) is None:

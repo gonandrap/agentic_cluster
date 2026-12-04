@@ -20,7 +20,7 @@ changes.
 
 import sqlite3
 
-from . import clones, db, events, gitcmd, ids, layout, machines, prepush
+from . import db, events, gitcmd, ids, layout, machines
 from . import queuestate as qs
 from .queuestate import Ctx
 
@@ -51,7 +51,7 @@ def record_synced(ctx: Ctx) -> None:
     main_sha, cluster_sha = qs.rev(ctx, qs.default_ref(ctx)), qs.rev(ctx, qs.cluster_ref(ctx))
     if not main_sha or not cluster_sha:
         return
-    base = gitcmd.out("merge-base", main_sha, cluster_sha, cwd=ctx.clone)
+    base = qs.out("merge-base", main_sha, cluster_sha, cwd=ctx.clone)
     intent = qs.get(ctx.conn, qs.key(ctx.order_id, "intent"))
     landed = bool(intent and intent.get("action") == "main_merge"
                   and qs.contains(ctx, intent["main_sha"], cluster_sha))
@@ -100,22 +100,21 @@ def sync_main(ctx: Ctx, *, force: bool) -> str:
                {"action": "main_merge", "main_sha": main_sha, "cluster_sha": cluster_sha,
                 "at": ctx.now})
     wt = qs.aux_worktree(ctx, "_sync", cluster_sha)
-    p = gitcmd.run("merge", "--no-ff", "--no-edit", "-m",
-                   f"Merge {ctx.default_branch} into {ctx.branch}", main_sha, cwd=wt,
-                   check=False, config=qs.IDENT)
+    p = qs.git("merge", "--no-ff", "--no-edit", "-m",
+               f"Merge {ctx.default_branch} into {ctx.branch}", main_sha, cwd=wt, check=False,
+               config=qs.IDENT)
     if p.returncode != 0:
         files = qs.conflicted(wt)
-        gitcmd.run("merge", "--abort", cwd=wt, check=False)
+        qs.git("merge", "--abort", cwd=wt, check=False)
         if not files:
             raise gitcmd.GitError(["merge", main_sha], p.returncode, p.stderr)
         with db.write(ctx.conn):
             qs.put(ctx.conn, qs.key(ctx.order_id, "intent"), None)
         _main_conflict(ctx, main_sha, cluster_sha, files)
         return "conflict"
-    merge_sha = gitcmd.out("rev-parse", "HEAD", cwd=wt)
+    merge_sha = qs.out("rev-parse", "HEAD", cwd=wt)
     qs.checkpoint("main_sync.push")
-    prepush.supervisor_push(wt, "-q", "origin", f"{merge_sha}:refs/heads/{ctx.branch}",
-                            home=ctx.home)
+    qs.push(ctx, wt, "-q", "origin", f"{merge_sha}:refs/heads/{ctx.branch}")
     qs.checkpoint("main_sync.pushed")
     qs.fetch(ctx)
     if qs.rev(ctx, qs.cluster_ref(ctx)) != merge_sha:
@@ -123,7 +122,7 @@ def sync_main(ctx: Ctx, *, force: bool) -> str:
         return "not_due"
     ctx.did(f"merged {ctx.default_branch} {qs.short(main_sha)} into {ctx.branch}")
     record_synced(ctx)
-    clones.refresh_lead_checkout(ctx.clone, ctx.cluster_id, ctx.home)
+    qs.refresh_lead(ctx)
     return "synced"
 
 
