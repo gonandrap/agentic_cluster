@@ -283,8 +283,8 @@ row by id or name is reported, never adopted or killed. **Fact (step 6, one kill
 `--bg` session whose process died (SIGKILL) was restarted by the CLI itself, same id, 16 s later,
 with the message "Continue from where you left off ... automatically restarted after its process
 exited unexpectedly"; in that one case it re-ran the interrupted command. So a session with no pid
-that the supervisor did not stop gets the **restart window** (configurable, default 30 s, about
-twice the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
+that the supervisor did not stop gets the **restart window** (configurable, default 60 s, about
+four times the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
 wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait).
@@ -333,7 +333,7 @@ only a debug-log warning, so the supervisor checks the first hook payload's `age
 1. Not in the roster: resume with the full flag set, same id.
 2. Saved `respawnFlags` (`~/.claude/jobs/<short>/state.json`) lack `--settings <our file>`: refuse;
    `lost`.
-3. Any pid-less session not confirmed stopped by us, once the restart window (3.2, default 30 s)
+3. Any pid-less session not confirmed stopped by us, once the restart window (3.2, default 60 s)
    has passed without a pid, or with a pid: `claude stop`, wait until the pid is gone. **Fact (step 6, correcting probe C):** a stopped session's row has no `pid` key (not
    `pid: null`) and `state: stopped`, or keeps `state: done` if it had finished; a killed one has no
    `pid` and keeps its state (`working`) until the CLI restarts it (3.2).
@@ -445,10 +445,14 @@ prefixes above cover). Tracked `hooks`, `permissions` and other keys are allowed
 scalars replace), later wins: bundle `settings`; `roles.<role>.settings`; the cluster's part:
 first-class keys, `deny_tools`, `env` (`CLUSTER_HOME, CLUSTER_SESSION, CLUSTER_ROLE,
 CLUSTER_BRANCH`), `autoMemoryEnabled: false` (auto-memory writes under `~/.claude/projects`),
-`disableAllHooks: false`, the hooks. The spawn environment is the supervisor's own less a scrub
-list of names that would switch off or reroute the hook or override the settings file
-(`CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_SAFE_MODE`, `CLAUDE_CODE_SHELL_PREFIX`, `CLAUDE_ENV_FILE`,
-`ANTHROPIC_DEFAULT_*`, `BASH_ENV`, `PYTHONPATH`, ...: `harness.SCRUB_ENV`), plus that `env`.
+`disableAllHooks: false`, the hooks (`cluster hook --home <home> --session <id>`). The environment
+of every `claude` call is the supervisor's own less a scrub list of names that would switch off or
+reroute the hook or override the settings file (`CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_SAFE_MODE`,
+`CLAUDE_CODE_SHELL_PREFIX`, `CLAUDE_ENV_FILE`, `ANTHROPIC_DEFAULT_*`, `BASH_ENV`, `PYTHONPATH`,
+`CLUSTER_*`, ...: `harness.SCRUB_ENV`), with no `CLUSTER_*` added: identity travels only in the
+settings file's `env` and the hook command. A `--bg` session inherits the environment of the daemon
+that hosts it, and a call that finds no daemon starts one with its own environment (Jarvis OS issue
+1869), so the scrub list cannot be relied on once a daemon runs.
 
 **Setting sources:** `project` only (a session can write `.claude/settings.local.json`). **Fact
 (probes, A, `project,local`):** user plugin hooks dropped; the `--settings` hook ran; auth worked;
@@ -589,7 +593,9 @@ Python or curl using `gh auth token`; a `claude -p` child loading user settings;
 settings hook. A session can read the user's credentials. A project's own git hooks run only from
 the clone's `.git/hooks`: hooks kept elsewhere and reached through `core.hooksPath` (a
 `.husky`-style directory) do not run, since the pin replaces that value. A hooksPath change made
-between two `ensure_guard` runs is open until the next one.
+between two `ensure_guard` runs is open until the next one. The spawn environment's scrub list
+(3.6) holds only when the cluster's call starts the daemon: a session takes the environment of
+whichever client started it, the user's own included.
 
 Optional, costs nothing, where the plan allows: a ruleset on `main` requiring a pull request (no new
 identity; it stops direct pushes by anything, scripts included), and one on `cluster/*` requiring

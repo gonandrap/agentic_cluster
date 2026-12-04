@@ -627,8 +627,13 @@ class Composed:
     unset: tuple[str, ...] = SCRUB_ENV
 
     def process_env(self, base: Mapping[str, str]) -> dict[str, str]:
-        """The environment to spawn the session with, from the supervisor's own"""
-        return {**scrub_env(base), **self.env}
+        """The environment to spawn the session with: the supervisor's own less the scrub list,
+        and never `env` (`CLUSTER_*`): a `claude` call that starts the daemon hands it its
+        environment, and every session the daemon hosts later inherits it, the user's own
+        included. The identity travels in the settings file's `env` and the hook command. The
+        scrub list itself cannot be relied on once a daemon runs: a session takes the
+        environment of whichever client started the daemon (design 3.6)."""
+        return scrub_env(base)
 
     @property
     def settings_text(self) -> str:
@@ -644,10 +649,16 @@ class Composed:
         return path
 
 
-def hook_entries(cluster_bin: str = "cluster") -> dict[str, list[dict[str, Any]]]:
-    """The settings file's only hooks: `cluster hook` on each event. PreToolUse has no matcher,
-    so it sees every tool, Bash, file writes and `mcp__*` included (3.7)"""
+def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
+                 session_id: str | None = None) -> dict[str, list[dict[str, Any]]]:
+    """The settings file's only hooks: `cluster hook --home <home> --session <id>` on each
+    event, so the hook's identity never depends on the process environment (3.6). PreToolUse
+    has no matcher, so it sees every tool, Bash, file writes and `mcp__*` included (3.7)"""
     command = f"{_quote(cluster_bin)} hook"
+    if cluster_home is not None:
+        command += f" --home {_quote(cluster_home)}"
+    if session_id is not None:
+        command += f" --session {_quote(session_id)}"
     return {event: [{"hooks": [{"type": "command", "command": command}]}]
             for event in HOOK_EVENTS}
 
@@ -701,7 +712,7 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
         "effortLevel": effort,
         "env": {**env, "ENABLE_TOOL_SEARCH": "true" if m["tool_search"] else "false"},
         "disableAllHooks": False,
-        "hooks": hook_entries(ctx.cluster_bin),
+        "hooks": hook_entries(ctx.cluster_bin, ctx.cluster_home, ctx.session_id),
     }
     settings = deep_merge(deep_merge(m["settings"], spec["settings"]), cluster_part)
     # Replaced, not merged: nothing below the cluster may add to these
