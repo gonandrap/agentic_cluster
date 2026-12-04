@@ -5,7 +5,7 @@
 | 0 | ok | `{ok: true, ...}` |
 | 1 | refused: the contract's own error (`state_changed`, `no_ci`, ...) | `{ok: false, error}` |
 | 2 | bad arguments (`bad_args`) | `{ok: false, error: "bad_args"}` |
-| 3 | busy: the store stayed locked past `busy_timeout` | `{ok: false, error: "busy"}` |
+| 3 | busy: the store stayed locked past `busy_deadline` (db.py) | `{ok: false, error: "busy"}` |
 | 4 | internal: a crash or an unusable store (`internal`, `schema_too_new`) | `{ok: false, error}` |
 
 A crash never looks like a refusal: every exception reaching the boundary prints `internal`
@@ -20,6 +20,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import CONTRACT
+from .db import is_busy
 from .errors import VerbError
 from .schema import SchemaTooNew
 
@@ -48,7 +49,7 @@ def guarded(fn: Callable[[], dict[str, Any]], as_json: bool) -> int:
     except SchemaTooNew as exc:
         result = {"ok": False, "error": "schema_too_new", "detail": str(exc)}
     except sqlite3.OperationalError as exc:
-        if "locked" in str(exc) or "busy" in str(exc):
+        if is_busy(exc):  # SQLITE_LOCKED and every other error is internal
             result = {"ok": False, "error": "busy", "detail": str(exc)}
         else:
             result = _internal(exc)

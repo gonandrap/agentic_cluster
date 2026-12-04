@@ -77,7 +77,9 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "learning": ("cluster.session_verbs:run", 10),
     "delivered": ("cluster.session_verbs:run", 10),
     "review": ("cluster.session_verbs:run", 10),
-    "edge": ("cluster.graph:edge_verb", 11),
+    # `edge drop` is a lead verb: step 10 resolves the caller from its verb record, then
+    # calls `graph.drop_edge` (step 11) inside its write
+    "edge": ("cluster.session_verbs:run", 10),
     "harness": ("cluster.harness:harness_verb", 4),
     "hook": ("cluster.hook:main", 7),
     "supervisor": ("cluster.supervisor:main", 9),

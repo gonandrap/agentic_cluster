@@ -14,7 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import CONTRACT, db
-from .errors import VerbError
+from .errors import Busy, VerbError
 
 
 def canonical(args: Any) -> str:
@@ -98,6 +98,8 @@ def run(conn: sqlite3.Connection, *, command_id: str, verb: str, mode: str,
         conn.execute("SAVEPOINT verb")
         try:
             outcome = apply()
+        except Busy:
+            raise  # transient: never stored as this command's outcome; the retry runs afresh
         except VerbError as exc:
             conn.execute("ROLLBACK TO verb")
             outcome = exc.payload()
