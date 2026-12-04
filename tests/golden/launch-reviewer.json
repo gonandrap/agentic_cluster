@@ -1,0 +1,27 @@
+{
+  "env": {
+    "CLUSTER_BRANCH": "cluster/k-0000000a",
+    "CLUSTER_HOME": "/home/u/.cluster",
+    "CLUSTER_ROLE": "reviewer",
+    "CLUSTER_SESSION": "s-00000003"
+  },
+  "flags": [
+    "--agents",
+    "<agents json>",
+    "--agent",
+    "cluster-reviewer",
+    "--setting-sources",
+    "project",
+    "--settings",
+    "/home/u/.cluster/clusters/k-0000000a/settings/s-00000003.json",
+    "--permission-mode",
+    "auto",
+    "--model",
+    "opus",
+    "--effort",
+    "high",
+    "--autocompact",
+    "200000",
+    "--no-chrome"
+  ]
+}

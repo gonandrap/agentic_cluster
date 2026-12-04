@@ -1,0 +1,97 @@
+{
+  "agent": "cluster-integrator",
+  "autoCompactWindow": 200000,
+  "autoContinueAtUsageLimit": true,
+  "autoMode": {},
+  "claudeMdExcludes": [
+    "/home/u/.claude/CLAUDE.md",
+    "/home/u/.claude/rules/**",
+    "/home/u/.cluster/CLAUDE.md",
+    "/home/u/.cluster/CLAUDE.local.md",
+    "/home/u/.cluster/.claude/CLAUDE.md",
+    "/home/u/.cluster/.claude/rules/**",
+    "/home/u/CLAUDE.md",
+    "/home/u/CLAUDE.local.md",
+    "/home/CLAUDE.md",
+    "/home/CLAUDE.local.md",
+    "/home/.claude/CLAUDE.md",
+    "/home/.claude/rules/**",
+    "/CLAUDE.md",
+    "/CLAUDE.local.md",
+    "/.claude/CLAUDE.md",
+    "/.claude/rules/**"
+  ],
+  "disableAllHooks": false,
+  "disableBundledSkills": true,
+  "disableClaudeAiConnectors": true,
+  "effortLevel": "high",
+  "enabledPlugins": {},
+  "env": {
+    "CLUSTER_BRANCH": "work/k-0000000a/t-0000000c",
+    "CLUSTER_HOME": "/home/u/.cluster",
+    "CLUSTER_ROLE": "integrator",
+    "CLUSTER_SESSION": "s-00000004",
+    "ENABLE_TOOL_SEARCH": "true"
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "cluster hook",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "cluster hook",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "cluster hook",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "command": "cluster hook",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  },
+  "includeGitInstructions": false,
+  "model": "opus",
+  "permissions": {
+    "defaultMode": "auto",
+    "deny": [
+      "AskUserQuestion",
+      "EnterPlanMode",
+      "EnterWorktree",
+      "ExitWorktree",
+      "ListAgents",
+      "SendMessage",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "Workflow",
+      "Artifact",
+      "ArtifactComments",
+      "ArtifactData"
+    ]
+  }
+}
