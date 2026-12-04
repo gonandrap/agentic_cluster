@@ -5,7 +5,7 @@
 | 0 | ok | `{ok: true, ...}` |
 | 1 | refused: the contract's own error (`state_changed`, `no_ci`, ...) | `{ok: false, error}` |
 | 2 | bad arguments (`bad_args`) | `{ok: false, error: "bad_args"}` |
-| 3 | busy: the store stayed locked past `busy_timeout` | `{ok: false, error: "busy"}` |
+| 3 | busy: the store stayed locked past `busy_deadline` (db.py) | `{ok: false, error: "busy"}` |
 | 4 | internal: a crash or an unusable store (`internal`, `schema_too_new`) | `{ok: false, error}` |
 
 A crash never looks like a refusal: every exception reaching the boundary prints `internal`

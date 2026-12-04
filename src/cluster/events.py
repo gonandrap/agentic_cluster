@@ -54,8 +54,9 @@ def envelope(row: sqlite3.Row) -> dict[str, Any]:
 def read_after(conn: sqlite3.Connection, after: int, limit: int = 100) -> dict[str, Any]:
     """Events with `id > after`, oldest first, at most `limit`; `next_after` is the new cursor"""
     limit = max(1, min(limit, MAX_LIMIT))
-    rows = conn.execute(
+    rows = db.retrying(lambda: conn.execute(
         "SELECT id, ts, type, project, order_id, cluster_id, payload FROM events"
-        " WHERE id > ? ORDER BY id LIMIT ?", (after, limit)).fetchall()
+        " WHERE id > ? ORDER BY id LIMIT ?", (after, limit)).fetchall(),
+        db.default_deadline(), "events")
     items = [envelope(r) for r in rows]
     return {"events": items, "next_after": items[-1]["id"] if items else after}
