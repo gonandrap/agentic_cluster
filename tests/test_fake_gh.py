@@ -141,7 +141,86 @@ def test_calls_are_recorded(fake_gh):
     assert fake_gh.calls()[-1]["argv"] == ["api", "repos/x/y/rulesets"]
 
 
-def test_only_squash_merges(remote, fake_gh):
+def test_merge_commit_path(remote, fake_gh):
+    _, clone = remote
+    branch(clone, "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    assert gh("pr", "merge", n, "--rebase", check=False).returncode == 1
+    gh("pr", "merge", n, "--merge")
+    git("fetch", "-q", cwd=clone)
+    parents = git("rev-list", "--parents", "-n", "1", "origin/cluster/k-1", cwd=clone).split()
+    assert len(parents) == 3  # a merge commit: itself and two parents
+
+
+def test_required_checks_block_the_merge(remote, fake_gh):
+    sha = branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    fake_gh.set_rules(REPO, required_checks=["ci"])
+    fake_gh.set_checks(sha, {"ci": "PENDING", "lint": "SUCCESS"})
+    assert view(n, "mergeStateStatus") == {"mergeStateStatus": "BLOCKED"}
+    p = gh("pr", "merge", n, "--squash", "--match-head-commit", sha, check=False)
+    assert p.returncode == 1 and "policy prohibits" in p.stderr and "ci" in p.stderr
+    required = gh("pr", "checks", n, "--required", "--json", "name", check=False)
+    assert json.loads(required.stdout) == [{"name": "ci"}]
+    fake_gh.set_checks(sha, {"ci": "SUCCESS"})
+    assert view(n, "mergeStateStatus") == {"mergeStateStatus": "CLEAN"}
+    gh("pr", "merge", n, "--squash", "--match-head-commit", sha)
+
+
+def test_strict_rule_needs_the_head_up_to_date(remote, fake_gh):
+    _, clone = remote
+    first = branch(clone, "work/k-1/t-1", "b.txt", "b\n")
+    second = branch(clone, "work/k-1/t-2", "c.txt", "c\n")
+    n1, n2 = create("work/k-1/t-1"), create("work/k-1/t-2")
+    fake_gh.set_rules(REPO, strict=True)
+    gh("pr", "merge", n1, "--squash", "--match-head-commit", first)
+    assert view(n2, "mergeStateStatus") == {"mergeStateStatus": "BEHIND"}
+    p = gh("pr", "merge", n2, "--squash", "--match-head-commit", second, check=False)
+    assert p.returncode == 1 and "up to date" in p.stderr
+    gh("pr", "update-branch", n2)
+    head = view(n2, "headRefOid")["headRefOid"]
+    gh("pr", "merge", n2, "--squash", "--match-head-commit", head)
+
+
+def test_mergeable_unknown_for_a_while(remote, fake_gh):
     branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
     n = create("work/k-1/t-1")
-    assert gh("pr", "merge", n, "--merge", check=False).returncode == 1
+    fake_gh.mergeable_unknown(REPO, int(n), reads=2)
+    states = [view(n, "mergeable")["mergeable"] for _ in range(3)]
+    assert states == ["UNKNOWN", "UNKNOWN", "MERGEABLE"]
+
+
+def test_view_fields(remote, fake_gh):
+    bare, clone = remote
+    sha = branch(clone, "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    fake_gh.set_checks(sha, {"ci": "FAILURE"})
+    pr = view(n, "baseRefOid,statusCheckRollup,mergeStateStatus")
+    assert pr["baseRefOid"] == git("rev-parse", "origin/cluster/k-1", cwd=clone)
+    assert pr["statusCheckRollup"][0]["conclusion"] == "FAILURE"
+    assert pr["mergeStateStatus"] == "UNSTABLE"
+
+
+@pytest.mark.parametrize("command", [["view"], ["checks"]])
+def test_unknown_json_field_is_a_clean_error(remote, fake_gh, command):
+    sha = branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    fake_gh.set_checks(sha, {"ci": "SUCCESS"})
+    n = create("work/k-1/t-1")
+    p = gh("pr", *command, n, "--json", "nonsense", check=False)
+    assert p.returncode == 1 and "Unknown JSON field" in p.stderr
+    assert "Traceback" not in p.stderr
+
+
+def test_list_by_head_and_close(remote, fake_gh):
+    _, clone = remote
+    branch(clone, "work/k-1/t-1", "b.txt", "b\n")
+    branch(clone, "work/k-1/t-2", "c.txt", "c\n")
+    n1 = create("work/k-1/t-1")
+    create("work/k-1/t-2")
+    listed = json.loads(gh("pr", "list", "--head", "work/k-1/t-1", "--json",
+                           "number,state").stdout)
+    assert listed == [{"number": int(n1), "state": "OPEN"}]
+    gh("pr", "close", n1)
+    assert json.loads(gh("pr", "list", "--head", "work/k-1/t-1", "--json", "number").stdout) == []
+    closed = gh("pr", "list", "--head", "work/k-1/t-1", "--state", "closed", "--json", "state")
+    assert json.loads(closed.stdout) == [{"state": "CLOSED"}]

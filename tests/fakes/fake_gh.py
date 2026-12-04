@@ -3,12 +3,14 @@
 The executable `tests/fakes/gh` runs `main()`; tests set it up through `FakeGh`. State is one
 JSON file in the directory named by FAKE_GH_STATE:
 
-    repos   {"owner/name": "<path to a bare repository>"}
-    prs     {"owner/name": [pr, ...]}   head SHA and mergeability read live from the bare repo
-    checks  {"<sha>": {"<check name>": "<SUCCESS | FAILURE | PENDING | ...>"}}
-    api     {"<path>": {"status": 200 | 403 | 404, "body": ...}}   unset paths answer 404
+    repos    {"owner/name": "<path to a bare repository>"}
+    prs      {"owner/name": [pr, ...]}   head/base SHAs and mergeability read live while open
+    checks   {"<sha>": {"<check name>": "<SUCCESS | FAILURE | PENDING | ...>"}}
+    rules    {"owner/name": {"required_checks": [...], "strict": bool}}   enforced by pr merge
+    unknown  {"owner/name#n": reads}     the next reads of that PR report mergeable UNKNOWN
+    api      {"<path>": {"status": 200 | 403 | 404, "body": ...}}   unset paths answer 404
 
-Every invocation is appended to calls.jsonl. Merges squash in a scratch clone and push.
+Every invocation is appended to calls.jsonl. Merges run in a scratch clone and push.
 """
 
 import contextlib
@@ -28,6 +30,9 @@ BUCKETS = {"SUCCESS": "pass", "NEUTRAL": "pass", "FAILURE": "fail", "ERROR": "fa
            "SKIPPED": "skipping", "PENDING": "pending", "QUEUED": "pending",
            "IN_PROGRESS": "pending"}
 EXIT_PENDING = 8
+CHECK_FIELDS = {"bucket", "completedAt", "description", "event", "link", "name", "startedAt",
+                "state", "workflow"}
+POLICY = "the base branch policy prohibits the merge"
 
 
 class GhError(Exception):
@@ -69,7 +74,7 @@ class State:
                 data = json.loads(path.read_text())
             except (OSError, ValueError):
                 data = {}
-            for key in ("repos", "prs", "checks", "api"):
+            for key in ("repos", "prs", "checks", "rules", "unknown", "api"):
                 data.setdefault(key, {})
             yield data
             tmp = path.with_suffix(".tmp")
@@ -85,20 +90,75 @@ def sha_of(bare: str, branch: str) -> str | None:
     return p.stdout.strip() if p.returncode == 0 else None
 
 
-def mergeable(bare: str, base: str, head: str) -> str:
+def _mergeable(bare: str, base: str, head: str) -> str:
     p = git("--git-dir", bare, "merge-tree", "--write-tree", f"refs/heads/{base}",
             f"refs/heads/{head}")
     return {0: "MERGEABLE", 1: "CONFLICTING"}.get(p.returncode, "UNKNOWN")
 
 
-def view(bare: str, pr: dict) -> dict:
-    out = dict(pr)
-    if pr["state"] == "OPEN":
-        out["headRefOid"] = sha_of(bare, pr["headRefName"])
-        out["mergeable"] = mergeable(bare, pr["baseRefName"], pr["headRefName"])
-    else:
-        out["mergeable"] = "UNKNOWN"
+def _behind(bare: str, base: str, head: str) -> bool:
+    return git("--git-dir", bare, "merge-base", "--is-ancestor", f"refs/heads/{base}",
+               f"refs/heads/{head}").returncode != 0
+
+
+def _rollup(checks: dict[str, str]) -> list[dict]:
+    out = []
+    for name, state in checks.items():
+        done = BUCKETS.get(state, "pending") != "pending"
+        out.append({"__typename": "CheckRun", "name": name, "workflowName": "ci",
+                    "status": "COMPLETED" if done else "IN_PROGRESS",
+                    "conclusion": state if done else ""})
     return out
+
+
+def _required_unmet(data: dict, repo: str, checks: dict[str, str]) -> list[str]:
+    required = data["rules"].get(repo, {}).get("required_checks", [])
+    return [c for c in required if checks.get(c) != "SUCCESS"]
+
+
+def view(data: dict, repo: str, pr: dict) -> dict:
+    """The PR as `pr view --json` sees it now"""
+    out = dict(pr)
+    if pr["state"] != "OPEN":
+        out.update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
+        out["statusCheckRollup"] = _rollup(data["checks"].get(pr.get("headRefOid"), {}))
+        return out
+    bare = data["repos"][repo]
+    base, head = pr["baseRefName"], pr["headRefName"]
+    out["headRefOid"], out["baseRefOid"] = sha_of(bare, head), sha_of(bare, base)
+    checks = data["checks"].get(out["headRefOid"], {})
+    out["statusCheckRollup"] = _rollup(checks)
+    key = f"{repo}#{pr['number']}"
+    if data["unknown"].get(key, 0) > 0:
+        data["unknown"][key] -= 1
+        out.update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
+        return out
+    out["mergeable"] = _mergeable(bare, base, head)
+    if out["mergeable"] == "CONFLICTING":
+        status = "DIRTY"
+    elif data["rules"].get(repo, {}).get("strict") and _behind(bare, base, head):
+        status = "BEHIND"
+    elif _required_unmet(data, repo, checks):
+        status = "BLOCKED"
+    elif any(BUCKETS.get(s) == "fail" for s in checks.values()):
+        status = "UNSTABLE"
+    else:
+        status = "CLEAN"
+    out["mergeStateStatus"] = status
+    return out
+
+
+def _pick(obj: dict, fields: str, known: set[str]) -> dict:
+    for f in fields.split(","):
+        if f not in known:
+            raise GhError(f"Unknown JSON field: {f!r}\nAvailable fields:\n  "
+                          + "\n  ".join(sorted(known)))
+    return {f: obj.get(f) for f in fields.split(",")}
+
+
+PR_FIELDS = {"number", "title", "body", "state", "url", "isDraft", "baseRefName",
+             "headRefName", "headRefOid", "baseRefOid", "mergeable", "mergeStateStatus",
+             "mergeCommit", "statusCheckRollup"}
 
 
 # -- the CLI
@@ -136,7 +196,10 @@ def _repo(data: dict, opts: dict) -> tuple[str, str]:
     return name, data["repos"][name]
 
 
-def _find(data: dict, repo: str, ref: str) -> dict:
+def _find(data: dict, repo: str, rest: list[str]) -> dict:
+    if not rest:
+        raise GhError("fake gh: name the pull request")
+    ref = rest[0]
     ref = ref.rstrip("/").rsplit("/", 1)[-1] if "/pull/" in ref else ref
     for pr in data["prs"].get(repo, []):
         if str(pr["number"]) == ref or (pr["headRefName"] == ref and pr["state"] == "OPEN"):
@@ -177,30 +240,45 @@ def pr_create(data: dict, args: list[str]) -> str:
 
 def pr_view(data: dict, args: list[str]) -> str:
     opts, rest = _opts(args, REPO | {"--json"})
-    repo, bare = _repo(data, opts)
-    pr = view(bare, _find(data, repo, rest[0]))
+    repo, _ = _repo(data, opts)
+    pr = view(data, repo, _find(data, repo, rest))
     if "--json" not in opts:
         return f"title:\t{pr['title']}\nstate:\t{pr['state']}\nnumber:\t{pr['number']}"
-    fields = opts["--json"].split(",")
-    unknown = [f for f in fields if f not in pr]
-    if unknown:
-        raise GhError(f"Unknown JSON field: {unknown[0]!r}")
-    return json.dumps({f: pr[f] for f in fields})
+    return json.dumps(_pick(pr, opts["--json"], PR_FIELDS))
+
+
+def pr_list(data: dict, args: list[str]) -> str:
+    opts, _ = _opts(args, REPO | {"--json", "--head", "-H", "--base", "-B", "--state", "-s"})
+    repo, _ = _repo(data, opts)
+    head, base = opts.get("--head") or opts.get("-H"), opts.get("--base") or opts.get("-B")
+    state = (opts.get("--state") or opts.get("-s") or "open").upper()
+    prs = [view(data, repo, p) for p in data["prs"].get(repo, [])
+           if (head is None or p["headRefName"] == head)
+           and (base is None or p["baseRefName"] == base)
+           and state in ("ALL", p["state"])]
+    if "--json" not in opts:
+        return "\n".join(f"{p['number']}\t{p['title']}\t{p['headRefName']}\t{p['state']}"
+                         for p in prs)
+    return json.dumps([_pick(p, opts["--json"], PR_FIELDS) for p in prs])
 
 
 def pr_checks(data: dict, args: list[str]) -> str:
     opts, rest = _opts(args, REPO | {"--json"}, {"--required"})
     repo, bare = _repo(data, opts)
-    pr = _find(data, repo, rest[0])
+    pr = _find(data, repo, rest)
     sha = sha_of(bare, pr["headRefName"]) if pr["state"] == "OPEN" else pr.get("headRefOid")
+    states = data["checks"].get(sha, {})
+    if "--required" in opts:
+        required = data["rules"].get(repo, {}).get("required_checks", [])
+        states = {n: s for n, s in states.items() if n in required}
     checks = [{"name": n, "state": s, "bucket": BUCKETS.get(s, "pending"),
                "link": f"https://{HOST}/{repo}/actions", "workflow": "ci", "event":
                "pull_request", "description": "", "startedAt": "", "completedAt": ""}
-              for n, s in data["checks"].get(sha, {}).items()]
+              for n, s in states.items()]
     if not checks:
         raise GhError(f"no checks reported on the '{pr['headRefName']}' branch")
     if "--json" in opts:
-        out = json.dumps([{f: c[f] for f in opts["--json"].split(",")} for c in checks])
+        out = json.dumps([_pick(c, opts["--json"], CHECK_FIELDS) for c in checks])
     else:
         out = "\n".join(f"{c['name']}\t{c['bucket']}\t0\t{c['link']}" for c in checks)
     buckets = {c["bucket"] for c in checks}
@@ -214,7 +292,7 @@ def pr_checks(data: dict, args: list[str]) -> str:
 def pr_edit(data: dict, args: list[str]) -> str:
     opts, rest = _opts(args, REPO | {"--base", "-B", "--title", "-t", "--body", "-b"})
     repo, bare = _repo(data, opts)
-    pr = _find(data, repo, rest[0])
+    pr = _find(data, repo, rest)
     base = opts.get("--base") or opts.get("-B")
     if base is not None:
         if sha_of(bare, base) is None:
@@ -225,16 +303,30 @@ def pr_edit(data: dict, args: list[str]) -> str:
     return pr["url"]
 
 
-def _scratch_merge(bare: str, into: str, other: str, squash_message: str | None) -> str:
-    """Merge `other` into `into` in a scratch clone and push; the new tip of `into`"""
+def pr_close(data: dict, args: list[str]) -> str:
+    opts, rest = _opts(args, REPO | {"--comment", "-c"}, {"--delete-branch", "-d"})
+    repo, bare = _repo(data, opts)
+    pr = _find(data, repo, rest)
+    if pr["state"] != "OPEN":
+        raise GhError(f"Pull request {repo}#{pr['number']} is already closed")
+    pr.update(state="CLOSED", headRefOid=sha_of(bare, pr["headRefName"]),
+              baseRefOid=sha_of(bare, pr["baseRefName"]))
+    if "--delete-branch" in opts or "-d" in opts:
+        git("--git-dir", bare, "branch", "-D", pr["headRefName"])
+    return f"Closed pull request {repo}#{pr['number']}"
+
+
+def _scratch_merge(bare: str, into: str, other: str, how: str, message: str) -> str:
+    """Merge `other` into `into` in a scratch clone and push; the new tip of `into`.
+    `how`: "squash", "merge" (a merge commit) or "update" (base into head, as update-branch)"""
     with tempfile.TemporaryDirectory() as tmp:
         git("clone", "-q", "-b", into, bare, tmp)
-        if squash_message is None:
-            p = git("merge", "--no-edit", f"origin/{other}", cwd=tmp)
-        else:
+        if how == "squash":
             p = git("merge", "--squash", f"origin/{other}", cwd=tmp)
             if p.returncode == 0:
-                p = git("commit", "-q", "-m", squash_message, cwd=tmp)
+                p = git("commit", "-q", "-m", message, cwd=tmp)
+        else:
+            p = git("merge", "--no-ff", "-m", message, f"origin/{other}", cwd=tmp)
         if p.returncode != 0:
             raise GhError("Pull request is not mergeable: the merge commit cannot be cleanly "
                           "created.")
@@ -248,30 +340,45 @@ def pr_merge(data: dict, args: list[str]) -> str:
     opts, rest = _opts(args, REPO | {"--match-head-commit", "--subject", "-t", "--body", "-b"},
                        {"--squash", "-s", "--merge", "-m", "--rebase", "-r",
                         "--delete-branch", "-d"})
-    if not ("--squash" in opts or "-s" in opts):
-        raise GhError("fake gh: only --squash merges are modelled")
+    squash, merge = "--squash" in opts or "-s" in opts, "--merge" in opts or "-m" in opts
+    if squash == merge:
+        raise GhError("fake gh: pass exactly one of --squash or --merge (rebase not modelled)")
     repo, bare = _repo(data, opts)
-    pr = _find(data, repo, rest[0])
+    pr = _find(data, repo, rest)
+    n = pr["number"]
     if pr["state"] != "OPEN":
-        raise GhError(f"Pull request {repo}#{pr['number']} is not open")
-    head = sha_of(bare, pr["headRefName"])
+        raise GhError(f"Pull request {repo}#{n} is not open")
+    head, base = sha_of(bare, pr["headRefName"]), sha_of(bare, pr["baseRefName"])
     expected = opts.get("--match-head-commit")
     if expected is not None and expected != head:
         raise GhError("Head branch was modified. Review and try the merge again.")
-    message = opts.get("--subject") or f"{pr['title']} (#{pr['number']})"
-    merge_sha = _scratch_merge(bare, pr["baseRefName"], pr["headRefName"], message)
-    pr.update(state="MERGED", headRefOid=head, mergeCommit={"oid": merge_sha})
+    unmet = _required_unmet(data, repo, data["checks"].get(head, {}))
+    if unmet:
+        raise GhError(f"Pull request {repo}#{n} is not mergeable: {POLICY} "
+                      f"(required checks not passing: {', '.join(unmet)})")
+    if data["rules"].get(repo, {}).get("strict") and _behind(bare, pr["baseRefName"],
+                                                             pr["headRefName"]):
+        raise GhError(f"Pull request {repo}#{n} is not mergeable: {POLICY} "
+                      "(head branch is not up to date with the base branch)")
+    if squash:
+        message = opts.get("--subject") or f"{pr['title']} (#{n})"
+    else:
+        message = opts.get("--subject") or f"Merge pull request #{n} from {pr['headRefName']}"
+    merge_sha = _scratch_merge(bare, pr["baseRefName"], pr["headRefName"],
+                               "squash" if squash else "merge", message)
+    pr.update(state="MERGED", headRefOid=head, baseRefOid=base, mergeCommit={"oid": merge_sha})
     if "--delete-branch" in opts or "-d" in opts:
         git("--git-dir", bare, "branch", "-D", pr["headRefName"])
-    return f"Squashed and merged pull request {repo}#{pr['number']}"
+    return f"{'Squashed and merged' if squash else 'Merged'} pull request {repo}#{n}"
 
 
 def pr_update_branch(data: dict, args: list[str]) -> str:
     opts, rest = _opts(args, REPO)
     repo, bare = _repo(data, opts)
-    pr = _find(data, repo, rest[0])
+    pr = _find(data, repo, rest)
     try:
-        _scratch_merge(bare, pr["headRefName"], pr["baseRefName"], None)
+        _scratch_merge(bare, pr["headRefName"], pr["baseRefName"], "update",
+                       f"Merge branch '{pr['baseRefName']}' into {pr['headRefName']}")
     except GhError as e:
         raise GhError("merge conflict between base and head") from e
     return f"PR branch {repo}#{pr['number']} updated"
@@ -281,6 +388,8 @@ def api(data: dict, args: list[str]) -> str:
     opts, rest = _opts(args, {"-X", "--method", "-H", "--header", "--jq", "-q"})
     if "--jq" in opts or "-q" in opts:
         raise GhError("fake gh: api --jq is not modelled")
+    if not rest:
+        raise GhError("fake gh: api needs a path")
     path = rest[0].lstrip("/")
     answer = data["api"].get(path, {"status": 404, "body": {"message": "Not Found"}})
     body = json.dumps(answer.get("body"))
@@ -290,9 +399,9 @@ def api(data: dict, args: list[str]) -> str:
     return body
 
 
-COMMANDS = {("pr", "create"): pr_create, ("pr", "view"): pr_view, ("pr", "checks"): pr_checks,
-            ("pr", "edit"): pr_edit, ("pr", "merge"): pr_merge,
-            ("pr", "update-branch"): pr_update_branch}
+COMMANDS = {("pr", "create"): pr_create, ("pr", "view"): pr_view, ("pr", "list"): pr_list,
+            ("pr", "checks"): pr_checks, ("pr", "edit"): pr_edit, ("pr", "close"): pr_close,
+            ("pr", "merge"): pr_merge, ("pr", "update-branch"): pr_update_branch}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -339,13 +448,26 @@ class FakeGh:
         with self.state.data() as data:
             data["checks"][sha] = checks
 
+    def set_rules(self, repo: str, required_checks: list[str] | None = None,
+                  strict: bool = False) -> None:
+        """What `pr merge` enforces: checks that must be SUCCESS on the head, and whether
+        the head must contain the base tip ("require branches to be up to date")"""
+        with self.state.data() as data:
+            data["rules"][repo] = {"required_checks": required_checks or [], "strict": strict}
+
+    def mergeable_unknown(self, repo: str, number: int, reads: int = 1) -> None:
+        """The next `reads` views of the PR say mergeable UNKNOWN, as GitHub does for a while
+        after a push"""
+        with self.state.data() as data:
+            data["unknown"][f"{repo}#{number}"] = reads
+
     def set_api(self, path: str, status: int, body=None) -> None:
         with self.state.data() as data:
             data["api"][path.lstrip("/")] = {"status": status, "body": body}
 
     def prs(self, repo: str) -> list[dict]:
         with self.state.data() as data:
-            return [view(data["repos"][repo], p) for p in data["prs"].get(repo, [])]
+            return [view(data, repo, p) for p in data["prs"].get(repo, [])]
 
     def calls(self) -> list[dict]:
         path = self.state.dir / "calls.jsonl"
