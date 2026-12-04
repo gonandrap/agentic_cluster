@@ -1,0 +1,582 @@
+"""Step 4: harness bundles and role definitions (design 3.4, 3.6)"""
+
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fakes.fake_claude import FakeClaude
+
+from cluster import harness
+from cluster.harness import ROLES, BundleError, SessionContext
+
+GOLDEN = Path(__file__).parent / "golden"
+UPDATE = os.environ.get("UPDATE_GOLDEN") == "1"
+#: "A few hundred words" each: the start-context targets are 18K (lead) and 20K (worker)
+WORD_LIMITS = {"lead": 500, "worker": 400, "reviewer": 400, "integrator": 400}
+
+HOME = "/home/u"
+CLUSTER_HOME = "/home/u/.cluster"
+#: A repair integrator's worktree is on the PR's own head branch: here the worker's
+BRANCHES = {"lead": "cluster/k-0000000a", "worker": "work/k-0000000a/t-0000000b",
+            "reviewer": "cluster/k-0000000a", "integrator": "work/k-0000000a/t-0000000b"}
+
+
+def ctx(role: str, settings_path: str | None = None, cluster_bin: str = "cluster",
+        **kw) -> SessionContext:
+    sid = f"s-{ROLES.index(role) + 1:08x}"
+    return SessionContext(
+        role=role, session_id=sid, cluster_home=CLUSTER_HOME, home=HOME,
+        branch=BRANCHES[role], cluster_bin=cluster_bin,
+        settings_path=settings_path or f"{CLUSTER_HOME}/clusters/k-0000000a/settings/{sid}.json",
+        **kw)
+
+
+def manifest() -> dict:
+    return json.loads((harness.DEFAULT_BUNDLE_DIR / "manifest.json").read_text())
+
+
+def bundle_copy(tmp_path: Path, mutate=None) -> Path:
+    root = tmp_path / "bundle"
+    shutil.copytree(harness.DEFAULT_BUNDLE_DIR, root)
+    if mutate is not None:
+        m = manifest()
+        mutate(m)
+        (root / "manifest.json").write_text(json.dumps(m))
+    return root
+
+
+# -- the default bundle
+
+
+def test_default_bundle_validates_and_defines_four_roles():
+    assert harness.validate_dir(harness.DEFAULT_BUNDLE_DIR) == []
+    bundle = harness.load_default()
+    assert bundle.ref == harness.DEFAULT_REF
+    assert {r: a.name for r, a in bundle.agents.items()} == {
+        r: f"cluster-{r}" for r in ROLES}
+    # the integrator inherits the worker's model, effort and tools, with its own definition
+    assert bundle.roles["integrator"]["deny_tools"] == bundle.roles["worker"]["deny_tools"]
+    assert bundle.agents["integrator"].prompt != bundle.agents["worker"].prompt
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_role_definition_is_short(role):
+    words = len(harness.load_default().agents[role].prompt.split())
+    assert words <= WORD_LIMITS[role], f"{role}: {words} words"
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_role_definition_says_what_it_must_never_do(role):
+    prompt = harness.load_default().agents[role].prompt
+    for needle in ("default branch", ".claude/settings", "git config", "cluster home",
+                   "~/.claude/projects"):
+        assert needle in prompt, f"{role} lacks {needle!r}"
+    assert "jarvis" not in prompt.lower()  # the cluster stands alone
+    assert "pilot" not in prompt.lower() and "observer" not in prompt.lower()
+
+
+def test_role_definitions_name_their_verbs():
+    agents = harness.load_default().agents
+    for verb in ("task new", "task send", "complete", "wait", "ask", "claim", "answer",
+                 "escalate", "status --order"):
+        assert f"cluster {verb}" in agents["lead"].prompt, verb
+    for role in ("worker", "integrator"):
+        assert "cluster ask" in agents[role].prompt
+        assert "cluster delivered --pr" in agents[role].prompt
+    assert "cluster review <n> --pass" in agents["reviewer"].prompt
+    assert "cluster review <n> --fail" in agents["reviewer"].prompt
+
+
+def test_role_definitions_hold_nothing_project_specific():
+    for role, agent in harness.load_default().agents.items():
+        assert not re.search(r"/home/|/Users/|github\.com/|<PROJECT>", agent.prompt), role
+
+
+# -- required keys
+
+
+@pytest.mark.parametrize("key", harness.MANIFEST_KEYS)
+def test_missing_required_key_is_rejected(key):
+    m = manifest()
+    del m[key]
+    assert f"missing required key: {key}" in harness.validate(m)
+
+
+@pytest.mark.parametrize("key", harness.ROLE_KEYS)
+def test_missing_required_role_key_is_rejected(key):
+    m = manifest()
+    del m["roles"]["worker"][key]
+    assert f"roles.worker: missing required key: {key}" in harness.validate(m)
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_missing_role_is_rejected(role):
+    m = manifest()
+    del m["roles"][role]
+    assert f"roles: missing required role: {role}" in harness.validate(m)
+
+
+@pytest.mark.parametrize("key, value, message", [
+    ("contract", 2, "contract: must be 1"),
+    ("permission_mode", "yolo", "permission_mode: must be one of"),
+    ("autocompact_window", 99_999, "autocompact_window: must be an integer >= 100000"),
+    ("autocompact_window", True, "autocompact_window: must be an integer"),
+    ("auto_continue", "yes", "auto_continue: must be true or false"),
+    ("auto_mode", [], "auto_mode: must be an object"),
+    ("user_memory", "some", "user_memory: must be exclude or include"),
+    ("plugins", {"x@y": "on"}, "plugins: must map plugin ids"),
+    ("rotation", {"soft_pct": 80, "hard_pct": 75}, "rotation: must be"),
+    ("start_context_target", {"lead": 18000}, "start_context_target: must be"),
+    ("ignore_paths", "*.log", "ignore_paths: must be a list"),
+    ("name", "../x", "name: must be"),
+    ("version", "", "version: must be"),
+])
+def test_bad_value_is_rejected(key, value, message):
+    m = manifest()
+    m[key] = value
+    assert any(e.startswith(message) for e in harness.validate(m)), harness.validate(m)
+
+
+def test_unknown_keys_are_rejected():
+    m = manifest()
+    m["extra"] = 1
+    m["roles"]["lead"]["extra"] = 1
+    m["roles"]["sub_lead"] = {}
+    errors = harness.validate(m)
+    assert "unknown key: extra" in errors
+    assert "roles.lead: unknown key: extra" in errors
+    assert "roles: unknown role: sub_lead" in errors
+
+
+@pytest.mark.parametrize("agent", ["/etc/x.md", "agents/../../x.md", "lead.md", "agents/x.txt"])
+def test_agent_path_must_stay_in_the_bundle(agent):
+    m = manifest()
+    m["roles"]["lead"]["agent"] = agent
+    assert "roles.lead.agent: must be a path agents/<file>.md inside the bundle" in (
+        harness.validate(m))
+
+
+def test_only_the_integrator_inherits_and_only_from_the_worker():
+    m = manifest()
+    m["roles"]["reviewer"] = {"inherit": "worker"}
+    m["roles"]["integrator"] = {"inherit": "lead"}
+    errors = harness.validate(m)
+    assert "roles.reviewer.inherit: only the integrator may inherit" in errors
+    assert 'roles.integrator.inherit: must be "worker"' in errors
+
+
+# -- refused keys
+
+
+REFUSED_SETTINGS = sorted({*harness.REFUSED_SETTINGS, *(
+    k for k in harness.FIRST_CLASS_SETTINGS if "." not in k)})
+
+
+@pytest.mark.parametrize("where", ["settings", "roles.worker.settings"])
+@pytest.mark.parametrize("key", REFUSED_SETTINGS)
+def test_refused_settings_key(key, where):
+    m = manifest()
+    target = m["settings"] if where == "settings" else m["roles"]["worker"]["settings"]
+    target[key] = False
+    errors = harness.validate(m)
+    assert any(e.startswith(f"{where}.{key}: refused: ") for e in errors), errors
+
+
+@pytest.mark.parametrize("where", ["settings", "roles.lead.settings"])
+def test_refused_permission_default_mode(where):
+    m = manifest()
+    target = m["settings"] if where == "settings" else m["roles"]["lead"]["settings"]
+    target["permissions"] = {"defaultMode": "bypassPermissions", "deny": ["WebFetch"]}
+    assert f"{where}.permissions.defaultMode: refused: the cluster writes it from " \
+           "`permission_mode`" in harness.validate(m)
+
+
+REFUSED_ENV = [*harness.REFUSED_ENV, "CLUSTER_SESSION", "CLUSTER_ROLE",
+               "CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE",
+               "CLAUDE_ENV_FILE", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+               "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_MODEL", "NODE_OPTIONS",
+               "UV_NO_PROGRESS",
+               "GH_TOKEN", "GH_CONFIG_DIR", "GIT_DIR", "GIT_CONFIG_GLOBAL", "LD_PRELOAD",
+               "PYTHONPATH", "PYTHONSTARTUP"]
+
+
+@pytest.mark.parametrize("where", ["settings", "roles.reviewer.settings"])
+@pytest.mark.parametrize("key", REFUSED_ENV)
+def test_refused_env_key(key, where):
+    m = manifest()
+    target = m["settings"] if where == "settings" else m["roles"]["reviewer"]["settings"]
+    target["env"] = {key: "x"}
+    errors = harness.validate(m)
+    assert any(e.startswith(f"{where}.env.{key}: refused: ") for e in errors), errors
+
+
+def test_refused_bypass_permission_mode():
+    m = manifest()
+    m["permission_mode"] = "bypassPermissions"
+    assert harness.validate(m) == [
+        "permission_mode: refused: bypassPermissions skips every permission check"]
+
+
+@pytest.mark.parametrize("key", ["hooks", "permissionMode", "mcpServers", "model"])
+def test_refused_agent_frontmatter_key(tmp_path, key):
+    root = bundle_copy(tmp_path)
+    path = root / "agents" / "worker.md"
+    path.write_text(path.read_text().replace("---\n", f"---\n{key}: x\n", 1))
+    errors = harness.validate_dir(root)
+    assert any(e.startswith(f"agents file agents/worker.md: {key}: refused") for e in errors)
+
+
+def test_agent_file_must_carry_its_cluster_name(tmp_path):
+    root = bundle_copy(tmp_path)
+    path = root / "agents" / "reviewer.md"
+    path.write_text(path.read_text().replace("cluster-reviewer", "reviewer"))
+    assert "agents file agents/reviewer.md: name must be cluster-reviewer" in (
+        harness.validate_dir(root))
+
+
+def test_missing_agent_file_and_bad_json(tmp_path):
+    root = bundle_copy(tmp_path)
+    (root / "agents" / "lead.md").unlink()
+    assert harness.validate_dir(root) == ["agents file agents/lead.md: missing"]
+    (root / "manifest.json").write_text("{nope")
+    assert harness.validate_dir(root)[0].startswith("manifest.json: not JSON")
+    with pytest.raises(BundleError):
+        harness.load(root)
+
+
+def test_allowed_pass_through_settings_validate():
+    m = manifest()
+    m["settings"] = {"permissions": {"allow": ["Bash(uv run pytest:*)"]},
+                     "env": {"LANG": "C.UTF-8"}}
+    m["roles"]["worker"]["settings"] = {"permissions": {"ask": ["Bash(rm:*)"],
+                                                        "deny": ["WebFetch"]}}
+    assert harness.validate(m) == []
+
+
+# -- overlay and composition
+
+
+def test_deep_merge_rules():
+    base = {"a": {"x": 1, "l": [1, 2]}, "s": "base", "keep": True}
+    over = {"a": {"y": 2, "l": [2, 3]}, "s": "over"}
+    assert harness.deep_merge(base, over) == {
+        "a": {"x": 1, "y": 2, "l": [1, 2, 3]}, "s": "over", "keep": True}
+    assert base["a"]["l"] == [1, 2]
+
+
+def test_overlay_precedence(tmp_path):
+    """Bundle settings, then the role's, then the cluster's part; later wins"""
+    def mutate(m):
+        m["settings"] = {"env": {"LANG": "bundle", "TZ": "bundle"},
+                         "permissions": {"deny": ["WebFetch"], "allow": ["Read"]}}
+        m["roles"]["worker"]["settings"] = {
+            "env": {"LANG": "role"},
+            "permissions": {"deny": ["WebFetch", "Glob"]}}
+    bundle = harness.load(bundle_copy(tmp_path, mutate))
+    worker = harness.compose(bundle, "worker", ctx("worker")).settings
+    assert worker["env"]["LANG"] == "role" and worker["env"]["TZ"] == "bundle"
+    assert worker["env"]["CLUSTER_ROLE"] == "worker"
+    assert worker["permissions"]["allow"] == ["Read"]
+    deny = worker["permissions"]["deny"]
+    assert deny[:2] == ["WebFetch", "Glob"] and deny.count("WebFetch") == 1
+    assert deny[2:] == bundle.roles["worker"]["deny_tools"]
+    # another role sees only the bundle layer
+    lead = harness.compose(bundle, "lead", ctx("lead")).settings
+    assert lead["env"]["LANG"] == "bundle" and "Glob" not in lead["permissions"]["deny"]
+
+
+def test_integrator_overrides_on_top_of_inherit(tmp_path):
+    def mutate(m):
+        m["roles"]["integrator"] = {"inherit": "worker", "agent": "agents/integrator.md",
+                                    "effort": "max"}
+    bundle = harness.load(bundle_copy(tmp_path, mutate))
+    flags = harness.compose(bundle, "integrator", ctx("integrator")).flags
+    assert flags[flags.index("--effort") + 1] == "max"
+    assert flags[flags.index("--model") + 1] == bundle.roles["worker"]["model"]
+
+
+def _golden(name: str, data) -> None:
+    path = GOLDEN / name
+    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    if UPDATE:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
+    assert path.read_text() == text, f"{name} differs; rerun with UPDATE_GOLDEN=1 to review"
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_compose_snapshot(role):
+    bundle = harness.load_default()
+    out = harness.compose(bundle, role, ctx(role))
+    assert out.settings_text == json.dumps(out.settings, indent=2, sort_keys=True) + "\n"
+    flags = list(out.flags)
+    agents = json.loads(flags[flags.index("--agents") + 1])
+    assert agents == {f"cluster-{role}": bundle.agents[role].as_json()}
+    flags[flags.index("--agents") + 1] = "<agents json>"
+    _golden(f"settings-{role}.json", out.settings)
+    _golden(f"launch-{role}.json", {"flags": flags, "env": out.env, "unset": list(out.unset)})
+    # deterministic
+    assert harness.compose(bundle, role, ctx(role)) == out
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_compose_invariants(role):
+    m = manifest()
+    out = harness.compose(harness.load_default(), role, ctx(role))
+    s = out.settings
+    assert s["disableAllHooks"] is False
+    assert set(s["hooks"]) == set(harness.HOOK_EVENTS)
+    for event, groups in s["hooks"].items():
+        assert groups == [{"hooks": [{"type": "command", "command": "cluster hook"}]}], event
+    assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
+    assert s["permissions"]["defaultMode"] == m["permission_mode"]
+    assert s["autoCompactWindow"] == m["autocompact_window"]
+    assert s["agent"] == f"cluster-{role}"
+    assert s["includeGitInstructions"] is False
+    assert s["disableClaudeAiConnectors"] is True and s["disableBundledSkills"] is True
+    assert s["env"]["ENABLE_TOOL_SEARCH"] == "true"
+    assert f"{HOME}/.claude/CLAUDE.md" in s["claudeMdExcludes"]
+    assert f"{HOME}/.claude/rules/**" in s["claudeMdExcludes"]
+    assert f"{HOME}/CLAUDE.md" in s["claudeMdExcludes"]
+    assert "/CLAUDE.md" in s["claudeMdExcludes"]
+    f = out.flags
+    assert f[f.index("--agent") + 1] == f"cluster-{role}"
+    assert f[f.index("--setting-sources") + 1] == "project"
+    assert f[f.index("--settings") + 1] == ctx(role).settings_path
+    assert f[f.index("--autocompact") + 1] == str(m["autocompact_window"])
+    assert f[-1] == "--no-chrome"
+    assert out.env == {k: v for k, v in s["env"].items() if k.startswith("CLUSTER_")}
+    if role in ("lead", "reviewer"):
+        assert {"Edit", "Write", "NotebookEdit"} <= set(s["permissions"]["deny"])
+
+
+def test_user_memory_include_writes_no_excludes(tmp_path):
+    bundle = harness.load(bundle_copy(tmp_path, lambda m: m.update(user_memory="include")))
+    assert harness.compose(bundle, "lead", ctx("lead")).settings["claudeMdExcludes"] == []
+
+
+def test_chrome_on_drops_the_flag_and_order_overrides_model(tmp_path):
+    bundle = harness.load(bundle_copy(tmp_path, lambda m: m.update(chrome=True)))
+    out = harness.compose(bundle, "worker", ctx("worker", model="sonnet", effort="low"))
+    assert "--no-chrome" not in out.flags
+    assert out.flags[out.flags.index("--model") + 1] == "sonnet"
+    assert out.settings["model"] == "sonnet" and out.settings["effortLevel"] == "low"
+
+
+def test_compose_refuses_a_mismatched_or_relative_context():
+    bundle = harness.load_default()
+    with pytest.raises(ValueError):
+        harness.compose(bundle, "lead", ctx("worker"))
+    with pytest.raises(ValueError):
+        harness.compose(bundle, "lead", ctx("lead", settings_path="settings/s.json"))
+
+
+# -- installation and push check
+
+
+def test_install_agents_writes_loadable_definitions(tmp_path):
+    bundle = harness.load_default()
+    paths = harness.install_agents(bundle, tmp_path)
+    assert [p.name for p in paths] == [f"cluster-{r}.md" for r in ROLES]
+    for role, path in zip(ROLES, paths, strict=True):
+        meta, body = harness.parse_agent(path.read_text())
+        assert meta["name"] == f"cluster-{role}"
+        assert body == bundle.agents[role].prompt
+
+
+def test_add_installs_immutably_and_ref_errors(tmp_path):
+    home = tmp_path / "home"
+    assert harness.ref_errors(home, None) == []          # the packaged default
+    assert harness.ref_errors(home, "mine@2") == ["bundle mine@2: not installed "
+                                                  "(cluster harness add <dir>)"]
+    assert harness.ref_errors(home, "bad ref")[0].startswith("bundle reference")
+    src = bundle_copy(tmp_path, lambda m: m.update(name="mine", version="2"))
+    dest = harness.add(src, home)
+    assert dest == home / "bundles" / "mine" / "2"
+    assert harness.ref_errors(home, "mine@2") == []
+    assert harness.add(src, home) == dest                # same content: no-op
+    lead = src / "agents" / "lead.md"
+    lead.write_text(lead.read_text() + "\nmore\n")
+    with pytest.raises(BundleError, match="already installed"):
+        harness.add(src, home)
+    bad = bundle_copy(tmp_path / "b", lambda m: m["settings"].update(disableAllHooks=False))
+    with pytest.raises(BundleError, match="disableAllHooks"):
+        harness.add(bad, home)
+
+
+def test_bundle_dir_is_shipped_in_the_wheel_layout():
+    pkg = Path(harness.__file__).parent
+    assert harness.DEFAULT_BUNDLE_DIR == pkg / "bundles" / "default"
+    assert sorted(p.name for p in (harness.DEFAULT_BUNDLE_DIR / "agents").iterdir()) == [
+        "integrator.md", "lead.md", "reviewer.md", "worker.md"]
+
+
+# -- a fake-claude session under the composed settings and flags
+
+
+def _hook_logger(tmp_path: Path) -> tuple[str, Path]:
+    log = tmp_path / "hook.log"
+    script = tmp_path / "bin" / "cluster"
+    script.parent.mkdir()
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "event = json.load(sys.stdin)\n"
+        f"with open({str(log)!r}, 'a') as f:\n"
+        "    f.write(json.dumps({'argv': sys.argv[1:], 'event': event['hook_event_name'],\n"
+        "        'tool': event.get('tool_name'), 'session': os.environ.get('CLUSTER_SESSION'),\n"
+        "        'role': os.environ.get('CLUSTER_ROLE')}) + '\\n')\n")
+    script.chmod(0o755)
+    return str(script), log
+
+
+def _spawn(flags: list[str], cwd: Path, name: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["claude", "--bg", "-n", name, *flags, "--", "go"], cwd=cwd,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_fake_session_runs_the_registered_hook(fake_claude: FakeClaude, tmp_path):
+    cluster_bin, log = _hook_logger(tmp_path)
+    cwd = tmp_path / "wt"
+    cwd.mkdir()
+    bundle = harness.load_default()
+    out = harness.compose(bundle, "worker", ctx(
+        "worker", settings_path=str(tmp_path / "settings" / "s.json"), cluster_bin=cluster_bin))
+    out.write()
+    proc = _spawn(out.flags, cwd, "k-0000000a-worker-t-0000000b-1")
+    assert proc.returncode == 0, proc.stderr
+    key = "k-0000000a-worker-t-0000000b-1"
+    assert fake_claude.bash(key, "echo hi").blocked is False
+    fake_claude.tool(key, "Write", {"file_path": str(cwd / "x"), "content": "x"})
+    fake_claude.tool(key, "mcp__github__merge_pull_request", {"pull_number": 1})
+    fake_claude.end_turn(key)
+    fake_claude.fail_turn(key)
+    runs = [json.loads(x) for x in log.read_text().splitlines()]
+    assert [(r["event"], r["tool"]) for r in runs] == [
+        ("PreToolUse", "Bash"), ("PostToolUse", "Bash"),
+        ("PreToolUse", "Write"), ("PostToolUse", "Write"),
+        ("PreToolUse", "mcp__github__merge_pull_request"),
+        ("PostToolUse", "mcp__github__merge_pull_request"),
+        ("Stop", None), ("StopFailure", None)]
+    assert all(r["argv"] == ["hook"] and r["session"] == "s-00000002"
+               and r["role"] == "worker" for r in runs)
+    saved = fake_claude.respawn_flags(key) or []
+    assert saved[saved.index("--settings") + 1] == out.settings_path
+
+
+def test_fake_session_hook_exit_2_blocks_the_tool(fake_claude: FakeClaude, tmp_path):
+    script = tmp_path / "refuse"
+    script.write_text("#!/bin/sh\necho refused by cluster hook >&2\nexit 2\n")
+    script.chmod(0o755)
+    cwd = tmp_path / "clone"
+    cwd.mkdir()
+    out = harness.compose(harness.load_default(), "lead", ctx(
+        "lead", settings_path=str(tmp_path / "s.json"), cluster_bin=str(script)))
+    out.write()
+    assert _spawn(out.flags, cwd, "lead-1").returncode == 0
+    call = fake_claude.bash("lead-1", "git push origin main")
+    assert call.blocked and "refused by cluster hook" in call.reason
+
+
+@pytest.mark.parametrize("swap", ["cluster-nope", "cluster-reviewer"])
+def test_fake_session_refuses_an_undefined_agent(fake_claude: FakeClaude, tmp_path, swap):
+    """`--agents` carries only the session's own role, so another role's name is undefined"""
+    cwd = tmp_path / "wt"
+    cwd.mkdir()
+    out = harness.compose(harness.load_default(), "worker", ctx(
+        "worker", settings_path=str(tmp_path / "s.json")))
+    out.write()
+    flags = copy.copy(out.flags)
+    flags[flags.index("--agent") + 1] = swap
+    proc = _spawn(flags, cwd, "w-1")
+    assert proc.returncode == 1
+    assert fake_claude.rows() == []
+
+
+def test_fake_session_finds_installed_agents_without_agents_flag(fake_claude, tmp_path):
+    cwd = tmp_path / "clone"
+    cwd.mkdir()
+    bundle = harness.load_default()
+    out = harness.compose(bundle, "lead", ctx("lead", settings_path=str(tmp_path / "s.json")))
+    out.write()
+    flags = list(out.flags)
+    i = flags.index("--agents")
+    del flags[i:i + 2]
+    assert _spawn(flags, cwd, "l-1").returncode == 1
+    harness.install_agents(bundle, cwd, ["lead"])
+    assert _spawn(flags, cwd, "l-2").returncode == 0
+
+
+# -- the pass-through allowlist (review of PR 5)
+
+
+@pytest.mark.parametrize("key", ["otelHeadersHelper", "awsCredentialExport", "awsAuthRefresh",
+                                 "gcpAuthRefresh", "statusLine", "fileSuggestion",
+                                 "enableAllProjectMcpServers", "enabledMcpjsonServers",
+                                 "cleanupPeriodDays", "autoMemoryEnabled",
+                                 "someFutureSetting"])
+@pytest.mark.parametrize("where", ["settings", "roles.lead.settings"])
+def test_pass_through_refuses_keys_off_the_allowlist(key, where):
+    m = manifest()
+    target = m["settings"] if where == "settings" else m["roles"]["lead"]["settings"]
+    target[key] = "x"
+    errors = harness.validate(m)
+    assert len(errors) == 1 and errors[0].startswith(f"{where}.{key}: refused: "), errors
+
+
+@pytest.mark.parametrize("sub", ["additionalDirectories", "disableBypassPermissionsMode"])
+def test_permissions_pass_only_allow_ask_deny(sub):
+    m = manifest()
+    m["settings"]["permissions"] = {sub: []}
+    assert harness.validate(m) == [f"settings.permissions.{sub}: refused: not on the "
+                                   "pass-through allowlist (permissions.allow, ask, deny)"]
+
+
+def test_auto_mode_fields_are_allowlisted():
+    m = manifest()
+    m["auto_mode"] = {"environment": ["a scratch clone"], "soft_deny": ["x"], "rules": []}
+    assert harness.validate(m) == ["auto_mode.rules: refused: not an autoMode field "
+                                   "(allow, deny, environment, hard_deny, soft_deny)"]
+    m["auto_mode"] = {"environment": "a scratch clone"}
+    assert harness.validate(m) == ["auto_mode.environment: must be a list of strings"]
+
+
+def test_check_tracked_settings(tmp_path):
+    path = tmp_path / ".claude" / "settings.json"
+    assert harness.check_tracked_settings(path) == []
+    path.parent.mkdir()
+    path.write_text(json.dumps({"permissions": {"allow": ["Read"]}, "disableAllHooks": True,
+                                "env": {"CLAUDE_CODE_SIMPLE": "1"}}))
+    assert [e.split(":")[0] for e in harness.check_tracked_settings(path)] == [
+        "settings.json.disableAllHooks", "settings.json.env.CLAUDE_CODE_SIMPLE"]
+    path.write_text("{")
+    assert harness.check_tracked_settings(path)[0].startswith("settings.json: unreadable")
+
+
+def test_auto_memory_is_off_in_every_session():
+    for role in ROLES:
+        out = harness.compose(harness.load_default(), role, ctx(role))
+        assert out.settings["autoMemoryEnabled"] is False
+
+
+def test_process_env_scrubs_hook_disabling_names():
+    out = harness.compose(harness.load_default(), "worker", ctx("worker"))
+    base = {"PATH": "/usr/bin", "HOME": "/home/u", "GH_TOKEN": "t", "CLAUDE_CODE_SIMPLE": "1",
+            "CLAUDE_CODE_SHELL_PREFIX": "/usr/bin/true", "CLAUDE_ENV_FILE": "/tmp/e",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "x", "CLUSTER_SESSION": "s-forged",
+            "GIT_CONFIG_COUNT": "1", "PYTHONPATH": "/tmp", "BASH_ENV": "/tmp/b"}
+    assert out.process_env(base) == {"PATH": "/usr/bin", "HOME": "/home/u", "GH_TOKEN": "t",
+                                     **out.env}
+
+
+def test_default_reviewer_effort_is_medium():
+    roles = harness.load_default().roles
+    assert (roles["lead"]["model"], roles["lead"]["effort"]) == ("opus", "high")
+    assert (roles["worker"]["model"], roles["worker"]["effort"]) == ("opus", "high")
+    assert (roles["reviewer"]["model"], roles["reviewer"]["effort"]) == ("opus", "medium")
+    assert roles["integrator"]["effort"] == roles["worker"]["effort"]

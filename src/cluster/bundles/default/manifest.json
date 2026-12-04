@@ -1,0 +1,61 @@
+{
+  "name": "default",
+  "version": "1",
+  "contract": 1,
+  "permission_mode": "auto",
+  "autocompact_window": 200000,
+  "auto_continue": true,
+  "auto_mode": {},
+  "user_memory": "exclude",
+  "connectors": false,
+  "bundled_skills": false,
+  "git_instructions": false,
+  "plugins": {},
+  "tool_search": true,
+  "chrome": false,
+  "rotation": {"soft_pct": 50, "hard_pct": 75},
+  "start_context_target": {"lead": 18000, "worker": 20000},
+  "ignore_paths": [
+    "*.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.sum",
+    "*.log", "CHANGELOG*"
+  ],
+  "settings": {},
+  "roles": {
+    "lead": {
+      "agent": "agents/lead.md",
+      "model": "opus",
+      "effort": "high",
+      "deny_tools": [
+        "Agent", "Edit", "Write", "NotebookEdit", "Monitor", "LSP", "WebFetch", "WebSearch",
+        "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree", "ListAgents",
+        "SendMessage", "ReportFindings", "ScheduleWakeup", "Workflow",
+        "Artifact", "ArtifactComments", "ArtifactData"
+      ],
+      "settings": {}
+    },
+    "worker": {
+      "agent": "agents/worker.md",
+      "model": "opus",
+      "effort": "high",
+      "deny_tools": [
+        "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree", "ListAgents",
+        "SendMessage", "ReportFindings", "ScheduleWakeup", "Workflow",
+        "Artifact", "ArtifactComments", "ArtifactData"
+      ],
+      "settings": {}
+    },
+    "reviewer": {
+      "agent": "agents/reviewer.md",
+      "model": "opus",
+      "effort": "medium",
+      "deny_tools": [
+        "Agent", "Edit", "Write", "NotebookEdit", "Monitor", "WebFetch", "WebSearch",
+        "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree", "ListAgents",
+        "SendMessage", "ReportFindings", "ScheduleWakeup", "Workflow",
+        "Artifact", "ArtifactComments", "ArtifactData"
+      ],
+      "settings": {}
+    },
+    "integrator": {"inherit": "worker", "agent": "agents/integrator.md"}
+  }
+}
