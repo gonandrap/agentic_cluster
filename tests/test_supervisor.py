@@ -11,7 +11,7 @@ import time
 import pytest
 from supfix import ORDER, make
 
-from cluster import adapter, commands_apply, db, gitcmd, layout, machines, sessions
+from cluster import adapter, commands_apply, db, gitcmd, layout, machines, queue, sessions
 from cluster import supervisor as sv
 from cluster.adapter import Runtime
 from cluster.cli import main
@@ -538,6 +538,7 @@ def test_a_slow_test_command_does_not_starve_another_order(conn, cli, fake_claud
                                                            tmp_path):
     w = make(conn, cli, fake_claude, fake_gh, tmp_path, threaded_queue=True)
     w.push("o-slow", "--test-cmd", "sleep 4")
+    queue.set_local_tests(conn, "o-slow", True)
     w.tick()
     lead = w.lead("o-slow")["session_id"]
     code, t = w.as_(lead, "task", "new", "--title", "Slow", "--brief", "Write s.txt")

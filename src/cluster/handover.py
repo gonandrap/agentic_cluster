@@ -20,7 +20,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from . import db, gitcmd, layout, machines, questions
+from . import db, gitcmd, layout, questions
 
 MAX_LINES = 20
 LINE_MAX = 200
@@ -171,17 +171,7 @@ def transfer(conn: sqlite3.Connection, order_id: str, old_lead: str, new_lead: s
     its undelivered mail go to the new lead; answers to the old lead's own questions are marked
     delivered (the handover prompt carried them)"""
     db.require_write(conn)
-    moved = []
-    for q in conn.execute("SELECT * FROM questions WHERE order_id = ? AND owner = ? AND state IN"
-                          " ('open', 'claimed')", (order_id, old_lead)).fetchall():
-        # the same level, a new owner: an explicit move guarded on the old owner
-        machines.move_question(
-            conn, q["question_id"], q["state"], "open", owner=old_lead, cause="explicit",
-            sets={"owner": new_lead, "deadline": now + questions.TIMEOUT_S,
-                  "claimed_by": None, "claimed_at": None},
-            fields={"to_owner": new_lead, "level": q["level"], "reason": "lead_replaced"},
-            now=now)
-        moved.append(q["question_id"])
+    moved = questions.reassign_owner(conn, old_lead, new_lead, now)
     marks = ",".join("?" * len(LIVE_SESSION))
     parents = conn.execute(f"UPDATE sessions SET parent_session_id = ? WHERE order_id = ? AND"
                            f" parent_session_id = ? AND state IN ({marks})",
