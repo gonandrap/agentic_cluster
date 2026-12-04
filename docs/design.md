@@ -142,7 +142,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `merged` | `pr, merge_sha` |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `learning` | `session_id, text` |
-| `stalled` | `session_id, minutes` |
+| `stalled` | `session_id, minutes, reason, surfaced` |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
 
 `owner` is a session id or `client`.
@@ -272,8 +272,9 @@ a reader never skips one. Events are kept for the store's life in v0.
 
 `cluster supervisor run`: one foreground process per host (`flock` on `supervisor.lock`), under a
 systemd user unit (`cluster supervisor unit` prints it). A 2-second tick applies new `commands`,
-question deadlines and the merge queue; every 30 s it polls `gh pr checks --json` and
-**reconciles** against `claude agents --json --all`, writing `as_of`.
+question deadlines and the merge queue (one thread per order, so a slow `test_cmd` never blocks
+the loop); every tick it **reconciles** against one `claude agents --json --all` read, writing
+`as_of`.
 
 **Spawn is recorded first.** The session row (state `spawning`, its `name`) is committed before
 `claude --bg` runs; reconcile adopts a roster entry by name. A `spawning` row with no roster entry
@@ -281,7 +282,9 @@ after 60 s is respawned once, then `lost`.
 
 **Reconcile and restart** (also at every start). Per non-terminal session: has a pid: keep. Should
 be working but has none: guarded resume, "You were interrupted; continue." Refused or forked:
-`lost` (task `failed`, observed edges to it dropped; a lead: see 2.4). A live session that matches no
+`lost`. A lost worker is started again with a brief of what was done (task state, PR, the
+branch's commits), twice at most; the third loss fails its task (`worker_lost`, the lead told);
+a lead: see 2.4. A live session that matches no
 row by id or name is reported, never adopted or killed. **Fact (step 6, one kill observed):** a
 `--bg` session whose process died (SIGKILL) was restarted by the CLI itself, same id, 16 s later,
 with the message "Continue from where you left off ... automatically restarted after its process
@@ -290,7 +293,14 @@ that the supervisor did not stop gets the **restart window** (configurable, defa
 twice the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
-wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait).
+wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait), or
+`blocked` on the roster for 5 minutes: a `stalled` event and one nudge message; still stalled 30
+minutes later, a second `stalled` event (`surfaced: true`) for the client.
+
+**Usage limit** (likewise an expired login or a missing CLI): a start that fails so never counts
+as a respawn. A `running` order is paused with that reason; nothing of the order starts before
+the reset time the CLI printed, else a backoff from 5 minutes doubling to an hour. The supervisor
+lifts a usage-limit pause itself; the others wait for the user's `resume`.
 
 ### 3.3 Clone, branches, trust
 
@@ -518,7 +528,8 @@ the exact ref, never a substring. A project script can repoint `core.hooksPath` 
 clone, so `prepush.ensure_guard` re-pins it, rewrites the hook files and refuses a clone whose
 config sets `include.*`, `includeIf.*`, `extensions.worktreeConfig` or a worktree-level
 `core.hooksPath`; the supervisor runs it before every spawn, resume and reconcile tick and emits
-an event when it repaired something. The pinned directory chains the standard client-side hooks
+an event when it repaired something; a second repair since the order last went `running` pauses
+it (`guard_tampered`). The pinned directory chains the standard client-side hooks
 to the clone's `.git/hooks` (pre-push after the cluster's check).
 
 ### 3.8 Questions
