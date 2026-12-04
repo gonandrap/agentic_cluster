@@ -9,8 +9,13 @@ JSON file in the directory named by FAKE_GH_STATE:
     rules    {"owner/name": {"required_checks": [...], "strict": bool}}   enforced by pr merge
     unknown  {"owner/name#n": reads}     the next reads of that PR report mergeable UNKNOWN
     api      {"<path>": {"status": 200 | 403 | 404, "body": ...}}   unset paths answer 404
+    settings {"owner/name": {"squashMergeAllowed": bool, "mergeCommitAllowed": bool,
+              "rebaseMergeAllowed": bool}}   `repo view`; `pr merge` refuses a disallowed method
 
-Every invocation is appended to calls.jsonl. Merges run in a scratch clone and push.
+Every invocation is appended to calls.jsonl. Merges run in a scratch clone and push. An open PR
+created with commits its base lacks is marked MERGED once its head is reachable from its base
+(pushed there by a fast-forward or a local merge commit), as GitHub does; `mergeCommit` is then
+the base tip at that moment.
 """
 
 import contextlib
@@ -74,7 +79,7 @@ class State:
                 data = json.loads(path.read_text())
             except (OSError, ValueError):
                 data = {}
-            for key in ("repos", "prs", "checks", "rules", "unknown", "api"):
+            for key in ("repos", "prs", "checks", "rules", "unknown", "api", "settings"):
                 data.setdefault(key, {})
             yield data
             tmp = path.with_suffix(".tmp")
@@ -99,6 +104,10 @@ def _mergeable(bare: str, base: str, head: str) -> str:
 def _behind(bare: str, base: str, head: str) -> bool:
     return git("--git-dir", bare, "merge-base", "--is-ancestor", f"refs/heads/{base}",
                f"refs/heads/{head}").returncode != 0
+
+
+def _contains(bare: str, ancestor: str, tip: str) -> bool:
+    return git("--git-dir", bare, "merge-base", "--is-ancestor", ancestor, tip).returncode == 0
 
 
 def _rollup(checks: dict[str, str]) -> list[dict]:
@@ -126,6 +135,15 @@ def view(data: dict, repo: str, pr: dict) -> dict:
     bare = data["repos"][repo]
     base, head = pr["baseRefName"], pr["headRefName"]
     out["headRefOid"], out["baseRefOid"] = sha_of(bare, head), sha_of(bare, base)
+    last = out["headRefOid"] or pr.get("lastHeadOid")  # a deleted head: its last known tip
+    if (pr.get("createdAhead") and last and out["baseRefOid"]
+            and _contains(bare, last, out["baseRefOid"])):
+        # the head reached the base outside `pr merge`: GitHub marks the PR merged
+        pr.update(state="MERGED", headRefOid=last, baseRefOid=out["baseRefOid"],
+                  mergeCommit={"oid": out["baseRefOid"]})
+        return view(data, repo, pr)
+    if out["headRefOid"]:
+        pr["lastHeadOid"] = out["headRefOid"]
     checks = data["checks"].get(out["headRefOid"], {})
     out["statusCheckRollup"] = _rollup(checks)
     key = f"{repo}#{pr['number']}"
@@ -231,9 +249,12 @@ def pr_create(data: dict, args: list[str]) -> str:
             raise GhError(f'a pull request for branch "{head}" into branch "{base}" already '
                           f"exists:\n{pr['url']}")
     number = max((p["number"] for p in prs), default=0) + 1
+    ahead = not _contains(bare, f"refs/heads/{head}", f"refs/heads/{base}")
+    head_sha = sha_of(bare, head)
     pr = {"number": number, "title": title, "body": body, "baseRefName": base,
           "headRefName": head, "state": "OPEN", "isDraft": False, "mergeCommit": None,
-          "url": f"https://{HOST}/{repo}/pull/{number}"}
+          "url": f"https://{HOST}/{repo}/pull/{number}", "createdAhead": ahead,
+          "lastHeadOid": head_sha}
     prs.append(pr)
     return pr["url"]
 
@@ -254,10 +275,10 @@ def pr_list(data: dict, args: list[str]) -> str:
     limit = int(opts.get("--limit") or opts.get("-L") or 30)  # gh's default: 30
     head, base = opts.get("--head") or opts.get("-H"), opts.get("--base") or opts.get("-B")
     state = (opts.get("--state") or opts.get("-s") or "open").upper()
-    prs = [view(data, repo, p) for p in data["prs"].get(repo, [])
-           if (head is None or p["headRefName"] == head)
-           and (base is None or p["baseRefName"] == base)
-           and state in ("ALL", p["state"])][:limit]
+    seen = [view(data, repo, p) for p in data["prs"].get(repo, [])
+            if (head is None or p["headRefName"] == head)
+            and (base is None or p["baseRefName"] == base)]
+    prs = [p for p in seen if state in ("ALL", p["state"])][:limit]
     if "--json" not in opts:
         return "\n".join(f"{p['number']}\t{p['title']}\t{p['headRefName']}\t{p['state']}"
                          for p in prs)
@@ -347,7 +368,14 @@ def pr_merge(data: dict, args: list[str]) -> str:
         raise GhError("fake gh: pass exactly one of --squash or --merge (rebase not modelled)")
     repo, bare = _repo(data, opts)
     pr = _find(data, repo, rest)
+    view(data, repo, pr)  # a PR whose head already reached its base is marked merged first
     n = pr["number"]
+    allowed = _settings(data, repo)
+    key = "squashMergeAllowed" if squash else "mergeCommitAllowed"
+    if not allowed[key]:
+        raise GhError(f"Pull request {repo}#{n} is not mergeable: "
+                      f"{'squash merges' if squash else 'merge commits'} are not allowed on "
+                      "this repository")
     if pr["state"] != "OPEN":
         raise GhError(f"Pull request {repo}#{n} is not open")
     head, base = sha_of(bare, pr["headRefName"]), sha_of(bare, pr["baseRefName"])
@@ -386,6 +414,28 @@ def pr_update_branch(data: dict, args: list[str]) -> str:
     return f"PR branch {repo}#{pr['number']} updated"
 
 
+def _settings(data: dict, repo: str) -> dict[str, bool]:
+    return {"squashMergeAllowed": True, "mergeCommitAllowed": True, "rebaseMergeAllowed": True,
+            **data["settings"].get(repo, {})}
+
+
+REPO_FIELDS = {"squashMergeAllowed", "mergeCommitAllowed", "rebaseMergeAllowed", "nameWithOwner",
+               "defaultBranchRef"}
+
+
+def repo_view(data: dict, args: list[str]) -> str:
+    opts, rest = _opts(args, REPO | {"--json"})
+    if rest:
+        opts.setdefault("--repo", rest[0])
+    repo, bare = _repo(data, opts)
+    head = git("--git-dir", bare, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    info = {**_settings(data, repo), "nameWithOwner": repo,
+            "defaultBranchRef": {"name": head}}
+    if "--json" not in opts:
+        return repo
+    return json.dumps(_pick(info, opts["--json"], REPO_FIELDS))
+
+
 def api(data: dict, args: list[str]) -> str:
     opts, rest = _opts(args, {"-X", "--method", "-H", "--header", "--jq", "-q"})
     if "--jq" in opts or "-q" in opts:
@@ -403,7 +453,8 @@ def api(data: dict, args: list[str]) -> str:
 
 COMMANDS = {("pr", "create"): pr_create, ("pr", "view"): pr_view, ("pr", "list"): pr_list,
             ("pr", "checks"): pr_checks, ("pr", "edit"): pr_edit, ("pr", "close"): pr_close,
-            ("pr", "merge"): pr_merge, ("pr", "update-branch"): pr_update_branch}
+            ("pr", "merge"): pr_merge, ("pr", "update-branch"): pr_update_branch,
+            ("repo", "view"): repo_view}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -462,6 +513,18 @@ class FakeGh:
         after a push"""
         with self.state.data() as data:
             data["unknown"][f"{repo}#{number}"] = reads
+
+    def set_merge_methods(self, repo: str, *, squash: bool = True, merge: bool = True,
+                          rebase: bool = True) -> None:
+        """What `repo view` reports and `pr merge` enforces (a squash-only repo: merge=False,
+        rebase=False)"""
+        with self.state.data() as data:
+            data["settings"][repo] = {"squashMergeAllowed": squash, "mergeCommitAllowed": merge,
+                                      "rebaseMergeAllowed": rebase}
+
+    def merge_calls(self) -> list[list[str]]:
+        """The argv of every `pr merge` attempted, successful or not"""
+        return [c["argv"] for c in self.calls() if c["argv"][:2] == ["pr", "merge"]]
 
     def set_api(self, path: str, status: int, body=None) -> None:
         with self.state.data() as data:

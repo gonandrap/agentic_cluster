@@ -224,3 +224,36 @@ def test_list_by_head_and_close(remote, fake_gh):
     assert json.loads(gh("pr", "list", "--head", "work/k-1/t-1", "--json", "number").stdout) == []
     closed = gh("pr", "list", "--head", "work/k-1/t-1", "--state", "closed", "--json", "state")
     assert json.loads(closed.stdout) == [{"state": "CLOSED"}]
+
+
+def test_repo_view_reports_and_merge_enforces_allowed_methods(remote, fake_gh):
+    sha = branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    allowed = "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed"
+    assert json.loads(gh("repo", "view", "--repo", REPO, "--json", allowed).stdout) == {
+        "squashMergeAllowed": True, "mergeCommitAllowed": True, "rebaseMergeAllowed": True}
+    fake_gh.set_merge_methods(REPO, squash=True, merge=False, rebase=False)
+    assert json.loads(gh("repo", "view", "--repo", REPO, "--json", allowed).stdout) == {
+        "squashMergeAllowed": True, "mergeCommitAllowed": False, "rebaseMergeAllowed": False}
+    p = gh("pr", "merge", n, "--merge", "--match-head-commit", sha, check=False)
+    assert p.returncode == 1 and "merge commits are not allowed" in p.stderr
+    gh("pr", "merge", n, "--squash", "--match-head-commit", sha)
+    assert [c[:2] for c in fake_gh.merge_calls()] == [["pr", "merge"], ["pr", "merge"]]
+
+
+def test_a_head_pushed_into_its_base_marks_the_pr_merged(remote, fake_gh):
+    _, clone = remote
+    sha = branch(clone, "work/k-1/t-1", "b.txt", "two\n")
+    n = create("work/k-1/t-1")
+    assert view(n, "state") == {"state": "OPEN"}
+    git("push", "-q", "origin", f"{sha}:refs/heads/cluster/k-1", cwd=clone)  # fast-forward
+    git("push", "-q", "origin", "--delete", "work/k-1/t-1", cwd=clone)
+    pr = view(n, "state,mergeCommit,headRefOid")
+    assert pr == {"state": "MERGED", "mergeCommit": {"oid": sha}, "headRefOid": sha}
+
+
+def test_a_pr_created_without_commits_is_not_marked_merged(remote, fake_gh):
+    _, clone = remote
+    git("push", "-q", "origin", "HEAD:refs/heads/work/k-1/t-1", cwd=clone)
+    n = create("work/k-1/t-1")
+    assert view(n, "state") == {"state": "OPEN"}
