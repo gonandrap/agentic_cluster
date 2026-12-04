@@ -79,14 +79,24 @@ def task_overrides(conn: sqlite3.Connection, task_id: str) -> dict[str, str]:
 
 def task_cancel(conn: sqlite3.Connection, caller: Caller, task_id: str,
                 now: float) -> dict[str, Any]:
-    """Task `cancelled`; its open questions are withdrawn; the supervisor stops its session"""
+    """Task `cancelled`; its open questions are withdrawn; the supervisor stops its session.
+
+    A delivered task's PR is never taken by the merge queue after this commit: the queue takes
+    only `in_queue` tasks (`graph.merge_order`) and drops a current take whose task left
+    `in_queue`. The PR itself is not touched here: `prs.state` mirrors GitHub and only the
+    supervisor writes it. The intent to close it is this commit's `task_state` event (`to`
+    `cancelled`, reason `lead_cancel`, `pr`), which the supervisor acts on"""
     t = _own_task(conn, caller, task_id)
     if t["state"] in TERMINAL_TASK:
         raise VerbError("invalid_state", task_id=task_id, state=t["state"])
     machines.move_task(conn, task_id, t["state"], "cancelled", reason="lead_cancel", now=now)
     withdrawn = questions.withdraw_for_task(conn, task_id, "task_ended", now)
-    return {"ok": True, "contract": CONTRACT, "task_id": task_id, "state": "cancelled",
-            "withdrawn": withdrawn}
+    out: dict[str, Any] = {"ok": True, "contract": CONTRACT, "task_id": task_id,
+                           "state": "cancelled", "withdrawn": withdrawn}
+    if t["pr"] is not None:
+        out["pr"] = t["pr"]
+        out["pr_next"] = "never merged; the supervisor closes it"
+    return out
 
 
 def task_send(conn: sqlite3.Connection, caller: Caller, task_id: str, text: str,

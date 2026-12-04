@@ -72,24 +72,13 @@ from typing import Any
 
 from .hook_shell import OPAQUE, WRITE_REDIRECTS, Command, ParseError, Word, assignment, parse
 from .hook_shell import expand_braces as _braces
+from .roleverbs import RECORDED_VERBS, ROLE_VERBS
 
 ROLES = ("lead", "worker", "reviewer", "integrator")
 PUSHERS = ("worker", "integrator")
 READ_ONLY_ROLES = ("lead", "reviewer")
 
-#: Who may call which `cluster` verb from a session (2.2); `status` is a read every role may
-#: run and needs no verb record
-ROLE_VERBS: dict[str, frozenset[str]] = {
-    "lead": frozenset({"task", "edge", "complete", "wait", "ask", "claim", "answer",
-                       "escalate", "learning", "status"}),
-    "worker": frozenset({"ask", "delivered", "learning", "status"}),
-    "integrator": frozenset({"ask", "delivered", "learning", "status"}),
-    "reviewer": frozenset({"review", "learning", "status"}),
-}
-#: Verbs whose call PreToolUse records in `verb_calls` (the verb takes identity from it)
-RECORDED_VERBS = frozenset({"task", "edge", "complete", "wait", "ask", "claim", "answer",
-                            "escalate", "learning", "delivered", "review"})
-
+#: Who may call which `cluster` verb (2.2): the one shared table, `roleverbs`
 #: Every rule the guard refuses by, as `guard_refused.rule` carries it
 RULES: dict[str, str] = {
     "malformed": "the tool call is not what the hook expects",

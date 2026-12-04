@@ -190,7 +190,7 @@ def move_task(conn: sqlite3.Connection, task_id: str, frm: str, to: str, *,
 
 _QUESTION_EVENT = {"claimed": "claimed", "answered": "answered", "open": "escalated",
                    "withdrawn": "question_withdrawn"}
-ESCALATION_CAUSES = ("timeout", "explicit")
+ESCALATION_CAUSES = ("timeout", "explicit", "owner_lost")
 
 
 def move_question(conn: sqlite3.Connection, question_id: str, frm: str, to: str, *,

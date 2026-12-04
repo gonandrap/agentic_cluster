@@ -1,11 +1,12 @@
 """The session verbs (design 2.2): what lead, worker, integrator and reviewer sessions call
 
 Every call is authenticated from its hook record (`identity.authenticate`): never from an
-argument or the environment. Then the caller's role must be one `ROLE_VERBS` allows; this is
-the second layer behind the hook's own role table (`guards.ROLE_VERBS`). A state-changing verb
-runs as one keyed command (`idempotency.run`, key: the tool call's `tool_use_id`, issuer: the
-session) in one write transaction, so its effect and its `commands` row commit together and a
-refusal is stored too. Reads (`wait`, `inbox`) store no command.
+argument or the environment. Then the caller's role must be one the shared table
+`roleverbs.VERB_ROLES` allows: the hook (`guards`) refuses by the same table first. A
+state-changing verb runs as one keyed command (`idempotency.run`, key: the tool call's
+`tool_use_id`, issuer: the session) in one write transaction, so its effect and its `commands`
+row commit together and a refusal is stored too. Reads (`wait`, `inbox`, `question show`) store
+no command; the asker's read of an answer and `inbox --id` are its delivery.
 
 | Verb | Roles | Effect |
 |---|---|---|
@@ -16,10 +17,12 @@ refusal is stored too. Reads (`wait`, `inbox`) store no command.
 | `edge drop <edge_id> --reason` | lead | observed edge `dropped` (`lead_override`) |
 | `complete --summary` | lead | order `running -> finishing` when every task is terminal |
 | `claim` / `answer` / `escalate <qid>` | lead (`answer`: also the client) | question moves |
-| `ask <text> [--blocking]` | lead, worker, integrator | question to the parent; caller parks |
+| `withdraw <qid>` | lead of its order, the client | question `withdrawn`; asker un-parks |
+| `ask <text>` | lead, worker, integrator | question to the parent; caller parks |
+| `question show <qid>` | lead, worker, integrator | whole text; the asker's read delivers |
 | `send <lead or task/session id> <text>` | lead, worker, integrator (and the client) | message |
-| `inbox` | lead, worker, integrator | own messages |
-| `wait [--timeout N]` | lead, worker, integrator | blocks, prints a digest |
+| `inbox [--id N]` | lead, worker, integrator | own messages; `--id`: one whole, delivered |
+| `wait [--timeout N]` | lead, worker, integrator | blocks, prints a digest (one wait per session) |
 | `delivered --pr <n>` | worker, integrator | PR checked, task `in_queue` |
 | `review <n> --pass/--fail --notes` | reviewer (the assigned one) | verdict on `prs` |
 | `learning <text>` | all | `learning` event |
@@ -51,15 +54,10 @@ from . import (
 )
 from .errors import VerbError
 from .identity import Caller
+from .roleverbs import VERB_ROLES
 
-SESSION_ROLES = ("lead", "worker", "integrator")
-ROLE_VERBS: dict[str, tuple[str, ...]] = {
-    "task": ("lead",), "edge": ("lead",), "complete": ("lead",), "claim": ("lead",),
-    "answer": ("lead",), "escalate": ("lead",),
-    "ask": SESSION_ROLES, "send": SESSION_ROLES, "inbox": SESSION_ROLES, "wait": SESSION_ROLES,
-    "delivered": ("worker", "integrator"), "review": ("reviewer",),
-    "learning": ("lead", "worker", "integrator", "reviewer"),
-}
+#: Verbs with a client form: no verb record and no session environment is the client
+CLIENT_FORMS = ("answer", "withdraw")
 MAX_LEARNING = 2000
 
 
@@ -77,7 +75,7 @@ def authenticate(conn: sqlite3.Connection, verb: str, argv: Sequence[str],
                  now: float | None = None) -> Caller:
     caller = identity.authenticate(conn, verb, argv, env, client_ok=client_ok, now=now)
     if not caller.is_client:
-        identity.require_role(conn, caller, verb, ROLE_VERBS[verb], now)
+        identity.require_role(conn, caller, verb, tuple(sorted(VERB_ROLES[verb])), now)
     return caller
 
 
@@ -147,14 +145,22 @@ def _parser(verb: str) -> Parser:
         p.add_argument("--summary", required=True)
     elif verb in ("claim", "escalate"):
         p.add_argument("question_id")
+    elif verb == "withdraw":
+        p.add_argument("question_id")
+        p.add_argument("--command-id")
+    elif verb == "question":
+        sub = p.add_subparsers(dest="sub", required=True, parser_class=Parser)
+        show = sub.add_parser("show")
+        show.add_argument("--json", action="store_true")
+        show.add_argument("question_id")
+    elif verb == "inbox":
+        p.add_argument("--id", dest="message_id", type=_positive)
     elif verb == "answer":
         p.add_argument("question_id")
         p.add_argument("text")
         p.add_argument("--command-id")
     elif verb == "ask":
         p.add_argument("text")
-        p.add_argument("--blocking", action="store_true",
-                       help="accepted for clarity: every ask parks the caller (2.2)")
     elif verb == "wait":
         p.add_argument("--timeout", type=_seconds)
     elif verb == "delivered":
@@ -215,7 +221,11 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
             lambda: questions.escalate(conn, c, ns.question_id, now)
     if verb == "answer":
         return "answer", {"question_id": ns.question_id, "text": ns.text}, \
-            lambda: questions.apply_answer(conn, ns.question_id, ns.text, c.name, now)
+            lambda: questions.apply_answer(conn, ns.question_id, ns.text, c.name, now,
+                                           order_id=c.order_id)
+    if verb == "withdraw":
+        return "withdraw", {"question_id": ns.question_id}, \
+            lambda: questions.withdraw_by(conn, c, ns.question_id, now)
     if verb == "ask":
         return "ask", {"text": ns.text}, lambda: questions.ask(conn, c, ns.text, now)
     if verb == "review":
@@ -226,8 +236,26 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
     raise AssertionError(verb)
 
 
-def execute(verb: str, argv: list[str], env: Mapping[str, str]) -> dict[str, Any]:
-    """Authenticate, check the role, apply; returns the verb's one object (raises VerbError)"""
+def _client(conn: sqlite3.Connection, verb: str, ns: argparse.Namespace,
+            now: float) -> dict[str, Any]:
+    """The client form of `answer` / `withdraw` (mode S, keyed by `--command-id`)"""
+    if not ns.command_id:
+        raise VerbError("bad_args", detail=f"the client's {verb} needs --command-id")
+    if verb == "answer":
+        return client_commands.answer(conn, ns.question_id, ns.text, ns.command_id, now)
+    q = conn.execute("SELECT order_id FROM questions WHERE question_id = ?",
+                     (ns.question_id,)).fetchone()
+    return idempotency.run(
+        conn, command_id=ns.command_id, verb="withdraw", mode="S",
+        args={"question_id": ns.question_id}, order_id=q["order_id"] if q else None,
+        apply=lambda: {**questions.withdraw_by(conn, identity.CLIENT_CALLER, ns.question_id,
+                                               now), "command_id": ns.command_id}, now=now)
+
+
+def execute(verb: str, argv: list[str], env: Mapping[str, str],
+            emit: waitverb.Emit | None = None) -> dict[str, Any]:
+    """Authenticate, check the role, apply; returns the verb's one object (raises VerbError).
+    `emit` prints a wait's digest before its marks commit"""
     try:
         ns = _parser(verb).parse_args(argv)
     except ArgsError as exc:
@@ -235,19 +263,21 @@ def execute(verb: str, argv: list[str], env: Mapping[str, str]) -> dict[str, Any
     conn = db.connect()
     try:
         now = db.now()
-        client_ok = verb == "answer"
-        caller = authenticate(conn, verb, argv, env, client_ok=client_ok, now=now)
+        caller = authenticate(conn, verb, argv, env, client_ok=verb in CLIENT_FORMS, now=now)
         if caller.is_client:
-            if not ns.command_id:
-                raise VerbError("bad_args", detail="the client's answer needs --command-id")
-            return client_commands.answer(conn, ns.question_id, ns.text, ns.command_id, now)
+            return _client(conn, verb, ns, now)
         if verb == "wait":
             conn.close()
             assert caller.session_id
-            return waitverb.wait(caller.session_id, ns.timeout)
+            return waitverb.wait(caller.session_id, ns.timeout, emit=emit)
         if verb == "inbox":
             with db.write(conn):
+                if ns.message_id is not None:
+                    return mailbox.read_one(conn, caller, ns.message_id, now)
                 return mailbox.inbox(conn, caller, now)
+        if verb == "question":
+            with db.write(conn):
+                return questions.show(conn, caller, ns.question_id, now)
         if verb == "delivered":
             with db.read(conn):
                 target = delivery.delivery_target(conn, caller)
@@ -267,15 +297,27 @@ def run(verb: str, argv: list[str], env: Mapping[str, str] | None = None) -> int
     lines unless `--json`"""
     environ = os.environ if env is None else env
     as_json = "--json" in argv
-    if verb == "wait" and not as_json:
-        result = _outcome(lambda: execute(verb, argv, environ))
-        if result.get("ok"):
-            print(result["digest"])
-        elif result.get("error") == "timed_out":
-            print("timed out: nothing for you; start cluster wait again")
+    if verb == "wait":
+        out = sys.stdout
+
+        def emit(d: waitverb.Digest) -> None:
+            # inside the wait's write: a failed print rolls the marks back
+            if as_json:
+                print(json.dumps({"ok": True, "contract": CONTRACT, "items": d.items,
+                                  "more": d.more, "digest": d.text()}, sort_keys=True),
+                      file=out)
+            else:
+                print(d.text(), file=out)
+            out.flush()
+
+        result = _outcome(lambda: execute(verb, argv, environ, emit))
+        if result.get("ok") and result.get("emitted"):
+            return boundary.OK
+        if result.get("error") == "timed_out" and not as_json:
+            print("timed out: nothing for you; start cluster wait again", file=out)
         else:
-            boundary.emit(result, False)
-        sys.stdout.flush()
+            boundary.emit(result, as_json)
+        out.flush()
         return boundary.code_for(result)
     return boundary.guarded(lambda: execute(verb, argv, environ), as_json)
 
@@ -300,10 +342,28 @@ def answer_verb(verb: str, argv: list[str]) -> int:
     return run(verb, argv)
 
 
+def _session_call(verb: str, argv: list[str]) -> bool:
+    """A session's call (a verb record matches it, or a session environment): else the
+    client's"""
+    if identity.in_session(os.environ):
+        return True
+    conn = db.connect()
+    try:
+        with db.read(conn):
+            return identity.has_record(conn, verb, argv)
+    finally:
+        conn.close()
+
+
+def withdraw_verb(verb: str, argv: list[str]) -> int:
+    """`cluster withdraw <qid>`: a lead's (by its verb record) or the client's"""
+    return run(verb, argv)
+
+
 def inbox_verb(verb: str, argv: list[str]) -> int:
     """`cluster inbox` from a session (by its verb record); without one, the client's inbox
     (step 13) when it exists"""
-    if identity.in_session(os.environ):
+    if _session_call(verb, argv):
         return run(verb, argv)
     from importlib import import_module
     from importlib.util import find_spec

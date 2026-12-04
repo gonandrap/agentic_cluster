@@ -88,25 +88,35 @@ def test_a_record_for_another_command_is_refused(as_, conn, cli):
 
 
 def test_the_environment_never_names_the_caller(as_, conn, cli, monkeypatch):
-    """A worker's process claiming to be the lead stays the worker"""
+    """A worker's process claiming to be the lead is refused: the hint only detects a
+    mismatch with the record (under --bg the process inherits the daemon's environment)"""
     monkeypatch.setenv("CLUSTER_SESSION", w.LEAD)
     monkeypatch.setenv("CLUSTER_ROLE", "lead")
     w.record(conn, w.WORKER, "task", "cancel", w.T2)
     code, out = cli("task", "cancel", w.T2)
-    assert (code, out["error"], out["role"]) == (1, "role_refused", "worker")
+    assert (code, out["error"]) == (1, "forged_session")
     assert w.state(conn, "tasks", "task_id", w.T2) == "running"
+    # the record is consumed: a replay finds nothing
+    monkeypatch.delenv("CLUSTER_SESSION")
+    assert cli("task", "cancel", w.T2)[1]["error"] == "no_verb_record"
 
 
-def test_identical_commands_of_two_sessions_are_told_apart_by_the_hint_only(as_, conn, cli,
-                                                                           monkeypatch):
+def test_the_role_comes_from_the_record_not_the_environment(as_, conn, cli, monkeypatch):
+    monkeypatch.setenv("CLUSTER_ROLE", "lead")
+    w.record(conn, w.WORKER, "task", "cancel", w.T2)
+    code, out = cli("task", "cancel", w.T2)
+    assert (code, out["error"], out["role"]) == (1, "role_refused", "worker")
+
+
+def test_identical_commands_of_two_sessions_are_refused_whatever_the_hint(as_, conn, cli,
+                                                                          monkeypatch):
+    """The process hint never picks a record: two identical records are ambiguous"""
     w.record(conn, w.WORKER, "learning", "same")
     w.record(conn, w.INTEGRATOR, "learning", "same")
     assert cli("learning", "same")[1]["error"] == "ambiguous_verb_record"
     monkeypatch.setenv("CLUSTER_SESSION", w.INTEGRATOR)
-    assert cli("learning", "same")[0] == 0
-    monkeypatch.setenv("CLUSTER_SESSION", w.WORKER)
-    assert cli("learning", "same")[0] == 0
-    assert [e["session_id"] for e in w.events_of(conn, "learning")] == [w.INTEGRATOR, w.WORKER]
+    assert cli("learning", "same")[1]["error"] == "ambiguous_verb_record"
+    assert w.events_of(conn, "learning") == []
 
 
 def test_the_hook_record_authenticates_the_verb(as_, conn, cli, cluster_home, tmp_path):
