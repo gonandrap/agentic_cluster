@@ -37,7 +37,7 @@ def commit_to(bare: Path, branch: str, name: str, text: str) -> str:
         git("clone", "-q", "-b", branch, str(bare), tmp)
         (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
         (Path(tmp) / name).write_text(text)
-        git("add", "-A", cwd=tmp)
+        git("add", "-f", "--", name, cwd=tmp)  # -f: past any global excludes file
         git("commit", "-q", "-m", f"add {name}", cwd=tmp)
         git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=tmp)
         return git("rev-parse", "HEAD", cwd=tmp).stdout.strip()

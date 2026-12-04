@@ -229,7 +229,7 @@ def test_acceptance_task_twos_worktree_contains_task_ones_integrated_commit(
     assert (two / "feature.txt").read_text() == "task one\n"
     assert git("rev-parse", "HEAD", cwd=two).stdout.strip() == integrated
     assert sha(bare, "refs/heads/trunk") == made.head  # the default branch never moved
-    assert clones.refresh_lead_checkout(made.path, CID) == integrated
+    assert clones.refresh_lead_checkout(made.path, CID) == (integrated, prepush.Guard([]))
     assert (made.path / "feature.txt").exists()
 
 
@@ -289,25 +289,48 @@ def test_removing_a_task_worktree(conn, tmp_path):
         str(made.path): {"hasTrustDialogAccepted": True}}
 
 
-@pytest.mark.parametrize("settings", [{"disableAllHooks": True}, {"apiKeyHelper": "x"},
-                                      {"hooks": {}}])
-def test_a_tree_with_refused_tracked_settings_is_refused(conn, tmp_path, settings):
+@pytest.mark.parametrize("name,settings", [
+    (".claude/settings.json", {"disableAllHooks": True}),
+    (".claude/settings.json", {"apiKeyHelper": "x"}),
+    (".claude/settings.json", {"statusLine": {"type": "command", "command": "x"}}),
+    (".claude/settings.json", {"enableAllProjectMcpServers": True}),
+    (".claude/settings.json", {"permissions": {"defaultMode": "bypassPermissions"}}),
+    (".claude/settings.json", {"env": {"GIT_DIR": "/tmp/x"}}),
+    (".claude/settings.json", {"env": {"PATH": "/tmp"}}),
+    (".claude/settings.local.json", {"disableAllHooks": True}),
+    (".claude/settings.json", "not json"),
+])
+def test_guard_breaking_tracked_settings_refuse_the_order_with_nothing_pushed(
+        conn, tmp_path, name, settings):
     bare = make_remote(tmp_path / "r.git")
-    commit_to(bare, "trunk", ".claude/settings.json", json.dumps(settings))
+    commit_to(bare, "trunk", name, settings if isinstance(settings, str)
+              else json.dumps(settings))
     order(conn)
     with pytest.raises(VerbError) as e:
         clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json")
     assert e.value.error == "bad_tracked_settings" and e.value.fields["problems"]
+    assert sha(bare, f"refs/heads/cluster/{CID}") is None
     assert not trust.is_trusted(layout.clone_dir(CID), config=tmp_path / "c.json")
 
 
-def test_allowed_tracked_settings_pass(conn, tmp_path):
+def test_a_project_tracking_hooks_and_ordinary_keys_sets_up_with_a_note(conn, tmp_path):
     bare = make_remote(tmp_path / "r.git")
-    commit_to(bare, "trunk", ".claude/settings.json",
-              json.dumps({"permissions": {"allow": ["Bash(ls)"]}}))
+    commit_to(bare, "trunk", ".claude/settings.json", json.dumps({
+        "hooks": {"PostToolUse": [], "PreToolUse": []},
+        "permissions": {"allow": ["Bash(ls)"], "defaultMode": "acceptEdits"},
+        "env": {"FOO": "1"}, "model": "x"}))
     order(conn)
     made = clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json")
-    assert (made.path / ".claude" / "settings.json").exists()
+    assert made.tracked_settings.note() == {
+        "files": [".claude/settings.json"], "keys": ["env", "hooks", "model", "permissions"],
+        "hook_events": ["PostToolUse", "PreToolUse"]}
+    assert sha(bare, f"refs/heads/cluster/{CID}") == made.head
+
+
+def test_no_tracked_settings_gives_an_empty_note(conn, tmp_path):
+    _, made = new_cluster(conn, tmp_path)
+    assert made.tracked_settings.note() == {"files": [], "keys": [], "hook_events": []}
+    assert made.tampered == []
 
 
 def test_a_worktree_on_a_tree_that_gained_refused_settings_is_refused(conn, tmp_path):

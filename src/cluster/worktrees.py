@@ -5,8 +5,9 @@ origin/cluster/<id>`. The worker starts there without `claude --worktree`, which
 from `origin/<default-branch>` and miss integrated work. Worktrees are the clone's siblings and
 share its config, so the pinned `core.hooksPath` holds in them too. A task whose branch is already
 on the remote (a repair after its worktree was removed: design 3.10, "spawned in a worktree on the
-PR's own head branch") gets the worktree on that branch at the remote's head instead. Every
-worktree's tracked settings go through `clones.check_tree`.
+PR's own head branch") gets the worktree on that branch at the remote's head instead. Each call
+first runs `prepush.ensure_guard` on the clone, and refuses a worktree whose tracked settings
+break the guards (`clones.tracked_settings`).
 
 The lead has no worktree of its own: its cwd is the clone, HEAD detached at
 `origin/cluster/<id>` (`clones.refresh_lead_checkout`).
@@ -58,7 +59,7 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
     cluster_id, default_branch, clone = _context(conn, order_id, home)
     branch = layout.task_branch(cluster_id, task_id, default_branch)
     path = layout.task_worktree(cluster_id, task_id, home)
-    prepush.ensure_hooks(home)
+    prepush.ensure_guard(clone, home)
     gitcmd.run("worktree", "prune", cwd=clone)
     registered = _registered(clone)
     key = str(path.resolve())
@@ -79,7 +80,7 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
                 f"refs/remotes/origin/cluster/{cluster_id}")
             gitcmd.run("worktree", "add", "-q", "--no-track", "-b", branch, str(path), base,
                        cwd=clone)
-    clones.check_tree(path)
+    clones.tracked_settings(path)
     trust.trust_dirs(conn, order_id, [path], config=config, home=home)
     return path
 

@@ -4,6 +4,8 @@ import json
 import multiprocessing
 import os
 import subprocess
+import threading
+import time
 
 import pytest
 from gitfix import order
@@ -126,22 +128,25 @@ def test_a_config_it_cannot_read_is_left_untouched(conn, tmp_path, dirs, text):
     assert cfg.read_text() == text
 
 
+def _foreign_write(path, key, value):
+    data = json.loads(path.read_text())
+    data[key] = value
+    path.write_text(json.dumps(data, indent=4))
+
+
 def test_a_writer_landing_between_read_and_rename_is_not_clobbered(conn, cfg, dirs,
                                                                     monkeypatch):
-    """Claude Code writes the same file without our lock: the change is detected before the
-    rename and the read-modify-write starts again on the newer file"""
-    real_read, calls = trust._read, []
+    """Claude Code writes the same file without our lock: the bytes are compared again right
+    before the rename and the read-modify-write starts over on the newer file"""
+    real, calls = trust._replace, []
 
-    def racing_read(path):
-        data = real_read(path)
+    def racing(path, data, expected):
         if not calls:
             calls.append(1)
-            other = real_read(path)
-            other["writtenByClaudeCode"] = 1
-            path.write_text(json.dumps(other, indent=4))
-        return data
+            _foreign_write(path, "writtenByClaudeCode", 1)
+        return real(path, data, expected)
 
-    monkeypatch.setattr(trust, "_read", racing_read)
+    monkeypatch.setattr(trust, "_replace", racing)
     trust.trust_dirs(conn, "o-1", dirs, config=cfg)
     data = json.loads(cfg.read_text())
     assert data["writtenByClaudeCode"] == 1
@@ -150,19 +155,107 @@ def test_a_writer_landing_between_read_and_rename_is_not_clobbered(conn, cfg, di
 
 def test_a_writer_that_never_stops_makes_it_give_up_not_clobber(conn, cfg, dirs,
                                                                  monkeypatch):
-    real_read = trust._read
+    real, n = trust._replace, [0]
 
-    def always_racing(path):
-        data = real_read(path)
-        other = real_read(path)
-        other["counter"] = other.get("counter", 0) + 1
-        path.write_text(json.dumps(other))
-        return data
+    def always_racing(path, data, expected):
+        n[0] += 1
+        _foreign_write(path, "counter", n[0])
+        return real(path, data, expected)
 
-    monkeypatch.setattr(trust, "_read", always_racing)
+    monkeypatch.setattr(trust, "_replace", always_racing)
     with pytest.raises(trust.TrustError):
         trust.trust_dirs(conn, "o-1", dirs, config=cfg)
     assert json.loads(cfg.read_text())["counter"] == trust.ATTEMPTS
+    assert not any(trust.is_trusted(d, config=cfg) for d in dirs)
+
+
+def test_a_half_written_file_is_retried_not_refused(conn, cfg, dirs):
+    whole = cfg.read_text()
+    cfg.write_text(whole[: len(whole) // 2])  # another writer is mid-write
+
+    def finish():
+        time.sleep(0.03)
+        cfg.write_text(whole)
+
+    t = threading.Thread(target=finish)
+    t.start()
+    trust.trust_dirs(conn, "o-1", dirs, config=cfg)
+    t.join()
+    data = json.loads(cfg.read_text())
+    assert without_projects(data) == without_projects(FIXTURE)
+    assert all(trust.is_trusted(d, config=cfg) for d in dirs)
+
+
+def test_ensure_trusted_re_adds_an_entry_an_old_copy_dropped(conn, cfg, dirs):
+    old = cfg.read_text()
+    paths = trust.trust_dirs(conn, "o-1", dirs, config=cfg)
+    assert trust.ensure_trusted(conn, "o-1", config=cfg) == []
+    cfg.write_text(old)  # a writer that read before us saves its copy after us
+    assert trust.ensure_trusted(conn, "o-1", dirs[:1], config=cfg) == paths[:1]
+    assert trust.ensure_trusted(conn, "o-1", config=cfg) == paths[1:]
+    assert all(trust.is_trusted(d, config=cfg) for d in dirs)
+    assert without_projects(json.loads(cfg.read_text())) == without_projects(FIXTURE)
+
+
+def _in_place_writer(cfg, stop, key):
+    """Writes the file in place, in two chunks: other readers can see it half-written"""
+    n = 0
+    while not stop.is_set():
+        try:
+            data = json.loads(cfg.read_text())
+        except ValueError:
+            time.sleep(0.001)
+            continue
+        n += 1
+        data[key] = n
+        text = json.dumps(data)
+        with open(cfg, "w") as f:
+            f.write(text[: len(text) // 2])
+            f.flush()
+            time.sleep(0.002)
+            f.write(text[len(text) // 2:])
+        time.sleep(0.02)  # a write every ~20 ms: far busier than Claude Code
+    return n
+
+
+def _rename_writer(cfg, stop, key):
+    n = 0
+    while not stop.is_set():
+        try:
+            data = json.loads(cfg.read_text())
+        except ValueError:
+            time.sleep(0.001)
+            continue
+        n += 1
+        data[key] = n
+        tmp = cfg.with_name(".rename-writer.tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, cfg)
+        time.sleep(0.02)
+
+
+def test_trust_alongside_an_in_place_writer_and_a_rename_writer(conn, cfg, dirs):
+    """Neither writer takes our lock. Our writes never fail on their half-written files, the
+    file stays valid JSON, and after they stop `ensure_trusted` restores anything an old copy
+    dropped"""
+    stop = threading.Event()
+    writers = [threading.Thread(target=_in_place_writer, args=(cfg, stop, "inPlace")),
+               threading.Thread(target=_rename_writer, args=(cfg, stop, "renamed"))]
+    for w in writers:
+        w.start()
+    try:
+        extra = [layout.cluster_dir("k-0000000a") / "wt" / f"t-0000{i:04x}" for i in range(16, 31)]
+        for d in [*dirs, *extra]:
+            trust.trust_dirs(conn, "o-1", [d], config=cfg)
+    finally:
+        stop.set()
+        for w in writers:
+            w.join()
+    trust.ensure_trusted(conn, "o-1", config=cfg)
+    data = json.loads(cfg.read_text())
+    assert all(trust.is_trusted(d, config=cfg) for d in [*dirs, *extra])
+    assert data["numStartups"] == 42 and data["oauthAccount"] == FIXTURE["oauthAccount"]
+    assert len([r for r in rows(conn)]) == 2 + 15
 
 
 def _trust_many(home: str, cfg: str, order_id: str, names: list[str]) -> None:
