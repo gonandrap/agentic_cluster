@@ -1,0 +1,216 @@
+"""The store's schema, frozen in build step 3 (design 3.1)
+
+Later steps add no tables or columns without a spec change. JSON columns: `depends_on,
+ci_checks, paths, usage, args, result, payload`. Times are REAL Unix seconds.
+"""
+
+import sqlite3
+
+SCHEMA_VERSION = 1
+
+#: Version 1: every table the spec names, created in one migration
+V1: tuple[str, ...] = (
+    """CREATE TABLE meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT
+    )""",
+    """CREATE TABLE orders (
+        order_id       TEXT PRIMARY KEY,
+        cluster_id     TEXT NOT NULL UNIQUE,
+        args_hash      TEXT NOT NULL,
+        project        TEXT NOT NULL,
+        repo           TEXT NOT NULL,
+        kind           TEXT NOT NULL,
+        pr             INTEGER,
+        title          TEXT NOT NULL,
+        brief          TEXT NOT NULL,
+        depends_on     TEXT NOT NULL DEFAULT '[]',
+        ci_checks      TEXT NOT NULL DEFAULT '[]',
+        test_cmd       TEXT,
+        ci_timeout_min INTEGER NOT NULL,
+        model          TEXT,
+        effort         TEXT,
+        bundle         TEXT,
+        state          TEXT NOT NULL,
+        reason         TEXT,
+        lead_respawns  INTEGER NOT NULL DEFAULT 0,
+        main_pr        INTEGER,
+        main_pr_head   TEXT,
+        created_at     REAL NOT NULL,
+        released_at    REAL,
+        updated_at     REAL NOT NULL
+    )""",
+    "CREATE INDEX orders_project_state ON orders (project, state, created_at)",
+    """CREATE TABLE tasks (
+        task_id      TEXT PRIMARY KEY,
+        order_id     TEXT NOT NULL,
+        kind         TEXT NOT NULL,
+        title        TEXT NOT NULL,
+        brief        TEXT NOT NULL,
+        state        TEXT NOT NULL,
+        reason       TEXT,
+        branch       TEXT,
+        pr           INTEGER,
+        delivered_at REAL,
+        created_at   REAL NOT NULL,
+        updated_at   REAL NOT NULL
+    )""",
+    "CREATE INDEX tasks_order ON tasks (order_id, state)",
+    """CREATE TABLE edges (
+        edge_id    TEXT PRIMARY KEY,
+        project    TEXT NOT NULL,
+        kind       TEXT NOT NULL,
+        from_type  TEXT NOT NULL,
+        from_id    TEXT NOT NULL,
+        to_type    TEXT NOT NULL,
+        to_id      TEXT NOT NULL,
+        paths      TEXT NOT NULL DEFAULT '[]',
+        state      TEXT NOT NULL,
+        reason     TEXT,
+        created_at REAL NOT NULL
+    )""",
+    "CREATE INDEX edges_project ON edges (project, state)",
+    "CREATE INDEX edges_to ON edges (to_type, to_id)",
+    """CREATE TABLE sessions (
+        session_id        TEXT PRIMARY KEY,
+        name              TEXT NOT NULL UNIQUE,
+        claude_session_id TEXT,
+        short_id          TEXT,
+        order_id          TEXT NOT NULL,
+        task_id           TEXT,
+        role              TEXT NOT NULL,
+        parent_session_id TEXT,
+        cwd               TEXT,
+        settings_path     TEXT,
+        transcript_path   TEXT,
+        state             TEXT NOT NULL,
+        start_context     INTEGER,
+        last_wake_calls   INTEGER,
+        last_wake_reads   INTEGER,
+        usage             TEXT,
+        last_turn_at      REAL,
+        created_at        REAL NOT NULL
+    )""",
+    "CREATE INDEX sessions_order ON sessions (order_id, task_id)",
+    """CREATE TABLE questions (
+        question_id      TEXT PRIMARY KEY,
+        order_id         TEXT NOT NULL,
+        asker_session_id TEXT NOT NULL,
+        owner            TEXT NOT NULL,
+        level            INTEGER NOT NULL,
+        text             TEXT NOT NULL,
+        state            TEXT NOT NULL,
+        deadline         REAL,
+        claimed_by       TEXT,
+        answer           TEXT,
+        answered_by      TEXT,
+        created_at       REAL NOT NULL
+    )""",
+    "CREATE INDEX questions_owner ON questions (owner, state)",
+    "CREATE INDEX questions_order ON questions (order_id, state)",
+    """CREATE TABLE messages (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_session_id TEXT NOT NULL,
+        body          TEXT NOT NULL,
+        created_at    REAL NOT NULL,
+        delivered_at  REAL,
+        via           TEXT
+    )""",
+    "CREATE INDEX messages_to ON messages (to_session_id, delivered_at)",
+    """CREATE TABLE prs (
+        order_id            TEXT NOT NULL,
+        number              INTEGER NOT NULL,
+        task_id             TEXT,
+        base                TEXT,
+        head_sha            TEXT,
+        verified_sha        TEXT,
+        ci_state            TEXT,
+        ci_deadline         REAL,
+        review_state        TEXT,
+        reviewer_session_id TEXT,
+        state               TEXT,
+        PRIMARY KEY (order_id, number)
+    )""",
+    """CREATE TABLE touched_paths (
+        task_id    TEXT NOT NULL,
+        path       TEXT NOT NULL,
+        session_id TEXT,
+        PRIMARY KEY (task_id, path)
+    )""",
+    """CREATE TABLE verb_calls (
+        tool_use_id       TEXT PRIMARY KEY,
+        claude_session_id TEXT,
+        session_id        TEXT,
+        command           TEXT NOT NULL,
+        created_at        REAL NOT NULL,
+        consumed_at       REAL
+    )""",
+    "CREATE INDEX verb_calls_open ON verb_calls (consumed_at, created_at)",
+    """CREATE TABLE commands (
+        command_id TEXT PRIMARY KEY,
+        verb       TEXT NOT NULL,
+        issuer     TEXT NOT NULL,
+        order_id   TEXT,
+        mode       TEXT NOT NULL CHECK (mode IN ('S', 'A')),
+        args       TEXT NOT NULL,
+        args_hash  TEXT NOT NULL,
+        state      TEXT NOT NULL,
+        result     TEXT,
+        error      TEXT,
+        created_at REAL NOT NULL,
+        applied_at REAL
+    )""",
+    "CREATE INDEX commands_state ON commands (state, created_at)",
+    """CREATE TABLE trust (
+        path     TEXT PRIMARY KEY,
+        order_id TEXT
+    )""",
+    """CREATE TABLE events (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts         REAL NOT NULL,
+        type       TEXT NOT NULL,
+        project    TEXT,
+        order_id   TEXT,
+        cluster_id TEXT,
+        payload    TEXT NOT NULL
+    )""",
+    "CREATE INDEX events_order ON events (order_id, id)",
+    "CREATE INDEX events_type ON events (type, id)",
+)
+
+MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1}
+
+
+class SchemaTooNew(RuntimeError):
+    pass
+
+
+def version(conn: sqlite3.Connection) -> int:
+    has_meta = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").fetchone()
+    if not has_meta:
+        return 0
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    return int(row[0]) if row else 0
+
+
+def migrate(conn: sqlite3.Connection) -> int:
+    """Bring the store to SCHEMA_VERSION; safe to race, each step under BEGIN IMMEDIATE"""
+    current = version(conn)
+    if current == SCHEMA_VERSION:
+        return current
+    if current > SCHEMA_VERSION:
+        raise SchemaTooNew(f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = version(conn)  # another process may have migrated while we waited
+        for target in range(current + 1, SCHEMA_VERSION + 1):
+            for statement in MIGRATIONS[target]:
+                conn.execute(statement)
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+                         (str(target),))
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+    return SCHEMA_VERSION

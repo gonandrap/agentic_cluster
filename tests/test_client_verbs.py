@@ -1,0 +1,327 @@
+"""Each client verb end to end through the CLI (design 2.1, build step 3)"""
+
+import json
+import subprocess
+import sys
+
+import pytest
+import rows
+
+from cluster import db
+
+
+def push(cli, order_id="o-1", *extra, project="p", brief="do it"):
+    return cli("push", "--order-id", order_id, "--project", project, "--repo", "acme/app",
+               "--title", f"title {order_id}", "--brief", brief, *extra)
+
+
+def ok_push(cli, order_id="o-1", *extra, **kw):
+    code, out = push(cli, order_id, "--ci-check", "ci", *extra, **kw)
+    assert code == 0, out
+    return out
+
+
+def all_events(cli):
+    code, out = cli("events", "--after", "0", "--limit", "1000")
+    assert code == 0
+    return out["events"]
+
+
+# push
+
+
+def test_push_lands_held_with_accepted_event(cli, conn):
+    out = ok_push(cli)
+    assert out["ok"] and out["state"] == "held" and out["contract"] == 1
+    assert out["cluster_id"].startswith("k-")
+    row = conn.execute("SELECT * FROM orders").fetchone()
+    assert (row["state"], row["kind"], row["ci_timeout_min"]) == ("held", "work", 45)
+    assert json.loads(row["ci_checks"]) == ["ci"]
+    [e] = all_events(cli)
+    assert (e["type"], e["state"], e["order_id"], e["cluster_id"]) == (
+        "accepted", "held", "o-1", out["cluster_id"])
+
+
+def test_push_duplicate_and_reused_order_id(cli, conn):
+    first = ok_push(cli)
+    code, dup = push(cli, "o-1", "--ci-check", "ci")
+    assert code == 0 and dup["duplicate"] is True and dup["cluster_id"] == first["cluster_id"]
+    code, reused = push(cli, "o-1", "--ci-check", "ci", brief="something else")
+    assert code == 1 and reused["error"] == "order_id_reused"
+    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1
+    assert [e["type"] for e in all_events(cli)] == ["accepted"]
+
+
+def test_push_hash_is_of_brief_content_not_path(cli, tmp_path):
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    a.write_text("same brief")
+    b.write_text("same brief")
+    ok_push(cli, "o-1", brief=f"@{a}")
+    code, dup = push(cli, "o-1", "--ci-check", "ci", brief=f"@{b}")
+    assert code == 0 and dup["duplicate"]
+    code, dup = push(cli, "o-1", "--ci-check", "ci", brief="same brief")
+    assert code == 0 and dup["duplicate"]
+    b.write_text("changed")
+    code, out = push(cli, "o-1", "--ci-check", "ci", brief=f"@{b}")
+    assert out["error"] == "order_id_reused"
+
+
+def test_push_canonicalises_list_order(cli):
+    ok_push(cli, "o-1", "--ci-check", "lint")
+    code, dup = cli("push", "--order-id", "o-1", "--project", "p", "--repo", "acme/app",
+                    "--title", "title o-1", "--brief", "do it", "--ci-check", "lint",
+                    "--ci-check", "ci")
+    assert code == 0 and dup["duplicate"]
+
+
+def test_push_brief_file_limits(cli, tmp_path, conn):
+    big = tmp_path / "big.md"
+    big.write_bytes(b"x" * (64 * 1024 + 1))
+    code, out = push(cli, "o-1", "--ci-check", "ci", brief=f"@{big}")
+    assert (code, out["error"]) == (1, "bad_args")
+    bad = tmp_path / "bad.md"
+    bad.write_bytes(b"\xff\xfe")
+    assert push(cli, "o-1", "--ci-check", "ci", brief=f"@{bad}")[1]["error"] == "bad_args"
+    missing = tmp_path / "missing.md"
+    assert push(cli, "o-1", "--ci-check", "ci", brief=f"@{missing}")[1]["error"] == "bad_args"
+    exact = tmp_path / "exact.md"
+    exact.write_bytes(b"y" * (64 * 1024))
+    ok_push(cli, "o-1", brief=f"@{exact}")
+    assert len(conn.execute("SELECT brief FROM orders").fetchone()[0]) == 64 * 1024
+
+
+def test_push_without_ci_is_rejected_with_event(cli, conn):
+    code, out = push(cli, "o-1")
+    assert (code, out["error"]) == (1, "no_ci")
+    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+    [e] = all_events(cli)
+    assert (e["type"], e["reason"]) == ("rejected", "no_ci")
+    # the test command alone is CI enough
+    assert push(cli, "o-1", "--test-cmd", "make test")[0] == 0
+
+
+@pytest.mark.parametrize("extra", [
+    ("--kind", "review"),                       # review without --pr
+    ("--pr", "4"),                              # work with --pr
+    ("--pr", "0", "--kind", "review"),
+    ("--ci-timeout", "0"),
+])
+def test_push_bad_args(cli, extra):
+    code, out = push(cli, "o-1", "--ci-check", "ci", *extra)
+    assert (code, out["error"]) == (1, "bad_args")
+
+
+def test_push_review_order(cli, conn):
+    ok_push(cli, "o-1", "--kind", "review", "--pr", "12", "--model", "m", "--effort", "high",
+            "--ci-timeout", "10", "--bundle", "lean@1")
+    row = conn.execute("SELECT * FROM orders").fetchone()
+    assert (row["kind"], row["pr"], row["ci_timeout_min"], row["bundle"]) == (
+        "review", 12, 10, "lean@1")
+
+
+def test_push_missing_required_flag_is_bad_args(cli):
+    code, out = cli("push", "--order-id", "o-1")
+    assert (code, out["ok"], out["error"]) == (2, False, "bad_args")
+
+
+def test_push_cycle_rejected(cli, conn):
+    assert push(cli, "a", "--ci-check", "ci", "--depends-on", "a")[1]["error"] == "cycle"
+    ok_push(cli, "a", "--depends-on", "b")             # forward reference to b
+    ok_push(cli, "c", "--depends-on", "a")
+    code, out = push(cli, "b", "--ci-check", "ci", "--depends-on", "c")  # b -> c -> a -> b
+    assert (code, out["error"]) == (1, "cycle")
+    ok_push(cli, "b", "--depends-on", "x")
+    edges = conn.execute("SELECT from_id, to_id FROM edges ORDER BY from_id").fetchall()
+    assert [tuple(e) for e in edges] == [("a", "b"), ("b", "x"), ("c", "a")]
+    types = [e["type"] for e in all_events(cli)]
+    assert types.count("rejected") == 2 and types.count("edge") == 3
+
+
+def test_push_dependency_in_another_project(cli):
+    ok_push(cli, "a", project="p1")
+    code, out = push(cli, "b", "--ci-check", "ci", "--depends-on", "a", project="p2")
+    assert out["error"] == "bad_args"
+
+
+# release
+
+
+def test_release_and_its_idempotency(cli, conn):
+    pushed = ok_push(cli)
+    code, out = cli("release", "o-1", "--command-id", "c-1")
+    assert code == 0 and out["state"] == "starting" and out["cluster_id"] == pushed["cluster_id"]
+    code, dup = cli("release", "o-1", "--command-id", "c-1")
+    assert code == 0 and dup["duplicate"] is True and dup["state"] == "starting"
+    code, other = cli("release", "o-2", "--command-id", "c-1")
+    assert (code, other["error"]) == (1, "command_id_reused")
+    code, again = cli("release", "o-1", "--command-id", "c-2")
+    assert (code, again["error"], again["state"]) == (1, "state_changed", "starting")
+    row = conn.execute("SELECT state, released_at FROM orders").fetchone()
+    assert row["state"] == "starting" and row["released_at"] is not None
+    states = [(e["from"], e["to"]) for e in all_events(cli) if e["type"] == "cluster_state"]
+    assert states == [("held", "starting")]
+
+
+def test_release_needs_command_id_and_known_order(cli):
+    assert cli("release", "o-1")[1]["error"] == "bad_args"
+    assert cli("release", "o-9", "--command-id", "c")[1]["error"] == "unknown_order"
+
+
+# mode A verbs
+
+
+@pytest.mark.parametrize(("verb", "state", "accepted"), [
+    ("cancel", "held", True), ("cancel", "running", True), ("cancel", "ready_for_main", True),
+    ("cancel", "merged", False), ("cancel", "failed", False),
+    ("pause", "running", True), ("pause", "held", False), ("pause", "paused", False),
+    ("resume", "paused", True), ("resume", "running", False),
+    ("sync", "running", True), ("sync", "ready_for_main", True), ("sync", "held", False),
+])
+def test_mode_a_verbs_validate_then_record(cli, conn, verb, state, accepted):
+    rows.order(conn, "o-1", state)
+    code, out = cli(verb, "o-1", "--command-id", "c-1")
+    count = conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0]
+    if accepted:
+        assert code == 0 and out["state"] == "pending" and out["verb"] == verb
+        cmd = conn.execute("SELECT * FROM commands").fetchone()
+        assert (cmd["mode"], cmd["issuer"], cmd["order_id"]) == ("A", "client", "o-1")
+        assert json.loads(cmd["args"]) == {"order_id": "o-1"}
+        assert count == 1
+    else:
+        assert (code, out["error"], out["state"]) == (1, "invalid_state", state)
+        assert count == 0
+    # recording a command never changes the order: the supervisor applies it
+    assert conn.execute("SELECT state FROM orders").fetchone()[0] == state
+
+
+def test_mode_a_duplicate_and_reused(cli, conn):
+    rows.order(conn, "o-1", "running")
+    rows.order(conn, "o-2", "running")
+    assert cli("cancel", "o-1", "--command-id", "c-1")[0] == 0
+    code, dup = cli("cancel", "o-1", "--command-id", "c-1")
+    assert code == 0 and dup["duplicate"] and dup["state"] == "pending"
+    assert cli("cancel", "o-2", "--command-id", "c-1")[1]["error"] == "command_id_reused"
+    assert cli("pause", "o-1", "--command-id", "c-1")[1]["error"] == "command_id_reused"
+    # a duplicate reports the command's current state once the supervisor applied it
+    with db.write(conn):
+        conn.execute("UPDATE commands SET state = 'applied' WHERE command_id = 'c-1'")
+    assert cli("cancel", "o-1", "--command-id", "c-1")[1]["state"] == "applied"
+    assert conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 1
+
+
+def test_sync_by_project(cli, conn):
+    code, out = cli("sync", "--project", "p", "--command-id", "c-1")
+    assert code == 0 and out["order_id"] is None
+    assert json.loads(conn.execute("SELECT args FROM commands").fetchone()[0]) == {"project": "p"}
+    assert cli("sync", "--command-id", "c-2")[1]["error"] == "bad_args"
+    rows.order(conn, "o-1", "running")
+    assert cli("sync", "o-1", "--project", "p", "--command-id", "c-3")[1]["error"] == "bad_args"
+
+
+def test_feedback(cli, conn):
+    rows.order(conn, "o-1", "ready_for_main")
+    rows.order(conn, "o-2", "running")
+    code, out = cli("feedback", "o-1", "--kind", "review", "--text", "rename x",
+                    "--command-id", "c-1")
+    assert code == 0 and out["verb"] == "feedback"
+    args = json.loads(conn.execute("SELECT args FROM commands").fetchone()[0])
+    assert args == {"order_id": "o-1", "kind": "review", "text": "rename x"}
+    assert cli("feedback", "o-1", "--kind", "merged", "--command-id", "c-2")[0] == 0
+    assert cli("feedback", "o-1", "--kind", "review", "--command-id", "c-3")[1]["error"] == (
+        "bad_args")
+    assert cli("feedback", "o-2", "--kind", "closed", "--command-id", "c-4")[1]["error"] == (
+        "invalid_state")
+    assert cli("feedback", "o-1", "--kind", "nope", "--command-id", "c-5")[1]["error"] == (
+        "bad_args")
+
+
+# answer
+
+
+def test_answer_client_owned_question(cli, conn):
+    rows.order(conn, "o-1", "running")
+    rows.question(conn, "q-1", owner="client", level=3)
+    code, out = cli("answer", "q-1", "use postgres", "--command-id", "c-1")
+    assert code == 0 and out["state"] == "answered"
+    q = conn.execute("SELECT * FROM questions").fetchone()
+    assert (q["state"], q["answer"], q["answered_by"]) == ("answered", "use postgres", "client")
+    assert cli("answer", "q-1", "use postgres", "--command-id", "c-1")[1]["duplicate"]
+    assert cli("answer", "q-1", "use mysql", "--command-id", "c-1")[1]["error"] == (
+        "command_id_reused")
+    code, late = cli("answer", "q-1", "again", "--command-id", "c-2")
+    assert (late["error"], late["state"]) == ("state_changed", "answered")
+    assert [e["type"] for e in all_events(cli)] == ["answered"]
+
+
+def test_answer_on_someone_elses_question_is_refused(cli, conn):
+    rows.order(conn, "o-1", "running")
+    rows.question(conn, "q-1", owner="s-lead")
+    code, out = cli("answer", "q-1", "x", "--command-id", "c-1")
+    assert (code, out["error"], out["current_owner"]) == (1, "answer_refused", "s-lead")
+    [e] = all_events(cli)
+    assert (e["type"], e["by"], e["current_owner"]) == ("answer_refused", "client", "s-lead")
+    assert conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+    assert cli("answer", "q-9", "x", "--command-id", "c-2")[1]["error"] == "unknown_question"
+
+
+# status and events
+
+
+def test_status_live_count_held_queue_and_clusters(cli, conn):
+    for oid in ("o-1", "o-2", "o-3", "o-4"):
+        ok_push(cli, oid)
+    ok_push(cli, "x-1", project="other", )
+    cli("release", "o-1", "--command-id", "r-1")
+    cli("release", "o-2", "--command-id", "r-2")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'ready_for_main' WHERE order_id = 'o-2'")
+    rows.task(conn, "t-1", "running", order_id="o-1")
+    rows.session(conn, "s-lead", "working", order_id="o-1", role="lead")
+    rows.session(conn, "s-w", "working", order_id="o-1", task_id="t-1")
+    rows.question(conn, "q-1", owner="s-lead", order_id="o-1")
+    code, out = cli("status")
+    assert code == 0 and out["contract"] == 1 and out["as_of"] is None
+    p = out["projects"]["p"]
+    assert p["live_count"] == 1                      # ready_for_main is not live
+    assert p["held"] == ["o-3", "o-4"]
+    c1 = next(c for c in p["clusters"] if c["order_id"] == "o-1")
+    assert c1["state"] == "starting"
+    assert [s["session_id"] for s in c1["sessions"]] == ["s-lead"]
+    assert c1["tasks"][0]["sessions"][0]["session_id"] == "s-w"
+    assert set(c1["tasks"][0]["sessions"][0]) == {
+        "session_id", "role", "state", "start_context", "last_wake_calls", "last_wake_reads",
+        "usage"}
+    assert c1["questions"][0]["question_id"] == "q-1"
+    assert out["projects"]["other"]["held"] == ["x-1"]
+    code, one = cli("status", "--project", "other")
+    assert list(one["projects"]) == ["other"]
+
+
+def test_status_by_order_includes_terminal(cli, conn):
+    rows.order(conn, "o-1", "merged")
+    assert cli("status", "--project", "p")[1]["projects"]["p"]["clusters"] == []
+    code, out = cli("status", "--order", "o-1")
+    assert [c["state"] for c in out["projects"]["p"]["clusters"]] == ["merged"]
+    assert cli("status", "--order", "nope")[1]["error"] == "unknown_order"
+
+
+def test_events_cursor_through_cli(cli):
+    for oid in ("o-1", "o-2", "o-3"):
+        ok_push(cli, oid)
+    code, page = cli("events", "--after", "0", "--limit", "2")
+    assert [e["order_id"] for e in page["events"]] == ["o-1", "o-2"]
+    code, page2 = cli("events", "--after", str(page["next_after"]))
+    assert [e["order_id"] for e in page2["events"]] == ["o-3"]
+    code, empty = cli("events", "--after", str(page2["next_after"]))
+    assert empty["events"] == [] and empty["next_after"] == page2["next_after"]
+    assert cli("events")[1]["error"] == "bad_args"
+    assert cli("events", "--after", "-1")[1]["error"] == "bad_args"
+
+
+def test_human_output_and_subprocess_entry(cluster_home):
+    out = subprocess.run(
+        [sys.executable, "-m", "cluster", "push", "--order-id", "o-1", "--project", "p",
+         "--repo", "a/b", "--title", "t", "--brief", "b", "--test-cmd", "true"],
+        capture_output=True, text=True, check=True).stdout
+    assert json.loads(out)["state"] == "held"
+    assert (cluster_home / "cluster.db").exists()

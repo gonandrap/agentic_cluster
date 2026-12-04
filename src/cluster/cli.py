@@ -2,7 +2,7 @@
 
 import sys
 
-from . import CONTRACT, __version__
+from . import CONTRACT, __version__, client_verbs
 
 #: Verb groups as design sections 2.1-2.3, 3.2, 3.5, 3.6, 4 and 5 name them
 GROUPS: dict[str, dict[str, str]] = {
@@ -68,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     if verb not in VERBS:
         print(f"cluster: unknown verb {verb!r}\n\n{usage()}", file=sys.stderr)
         return 2
+    if verb in client_verbs.VERBS:
+        return client_verbs.run(verb, args[1:])
     print(f"cluster {verb}: not implemented", file=sys.stderr)
     return 1
 

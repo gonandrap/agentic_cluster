@@ -3,6 +3,7 @@ import sys
 
 import pytest
 
+from cluster import client_verbs
 from cluster.cli import VERBS, main
 
 
@@ -20,8 +21,8 @@ def test_help_lists_every_verb_group(capsys):
         assert f"  {verb} " in out
 
 
-@pytest.mark.parametrize("verb", sorted(VERBS))
-def test_every_verb_is_a_stub(verb, capsys):
+@pytest.mark.parametrize("verb", sorted(VERBS - set(client_verbs.VERBS)))
+def test_later_steps_verbs_are_stubs(verb, capsys):
     assert main([verb, "--json"]) == 1
     assert "not implemented" in capsys.readouterr().err
 
