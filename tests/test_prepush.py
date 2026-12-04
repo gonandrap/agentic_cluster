@@ -159,15 +159,101 @@ def test_both_hooks_refuse_a_repository_outside_the_cluster_home(env, tmp_path):
     assert sha(bare, f"refs/heads/work/{CID}/{TASK}") is None
 
 
-def test_the_clone_pins_hooks_path_and_ensure_hooks_restores_a_broken_hook(env):
+def test_the_clone_pins_hooks_path_and_ensure_guard_restores_broken_hooks(env):
     _, made, wt = env
     session = layout.hooks_dir("session")
     assert git("config", "core.hooksPath", cwd=wt).stdout.strip() == str(session)
+    assert prepush.ensure_guard(made.path) == prepush.Guard([])
     hook = session / "pre-push"
     hook.chmod(0o644)  # git skips a non-executable hook silently: fail-open
-    assert prepush.ensure_hooks() == [hook]
+    assert prepush.ensure_guard(made.path).tampered == ["hook session/pre-push"]
     assert hook.stat().st_mode & 0o777 == 0o755
     hook.write_text("#!/bin/sh\nexit 0\n")
-    assert prepush.ensure_hooks() == [hook]
-    assert "work/" in hook.read_text()
-    assert prepush.ensure_hooks() == []
+    (session / "planted").write_text("#!/bin/sh\n")
+    (layout.hooks_dir("supervisor") / "pre-push").unlink()
+    assert sorted(prepush.ensure_guard(made.path).tampered) == [
+        "hook session/planted", "hook session/pre-push", "hook supervisor/pre-push"]
+    assert "work/" in hook.read_text() and not (session / "planted").exists()
+    assert prepush.ensure_guard(made.path) == prepush.Guard([])
+
+
+@pytest.mark.parametrize("value", ["", "/tmp/elsewhere", ".husky"])
+def test_reviewer_repro_a_project_script_repoints_hooks_path_and_ensure_guard_repairs_it(
+        env, value):
+    """A project script (a package manager's prepare step) runs `git config core.hooksPath
+    <dir>` inside a worktree: it changes the whole clone, and a push to the default branch then
+    passes. `ensure_guard`, run before every spawn, resume and reconcile tick, puts it back."""
+    bare, made, wt = env
+    trunk = sha(bare, "refs/heads/trunk")
+    assert trunk is not None
+    git("config", "core.hooksPath", value, cwd=wt)
+    assert push(wt, "HEAD:trunk").returncode == 0  # the reproduction: the guard is gone
+    assert sha(bare, "refs/heads/trunk") != trunk
+    git("--git-dir", str(bare), "update-ref", "refs/heads/trunk", trunk)
+
+    assert prepush.ensure_guard(made.path).tampered == ["core.hooksPath"]
+    assert refused(push(wt, "HEAD:trunk"))
+    assert sha(bare, "refs/heads/trunk") == trunk
+
+
+def test_ensure_guard_repairs_a_second_hooks_path_value(env):
+    _, made, wt = env
+    git("config", "--add", "core.hooksPath", "/tmp/elsewhere", cwd=made.path)
+    assert prepush.ensure_guard(made.path).tampered == ["core.hooksPath"]
+    assert git("config", "--get-all", "core.hooksPath", cwd=wt).stdout.splitlines() == [
+        str(layout.hooks_dir("session"))]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("include.path", "/tmp/x.cfg"), ("includeIf.gitdir:/.path", "/tmp/x.cfg"),
+    ("extensions.worktreeConfig", "true"),
+])
+def test_ensure_guard_refuses_config_that_reroutes_git_config(env, key, value):
+    _, made, _ = env
+    git("config", key, value, cwd=made.path)
+    with pytest.raises(prepush.GuardError) as e:
+        prepush.ensure_guard(made.path)
+    assert e.value.error == "guard_unsafe" and e.value.problems
+
+
+def test_ensure_guard_refuses_a_worktree_config_setting_hooks_path(env):
+    _, made, wt = env
+    common = made.path / ".git" / "worktrees" / TASK / "config.worktree"
+    git("config", "--file", str(common), "core.hooksPath", "/tmp/elsewhere")
+    with pytest.raises(prepush.GuardError) as e:
+        prepush.ensure_guard(made.path)
+    assert "config.worktree sets core.hooksPath" in e.value.problems[0]
+
+
+def _project_hook(made, name, body):
+    hook = made.path / ".git" / "hooks" / name
+    hook.write_text("#!/bin/sh\n" + body)
+    hook.chmod(0o755)
+    return hook
+
+
+def test_the_projects_own_hooks_in_dot_git_hooks_still_run(env, tmp_path):
+    bare, made, wt = env
+    log = tmp_path / "hooks.log"
+    _project_hook(made, "pre-commit", f"echo pre-commit >> {log}\n")
+    _project_hook(made, "pre-push", f"cat >> {log}; echo pre-push \"$1\" >> {log}\n")
+    (wt / "more.txt").write_text("more\n")
+    git("add", "-A", cwd=wt)
+    git("commit", "-q", "-m", "more", cwd=wt)
+    assert push(wt, f"HEAD:refs/heads/work/{CID}/{TASK}").returncode == 0
+    lines = log.read_text().splitlines()
+    assert lines[0] == "pre-commit"
+    assert lines[1].split()[2] == f"refs/heads/work/{CID}/{TASK}"  # stdin passed through
+    assert lines[2] == "pre-push origin"
+    # the cluster's check runs first: a refused push never reaches the project's hook
+    log.write_text("")
+    assert refused(push(wt, "HEAD:trunk"))
+    assert log.read_text() == ""
+
+
+def test_a_failing_project_pre_push_refuses_the_push(env):
+    bare, made, wt = env
+    _project_hook(made, "pre-push", "echo project says no >&2; exit 1\n")
+    p = push(wt, f"HEAD:refs/heads/work/{CID}/{TASK}")
+    assert p.returncode != 0 and "project says no" in p.stderr
+    assert sha(bare, f"refs/heads/work/{CID}/{TASK}") is None

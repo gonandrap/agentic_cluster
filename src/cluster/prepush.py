@@ -1,4 +1,4 @@
-"""The two pre-push hooks and the supervisor's push (design 3.7, "Pre-push hooks")
+"""The two pre-push hooks, the guard around them, and the supervisor's push (design 3.7)
 
 `hooks/session/pre-push` is every clone's pinned `core.hooksPath`: a push from a clone or its
 worktrees passes only when every remote ref is `refs/heads/work/<cluster_id>/<name>`.
@@ -16,16 +16,26 @@ Who may push the integration branch is decided by which hooks directory git runs
 in the hook can tell a supervisor from a session that passes the same `-c core.hooksPath=`.
 What stops a session doing that is PreToolUse (design 3.7: `git -c` on `core.hookspath`,
 `--no-verify`); git itself skips any pre-push hook under `--no-verify` or an overridden
-`core.hooksPath`, and a non-executable or missing hook file is skipped silently, so
-`ensure_hooks` rewrites both files on every clone and worktree operation.
+`core.hooksPath`, and a non-executable or missing hook file is skipped silently. So
+`ensure_guard` re-pins `core.hooksPath` and rewrites the hooks before every spawn, resume and
+reconcile tick.
+
+The pinned `hooks/session` directory also holds a small dispatcher for each standard
+client-side hook (`CHAINED`): it runs the project's hook of the same name from the clone's
+`.git/hooks` (for pre-push, after the cluster's own check). Only `.git/hooks`: hooks a project
+keeps elsewhere and points `core.hooksPath` at (a `.husky`-style directory) do not run, since the
+pin replaces that value (design 6).
 """
 
 import os
 import shlex
+import shutil
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import gitcmd, layout
+from .errors import VerbError
 
 _LOCATE = """\
 CLUSTERS={clusters}
@@ -47,15 +57,42 @@ SESSION = """\
 #!/bin/sh
 # cluster: the session pre-push hook (design 3.7). Written by cluster; do not edit.
 # Passes only when every remote ref is refs/heads/work/<cluster_id>/<name>; refuses on error.
+# Then runs the project's own pre-push from the clone's .git/hooks, if any.
 {locate}
+input=$(cat) || refuse "cannot read the refs being pushed"
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "$local_ref$remote_ref" ] || continue
   case "$remote_ref" in
     refs/heads/work/"$cluster"/?*) ;;
     *) refuse "a session may push only refs/heads/work/$cluster/* (got '$remote_ref')" ;;
   esac
-done
+done <<EOF
+$input
+EOF
+project="$common/hooks/pre-push"
+if [ -x "$project" ]; then
+  if [ -n "$input" ]; then printf '%s\\n' "$input"; fi | "$project" "$@"
+  exit $?
+fi
 exit 0
 """
+
+#: Any other standard client-side hook: the project's own, from the clone's `.git/hooks`
+CHAIN = """\
+#!/bin/sh
+# cluster: runs the project's own {name} hook from the clone's .git/hooks.
+# Written by cluster; do not edit.
+common=$(git rev-parse --git-common-dir 2>/dev/null) || exit 0
+hook="$common/hooks/{name}"
+[ -x "$hook" ] || exit 0
+exec "$hook" "$@"
+"""
+
+#: Client-side hooks git runs (githooks(5)) that the pinned directory chains to `.git/hooks`
+CHAINED = ("applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit",
+           "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase",
+           "post-checkout", "post-merge", "pre-auto-gc", "post-rewrite", "sendemail-validate",
+           "reference-transaction", "post-index-change")
 
 SUPERVISOR = """\
 #!/bin/sh
@@ -74,17 +111,27 @@ exit 0
 """
 
 
+def scripts(kind: str, home: Path | None = None) -> dict[str, str]:
+    """Every file the `kind` hooks directory holds, by name"""
+    locate = _LOCATE.format(clusters=shlex.quote(str(layout.clusters_dir(home))))
+    if kind == "supervisor":
+        return {"pre-push": SUPERVISOR.format(locate=locate)}
+    out = {name: CHAIN.format(name=name) for name in CHAINED}
+    out["pre-push"] = SESSION.format(locate=locate)
+    return out
+
+
 def script(kind: str, home: Path | None = None) -> str:
-    template = {"session": SESSION, "supervisor": SUPERVISOR}[kind]
-    clusters = str(layout.clusters_dir(home))
-    return template.format(locate=_LOCATE.format(clusters=shlex.quote(clusters)))
+    return scripts(kind, home)["pre-push"]
 
 
-def _write_executable(path: Path, text: str) -> bool:
+def _write_executable(path: Path, text: str) -> str | None:
+    """Write `text` at `path`, mode 0755, atomically; "created", "repaired" or None"""
+    existed = path.exists() or path.is_symlink()
     try:
-        st = path.stat()
-        if path.read_text() == text and st.st_mode & 0o777 == 0o755:
-            return False
+        if not path.is_symlink() and path.read_text() == text and (
+                path.stat().st_mode & 0o777 == 0o755):
+            return None
     except OSError:
         pass
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,17 +144,105 @@ def _write_executable(path: Path, text: str) -> bool:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
-    return True
+    return "repaired" if existed else "created"
 
 
-def ensure_hooks(home: Path | None = None) -> list[Path]:
-    """Write both hooks (atomically, mode 0755) when missing or different; returns what changed"""
-    changed = []
+@dataclass(frozen=True)
+class Hooks:
+    created: list[Path] = field(default_factory=list)
+    repaired: list[Path] = field(default_factory=list)
+    removed: list[Path] = field(default_factory=list)
+
+    @property
+    def changed(self) -> list[Path]:
+        return [*self.created, *self.repaired, *self.removed]
+
+
+def ensure_hooks(home: Path | None = None) -> Hooks:
+    """Both hooks directories exactly as the cluster writes them: each file rewritten when
+    missing, different or not 0755; any other (non-dot) file in them removed"""
+    out = Hooks()
     for kind in ("session", "supervisor"):
-        path = layout.hooks_dir(kind, home) / "pre-push"
-        if _write_executable(path, script(kind, home)):
-            changed.append(path)
-    return changed
+        wanted = scripts(kind, home)
+        root = layout.hooks_dir(kind, home)
+        for name, text in wanted.items():
+            what = _write_executable(root / name, text)
+            if what == "created":
+                out.created.append(root / name)
+            elif what == "repaired":
+                out.repaired.append(root / name)
+        for extra in sorted(root.iterdir()):
+            if extra.name in wanted or extra.name.startswith("."):
+                continue  # git runs hooks by exact name; dot-files are writers' temp files
+            if extra.is_dir() and not extra.is_symlink():
+                shutil.rmtree(extra)
+            else:
+                extra.unlink()
+            out.removed.append(extra)
+    return out
+
+
+class GuardError(VerbError):
+    """The clone's git config routes around the pinned hooks in a way the cluster does not
+    repair by itself"""
+
+    def __init__(self, clone: Path, problems: list[str]) -> None:
+        super().__init__("guard_unsafe", path=str(clone), problems=problems)
+        self.problems = problems
+
+
+@dataclass(frozen=True)
+class Guard:
+    """What `ensure_guard` found changed and put back; empty: nothing was tampered with"""
+
+    tampered: list[str]
+
+
+def _local(clone: Path, *args: str) -> list[str]:
+    p = gitcmd.run("config", "--local", *args, cwd=clone, check=False)
+    if p.returncode not in (0, 1):  # 1: no such key
+        raise GuardError(clone, [f"git config failed: {p.stderr.strip()[:200]}"])
+    return p.stdout.splitlines()
+
+
+def ensure_guard(clone: Path, home: Path | None = None) -> Guard:
+    """Re-pin and verify the clone's guard; repair what was changed and say so.
+
+    Refused (`GuardError`, `guard_unsafe`): the clone's own config sets `include.path`,
+    `includeIf.*` or `extensions.worktreeConfig`, or a `config.worktree` file sets
+    `core.hooksPath`. Repaired and reported in `tampered`: `core.hooksPath` not exactly one
+    local value equal to `hooks/session` (put back, then git's effective value must match), and
+    any hook file missing, changed, not executable, or extra (`ensure_hooks`). Run on a clone
+    `setup_clone` made, so its hooks exist: a missing one counts as tampered.
+
+    The supervisor calls it before every spawn, every resume and every reconcile tick (steps 8
+    and 9); `add_task_worktree` and `refresh_lead_checkout` call it too. A project script (a
+    package manager's prepare step running `git config core.hooksPath ...`) changes the pin for
+    the whole clone, so a non-empty `tampered` is worth an event."""
+    pinned = str(layout.hooks_dir("session", home))
+    problems = [f"{line.split()[0]} is set" for line in _local(
+        clone, "--get-regexp", r"^(include\.|includeif\.|extensions\.worktreeconfig)")]
+    common = Path(gitcmd.out("rev-parse", "--git-common-dir", cwd=clone))
+    common = common if common.is_absolute() else clone / common
+    for wt_config in [common / "config.worktree", *common.glob("worktrees/*/config.worktree")]:
+        if wt_config.exists() and gitcmd.run(
+                "config", "--file", str(wt_config), "--get-all", "core.hooksPath", cwd=clone,
+                check=False).stdout.strip():
+            problems.append(f"{wt_config} sets core.hooksPath")
+    if problems:
+        raise GuardError(clone, problems)
+    tampered = []
+    if _local(clone, "--get-all", "core.hooksPath") != [pinned]:
+        gitcmd.run("config", "--local", "--replace-all", "core.hooksPath", pinned, cwd=clone)
+        tampered.append("core.hooksPath")
+    effective = gitcmd.run("config", "--get", "core.hooksPath", cwd=clone,
+                           check=False).stdout.strip()
+    if effective != pinned:
+        raise GuardError(clone, [f"core.hooksPath resolves to {effective!r}, not the pin"])
+    hooks = ensure_hooks(home)
+    # the clone exists, so its hooks were written before: a created one had been deleted
+    tampered += [f"hook {p.parent.name}/{p.name}" for p in hooks.changed]
+    return Guard(tampered)
 
 
 def supervisor_config(home: Path | None = None) -> list[str]:
