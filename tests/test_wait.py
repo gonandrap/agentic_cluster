@@ -152,6 +152,9 @@ def test_digest_is_bounded_and_the_rest_waits(ready):
     assert seen == 40
 
 
+# Two waits in tight loops can starve the writer past the 30 s busy deadline on a loaded
+# 2-core runner (seen once in CI under xdist): serial run only
+@pytest.mark.serial
 def test_cursor_is_exact_under_two_concurrent_waits(ready):
     n = 120
     printed: list[list] = [[], []]
