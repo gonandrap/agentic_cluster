@@ -1,5 +1,6 @@
 """The merge queue on a local bare remote and the fake `gh` (design 3.10, step 12)"""
 
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ from queue_fix import (
     world,
 )
 
-from cluster import db, graph, mainsync, queue
+from cluster import db, graph, mainsync, questions, queue
 
 W = f"work/{CID}"
 
@@ -182,6 +183,58 @@ def test_ci_timeout_pauses_the_pr_tells_the_lead_once_and_retries_on_new_activit
     w.tick(advance=queue.PAUSE_RECHECK_S + 1)  # a paused PR is re-read once a minute
     assert "unpaused" in " ".join(w.results[-1].actions)
     w.drive(w.integrated("t-00000001"))
+
+
+def _client_questions(w: World) -> list[sqlite3.Row]:
+    return w.conn.execute("SELECT * FROM questions WHERE order_id = ? AND owner = 'client'"
+                          " ORDER BY created_at, rowid", (OID,)).fetchall()
+
+
+def _answer(w: World, qid: str, text: str) -> None:
+    with db.write(w.conn):
+        assert questions.apply_answer(w.conn, qid, text, "client", w.now)["ok"]
+
+
+def test_a_required_check_that_never_starts_is_reported_once_and_skip_check_drops_it(w):
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.tick()
+    w.tick(advance=60)  # no run at all yet, but within ci_absent_minutes: plain pending
+    assert w.events("ci_not_reported") == [] and _client_questions(w) == []
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN)
+    [ev] = w.events("ci_not_reported")
+    assert (ev["pr"], ev["check"], ev["task_id"]) == (one, "ci", "t-00000001")
+    [q] = _client_questions(w)
+    assert q["question_id"] == ev["question_id"] and "skip-check" in q["text"]
+    assert "never started" in w.results[-1].waiting["t-00000001"]
+    told = [m for m in w.messages() if "never started" in m]
+    assert len(told) == 1
+    for _ in range(3):  # once per PR and check
+        w.tick(advance=60)
+    assert len(w.events("ci_not_reported")) == 1 and len(_client_questions(w)) == 1
+    assert len([m for m in w.messages() if "never started" in m]) == 1
+    _answer(w, q["question_id"], "skip-check")
+    w.tick()
+    assert queue.skipped_checks(w.conn, OID) == ["ci"]
+    assert any("no longer required" in m for m in w.messages())
+    w.drive(w.integrated("t-00000001"), green=False)  # merged with no `ci` run at all
+
+
+def test_a_pending_check_is_not_reported_and_wait_keeps_the_timeout(conn, tmp_path, fake_gh):
+    w = world(conn, tmp_path, fake_gh, ci_checks=["ci", "docs"], ci_timeout_min=20)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.gh.set_checks(w.pr(one)["headRefOid"], {"ci": "IN_PROGRESS"})
+    w.tick()
+    w.tick(advance=60 * 6)
+    [ev] = w.events("ci_not_reported")  # `docs` never started; `ci` is merely pending
+    assert ev["check"] == "docs"
+    [q] = _client_questions(w)
+    _answer(w, q["question_id"], "wait")
+    w.tick()
+    assert queue.skipped_checks(w.conn, OID) == []
+    assert any("wait: the queue keeps waiting" in m for m in w.messages())
+    w.tick(advance=60 * 15)  # past ci_timeout: paused as before
+    assert any("CI timed out" in m for m in w.messages())
+    assert len(w.events("ci_not_reported")) == 1
 
 
 def test_red_check_and_failed_review_go_to_repair(w):

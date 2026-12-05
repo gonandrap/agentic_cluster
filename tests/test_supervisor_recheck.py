@@ -80,9 +80,34 @@ def test_a_hook_binary_removed_mid_life_blocks_tools_pauses_orders_then_resumes(
     r = w.tick()
     assert r.stages["selftest"] == {"passed": True, "resumed": [ORDER]}
     assert w.order()["state"] == "running"
+    assert _resumed_mail(w)  # the automatic resume wakes the lead too
     w.tick()
     assert all(s["stopped_at"] is None for s in w.sessions_of("worker", tid)
                if s["state"] in LIVE)
+
+
+def _resumed_mail(w):
+    return w.conn.execute("SELECT * FROM messages WHERE order_id = ? AND body = ? ORDER BY id",
+                          (ORDER, ca.RESUMED)).fetchall()
+
+
+def test_resume_wakes_the_idle_lead_and_idle_workers_with_work_in_progress(w):
+    """Seen on the first real run: after `cluster resume` the lead stayed stopped until some
+    other event woke it"""
+    lead, tid = _setup(w)
+    worker = w.worker(tid)["session_id"]
+    w.end_turn(worker)
+    w.tick()
+    assert (w.session(lead)["state"], w.session(worker)["state"]) == ("idle", "idle")
+    w.client("pause", ORDER)
+    w.tick()
+    assert _resumed_mail(w) == []
+    w.client("resume", ORDER)
+    w.tick()
+    w.tick()
+    mail = _resumed_mail(w)
+    assert {m["to_session_id"] for m in mail} == {None, worker}
+    assert all(m["delivered_at"] and m["via"] == "resume" for m in mail), [dict(m) for m in mail]
 
 
 def test_a_guard_unavailable_pause_does_not_lift_another_pause(w, tmp_path):

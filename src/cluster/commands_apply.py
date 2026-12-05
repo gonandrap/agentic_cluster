@@ -13,7 +13,7 @@ request in `meta`).
 |---|---|---|
 | `cancel` | any state the cluster table allows | `cancelled` (cleanup follows) |
 | `pause` | any live state | `running`: `paused`; the others: held in place (below) |
-| `resume` | `paused`, or held | `running`, or the hold lifted; deadlines shift (3.8) |
+| `resume` | `paused`, or held | `running`, or the hold lifted; deadlines shift (3.8); woken (2) |
 | `feedback review` | `finishing`, `ready_for_main` | `running`, the text to the lead (1) |
 | `feedback merged` | `finishing`, `ready_for_main` | `merged`, only if GitHub says the PR merged |
 | `feedback closed` | `finishing`, `ready_for_main` | `cancelled` |
@@ -22,6 +22,9 @@ request in `meta`).
 
 (1) Not while a pause holds the order in place: it would run with the hold still on, so it is
 refused (`order_paused`, at record time and again when applied): `resume` first.
+(2) Every resume (the client's, and the supervisor's after a usage limit or the guard coming
+back) mails `RESUMED` to the lead and to idle workers of running or repair tasks, so the mail
+stage wakes them.
 
 A live state with no edge to `paused` (`held`, `starting`, `finishing`, `ready_for_main`) is
 paused by holding it in place: `meta` `supervisor/<id>/hold` keeps the reason and since when,
@@ -211,11 +214,33 @@ def pause_reason(conn: sqlite3.Connection, order: sqlite3.Row) -> str | None:
     return h.get("reason") if h else None
 
 
+#: The mail that wakes a resumed order's lead and its idle workers with work in progress
+RESUMED = "Order resumed; check `cluster status` and continue."
+#: Task states whose idle worker had work in progress when the order paused
+WORKING_TASK = ("running", "repair")
+
+
+def _wake(conn: sqlite3.Connection, order_id: str, now: float) -> None:
+    """Mail `RESUMED` to the lead and to every idle worker of a running or repair task: the
+    supervisor's mail stage resumes an idle session that has mail, so nobody stays stopped
+    until some other event wakes it. Sessions stopped mid-turn are resumed by the unpause
+    stage; parked ones wait for their answer."""
+    qs.tell(conn, order_id, RESUMED, now)
+    marks = ",".join("?" * len(WORKING_TASK))
+    for s in conn.execute(
+            f"SELECT s.session_id FROM sessions s JOIN tasks t ON t.task_id = s.task_id"
+            f" WHERE s.order_id = ? AND s.role != 'lead' AND s.state = 'idle'"
+            f" AND t.state IN ({marks})", (order_id, *WORKING_TASK)).fetchall():
+        qs.tell(conn, order_id, RESUMED, now, to=s["session_id"])
+
+
 def resume_order(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
                  now: float) -> sqlite3.Row:
     """Undo a pause inside the caller's write: `paused -> running`, or a hold lifted with the
-    order still where it was paused from; open deadlines shift by the paused time (3.8)"""
+    order still where it was paused from; open deadlines shift by the paused time (3.8). The
+    lead and idle workers with work in progress are woken (`_wake`)"""
     oid = order["order_id"]
+    _wake(conn, oid, now)
     h = hold(conn, oid)
     if h is not None:
         qs.put(conn, hold_key(oid), None)

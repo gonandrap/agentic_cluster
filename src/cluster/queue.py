@@ -21,7 +21,10 @@ Internal PRs (task branch -> `cluster/<id>`) merge without the client:
 - **CI** on the exact head SHA: every `ci_check` green (or skipped/neutral) in that head's
   status rollup, and, only if the order opted in, `test_cmd` green in `wt/_verify` (detached,
   credentials stripped, polled by later ticks). A check not reported is not green. Past
-  `ci_timeout`: the PR is paused (`ci_timeout`, the lead told once), not sent to repair.
+  `ci_timeout`: the PR is paused (`ci_timeout`, the lead told once), not sent to repair. A
+  required check with no run at all `ci_absent_minutes` after the head was first seen is told
+  apart from a pending one: `ci_not_reported`, the lead told once, the client asked once per PR
+  and check (`wait`, or `skip-check` to drop that check for the order).
 - **Review**: a fresh reviewer per take, its verdict read from `prs.review_state` and bound to
   the head it was given (`queue/<id>/review/<pr>`). A later head keeps the verdict only if it
   is that head plus the queue's own syncs: merge commits whose first parent is the reviewed
@@ -56,7 +59,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from . import db, events, ghcmd, gitcmd, graph, layout, machines, mainsync, prepush
+from . import db, events, ghcmd, gitcmd, graph, layout, machines, mainsync, prepush, questions
 from . import queuestate as qs
 from .errors import StateChanged, VerbError
 from .orders import order_row
@@ -73,9 +76,12 @@ PAUSE_RECHECK_S = 60.0
 TITLE_MAX, BODY_MAX = 256, 65536
 #: How many queue-made sync merges a reviewed head may carry
 MAX_SYNC_CHAIN = 50
+#: Minutes a required check may have no run at all on a head before it is reported
+DEFAULT_CI_ABSENT_MIN = 5.0
 
-__all__ = ["METHODS", "Sessions", "TickResult", "merge_method", "set_local_tests",
-           "set_merge_method", "set_resync_interval", "tick"]
+__all__ = ["METHODS", "Sessions", "TickResult", "ci_absent_minutes", "merge_method",
+           "set_ci_absent_minutes", "set_local_tests", "set_merge_method", "set_resync_interval",
+           "skipped_checks", "tick"]
 
 
 def set_merge_method(conn: sqlite3.Connection, order_id: str, method: str) -> None:
@@ -109,6 +115,25 @@ def set_resync_interval(conn: sqlite3.Connection, order_id: str, seconds: float)
         raise VerbError("bad_args", detail="the re-sync interval cannot be negative")
     order_row(conn, order_id)
     qs.store(conn, qs.key(order_id, "resync_interval"), float(seconds))
+
+
+def set_ci_absent_minutes(conn: sqlite3.Connection, order_id: str, minutes: float) -> None:
+    """How long a required check may have no run at all on a PR's head before the queue reports
+    it (`ci_not_reported`) instead of waiting out `ci_timeout` silently"""
+    if minutes <= 0:
+        raise VerbError("bad_args", detail="ci_absent_minutes must be positive")
+    order_row(conn, order_id)
+    qs.store(conn, qs.key(order_id, "ci_absent_minutes"), float(minutes))
+
+
+def ci_absent_minutes(conn: sqlite3.Connection, order_id: str) -> float:
+    value = qs.get(conn, qs.key(order_id, "ci_absent_minutes"))
+    return DEFAULT_CI_ABSENT_MIN if value is None else float(value)
+
+
+def skipped_checks(conn: sqlite3.Connection, order_id: str) -> list[str]:
+    """Required checks the client dropped for this order (answer `skip-check`)"""
+    return list(qs.get(conn, qs.key(order_id, "skip_checks")) or [])
 
 
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
@@ -157,6 +182,7 @@ def _run(ctx: Ctx) -> None:
     qs.fetch(ctx)
     _tidy(ctx)
     _close_cancelled(ctx)
+    _ci_answers(ctx)
     if state == "running":
         mainsync.sync_main(ctx, force=False)
     if state in QUEUE_STATES:
@@ -482,9 +508,11 @@ def _ci_state(ctx: Ctx, number: int, view: dict[str, Any], row: sqlite3.Row,
     `ci_deadline`. The test command runs detached; later ticks poll it."""
     order = ctx.order()
     head = view["headRefOid"]
-    names = json.loads(order["ci_checks"] or "[]")
+    required = json.loads(order["ci_checks"] or "[]")
+    skipped = set(skipped_checks(ctx.conn, ctx.order_id))
+    names = [n for n in required if n not in skipped]
     test_cmd = order["test_cmd"] if local_tests(ctx.conn, ctx.order_id) else None
-    if not names and not test_cmd:
+    if not required and not test_cmd:
         detail = (f"no CI signal for {ctx.order_id}: no `ci_checks`, and its `test_cmd` is "
                   "not enabled to run locally (`queue.set_local_tests`)")
         qs.tell_once(ctx, "no_ci", detail)
@@ -519,9 +547,82 @@ def _ci_state(ctx: Ctx, number: int, view: dict[str, Any], row: sqlite3.Row,
             _set_pr(ctx, number, ci_state="timeout")
             return "timeout", (f"no green result within {order['ci_timeout_min']} min on "
                                f"{qs.short(head)} for: {', '.join(waiting)}")
+        reported = ghcmd.check_states(view.get("statusCheckRollup"))
+        absent = [n for n in waiting if n not in reported]
+        # the head was first seen when its deadline was set (a resume shifts both alike)
+        seen = float(row["ci_deadline"] or ctx.now) - 60.0 * int(order["ci_timeout_min"])
+        minutes = ci_absent_minutes(ctx.conn, ctx.order_id)
+        if absent and ctx.now - seen >= 60.0 * minutes:
+            _ci_not_reported(ctx, number, head, absent, minutes)
+            return "pending", (f"CI on {qs.short(head)}: required check never started: "
+                               f"{', '.join(absent)} (the client was asked)")
         return "pending", f"CI on {qs.short(head)}: waiting for {', '.join(waiting)}"
     _set_pr(ctx, number, ci_state="green")
     return "green", ""
+
+
+def _ci_not_reported(ctx: Ctx, number: int, head: str, absent: list[str],
+                     minutes: float) -> None:
+    """Once per PR and check: `ci_not_reported`, the lead told, the client asked"""
+    conn = ctx.conn
+    task = conn.execute("SELECT task_id FROM tasks WHERE order_id = ? AND pr = ?",
+                        (ctx.order_id, number)).fetchone()
+    task_id = task["task_id"] if task else None
+    timeout = ctx.order()["ci_timeout_min"]
+    for name in absent:
+        k = qs.key(ctx.order_id, f"ci_absent/{number}/{name}")
+        with db.write(conn):
+            if qs.get(conn, k):
+                continue
+            text = (f"Required check {name!r} never started on PR #{number} (head "
+                    f"{qs.short(head)}, {minutes:g} min): path filters or workflow triggers? "
+                    f"Answer `wait` to keep waiting for it (up to the {timeout}-min CI timeout),"
+                    " or `skip-check` to drop it for this order.")
+            qid = questions.ask_client(conn, ctx.order_id, text, ctx.now)
+            qs.put(conn, k, {"question_id": qid, "pr": number, "check": name, "sha": head,
+                             "handled": False})
+            events.append_for_order(conn, "ci_not_reported", ctx.order_id, ts=ctx.now,
+                                    pr=number, check=name, head_sha=head, question_id=qid,
+                                    task_id=task_id)
+            qs.tell(conn, ctx.order_id,
+                    f"PR #{number}{f' (task {task_id})' if task_id else ''}: required check "
+                    f"{name!r} never started on {qs.short(head)} after {minutes:g} min. The "
+                    f"client was asked ({qid}: wait or skip-check); do not wait on it silently.",
+                    ctx.now)
+        ctx.did(f"PR #{number}: ci_not_reported {name}")
+
+
+def _ci_answers(ctx: Ctx) -> None:
+    """Act on the client's answers to `ci_not_reported` questions: `skip-check` drops the check
+    for the order (and unpauses a PR paused on its timeout); anything else is `wait`"""
+    conn = ctx.conn
+    prefix = qs.key(ctx.order_id, "ci_absent/")
+    for (k,) in conn.execute("SELECT key FROM meta WHERE substr(key, 1, ?) = ?",
+                             (len(prefix), prefix)).fetchall():
+        rec = qs.get(conn, k)
+        if not rec or rec.get("handled"):
+            continue
+        q = conn.execute("SELECT state, answer FROM questions WHERE question_id = ?",
+                         (rec["question_id"],)).fetchone()
+        if q is None or q["state"] in questions.OPEN:
+            continue
+        answer = (q["answer"] or "").strip().lower() if q["state"] == "answered" else ""
+        skip = answer.startswith("skip")
+        number, name = int(rec["pr"]), str(rec["check"])
+        with db.write(conn):
+            qs.put(conn, k, {**rec, "handled": True, "answer": "skip-check" if skip else "wait"})
+            if skip:
+                skipped = skipped_checks(conn, ctx.order_id)
+                if name not in skipped:
+                    qs.put(conn, qs.key(ctx.order_id, "skip_checks"), [*skipped, name])
+                qs.put(conn, qs.key(ctx.order_id, f"ci_timeout/{number}"), None)
+                qs.put(conn, qs.key(ctx.order_id, f"told/ci_timeout/{number}"), None)
+            if q["state"] == "answered":
+                qs.tell(conn, ctx.order_id,
+                        f"The client answered about check {name!r} on PR #{number}: "
+                        + (f"skip-check: {name!r} is no longer required for this order."
+                           if skip else "wait: the queue keeps waiting for it."), ctx.now)
+        ctx.did(f"check {name}: {'skipped for the order' if skip else 'wait'}")
 
 
 def _ci(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], view: dict[str, Any],

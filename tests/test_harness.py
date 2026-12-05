@@ -419,6 +419,23 @@ def test_add_installs_immutably_and_ref_errors(tmp_path):
         harness.add(bad, home)
 
 
+def test_the_harness_verb_adds_a_bundle_and_refuses_a_bad_one(tmp_path, cluster_home, capsys):
+    """`cluster harness` printed "not implemented" on the first real run"""
+    from cluster.cli import main
+
+    src = bundle_copy(tmp_path, lambda m: m.update(name="mine", version="3"))
+    assert main(["harness", "add", str(src), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] and out["ref"] == "mine@3"
+    assert out["path"] == str(cluster_home / "bundles" / "mine" / "3")
+    bad = bundle_copy(tmp_path / "b", lambda m: m["settings"].update(disableAllHooks=False))
+    assert main(["harness", "add", str(bad), "--json"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["error"] == "bad_bundle" and any("disableAllHooks" in e for e in out["errors"])
+    assert main(["harness", "init", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "bad_args"
+
+
 def test_bundle_dir_is_shipped_in_the_wheel_layout():
     pkg = Path(harness.__file__).parent
     assert harness.DEFAULT_BUNDLE_DIR == pkg / "bundles" / "default"

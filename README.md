@@ -9,12 +9,52 @@ merges the final PR to `main`.
 
 **Spec:** [docs/design.md](docs/design.md) is the source of truth for the build.
 
+## Install
+
+```bash
+uv tool install --force git+https://github.com/gonandrap/agentic_cluster@main
+```
+
+`--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`.
+
+## Running an order
+
+The commands of the first real run, in order:
+
+```bash
+# start: write the supervisor's user unit; enabling it is your own step
+cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
+systemctl --user enable --now cluster-supervisor   # or: cluster supervisor run (foreground)
+
+# push: validate the order file, push it (it lands held) and let the client release it
+cluster client push examples/orders/feature.toml
+cluster client run                     # releases held orders, shows questions and ready PRs
+
+# watch
+cluster status --order <order_id>      # one order: tasks, PRs, sessions
+cluster client inbox                   # questions for you, ready PRs, failures
+cluster ui                             # the local status page
+cluster client answer <qid> 'wait'     # e.g. a `ci_not_reported` question: wait or skip-check
+
+# pause, resume, cancel
+cluster pause <order_id> --command-id pause-1
+cluster resume <order_id> --command-id resume-1   # wakes the lead and idle workers
+cluster cancel <order_id> --command-id cancel-1
+
+# stop every live session now (the loop need not be running)
+cluster supervisor stop-all [--order <order_id>]
+```
+
+The order's repository must run its required checks on pull requests into `cluster/**`
+branches, with no path filter that skips some PRs: a required check that never starts on a PR is
+reported (`ci_not_reported`, after 5 minutes) and asked about, not merged past.
+
 ## Running the supervisor
 
 ```
 cluster supervisor run                 # the loop, in the foreground (one per CLUSTER_HOME)
 cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
-systemctl --user enable --now cluster-supervisor
+systemctl --user enable --now cluster-supervisor   # your own step: the cluster never runs it
 cluster supervisor stop-all [--order <id>]
 ```
 

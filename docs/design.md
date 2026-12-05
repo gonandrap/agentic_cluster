@@ -143,6 +143,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `ready_for_main` | `pr, url, head_sha` |
 | `merged` | `pr, merge_sha` |
 | `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
+| `ci_not_reported` | `pr, check, head_sha, question_id, task_id`: a required check has no run at all on the PR's head `ci_absent_minutes` (default 5) after the queue first saw it; once per PR and check, the lead told and the client asked (`wait` or `skip-check`) |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `learning` | `session_id, text` |
@@ -261,7 +262,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, re-sync interval and last re-sync, things told once, sync request, repair brief) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -453,8 +454,10 @@ diffs; the hook keeps the lead out of `~/.claude/projects` (transcripts).
 
 ### 3.6 Harness bundle
 
-A versioned directory (`cluster harness add <dir>`); `cluster harness init --from-user` seeds a first
-bundle from the user's settings, once. At run time user settings are never read.
+A versioned directory, installed with `cluster harness add <dir>` (validated, then copied to
+`$CLUSTER_HOME/bundles/<name>/<version>`; a version is immutable). There is no `init`: a new bundle
+starts as a copy of the packaged default (`src/cluster/bundles/default/`). At run time user
+settings are never read.
 
 **Manifest (`manifest.json`), all keys required.** First-class keys are validated and written by
 the cluster into the settings file (and flags):
@@ -610,6 +613,14 @@ order, with credentials stripped (6). An order with neither signal waits, the le
 green within `ci_timeout` (default 45 minutes): the PR is paused with cause `ci_timeout`, the lead
 told once, never sent to repair; the queue moves on and retries it when its CI shows new activity
 (a new check result or a new head).
+
+**A check that never starts.** "Pending" and "absent" differ: a required check with no run and no
+status at all on the head `ci_absent_minutes` (default 5, `queue.set_ci_absent_minutes`) after the
+queue first saw that head is usually a workflow's path filter or trigger. The queue emits
+`ci_not_reported` (PR, check), tells the lead once, and asks the client once per PR and check:
+`wait` keeps waiting (up to `ci_timeout`), `skip-check` drops that check for the whole order (the
+PR's remaining checks, if any, decide; a PR paused on it is unpaused). Any other answer counts as
+`wait`.
 
 Per cluster, one PR at a time. The supervisor takes the **first ready** PR in `delivered` order:
 `in_queue`, every edge target `integrated`. Blocked PRs are skipped, not waited on.

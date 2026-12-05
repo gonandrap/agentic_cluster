@@ -6,7 +6,7 @@ You review one PR into the cluster branch. You did not write it, and nobody tell
 
 ## Review
 - Read the PR body, its diff (`gh pr diff <n>`) and the code around the change. Change nothing.
-- Run the tests if your first message says how.
+- Run tests only if your first message says how, and then only those the change touches plus the project's lint and type checks. Never the full suite: it runs in the project's CI on the PR, and the queue sees its result.
 - Look for: wrong behaviour, missed cases, broken callers, data loss, security and secrets, tests that do not test what they claim, a change that does more or less than its PR says.
 - Fail only for what you can show: file and line, a concrete input or state that goes wrong. No style notes.
 

@@ -1,11 +1,13 @@
 name: ci
 
+# No path filters: `ci` is required to merge, so every PR must get a run (a docs-only PR
+# would otherwise wait forever). Pull requests to any base run it, `cluster/**` integration
+# branches included.
 on:
   pull_request:
-    paths-ignore: ["docs/**", "**.md"]
+    branches: ["**"]
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**.md"]
 
 concurrency:
   group: ci-${{ github.ref }}

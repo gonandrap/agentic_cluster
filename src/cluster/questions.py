@@ -114,6 +114,25 @@ def _get(conn: sqlite3.Connection, question_id: str,
     return q
 
 
+#: The level of a question the supervisor itself puts to the client (graph.QUESTION_LEVEL)
+SUPERVISOR_LEVEL = 2
+
+
+def ask_client(conn: sqlite3.Connection, order_id: str, text: str, now: float) -> str:
+    """A question the supervisor (no session) puts straight to `client`, inside the caller's
+    write; its answer is read back by whoever asked it (nothing is delivered or un-parked)"""
+    db.require_write(conn)
+    text = text.strip()[:MAX_TEXT]
+    qid = ids.new_id("question")
+    conn.execute("INSERT INTO questions (question_id, order_id, asker_session_id, owner, level,"
+                 " text, state, deadline, created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', NULL, ?)",
+                 (qid, order_id, GRAPH_ASKER, CLIENT, SUPERVISOR_LEVEL, text, now))
+    events.append_for_order(conn, "question", order_id, ts=now, question_id=qid,
+                            asker_session_id=GRAPH_ASKER, owner=CLIENT, level=SUPERVISOR_LEVEL,
+                            text=text, deadline=None)
+    return qid
+
+
 def ask(conn: sqlite3.Connection, caller: Caller, text: str, now: float) -> dict[str, Any]:
     """`cluster ask` inside the caller's write: the question goes to the caller's parent and
     the caller parks (session `parked`, task `asking`)"""
