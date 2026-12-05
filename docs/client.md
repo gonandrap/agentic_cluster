@@ -9,7 +9,7 @@ cluster only through the public verbs (`cluster <verb> --json`) and to GitHub on
 | Job | How |
 |---|---|
 | Push orders | `cluster client push <order file>`: validates the file, then `cluster push`. Every push lands `held`. |
-| Cap and FIFO | Each tick, per project, while `live_count < cap` it releases the oldest `held` order (`cluster release`). `ready_for_main` is not live (design 2.4), but while `max_ready` or more of a project's PRs to the default branch await the user's merge, releases in that project wait, and `client inbox` says why. |
+| Cap and FIFO | Each tick, per project, while `live_count < cap` it releases the oldest `held` order (`cluster release`). `ready_for_main` is not live (design 2.4), but while `max_ready` or more of a project's PRs to the default branch await the user's merge, releases in that project wait, and `client inbox` says why (`releases_held`, and per order `held`). |
 | Questions | Client-owned questions (from `question` events, or `escalated` to `client`, text read through `status --order`) are recorded, shown once, reminded after `remind_minutes`, and answered with `cluster client answer`. A question whose text cannot be read now is not recorded: its event is handled again next tick. The answer is recorded first, then delivered with `cluster answer`; a delivery that fails for now is retried with backoff, one the cluster refuses (exit 1 or 2) is final and shows in the inbox as `failed` with the reason. A question you already answered (an interim `wait`) takes another `cluster client answer`: on a `ci_not_reported` question it replaces your answer and the queue applies it (`skip-check` under the usual rules); otherwise the cluster mails it to the asker as a follow-up and the question stays answered. |
 | PR ready | `ready_for_main` is shown once per head SHA. The loop polls the PR with `gh pr view <n> --repo <owner/name> --json state,url,reviews,comments` every `poll_seconds` (backing off while `gh` fails) and sends `cluster feedback --kind merged`, `closed`, or `review --text`. Only these send the cluster back to work, each once: a CHANGES_REQUESTED review, or a COMMENTED review or a PR comment by `review_login` (default: the repo's owner) starting with `review_marker` (default `/cluster`; the marker is stripped). Bots (`[bot]` logins), approvals and other comments are ignored. While the round that feedback started runs (`running`, `paused`, `finishing`), the PR is still polled and new review feedback is relayed the same way: the cluster mails it to the lead without changing the order's state. Merged and closed are relayed only from `ready`. |
 | Learnings | Each `learning` event is filed once through `learn_cmd` (default: appended to `$CLUSTER_HOME/client/learnings.md`). A learning that fails is retried with backoff and listed under `failing_learnings`; it never blocks the others. |
@@ -26,16 +26,38 @@ cluster client run                        # the loop; Ctrl-C or SIGTERM ends it 
 cluster client run --once                 # one tick (for cron or a test)
 cluster client push examples/orders/feature.toml
 cluster client push --check my-order.toml # validate only
-cluster client inbox                      # questions, ready PRs oldest first, failures, stalls
+cluster client inbox                      # questions, ready PRs oldest first, failures, stalls,
+                                          # held orders and why, the loop's last tick
+cluster client inbox --project app        # only app's rows (and `--order <id>`: one order's)
 cluster client answer q-1a2b3c4d "Use SQLite"
 cluster client answer q-1a2b3c4d -- "-h is fine"   # an answer starting with a dash
 cluster client answer q-1a2b3c4d --text-file answer.md   # or `--text-file -` for stdin
+cluster client answer q-1a2b3c4d "Use SQLite" --project app   # refused unless it is app's
 cluster inbox                             # the cluster's own view (design 2.1), read from the store
+cluster inbox --project app --json        # the same, one project (or `--order <id>`)
+cluster events --tail 50 --project app    # the last 50 of app's events, and the cursor after them
+cluster events --after 1234 --project app # then continue from that cursor, app's events only
+cluster answer q-1a2b3c4d "Use SQLite" --project app --command-id c-1   # the verb, guarded
 ```
 
 Only one `client run` at a time (`flock` on `$CLUSTER_HOME/client.lock`); a second one exits with
 `client_running`. Every command prints one JSON object (`--json`: on one line); `run` also prints
 its notices, one line each, before that object.
+
+## Several leads on one home: filters and guards
+
+Each project's lead reads and acts on its own project only. Without these flags every output is as
+before.
+
+| Need | How |
+|---|---|
+| My project's inbox | `cluster inbox --project <p>` and `cluster client inbox --project <p>`; `--order <id>` narrows to one order (`cluster inbox`: `unknown_order` if there is none, `bad_args` if it is in another project). Every row carries its `project`. |
+| Answer safely | `cluster answer <qid> <text> --project <p>` (client or lead) and `cluster client answer <qid> <text> --project <p>` refuse with `wrong_project` (exit 1; the error names the question's real project and order) when the question belongs to another project, before anything is recorded: the command id stays free, the question stays open. `cluster client answer` also refuses (`unknown_question`) when it cannot confirm the project: it has no record of the question and the cluster does not list it as open. |
+| Start reading events near the end | `cluster events --tail N [--project p] [--order id]`: the last N matching events, oldest first (N at most 1000), and `next_after`, the newest event id; continue with `--after <next_after>` and the same filters. `--tail` and `--after` exclude each other. |
+| Read one project's or order's events | `cluster events --after <id> --project <p>` / `--order <id>`. When fewer than `--limit` events matched, `next_after` is the newest event id looked at, so the next read does not scan the other projects' events again. |
+| Why is my order not moving? | `cluster status`: a paused order (`paused`, or a pause held in place: `held`, `starting`, `finishing`, `ready_for_main` keep their state) carries `pause: {reason, since, held_in_place, lifted_by, until, detail}`. `lifted_by` is `cluster` when the supervisor lifts it by itself (`usage_limit` at `until`, its reset; `guard_unavailable` once the hook self-test passes), else `resume`: only `cluster resume <order>` lifts it (`ceiling`, `client_pause`, `client_stop`, `guard_tampered`, `auth_failed`, `cli_missing`, `dependency_failed`, ...). `cluster inbox` lists the live ones under `paused`. |
+| Why is my order still held? | `cluster status`: each held order carries `held_why: {reason, since, position, live_count, cap, ready_for_main, max_ready, depends_on_unmet, detail}`, `reason` one of `cap` (the project's live count, plus the held orders ahead of it, is at the cap), `max_ready` (that many PRs to the default branch await the owner's merge), `release_pending` (under the cap: the loop releases it at its next tick). `since` is when it was pushed. A `depends_on` not merged yet is listed too: it does not hold the release, it holds the order's PR to main. The cap and `max_ready` are read from `client.toml`. `cluster inbox` lists them under `held`; `cluster client inbox` shows the same as of the loop's last tick. |
+| Is the client loop running? | Each tick records `last_tick` in `client/state.json`. Both inboxes carry `client_loop: {last_tick, age_s, down, detail}`, and `loop_down` (the words) when no tick was recorded or the last one is older than 30 ticks, at least 5 minutes. A `release_pending` order's `detail` says so too. |
 
 ## Configuration: `$CLUSTER_HOME/client.toml`
 
@@ -72,7 +94,8 @@ learn_cmd = "jarvis learn add --project {project} -- {text}"
 ## State: `$CLUSTER_HOME/client/`
 
 `state.json` holds the event cursor, the orders and questions the client knows, an outbox of
-notices (with the channels each was delivered on) and the learnings still to file. It is rewritten
+notices (with the channels each was delivered on), the learnings still to file, why each held order
+waited at the last tick (`held_why`) and that tick's time (`last_tick`). It is rewritten
 under `flock` on `state.lock` by temp file and rename. An event's reactions and the cursor past it
 are written together, so after a crash an event is handled again only if nothing of it was saved;
 every reaction is keyed (question id, order and head SHA, event id), so handling it twice queues

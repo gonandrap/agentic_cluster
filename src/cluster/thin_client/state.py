@@ -18,6 +18,9 @@ writes and a crash leaves the old or the new file, never half of one.
     rebuilding, suppressed, recovered   corrupt-file recovery (`StateFile`)
     halted     {at, reason}: the loop stopped on a contract mismatch
     holds      {project: reason}: why releases wait beyond the cap (`max_ready`)
+    held_why   {order_id: {project, reason, since, detail, ...}}: why each held order waited
+               at the last tick (from `status`)
+    last_tick  when the loop last ticked (Unix time); `cluster inbox` reads it too
 """
 
 import contextlib
@@ -40,7 +43,7 @@ MAPS = ("orders", "questions")
 def empty() -> dict[str, Any]:
     return {"version": VERSION, "cursor": 0, "orders": {}, "questions": {}, "outbox": [],
             "learnings": [], "done": [], "rebuilding": False, "suppressed": [],
-            "recovered": None, "halted": None, "holds": {}}
+            "recovered": None, "halted": None, "holds": {}, "held_why": {}, "last_tick": None}
 
 
 def _valid(data: Any) -> bool:
@@ -113,6 +116,33 @@ class StateFile:
             data = self._load()
             yield data
             self._write(data)
+
+
+#: A loop whose last tick is older than this looks down (seconds): at least 5 minutes, else
+#: 30 ticks (a tick polls `gh` for every ready PR and can take a while)
+LOOP_DOWN_MIN_S = 300.0
+LOOP_DOWN_TICKS = 30
+
+
+def loop_down_after(tick_seconds: float) -> float:
+    return max(LOOP_DOWN_MIN_S, LOOP_DOWN_TICKS * tick_seconds)
+
+
+def loop_view(last_tick: float | None, tick_seconds: float,
+              now: float | None = None) -> dict[str, Any]:
+    """`{last_tick, age_s, down, detail}` of the client loop from its last tick time"""
+    ts = time.time() if now is None else now
+    threshold = loop_down_after(tick_seconds)
+    if last_tick is None:
+        return {"last_tick": None, "age_s": None, "down": True,
+                "detail": "no client loop tick recorded: is `cluster client run` running?"}
+    age = max(0.0, ts - float(last_tick))
+    down = age > threshold
+    detail = (f"the client loop looks down: last tick {age:.0f} s ago (more than"
+              f" {threshold:.0f} s); held orders are not released and PRs not polled"
+              if down else f"last tick {age:.0f} s ago")
+    return {"last_tick": float(last_tick), "age_s": round(age, 1), "down": down,
+            "detail": detail}
 
 
 def enqueue_notice(data: dict[str, Any], key: str, kind: str, line: str,

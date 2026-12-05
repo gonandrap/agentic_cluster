@@ -9,6 +9,7 @@ import io
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -342,8 +343,8 @@ def test_restart_mid_way_sends_no_duplicate(h, sup, tmp_path):
     h.client().tick()  # and again
     assert len([line for line in h.lines() if "q-1" in line]) == 1
     assert len([line for line in h.lines() if line.startswith("[stalled o-1]")]) == 1
-    assert inbox(h.state)["stalled"] == [{"order_id": "o-1", "session_id": "s-w",
-                                          "minutes": 30}]
+    assert inbox(h.state)["stalled"] == [{"order_id": "o-1", "project": "p",
+                                          "session_id": "s-w", "minutes": 30}]
 
 
 def test_replayed_events_change_nothing(h, sup, tmp_path):
@@ -403,8 +404,8 @@ def test_pr_ready_notified_once_merged_feedback_then_next_release(h, sup, tmp_pa
     ready = [line for line in h.lines() if line.startswith("[ready o-1]")]
     assert len(ready) == 1 and url in ready[0]
     assert states(sup, "o-1", "o-2", "o-3") == ["ready_for_main", "starting", "held"]
-    assert inbox(h.state)["ready"] == [{"order_id": "o-1", "title": "title o-1",
-                                        "pr": number, "url": url}]
+    assert inbox(h.state)["ready"] == [{"order_id": "o-1", "project": "p",
+                                        "title": "title o-1", "pr": number, "url": url}]
     clock.t += 31
     c.tick()  # still open: nothing to relay
     assert sup.apply_commands() == []
@@ -1107,3 +1108,78 @@ def test_gh_failures_back_off(cluster_home, clock, sup, tmp_path, fake_gh):
     views = [x for x in fake_gh.calls() if x["argv"][:2] == ["pr", "view"]]
     assert 3 <= len(views) <= 7, len(views)
     assert h.state.read()["orders"]["o-1"]["gh_attempts"] == len(views)
+
+
+# -- per-project leads: filters, the answer guard, why held, the loop's health
+
+
+def test_client_inbox_filters_by_project_and_order(h, sup, tmp_path, conn):
+    push_orders(h, tmp_path, "o-1")
+    push(write_order(tmp_path, "x-1", project="x"), h.transport, h.state)
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    sup.start("x-1")
+    sup.question("o-1", "q-1", "p's question")
+    sup.question("x-1", "q-x", "x's question")
+    sup.emit("stalled", "x-1", session_id="s-w", minutes=30)
+    c.tick()
+    box = inbox(h.state, h.cfg)
+    assert [(q["question_id"], q["project"]) for q in box["questions"]] == [
+        ("q-1", "p"), ("q-x", "x")]
+    assert [(s["order_id"], s["project"]) for s in box["stalled"]] == [("x-1", "x")]
+    p = inbox(h.state, h.cfg, project="p")
+    assert [q["question_id"] for q in p["questions"]] == ["q-1"] and p["stalled"] == []
+    one = inbox(h.state, h.cfg, order_id="x-1")
+    assert [q["question_id"] for q in one["questions"]] == ["q-x"]
+    assert inbox(h.state, h.cfg, project="p", order_id="x-1")["questions"] == []
+
+
+def test_client_answer_project_guard_records_nothing_on_refusal(h, sup, tmp_path, conn):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    sup.question("o-1", "q-1", "Which?")
+    out = answer("q-1", "SQLite", h.transport, h.state, project="x")
+    assert (out["ok"], out["error"], out["project"], out["expected"]) == (
+        False, "wrong_project", "p", "x")
+    assert h.state.read()["questions"] == {}               # not seen yet: still not recorded
+    assert conn.execute("SELECT state FROM questions").fetchone()[0] == "open"
+    c.tick()                                                # now the client knows it
+    out = answer("q-1", "SQLite", h.transport, h.state, project="x")
+    assert out["error"] == "wrong_project"
+    assert h.state.read()["questions"]["q-1"]["state"] == "awaiting"
+    out = answer("q-9", "SQLite", h.transport, h.state, project="p")
+    assert out["error"] == "unknown_question" and "q-9" not in h.state.read()["questions"]
+    out = answer("q-1", "SQLite", h.transport, h.state, project="p")
+    assert out == {"ok": True, "question_id": "q-1", "state": "delivered"}
+
+
+def test_client_inbox_says_why_held_and_whether_the_loop_ticks(cluster_home, clock, sup,
+                                                               tmp_path):
+    (cluster_home / "client.toml").write_text("cap = 1\n")
+    h = Harness(cluster_home, clock, cap=1)
+    push_orders(h, tmp_path, "o-1", "o-2", "o-3")
+    box = inbox(h.state, h.cfg, now=clock())
+    assert box["client_loop"]["down"] and "no client loop tick" in box["loop_down"]
+    clock.t = time.time()
+    h.client().tick()
+    box = inbox(h.state, h.cfg, now=clock())
+    assert not box["client_loop"]["down"] and "loop_down" not in box
+    assert box["client_loop"]["last_tick"] == clock.t
+    assert [(x["order_id"], x["project"], x["reason"], x["position"]) for x in box["held"]] == [
+        ("o-2", "p", "cap", 1), ("o-3", "p", "cap", 2)]
+    assert box["held"][0]["detail"].startswith("project cap reached: 1 live of cap 1")
+    assert box["held"][0]["since"] is not None
+    assert inbox(h.state, h.cfg, project="other")["held"] == []
+    assert [x["order_id"] for x in inbox(h.state, h.cfg, order_id="o-3")["held"]] == ["o-3"]
+    later = inbox(h.state, h.cfg, now=clock() + 3600)
+    assert later["client_loop"]["down"] and "looks down" in later["loop_down"]
+
+
+def test_client_inbox_and_answer_flags_through_the_cli(cluster_home):
+    code, out = run_cli("client", "inbox", "--project", "p", "--order", "o-1")
+    assert code == 0 and out["questions"] == [] and out["held"] == []
+    code, out = run_cli("client", "answer", "q-1", "yes", "--project", "p")
+    assert (code, out["error"]) == (1, "unknown_question")
