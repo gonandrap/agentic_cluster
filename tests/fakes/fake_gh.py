@@ -205,6 +205,16 @@ def _opts(args: list[str], values: set[str], flags: frozenset[str] | set[str] = 
     return opts, rest
 
 
+def _body(opts: dict) -> str | None:
+    """The PR body as real gh sends it: `--body-file` (`-`: stdin) byte for byte, as UTF-8 (no
+    newline translation, no stripping), else `--body`; None when neither was given"""
+    path = opts.get("--body-file") or opts.get("-F")
+    if path is not None:
+        data = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
+        return data.decode("utf-8")
+    return opts.get("--body", opts.get("-b"))
+
+
 def _repo(data: dict, opts: dict) -> tuple[str, str]:
     name = opts.get("--repo") or opts.get("-R") or os.environ.get("GH_REPO")
     if name is None:
@@ -239,9 +249,7 @@ def pr_create(data: dict, args: list[str]) -> str:
     base = opts.get("--base") or opts.get("-B") or "main"
     head = opts.get("--head") or opts.get("-H")
     title = opts.get("--title") or opts.get("-t")
-    body = opts.get("--body") or opts.get("-b")
-    if opts.get("--body-file") or opts.get("-F"):
-        body = Path(opts.get("--body-file") or opts["-F"]).read_text()
+    body = _body(opts)
     if not head or not title or body is None:
         raise GhError("fake gh: pr create needs --head, --title and --body")
     for branch in (base, head):
@@ -321,15 +329,14 @@ def pr_edit(data: dict, args: list[str]) -> str:
                                      "--body-file", "-F"})
     repo, bare = _repo(data, opts)
     pr = _find(data, repo, rest)
-    if opts.get("--body-file") or opts.get("-F"):
-        opts["--body"] = Path(opts.get("--body-file") or opts["-F"]).read_text()
+    body = _body(opts)
     base = opts.get("--base") or opts.get("-B")
     if base is not None:
         if sha_of(bare, base) is None:
             raise GhError(f"could not find branch {base!r} on the remote")
         pr["baseRefName"] = base
     pr["title"] = opts.get("--title") or opts.get("-t") or pr["title"]
-    pr["body"] = opts.get("--body") or opts.get("-b") or pr["body"]
+    pr["body"] = pr["body"] if body is None else body
     return pr["url"]
 
 

@@ -689,6 +689,9 @@ ROLE_ALLOWED: list[tuple[str, str]] = [
     ("lead", "cluster answer q-1 'yes'"),
     ("lead", "cluster escalate q-1"),
     ("lead", "cluster complete --summary 'done'"),
+    # a multi-line Markdown summary inside the single quotes is one simple command
+    ("lead", "cluster complete --summary 'Done.\n\n## How to validate in production\n\n"
+             "```bash\necho \"$HOME\" | wc -c\n```\n\n- reads `cluster status`'"),
     ("lead", "cluster edge drop e-1 --reason 'disjoint'"),
     ("lead", "cluster ask 'which?'"),
     ("lead", "cluster status --order o-1"),

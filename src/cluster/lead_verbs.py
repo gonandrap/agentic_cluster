@@ -8,9 +8,12 @@ only when every task is terminal; its summary is the command's own record
 (`completion_summary`), so it is legal again once feedback sends the order back to `running`.
 It is refused while client review feedback is still on its way to the lead (a pending
 `feedback` command, or the client's mail not yet delivered): that feedback belongs to this round.
+It is refused (`bad_args`, nothing applied) when the summary looks flattened (`summary_problem`):
+it becomes the PR body byte for byte, and a heading a project's CI requires must keep its line.
 """
 
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -152,6 +155,9 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
     handled = (feedback_handled or "").strip()
     if not summary:
         raise VerbError("bad_args", detail="complete needs --summary")
+    problem = summary_problem(summary)
+    if problem:
+        raise VerbError("bad_args", detail=problem)
     assert caller.order_id
     order = order_row(conn, caller.order_id)
     projected = client_commands.projected_state(conn, caller.order_id, order["state"])
@@ -180,6 +186,55 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
                         if feedback else None, now=now)
     return {"ok": True, "contract": CONTRACT, "order_id": caller.order_id,
             "state": "finishing"}
+
+
+#: A summary this long on one line was flattened, not written as one paragraph on purpose
+FLAT_SUMMARY_MAX = 300
+#: Container prefixes before a line's content: blockquote markers and list-item markers
+_PREFIX = re.compile(r"^(?:[ \t]*(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*")
+#: A fence opener (after any prefix or indentation); a backtick one has no backtick after it
+_FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
+#: A code span: a backtick run closed by a run of the same length (an unclosed one is literal)
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+#: The flattened shape only: `##`..`######` and a space or tab, after whitespace that follows
+#: other text on the line. A single `#` (`C# x`, `issue # 12`, `make # c`) is never refused
+_MID_HEADING = re.compile(r"(?<=\S)[ \t]+(#{2,6})[ \t]")
+
+
+def summary_problem(summary: str) -> str | None:
+    """Why a `complete --summary` would make a flattened PR body, as the message for the lead,
+    or None. Narrow on purpose: a `##`..`######` heading marker after text on its line
+    (outside fences, code spans, table rows and indented code), or a long single line"""
+    fence: str | None = None
+    for line in summary.split("\n"):
+        prefix = _PREFIX.match(line)
+        assert prefix is not None  # every part of it is optional
+        body = line[prefix.end():]
+        opener = _FENCE.match(body)
+        if fence is not None:
+            run, rest = (opener.group(1), opener.group(2)) if opener else ("", "x")
+            if run[:1] == fence[0] and len(run) >= len(fence) and not rest.strip():
+                fence = None
+            continue
+        if opener and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
+            fence = opener.group(1)
+            continue
+        if line.startswith(("    ", "\t")) and not prefix.group().strip():
+            continue  # indented code
+        if body.startswith("|"):
+            continue  # a table row
+        text = _CODE_SPAN.sub(" ", body)
+        heading = _MID_HEADING.search(text)
+        if heading:
+            return ("a Markdown heading is not on its own line "
+                    f"({text[heading.start(1):][:40]!r}): the summary is the PR body, so pass "
+                    "it as one single-quoted argument spanning several lines, each heading on "
+                    "its own line, then complete again")
+    if len(summary) > FLAT_SUMMARY_MAX and "\n" not in summary:
+        return (f"the summary is one line of {len(summary)} characters: it is the PR body, so "
+                "break it into lines (paragraphs, lists) inside the single quotes, then "
+                "complete again")
+    return None
 
 
 def feedback_this_round(conn: sqlite3.Connection, caller: Caller) -> list[int]:

@@ -1216,7 +1216,7 @@ def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
 def _body_file(ctx: Ctx, body: str) -> str:
     path = layout.cluster_dir(ctx.cluster_id, ctx.home) / "main-pr-body.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body)
+    path.write_bytes(body.encode("utf-8"))  # byte for byte: no locale, no newline translation
     return str(path)
 
 
