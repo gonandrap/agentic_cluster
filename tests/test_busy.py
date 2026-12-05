@@ -16,6 +16,9 @@ import rows
 from cluster import db
 from cluster.errors import Busy
 
+# Wall-clock bounds (deadlines within 0.3 s) and lock holders on a timer: serial run only
+pytestmark = pytest.mark.serial
+
 HOLD = """
 import sqlite3, sys, time
 conn = sqlite3.connect(sys.argv[1], isolation_level=None)

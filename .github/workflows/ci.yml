@@ -11,8 +11,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# lint, the test shards and the serial group run side by side on separate runners; `ci` stays
+# the one required check and passes only when all of them did
 jobs:
-  ci:
+  lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -20,7 +22,52 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
+          enable-cache: true
       - run: uv sync --locked
       - run: uv run ruff check
       - run: uv run pyright
-      - run: uv run pytest -q
+
+  # The parallel suite split over 4 runners (2 cores each: one xdist worker per core); the
+  # serial group skips here
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest -q -n 2
+        env:
+          TEST_SHARD: ${{ matrix.shard }}/4
+
+  # Timing-sensitive tests, alone on a quiet runner
+  serial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest -q -n 0 -m serial
+
+  ci:
+    if: always()
+    needs: [lint, test, serial]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: lint, every test shard and the serial group passed
+        run: |
+          test "${{ needs.lint.result }}" = success
+          test "${{ needs.test.result }}" = success
+          test "${{ needs.serial.result }}" = success

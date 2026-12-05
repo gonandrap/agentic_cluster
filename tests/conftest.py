@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,35 @@ from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
 BLOCKED = ("claude", "gh")
+SERIAL_RUN = "uv run pytest -n 0 -m serial"
+
+
+def _shard(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """`TEST_SHARD=i/n` (CI's matrix) keeps the tests whose node id hashes to shard i of n; a
+    stable hash, so every xdist worker of a shard deselects the same tests"""
+    spec = os.environ.get("TEST_SHARD")
+    if not spec:
+        return
+    i, n = (int(x) for x in spec.split("/"))
+    keep, drop = [], []
+    for item in items:
+        (keep if zlib.crc32(item.nodeid.encode()) % n == i - 1 else drop).append(item)
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """`serial` tests assert wall-clock bounds or race real writers: other xdist workers
+    loading the machine would make them flaky, so a parallel run skips them and they run in a
+    second, serial invocation"""
+    _shard(config, items)
+    if not hasattr(config, "workerinput"):  # not an xdist worker: a serial run, keep them all
+        return
+    skip = pytest.mark.skip(reason=f"serial: run with `{SERIAL_RUN}`")
+    for item in items:
+        if item.get_closest_marker("serial"):
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)
