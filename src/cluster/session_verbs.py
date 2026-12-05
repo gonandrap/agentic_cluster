@@ -13,6 +13,7 @@ no command; the asker's read of an answer and `inbox --id` are its delivery.
 | `task new --title --brief [--depends-on t-..] [--model] [--effort]` | lead | task `pending` |
 | `task send <task_id> <text>` | lead | message to that task's live session |
 | `task cancel <task_id>` | lead | task `cancelled`, its questions withdrawn |
+| `task reopen <task_id> --text/--text-file` | lead | merged task back to its own worker |
 | `edge add <from_task> <to_task>` | lead | declared edge; a cycle is refused |
 | `edge drop <edge_id> --reason` | lead | observed edge `dropped` (`lead_override`) |
 | `complete --summary` | lead | order `running -> finishing` when every task is terminal |
@@ -131,6 +132,12 @@ def _parser(verb: str) -> Parser:
         cancel = sub.add_parser("cancel")
         cancel.add_argument("--json", action="store_true")
         cancel.add_argument("task_id")
+        reopen = sub.add_parser("reopen")
+        reopen.add_argument("--json", action="store_true")
+        reopen.add_argument("task_id")
+        what = reopen.add_mutually_exclusive_group(required=True)
+        what.add_argument("--text")
+        what.add_argument("--text-file", help="read the text from this file")
     elif verb == "edge":
         sub = p.add_subparsers(dest="sub", required=True, parser_class=Parser)
         add = sub.add_parser("add")
@@ -204,6 +211,12 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
         if ns.sub == "send":
             return "task send", {"task_id": ns.task_id, "text": ns.text}, \
                 lambda: lead_verbs.task_send(conn, c, ns.task_id, ns.text, now)
+        if ns.sub == "reopen":
+            from .client_verbs import read_text_arg
+
+            text = read_text_arg(ns.text, ns.text_file) or ""  # stored as its content
+            return "task reopen", {"task_id": ns.task_id, "text": text}, \
+                lambda: lead_verbs.task_reopen(conn, c, ns.task_id, text, now)
         return "task cancel", {"task_id": ns.task_id}, \
             lambda: lead_verbs.task_cancel(conn, c, ns.task_id, now)
     if verb == "edge":

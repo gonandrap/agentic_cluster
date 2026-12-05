@@ -77,9 +77,10 @@ def test_two_independent_prs_merge_in_delivery_order(w):
     assert all("--match-head-commit" in m for m in merges(w)) and len(merges(w)) == 2
     assert any(c["argv"][:2] == ["pr", "update-branch"] and num(c["argv"]) == str(two)
                for c in w.gh.calls())
-    # remote task branches gone, workers ended, lead told, prs mirrored
+    # remote task branches gone, workers kept resting for a reopen, lead told, prs mirrored
     assert w.head(f"{W}/t-00000001") is None and w.head(f"{W}/t-00000002") is None
-    assert ("end", "t-00000001") in w.sessions.calls
+    assert {r["state"] for r in w.conn.execute(
+        "SELECT state FROM sessions WHERE role = 'worker'")} == {"idle"}
     assert sum("integrated" in m for m in w.messages()) == 2
     assert w.pr_row(one)["state"] == "merged" and w.pr_row(two)["merge_sha"] == tip
     # repeated ticks change nothing

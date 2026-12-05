@@ -17,7 +17,8 @@ from cluster.harness import ROLES, BundleError, SessionContext
 GOLDEN = Path(__file__).parent / "golden"
 UPDATE = os.environ.get("UPDATE_GOLDEN") == "1"
 #: "A few hundred words" each: the start-context targets are 18K (lead) and 20K (worker)
-WORD_LIMITS = {"lead": 500, "worker": 400, "reviewer": 400, "integrator": 400}
+# lead and worker carry the reopen rules (design 3.11) on top of their first budget
+WORD_LIMITS = {"lead": 520, "worker": 435, "reviewer": 400, "integrator": 400}
 
 HOME = "/home/u"
 CLUSTER_HOME = "/home/u/.cluster"

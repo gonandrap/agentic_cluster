@@ -24,8 +24,12 @@ Stages, in tick order (what each calls outside the store in brackets):
   a handover from the records (`git log`, `claude --bg`).
 - `questions`: `questions.tick`.
 - `answers`: a parked worker's answer by resume, then delivered (`claude --resume`).
+- `reopen`: a lead's reopen of a merged task: its resting worker's branch refreshed onto the
+  integration head, the request mailed with what moved, the same session resumed (`git`,
+  `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`).
 - `mail`: an idle session's mail by resume; an idle lead's unread items (`claude --resume`).
-- `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`).
+  A resting worker (its PR merged) is not woken by mail: only a reopen wakes it.
+- `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`), resting ones not.
 - `turns`: at each turn end, `record_usage` and `refresh_from_worktree` (`git diff`).
 - `stalled`: what reconcile flagged stalled or blocked gets one nudge, later a
   second event for the client.
@@ -91,6 +95,7 @@ from . import (
     prepush,
     questions,
     queue,
+    reopen,
     roster,
     sessions,
     waitverb,
@@ -116,8 +121,8 @@ from .lead_verbs import task_overrides
 from .orders import order_row
 
 STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
-          "lost", "questions", "answers", "mail", "unpause", "turns", "stalled", "graph", "tasks",
-          "queue", "cleanup")
+          "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "stalled",
+          "graph", "tasks", "queue", "cleanup")
 LOCK_NAME = "supervisor.lock"
 #: Order states whose sessions work
 ACTIVE = ("running", "finishing")
@@ -698,6 +703,13 @@ class Supervisor:
                 continue
             if last["state"] == "ended":
                 continue  # ended on purpose (the task is in someone else's hands)
+            if reopen.awaiting(conn, tid):
+                # a reopen whose worker was lost before it got the request: never a fresh
+                # session in its place; the lead is told to create a new task
+                out[tid] = reopen.fail(conn, tid, f"its worker session {last['session_id']} "
+                                       f"was lost ({lost_reason(conn, last['session_id'])})",
+                                       now)
+                continue
             reason = lost_reason(conn, last["session_id"])
             with db.write(conn):
                 rec = self._respawns(conn, tid)
@@ -782,6 +794,37 @@ class Supervisor:
                 out[q["question_id"]] = s["session_id"]
         return out
 
+    def stage_reopen(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """A lead's `task reopen`: the task's resting worker gets its branch refreshed onto
+        the integration head, then the request with what moved, by resume of the same session
+        (`reopen.deliver`); one that cannot be resumed gives the reopen up, the lead told"""
+        out: dict[str, Any] = {}
+        prefix = "queue/t-"
+        rows = conn.execute("SELECT key FROM meta WHERE substr(key, 1, ?) = ? AND"
+                            " key LIKE '%/reopen'", (len(prefix), prefix)).fetchall()
+        for (k,) in rows:
+            tid = k.split("/")[1]
+            if not reopen.awaiting(conn, tid):
+                continue
+            t = conn.execute("SELECT order_id FROM tasks WHERE task_id = ?", (tid,)).fetchone()
+            if t is None:
+                continue
+            o = order_row(conn, t["order_id"])
+            oid = o["order_id"]
+            if o["state"] not in ACTIVE or limited(conn, oid, now) or self._over(oid):
+                continue
+            try:
+                with self._timed(oid):
+                    r = reopen.deliver(conn, tid, now=now, cluster_bin=self.rt.cluster_bin,
+                                       env=self.rt.env, config=self.rt.claude_config,
+                                       home=self.rt.home)
+            except sessions.SessionError as exc:
+                self._env_failure(conn, oid, exc, now)
+                r = {"error": exc.code}
+            if r:
+                out[tid] = r
+        return out
+
     def stage_mail(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for o in self._rotated(_orders(conn, ACTIVE)):
@@ -791,6 +834,8 @@ class Supervisor:
             for s in live_sessions(conn, order_id=oid):
                 if s["state"] not in ("idle", "parked") or not s["claude_session_id"]:
                     continue
+                if reopen.resting(conn, s):
+                    continue  # its mail waits for a reopen, which refreshes it first
                 try:
                     with self._timed(oid):
                         got = sessions.send(conn, s["session_id"], cluster_bin=self.rt.cluster_bin,
@@ -822,7 +867,7 @@ class Supervisor:
                 continue
             for s in live_sessions(conn, order_id=oid):
                 if s["state"] not in ("spawning", "working") or s["stopped_at"] is None or not s[
-                        "claude_session_id"]:
+                        "claude_session_id"] or reopen.resting(conn, s):
                     continue
                 try:
                     with self._timed(oid):
@@ -876,8 +921,8 @@ class Supervisor:
                 continue  # (on a row with no Claude id `stalled_at` is a start claim)
             o = conn.execute("SELECT state FROM orders WHERE order_id = ?",
                              (s["order_id"],)).fetchone()
-            if o["state"] not in ACTIVE:
-                continue
+            if o["state"] not in ACTIVE or reopen.resting(conn, s):
+                continue  # a resting worker (its PR merged) is not live work: never nudged
             with db.write(conn):
                 mark = qs.get(conn, _key(sid, "stall")) or {}
                 if mark.get("at") != s["stalled_at"]:

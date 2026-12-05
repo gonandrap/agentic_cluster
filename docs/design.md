@@ -46,7 +46,7 @@ refusal.
 | Exit | Meaning | `error` |
 |---|---|---|
 | 0 | ok | |
-| 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused`; session verbs (3.7): `no_verb_record`, `ambiguous_verb_record`, `forged_session`, `role_refused`, `pr_mismatch`, `message_refused`, `gh_failed`; `wait`: `timed_out`, `already_waiting` |
+| 1 | refused by the contract | `state_changed`, `invalid_state`, `no_ci`, `cycle`, `bad_bundle`, `*_reused`, `unknown_*`, `answer_refused`; session verbs (3.7): `no_verb_record`, `ambiguous_verb_record`, `forged_session`, `role_refused`, `pr_mismatch`, `message_refused`, `gh_failed`, `worker_gone` (`task reopen`, 3.11); `wait`: `timed_out`, `already_waiting` |
 | 2 | bad arguments (integers range-checked) | `bad_args` |
 | 3 | the store stayed locked past the caller's busy deadline (jittered retry over `busy_timeout`; default 30 s, `$CLUSTER_BUSY_DEADLINE`) | `busy` |
 | 4 | internal: a crash (traceback on stderr) or a store newer than the code | `internal`, `schema_too_new` |
@@ -101,6 +101,7 @@ A single simple command from a session's Bash tool; identity and role come from 
 | `cluster task new --title --brief [--depends-on t-...] [--model] [--effort]` | lead | S | Task `pending`; spawns when dependencies are `integrated`, with the overrides. |
 | `cluster task send <task_id> <text>` | lead | S | Message to its session. |
 | `cluster task cancel <task_id>` | lead | S | Task `cancelled`, its questions withdrawn; the supervisor stops the session. |
+| `cluster task reopen <task_id> --text <t>\|--text-file <f>` | lead | S | A merged (`integrated`) `work` task back to `running` with its own resting worker (3.11): the supervisor refreshes its branch onto the integration head, mails it the text with the files changed since its PR merged, and resumes the same session; it opens a new PR. `worker_gone` when that worker cannot be resumed: create a new task instead. |
 | `cluster edge add <from_task> <to_task>` | lead | S | Declared edge between two of its tasks; a cycle is refused. |
 | `cluster edge drop <edge_id> --reason` | lead | S | Override of an observed edge. |
 | `cluster complete --summary <text> [--feedback-handled <text>]` | lead | S | `running` to `finishing`; refused while a task is not terminal, a command is pending against it, or client feedback is pending or not yet delivered to the lead. When client mail reached the lead since the last `complete`, `--feedback-handled` (one line per feedback: what was done) is required (`bad_args` naming the message ids); it goes on the `cluster_state` event (`feedback_ids, feedback_handled`) and into the final PR's body. |
@@ -138,6 +139,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `pr_opened` | `task_id, pr, base, head_sha` |
 | `pr_state` | `task_id, pr, from, to` (internal PR mirror, 2.4) |
 | `integrated` | `task_id, pr, merge_sha, method` (`squash`, `merge`, `local`, `fast_forward`) |
+| `reopen` | `phase` (`requested`, `resumed`, `delivered`, `failed`), `task_id, session_id` (the worker), `reopens` (how many times this task was reopened), `from_pr`; `chars` (requested), `head_sha, files_changed` (resumed), `pr` (delivered: the new PR), `reason` (failed) |
 | `needs_repair` | `task_id, pr, cause` (`sync_conflict`, `ci_red`, `review_fail`, `main_conflict`, `bad_pr`), `repairer_session_id` |
 | `synced` | `main_sha, cluster_sha` |
 | `ready_for_main` | `pr, url, head_sha` |
@@ -188,11 +190,12 @@ which runs nothing. One sent back re-enters live even over the cap; the cap gove
 | State | Next |
 |---|---|
 | `pending` | `running`, `failed` (a declared dependency failed: `dependency_failed`), `cancelled` |
-| `running` | `asking`, `in_queue`, `failed`, `cancelled` |
+| `running` | `asking`, `in_queue`, `integrated` (a reopen given up before its worker got it: `reopen_failed`), `failed`, `cancelled` |
 | `asking` | back to where it came from (`running` or `repair`, kept in `asked_from`), `failed`, `cancelled` |
 | `in_queue` | `repair`, `integrated`, `failed`, `cancelled` |
 | `repair` | `in_queue`, `asking` (a repairer asks), `failed`, `cancelled` |
-| `integrated`, `failed`, `cancelled` | Terminal |
+| `integrated` | `running` (the lead's `task reopen`, reason `reopened`, 3.11); otherwise settled: it counts as done for dependents, `complete` and the PR to `main` |
+| `failed`, `cancelled` | Terminal |
 
 A failed declared dependency fails its dependents and tells the lead, who may create replacements.
 Only observed edges to dead targets are dropped. Between orders, a dead declared dependency cancels a
@@ -264,7 +267,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -314,7 +317,9 @@ wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-sec
 `blocked` on the roster for a minute (not a lead waiting on others: inside a `cluster wait` whose
 `waiting_since` is fresher than `STALE_WAIT_S`, or with its turn ended, `idle` or `parked`, while a
 question it asked is open or a task of its order is not terminal; a lead blocked mid-turn is
-flagged as any session): reconcile sets `stalled_at` and emits one `stalled` event;
+flagged as any session; a worker resting after its PR merged, 3.11, is never flagged, nudged,
+resumed after an interruption or woken by mail): reconcile sets `stalled_at` and emits one
+`stalled` event;
 the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
 event (`surfaced: true`) for the client.
 
@@ -646,7 +651,8 @@ Per cluster, one PR at a time. The supervisor takes the **first ready** PR in `d
 4. Re-read the PR: base still `cluster/<id>`, head equal to the verified SHA. A `work` task:
    `gh pr merge <n> --<method> --match-head-commit <sha>`. A `main_sync` task: `git push origin
    <sha>:refs/heads/cluster/<id>`, fast-forward only, so `main` stays a parent. Then `integrated`;
-   delete the task branch; end the worker.
+   delete the task branch; end its integrator; a `work` task's worker **rests** (3.11), kept
+   with its worktree for a reopen until the order ends.
 
 A PR is synced only when it is taken; the others go stale and wait. CI results belong to a head
 SHA, so a PR already containing the cluster head keeps its green. A review verdict is bound to the
@@ -684,6 +690,44 @@ limits (256 and 65536 characters). The supervisor polls the PR for the user's me
 never merges or closes it. Every `gh` and `git` call has a timeout and a retry budget below the
 queue lease; a failure inside a tick is a `queue_error` event, told to the lead once, never a
 crash.
+
+### 3.11 Resting workers and reopen
+
+A worker is not ended when its PR merges into `cluster/<id>`. It **rests**: once its turn ends
+its process is stopped (`stopped_at` set, its row `idle`), and its worktree and local branch stay.
+A resting worker is not live work: it is never flagged stalled or nudged, never woken by mail or
+after a pause, and it does not hold up `complete` or the PR to `main` (both read task states, and
+`integrated` is settled). The order's end (merged, closed, cancelled, failed) stops and removes it
+with every other session (cleanup). A lead's `cluster send` to it is refused, naming the reopen.
+
+`cluster task reopen <task_id> --text|--text-file` (lead, mode S) sends that worker back when the
+client's feedback concerns code it wrote; new work, or a change across several workers' code, is a
+new task. In the verb's write: the task must be the lead's own `work` task in `integrated`, and its
+last worker resumable (not `ended` or `lost`, not abandoned by the respawn cap, started once), else
+`worker_gone` naming the alternative (`cluster task new`). Then `integrated -> running` (`pr`
+cleared: the new PR becomes the task's), the request in `meta` (`queue/<task_id>/reopen`:
+`n, state, session_id, text, from_pr, merge_sha, head_sha, attempts`) and a `reopen` event
+(`requested`). No session is created, so `max_sessions_per_order` is not consumed.
+
+The supervisor's `reopen` stage (after `answers`, for active orders not limited or over budget),
+**before the worker sees anything**, refreshes its worktree by code: fetch; the worktree re-added if
+it is gone; if the branch holds nothing past what merged (its tip is on `cluster/<id>` or is the
+merged PR's head), `checkout -B <branch> origin/cluster/<id>`; otherwise the integration head is
+merged in, and on a conflict the merge is aborted and the branch reset there, the old tip named
+to the worker. Tracked edits left in the tree are discarded and named. Then it mails the worker,
+plainly, that the code has moved, the files changed on `cluster/<id>` since its PR merged (`git
+diff --name-only <merge_sha> <head>`, at most 100 listed), the rule to re-read before trusting
+memory, the steps (push, a **new** PR, `delivered`), and the lead's text; and delivers it by guarded
+resume of the same session id (`reopen` event `resumed`, with `files_changed`). The new PR goes
+through CI, review and the queue as any other; a failed review repairs with the same worker. Its
+`delivered` appends `reopen` `delivered` with the PR number.
+
+Never a silent fresh session: a worker lost or abandoned before it got the request, a resume
+refused or forked, or three failed tries (refresh or resume) give the reopen up: the task goes back
+to `integrated` with its old PR, the lead is told to create a new task instead, `reopen` `failed`.
+A usage limit, expired login or missing CLI pauses the order as any start does and is retried
+after. Once the worker has the request, a loss follows the ordinary lost-worker rules (3.2:
+respawn with what was done, up to the cap).
 
 ## 4. The thin client
 

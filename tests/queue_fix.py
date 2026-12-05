@@ -48,12 +48,21 @@ class FakeSessions:
         self.calls.append(("integrator", task_id, branch, brief))
         return self._session(conn, order_id, "integrator", task_id) if self.spawn else None
 
-    def end_task(self, conn, order_id, task_id):
-        self.calls.append(("end", task_id))
+    def rest_task(self, conn, order_id, task_id):
+        """As `SessionsAdapter.rest_task` on rows: a `work` task's worker rests (kept, stopped
+        when idle), every other session of the task ends"""
+        self.calls.append(("rest", task_id))
+        kind = conn.execute("SELECT kind FROM tasks WHERE task_id = ?",
+                            (task_id,)).fetchone()["kind"]
         with db.write(conn):
-            for s in conn.execute("SELECT session_id, state FROM sessions WHERE task_id = ? AND"
-                                  " state IN ('spawning', 'working', 'idle', 'parked')",
-                                  (task_id,)).fetchall():
+            for s in conn.execute("SELECT session_id, state, role FROM sessions WHERE"
+                                  " task_id = ? AND state IN ('spawning', 'working', 'idle',"
+                                  " 'parked')", (task_id,)).fetchall():
+                if s["role"] == "worker" and kind == "work":
+                    if s["state"] in ("idle", "parked"):
+                        conn.execute("UPDATE sessions SET stopped_at = COALESCE(stopped_at, 1)"
+                                     " WHERE session_id = ?", (s["session_id"],))
+                    continue
                 machines.move_session(conn, s["session_id"], s["state"], "ended")
 
     def reviewers(self, pr: int) -> list[str]:

@@ -41,7 +41,9 @@ Built to the step 6 measurements (`docs/probes/2026-12-04-step6-real-cli.md`, CL
   the CLI's own restart.
 - **Stalled and blocked** are reported, not acted on: `working` with no hook activity for
   `STALL_S` (a lead in an unfinished `cluster wait` excepted), or the roster saying `blocked`
-  for `BLOCKED_WINDOW_S`: `stalled_at` is set and one `stalled` event names the reason.
+  for `BLOCKED_WINDOW_S`: `stalled_at` is set and one `stalled` event names the reason. A
+  worker resting after its PR merged (`reopen.resting`) is never flagged, nor resumed after
+  an interruption: only a reopen wakes it.
 - **The role must take effect**: a missing agent definition starts silently with the default
   prompt. `check_agent` compares the first hook payload's `agent_type` with `cluster-<role>`
   and stops the session (`lost`, reason `agent_missing`) otherwise.
@@ -96,6 +98,8 @@ MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 TERMINAL = machines.SESSION.terminal
 #: Roles run in the clone (cwd) and on the cluster branch; the others in a task worktree
 CLONE_ROLES = ("lead", "reviewer")
+#: States a resting worker is woken from by a reopen (design 3.11)
+REOPEN_STATES = ("idle", "parked", "working")
 
 _BACKGROUNDED = re.compile(r"backgrounded\s+·\s+([0-9a-f]{6,})")
 _NOT_TRUSTED = re.compile(r"Workspace not trusted", re.IGNORECASE)
@@ -747,13 +751,15 @@ def _pending_mail(conn: sqlite3.Connection, row: sqlite3.Row) -> list[sqlite3.Ro
 
 def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
          env: Mapping[str, str] | None = None, config: Path | None = None,
-         home: Path | None = None) -> list[int]:
+         home: Path | None = None,
+         states: Sequence[str] = ("idle", "parked")) -> list[int]:
     """Deliver an idle or parked session's pending mail by guarded resume (design 3.4
     "Mailbox"; a working session gets it from PostToolUse). Returns the message ids marked
-    delivered (`via = 'resume'`); none when there is no mail or the session is not idle or
-    parked. At least once: a crash after the resume and before the mark resends."""
+    delivered (`via = 'resume'`); none when there is no mail or the session is not in
+    `states` (a reopen also wakes a resting worker a stop left `working`: `REOPEN_STATES`).
+    At least once: a crash after the resume and before the mark resends."""
     row = session_row(conn, session_id)
-    if row["state"] not in ("idle", "parked"):
+    if row["state"] not in states:
         return []
     mail = _pending_mail(conn, row)
     if not mail:
@@ -893,6 +899,11 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     blocked.pop(sid, None)
     if row["stopped_at"] is not None or row["state"] in ("idle", "parked"):
         return Decision(sid, "keep", row["state"], copies=copies)
+    from .reopen import resting
+
+    if resting(conn, row):  # its PR merged: only a reopen wakes it, never "continue"
+        pidless.pop(sid, None)
+        return Decision(sid, "keep", row["state"], copies=copies)
     if entry is not None:
         since = pidless.setdefault(sid, ts)
         if ts - since < restart_window:
@@ -958,6 +969,15 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     `detail`: the order waits for the reset, it is not nudged. A lead the roster's classifier
     calls `blocked` while it waits on others (`lead_waits_on_others`) is not: that is its job"""
     sid = row["session_id"]
+    from .reopen import resting
+
+    if resting(conn, row):  # kept for a reopen after its merge: not live work, never flagged
+        blocked.pop(sid, None)
+        if row["stalled_at"] is not None:
+            with db.write(conn):
+                conn.execute("UPDATE sessions SET stalled_at = NULL WHERE session_id = ?"
+                             " AND stalled_at = ?", (sid, row["stalled_at"]))
+        return Decision(sid, "keep", row["state"], copies=copies)
     activity = row["last_hook_at"] or row["created_at"]
     reason, minutes = None, 0
     if entry.state == "blocked":

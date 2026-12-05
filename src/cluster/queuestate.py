@@ -76,8 +76,10 @@ class Sessions(Protocol):
         branch it may push; its session id, or None if not now"""
         ...
 
-    def end_task(self, conn: sqlite3.Connection, order_id: str, task_id: str) -> None:
-        """Stop and remove the sessions of an integrated task"""
+    def rest_task(self, conn: sqlite3.Connection, order_id: str, task_id: str) -> None:
+        """An integrated task: end its integrator and reviewer sessions; a `work` task's worker
+        rests (its process stopped once its turn ended, state and worktree kept) so the lead
+        can reopen the task with it (`reopen`); with no worker left, the worktree goes"""
         ...
 
 

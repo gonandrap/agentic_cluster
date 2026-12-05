@@ -98,6 +98,9 @@ def delivered(conn: sqlite3.Connection, caller: Caller, number: int, view: dict[
     machines.move_task(conn, caller.task_id, t["state"], "in_queue", reason="delivered",
                        sets={"pr": number,
                              "delivered_at": t["delivered_at"] or now}, now=now)
+    from . import reopen
+
+    reopen.delivered(conn, caller.task_id, caller.session_id, number, now)  # a reopen's new PR
     return {"ok": True, "contract": CONTRACT, "task_id": caller.task_id, "pr": number,
             "state": "in_queue", "next": "end your turn"}
 

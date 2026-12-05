@@ -107,6 +107,18 @@ def task_send(conn: sqlite3.Connection, caller: Caller, task_id: str, text: str,
     return mailbox.send(conn, caller, task_id, text, now)
 
 
+def task_reopen(conn: sqlite3.Connection, caller: Caller, task_id: str, text: str,
+                now: float) -> dict[str, Any]:
+    """A merged task back to its own worker (design 3.11): `integrated -> running`, the
+    request recorded; the supervisor refreshes the worker's branch, mails and resumes it.
+    `worker_gone` when that worker cannot be resumed: a new task is the alternative"""
+    from . import reopen
+
+    order = _running_order(conn, caller)
+    t = _own_task(conn, caller, task_id)
+    return reopen.request(conn, order, t, text, now)
+
+
 def edge_add(conn: sqlite3.Connection, caller: Caller, from_task: str, to_task: str,
              now: float) -> dict[str, Any]:
     """A declared edge `from_task` waits for `to_task`, both of the caller's order; a cycle is

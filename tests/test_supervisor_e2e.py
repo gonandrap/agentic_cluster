@@ -45,7 +45,10 @@ def test_an_order_goes_from_push_to_merged_and_everything_is_cleaned(w):
     pr1 = w.work(t1, {"a.txt": "a\n"})
     w.until(lambda: w.review_pending() != [] or w.task(t1)["state"] == "integrated")
     w.until(lambda: w.task(t1)["state"] == "integrated")
-    assert w.session(worker1["session_id"])["state"] == "ended"
+    w.tick()
+    rested = w.session(worker1["session_id"])  # kept for a reopen: stopped, worktree kept
+    assert rested["state"] == "idle" and rested["stopped_at"] is not None
+    assert layout.task_worktree(o["cluster_id"], t1).is_dir()
 
     w.until(lambda: w.sessions_of("worker", t2) != [])
     pr2 = w.work(t2, {"b.txt": "b\n"})

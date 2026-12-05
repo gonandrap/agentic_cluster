@@ -36,9 +36,10 @@ Internal PRs (task branch -> `cluster/<id>`) merge without the client:
   of the two makes. Anything else, or the PR leaving `current`, resets the review.
 - **Merge**: re-read; base and head must still be what was verified; `gh pr merge
   --match-head-commit`; a `main_sync` task by fast-forward push.
-- **After**: task `integrated`, worker ended, lead told, lead checkout refreshed; the remote
-  task branch deleted only when its tip is on the integration branch or is the head of that
-  task's merged PR.
+- **After**: task `integrated`, its integrator ended and its worker left resting (stopped,
+  resumable, its worktree kept) for a lead's reopen until the order ends (`reopen`), lead
+  told, lead checkout refreshed; the remote task branch deleted only when its tip is on the
+  integration branch or is the head of that task's merged PR.
 - **Repair**: the worker if alive (mailbox), else an integrator on the PR's own head branch;
   the queue moves on.
 - **Cancelled tasks**: their PRs are never taken, and are closed (`ghcmd.close_pr`).
@@ -63,7 +64,19 @@ import sqlite3
 import uuid
 from typing import Any
 
-from . import db, events, ghcmd, gitcmd, graph, layout, machines, mainsync, prepush, questions
+from . import (
+    db,
+    events,
+    ghcmd,
+    gitcmd,
+    graph,
+    layout,
+    machines,
+    mainsync,
+    prepush,
+    questions,
+    reopen,
+)
 from . import queuestate as qs
 from .errors import StateChanged, VerbError
 from .orders import order_row
@@ -1075,8 +1088,8 @@ def _tidy(ctx: Ctx) -> None:
                     qs.tell_once(ctx, f"kept/{t['task_id']}",
                                  f"task {t['task_id']} is integrated but its branch {branch} "
                                  f"has commits past what merged ({qs.short(tip)}): kept.")
-            if qs.live_session(conn, t["task_id"]) is not None:
-                ctx.sessions.end_task(conn, ctx.order_id, t["task_id"])
+            if reopen.needs_rest(conn, t):
+                ctx.sessions.rest_task(conn, ctx.order_id, t["task_id"])
     for t in tasks:
         if t["state"] == "repair" and qs.live_session(conn, t["task_id"]) is None:
             _spawn_repairer(ctx, t["task_id"])

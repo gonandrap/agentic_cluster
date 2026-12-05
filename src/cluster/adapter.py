@@ -350,8 +350,20 @@ class SessionsAdapter:
         return self._start(conn, order_id, "integrator", task_id, text,
                            take=str(repair.get("at") or repair.get("pr") or ""))
 
-    def end_task(self, conn: sqlite3.Connection, order_id: str, task_id: str) -> None:
+    def rest_task(self, conn: sqlite3.Connection, order_id: str, task_id: str) -> None:
+        """An integrated task (design 3.11): its integrator and reviewer end; a `work` task's
+        worker rests for a reopen: its process is stopped once its turn ended (a `working`
+        one is left to end it), its state and worktree kept. No worker left: the worktree
+        goes, as before"""
+        task = conn.execute("SELECT kind FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        kept = False
         for s in live_sessions(conn, order_id=order_id, task_id=task_id):
+            if s["role"] == "worker" and task is not None and task["kind"] == "work":
+                kept = True
+                if s["state"] in ("idle", "parked") and s["short_id"] and s["stopped_at"] is None:
+                    self.rt.stop(conn, s["session_id"])
+                continue
             self.rt.stop(conn, s["session_id"], end=True, remove=True)
-        worktrees.remove_task_worktree(conn, order_id, task_id, config=self.rt.claude_config,
-                                       home=self.rt.home)
+        if not kept:
+            worktrees.remove_task_worktree(conn, order_id, task_id,
+                                           config=self.rt.claude_config, home=self.rt.home)

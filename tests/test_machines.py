@@ -25,11 +25,11 @@ SPEC = {
     },
     "task": {
         "pending": {"running", "failed", "cancelled"},
-        "running": {"asking", "in_queue", "failed", "cancelled"},
+        "running": {"asking", "in_queue", "integrated", "failed", "cancelled"},
         "asking": {"running", "repair", "failed", "cancelled"},
         "in_queue": {"repair", "integrated", "failed", "cancelled"},
         "repair": {"in_queue", "asking", "failed", "cancelled"},
-        "integrated": set(), "failed": set(), "cancelled": set(),
+        "integrated": {"running"}, "failed": set(), "cancelled": set(),
     },
     "question": {
         "open": {"claimed", "answered", "open", "withdrawn"},
