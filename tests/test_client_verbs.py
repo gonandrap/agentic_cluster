@@ -201,7 +201,9 @@ def test_release_needs_command_id_and_known_order(cli):
 @pytest.mark.parametrize(("verb", "state", "accepted"), [
     ("cancel", "held", True), ("cancel", "running", True), ("cancel", "ready_for_main", True),
     ("cancel", "merged", False), ("cancel", "failed", False),
-    ("pause", "running", True), ("pause", "held", False), ("pause", "paused", False),
+    ("pause", "running", True), ("pause", "held", True), ("pause", "paused", False),
+    ("pause", "starting", True), ("pause", "finishing", True), ("pause", "ready_for_main", True),
+    ("pause", "merged", False),
     ("resume", "paused", True), ("resume", "running", False),
     ("sync", "running", True), ("sync", "ready_for_main", True), ("sync", "held", False),
 ])

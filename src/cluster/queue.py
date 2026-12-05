@@ -736,7 +736,8 @@ def _repair(ctx: Ctx, task: sqlite3.Row, number: int | None, cause: str, brief: 
                 (ctx.now, ctx.order_id, number))
             qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
         qs.put(ctx.conn, qs.key(ctx.order_id, "current"), None)
-        qs.put(ctx.conn, qs.key(tid, "repair"), {"cause": cause, "pr": number, "brief": brief})
+        qs.put(ctx.conn, qs.key(tid, "repair"), {"cause": cause, "pr": number, "brief": brief,
+                                                 "at": ctx.now})
         lead_note = f"task {tid} PR #{number} needs repair ({cause})"
         if cause == "bad_pr":
             lead_note += f": {brief}"

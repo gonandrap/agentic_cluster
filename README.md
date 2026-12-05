@@ -9,6 +9,22 @@ merges the final PR to `main`.
 
 **Spec:** [docs/design.md](docs/design.md) is the source of truth for the build.
 
+## Running the supervisor
+
+```
+cluster supervisor run                 # the loop, in the foreground (one per CLUSTER_HOME)
+cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
+systemctl --user enable --now cluster-supervisor
+cluster supervisor stop-all [--order <id>]
+```
+
+**Stopping the supervisor does not stop the sessions.** They run under the Claude daemon and
+keep working with the loop down. `cluster pause` and `cluster cancel` are applied by the loop,
+so with the loop down they only wait: use `cluster supervisor stop-all` to stop every live
+session now (it exits non-zero if any could not be stopped). When the loop starts again it
+resumes the stopped sessions of orders still running, so record a `cluster pause` first to keep
+them stopped.
+
 ## Running tests
 
 **Locally, run only the test files your change touches; CI runs everything.**

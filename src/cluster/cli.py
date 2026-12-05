@@ -42,7 +42,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "review": "pass or fail a PR",
     },
     "Host (3.2, 3.5, 3.6, 4, 5)": {
-        "supervisor": "run | unit",
+        "supervisor": "run | tick | unit | stop-all",
         "harness": "add | init",
         "hook": "the sessions' hook entry point",
         "client": "the thin client: run | push",
@@ -69,7 +69,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "status": ("cluster.client_verbs:run", 3),
     "events": ("cluster.client_verbs:run", 3),
     "send": ("cluster.mailbox:send_verb", 10),
-    "purge": ("cluster.cleanup:purge_verb", 9),
+    "purge": ("cluster.commands_apply:purge_verb", 9),
     # `inbox` is a client verb (2.1, step 13) and a session verb (2.2): a verb record routes
     # it to the session's own messages, else step 13's client inbox runs
     "inbox": ("cluster.session_verbs:inbox_verb", 13),
