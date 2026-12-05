@@ -9,6 +9,8 @@ merges the final PR to `main`.
 
 **Spec:** [docs/design.md](docs/design.md) is the source of truth for the build.
 
+A first real run of the cluster has been made on its own repository (agentic_cluster).
+
 ## Install
 
 ```bash

@@ -1,0 +1,5 @@
+# Runs
+
+This folder records real runs of the cluster: `agentic_cluster` run on real orders, not tests or probes.
+Each file describes one run: the order pushed, what the lead and workers did, and how it ended.
+Read them to see how the cluster behaves in practice; `docs/design.md` says how it is meant to behave.
