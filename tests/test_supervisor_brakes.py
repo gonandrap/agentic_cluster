@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -194,6 +195,56 @@ def test_a_held_order_has_its_sessions_stopped_and_nothing_resumed(w):
     assert (ca.hold(w.conn, ORDER) or {}).get("from") == "finishing"
     assert all(s["stopped_at"] for s in w.sessions_of("lead") if s["state"] in LIVE)
     assert w.order()["state"] == "finishing"
+
+
+def _resumed_mail(w) -> int:
+    return w.conn.execute("SELECT count(*) FROM messages WHERE order_id = ? AND body = ?",
+                          (ORDER, ca.RESUMED)).fetchone()[0]
+
+
+def test_a_client_pause_over_a_usage_limit_pause_survives_the_reset(w):
+    _setup(w)
+    with db.write(w.conn):
+        assert ca.pause_order(w.conn, w.order(), "usage_limit", w.now) is not None
+    ca.qs.store(w.conn, adapter.limit_key(ORDER), {"code": "usage_limit", "at": w.now,
+                                                   "until": w.now + 60})
+    w.tick()
+    stopped = {s["session_id"]: s["stopped_at"] for s in w.sessions_of("lead")}
+    w.client("pause", ORDER)  # accepted on an order already paused for the limit
+    w.tick()
+    assert (w.order()["state"], w.order()["reason"]) == ("paused", "client_pause")
+    for _ in range(3):
+        w.tick(advance=120)  # the limit resets meanwhile
+    assert (w.order()["state"], w.order()["reason"]) == ("paused", "client_pause")
+    assert _resumed_mail(w) == 0
+    assert {s["session_id"]: s["stopped_at"] for s in w.sessions_of("lead")} == stopped
+    w.client("resume", ORDER)
+    w.tick()
+    assert w.order()["state"] == "running" and _resumed_mail(w) >= 1
+
+
+def _wrapper(path: Path) -> str:
+    real = adapter.resolve_cluster_bin(None)
+    path.write_text(f"#!/bin/sh\nexec '{real}' \"$@\"\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_a_client_pause_during_a_guard_outage_is_not_lifted_when_the_guard_returns(
+        w, tmp_path):
+    exe = _wrapper(tmp_path / "bin-cluster")
+    w.sup = sv.Supervisor(replace(w.sup.config, rt=Runtime(cluster_bin=exe)))
+    _setup(w)
+    os.unlink(exe)
+    w.tick(advance=400)
+    assert w.order()["reason"] == "guard_unavailable"
+    w.client("pause", ORDER)
+    w.tick()
+    assert w.order()["reason"] == "client_pause"
+    _wrapper(tmp_path / "bin-cluster")
+    w.tick()
+    assert (w.order()["state"], w.order()["reason"]) == ("paused", "client_pause")
+    assert _resumed_mail(w) == 0
 
 
 # -- 2. the safety fuse
