@@ -7,8 +7,34 @@ as that worker."""
 
 import os
 
+import homeguard
+import pytest
+
 
 def test_no_cluster_variable_but_the_test_home_reaches_a_test(cluster_home):
     leaked = sorted(v for v in os.environ if v.startswith("CLUSTER_") and v != "CLUSTER_HOME")
     assert leaked == []
     assert os.environ["CLUSTER_HOME"] == str(cluster_home)
+
+
+@pytest.mark.parametrize("event, args", [
+    ("open", (str(homeguard.REAL_CLUSTER_HOME / "cluster.db"), "w", 0)),
+    ("open", (str(homeguard.REAL_CLUSTER_HOME / "x"), None, os.O_WRONLY | os.O_CREAT)),
+    ("os.mkdir", (str(homeguard.REAL_CLUSTER_HOME / "clusters"), 0o777, None)),
+    ("sqlite3.connect", (str(homeguard.REAL_CLUSTER_HOME / "cluster.db"),)),
+])
+def test_a_hard_coded_write_to_the_real_cluster_home_is_refused_and_recorded(event, args):
+    """The audit hook's decision, fed the event directly: nothing is opened"""
+    before = len(homeguard.REAL_HOME_WRITES)
+    with pytest.raises(PermissionError):
+        homeguard.audit(event, args)
+    assert len(homeguard.REAL_HOME_WRITES) == before + 1
+    del homeguard.REAL_HOME_WRITES[before:]  # this test's own probe, not a real write
+
+
+def test_reads_and_other_paths_pass_the_audit_hook(tmp_path):
+    homeguard.audit("open", (str(homeguard.REAL_CLUSTER_HOME / "cluster.db"), "r", 0))
+    homeguard.audit("open", (str(tmp_path / "x"), "w", 0))
+    homeguard.audit("os.mkdir", (str(homeguard.REAL_HOME / ".cluster-other"), 0o777, None))
+    (tmp_path / "y").write_text("1")  # a real write through the installed hook
+    assert homeguard.installed()

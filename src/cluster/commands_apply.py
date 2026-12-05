@@ -12,7 +12,7 @@ request in `meta`).
 | Verb | From | To / effect |
 |---|---|---|
 | `cancel` | any state the cluster table allows | `cancelled` (cleanup follows) |
-| `pause` | any live state | `running`: `paused`; the others: held in place (below) |
+| `pause` | any live state | `running`: `paused`; the others: held in place (below) (3) |
 | `resume` | `paused`, or held | `running`, or the hold lifted; deadlines shift (3.8); woken (2) |
 | `feedback review` | `finishing`, `ready_for_main` | `running`, the text to the lead (1) |
 | `feedback merged` | `finishing`, `ready_for_main` | `merged`, only if GitHub says the PR merged |
@@ -25,6 +25,9 @@ refused (`order_paused`, at record time and again when applied): `resume` first.
 (2) Every resume (the client's, and the supervisor's after a usage limit or the guard coming
 back) mails `RESUMED` to the lead and to idle workers of running or repair tasks, so the mail
 stage wakes them.
+(3) On an order already paused for a reason the supervisor lifts by itself (`usage_limit`,
+`guard_unavailable`) it is accepted and the pause becomes `client_pause`: no automatic resume
+lifts it and nothing is woken; only `resume` does.
 
 A live state with no edge to `paused` (`held`, `starting`, `finishing`, `ready_for_main`) is
 paused by holding it in place: `meta` `supervisor/<id>/hold` keeps the reason and since when,
@@ -336,6 +339,9 @@ def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
         return {"order_id": oid, "state": "cancelled"}
     if verb == "pause":
         if is_paused(conn, order):
+            # over a pause the supervisor lifts by itself (usage limit, guard outage): it
+            # becomes the client's own, which only `resume` lifts and nothing wakes
+            pause_for_good(conn, order, "client_pause", now)
             return {"order_id": oid, "state": order["state"], "paused": True}
         if pause_order(conn, order, "client_pause", now) is None:
             _refuse(order, verb)

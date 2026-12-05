@@ -229,6 +229,10 @@ def close_pr(repo: str, number: int, *, base: str, default_branch: str,
 PASS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 FAIL = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
                   "STARTUP_FAILURE", "STALE"})
+#: A commit-message marker that makes GitHub Actions skip the push and pull_request runs of
+#: the commit it heads (the `skip-checks: true` trailer included)
+CI_SKIP = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]"
+                     r"|skip-checks:\s*true", re.I)
 
 
 def check_states(rollup: list[dict[str, Any]] | None) -> dict[str, str]:

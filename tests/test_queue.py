@@ -195,28 +195,160 @@ def _answer(w: World, qid: str, text: str) -> None:
         assert questions.apply_answer(w.conn, qid, text, "client", w.now)["ok"]
 
 
-def test_a_required_check_that_never_starts_is_reported_once_and_skip_check_drops_it(w):
+def _two_checks(conn, tmp_path, fake_gh) -> World:
+    return world(conn, tmp_path, fake_gh, ci_checks=["ci", "docs"])
+
+
+def _asked(w: World, number: int) -> sqlite3.Row:
+    """`docs` never starts on PR `number` while `ci` passes: the client is asked; the question"""
+    w.gh.set_checks(w.pr(number)["headRefOid"], {"ci": "SUCCESS"})
+    w.tick()
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)
+    return _client_questions(w)[-1]
+
+
+def test_a_required_check_that_never_starts_is_reported_once_and_skip_check_drops_it_there(
+        conn, tmp_path, fake_gh):
+    w = _two_checks(conn, tmp_path, fake_gh)
     one = w.work("t-00000001", {"one.txt": "1\n"})
+    head = w.pr(one)["headRefOid"]
+    w.gh.set_checks(head, {"ci": "SUCCESS"})
     w.tick()
     w.tick(advance=60)  # no run at all yet, but within ci_absent_minutes: plain pending
     assert w.events("ci_not_reported") == [] and _client_questions(w) == []
     w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN)
     [ev] = w.events("ci_not_reported")
-    assert (ev["pr"], ev["check"], ev["task_id"]) == (one, "ci", "t-00000001")
+    assert (ev["pr"], ev["check"], ev["task_id"], ev["head_sha"]) == (
+        one, "docs", "t-00000001", head)
     [q] = _client_questions(w)
     assert q["question_id"] == ev["question_id"] and "skip-check" in q["text"]
     assert "never started" in w.results[-1].waiting["t-00000001"]
     told = [m for m in w.messages() if "never started" in m]
     assert len(told) == 1
-    for _ in range(3):  # once per PR and check
+    for _ in range(3):  # once per PR, head and check
         w.tick(advance=60)
     assert len(w.events("ci_not_reported")) == 1 and len(_client_questions(w)) == 1
     assert len([m for m in w.messages() if "never started" in m]) == 1
+    _answer(w, q["question_id"], "  Skip-Check \n")  # trimmed, any case
+    w.tick()
+    [skip] = queue.skipped_checks(w.conn, OID)
+    assert (skip["pr"], skip["sha"], skip["check"], skip["by"]) == (one, head, "docs", "client")
+    [ev] = w.events("ci_check_skipped")
+    assert ev == {"pr": one, "head_sha": head, "check": "docs", "by": "client"}
+    assert any("is not required on PR" in m for m in w.messages())
+    w.drive(w.integrated("t-00000001"))  # merged on `ci` alone, `docs` never ran
+    # the final PR's body says what was skipped
+    complete(w)
+    w.tick()
+    body = w.pr(w.order()["main_pr"])["body"]
+    assert f"check docs was skipped by the owner on PR {one}" in body
+
+
+def test_skip_check_is_refused_when_it_would_drop_the_last_required_check(w):
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.tick()
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)
+    [q] = _client_questions(w)
     _answer(w, q["question_id"], "skip-check")
     w.tick()
-    assert queue.skipped_checks(w.conn, OID) == ["ci"]
-    assert any("no longer required" in m for m in w.messages())
-    w.drive(w.integrated("t-00000001"), green=False)  # merged with no `ci` run at all
+    assert queue.skipped_checks(w.conn, OID) == [] and w.events("ci_check_skipped") == []
+    again = _client_questions(w)
+    assert len(again) == 2 and again[1]["state"] == "open"
+    assert "refused" in again[1]["text"] and "only required check" in again[1]["text"]
+    assert any("was refused" in m for m in w.messages())
+    w.tick(advance=60)
+    assert w.task("t-00000001")["state"] == "in_queue"
+    assert "never started" in w.results[-1].waiting["t-00000001"]
+    assert all(num(m) != str(one) for m in merges(w))
+
+
+def test_skip_check_is_refused_while_no_other_required_check_passed(conn, tmp_path, fake_gh):
+    w = _two_checks(conn, tmp_path, fake_gh)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.gh.set_checks(w.pr(one)["headRefOid"], {"ci": "IN_PROGRESS"})
+    w.tick()
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)
+    [q] = _client_questions(w)
+    _answer(w, q["question_id"], "skip-check")
+    w.tick()
+    assert queue.skipped_checks(w.conn, OID) == []
+    assert "has passed on that head yet" in _client_questions(w)[-1]["text"]
+
+
+def test_only_the_exact_answer_skips_and_the_reply_names_the_two_understood(
+        conn, tmp_path, fake_gh):
+    from cluster import client_commands
+
+    w = _two_checks(conn, tmp_path, fake_gh)
+    w.work("t-00000001", {"one.txt": "1\n"})
+    q = _asked(w, int(w.task("t-00000001")["pr"]))
+    out = client_commands.answer(w.conn, q["question_id"], "skip? no, wait for it", "c-ans1",
+                                 now=w.now)
+    assert "`wait` and `skip-check`" in out["note"]
+    w.tick()
+    assert queue.skipped_checks(w.conn, OID) == [] and w.events("ci_check_skipped") == []
+    told = [m for m in w.messages() if "not understood" in m]
+    assert len(told) == 1 and "`wait` and `skip-check`" in told[0]
+
+
+def test_a_skip_on_one_pr_does_not_cover_another_prs_red_check(conn, tmp_path, fake_gh):
+    w = _two_checks(conn, tmp_path, fake_gh)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    q = _asked(w, one)
+    _answer(w, q["question_id"], "skip-check")
+    w.drive(w.integrated("t-00000001"))
+    two = w.work("t-00000002", {"two.txt": "2\n"})
+    for _ in range(4):  # synced onto the new integration head, then red there
+        w.gh.set_checks(w.pr(two)["headRefOid"], {"ci": "FAILURE"})
+        w.tick()
+    assert (w.task("t-00000002")["state"], w.task("t-00000002")["reason"]) == (
+        "repair", "ci_red")
+    assert all(num(m) != str(two) for m in merges(w))
+
+
+def test_a_run_that_appears_after_a_skip_and_fails_blocks_the_pr(conn, tmp_path, fake_gh):
+    w = _two_checks(conn, tmp_path, fake_gh)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    head = w.pr(one)["headRefOid"]
+    q = _asked(w, one)
+    _answer(w, q["question_id"], "skip-check")
+    w.tick()
+    assert w.pr_row(one)["review_state"] == "assigned"  # green on `ci` alone: in review
+    w.gh.set_checks(head, {"ci": "SUCCESS", "docs": "FAILURE"})
+    w.tick()
+    assert (w.task("t-00000001")["state"], w.task("t-00000001")["reason"]) == (
+        "repair", "ci_red")
+    assert "docs" in w.messages("s-w00000001")[-1]
+
+
+def test_a_new_head_after_a_skip_is_asked_again(conn, tmp_path, fake_gh):
+    w = _two_checks(conn, tmp_path, fake_gh)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    q = _asked(w, one)
+    _answer(w, q["question_id"], "skip-check")
+    w.tick()
+    new = w.commit(f"{W}/t-00000001", {"one.txt": "1b\n"})
+    w.gh.set_checks(new, {"ci": "SUCCESS"})
+    w.tick()
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)
+    asked = w.events("ci_not_reported")
+    assert [e["head_sha"] for e in asked][-1] == new and len(asked) == 2
+    assert w.task("t-00000001")["state"] == "in_queue"
+    assert all(num(m) != str(one) for m in merges(w))
+
+
+def test_a_head_commit_that_disables_ci_is_red_and_never_asked(w):
+    branch = w.add_task("t-00000001")
+    w.commit(branch, {"one.txt": "1\n"}, start=BRANCH, message="t1\n\n[skip ci]")
+    one = w.open_pr(branch, title="t1")
+    w.deliver("t-00000001", one)
+    w.tick()
+    assert (w.task("t-00000001")["state"], w.task("t-00000001")["reason"]) == (
+        "repair", "ci_red")
+    assert "disables CI ([skip ci])" in w.messages("s-w00000001")[-1]
+    assert "without the marker" in w.messages("s-w00000001")[-1]
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)
+    assert w.events("ci_not_reported") == [] and _client_questions(w) == []
 
 
 def test_a_pending_check_is_not_reported_and_wait_keeps_the_timeout(conn, tmp_path, fake_gh):
