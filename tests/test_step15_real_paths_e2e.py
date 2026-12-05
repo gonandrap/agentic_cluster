@@ -85,7 +85,9 @@ def do_task(w, tid: str, name: str) -> int:
     branch = w.task(tid)["branch"]
     base = f"cluster/{w.order()['cluster_id']}"
     for command in (f"printf '{name}\\n' > {name}.txt", "git add -A",
-                    f"git commit -q -m {shlex.quote(tid + ': ' + name)}",
+                    # the test identity gitfix uses (a CI runner has no global one)
+                    "git -c user.name=test -c user.email=test -c commit.gpgsign=false"
+                    f" commit -q -m {shlex.quote(tid + ': ' + name)}",
                     f"git push -q origin HEAD:refs/heads/{branch}"):
         ran = bash(w, sid, command)
         assert not ran.blocked and ran.code == 0, (command, ran)
