@@ -84,7 +84,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `answer` | `<question_id> <text>` | S | Answers a question owned by `client`. |
 | `send` | `<order_id> <text>` | S | Message to the lead (delivered A). Step 10. |
 | `feedback` | `<order_id> --kind review\|merged\|closed [--text]` | A | Only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`). `review` (needs `--text`): change requests on the `main` PR, to the lead; cluster to `running`. `merged`, `closed`: to `merged`, `cancelled` (also detected by polling). |
-| `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. |
+| `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. `pause` takes any live state: `running` goes to `paused`; `held`, `starting`, `finishing` and `ready_for_main` are held in place (state kept, sessions stopped, nothing started or resumed) until `resume`. |
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
@@ -124,7 +124,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `accepted` | `state` (`held`) |
 | `rejected` | `reason` (`no_ci`, `cycle`, `bad_args`, `bad_bundle`) |
 | `command_failed` | `command_id, verb, error` |
-| `cluster_state` | `from, to, reason` |
+| `cluster_state` | `from, to, reason`; `held: true` (`from` = `to`) when a pause holds a live state in place, `held: false` when it is lifted; with reason `ceiling`: `sessions, max_sessions, hours, max_hours` |
 | `task_state` | `task_id, from, to, reason, pr` (`from` null, reason `created`: a new task) |
 | `session` | `session_id, role, task_id, parent_session_id, state, model, transcript_path, api_calls, first_call_reads, last_call_reads, start_context, usage {input, output, cache_read, cache_write}` (per turn) |
 | `question` | `question_id, asker_session_id, owner, level, text, deadline` |
@@ -145,7 +145,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `learning` | `session_id, text` |
-| `stalled` | `session_id, minutes` |
+| `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`), `role, task_id`; `surfaced: true` on the second |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
 
 `owner` is a session id or `client`.
@@ -168,9 +168,11 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `merged`, `cancelled`, `failed` | Terminal | |
 
 **Lost lead:** replaced by a fresh lead prompted from records (brief, `status --order`, open
-questions); after two replacements, `failed` (`lead_lost`).
+questions, the open questions it asked, which move to the new lead as asker); the lost lead is
+stopped and confirmed gone first; after two replacements, `failed` (`lead_lost`).
 
-**Cleanup** (`merged`, `cancelled`): stop and `claude rm` sessions, close open PRs, delete task and
+**Cleanup** (`merged`, `cancelled`): stop and `claude rm` sessions, close open PRs based on the
+integration branch (through `ghcmd`; never the PR to `main`), delete task and
 cluster branches, worktrees, clone and trust entries; emit `cleaned`. `failed` keeps branches and
 clone until `purge`.
 
@@ -279,7 +281,8 @@ a reader never skips one. Events are kept for the store's life in v0.
 `cluster supervisor run`: one foreground process per host (`flock` on `supervisor.lock`), under a
 systemd user unit (`cluster supervisor unit` prints it). A 2-second tick applies new `commands`,
 question deadlines and the merge queue (which reads a PR's checks from its status rollup,
-3.10); every 30 s it **reconciles** against `claude agents --json --all`, writing `as_of`.
+3.10; one thread per order, so a slow `test_cmd` never blocks the loop); every tick it
+**reconciles** against one `claude agents --json --all` read, writing `as_of`.
 
 **Spawn is recorded first.** The session row (state `spawning`, its `name`) is committed before
 `claude --bg` runs; reconcile adopts a roster entry by name. A `spawning` row with no roster entry
@@ -287,7 +290,11 @@ after 60 s is respawned once, then `lost`.
 
 **Reconcile and restart** (also at every start). Per non-terminal session: has a pid: keep. Should
 be working but has none: guarded resume, "You were interrupted; continue." Refused or forked:
-`lost` (task `failed`, observed edges to it dropped; a lead: see 2.4). A live session that matches no
+`lost`. A lost worker is started again with a brief of what was done (task state, PR, the
+branch's commits), twice at most; the third loss fails its task (`worker_lost`, the lead told);
+a lead: see 2.4. A reviewer or integrator lost (or failing to start) three times for the same
+PR head or repair round fails its task (`reviewer_lost`, `integrator_lost`, the lead told once);
+there is never more than one live reviewer per PR. A live session that matches no
 row by id or name is reported, never adopted or killed. **Fact (step 6, one kill observed):** a
 `--bg` session whose process died (SIGKILL) was restarted by the CLI itself, same id, 16 s later,
 with the message "Continue from where you left off ... automatically restarted after its process
@@ -296,7 +303,33 @@ that the supervisor did not stop gets the **restart window** (configurable, defa
 four times the one observed delay) to reappear with a pid (then: keep) before the guarded resume.
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
-wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait).
+wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait), or
+`blocked` on the roster for a minute: reconcile sets `stalled_at` and emits one `stalled` event;
+the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
+event (`surfaced: true`) for the client.
+
+**Usage limit** (likewise an expired login or a missing CLI): a start that fails so never counts
+as a respawn. A `running` order is paused with that reason; nothing of the order starts before
+the reset time the CLI printed, else a backoff from 5 minutes doubling to an hour. The supervisor
+lifts a usage-limit pause itself; the others wait for the user's `resume`. In a state with no
+edge to `paused` the order is held in place instead (2.1 `pause`), as are guard-tamper pauses.
+
+**Safety fuse** (a brake on runaway totals, not a limit on parallel agents): an order past
+`max_sessions_per_order` sessions ever started (default 60) or `max_hours` of wall time in
+`starting`/`running`/`finishing` (default 24; held time excluded) is paused with reason
+`ceiling`, its `cluster_state` carrying the numbers; never lifted by the supervisor. `resume`
+continues and raises each limit by its default again. Supervisor configuration only (`push` has
+no free-form options field); 0 turns a limit off.
+
+**The hook path never fails open.** At start the supervisor resolves `cluster` to an absolute,
+executable path (the running one, else `PATH`) and writes that path into every hook command; the
+unit carries it and the `PATH` captured when the unit was printed, nothing else. Before anything
+is spawned it runs the composed PreToolUse hook command twice in a throwaway home: a harmless
+call must exit 0, a push to the default branch must exit 2; else it refuses to run.
+
+**Stopping the supervisor does not stop sessions**, and `pause`/`cancel` are applied by the loop:
+with the loop down, `cluster supervisor stop-all [--order <id>]` stops every live session and
+exits non-zero if any remain.
 
 ### 3.3 Clone, branches, trust
 
@@ -529,7 +562,8 @@ the exact ref, never a substring. A project script can repoint `core.hooksPath` 
 clone, so `prepush.ensure_guard` re-pins it, rewrites the hook files and refuses a clone whose
 config sets `include.*`, `includeIf.*`, `extensions.worktreeConfig` or a worktree-level
 `core.hooksPath`; the supervisor runs it before every spawn, resume and reconcile tick and emits
-an event when it repaired something. The pinned directory chains the standard client-side hooks
+an event when it repaired something; a second repair since the order last went `running` pauses
+it (`guard_tampered`). The pinned directory chains the standard client-side hooks
 to the clone's `.git/hooks` (pre-push after the cluster's check).
 
 ### 3.8 Questions

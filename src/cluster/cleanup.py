@@ -1,6 +1,7 @@
 """Cleanup of a finished cluster (design 2.4, "Cleanup")
 
-`merged` and `cancelled`: stop and remove sessions, close open PRs, delete task and cluster
+`merged` and `cancelled`: stop and remove sessions, close open PRs based on the integration
+branch (through `ghcmd`; the PR to the default branch is the user's), delete task and cluster
 branches (remote and local), worktrees, the clone and trust entries; emit `cleaned`. `failed`
 keeps branches and clone until `purge`, which then removes the same things.
 
@@ -15,16 +16,14 @@ Sessions belong to step 8: `stop_sessions(order_id)` is its seam and returns the
 stopped and removed.
 """
 
-import json
 import os
 import shutil
 import sqlite3
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import db, events, gitcmd, harness, layout, prepush, trust
+from . import db, events, ghcmd, gitcmd, layout, prepush, trust
 from .errors import VerbError
 from .orders import order_row
 
@@ -33,28 +32,22 @@ StopSessions = Callable[[str], list[str]]
 FULL = frozenset({"merged", "cancelled"})
 
 
-class GhError(RuntimeError):
-    pass
+GhError = ghcmd.GhError
 
 
-def _gh(*args: str) -> str:
-    p = subprocess.run(["gh", *args], capture_output=True, text=True,
-                       env=harness.scrub_env(os.environ))
-    if p.returncode != 0:
-        raise GhError(f"gh {' '.join(args[:3])} exited {p.returncode}: {p.stderr.strip()[:300]}")
-    return p.stdout
-
-
-def _close_prs(repo: str, cluster_id: str) -> list[int]:
-    """Close every open PR into or out of the cluster branch, or from a task branch"""
-    branch, work = f"cluster/{cluster_id}", f"work/{cluster_id}/"
-    listed = json.loads(_gh("pr", "list", "--repo", repo, "--state", "open", "--limit", "1000",
-                            "--json", "number,baseRefName,headRefName") or "[]")
-    mine = sorted(p["number"] for p in listed
-                  if branch in (p["baseRefName"], p["headRefName"])
-                  or p["headRefName"].startswith(work))
+def _close_prs(repo: str, cluster_id: str, default_branch: str,
+               main_pr: int | None = None) -> list[int]:
+    """Close every open PR based on the integration branch, through `ghcmd.close_pr` (which
+    re-reads each PR's base and refuses the PR to the default branch). The PR to the default
+    branch is the user's: never closed here"""
+    branch = f"cluster/{cluster_id}"
+    listed = ghcmd.json_call(["pr", "list", "--base", branch, "--state", "open", "--limit",
+                              "1000", "--json", "number,baseRefName,headRefName"],
+                             repo=repo) or []
+    mine = sorted(int(p["number"]) for p in listed if p.get("baseRefName") == branch)
     for number in mine:
-        _gh("pr", "close", str(number), "--repo", repo)
+        ghcmd.close_pr(repo, number, base=branch, default_branch=default_branch,
+                       protected=[main_pr])
     return mine
 
 
@@ -116,7 +109,8 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
     if stop_sessions is not None:
         removed["sessions"] = stop_sessions(order_id)
     if has_clone:  # no clone: never set up, or a previous run got past every remote step
-        removed["prs"] = _close_prs(order["repo"], cluster_id)
+        removed["prs"] = _close_prs(order["repo"], cluster_id, order["default_branch"],
+                                    order["main_pr"])
         remote = _remote_branches(clone, cluster_id)
         if remote:
             prepush.supervisor_push(clone, "-q", "origin", "--delete", *remote, home=home)

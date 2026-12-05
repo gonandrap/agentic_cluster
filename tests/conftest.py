@@ -43,6 +43,33 @@ def cluster_home(tmp_path, monkeypatch) -> Path:
     return home
 
 
+def _snapshot(path: Path) -> list[tuple[str, int, int]] | None:
+    """What `path` holds, one level down: (name, mtime_ns, size) per entry; None if absent"""
+    if not path.exists():
+        return None
+    st = path.stat()
+    out = [(".", st.st_mtime_ns, st.st_size)]
+    if path.is_dir():
+        for entry in sorted(path.iterdir()):
+            try:
+                s = entry.stat()
+            except OSError:
+                continue
+            out.append((entry.name, s.st_mtime_ns, s.st_size))
+    return out
+
+
+@pytest.fixture(autouse=True)
+def never_the_real_home(cluster_home):
+    """Every test: `$CLUSTER_HOME` is not the user's `~/.cluster`, and that directory is the
+    same after the test as before (a reviewer once wrote into it by accident)"""
+    real = Path(os.path.expanduser("~")) / ".cluster"
+    assert Path(os.environ["CLUSTER_HOME"]).resolve() != real.resolve()
+    before = _snapshot(real)
+    yield
+    assert _snapshot(real) == before, f"a test changed {real}"
+
+
 @pytest.fixture
 def conn(cluster_home) -> Iterator[sqlite3.Connection]:
     """A connection to this test's store, created and migrated"""

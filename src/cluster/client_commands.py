@@ -27,7 +27,8 @@ MAIN_PR_STATES = frozenset({"finishing", "ready_for_main"})
 #: Order states each A verb accepts, from the cluster table's moves (design 2.4)
 ACCEPTS: dict[str, frozenset[str]] = {
     "cancel": frozenset(s for s in CLUSTER.states if CLUSTER.legal(s, "cancelled")),
-    "pause": frozenset({"running"}),
+    # `running` moves to `paused`; the other live states are held in place (commands_apply)
+    "pause": frozenset({"held", "starting", "running", "finishing", "ready_for_main"}),
     "resume": frozenset({"paused"}),
     # Merging main needs the cluster branch, which exists once the cluster is running
     "sync": frozenset({"running", "paused", "finishing", "ready_for_main"}),
@@ -54,6 +55,18 @@ def projected_state(conn: sqlite3.Connection, order_id: str, state: str) -> str:
     return state
 
 
+def _held(conn: sqlite3.Connection, order_id: str, projected: str) -> bool:
+    """A hold in place recorded, or a pending `pause` that will hold (a live state other
+    than `running`)"""
+    from .commands_apply import HOLDABLE, hold
+
+    if hold(conn, order_id) is not None:
+        return True
+    pending = conn.execute("SELECT 1 FROM commands WHERE order_id = ? AND state = 'pending'"
+                           " AND verb = 'pause' LIMIT 1", (order_id,)).fetchone()
+    return pending is not None and projected in HOLDABLE
+
+
 def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict[str, Any]:
     order_id = args.get("order_id")
     if order_id is None:
@@ -62,6 +75,12 @@ def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict
     projected = projected_state(conn, order_id, order["state"])
     accepts = ACCEPTS[verb]
     to = target(verb, args)
+    if verb in ("pause", "resume") and projected not in ("paused", "cancelled") and _held(
+            conn, order_id, projected):
+        # a pause held in place (no edge to `paused`): resume lifts it, pause is a no-op
+        return {}
+    if verb == "pause" and projected in accepts:
+        return {}  # `running` moves; the others are held in place
     if projected not in accepts or (to is not None and not CLUSTER.legal(projected, to)):
         raise VerbError("invalid_state", order_id=order_id, state=order["state"],
                         projected=projected, accepts=sorted(accepts))
