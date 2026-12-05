@@ -107,6 +107,8 @@ def _check(argv: Sequence[str], repo: str, internal: bool) -> None:
 def _with_repo(argv: Sequence[str], repo: str) -> list[str]:
     if argv[0] == "api":
         return list(argv)  # api paths carry the repository themselves
+    if tuple(argv[:2]) == ("repo", "view"):
+        return [*argv[:2], repo, *argv[2:]]  # real gh: `repo view` has no --repo flag
     return [*argv[:2], "--repo", repo, *argv[2:]]
 
 

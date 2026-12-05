@@ -230,10 +230,12 @@ def test_repo_view_reports_and_merge_enforces_allowed_methods(remote, fake_gh):
     sha = branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
     n = create("work/k-1/t-1")
     allowed = "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed"
-    assert json.loads(gh("repo", "view", "--repo", REPO, "--json", allowed).stdout) == {
+    refused = gh("repo", "view", "--repo", REPO, "--json", allowed, check=False)
+    assert refused.returncode == 1 and "unknown flag: --repo" in refused.stderr  # as real gh
+    assert json.loads(gh("repo", "view", REPO, "--json", allowed).stdout) == {
         "squashMergeAllowed": True, "mergeCommitAllowed": True, "rebaseMergeAllowed": True}
     fake_gh.set_merge_methods(REPO, squash=True, merge=False, rebase=False)
-    assert json.loads(gh("repo", "view", "--repo", REPO, "--json", allowed).stdout) == {
+    assert json.loads(gh("repo", "view", REPO, "--json", allowed).stdout) == {
         "squashMergeAllowed": True, "mergeCommitAllowed": False, "rebaseMergeAllowed": False}
     p = gh("pr", "merge", n, "--merge", "--match-head-commit", sha, check=False)
     assert p.returncode == 1 and "merge commits are not allowed" in p.stderr
