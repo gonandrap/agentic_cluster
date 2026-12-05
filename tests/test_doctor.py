@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sqlite3
 import time
 
 from cluster import db, doctor, schema
@@ -63,6 +64,49 @@ def test_doctor_reports_a_missing_index_and_writes_nothing(cli, conn, cluster_ho
     text = capsys.readouterr().out
     assert "schema" in text and "missing: commands_order_verb" in text
     assert "supervisor  last tick never" in text
+
+
+def test_doctor_reports_a_corrupt_store_and_never_crashes(cli, cluster_home):
+    cluster_home.mkdir(parents=True, exist_ok=True)
+    (cluster_home / "cluster.db").write_bytes(b"not a database at all" * 100)
+    code, out = cli("doctor")
+    assert code == 0 and out["ok"] is True, out
+    assert out["schema_version"] is None
+    assert any(p.startswith("store unreadable") for p in out["problems"]), out["problems"]
+
+
+def test_doctor_reports_a_bad_as_of(cli, conn):
+    with db.write(conn):
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('as_of', 'soon')")
+    code, out = cli("doctor")
+    assert code == 0, out
+    assert out["supervisor"] == {"last_tick": None, "age_s": None}
+    assert any("as_of is not a time" in p for p in out["problems"])
+
+
+def test_doctor_reports_a_locked_store(cli, conn, monkeypatch):
+    def locked(c):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(doctor.schema, "version", locked)
+    code, out = cli("doctor")
+    assert code == 0, out
+    assert "store unreadable: OperationalError: database is locked" in out["problems"]
+
+
+def test_doctor_without_a_home_and_with_unreadable_client_state(cli, cluster_home,
+                                                                 monkeypatch):
+    code, out = cli("doctor")
+    assert code == 0 and any("no cluster home" in p for p in out["problems"]), out
+
+    def boom(now=None):
+        raise PermissionError("state.json")
+
+    monkeypatch.setattr(doctor.whyheld, "client_loop", boom)
+    code, out = cli("doctor")
+    assert code == 0, out
+    assert out["client_loop"]["loop"] is None
+    assert any("client loop state unreadable" in p for p in out["problems"])
 
 
 def test_doctor_takes_no_other_argument(cli):

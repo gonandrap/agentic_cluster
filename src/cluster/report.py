@@ -9,11 +9,13 @@ session. Times are UTC; a dash
 is a value the store does not have (never an estimate). Works for any order, finished and
 cleaned-up ones included.
 
-Per PR (`HELP`): `1st review` is when the first review started (the reviewer's spawn for that
-PR), `merged` when the merge was recorded; `wait` = opened -> first review start
-(`wait_before_review_s`); `review time` = the sum over its reviews of verdict - that review's
-start (`review_time_s`); `repair` = the sum over its failed reviews of verdict -> the next
-review's start (`repair_time_s`). Rounds and totals sum the three over their reviewed PRs.
+Per PR (`HELP`): `review start` is when the first review started (the reviewer's spawn for
+that PR, `first_review_started_at`), `1st verdict` its verdict (`first_verdict_at`, the same as
+the compatibility field `first_review_at`), `merged` when the merge was recorded; `wait` =
+opened -> first review start (`wait_before_review_s`); `review time` = the sum over its
+reviews of verdict - that review's start (`review_time_s`); `repair` = the sum over its
+failed reviews of verdict -> the next review's start (`repair_time_s`). Rounds and totals sum
+the three over their reviewed PRs.
 """
 
 import sqlite3
@@ -26,8 +28,10 @@ from .errors import VerbError
 #: `cluster report --help`: what the times and durations are
 HELP = """per PR, times (UTC) and durations (null / '-' when the store lacks a time):
   opened          the PR's delivery (opened_at)
-  1st review      when its first review started: the reviewer's spawn for it
-                  (first_review_at; each review's started_at likewise)
+  review start    when its first review started: the reviewer's spawn for it
+                  (first_review_started_at; each review's started_at likewise)
+  1st verdict     its first verdict (first_verdict_at; first_review_at, kept for
+                  compatibility, is the same)
   merged          when its merge was recorded (merged_at); a pass verdict is never later
   wait            opened -> first review start (wait_before_review_s)
   review time     sum over its reviews of verdict_at - started_at (review_time_s)
@@ -155,12 +159,13 @@ def render(r: dict[str, Any]) -> str:
         pr_rows.append([
             f"#{p['number']}" + (" main" if p["main"] else ""), _n(p["task_id"]), p["state"],
             _t(p["opened_at"]), str(p["review_rounds"]), _verdicts(reviews),
-            str(p["ci_red_repairs"]), _t(p["first_review_at"]), _t(p["merged_at"]),
+            str(p["ci_red_repairs"]), _t(p["first_review_started_at"]),
+            _t(p["first_verdict_at"]), _t(p["merged_at"]),
             *_dur_cells(p), *_usage_cells(_review_usage(reviews))])
-    out += ["PRs (verdicts: verdict(findings), oldest first; 1st review: when it started;"
-            " usage: its reviewers')"]
+    out += ["PRs (verdicts: verdict(findings), oldest first; review start: the first review's"
+            " reviewer spawn; usage: its reviewers')"]
     out += _table(["pr", "task", "state", "opened", "reviews", "verdicts", "ci_red",
-                   "1st review", "merged", *DUR_HEAD, *USAGE_HEAD], pr_rows)
+                   "review start", "1st verdict", "merged", *DUR_HEAD, *USAGE_HEAD], pr_rows)
     out.append(DUR_NOTE)
     round_rows = [[str(x["round"]), x["kind"], _t(x["started_at"]), _t(x["ready_at"]),
                    _by_role(x["sessions"]), str(len(x["prs"])), str(x["review_rounds"]),

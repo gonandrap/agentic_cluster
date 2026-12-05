@@ -2,9 +2,14 @@
 
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
-age_s, loop, down, detail}, problems}`. Nothing is written: the store is opened read-only
-(`mode=ro`, never created or migrated; a missing store is reported), the thin client's
-`client/state.json` only read.
+age_s, loop, down, detail}, problems}`. The store's content is never written: it is opened
+read-only (`mode=ro`), never created or migrated (a missing store is reported). Reading a WAL
+store as any SQLite reader does may create its `-wal` / `-shm` companion files when absent;
+the database itself is unchanged. The thin client's `client/state.json` is only read.
+
+A doctor never crashes on what it inspects: a corrupt or locked store, a non-numeric
+`meta.as_of`, a missing home or unreadable client state become `problems` lines (the value
+null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 
 - `schema_version`: the store's `meta.schema_version` (null without a store);
   `schema_expected` the version this code runs.
@@ -15,8 +20,9 @@ age_s, loop, down, detail}, problems}`. Nothing is written: the store is opened 
   (`direct_url.json` of a `uv tool install git+...`), null when not known.
 - `supervisor.last_tick`: the supervisor's last reconcile (`meta.as_of`, written every tick);
   `age_s` its age. `client_loop`: the thin client loop's last tick, as `cluster inbox` shows it.
-- `problems`: one line each for what looks wrong (no store, an older or newer schema, missing
-  indexes); empty when nothing does. The exit code stays 0: it is a report, not a check.
+- `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
+  newer schema, missing indexes, no or unreadable tick); empty when nothing does. The exit
+  code stays 0: it is a report, not a check.
 """
 
 import json
@@ -74,34 +80,60 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         "indexes": {"expected": expected, "missing": None}, "version": version,
         "commit": commit, "supervisor": {"last_tick": None, "age_s": None}}
     problems: list[str] = []
+    if not root.is_dir():
+        problems.append(f"no cluster home at {root}")
     if out["db_exists"]:
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-        try:
-            conn.execute(f"PRAGMA busy_timeout = {int(db.default_deadline() * 1000)}")
-            v = schema.version(conn)
-            out["schema_version"] = v
-            have = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index'")}
-            out["indexes"]["missing"] = [n for n in expected if n not in have]
-            if v:
-                row = conn.execute("SELECT value FROM meta WHERE key = 'as_of'").fetchone()
-                last = None if row is None or row[0] is None else float(row[0])
-                out["supervisor"] = {"last_tick": last, "age_s": _age(last, ts)}
-        finally:
-            conn.close()
-        v = out["schema_version"]
+        problems += _store(out, path, expected, ts)
+    else:
+        problems.append(f"no store at {path}")
+    if out["supervisor"]["last_tick"] is None and not any("as_of" in p for p in problems):
+        problems.append("the supervisor never ticked on this home")
+    out["client_loop"] = {"last_tick": None, "age_s": None, "loop": None, "down": None,
+                          "detail": None}
+    try:
+        loop = whyheld.client_loop(ts)
+        out["client_loop"] = {k: loop[k] for k in out["client_loop"]}
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
+    out["problems"] = problems
+    return out
+
+
+#: Seconds a doctor waits for a locked store before reporting it
+LOCK_WAIT_S = 2.0
+
+
+def _store(out: dict[str, Any], path: Any, expected: list[str], ts: float) -> list[str]:
+    """Fill the store's fields of `out` (read-only); the problems found, never raised"""
+    problems: list[str] = []
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"store unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        v = schema.version(conn)
+        out["schema_version"] = v
+        have = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        out["indexes"]["missing"] = [n for n in expected if n not in have]
         if v != schema.SCHEMA_VERSION:
             problems.append(f"store schema {v}, this cluster runs {schema.SCHEMA_VERSION}")
         if out["indexes"]["missing"]:
             problems.append(f"missing indexes: {', '.join(out['indexes']['missing'])}")
-    else:
-        problems.append(f"no store at {path}")
-    if out["supervisor"]["last_tick"] is None:
-        problems.append("the supervisor never ticked on this home")
-    loop = whyheld.client_loop(ts)
-    out["client_loop"] = {k: loop[k] for k in ("last_tick", "age_s", "loop", "down", "detail")}
-    out["problems"] = problems
-    return out
+        if v:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'as_of'").fetchone()
+            raw = None if row is None else row[0]
+            try:
+                last = None if raw is None else float(raw)
+            except (TypeError, ValueError):
+                problems.append(f"meta as_of is not a time: {str(raw)[:40]!r}")
+                last = None
+            out["supervisor"] = {"last_tick": last, "age_s": _age(last, ts)}
+    except sqlite3.Error as exc:  # corrupt, not a database, locked past the wait
+        problems.append(f"store unreadable: {type(exc).__name__}: {exc}")
+    finally:
+        conn.close()
+    return problems
 
 
 def _when(age: float | None) -> str:
@@ -120,7 +152,8 @@ def render(r: dict[str, Any]) -> str:
         + (f", missing: {', '.join(idx['missing'])}" if idx["missing"] else ""),
         f"version     {r['version']}" + (f" ({r['commit']})" if r["commit"] else ""),
         f"supervisor  last tick {_when(r['supervisor']['age_s'])}",
-        f"client loop {r['client_loop']['loop']}, last tick {_when(r['client_loop']['age_s'])}",
+        f"client loop {r['client_loop']['loop'] or '-'},"
+        f" last tick {_when(r['client_loop']['age_s'])}",
     ]
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)

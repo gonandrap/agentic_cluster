@@ -4,6 +4,7 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import rows
@@ -300,9 +301,11 @@ def test_status_per_pr_fields_on_a_finished_order(finished, cli):
     c = _status_cluster(cli)
     prs = {p["number"]: p for p in c["prs"]}
     p11 = prs[11]
-    # first_review_at: when the first review STARTED (its reviewer's spawn), not its verdict
+    # first_review_at keeps its meaning (the first verdict); the start and the verdict are
+    # also named apart
     assert (p11["review_rounds"], p11["ci_red_repairs"], p11["opened_at"],
-            p11["first_review_at"], p11["merged_at"]) == (2, 0, 120, 130, 210)
+            p11["first_review_at"], p11["merged_at"]) == (2, 0, 120, 150, 210)
+    assert (p11["first_review_started_at"], p11["first_verdict_at"]) == (130, 150)
     # wait 120 -> 130; review time (150-130) + (190-160); repair: fail at 150 -> next at 160
     assert (p11["wait_before_review_s"], p11["review_time_s"], p11["repair_time_s"]) == (
         10, 50, 10)
@@ -311,6 +314,8 @@ def test_status_per_pr_fields_on_a_finished_order(finished, cli):
     # a failed last review is followed by no repair yet
     assert (prs[13]["wait_before_review_s"], prs[13]["review_time_s"],
             prs[13]["repair_time_s"]) == (10, 10, 0)
+    assert (prs[20]["first_review_at"], prs[20]["first_review_started_at"],
+            prs[20]["first_verdict_at"]) == (None, None, None)
     assert (prs[20]["first_review_at"], prs[20]["review_time_s"],
             prs[20]["wait_before_review_s"], prs[20]["repair_time_s"]) == (
         None, None, None, None)
@@ -387,6 +392,7 @@ def test_report_json_and_text(finished, cli, capsys):
     assert "cache read" in text and "write 1h" in text and "99%" in text
     assert "Usage by round and role" in text and "resume writes" in text
     assert "review time" in text and "repair" in text and "wait" in text
+    assert "review start" in text and "1st verdict" in text
     assert "wait 1m, review time 1m, repair 10s" in text  # totals: 65 s, 90 s, 10 s
     assert main(["report", "--help"]) == 0
     helptext = capsys.readouterr().out
@@ -557,10 +563,11 @@ def _consistent(p):
         if r["started_at"] is not None:
             assert r["started_at"] <= r["verdict_at"], r
     if reviews:
-        assert p["first_review_at"] == reviews[0]["started_at"]
-        if p["first_review_at"] is not None:
-            assert p["first_review_at"] != reviews[0]["verdict_at"]
-            assert p["opened_at"] <= p["first_review_at"]
+        assert p["first_review_started_at"] == reviews[0]["started_at"]
+        assert p["first_review_at"] == p["first_verdict_at"] == reviews[0]["verdict_at"]
+        if p["first_review_started_at"] is not None:
+            assert p["first_review_started_at"] != reviews[0]["verdict_at"]
+            assert p["opened_at"] <= p["first_review_started_at"]
     passes = [r["verdict_at"] for r in reviews if r["verdict"] == "pass"]
     if passes and p["merged_at"] is not None:
         assert max(passes) <= p["merged_at"], p  # a pass is never after the merge it allowed
@@ -607,7 +614,8 @@ def test_review_starts_and_merge_times_keep_the_true_order(real):
     for p in prs.values():
         _consistent(p)
     # the first review started at the reviewer's spawn, not at its verdict
-    assert prs[168]["first_review_at"] == 727.59
+    assert prs[168]["first_review_started_at"] == 727.59
+    assert prs[168]["first_review_at"] == prs[168]["first_verdict_at"] == 5297.40
     assert [r["started_at"] for r in prs[168]["reviews"]] == [727.59, 5836.85, 6103.77]
     # the merge was recorded after the reviewer ended (event order), not at the tick's start
     assert prs[171]["merged_at"] == 8324.98 and prs[169]["merged_at"] == 6913.43
@@ -637,13 +645,42 @@ def test_a_review_start_falls_back_and_is_never_a_copy(conn):
     _review_cmd(conn, "c4", "s-4", 4, "pass", 80.0)  # nothing known about s-4
     out = report.report(conn, "o-1")
     prs = {p["number"]: p for p in out["prs"]}
-    assert (prs[1]["first_review_at"], prs[1]["review_time_s"]) == (20.0, 30.0)
-    assert (prs[2]["first_review_at"], prs[2]["wait_before_review_s"]) == (30.0, 20.0)
+    assert (prs[1]["first_review_started_at"], prs[1]["review_time_s"]) == (20.0, 30.0)
+    assert (prs[2]["first_review_started_at"], prs[2]["wait_before_review_s"]) == (30.0, 20.0)
     for n in (3, 4):
-        assert prs[n]["first_review_at"] is None and prs[n]["reviews"][0]["started_at"] is None
+        assert prs[n]["first_review_started_at"] is None
+        assert prs[n]["reviews"][0]["started_at"] is None
+        assert prs[n]["first_review_at"] == prs[n]["first_verdict_at"] is not None
         assert (prs[n]["review_time_s"], prs[n]["wait_before_review_s"]) == (None, None)
         assert prs[n]["reviews"][0]["verdict_at"] is not None
     assert out["totals"]["review_time_s"] is None  # one reviewed PR's is unknown: so is the sum
+
+
+def test_an_inline_queue_tick_on_the_wall_clock_stamps_at_landing(conn, cli, fake_claude,
+                                                                  fake_gh, tmp_path,
+                                                                  monkeypatch):
+    """`cluster supervisor tick` runs the queue inline with the tick's `now`: on the wall
+    clock the queue still stamps a merge when it lands; a test's fixed clock is kept"""
+    from cluster import queuestate as qs
+    from cluster import supervisor as sv
+
+    w = make(conn, cli, fake_claude, fake_gh, tmp_path)
+    rows.order(conn, "o-1", state="running")
+    seen: list[object] = []
+
+    def tick(c, oid, **kw):
+        seen.append(kw.get("live_clock"))
+        return SimpleNamespace(state="running", busy=False, actions=[], waiting={})
+
+    monkeypatch.setattr(sv.queue, "tick", tick)
+    w.sup.tick(conn)
+    w.sup.tick(conn, 123.0)
+    assert seen == [True, False]
+    ctx = qs.Ctx(**dict.fromkeys(("conn", "order_id", "cluster_id", "project", "repo",
+                                  "default_branch", "branch", "clone", "sessions", "home",
+                                  "owner", "result")),  # type: ignore[arg-type]
+                 now=1.0, live_clock=True)
+    assert ctx.stamp() > 1.0
 
 
 def test_the_queue_stamps_a_merge_when_it_lands_not_at_the_tick_start(monkeypatch):

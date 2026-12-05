@@ -11,18 +11,20 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   later than the verdict; `verdict_at` when the verb ran (the command's time, the same as its
   `reviewed` event); `duration_s` = verdict_at - started_at; `reviewer_usage` the reviewer
   session's counted usage (null when none was counted).
-- **PR times**: `opened_at` (the row's creation, `delivered`); `first_review_at` = the first
-  review's `started_at` (never its verdict); `merged_at` = when the merge was recorded: its
+- **PR times**: `opened_at` (the row's creation, `delivered`); `first_review_started_at` = the
+  first review's `started_at`; `first_verdict_at` = its `verdict_at`; `first_review_at` is
+  kept for compatibility with its meaning unchanged (the first verdict, = `first_verdict_at`);
+  `merged_at` = when the merge was recorded: its
   first `integrated`, `merged` or `pr_state` merged event, at the latest `ts` of the order's
   events up to and including it (event ids are commit order; the merge queue used to stamp a
   tick's events with the tick's start, seconds before the merge they record, so an older merge
   event's own `ts` can precede the verdict that allowed it). A pass verdict is never later
   than the merge it allowed.
 - **PR durations** (seconds; null when a time they need is null): `review_time_s` = the sum
-  over its reviews of verdict_at - started_at; `wait_before_review_s` = first_review_at -
-  opened_at; `repair_time_s` = the sum over its failed reviews followed by another review of
-  the next review's started_at - the failed verdict_at (0 when none failed; null with no
-  review).
+  over its reviews of verdict_at - started_at; `wait_before_review_s` =
+  first_review_started_at - opened_at; `repair_time_s` = the sum over its failed reviews
+  followed by another review of the next review's started_at - the failed verdict_at (0 when
+  none failed; null with no review).
 - **CI-red repairs**: `task_state` moves to `repair` with reason `ci_red` for that PR.
 - **Rounds**: round 1 (`build`) starts when the order is released (`cluster_state` `held` to
   `starting`); each later round (`feedback`) at a `cluster_state` with reason
@@ -220,9 +222,13 @@ def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
     number = p["number"]
     ci_red = sum(1 for e in evs if e["type"] == "task_state" and e.get("to") == "repair"
                  and e.get("reason") == "ci_red" and e.get("pr") == number)
+    first = reviews[0] if reviews else None
     return {"review_rounds": len(reviews), "reviews": reviews, "ci_red_repairs": ci_red,
             "opened_at": p["created_at"],
-            "first_review_at": reviews[0]["started_at"] if reviews else None,
+            # kept for compatibility: the first verdict, as it always was
+            "first_review_at": None if first is None else first["verdict_at"],
+            "first_review_started_at": None if first is None else first["started_at"],
+            "first_verdict_at": None if first is None else first["verdict_at"],
             "merged_at": _merged_at(conn, order_id, number, evs),
             **_durations(reviews, p["created_at"])}
 

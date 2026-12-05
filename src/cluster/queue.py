@@ -232,8 +232,12 @@ def _ci_skip_marker(ctx: Ctx, sha: str) -> str | None:
 
 
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
-         home: Any = None, now: float | None = None, owner: str | None = None) -> TickResult:
-    """One step of the order's queue, sync and PR to the default branch"""
+         home: Any = None, now: float | None = None, owner: str | None = None,
+         live_clock: bool | None = None) -> TickResult:
+    """One step of the order's queue, sync and PR to the default branch. `live_clock`: `now`
+    is the wall clock's (default: when no `now` is given), so a merge is stamped when it
+    lands; False keeps a caller's fixed time"""
+    live = now is None if live_clock is None else live_clock
     ts = db.now() if now is None else now
     owner = owner or uuid.uuid4().hex
     result = TickResult(order_id)
@@ -255,7 +259,7 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
                   default_branch=order["default_branch"],
                   branch=layout.cluster_branch(order["cluster_id"], order["default_branch"]),
                   clone=clone, sessions=sessions, home=home, now=ts, owner=owner,
-                  result=result, live_clock=now is None,
+                  result=result, live_clock=live,
                   resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval))
         try:
             _run(ctx)

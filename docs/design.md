@@ -89,7 +89,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
 | `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`. Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. |
-| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, and `problems`. The store is opened read-only, never created or migrated. |
+| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, and `problems`. The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
 | `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `client_loop` (the thin client's last tick and the settings it runs with) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
@@ -266,10 +266,12 @@ never estimated. A PR object also carries:
 | `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` a reported usage (below) or null when none was counted. `started_at`: when that review started, the reviewer session's spawn for the PR (its row's `created_at`, else the `reviewed` event's `started_at`, else the session's first event; null when none, or when later than the verdict); `verdict_at`: when the `review` verb ran; `duration_s` = verdict_at - started_at |
 | `ci_red_repairs` | its moves to `repair` with reason `ci_red` |
 | `opened_at` | the row's creation (`delivered`) |
-| `first_review_at` | when its first review started (the first review's `started_at`, never a verdict time) |
+| `first_review_at` | kept for compatibility, meaning unchanged: the first verdict (= `first_verdict_at`) |
+| `first_review_started_at` | when its first review started (the first review's `started_at`, never a verdict time) |
+| `first_verdict_at` | the first review's `verdict_at` |
 | `merged_at` | when its merge was recorded: its first `integrated`, `merged` or `pr_state` merged event, at the latest `ts` among the order's events up to and including it (ids are commit order; the queue once stamped a tick's events with the tick's start, before the merge they record). A pass verdict is never later than the merge it allowed |
 | `review_time_s` | the sum over its reviews of verdict_at - started_at |
-| `wait_before_review_s` | opened_at -> first_review_at |
+| `wait_before_review_s` | opened_at -> first_review_started_at |
 | `repair_time_s` | the sum over its failed reviews followed by another review of the next review's started_at - the failed verdict_at (0 when none failed) |
 
 The three durations are seconds, null when a time they need is null (all null with no review).
