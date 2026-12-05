@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, machines, telemetry
+from . import CONTRACT, db, graph, machines, telemetry
 from .errors import VerbError
 
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
@@ -55,11 +55,13 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
 
 
 def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
-    return [{"edge_id": e["edge_id"], "kind": e["kind"], "from_type": e["from_type"],
-             "from": e["from_id"], "to_type": e["to_type"], "to": e["to_id"],
-             "paths": _json(e["paths"])}
-            for e in conn.execute("SELECT * FROM edges WHERE project = ? AND state = 'active'"
-                                  " ORDER BY created_at, rowid", (project,))]
+    """Active edges whose dependent's order has not ended, as the UI's graph shows them
+    (`graph.edges(live_only=True)`). An ended order's edges stay in the store as history (a
+    declared edge to a dead target stays by design; the edge machine drops only `target_dead`
+    and `lead_override`), but they hold nothing and are not shown"""
+    return [{"edge_id": e.edge_id, "kind": e.kind, "from_type": e.from_type,
+             "from": e.from_id, "to_type": e.to_type, "to": e.to_id, "paths": list(e.paths)}
+            for e in graph.edges(conn, project, live_only=True)]
 
 
 def _project(conn: sqlite3.Connection, project: str, order_id: str | None) -> dict[str, Any]:

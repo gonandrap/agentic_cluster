@@ -235,7 +235,8 @@ inserted `failed`. **Edge:** `active` to `dropped` (`edge_dropped`).
 `{contract, as_of, projects: {<p>: {live_count, held: [order_id, oldest first], clusters: [{order_id,
 cluster_id, title, state, reason, main_pr, tasks: [{task_id, kind, state, pr, sessions}],
 sessions, questions, prs, rounds, totals}], edges}}}`; a cluster's `sessions` are those without a task (the
-lead). `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
+lead). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
+graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage}`. Never settings, env, prompts or transcript text.
 

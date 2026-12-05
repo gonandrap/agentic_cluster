@@ -598,3 +598,37 @@ def test_project_graph_shape(conn):
     later = graph.project_graph(conn, "p")
     assert "o-1" in {n["id"] for n in later["nodes"]}  # an edge endpoint stays visible
     assert not {n["id"]: n for n in later["nodes"]}["o-2"]["blocked"]
+
+
+def test_status_shows_no_edges_of_an_order_that_ended(conn):
+    """A project whose only order merged (and was cleaned up) lists no edges in `status`; the
+    edge rows stay as history. A live order's edge, to the ended order's task too, still shows"""
+    from cluster import status
+
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    g.task(conn, "t-2", "o-1")
+    g.touch(conn, "t-1", "f.py")
+    g.touch(conn, "t-2", "f.py")
+    graph.tick(conn)
+    [e] = _edges(conn)
+    assert [x["edge_id"] for x in status.status(conn, "p")["projects"]["p"]["edges"]] == [
+        e["edge_id"]]
+    for t in ("t-1", "t-2"):
+        g.deliver(conn, t, at=1)
+        g.move_task(conn, t, "in_queue", "integrated")
+    g.move_order(conn, "o-1", "running", "finishing", "merged")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET cleaned_at = 9 WHERE order_id = 'o-1'")
+    assert status.status(conn, "p")["projects"]["p"]["edges"] == []
+    assert status.status(conn, order_id="o-1")["projects"]["p"]["edges"] == []
+    assert len(_edges(conn)) == 1  # kept in the store, not retired
+
+    g.order(conn, "o-2")
+    g.task(conn, "t-3", "o-2")
+    with db.write(conn):
+        eid = graph.add_edge(conn, kind="declared", from_type="order", from_id="o-2",
+                             to_type="order", to_id="o-1")
+    assert status.status(conn, "p")["projects"]["p"]["edges"] == [
+        {"edge_id": eid, "kind": "declared", "from_type": "order", "from": "o-2",
+         "to_type": "order", "to": "o-1", "paths": []}]
