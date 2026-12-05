@@ -14,11 +14,14 @@ request in `meta`).
 | `cancel` | any state the cluster table allows | `cancelled` (cleanup follows) |
 | `pause` | any live state | `running`: `paused`; the others: held in place (below) |
 | `resume` | `paused`, or held | `running`, or the hold lifted; deadlines shift (3.8) |
-| `feedback review` | `finishing`, `ready_for_main` | `running`, the text to the lead |
+| `feedback review` | `finishing`, `ready_for_main` | `running`, the text to the lead (1) |
 | `feedback merged` | `finishing`, `ready_for_main` | `merged`, only if GitHub says the PR merged |
 | `feedback closed` | `finishing`, `ready_for_main` | `cancelled` |
 | `sync` | `running`, `paused`, `finishing`, `ready_for_main` | a default-branch sync requested |
 | `purge` | `failed` | the cleanup stage deletes what the failed cluster kept |
+
+(1) Not while a pause holds the order in place: it would run with the hold still on, so it is
+refused (`order_paused`, at record time and again when applied): `resume` first.
 
 A live state with no edge to `paused` (`held`, `starting`, `finishing`, `ready_for_main`) is
 paused by holding it in place: `meta` `supervisor/<id>/hold` keeps the reason and since when,
@@ -35,6 +38,7 @@ from typing import Any, NoReturn
 
 from . import CONTRACT, boundary, db, events, ghcmd, idempotency, machines, mainsync, questions
 from . import queuestate as qs
+from .client_commands import held_refusal
 from .errors import VerbError
 from .orders import order_row
 
@@ -69,6 +73,47 @@ def raise_fuse(conn: sqlite3.Connection, order_id: str) -> dict[str, Any] | None
             "hours": float(fuse["hours"]) + float(fuse["step_hours"])}
     qs.put(conn, fuse_key(order_id), fuse)
     return {"max_sessions": fuse["sessions"], "max_hours": fuse["hours"]}
+
+
+#: Order states whose wall time the fuse counts
+WORKING = ("starting", "running", "finishing")
+
+
+def working_hours(conn: sqlite3.Connection, order_id: str, now: float) -> float:
+    """Wall hours the order spent in `WORKING` states, from its `cluster_state` events, less
+    the time it was held in place by a pause"""
+    total, state, since = 0.0, None, 0.0
+    for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND type ="
+                          " 'cluster_state' ORDER BY id", (order_id,)):
+        p = json.loads(r["payload"])
+        if "held" in p:
+            continue
+        if state in WORKING:
+            total += float(r["ts"]) - since
+        state, since = p.get("to"), float(r["ts"])
+    if state in WORKING:
+        total += now - since
+    h = hold(conn, order_id)
+    held = held_seconds(conn, order_id) + (
+        now - float(h["at"]) if h and state in WORKING else 0.0)
+    return max(0.0, total - held) / 3600.0
+
+
+def fuse_over(conn: sqlite3.Connection, order_id: str, now: float) -> dict[str, Any] | None:
+    """The one fuse check, for the `fuse` stage and for `sessions.spawn` (which refuses a new
+    session while it holds, so no stage overshoots the limit): the numbers when the order's
+    fuse is tripped or past either limit, else None (also with no fuse recorded yet)"""
+    fuse = qs.get(conn, fuse_key(order_id))
+    if fuse is None:
+        return None
+    n = conn.execute("SELECT COUNT(*) FROM sessions WHERE order_id = ?",
+                     (order_id,)).fetchone()[0]
+    hours = working_hours(conn, order_id, now)
+    if not (fuse.get("tripped") or (fuse["sessions"] and n >= fuse["sessions"])
+            or (fuse["hours"] and hours >= fuse["hours"])):
+        return None
+    return {"sessions": n, "max_sessions": fuse["sessions"], "hours": round(hours, 2),
+            "max_hours": fuse["hours"]}
 
 
 def purge_key(order_id: str) -> str:
@@ -222,6 +267,32 @@ def pause_order(conn: sqlite3.Connection, order: sqlite3.Row, reason: str, now: 
     return order_row(conn, oid)
 
 
+#: Pauses the supervisor lifts by itself (a usage limit's reset, the hook self-test passing)
+AUTO_RESUMED = ("usage_limit", "guard_unavailable")
+
+
+def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
+                   now: float) -> bool:
+    """Inside the caller's write: pause the order with `reason`, which only the client's
+    `resume` lifts. An order already paused for a reason the supervisor lifts by itself
+    (`AUTO_RESUMED`) takes `reason` instead (one `cluster_state` event says so). False when
+    nothing changed (already paused for good, or terminal)"""
+    oid = order["order_id"]
+    if not is_paused(conn, order):
+        return pause_order(conn, order, reason, now) is not None
+    if pause_reason(conn, order) not in AUTO_RESUMED:
+        return False
+    h = hold(conn, oid)
+    if h is not None:
+        qs.put(conn, hold_key(oid), {**h, "reason": reason})
+    else:
+        conn.execute("UPDATE orders SET reason = ?, updated_at = ? WHERE order_id = ? AND"
+                     " state = 'paused'", (reason, now, oid))
+    events.append_for_order(conn, "cluster_state", oid, ts=now, held=h is not None,
+                            **{"from": order["state"], "to": order["state"], "reason": reason})
+    return True
+
+
 def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
            view: dict[str, Any] | None, now: float) -> dict[str, Any]:
     verb = cmd["verb"]
@@ -273,6 +344,8 @@ def _feedback(conn: sqlite3.Connection, order: sqlite3.Row, args: dict[str, Any]
     if order["state"] not in ("finishing", "ready_for_main") or order["main_pr"] is None:
         _refuse(order, "feedback", kind=kind)
     number = int(order["main_pr"])
+    if kind == "review" and hold(conn, oid) is not None:
+        raise held_refusal(oid, order["state"])
     if kind == "review":
         _move(conn, order, "running", "feedback_review", now, "feedback")
         conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"

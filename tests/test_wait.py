@@ -4,6 +4,7 @@ cheap blocking, a replaced store (design 3.4, 3.5)"""
 import os
 import shutil
 import threading
+import time
 
 import pytest
 import verbworld as w
@@ -204,6 +205,58 @@ def test_cursor_is_exact_under_two_concurrent_waits(ready):
     assert integrated == sorted(f"task t-{i} integrated PR {i}" for i in range(n) if i % 2)
     assert len(got) == len(set(got)) == n
     assert all(m["delivered_at"] for m in ready.execute("SELECT delivered_at FROM messages"))
+
+
+def test_idle_waiters_take_no_write_lock_and_a_writer_completes_promptly(ready, monkeypatch):
+    """SQLite does not queue writers: waiters that took `BEGIN IMMEDIATE` on every poll could
+    starve a real writer past its busy deadline. With nothing to mark, `collect` only reads"""
+    for sid in (w.LEAD, w.WORKER):
+        waitverb.collect(ready, sid, db.now())  # cursors past the order's past
+    real_write, idle_writes = db.write, []
+    polling = threading.local()
+
+    def counting(conn, *a, **k):
+        if getattr(polling, "on", False):
+            idle_writes.append(1)
+        return real_write(conn, *a, **k)
+
+    monkeypatch.setattr(db, "write", counting)
+    stop = threading.Event()
+    polls = [0]
+
+    def waiter(sid):
+        c = db.connect()
+        polling.on = True
+        try:
+            while not stop.is_set():
+                assert not waitverb.collect(c, sid, db.now()).items
+                polls[0] += 1
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=waiter, args=(sid,))
+               for sid in (w.LEAD, w.WORKER) * 3]
+    for t in threads:
+        t.start()
+    worst = 0.0
+    try:
+        c = db.connect(busy_deadline=10.0)
+        try:
+            for _ in range(30):  # writes none of the waiters is told about
+                t0 = time.monotonic()
+                with real_write(c):
+                    c.execute("INSERT INTO messages (order_id, to_session_id, sender, body,"
+                              " created_at) VALUES (?, ?, 'client', 'x', 1)",
+                              (w.ORDER, w.REVIEWER))
+                worst = max(worst, time.monotonic() - t0)
+        finally:
+            c.close()
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+    assert polls[0] > 0 and idle_writes == []  # no idle poll took the write lock
+    assert worst < 5.0  # far inside the busy deadline even on a loaded runner
 
 
 def test_timeout_is_distinct_through_the_cli(ready, capsys):

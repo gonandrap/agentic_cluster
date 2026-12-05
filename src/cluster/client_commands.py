@@ -67,6 +67,14 @@ def _held(conn: sqlite3.Connection, order_id: str, projected: str) -> bool:
     return pending is not None and projected in HOLDABLE
 
 
+def held_refusal(order_id: str, state: str) -> VerbError:
+    """`feedback review` on an order a pause holds in place: it would move the order to
+    `running` with the hold still on, so it is refused until the client resumes"""
+    return VerbError("order_paused", order_id=order_id, state=state,
+                     detail=f"the order is paused; run `cluster resume {order_id}` first, then"
+                     " send the review feedback again")
+
+
 def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict[str, Any]:
     order_id = args.get("order_id")
     if order_id is None:
@@ -84,6 +92,8 @@ def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict
     if projected not in accepts or (to is not None and not CLUSTER.legal(projected, to)):
         raise VerbError("invalid_state", order_id=order_id, state=order["state"],
                         projected=projected, accepts=sorted(accepts))
+    if verb == "feedback" and args.get("kind") == "review" and _held(conn, order_id, projected):
+        raise held_refusal(order_id, order["state"])
     if verb == "feedback" and order["main_pr"] is None:
         raise VerbError("invalid_state", order_id=order_id, state=order["state"],
                         projected=projected, detail="no PR to main yet")

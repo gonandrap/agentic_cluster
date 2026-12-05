@@ -52,7 +52,7 @@
       {
         "hooks": [
           {
-            "command": "cluster hook --home /home/u/.cluster --session s-00000001 --role lead --branch cluster/k-0000000a --user-home /home/u --config-dir /home/u/.claude",
+            "command": "cluster hook --home /home/u/.cluster --session s-00000001 --role lead --branch cluster/k-0000000a --user-home /home/u --config-dir /home/u/.claude; c=$?; [ \"$c\" -eq 0 ] || [ \"$c\" -eq 2 ] || { echo \"cluster hook could not run (exit $c): tool call refused\" >&2; exit 2; }; exit \"$c\"",
             "type": "command"
           }
         ]

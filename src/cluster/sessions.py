@@ -163,6 +163,13 @@ class StopFailed(SessionError):
     code = "stop_failed"
 
 
+class FuseTripped(SessionError):
+    """A new session would pass the order's safety fuse (`commands_apply.fuse_over`): nothing
+    is recorded or started; the `fuse` stage pauses the order (`ceiling`)"""
+
+    code = "fuse_tripped"
+
+
 def classify(text: str, returncode: int | None = None) -> StartFailed:
     """The named error for a CLI start or resume that failed with `text` on its output"""
     if returncode == 127:
@@ -510,6 +517,12 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                 (order["order_id"], role, task_id)).fetchone()
             if live is not None:
                 return live
+            from .commands_apply import fuse_over  # the fuse stage's own check
+
+            over = fuse_over(conn, order["order_id"], ts)
+            if over is not None:
+                raise FuseTripped(f"order {order['order_id']} is at its safety fuse",
+                                  order_id=order["order_id"], **over)
             n = conn.execute("SELECT COUNT(*) FROM sessions WHERE order_id = ? AND role = ?"
                              " AND task_id IS ?", (order["order_id"], role, task_id)
                              ).fetchone()[0] + 1

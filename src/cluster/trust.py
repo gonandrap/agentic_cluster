@@ -33,6 +33,7 @@ import contextlib
 import fcntl
 import json
 import os
+import random
 import sqlite3
 import tempfile
 import time
@@ -44,9 +45,11 @@ from . import db, layout
 from .errors import VerbError
 
 KEY = "hasTrustDialogAccepted"
-ATTEMPTS = 20
+#: How long the update loop keeps retrying (time, not a count: under load a fixed count of
+#: fast retries could all lose to two busy writers)
+DEADLINE_S = 5.0
 BACKOFF_S = 0.002
-MAX_BACKOFF_S = 0.05
+MAX_BACKOFF_S = 0.02
 
 
 class TrustError(RuntimeError):
@@ -140,7 +143,9 @@ Check = Callable[[dict[str, Any]], bool]
 
 
 def _backoff(attempt: int) -> None:
-    time.sleep(min(BACKOFF_S * 2 ** attempt, MAX_BACKOFF_S))
+    """A small jittered sleep (growing to `MAX_BACKOFF_S`), so two retrying writers do not
+    keep landing in each other's window"""
+    time.sleep(random.uniform(0.0, min(BACKOFF_S * 2 ** min(attempt, 16), MAX_BACKOFF_S)))
 
 
 def _update(path: Path, mutate: Mutation, done: Check, home: Path | None) -> bool:
@@ -150,7 +155,10 @@ def _update(path: Path, mutate: Mutation, done: Check, home: Path | None) -> boo
     path = Path(_real(path))
     last = "kept changing"
     with _lock(home):
-        for attempt in range(ATTEMPTS):
+        deadline = time.monotonic() + DEADLINE_S
+        attempt = -1
+        while attempt < 0 or time.monotonic() < deadline:
+            attempt += 1
             raw = _bytes(path)
             try:
                 if raw is not None and not raw.strip():
@@ -174,8 +182,8 @@ def _update(path: Path, mutate: Mutation, done: Check, home: Path | None) -> boo
                 except _Unreadable:
                     pass
             _backoff(attempt)
-    raise TrustError(f"{path}: {last} over {ATTEMPTS} attempts; left untouched, trust not "
-                     "written")
+    raise TrustError(f"{path}: {last} over {attempt + 1} attempts in {DEADLINE_S:g} s; left"
+                     " untouched, trust not written")
 
 
 def _projects(data: dict[str, Any]) -> dict[str, Any]:

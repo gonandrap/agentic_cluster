@@ -177,8 +177,11 @@ def floor_cursor(conn: sqlite3.Connection, s: sqlite3.Row) -> int:
 def has_items(conn: sqlite3.Connection, session_id: str) -> bool:
     """A cheap read: anything that might be for this session (no write)"""
     s = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-    if s is None:
-        return False
+    return s is not None and _pending(conn, s)
+
+
+def _pending(conn: sqlite3.Connection, s: sqlite3.Row) -> bool:
+    session_id = s["session_id"]
     if mailbox.pending_for(conn, s):
         return True
     if conn.execute("SELECT 1 FROM questions WHERE asker_session_id = ? AND state = 'answered'"
@@ -192,8 +195,13 @@ def collect(conn: sqlite3.Connection, session_id: str, now: float,
             emit: Emit | None = None) -> Digest:
     """In one write: the digest for this session, marking exactly what it holds whole. With
     `emit`, the digest is handed to it (printed and flushed) before the commit; if it raises,
-    nothing is marked"""
+    nothing is marked. A plain read first: with nothing to mark (no answer, mail or event
+    past the cursor, `floor_cursor` for a fresh one) no write lock is taken, so many idle
+    waiters polling never starve a real writer (SQLite does not queue writers)"""
     d = Digest()
+    s = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    if s is None or not _pending(conn, s):
+        return d
     with db.write(conn):
         s = conn.execute("SELECT * FROM sessions WHERE session_id = ?",
                          (session_id,)).fetchone()

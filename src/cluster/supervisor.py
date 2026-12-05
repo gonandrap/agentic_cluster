@@ -43,15 +43,20 @@ The supervisor never merges into or pushes to the default branch: internal merge
 **Stopping the supervisor does not stop the sessions.** They run under the Claude daemon and
 keep working (and spending) with the loop down; `pause` and `cancel` are applied by the loop,
 so with the loop down they wait. `cluster supervisor stop-all [--order <id>]` stops every live
-session (all orders, or one) without the loop: it prints what it stopped and what it could not,
-and exits non-zero if any remain. When the loop runs again it resumes the stopped sessions of
-orders still `running`: record a `cluster pause` first to keep them stopped (commands are
-applied before anything is resumed).
+session (all orders, or one) with the loop up or down: it first pauses each affected order
+(reason `client_stop`, written directly in the store; only `cluster resume` lifts it), then
+stops the sessions and marks their rows stopped; it prints what it paused, stopped and could
+not stop, and exits non-zero if any remain. The loop resumes and starts nothing of a paused
+order, so the sessions stay stopped.
 
 Before anything is spawned the supervisor resolves the absolute path of `cluster` (the hook
 command every session runs names it) and runs the hook self-test (`adapter.hook_selftest`);
-either failing, it refuses to run. The safety fuse (`fuse` stage, `Config.max_sessions_per_order`
-and `Config.max_hours`) pauses an order with reason `ceiling` past either total.
+either failing, it refuses to run. The `selftest` stage runs it again every
+`Config.selftest_every_s` (every tick while it fails): a failure pauses every live order with
+reason `guard_unavailable` (and a `guard_unavailable` event), a pass lifts those pauses.
+The safety fuse (`fuse` stage, `Config.max_sessions_per_order` and `Config.max_hours`) pauses
+an order with reason `ceiling` past either total; the spawn path itself refuses a new session
+past it (`adapter.fuse_blocks`), so no later stage of the same tick overshoots.
 """
 
 import argparse
@@ -110,8 +115,8 @@ from .errors import VerbError
 from .lead_verbs import task_overrides
 from .orders import order_row
 
-STAGES = ("commands", "limits", "fuse", "hold", "starting", "guards", "reconcile", "lost",
-          "questions", "answers", "mail", "unpause", "turns", "stalled", "graph", "tasks",
+STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
+          "lost", "questions", "answers", "mail", "unpause", "turns", "stalled", "graph", "tasks",
           "queue", "cleanup")
 LOCK_NAME = "supervisor.lock"
 #: Order states whose sessions work
@@ -125,6 +130,10 @@ HELD = ("paused", "ready_for_main")
 TERMINAL_TASK = ("integrated", "failed", "cancelled")
 NON_TERMINAL_ORDER = ("held", "starting", "running", "paused", "finishing", "ready_for_main")
 WORKER_ROLES = ("worker",)
+#: The pause (and event) of a failed periodic hook self-test; lifted when it passes again
+GUARD_UNAVAILABLE = "guard_unavailable"
+#: The pause `supervisor stop-all` records: only the client's `resume` lifts it
+CLIENT_STOP = "client_stop"
 #: VerbError codes of `setup_clone` that no retry fixes: the order fails with the code
 SETUP_FATAL = ("bad_tracked_settings", "default_branch_mismatch", "clone_mismatch",
                "no_default_branch", "bad_args")
@@ -189,6 +198,9 @@ class Config:
     #: Past either the order pauses (`ceiling`); `resume` raises it by the same amount; 0: off
     max_sessions_per_order: int = 60
     max_hours: float = 24.0
+    #: Seconds between the hook self-test's re-runs while it passes (it re-runs every tick
+    #: while it fails); a failure pauses every live order (`guard_unavailable`)
+    selftest_every_s: float = 300.0
     #: Run each order's merge queue in its own thread (tests run it inline)
     threaded_queue: bool = True
     queue_join_s: float = 10.0
@@ -211,27 +223,8 @@ def _key(owner: str, what: str) -> str:
 
 
 #: Order states whose wall time the fuse counts
-WORKING = ("starting", "running", "finishing")
-
-
-def working_hours(conn: sqlite3.Connection, order_id: str, now: float) -> float:
-    """Wall hours the order spent in `WORKING` states, from its `cluster_state` events, less
-    the time it was held in place by a pause"""
-    total, state, since = 0.0, None, 0.0
-    for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND type ="
-                          " 'cluster_state' ORDER BY id", (order_id,)):
-        p = json.loads(r["payload"])
-        if "held" in p:
-            continue
-        if state in WORKING:
-            total += float(r["ts"]) - since
-        state, since = p.get("to"), float(r["ts"])
-    if state in WORKING:
-        total += now - since
-    h = capply.hold(conn, order_id)
-    held = capply.held_seconds(conn, order_id) + (
-        now - float(h["at"]) if h and state in WORKING else 0.0)
-    return max(0.0, total - held) / 3600.0
+WORKING = capply.WORKING
+working_hours = capply.working_hours
 
 
 def _orders(conn: sqlite3.Connection, states: tuple[str, ...]) -> list[sqlite3.Row]:
@@ -257,6 +250,9 @@ class Supervisor:
         self.ticks = 0
         self._spent: dict[str, float] = {}
         self._roster: list[roster.Row] | None = None
+        #: When the hook self-test last ran in this supervisor, and whether it passed
+        self._selftest_at: float | None = None
+        self._guard_ok = True
 
     # -- the tick
 
@@ -357,14 +353,9 @@ class Supervisor:
                             "step_sessions": self.config.max_sessions_per_order,
                             "step_hours": self.config.max_hours, "tripped": False}
                     qs.put(conn, k, fuse)
-                n = conn.execute("SELECT COUNT(*) FROM sessions WHERE order_id = ?",
-                                 (oid,)).fetchone()[0]
-                hours = working_hours(conn, oid, now)
-                if not ((fuse["sessions"] and n >= fuse["sessions"])
-                        or (fuse["hours"] and hours >= fuse["hours"])):
+                numbers = capply.fuse_over(conn, oid, now)
+                if numbers is None:
                     continue
-                numbers = {"sessions": n, "max_sessions": fuse["sessions"],
-                           "hours": round(hours, 2), "max_hours": fuse["hours"]}
                 if capply.pause_order(conn, order_row(conn, oid), "ceiling", now,
                                       fields=numbers) is not None:
                     qs.put(conn, k, {**fuse, "tripped": True})
@@ -383,6 +374,56 @@ class Supervisor:
                 if o["state"] in HELD or capply.hold(conn, o["order_id"]) is not None]
         return self._per_order(held, hold)
 
+    # -- the hook self-test, again and again
+
+    def stage_selftest(self, conn: sqlite3.Connection, now: float) -> dict[str, Any] | None:
+        """The hook self-test again every `selftest_every_s` (every tick while it fails): the
+        `cluster` binary the hook command names can vanish mid-life (a reinstall, a venv
+        rebuild). A failure pauses every live order with reason `guard_unavailable` (one
+        `guard_unavailable` event each); a pass lifts exactly those pauses again"""
+        if self._selftest_at is None and self._guard_ok and _SELFTESTS.get(self.rt.cluster_bin):
+            self._selftest_at = now  # passed at this process's start (`Loop.run`)
+        due = (self._selftest_at is None or not self._guard_ok
+               or now - self._selftest_at >= self.config.selftest_every_s)
+        if not due:
+            return None
+        self._selftest_at = now
+        try:
+            hook_selftest(self.rt.cluster_bin, self.rt.env)
+        except VerbError as exc:
+            self._guard_ok = False
+            _SELFTESTS.pop(self.rt.cluster_bin, None)
+            return {"failed": exc.fields.get("case"),
+                    "paused": self._guard_pause(conn, now, exc.fields)}
+        self._guard_ok = True
+        _SELFTESTS.setdefault(self.rt.cluster_bin, {"passed": now})
+        resumed = []
+        for o in _orders(conn, NON_TERMINAL_ORDER):
+            if capply.pause_reason(conn, o) == GUARD_UNAVAILABLE:
+                with db.write(conn):
+                    capply.resume_order(conn, order_row(conn, o["order_id"]),
+                                        "guard_available", now)
+                resumed.append(o["order_id"])
+        return {"passed": True, "resumed": resumed} if resumed else None
+
+    def _guard_pause(self, conn: sqlite3.Connection, now: float,
+                     failure: dict[str, Any]) -> list[str]:
+        """Every live order not already paused pauses (`guard_unavailable`), with an event"""
+        paused = []
+        for o in _orders(conn, NON_TERMINAL_ORDER):
+            with db.write(conn):
+                row = order_row(conn, o["order_id"])
+                if capply.is_paused(conn, row):
+                    continue
+                if capply.pause_order(conn, row, GUARD_UNAVAILABLE, now) is None:
+                    continue
+                events.append_for_order(conn, GUARD_UNAVAILABLE, o["order_id"], ts=now,
+                                        cluster_bin=self.rt.cluster_bin,
+                                        case=failure.get("case"), exit=failure.get("exit"),
+                                        stderr=failure.get("stderr"))
+            paused.append(o["order_id"])
+        return paused
+
     # -- starting
 
     def ensure_selftest(self) -> dict[str, Any]:
@@ -396,6 +437,8 @@ class Supervisor:
 
     def stage_starting(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         rows = _orders(conn, ("starting",))
+        if rows and not self._guard_ok:
+            return {}  # the periodic self-test failed: those orders are paused meanwhile
         if rows:
             self.ensure_selftest()  # a failure leaves every order `starting`
         return self._per_order(rows, lambda o: self._start(conn, o, now))
@@ -430,6 +473,8 @@ class Supervisor:
         if lead is None:
             try:
                 row = self.rt.spawn(conn, oid, "lead", prompt=handover.lead_prompt(o), now=now)
+            except sessions.FuseTripped:
+                return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
                 held = note_start_failure(conn, oid, exc.code, exc.detail, now)
                 if held is not None:
@@ -505,7 +550,8 @@ class Supervisor:
         out: dict[str, Any] = {}
         marks = ",".join("?" * len(handover.LIVE_SESSION))
         omarks = ",".join("?" * len(NON_TERMINAL_ORDER))
-        for s in conn.execute(f"SELECT s.session_id, s.order_id, o.state AS order_state FROM"
+        for s in conn.execute(f"SELECT s.session_id, s.order_id, s.claude_session_id,"
+                              f" o.state AS order_state FROM"
                               f" sessions s JOIN orders o ON o.order_id = s.order_id WHERE"
                               f" s.state IN ({marks}) AND o.state IN ({omarks})"
                               f" ORDER BY s.created_at",
@@ -513,6 +559,8 @@ class Supervisor:
             sid, oid = s["session_id"], s["order_id"]
             if limited(conn, oid, now) or self._over(oid):
                 continue
+            if s["order_state"] == "paused" and not s["claude_session_id"]:
+                continue  # a start never recorded is not started again while paused
             try:
                 with self._timed(oid):
                     d = sessions.reconcile_one(
@@ -1091,11 +1139,23 @@ def _config_from(interval: float, env: Mapping[str, str]) -> Config:
 
 def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
              env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Stop every live session (of one order, or all), without the loop: each row's recorded
-    process, or for a row with none yet, whatever the CLI runs under its name. Returns
-    `stopped` and `remaining` (with why)"""
-    if order_id is not None:
-        order_row(conn, order_id)  # unknown_order
+    """Stop every live session (of one order, or all), with or without the loop. First each
+    affected order (that one, or every live order) is paused with reason `client_stop`, in
+    one write: the loop then resumes and starts nothing of it, and only the client's `resume`
+    lifts it (an order paused for a reason the supervisor lifts by itself takes `client_stop`
+    instead). Then each row's recorded process is stopped, or for a row with none yet,
+    whatever the CLI runs under its name, and the row is marked stopped (`stopped_at`).
+    Returns `paused`, `stopped` and `remaining` (with why)"""
+    now = db.now()
+    paused: list[str] = []
+    targets = ([order_row(conn, order_id)] if order_id is not None  # unknown_order
+               else _orders(conn, NON_TERMINAL_ORDER))
+    for o in targets:
+        with db.write(conn):
+            row = order_row(conn, o["order_id"])
+            if row["state"] in NON_TERMINAL_ORDER and capply.pause_for_good(
+                    conn, row, CLIENT_STOP, now):
+                paused.append(row["order_id"])
     rows = live_sessions(conn, order_id=order_id)
     stopped: list[str] = []
     remaining: list[dict[str, Any]] = []
@@ -1110,6 +1170,9 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
                     if not sessions.stop_process(entry.short_id, env):
                         raise sessions.StopFailed(f"session {entry.short_id} would not stop",
                                                   session_id=sid)
+                with db.write(conn):
+                    conn.execute("UPDATE sessions SET stopped_at = ? WHERE session_id = ? AND"
+                                 " stopped_at IS NULL", (db.now(), sid))
             stopped.append(sid)
         except Exception as exc:  # noqa: BLE001 - reported per session, the rest still stop
             remaining.append({"session_id": sid, "order_id": row["order_id"],
@@ -1121,7 +1184,7 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
             stopped.remove(row["session_id"])
             remaining.append({"session_id": row["session_id"], "order_id": row["order_id"],
                               "error": "still running"})
-    return {"stopped": stopped, "remaining": remaining}
+    return {"paused": paused, "stopped": stopped, "remaining": remaining}
 
 
 def main(verb: str, argv: list[str]) -> int:

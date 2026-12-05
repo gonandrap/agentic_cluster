@@ -24,7 +24,10 @@ asker complete by `deliver_answer` (`cluster question show`, a digest line that 
 or the supervisor's resume with it); delivery un-parks the session (`parked -> working`) and
 its task (`asking -> asked_from`).
 
-**Withdrawal.** Automatic when the asker's session, task or order ends; by the asker's lead or
+**Withdrawal.** Automatic when the asker's session, task or order ends, except a lead's: a
+lost lead's questions stay open while its order is live, for its replacement to take over
+(`handover.transfer`), however long the replacement is delayed, and go when the order ends
+(`lead_lost` when the lead was given up, else `order_ended`); by the asker's lead or
 the client with `cluster withdraw <qid>`, which also un-parks the asker with a notice.
 """
 
@@ -383,11 +386,16 @@ def waiting_on_client(conn: sqlite3.Connection, now: float | None = None,
 def _asker_gone(conn: sqlite3.Connection, q: sqlite3.Row) -> str | None:
     if q["asker_session_id"] == GRAPH_ASKER:
         return None
-    o = conn.execute("SELECT state FROM orders WHERE order_id = ?", (q["order_id"],)).fetchone()
+    o = conn.execute("SELECT state, reason FROM orders WHERE order_id = ?",
+                     (q["order_id"],)).fetchone()
     if o is None or o["state"] in ("merged", "cancelled", "failed"):
-        return "order_ended"
+        return "lead_lost" if o is not None and o["reason"] == "lead_lost" else "order_ended"
     s = _session(conn, q["asker_session_id"])
     if not _live(s):
+        if s is not None and s["role"] == "lead" and s["task_id"] is None:
+            # a lost lead's questions wait for its replacement (a usage limit or a pause may
+            # delay it), which takes them over (`handover.transfer`)
+            return None
         return "asker_ended"
     assert s is not None
     if s["task_id"]:
