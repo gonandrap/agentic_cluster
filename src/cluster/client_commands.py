@@ -89,6 +89,11 @@ def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict
         return {}
     if verb == "pause" and projected in accepts:
         return {}  # `running` moves; the others are held in place
+    if verb == "pause" and order["state"] == "paused" and projected == "paused":
+        from .commands_apply import AUTO_RESUMED, pause_reason
+
+        if pause_reason(conn, order) in AUTO_RESUMED:
+            return {}  # becomes the client's own pause: no automatic resume lifts it
     if projected not in accepts or (to is not None and not CLUSTER.legal(projected, to)):
         raise VerbError("invalid_state", order_id=order_id, state=order["state"],
                         projected=projected, accepts=sorted(accepts))
@@ -139,8 +144,13 @@ def answer(conn: sqlite3.Connection, question_id: str, text: str, command_id: st
     ts = db.now() if now is None else now
 
     def apply() -> dict[str, Any]:
+        from .queue import ci_answer_note
+
         result = questions.apply_answer(conn, question_id, text, "client", ts)
-        return {**result, "command_id": command_id} if result.get("ok") else result
+        if not result.get("ok"):
+            return result
+        note = ci_answer_note(conn, question_id, text)
+        return {**result, "command_id": command_id, **({"note": note} if note else {})}
 
     order = conn.execute("SELECT order_id FROM questions WHERE question_id = ?",
                          (question_id,)).fetchone()

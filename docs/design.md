@@ -143,7 +143,8 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `ready_for_main` | `pr, url, head_sha` |
 | `merged` | `pr, merge_sha` |
 | `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
-| `ci_not_reported` | `pr, check, head_sha, question_id, task_id`: a required check has no run at all on the PR's head `ci_absent_minutes` (default 5) after the queue first saw it; once per PR and check, the lead told and the client asked (`wait` or `skip-check`) |
+| `ci_not_reported` | `pr, check, head_sha, question_id, task_id`: a required check has no run at all on the PR's head `ci_absent_minutes` (default 5) after the queue first saw it; once per PR, head and check, the lead told and the client asked (`wait` or `skip-check`) |
+| `ci_check_skipped` | `pr, head_sha, check, by`: the client's `skip-check` accepted for that check on that PR at that head |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `learning` | `session_id, text` |
@@ -318,6 +319,9 @@ as a respawn. A `running` order is paused with that reason; nothing of the order
 the reset time the CLI printed, else a backoff from 5 minutes doubling to an hour. The supervisor
 lifts a usage-limit pause itself; the others wait for the user's `resume`. In a state with no
 edge to `paused` the order is held in place instead (2.1 `pause`), as are guard-tamper pauses.
+`cluster pause` on an order already paused for `usage_limit` or `guard_unavailable` is accepted
+and makes it a `client_pause`: no automatic resume lifts it and nothing of it is woken; only
+`cluster resume` does.
 
 **Safety fuse** (a brake on runaway totals, not a limit on parallel agents): an order past
 `max_sessions_per_order` sessions ever started (default 60) or `max_hours` of wall time in
@@ -617,10 +621,18 @@ told once, never sent to repair; the queue moves on and retries it when its CI s
 **A check that never starts.** "Pending" and "absent" differ: a required check with no run and no
 status at all on the head `ci_absent_minutes` (default 5, `queue.set_ci_absent_minutes`) after the
 queue first saw that head is usually a workflow's path filter or trigger. The queue emits
-`ci_not_reported` (PR, check), tells the lead once, and asks the client once per PR and check:
-`wait` keeps waiting (up to `ci_timeout`), `skip-check` drops that check for the whole order (the
-PR's remaining checks, if any, decide; a PR paused on it is unpaused). Any other answer counts as
-`wait`.
+`ci_not_reported` (PR, head, check), tells the lead once, and asks the client once per PR, head
+and check: `wait` keeps waiting (up to `ci_timeout`); `skip-check` skips that one check on that
+one PR at that one head, and only while it has no run there: a run that appears counts (a
+failure blocks the PR), a new head or another PR is asked again. A skip is refused, the client
+asked again and the queue still waiting, when no other required check reported success on that
+head (the client can cancel the task or fix the workflow). The answer is trimmed and lower-cased
+and must equal `skip-check` or `wait`; anything else counts as `wait`, the reply naming the two.
+A skip emits `ci_check_skipped` and is listed in the body of the PR to the default branch. A
+head whose commit message carries a CI-skip marker (`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip
+actions]`, `[actions skip]`, `skip-checks: true`) is never asked about: it is red (`ci_red`, "push
+a commit without the marker"), and the guard refuses a `git commit` or `git push` carrying one
+(`ci_skip`).
 
 Per cluster, one PR at a time. The supervisor takes the **first ready** PR in `delivered` order:
 `in_queue`, every edge target `integrated`. Blocked PRs are skipped, not waited on.

@@ -117,6 +117,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import roleverbs
+from .ghcmd import CI_SKIP
 from .hook_shell import (
     OPAQUE,
     WRITE_REDIRECTS,
@@ -158,6 +159,8 @@ RULES: dict[str, str] = {
     "git_worktree": "only the supervisor makes worktrees",
     "git_remote": "git remote add / set-url / rename",
     "no_verify": "--no-verify skips the hooks",
+    "ci_skip": "a commit or push message with a CI-skip marker ([skip ci], skip-checks: true, "
+               "...): the required checks would never run; leave the marker out",
     "git_config_override": "a git config key outside the allowlist",
     "git_config_write": "sessions change no git configuration",
     "git_config_edit": "git config --edit",
@@ -1316,6 +1319,9 @@ class _Checker:
             refusal = self.text(w.text, here, depth, w.raw)
             if refusal:
                 return refusal
+        if sub in ("commit", "push", "merge", "tag") and any(
+                CI_SKIP.search(w.text) for w in args):
+            return Refusal("ci_skip", f"git {sub}")
         refusal = self.git_writes(sub, args, here)
         if refusal:
             return refusal

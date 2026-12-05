@@ -6,9 +6,11 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import homeguard
 import pytest
 from fakes.fake_claude import FakeClaude
 from fakes.fake_gh import FakeGh
+from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
 
 from cluster import db
 from cluster.cli import main
@@ -78,23 +80,24 @@ def cluster_home(tmp_path, monkeypatch) -> Path:
     return home
 
 
-#: The user's real home and cluster home, read once at import (before any test redirects HOME):
-#: only compared against, never opened
-REAL_HOME = Path(os.path.expanduser("~")).resolve()
-REAL_CLUSTER_HOME = REAL_HOME / ".cluster"
+homeguard.install()
 
 
 @pytest.fixture(autouse=True)
 def never_the_real_home(tmp_path, cluster_home, monkeypatch):
     """Every test runs with `HOME` and `$CLUSTER_HOME` inside its own tmp directory, so the code
     under test cannot resolve the user's `~/.cluster` (a real supervisor may be writing there
-    meanwhile: the guard checks where the tests point, never that directory's contents)"""
+    meanwhile: the guard checks where the tests point, never that directory's contents). Behind
+    it, `homeguard`'s audit hook fails the test if the process tried to write there anyway (a
+    hard-coded path)"""
     fake_home = tmp_path / "test-user-home"
     fake_home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(fake_home))
     _assert_isolated(tmp_path)
+    before = len(REAL_HOME_WRITES)
     yield
     _assert_isolated(tmp_path)
+    assert REAL_HOME_WRITES[before:] == [], "the code under test wrote the real cluster home"
 
 
 def _assert_isolated(tmp_path: Path) -> None:
