@@ -41,6 +41,9 @@ class Call:
     output: int
     cache_read: int
     cache_write: int
+    #: The cache write split by lifetime (`usage.cache_creation`); None when the entry has none
+    cache_write_5m: int | None = None
+    cache_write_1h: int | None = None
 
     @property
     def reads(self) -> int:
@@ -91,6 +94,23 @@ class Usage:
 
     def totals(self) -> dict[str, int]:
         return {**_totals(self.calls), "api_calls": self.api_calls}
+
+    def cache_split(self) -> dict[str, int | None]:
+        """The cache writes by lifetime, `cache_write_5m` and `cache_write_1h`; both None when a
+        call's entry does not split them (nothing is estimated)"""
+        calls = self.calls
+        if any(c.cache_write_5m is None or c.cache_write_1h is None for c in calls):
+            return {"cache_write_5m": None, "cache_write_1h": None}
+        return {"cache_write_5m": sum(c.cache_write_5m or 0 for c in calls),
+                "cache_write_1h": sum(c.cache_write_1h or 0 for c in calls)}
+
+    def resume_cache_writes(self, *, session_start: bool) -> list[int]:
+        """The cache-write tokens of the first call of each turn a new prompt started, but the
+        session's first turn (`session_start`: this read began at the transcript's start): a
+        cluster session gets a new prompt only by a resume, so this is what each cold resume
+        cost. Task notifications, the CLI's restarts and continued turns are not counted."""
+        return [t.calls[0].cache_write for i, t in enumerate(self.turns)
+                if t.started_by == "prompt" and t.calls and not (session_start and i == 0)]
 
     @property
     def start_context(self) -> int | None:
@@ -192,8 +212,10 @@ def usage(path: Path | str, from_offset: int = 0, *, last_message_id: str | None
         last = mid
         if not turns:
             turns.append(Turn("continued" if offset else "prompt"))
-        turns[-1].calls.append(Call(mid, str(model or ""), _int(u.get("input_tokens")),
-                                    _int(u.get("output_tokens")),
-                                    _int(u.get("cache_read_input_tokens")),
-                                    _int(u.get("cache_creation_input_tokens"))))
+        split = u.get("cache_creation")
+        turns[-1].calls.append(Call(
+            mid, str(model or ""), _int(u.get("input_tokens")), _int(u.get("output_tokens")),
+            _int(u.get("cache_read_input_tokens")), _int(u.get("cache_creation_input_tokens")),
+            _int(split.get("ephemeral_5m_input_tokens")) if isinstance(split, dict) else None,
+            _int(split.get("ephemeral_1h_input_tokens")) if isinstance(split, dict) else None))
     return Usage(offset, offset + end + 1, turns, last)

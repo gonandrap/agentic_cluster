@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import CONTRACT, boundary, client_commands, db, events, orders, status
+from . import CONTRACT, boundary, client_commands, db, events, orders, report, status
 from .errors import VerbError
 
 Handler = Callable[[sqlite3.Connection, argparse.Namespace], dict[str, Any]]
@@ -175,6 +175,15 @@ def _events() -> tuple[Parser, Handler]:
     return p, run
 
 
+def _report() -> tuple[Parser, Handler]:
+    p = _parser("report", "review-efficiency telemetry of one order: per PR and per round")
+    p.add_argument("--order", required=True)
+    return p, lambda conn, a: report.report(conn, a.order)
+
+
+#: Verbs with a human-readable form when `--json` is not given
+TEXT: dict[str, Callable[[dict[str, Any]], str]] = {"report": report.render}
+
 VERBS: dict[str, Callable[[], tuple[Parser, Handler]]] = {
     "push": lambda: (_push_parser(), _push),
     "release": _release,
@@ -186,6 +195,7 @@ VERBS: dict[str, Callable[[], tuple[Parser, Handler]]] = {
     "sync": _sync,
     "status": _status,
     "events": _events,
+    "report": _report,
 }
 
 
@@ -208,4 +218,4 @@ def run(verb: str, argv: list[str]) -> int:
         finally:
             conn.close()
 
-    return boundary.guarded(body, ns.json)
+    return boundary.guarded(body, ns.json, TEXT.get(verb))

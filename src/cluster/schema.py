@@ -208,6 +208,14 @@ V1: tuple[str, ...] = (
 
 MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1}
 
+#: Indexes added within a schema version: no table or column changes, so the version stays and
+#: a store opens with or without them, by code from before or after. Each is created on open
+#: when missing. `commands_order_verb`: an order's applied commands of one verb (its reviews).
+ADDITIVE_INDEXES: dict[str, str] = {
+    "commands_order_verb": "CREATE INDEX IF NOT EXISTS commands_order_verb"
+                           " ON commands (order_id, verb)",
+}
+
 
 class SchemaTooNew(RuntimeError):
     pass
@@ -226,6 +234,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     """Bring the store to SCHEMA_VERSION; safe to race, each step under BEGIN IMMEDIATE"""
     current = version(conn)
     if current == SCHEMA_VERSION:
+        _ensure_indexes(conn)
         return current
     if current > SCHEMA_VERSION:
         raise SchemaTooNew(f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})")
@@ -241,4 +250,21 @@ def migrate(conn: sqlite3.Connection) -> int:
         conn.rollback()
         raise
     conn.commit()
+    _ensure_indexes(conn)
     return SCHEMA_VERSION
+
+
+def _ensure_indexes(conn: sqlite3.Connection) -> None:
+    """Create the missing `ADDITIVE_INDEXES` (a read when none is missing)"""
+    have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    missing = [sql for name, sql in ADDITIVE_INDEXES.items() if name not in have]
+    if not missing:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for sql in missing:
+            conn.execute(sql)
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()

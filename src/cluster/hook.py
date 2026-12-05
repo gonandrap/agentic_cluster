@@ -18,7 +18,8 @@ flags the settings file's `env` supplies it. Never by anything a tool call's com
   A bundle's own steps (`pre_steps`) run first and may rewrite the input; the guard checks the
   input they leave, and only that input goes out as `updatedInput`, so no step runs after the
   check. The v0 manifest has no hooks key (3.6 refuses `hooks`), so the CLI passes none.
-- **PostToolUse** records hook activity (`last_hook_at`, stall detection), moves a `spawning` or
+- **PostToolUse** records hook activity (`last_hook_at`, stall detection) and the transcript's
+  path when first seen (as Stop does), moves a `spawning` or
   `idle` session to `working`, records touched paths (a write tool's file; after Bash, the
   worktree's changed names from one bounded `git status`), flags a cluster clone whose
   `core.hooksPath` no longer names the pinned hooks (`guard_refused`, rule
@@ -107,10 +108,11 @@ def main(verb: str, argv: list[str]) -> int:
     return run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
 
 
-def _check_agent(conn: Any, session_id: str, agent_type: str | None) -> Any:
+def _check_agent(conn: Any, session_id: str, agent_type: str | None, *,
+                 home: Path | None = None) -> Any:
     from . import sessions  # imported only off the allow path
 
-    return sessions.check_agent(conn, session_id, agent_type)
+    return sessions.check_agent(conn, session_id, agent_type, home=home)
 
 
 def _event_of(argv: Sequence[str], raw: str) -> str | None:
@@ -162,7 +164,8 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
             # the session's first hook from its main thread: does it run as its role?
             conn = _connect(first.cluster_home, HOOK_BUSY_MS)
             try:
-                check_agent(conn, first.session, payload.get("agent_type"))
+                check_agent(conn, first.session, payload.get("agent_type"),
+                            home=Path(first.cluster_home))
             finally:
                 conn.close()
     except guards.IdentityError as e:
@@ -381,6 +384,12 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
             first = row["last_hook_at"] is None
             conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?",
                          (now, ctx.session))
+            given = payload.get("transcript_path")
+            if isinstance(given, str) and given.startswith("/") and not row["transcript_path"]:
+                # a session stopped before its first turn ends (a reviewer after its verdict)
+                # still has its usage counted when it is stopped
+                conn.execute("UPDATE sessions SET transcript_path = ? WHERE session_id = ?"
+                             " AND transcript_path IS NULL", (given, ctx.session))
             if row["state"] in ("spawning", "idle"):
                 machines.move_session(conn, ctx.session, row["state"], "working", now=now)
             if row["task_id"] and paths:

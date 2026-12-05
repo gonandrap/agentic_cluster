@@ -26,7 +26,8 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `answers`: a parked worker's answer by resume, then delivered (`claude --resume`).
 - `mail`: an idle session's mail by resume; an idle lead's unread items (`claude --resume`).
 - `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`).
-- `turns`: at each turn end, `record_usage` and `refresh_from_worktree` (`git diff`).
+- `turns`: at each turn end, `record_usage` and `refresh_from_worktree` (`git diff`); a
+  session that ended or was lost is counted once more (`record_usage`), turn end or not.
 - `stalled`: what reconcile flagged stalled or blocked gets one nudge, later a
   second event for the client.
 - `graph`: `graph.tick`.
@@ -111,7 +112,7 @@ from .adapter import (
     note_start_failure,
     resolve_cluster_bin,
 )
-from .errors import VerbError
+from .errors import Busy, VerbError
 from .lead_verbs import task_overrides
 from .orders import order_row
 
@@ -244,7 +245,8 @@ class Supervisor:
             rt.cluster_bin, path=(rt.env or os.environ).get("PATH")))
         self.pidless_since: dict[str, float] = {}
         self.blocked_since: dict[str, float] = {}
-        self.turns: dict[str, float] = {}
+        #: session id -> (last turn end, ended): what `stage_turns` last counted
+        self.turns: dict[str, tuple[float | None, bool]] = {}
         self.threads: dict[str, threading.Thread] = {}
         self.queue_results: dict[str, Any] = {}
         self.ticks = 0
@@ -841,19 +843,27 @@ class Supervisor:
     def stage_turns(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for s in conn.execute("SELECT s.*, o.cluster_id, o.default_branch FROM sessions s JOIN"
-                              " orders o ON o.order_id = s.order_id WHERE s.last_turn_at IS NOT"
-                              " NULL AND o.state NOT IN ('merged', 'cancelled')").fetchall():
+                              " orders o ON o.order_id = s.order_id WHERE (s.last_turn_at IS NOT"
+                              " NULL OR s.state IN ('ended', 'lost')) AND o.state NOT IN"
+                              " ('merged', 'cancelled')").fetchall():
             sid = s["session_id"]
-            if self.turns.get(sid) == s["last_turn_at"]:
+            mark = (s["last_turn_at"], s["state"] in ("ended", "lost"))
+            seen = self.turns.get(sid)
+            if seen == mark:
                 continue
-            self.turns[sid] = s["last_turn_at"]
+            turn_ended = s["last_turn_at"] is not None and (seen is None
+                                                            or seen[0] != s["last_turn_at"])
             done: dict[str, Any] = {}
             try:
                 u = sessions.record_usage(conn, sid, home=self.rt.home)
                 done["usage"] = u is not None
+            except Busy:  # the mark stays unset: the next tick counts it again
+                out[sid] = {"usage_busy": True}
+                continue
             except (OSError, ValueError) as exc:
                 done["usage_error"] = str(exc)[:200]
-            if s["task_id"] and s["role"] in ("worker", "integrator"):
+            self.turns[sid] = mark  # set only once the count ran
+            if turn_ended and s["task_id"] and s["role"] in ("worker", "integrator"):
                 wt = layout.task_worktree(s["cluster_id"], s["task_id"], self.rt.home)
                 if wt.is_dir():
                     base = f"origin/{layout.cluster_branch(s['cluster_id'], s['default_branch'])}"
@@ -1021,12 +1031,12 @@ class Supervisor:
                     purge = qs.get(conn, capply.purge_key(oid))
                     if purge is None:
                         if live_sessions(conn, order_id=oid):
-                            out[oid] = {"stopped": sessions.stop_sessions(conn, oid,
-                                                                          env=self.rt.env)}
+                            out[oid] = {"stopped": sessions.stop_sessions(
+                                conn, oid, env=self.rt.env, home=self.rt.home)}
                         continue
                 r = cleanup.cleanup(conn, oid, purge=o["state"] == "failed",
                                     stop_sessions=sessions.stop_sessions_for(
-                                        conn, env=self.rt.env),
+                                        conn, env=self.rt.env, home=self.rt.home),
                                     config=self.rt.claude_config, home=self.rt.home)
                 for k in ("purge", "limit", "handover", "setup", "lead_start"):
                     if k == "purge" or qs.get(conn, _key(oid, k)) is not None:

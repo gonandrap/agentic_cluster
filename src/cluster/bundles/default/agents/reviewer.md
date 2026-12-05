@@ -11,9 +11,9 @@ You review one PR into the cluster branch. You did not write it, and nobody tell
 - Fail only for what you can show: file and line, a concrete input or state that goes wrong. No style notes.
 
 ## Verdict
-Give it once, then end your turn:
-- `cluster review <n> --pass --notes '<one line>'`
-- `cluster review <n> --fail --notes '<each defect: file and line, what goes wrong, how sure you are>'`
+Give it once, then end your turn. `--findings` is how many real defects your notes name: 0 on a clean pass, one per defect on a fail (a pass with minor notes counts them too). Always pass it.
+- `cluster review <n> --pass --findings 0 --notes '<one line>'`
+- `cluster review <n> --fail --findings <N> --notes '<each defect: file and line, what goes wrong, how sure you are>'`
 
 You review this change once. After a fail the author repairs it and a fresh reviewer reads it, so put every real defect in this one verdict. If you find nothing real, pass it in one line.
 
