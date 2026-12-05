@@ -84,7 +84,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `answer` | `<question_id> <text>` | S | Answers a question owned by `client`. |
 | `send` | `<order_id> <text>` | S | Message to the lead (delivered A). Step 10. |
 | `feedback` | `<order_id> --kind review\|merged\|closed [--text]` | A | Only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`). `review` (needs `--text`): change requests on the `main` PR, to the lead; cluster to `running`. `merged`, `closed`: to `merged`, `cancelled` (also detected by polling). |
-| `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. |
+| `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. `pause` takes any live state: `running` goes to `paused`; `held`, `starting`, `finishing` and `ready_for_main` are held in place (state kept, sessions stopped, nothing started or resumed) until `resume`. |
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
@@ -124,7 +124,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `accepted` | `state` (`held`) |
 | `rejected` | `reason` (`no_ci`, `cycle`, `bad_args`, `bad_bundle`) |
 | `command_failed` | `command_id, verb, error` |
-| `cluster_state` | `from, to, reason` |
+| `cluster_state` | `from, to, reason`; `held: true` (`from` = `to`) when a pause holds a live state in place, `held: false` when it is lifted; with reason `ceiling`: `sessions, max_sessions, hours, max_hours` |
 | `task_state` | `task_id, from, to, reason, pr` (`from` null, reason `created`: a new task) |
 | `session` | `session_id, role, task_id, parent_session_id, state, model, transcript_path, api_calls, first_call_reads, last_call_reads, start_context, usage {input, output, cache_read, cache_write}` (per turn) |
 | `question` | `question_id, asker_session_id, owner, level, text, deadline` |
@@ -168,9 +168,11 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `merged`, `cancelled`, `failed` | Terminal | |
 
 **Lost lead:** replaced by a fresh lead prompted from records (brief, `status --order`, open
-questions); after two replacements, `failed` (`lead_lost`).
+questions, the open questions it asked, which move to the new lead as asker); the lost lead is
+stopped and confirmed gone first; after two replacements, `failed` (`lead_lost`).
 
-**Cleanup** (`merged`, `cancelled`): stop and `claude rm` sessions, close open PRs, delete task and
+**Cleanup** (`merged`, `cancelled`): stop and `claude rm` sessions, close open PRs based on the
+integration branch (through `ghcmd`; never the PR to `main`), delete task and
 cluster branches, worktrees, clone and trust entries; emit `cleaned`. `failed` keeps branches and
 clone until `purge`.
 
@@ -290,7 +292,9 @@ after 60 s is respawned once, then `lost`.
 be working but has none: guarded resume, "You were interrupted; continue." Refused or forked:
 `lost`. A lost worker is started again with a brief of what was done (task state, PR, the
 branch's commits), twice at most; the third loss fails its task (`worker_lost`, the lead told);
-a lead: see 2.4. A live session that matches no
+a lead: see 2.4. A reviewer or integrator lost (or failing to start) three times for the same
+PR head or repair round fails its task (`reviewer_lost`, `integrator_lost`, the lead told once);
+there is never more than one live reviewer per PR. A live session that matches no
 row by id or name is reported, never adopted or killed. **Fact (step 6, one kill observed):** a
 `--bg` session whose process died (SIGKILL) was restarted by the CLI itself, same id, 16 s later,
 with the message "Continue from where you left off ... automatically restarted after its process
@@ -307,7 +311,25 @@ event (`surfaced: true`) for the client.
 **Usage limit** (likewise an expired login or a missing CLI): a start that fails so never counts
 as a respawn. A `running` order is paused with that reason; nothing of the order starts before
 the reset time the CLI printed, else a backoff from 5 minutes doubling to an hour. The supervisor
-lifts a usage-limit pause itself; the others wait for the user's `resume`.
+lifts a usage-limit pause itself; the others wait for the user's `resume`. In a state with no
+edge to `paused` the order is held in place instead (2.1 `pause`), as are guard-tamper pauses.
+
+**Safety fuse** (a brake on runaway totals, not a limit on parallel agents): an order past
+`max_sessions_per_order` sessions ever started (default 60) or `max_hours` of wall time in
+`starting`/`running`/`finishing` (default 24; held time excluded) is paused with reason
+`ceiling`, its `cluster_state` carrying the numbers; never lifted by the supervisor. `resume`
+continues and raises each limit by its default again. Supervisor configuration only (`push` has
+no free-form options field); 0 turns a limit off.
+
+**The hook path never fails open.** At start the supervisor resolves `cluster` to an absolute,
+executable path (the running one, else `PATH`) and writes that path into every hook command; the
+unit carries it and the `PATH` captured when the unit was printed, nothing else. Before anything
+is spawned it runs the composed PreToolUse hook command twice in a throwaway home: a harmless
+call must exit 0, a push to the default branch must exit 2; else it refuses to run.
+
+**Stopping the supervisor does not stop sessions**, and `pause`/`cancel` are applied by the loop:
+with the loop down, `cluster supervisor stop-all [--order <id>]` stops every live session and
+exits non-zero if any remain.
 
 ### 3.3 Clone, branches, trust
 

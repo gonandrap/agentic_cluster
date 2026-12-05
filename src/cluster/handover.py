@@ -143,11 +143,17 @@ def handover_prompt(conn: sqlite3.Connection, order: sqlite3.Row, old_lead: str 
         " asker_session_id = ? AND (state IN ('open', 'claimed') OR (state = 'answered' AND"
         " answer_delivered_at IS NULL)) ORDER BY created_at", (oid, old_lead)
     ).fetchall() if old_lead else []
-    if mine:
-        lines.append("Questions your predecessor asked:")
+    waiting = [q for q in mine if q["state"] in ("open", "claimed")]
+    answered = [q for q in mine if q["state"] == "answered"]
+    if waiting:
+        lines.append("Questions your predecessor asked, still open: now asked by you, their "
+                     "answers come to you (`cluster wait`):")
         lines += [f"- {q['question_id']} [{q['state']}]: {_clip(q['text'])}"
-                  + (f" -> answer: {_clip(q['answer'])}" if q["answer"] else "")
-                  for q in mine[:MAX_LINES]]
+                  for q in waiting[:MAX_LINES]]
+    if answered:
+        lines.append("Questions your predecessor asked, answered after it was lost:")
+        lines += [f"- {q['question_id']}: {_clip(q['text'])} -> answer: {_clip(q['answer'])}"
+                  for q in answered[:MAX_LINES]]
     unread = conn.execute(
         "SELECT id, sender, body FROM messages WHERE order_id = ? AND delivered_at IS NULL"
         " AND (to_session_id IS NULL OR to_session_id = ?) ORDER BY id",
@@ -167,11 +173,18 @@ def handover_prompt(conn: sqlite3.Connection, order: sqlite3.Row, old_lead: str 
 
 def transfer(conn: sqlite3.Connection, order_id: str, old_lead: str, new_lead: str,
              now: float) -> dict[str, Any]:
-    """Inside the caller's write: the old lead's open questions, its workers' parent link and
-    its undelivered mail go to the new lead; answers to the old lead's own questions are marked
-    delivered (the handover prompt carried them)"""
+    """Inside the caller's write: the old lead's open questions (as owner, and the ones it
+    asked, as asker: never withdrawn), its workers' parent link and its undelivered mail go to
+    the new lead; answers to the old lead's own questions are marked delivered (the handover
+    prompt carried them)"""
     db.require_write(conn)
     moved = questions.reassign_owner(conn, old_lead, new_lead, now)
+    asked = [r["question_id"] for r in conn.execute(
+        "SELECT question_id FROM questions WHERE order_id = ? AND asker_session_id = ? AND"
+        " state IN ('open', 'claimed') ORDER BY created_at", (order_id, old_lead)).fetchall()]
+    conn.execute("UPDATE questions SET asker_session_id = ? WHERE order_id = ? AND"
+                 " asker_session_id = ? AND state IN ('open', 'claimed')",
+                 (new_lead, order_id, old_lead))
     marks = ",".join("?" * len(LIVE_SESSION))
     parents = conn.execute(f"UPDATE sessions SET parent_session_id = ? WHERE order_id = ? AND"
                            f" parent_session_id = ? AND state IN ({marks})",
@@ -184,4 +197,5 @@ def transfer(conn: sqlite3.Connection, order_id: str, old_lead: str, new_lead: s
         " AND answer_delivered_at IS NULL", (old_lead,)).fetchall()]
     for qid in answered:
         questions.deliver_answer(conn, qid, now)
-    return {"questions": moved, "parents": parents, "messages": mail, "answers": answered}
+    return {"questions": moved, "asked": asked, "parents": parents, "messages": mail,
+            "answers": answered}

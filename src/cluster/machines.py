@@ -160,12 +160,14 @@ def _cas(conn: sqlite3.Connection, m: Machine, key: Key, frm: str, to: str,
 
 def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
                reason: str | None = None, guards: Sequence[Guard] = (),
-               sets: Mapping[str, Any] | None = None, now: float | None = None) -> sqlite3.Row:
-    """The cluster machine's transition; emits `cluster_state`"""
+               sets: Mapping[str, Any] | None = None, fields: Mapping[str, Any] | None = None,
+               now: float | None = None) -> sqlite3.Row:
+    """The cluster machine's transition; emits `cluster_state` (plus the caller's `fields`)"""
     ts = db.now() if now is None else now
     row = _cas(conn, CLUSTER, order_id, frm, to, guards, {"reason": reason, **(sets or {})}, ts)
     events.append(conn, "cluster_state", project=row["project"], order_id=order_id,
-                  cluster_id=row["cluster_id"], ts=ts, **{"from": frm, "to": to, "reason": reason})
+                  cluster_id=row["cluster_id"], ts=ts,
+                  **{**(fields or {}), "from": frm, "to": to, "reason": reason})
     return row
 
 

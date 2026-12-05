@@ -42,7 +42,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "review": "pass or fail a PR",
     },
     "Host (3.2, 3.5, 3.6, 4, 5)": {
-        "supervisor": "run | tick | unit",
+        "supervisor": "run | tick | unit | stop-all",
         "harness": "add | init",
         "hook": "the sessions' hook entry point",
         "client": "the thin client: run | push",

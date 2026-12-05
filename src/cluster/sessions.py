@@ -69,6 +69,8 @@ from .orders import order_row
 
 #: Seconds a session without a process that we did not stop gets to come back by itself
 #: (step 6: the CLI restarted a killed session about 16 s later)
+#: A model name a task may ask for: letters, digits and `.-_[]`
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,99}")
 RESTART_WINDOW_S = 60.0
 #: Seconds a `spawning` row may have no roster entry before it is respawned (design 3.2)
 SPAWN_TIMEOUT_S = 60.0
@@ -414,7 +416,8 @@ def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     ctx = harness.SessionContext(
         role=row["role"], session_id=row["session_id"], cluster_home=str(layout.home_dir(home)),
         home=str(Path.home()), branch=branch, settings_path=row["settings_path"],
-        cluster_bin=cluster_bin, model=order["model"], effort=order["effort"])
+        cluster_bin=cluster_bin, model=row["model"] or order["model"],
+        effort=row["effort"] or order["effort"])
     return harness.compose(bundle, row["role"], ctx)
 
 
@@ -456,8 +459,11 @@ def spawn(conn: sqlite3.Connection, order_id: str, role: str, task_id: str | Non
           prompt: str | None = None, parent_session_id: str | None = None,
           cluster_bin: str = "cluster", env: Mapping[str, str] | None = None,
           config: Path | None = None, home: Path | None = None,
-          now: float | None = None) -> sqlite3.Row:
+          now: float | None = None, model: str | None = None,
+          effort: str | None = None) -> sqlite3.Row:
     """Start the order's `role` session (for `task_id`; none for the lead) and return its row.
+    `model`/`effort` (a task's `task new --model/--effort`) win over the order's and the
+    role's; the effort must be one the harness knows, the model a plain model name.
 
     Idempotent: while the order has a non-terminal session for this role and task, that one is
     returned; only the caller that claims an unrecorded row runs the CLI, so nothing is started
@@ -468,10 +474,15 @@ def spawn(conn: sqlite3.Connection, order_id: str, role: str, task_id: str | Non
         raise VerbError("bad_args", detail=f"unknown role {role!r}")
     if (role == "lead") != (task_id is None):
         raise VerbError("bad_args", detail="the lead has no task; every other role has one")
+    if effort is not None and effort not in harness.EFFORTS:
+        raise VerbError("bad_args", detail=f"effort must be one of {', '.join(harness.EFFORTS)}")
+    if model is not None and not MODEL_NAME.fullmatch(model):
+        raise VerbError("bad_args", detail=f"bad model name {model!r}")
     order = order_row(conn, order_id)
     if order["state"] in machines.CLUSTER.terminal:
         raise StateChanged(order["state"])
-    row = _find_or_insert(conn, order, role, task_id, prompt, parent_session_id, home, now)
+    row = _find_or_insert(conn, order, role, task_id, prompt, parent_session_id, home, now,
+                          model=model, effort=effort)
     if row["claude_session_id"] or not _claim(conn, row["session_id"], now):
         return session_row(conn, row["session_id"])
     return _start(conn, row, order, cluster_bin=cluster_bin, env=env, config=config, home=home)
@@ -479,7 +490,8 @@ def spawn(conn: sqlite3.Connection, order_id: str, role: str, task_id: str | Non
 
 def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     task_id: str | None, prompt: str | None, parent: str | None,
-                    home: Path | None, now: float | None) -> sqlite3.Row:
+                    home: Path | None, now: float | None, *, model: str | None = None,
+                    effort: str | None = None) -> sqlite3.Row:
     """The live session for (order, role, task), or a new `spawning` row committed with its
     name, settings path and prompt file before anything starts (design 3.2)"""
     cid = order["cluster_id"]
@@ -513,7 +525,8 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
-                     order["model"] or spec["model"], order["effort"] or spec["effort"], ts))
+                     model or order["model"] or spec["model"],
+                     effort or order["effort"] or spec["effort"], ts))
             except sqlite3.IntegrityError:
                 continue
             row = session_row(conn, sid)

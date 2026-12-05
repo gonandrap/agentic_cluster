@@ -68,9 +68,10 @@ def test_cleanup_removes_everything_the_cluster_made_and_nothing_else(conn, busy
                           stop_sessions=lambda oid: stopped.append(oid) or ["s-00000001"])
     removed = out["removed"]
     assert stopped == ["o-1"] and removed["sessions"] == ["s-00000001"]
-    assert removed["prs"] == [1, 2, 4]
+    # only PRs based on the integration branch; the PR to the default branch (4) is the user's
+    assert removed["prs"] == [1, 2]
     assert {p["number"]: p["state"] for p in fake_gh.prs("acme/app")} == {
-        1: "CLOSED", 2: "CLOSED", 3: "OPEN", 4: "CLOSED"}
+        1: "CLOSED", 2: "CLOSED", 3: "OPEN", 4: "OPEN"}
     assert sorted(removed["branches"]) == sorted([
         f"origin:cluster/{CID}", f"origin:work/{CID}/t-00000001",
         f"origin:work/{CID}/t-00000002", f"work/{CID}/t-00000001", f"work/{CID}/t-00000002"])
@@ -141,7 +142,8 @@ def test_a_crash_mid_cleanup_is_finished_by_a_rerun(conn, busy, fake_gh, monkeyp
     assert not list(layout.clusters_dir().glob(".trash-*"))
     assert sha(bare, f"refs/heads/cluster/{CID}") is None
     assert {p["number"]: p["state"] for p in fake_gh.prs("acme/app")}[3] == "OPEN"
-    assert all(p["state"] == "CLOSED" for p in fake_gh.prs("acme/app") if p["number"] != 3)
+    assert all(p["state"] == "CLOSED" for p in fake_gh.prs("acme/app")
+               if p["number"] not in (3, 4))
     assert conn.execute("SELECT count(*) FROM trust WHERE order_id = 'o-1'").fetchone()[0] == 0
     assert len(_cleaned(conn)) == 1
 

@@ -508,7 +508,7 @@ def test_run_once_ticks_and_prints_the_result(conn, cli, fake_claude):
 def test_the_unit_names_this_home(capsys, cluster_home):
     assert main(["supervisor", "unit"]) == 0
     text = capsys.readouterr().out
-    assert f"Environment=CLUSTER_HOME={cluster_home}" in text
+    assert f'Environment="CLUSTER_HOME={cluster_home}"' in text
     assert "supervisor run" in text and "[Install]" in text
 
 
@@ -574,14 +574,15 @@ def test_a_slow_test_command_does_not_starve_another_order(conn, cli, fake_claud
     w.sup.join(30)
 
 
-def test_the_runtime_passes_overrides_only_when_spawn_takes_them(monkeypatch):
+def test_the_runtime_passes_a_tasks_model_and_effort_to_spawn(monkeypatch):
     seen = {}
 
     def spawn(conn, order_id, role, task_id=None, *, prompt=None, parent_session_id=None,
-              cluster_bin="cluster", env=None, config=None, home=None, now=None):
-        seen.update(prompt=prompt)
+              cluster_bin="cluster", env=None, config=None, home=None, now=None, model=None,
+              effort=None):
+        seen.update(prompt=prompt, model=model, effort=effort)
         return {"session_id": "s"}
 
     monkeypatch.setattr(sessions, "spawn", spawn)
     Runtime().spawn(None, "o", "worker", "t", prompt="p", overrides={"model": "m"})  # type: ignore[arg-type]
-    assert seen == {"prompt": "p"}
+    assert seen == {"prompt": "p", "model": "m", "effort": None}
