@@ -67,7 +67,12 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def cluster_home(tmp_path, monkeypatch) -> Path:
-    """Every test gets its own `$CLUSTER_HOME`; nothing touches `~/.cluster`"""
+    """Every test gets its own `$CLUSTER_HOME`; nothing touches `~/.cluster`. Every other
+    `CLUSTER_*` variable is removed: a suite run inside a cluster session (its settings put
+    `CLUSTER_SESSION`, `CLUSTER_ROLE` and `CLUSTER_BRANCH` in every Bash call) must not make
+    the verbs under test act as that session"""
+    for var in [v for v in os.environ if v.startswith("CLUSTER_")]:
+        monkeypatch.delenv(var)
     home = tmp_path / "cluster-home"
     monkeypatch.setenv("CLUSTER_HOME", str(home))
     return home
