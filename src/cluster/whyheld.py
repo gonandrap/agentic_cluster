@@ -7,14 +7,19 @@
   `{reason, since, held_in_place, lifted_by, until, detail}`. `lifted_by` is `cluster` when the
   supervisor lifts it by itself (`usage_limit` at its reset time `until`; `guard_unavailable`
   when the hook self-test passes again), else `resume`: only `cluster resume <order>` lifts it.
+  An ended order has none, whatever hold key it left behind.
 - `held_why(...)`: why each `held` order of a project still waits, oldest first, as the
   client loop decides it (design 4): `max_ready` (that many PRs to the default branch await the
   owner's merge), `cap` (the project's live count is at the client's cap, counting the held
-  orders ahead of it), else `release_pending` (the loop releases it at its next tick). The cap
-  and `max_ready` are read from `client.toml` (the cluster itself never releases). An unmet
-  `depends_on` is listed too; it does not hold the release, it holds the order's PR to main.
-- `client_loop()`: the thin client's last tick (`client/state.json` `last_tick`) and whether
-  that is older than `thin_client.state.loop_down_after(tick_seconds)`.
+  orders ahead of it), else `release_pending` (the loop releases it at its next tick; with no
+  loop ever run on this home, `cluster release` does). The cap and `max_ready` are those the
+  running loop published in `client/state.json` (`config_source: client_loop`), else
+  `client.toml`'s, else the defaults (`config_note` says why; the cluster itself never
+  releases). An unmet `depends_on` is listed too; it does not hold the release, it holds the
+  order's PR to main.
+- `client_loop()`: the thin client's last tick (`client/state.json` `last_tick`): `loop` is
+  `running`, `down` (older than `thin_client.state.loop_down_after(tick_seconds)`) or
+  `never_run` (no tick ever recorded: a neutral fact, no warning); and `config`.
 
 Reads only; never settings, env, prompts or transcript text.
 """
@@ -36,7 +41,10 @@ def pause(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any] | None
     """The order's pause and who lifts it, or None when it is not paused"""
     from .adapter import limit
     from .commands_apply import hold
+    from .machines import CLUSTER
 
+    if order["state"] in CLUSTER.terminal:
+        return None  # an ended order: a hold key it left behind holds nothing
     oid = order["order_id"]
     h = hold(conn, oid)
     if order["state"] == "paused":
@@ -61,36 +69,61 @@ def pause(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any] | None
             "detail": f"{where} ({reason}); {detail}"}
 
 
-def _client_config() -> tuple[int, int, float]:
-    """(cap, max_ready, tick_seconds) from `client.toml`; the defaults if it does not parse"""
+def _client_state() -> dict[str, Any]:
+    """The thin client's `client/state.json`, read-only; {} when absent or unreadable"""
+    try:
+        raw = json.loads((home.cluster_home() / "client" / "state.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def client_config(state: dict[str, Any]) -> dict[str, Any]:
+    """The cap and `max_ready` releases follow: those the running loop published (its
+    effective settings, `source: client_loop`), else `client.toml` (`source: client.toml`, and
+    a `note` that a loop started earlier may run with others), else the defaults (`source:
+    defaults`, the file does not parse)"""
     from .thin_client import config as cfg_mod
 
+    pub = state.get("config")
+    if (isinstance(pub, dict) and isinstance(pub.get("cap"), int)
+            and isinstance(pub.get("max_ready"), int) and _number(pub.get("tick_seconds"))):
+        return {"cap": pub["cap"], "max_ready": pub["max_ready"],
+                "tick_seconds": float(pub["tick_seconds"]), "loaded_at": pub.get("loaded_at"),
+                "source": "client_loop"}
     try:
         cfg = cfg_mod.load()
-    except cfg_mod.ConfigError:
+        source, note = "client.toml", ("no client loop has published its settings; read from"
+                                       " client.toml, which a running loop may not have loaded")
+    except cfg_mod.ConfigError as exc:
         cfg = cfg_mod.Config()
-    return cfg.cap, cfg.max_ready, cfg.tick_seconds
+        source, note = "defaults", f"client.toml does not parse ({exc}); defaults assumed"
+    return {"cap": cfg.cap, "max_ready": cfg.max_ready, "tick_seconds": cfg.tick_seconds,
+            "loaded_at": None, "source": source, "note": note}
 
 
 def client_loop(now: float | None = None) -> dict[str, Any]:
-    """The thin client loop's last tick, read from its own state file (never written here)"""
+    """The thin client loop's last tick (`thin_client.state.loop_view`) and, under `config`,
+    the settings its releases follow (`client_config`). Never written here"""
     from .thin_client.state import loop_view
 
-    last = None
-    try:
-        raw = json.loads((home.cluster_home() / "client" / "state.json").read_text("utf-8"))
-        value = raw.get("last_tick") if isinstance(raw, dict) else None
-        if isinstance(value, int | float) and not isinstance(value, bool):
-            last = float(value)
-    except (OSError, ValueError):
-        pass
-    return loop_view(last, _client_config()[2], now)
+    state = _client_state()
+    config = client_config(state)
+    raw = state.get("last_tick")
+    last = float(raw) if isinstance(raw, int | float) and not isinstance(raw, bool) else None
+    view = loop_view(last, config["tick_seconds"], now)
+    return {**view, "config": config}
 
 
 def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready: int,
              unmet: dict[str, list[str]], loop: dict[str, Any] | None = None
              ) -> dict[str, dict[str, Any]]:
     """Why each held order (oldest first, as the client releases them) still waits"""
+    config = (loop or {}).get("config") or {}
     out: dict[str, dict[str, Any]] = {}
     for i, o in enumerate(held):
         oid = o["order_id"]
@@ -105,22 +138,28 @@ def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready
                       + (f", {i} held ahead of it" if i else ""))
         else:
             reason = "release_pending"
-            detail = "under the cap: the client loop releases it at its next tick"
-            if loop is not None and loop.get("down"):
-                detail += f"; but {loop['detail']}"
+            if loop is not None and loop.get("loop") == "never_run":
+                detail = (f"under the cap; no client loop has run on this home: release with"
+                          f" `cluster release {oid}`")
+            else:
+                detail = "under the cap: the client loop releases it at its next tick"
+                if loop is not None and loop.get("down"):
+                    detail += f"; but {loop['detail']}"
         deps = unmet.get(oid) or []
         if deps:
             detail += (f"; depends_on not merged yet: {', '.join(deps)} (its PR to main waits"
                        " for them)")
         out[oid] = {"reason": reason, "since": o["created_at"], "position": i + 1,
                     "live_count": live, "cap": cap, "ready_for_main": ready,
-                    "max_ready": max_ready, "depends_on_unmet": deps, "detail": detail}
+                    "max_ready": max_ready, "depends_on_unmet": deps, "detail": detail,
+                    "config_source": config.get("source"),
+                    **({"config_note": config["note"]} if config.get("note") else {})}
     return out
 
 
 def project_held(conn: sqlite3.Connection, project: str,
                  loop: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """`held_why` for one project from the store and `client.toml`"""
+    """`held_why` for one project from the store and the settings `client_loop` found"""
     from .status import LIVE
 
     marks = ", ".join("?" for _ in LIVE)
@@ -139,5 +178,8 @@ def project_held(conn: sqlite3.Connection, project: str,
                 f"SELECT order_id FROM orders WHERE order_id IN ({marks}) AND state = 'merged'",
                 deps)}
             unmet[o["order_id"]] = [d for d in deps if d not in merged]
-    cap, max_ready, _ = _client_config()
-    return held_why(held, int(live), int(ready), cap, max_ready, unmet, loop)
+    if loop is None:
+        loop = client_loop()
+    config = loop["config"]
+    return held_why(held, int(live), int(ready), config["cap"], config["max_ready"], unmet,
+                    loop)

@@ -107,6 +107,8 @@ class Client:
         self.clock, self._log = clock, log
         self.learn_runner = learn_runner
         self.backoff = Backoff(cfg.backoff_max_seconds, rng)
+        #: When this client took `cfg` (it is loaded once, as the loop starts)
+        self.started_at = clock()
 
     def log(self, message: str) -> None:
         print(f"cluster client: {message}", file=self._log or sys.stderr, flush=True)
@@ -471,8 +473,12 @@ class Client:
         now = self.clock()
         every = self.cfg.remind_minutes * 60
         with self.state.transaction() as data:
-            # the loop is alive: `status` (read by `release` next) must not call it down
+            # the loop is alive: `status` (read by `release` next) must not call it down, and
+            # follows the settings this loop runs with, not a client.toml edited since
             data["last_tick"] = now
+            data["config"] = {"cap": self.cfg.cap, "max_ready": self.cfg.max_ready,
+                              "tick_seconds": self.cfg.tick_seconds,
+                              "loaded_at": self.started_at}
             for qid, q in data["questions"].items():
                 if q["state"] != "awaiting" or now - q["notified_at"] < every:
                     continue

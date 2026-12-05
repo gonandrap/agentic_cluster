@@ -1162,9 +1162,12 @@ def test_client_inbox_says_why_held_and_whether_the_loop_ticks(cluster_home, clo
     h = Harness(cluster_home, clock, cap=1)
     push_orders(h, tmp_path, "o-1", "o-2", "o-3")
     box = inbox(h.state, h.cfg, now=clock())
-    assert box["client_loop"]["down"] and "no client loop tick" in box["loop_down"]
+    assert box["client_loop"]["loop"] == "never_run" and "loop_down" not in box
     clock.t = time.time()
     h.client().tick()
+    published = h.state.read()["config"]
+    assert (published["cap"], published["max_ready"], published["loaded_at"]) == (
+        1, 3, clock.t)
     box = inbox(h.state, h.cfg, now=clock())
     assert not box["client_loop"]["down"] and "loop_down" not in box
     assert box["client_loop"]["last_tick"] == clock.t

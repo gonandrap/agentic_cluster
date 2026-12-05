@@ -105,7 +105,8 @@ def test_events_tail_starts_near_the_end_and_continues(cli):
     assert [e["order_id"] for e in last["events"]] == ["x-5"] and last["next_after"] == 12
     code, one = cli("events", "--tail", "50", "--order", "x-0")
     assert [e["id"] for e in one["events"]] == [2]
-    for bad in (["--tail", "0"], ["--tail", "1001"], ["--tail", "1", "--after", "0"], []):
+    for bad in (["--tail", "0"], ["--tail", "1001"], ["--tail", "1", "--after", "0"], [],
+                ["--tail", "5", "--limit", "2"]):
         code, out = cli("events", *bad)
         assert (code, out["error"]) == (2, "bad_args"), bad
 
@@ -135,6 +136,18 @@ def test_client_answer_project_guard(cli, conn):
     assert cli("answer", "q-9", "x", "--command-id", "c-2")[1]["error"] == "unknown_question"
     assert cli("answer", "q-9", "x", "--project", "p", "--command-id", "c-3")[1]["error"] == (
         "unknown_question")
+
+
+def test_answer_project_guard_on_a_question_whose_order_is_gone(cli, conn):
+    rows.order(conn, "o-1", "running")
+    rows.question(conn, "q-1", owner="client", order_id="o-1")
+    conn.execute("PRAGMA foreign_keys = OFF")
+    with db.write(conn):
+        conn.execute("DELETE FROM orders")
+    code, out = cli("answer", "q-1", "yes", "--project", "p", "--command-id", "c-1")
+    assert (code, out["error"], out["order_id"]) == (1, "order_missing", "o-1")
+    assert "cannot be checked" in out["detail"]
+    assert conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
 
 
 def test_lead_answer_project_guard(cli, conn):
@@ -172,6 +185,17 @@ def test_status_shows_a_ceiling_pause_held_in_place(cli, conn, state):
         capply.resume_order(conn, order_row(conn, "o-1"), "resume", 200.0)
     [c] = cli("status")[1]["projects"]["p"]["clusters"]
     assert "pause" not in c
+
+
+@pytest.mark.parametrize("ended", ["cancelled", "merged", "failed"])
+def test_an_ended_order_shows_no_pause_whatever_hold_key_it_left(cli, conn, ended):
+    """Review of PR 33 (repro): only `resume_order` clears the hold key, so a cancelled or
+    merged order showed "held in place; only `cluster resume` lifts it\""""
+    rows.order(conn, "o-1", "finishing")
+    pause(conn, "o-1", "ceiling", 100.0)
+    set_state(conn, "o-1", ended)
+    [c] = cli("status", "--order", "o-1")[1]["projects"]["p"]["clusters"]
+    assert c["state"] == ended and "pause" not in c
 
 
 def test_status_shows_a_moved_pause_and_a_usage_limit_the_cluster_lifts(cli, conn):
@@ -240,6 +264,41 @@ def test_status_says_why_each_held_order_waits(cli, conn, cluster_home):
     assert why["o-2"]["since"] == since
 
 
+def test_held_why_follows_the_running_loops_settings_not_an_edited_file(cli, conn,
+                                                                        cluster_home):
+    """Review of PR 33: the loop parses client.toml once; status must follow what it runs
+    with, and say where the numbers came from when no loop published them"""
+    ok_push(cli, "o-1")
+    ok_push(cli, "o-2")
+    set_state(conn, "o-1", "running")
+    (cluster_home / "client.toml").write_text("cap = 5\n")      # edited, loop not restarted
+    (cluster_home / "client").mkdir()
+    (cluster_home / "client" / "state.json").write_text(json.dumps({
+        "last_tick": time.time(),
+        "config": {"cap": 1, "max_ready": 3, "tick_seconds": 2.0, "loaded_at": 7.0}}))
+    why = held_of(cli, "o-2")
+    assert (why["reason"], why["cap"], why["config_source"]) == ("cap", 1, "client_loop")
+    assert "config_note" not in why
+    box = cli("inbox")[1]
+    assert box["client_loop"]["config"]["loaded_at"] == 7.0
+    # no loop published its settings: the file, said so
+    (cluster_home / "client" / "state.json").write_text(json.dumps({"last_tick": time.time()}))
+    why = held_of(cli, "o-2")
+    assert (why["reason"], why["cap"], why["config_source"]) == ("release_pending", 5,
+                                                                 "client.toml")
+    assert "running loop may not have loaded" in why["config_note"]
+    # a file that does not parse: the defaults, said so
+    (cluster_home / "client.toml").write_text("cap = 'x'\n")
+    why = held_of(cli, "o-2")
+    assert (why["cap"], why["config_source"]) == (3, "defaults")
+    assert "does not parse" in why["config_note"]
+
+
+def held_of(cli, oid):
+    [c] = cli("status", "--order", oid)[1]["projects"]["p"]["clusters"]
+    return c["held_why"]
+
+
 def test_held_at_max_ready_and_with_unmet_dependencies(cli, conn, cluster_home):
     (cluster_home / "client.toml").write_text("cap = 5\nmax_ready = 1\n")
     client_ticked(cluster_home, time.time())
@@ -256,13 +315,17 @@ def test_held_at_max_ready_and_with_unmet_dependencies(cli, conn, cluster_home):
 def test_inbox_says_the_client_loop_looks_down(cli, conn, cluster_home):
     ok_push(cli, "o-1")
     box = cli("inbox")[1]
-    assert box["client_loop"]["down"] and "no client loop tick" in box["loop_down"]
+    # no loop ever run on this home: a neutral fact, no warning
+    assert (box["client_loop"]["loop"], box["client_loop"]["down"]) == ("never_run", False)
+    assert "loop_down" not in box
     [h] = box["held"]
     assert (h["order_id"], h["project"], h["reason"]) == ("o-1", "p", "release_pending")
-    assert "looks down" in h["detail"] or "no client loop tick" in h["detail"]
+    assert h["detail"] == ("under the cap; no client loop has run on this home: release with"
+                           " `cluster release o-1`")
     client_ticked(cluster_home, time.time() - 3600)
     box = cli("inbox")[1]
     assert box["client_loop"]["down"] and "looks down" in box["loop_down"]
+    assert box["client_loop"]["loop"] == "down" and "looks down" in box["held"][0]["detail"]
     client_ticked(cluster_home, time.time())
     box = cli("inbox")[1]
     assert not box["client_loop"]["down"] and "loop_down" not in box

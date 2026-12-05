@@ -190,14 +190,20 @@ def follow_up(conn: sqlite3.Connection, question_id: str, text: str, command_id:
 
 def project_guard(conn: sqlite3.Connection, question_id: str, project: str | None) -> None:
     """`answer --project <p>`: refuse (`wrong_project`) a question of another project's order,
-    before anything is recorded (so the refusal is never stored under the command id). An
-    unknown question passes: the answer path says `unknown_question`. No-op without a project"""
+    before anything is recorded (so the refusal is never stored under the command id). A
+    question whose order row is gone: `order_missing`. An unknown question passes: the answer
+    path says `unknown_question`. No-op without a project"""
     if project is None:
         return
     row = conn.execute("SELECT q.order_id, o.project FROM questions q LEFT JOIN orders o"
                        " USING (order_id) WHERE q.question_id = ?", (question_id,)).fetchone()
     if row is None or row["project"] == project:
         return
+    if row["project"] is None:  # its order row is gone: no project to compare with
+        raise VerbError("order_missing", question_id=question_id, order_id=row["order_id"],
+                        expected=project,
+                        detail=f"question {question_id}'s order {row['order_id']} is not in the"
+                        " store, so its project cannot be checked; nothing was recorded")
     raise VerbError("wrong_project", question_id=question_id, order_id=row["order_id"],
                     project=row["project"], expected=project,
                     detail=f"question {question_id} belongs to project {row['project']!r}"

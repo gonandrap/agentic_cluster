@@ -90,7 +90,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
 | `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`. Works for finished and cleaned-up orders. |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
-| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `client_loop` (the thin client's last tick) and `loop_down` when that tick is missing or too old (docs/client.md). The flags narrow every list. Step 13. |
+| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `client_loop` (the thin client's last tick and the settings it runs with) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
 ### 2.2 Session verbs
 
@@ -236,9 +236,9 @@ inserted `failed`. **Edge:** `active` to `dropped` (`edge_dropped`).
 cluster_id, title, state, reason, main_pr, tasks: [{task_id, kind, state, pr, sessions}],
 sessions, questions, prs, rounds, totals}], edges}}}`; a cluster's `sessions` are those without a task (the
 lead). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
-held_in_place, lifted_by (cluster | resume), until, detail}`, a `held` one `held_why: {reason (cap |
+held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended order), a `held` one `held_why: {reason (cap |
 max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
-depends_on_unmet, detail}`, the cap and `max_ready` read from `client.toml` (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
+depends_on_unmet, detail, config_source}`, the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
 graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes}`.
