@@ -81,7 +81,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 |---|---|---|---|
 | `push` | `--order-id --project --repo <owner/name> --default-branch <name> --title --brief <text or @file>` `[--kind work\|review] [--pr <n>] [--depends-on <order_id,...>] [--model] [--effort] [--ci-check <name>]... [--test-cmd <cmd>] [--ci-timeout <min>] [--bundle <name@version>]` | S | Order `held`. `@file` is read at push and its content stored (UTF-8, at most 64 KiB). Rejects `no_ci` (neither CI flag), `cycle`, `bad_args`, `bad_bundle`. Each `--depends-on` must name an order already pushed, in the same project, not `cancelled` or `failed` (else `bad_args`). `--default-branch` is recorded; no generated branch may contain it (3.1); the supervisor fails the cluster at `starting` if the repository's default branch differs (`default_branch_mismatch`). |
 | `release` | `<order_id>` | S | `held` to `starting`; the supervisor sets it up. |
-| `answer` | `<question_id> <text>` | S | Answers a question owned by `client` (`cluster client answer` also takes `--text-file <path or ->`). A question the client already answered (an interim `wait`) takes another answer as a follow-up (refused on a `held` or ended order, as `send`): on a `ci_not_reported` question it replaces the answer and the queue handles it as a first answer (`skip-check` under the same rules); on any other, it is mailed to the asker (to the lead once the asker ended) and the question stays answered; `client_feedback` (`follow_up`). |
+| `answer` | `<question_id> <text> [--project p]` | S | `--project` (client or lead): refused, nothing recorded, with `wrong_project` when the question's order is in another project. Answers a question owned by `client` (`cluster client answer` also takes `--text-file <path or ->`). A question the client already answered (an interim `wait`) takes another answer as a follow-up (refused on a `held` or ended order, as `send`): on a `ci_not_reported` question it replaces the answer and the queue handles it as a first answer (`skip-check` under the same rules); on any other, it is mailed to the asker (to the lead once the asker ended) and the question stays answered; `client_feedback` (`follow_up`). |
 | `send` | `<order_id> <text>` | S | Message to the lead (delivered A); the same delivery mid-round review feedback uses. Step 10. |
 | `feedback` | `<order_id> --kind review\|merged\|closed [--text <t> \| --text-file <path or ->]` | A | `merged`, `closed`: only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`); to `merged`, `cancelled` (also detected by polling). `review` (needs text; `--text-file -` reads stdin, not both): in `finishing`/`ready_for_main`, change requests on the `main` PR to the lead, cluster to `running`; in `running` or `paused` (a round in progress), the state is kept and the text is mailed to the lead as additional client feedback (a paused order's lead gets it on resume). Both emit `client_feedback`. |
 | `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. `pause` takes any live state: `running` goes to `paused`; `held`, `starting`, `finishing` and `ready_for_main` are held in place (state kept, sessions stopped, nothing started or resumed) until `resume`. |
@@ -89,8 +89,8 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
 | `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`. Works for finished and cleaned-up orders. |
-| `events` | `--after <id> [--limit n]` | read | Events in id order. |
-| `inbox` | | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`. Step 13. |
+| `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
+| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `client_loop` (the thin client's last tick and the settings it runs with) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
 ### 2.2 Session verbs
 
@@ -235,7 +235,10 @@ inserted `failed`. **Edge:** `active` to `dropped` (`edge_dropped`).
 `{contract, as_of, projects: {<p>: {live_count, held: [order_id, oldest first], clusters: [{order_id,
 cluster_id, title, state, reason, main_pr, tasks: [{task_id, kind, state, pr, sessions}],
 sessions, questions, prs, rounds, totals}], edges}}}`; a cluster's `sessions` are those without a task (the
-lead). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
+lead). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
+held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended order), a `held` one `held_why: {reason (cap |
+max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
+depends_on_unmet, detail, config_source}`, the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
 graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes}`.
