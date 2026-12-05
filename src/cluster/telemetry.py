@@ -5,9 +5,24 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
 
 - **Reviews** of a PR: its applied `review` commands (the reviewer's verb, stored with its
   arguments and issuer), oldest first; round `n` is the `n`th verdict. `findings` is the
-  verb's `--findings` (null when not given); `started_at` is when the reviewer's session was
-  created; `verdict_at` when the verb ran; `reviewer_usage` the reviewer session's counted
-  usage (null when none was counted).
+  verb's `--findings` (null when not given); `started_at` is when that review started: the
+  reviewer's session was spawned for the PR (its row's `created_at`, else the `reviewed`
+  event's `started_at`, else its first `session` event), null when none is known or it is
+  later than the verdict; `verdict_at` when the verb ran (the command's time, the same as its
+  `reviewed` event); `duration_s` = verdict_at - started_at; `reviewer_usage` the reviewer
+  session's counted usage (null when none was counted).
+- **PR times**: `opened_at` (the row's creation, `delivered`); `first_review_at` = the first
+  review's `started_at` (never its verdict); `merged_at` = when the merge was recorded: its
+  first `integrated`, `merged` or `pr_state` merged event, at the latest `ts` of the order's
+  events up to and including it (event ids are commit order; the merge queue used to stamp a
+  tick's events with the tick's start, seconds before the merge they record, so an older merge
+  event's own `ts` can precede the verdict that allowed it). A pass verdict is never later
+  than the merge it allowed.
+- **PR durations** (seconds; null when a time they need is null): `review_time_s` = the sum
+  over its reviews of verdict_at - started_at; `wait_before_review_s` = first_review_at -
+  opened_at; `repair_time_s` = the sum over its failed reviews followed by another review of
+  the next review's started_at - the failed verdict_at (0 when none failed; null with no
+  review).
 - **CI-red repairs**: `task_state` moves to `repair` with reason `ci_red` for that PR.
 - **Rounds**: round 1 (`build`) starts when the order is released (`cluster_state` `held` to
   `starting`); each later round (`feedback`) at a `cluster_state` with reason
@@ -16,7 +31,9 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   round. A round's `ready_at` is its first `ready_for_main`. Sessions belong to the round they
   were created in, PRs to the round they were opened in, verdicts to the round they were given
   in. A round's usage is the sum of the `counted` field of the `session` usage events inside
-  it; a role whose events predate that field shows null.
+  it; a role whose events predate that field shows null. A round's `review_time_s`,
+  `wait_before_review_s` and `repair_time_s` sum those of its PRs reviewed at least once (null
+  when one's is null, or none was reviewed); the order's `totals` the same over all its PRs.
 - **Order totals**: usage by role from the sessions' running totals (and `usage_total`, all
   roles); `sessions_without_usage` counts the sessions no usage was ever counted for.
 - **Usage** everywhere: `input` (uncached), `cache_read` (hits), `cache_write` (misses
@@ -88,15 +105,36 @@ def _rate(passed: int, reviewed: int) -> float | None:
 
 def _events(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
     types = ("cluster_state", "task_state", "integrated", "merged", "pr_state",
-             "ready_for_main", "session")
+             "ready_for_main", "session", "reviewed")
     return [{"id": r["id"], "ts": r["ts"], "type": r["type"], **json.loads(r["payload"])}
             for r in conn.execute(
                 f"SELECT id, ts, type, payload FROM events WHERE order_id = ? AND type IN"
                 f" ({', '.join('?' for _ in types)}) ORDER BY id", (order_id, *types))]
 
 
-def _reviews(conn: sqlite3.Connection, order_id: str,
-             sessions: dict[str, sqlite3.Row]) -> dict[int, list[dict[str, Any]]]:
+def _review_start(sid: str, number: int, verdict_at: float, s: sqlite3.Row | None,
+                  evs: list[dict[str, Any]]) -> float | None:
+    """When the review by `sid` on PR `number` started: the reviewer session's spawn (its row,
+    else the `reviewed` event's `started_at`, else the session's first event); null when
+    unknown or later than the verdict (never another field's copy)"""
+    started: float | None = None
+    if s is not None:
+        started = float(s["created_at"])
+    else:
+        rev = next((e for e in evs if e["type"] == "reviewed" and e.get("pr") == number
+                    and e.get("reviewer_session_id") == sid
+                    and isinstance(e.get("started_at"), int | float)), None)
+        if rev is not None:
+            started = float(rev["started_at"])
+        else:
+            first = next((e for e in evs if e["type"] == "session"
+                          and e.get("session_id") == sid), None)
+            started = None if first is None else float(first["ts"])
+    return None if started is None or started > verdict_at else started
+
+
+def _reviews(conn: sqlite3.Connection, order_id: str, sessions: dict[str, sqlite3.Row],
+             evs: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
     out: dict[int, list[dict[str, Any]]] = {}
     for c in conn.execute("SELECT issuer, args, created_at FROM commands WHERE verb = 'review'"
                           " AND order_id = ? AND state = 'applied' ORDER BY created_at, rowid",
@@ -106,8 +144,8 @@ def _reviews(conn: sqlite3.Connection, order_id: str,
         if not isinstance(number, int):
             continue
         s = sessions.get(c["issuer"])
-        started = None if s is None else s["created_at"]
         verdict_at = c["created_at"]
+        started = _review_start(c["issuer"], number, float(verdict_at), s, evs)
         findings = args.get("findings")
         lst = out.setdefault(number, [])
         lst.append({"round": len(lst) + 1, "verdict": args.get("verdict"),
@@ -123,18 +161,70 @@ def _first_pass(reviews: list[dict[str, Any]]) -> bool | None:
     return None if not reviews else reviews[0]["verdict"] == "pass"
 
 
-def _pr(p: sqlite3.Row, reviews: list[dict[str, Any]], evs: list[dict[str, Any]]
-        ) -> dict[str, Any]:
+def _merged_at(conn: sqlite3.Connection, order_id: str, number: int,
+               evs: list[dict[str, Any]]) -> float | None:
+    """When PR `number`'s merge was recorded: its first merge event, at the latest `ts` of the
+    order's events up to it (ids are commit order; the queue used to stamp a tick's events
+    with the tick's start, before the merge they record)"""
+    e = next((e for e in evs if e.get("pr") == number and (
+        e["type"] in ("integrated", "merged")
+        or (e["type"] == "pr_state" and e.get("to") == "merged"))), None)
+    if e is None:
+        return None
+    latest = conn.execute("SELECT MAX(ts) FROM events WHERE order_id = ? AND id <= ?",
+                          (order_id, e["id"])).fetchone()[0]
+    return max(float(e["ts"]), float(e["ts"] if latest is None else latest))
+
+
+#: The per-PR review durations (seconds), summed per round and per order
+DURATIONS = ("review_time_s", "wait_before_review_s", "repair_time_s")
+
+
+def _durations(reviews: list[dict[str, Any]], opened_at: float | None
+               ) -> dict[str, float | None]:
+    """One PR's `review_time_s` (sum over its reviews of verdict_at - started_at),
+    `wait_before_review_s` (opened -> first review's start) and `repair_time_s` (sum over its
+    failed reviews followed by another of that one's start - the failed verdict); null when a
+    time they need is null or out of order, all null with no review"""
+    if not reviews:
+        return dict.fromkeys(DURATIONS)
+    took = [r["duration_s"] for r in reviews]
+    first = reviews[0]["started_at"]
+    repair: float | None = 0.0
+    for prev, nxt in zip(reviews, reviews[1:], strict=False):
+        if prev["verdict"] != "fail":
+            continue
+        if nxt["started_at"] is None or nxt["started_at"] < prev["verdict_at"]:
+            repair = None
+            break
+        repair = (repair or 0.0) + nxt["started_at"] - prev["verdict_at"]
+    return {"review_time_s": None if None in took else round(sum(took), 3),
+            "wait_before_review_s": (None if first is None or opened_at is None
+                                     or first < opened_at else round(first - opened_at, 3)),
+            "repair_time_s": None if repair is None else round(repair, 3)}
+
+
+def _sum_durations(prs: Iterable[dict[str, Any]]) -> dict[str, float | None]:
+    """Each duration summed over the PRs reviewed at least once; null when one's is null or
+    none was reviewed"""
+    reviewed = [p for p in prs if p["reviews"]]
+    out: dict[str, float | None] = {}
+    for k in DURATIONS:
+        vals = [p[k] for p in reviewed]
+        out[k] = None if not vals or None in vals else round(sum(vals), 3)
+    return out
+
+
+def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
+        reviews: list[dict[str, Any]], evs: list[dict[str, Any]]) -> dict[str, Any]:
     number = p["number"]
     ci_red = sum(1 for e in evs if e["type"] == "task_state" and e.get("to") == "repair"
                  and e.get("reason") == "ci_red" and e.get("pr") == number)
-    merged_at = next((e["ts"] for e in evs if e.get("pr") == number and (
-        e["type"] in ("integrated", "merged")
-        or (e["type"] == "pr_state" and e.get("to") == "merged"))), None)
     return {"review_rounds": len(reviews), "reviews": reviews, "ci_red_repairs": ci_red,
             "opened_at": p["created_at"],
-            "first_review_at": reviews[0]["verdict_at"] if reviews else None,
-            "merged_at": merged_at}
+            "first_review_at": reviews[0]["started_at"] if reviews else None,
+            "merged_at": _merged_at(conn, order_id, number, evs),
+            **_durations(reviews, p["created_at"])}
 
 
 def _round_starts(order: sqlite3.Row, evs: list[dict[str, Any]]
@@ -194,10 +284,10 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
                                 (oid,)).fetchall()
     sessions = {s["session_id"]: s for s in session_rows}
     evs = _events(conn, oid)
-    reviews = _reviews(conn, oid, sessions)
+    reviews = _reviews(conn, oid, sessions, evs)
     pr_rows = conn.execute("SELECT * FROM prs WHERE order_id = ? ORDER BY number",
                            (oid,)).fetchall()
-    prs = {p["number"]: _pr(p, reviews.get(p["number"], []), evs) for p in pr_rows}
+    prs = {p["number"]: _pr(conn, oid, p, reviews.get(p["number"], []), evs) for p in pr_rows}
     internal = [p["number"] for p in pr_rows
                 if p["number"] != order["main_pr"] and p["base"] != order["default_branch"]]
 
@@ -222,7 +312,8 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
                        "sessions": by_role, "usage": _round_usage(inside), "prs": round_prs,
                        "review_rounds": verdicts, "reviewed_prs": len(reviewed),
                        "first_pass_prs": passed, "first_pass_rate": _rate(passed,
-                                                                          len(reviewed))})
+                                                                          len(reviewed)),
+                       **_sum_durations(prs[n] for n in round_prs)})
 
     sessions_by_role: dict[str, int] = {}
     usage_by_role: dict[str, Usage] = {}
@@ -242,6 +333,7 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
               "review_rounds": sum(prs[n]["review_rounds"] for n in internal),
               "reviewed_prs": len(reviewed_all), "first_pass_prs": passed_all,
               "first_pass_rate": _rate(passed_all, len(reviewed_all)),
+              **_sum_durations(prs[n] for n in internal),
               "ci_red_repairs": sum(prs[n]["ci_red_repairs"] for n in internal),
               "sessions": sessions_by_role, "usage": usage_by_role,
               "usage_total": total(usage_by_role.values()),

@@ -24,6 +24,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "status": "what the UI shows; why an order is paused or held",
         "events": "events after a cursor, or the last N (--tail); --project, --order",
         "report": "review telemetry of one order: per PR, per round",
+        "doctor": "read-only: schema, indexes, version, loop ticks",
         "inbox": "client-owned questions, ready, failed, held and paused orders",
     },
     "Lead verbs (2.2)": {
@@ -94,6 +95,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "supervisor": ("cluster.supervisor:main", 9),
     "client": ("cluster.thin_client:main", 13),
     "ui": ("cluster.ui:main", 14),
+    "doctor": ("cluster.doctor:main", 9),
 }
 
 Handler = Callable[[str, list[str]], int]

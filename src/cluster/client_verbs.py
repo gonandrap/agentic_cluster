@@ -195,6 +195,8 @@ def _events() -> tuple[Parser, Handler]:
 
 def _report() -> tuple[Parser, Handler]:
     p = _parser("report", "review-efficiency telemetry of one order: per PR and per round")
+    p.epilog = report.HELP
+    p.formatter_class = argparse.RawDescriptionHelpFormatter
     p.add_argument("--order", required=True)
     return p, lambda conn, a: report.report(conn, a.order)
 

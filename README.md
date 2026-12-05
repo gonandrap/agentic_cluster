@@ -35,6 +35,8 @@ cluster client run                     # releases held orders, shows questions a
 # watch
 cluster status --order <order_id>      # one order: tasks, PRs, sessions
 cluster report --order <order_id>      # review telemetry: per PR, per round (--json for data)
+                                       # (--help defines wait, review time and repair)
+cluster doctor                         # read-only: schema, indexes, version, loop tick ages
 cluster client inbox                   # questions for you, ready PRs, failures
 cluster ui                             # the local status page
 cluster client answer <qid> 'wait'     # e.g. a `ci_not_reported` question: wait or skip-check

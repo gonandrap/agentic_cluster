@@ -1,0 +1,140 @@
+"""`cluster doctor [--json]`: a read-only look at this cluster home (design 2.1)
+
+Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
+{expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
+age_s, loop, down, detail}, problems}`. Nothing is written: the store is opened read-only
+(`mode=ro`, never created or migrated; a missing store is reported), the thin client's
+`client/state.json` only read.
+
+- `schema_version`: the store's `meta.schema_version` (null without a store);
+  `schema_expected` the version this code runs.
+- `indexes.expected`: every index the schema and its additive indexes name; `missing` those
+  the store lacks (an additive one is created by the next command that opens the store), null
+  without a store.
+- `version`: the installed package's version; `commit`: the git commit it was installed from
+  (`direct_url.json` of a `uv tool install git+...`), null when not known.
+- `supervisor.last_tick`: the supervisor's last reconcile (`meta.as_of`, written every tick);
+  `age_s` its age. `client_loop`: the thin client loop's last tick, as `cluster inbox` shows it.
+- `problems`: one line each for what looks wrong (no store, an older or newer schema, missing
+  indexes); empty when nothing does. The exit code stays 0: it is a report, not a check.
+"""
+
+import json
+import re
+import sqlite3
+from importlib import metadata
+from typing import Any
+
+from . import CONTRACT, __version__, boundary, db, home, schema, whyheld
+
+DIST = "agentic-cluster"
+_INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
+
+
+def expected_indexes() -> list[str]:
+    """Every index the schema version and its additive indexes create"""
+    names = [m.group(1) for sql in schema.MIGRATIONS[schema.SCHEMA_VERSION]
+             if (m := _INDEX.match(sql.strip()))]
+    return sorted({*names, *schema.ADDITIVE_INDEXES})
+
+
+def installed() -> tuple[str, str | None]:
+    """(version, commit or None) of the installed package; this code's version when the
+    package metadata is not there (a source checkout)"""
+    try:
+        dist = metadata.distribution(DIST)
+    except metadata.PackageNotFoundError:
+        return __version__, None
+    commit = None
+    try:
+        raw = dist.read_text("direct_url.json")
+        info = json.loads(raw) if raw else {}
+        vcs = info.get("vcs_info") if isinstance(info, dict) else None
+        if isinstance(vcs, dict) and isinstance(vcs.get("commit_id"), str):
+            commit = vcs["commit_id"]
+    except (OSError, ValueError):
+        commit = None
+    return dist.version or __version__, commit
+
+
+def _age(ts: float | None, now: float) -> float | None:
+    return None if ts is None else round(max(0.0, now - ts), 1)
+
+
+def doctor(now: float | None = None) -> dict[str, Any]:
+    ts = db.now() if now is None else now
+    root = home.cluster_home()
+    path = home.db_path(root)
+    version, commit = installed()
+    expected = expected_indexes()
+    out: dict[str, Any] = {
+        "ok": True, "contract": CONTRACT, "home": str(root), "db_path": str(path),
+        "db_exists": path.is_file(), "schema_version": None,
+        "schema_expected": schema.SCHEMA_VERSION,
+        "indexes": {"expected": expected, "missing": None}, "version": version,
+        "commit": commit, "supervisor": {"last_tick": None, "age_s": None}}
+    problems: list[str] = []
+    if out["db_exists"]:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {int(db.default_deadline() * 1000)}")
+            v = schema.version(conn)
+            out["schema_version"] = v
+            have = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'")}
+            out["indexes"]["missing"] = [n for n in expected if n not in have]
+            if v:
+                row = conn.execute("SELECT value FROM meta WHERE key = 'as_of'").fetchone()
+                last = None if row is None or row[0] is None else float(row[0])
+                out["supervisor"] = {"last_tick": last, "age_s": _age(last, ts)}
+        finally:
+            conn.close()
+        v = out["schema_version"]
+        if v != schema.SCHEMA_VERSION:
+            problems.append(f"store schema {v}, this cluster runs {schema.SCHEMA_VERSION}")
+        if out["indexes"]["missing"]:
+            problems.append(f"missing indexes: {', '.join(out['indexes']['missing'])}")
+    else:
+        problems.append(f"no store at {path}")
+    if out["supervisor"]["last_tick"] is None:
+        problems.append("the supervisor never ticked on this home")
+    loop = whyheld.client_loop(ts)
+    out["client_loop"] = {k: loop[k] for k in ("last_tick", "age_s", "loop", "down", "detail")}
+    out["problems"] = problems
+    return out
+
+
+def _when(age: float | None) -> str:
+    return "never" if age is None else f"{age:.0f} s ago"
+
+
+def render(r: dict[str, Any]) -> str:
+    idx = r["indexes"]
+    lines = [
+        f"home        {r['home']}",
+        f"store       {r['db_path']}" + ("" if r["db_exists"] else " (missing)"),
+        f"schema      {r['schema_version'] if r['schema_version'] is not None else '-'}"
+        f" (this cluster: {r['schema_expected']})",
+        "indexes     -" if idx["missing"] is None else
+        f"indexes     {len(idx['expected']) - len(idx['missing'])}/{len(idx['expected'])}"
+        + (f", missing: {', '.join(idx['missing'])}" if idx["missing"] else ""),
+        f"version     {r['version']}" + (f" ({r['commit']})" if r["commit"] else ""),
+        f"supervisor  last tick {_when(r['supervisor']['age_s'])}",
+        f"client loop {r['client_loop']['loop']}, last tick {_when(r['client_loop']['age_s'])}",
+    ]
+    lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
+    return "\n".join(lines)
+
+
+def main(verb: str, argv: list[str]) -> int:
+    """`cluster doctor [--json]`"""
+    as_json = "--json" in argv
+    rest = [a for a in argv if a != "--json"]
+    if rest in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    if rest:
+        boundary.emit({"ok": False, "error": "bad_args",
+                       "detail": f"cluster doctor takes only --json, not {rest[0]!r}"}, as_json)
+        return boundary.BAD_ARGS
+    return boundary.guarded(doctor, as_json, render)

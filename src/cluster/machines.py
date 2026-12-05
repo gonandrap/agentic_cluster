@@ -108,6 +108,10 @@ PR = Machine("pr", "prs", ("order_id", "number"), _table(
 
 MACHINES = (CLUSTER, TASK, QUESTION, SESSION, COMMAND, EDGE, PR)
 
+#: `meta` key of a pause that holds an order in place (`commands_apply.hold`); removed when
+#: the order ends (`move_order` to a terminal state) and at its cleanup
+HOLD_KEY = "supervisor/{order_id}/hold"
+
 _IDENT = re.compile(r"^[a-z_]+$")
 _OPS = frozenset({"=", "!=", "<", "<=", ">", ">=", "IS", "IS NOT"})
 
@@ -167,6 +171,8 @@ def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
     """The cluster machine's transition; emits `cluster_state` (plus the caller's `fields`)"""
     ts = db.now() if now is None else now
     row = _cas(conn, CLUSTER, order_id, frm, to, guards, {"reason": reason, **(sets or {})}, ts)
+    if to in CLUSTER.terminal:  # an ended order holds nothing: its pause hold goes with it
+        conn.execute("DELETE FROM meta WHERE key = ?", (HOLD_KEY.format(order_id=order_id),))
     events.append(conn, "cluster_state", project=row["project"], order_id=order_id,
                   cluster_id=row["cluster_id"], ts=ts,
                   **{**(fields or {}), "from": frm, "to": to, "reason": reason})

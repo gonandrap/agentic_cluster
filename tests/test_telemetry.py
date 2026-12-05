@@ -300,8 +300,20 @@ def test_status_per_pr_fields_on_a_finished_order(finished, cli):
     c = _status_cluster(cli)
     prs = {p["number"]: p for p in c["prs"]}
     p11 = prs[11]
+    # first_review_at: when the first review STARTED (its reviewer's spawn), not its verdict
     assert (p11["review_rounds"], p11["ci_red_repairs"], p11["opened_at"],
-            p11["first_review_at"], p11["merged_at"]) == (2, 0, 120, 150, 210)
+            p11["first_review_at"], p11["merged_at"]) == (2, 0, 120, 130, 210)
+    # wait 120 -> 130; review time (150-130) + (190-160); repair: fail at 150 -> next at 160
+    assert (p11["wait_before_review_s"], p11["review_time_s"], p11["repair_time_s"]) == (
+        10, 50, 10)
+    assert (prs[12]["wait_before_review_s"], prs[12]["review_time_s"],
+            prs[12]["repair_time_s"]) == (45, 30, 0)
+    # a failed last review is followed by no repair yet
+    assert (prs[13]["wait_before_review_s"], prs[13]["review_time_s"],
+            prs[13]["repair_time_s"]) == (10, 10, 0)
+    assert (prs[20]["first_review_at"], prs[20]["review_time_s"],
+            prs[20]["wait_before_review_s"], prs[20]["repair_time_s"]) == (
+        None, None, None, None)
     r1, r2 = p11["reviews"]
     assert r1 == {"round": 1, "verdict": "fail", "findings": None,
                   "reviewer_session_id": "s-r1", "started_at": 130, "verdict_at": 150,
@@ -330,6 +342,11 @@ def test_status_rounds_and_totals_on_a_finished_order(finished, cli):
     t = c["totals"]
     assert (t["rounds"], t["prs"], t["review_rounds"], t["ci_red_repairs"]) == (2, 3, 4, 1)
     assert (t["reviewed_prs"], t["first_pass_prs"], t["first_pass_rate"]) == (3, 1, 0.3333)
+    # the three durations, summed over the reviewed PRs of the round (by PR open) and order
+    dur = ("wait_before_review_s", "review_time_s", "repair_time_s")
+    assert tuple(b[k] for k in dur) == (55, 80, 10)
+    assert tuple(f[k] for k in dur) == (10, 10, 0)
+    assert tuple(t[k] for k in dur) == (65, 90, 10)
     assert t["sessions"] == {"lead": 1, "worker": 3, "reviewer": 4}
     assert t["sessions_without_usage"] == {"reviewer": 1}
     assert b["usage_total"] is None  # a role's round usage is unknown
@@ -369,6 +386,12 @@ def test_report_json_and_text(finished, cli, capsys):
     assert "sessions with no usage counted: reviewer=1" in text
     assert "cache read" in text and "write 1h" in text and "99%" in text
     assert "Usage by round and role" in text and "resume writes" in text
+    assert "review time" in text and "repair" in text and "wait" in text
+    assert "wait 1m, review time 1m, repair 10s" in text  # totals: 65 s, 90 s, 10 s
+    assert main(["report", "--help"]) == 0
+    helptext = capsys.readouterr().out
+    assert "sum over its reviews of verdict_at - started_at" in helptext
+    assert "opened -> first review start" in helptext
     lead = next(s for s in out["sessions"] if s["session_id"] == "s-lead")
     assert lead["usage"] == UR and lead["resumes"] == 1
 
@@ -439,7 +462,10 @@ def test_a_reviewer_stopped_after_its_verdict_has_its_usage(conn, cli, fake_clau
     assert [(r["round"], r["verdict"], r["findings"]) for r in p["reviews"]] == [
         (1, "fail", 1), (2, "pass", 0)]
     assert p["reviews"][0]["reviewer_usage"]["api_calls"] == calls
-    assert p["merged_at"] is not None and p["first_review_at"] is not None
+    assert p["merged_at"] is not None
+    # the harness's supervisor runs its clock ahead of the verbs' wall clock, so a reviewer
+    # can look spawned after its verdict: that start is null, never the verdict's copy
+    _consistent(p)
     [r1] = c["rounds"]
     assert r1["kind"] == "build" and r1["prs"] == [pr] and r1["review_rounds"] == 2
     assert r1["first_pass_rate"] == 0.0
@@ -519,3 +545,117 @@ def test_final_counts_use_the_runtime_home(conn, tmp_path, monkeypatch):
     sessions.stop_sessions(conn, "o-1", env={}, home=rt_home)
     assert {sid for sid, _ in homes} == {"s-a", "s-b", "s-c"}
     assert all(h == rt_home for _, h in homes), homes  # never the default home
+
+
+# -- review times: starts, merge order, durations (a real run's numbers) -----------------------
+
+
+def _consistent(p):
+    """What every PR's review times must satisfy, whatever order the store wrote them in"""
+    reviews = p["reviews"]
+    for r in reviews:
+        if r["started_at"] is not None:
+            assert r["started_at"] <= r["verdict_at"], r
+    if reviews:
+        assert p["first_review_at"] == reviews[0]["started_at"]
+        if p["first_review_at"] is not None:
+            assert p["first_review_at"] != reviews[0]["verdict_at"]
+            assert p["opened_at"] <= p["first_review_at"]
+    passes = [r["verdict_at"] for r in reviews if r["verdict"] == "pass"]
+    if passes and p["merged_at"] is not None:
+        assert max(passes) <= p["merged_at"], p  # a pass is never after the merge it allowed
+
+
+#: Three PRs of a real order (times shifted): (number, opened, [(reviewer, spawn, verdict,
+#: verdict kind)], when the last reviewer ended, the merge events' stale `ts`). The queue
+#: stamped each merge with its tick's start, 1 to 5 s before the verdict that allowed it and
+#: before the reviewer's end that the event log (ids) puts ahead of it.
+REAL = [
+    (168, 523.32, [("s-a1", 727.59, 5297.40, "fail"), ("s-a2", 5836.85, 5883.82, "fail"),
+                   ("s-a3", 6103.77, 6148.37, "pass")], 6151.75, 6147.34),
+    (169, 6662.95, [("s-b1", 6864.52, 6900.74, "pass")], 6913.43, 6896.65),
+    (171, 8076.55, [("s-c1", 8278.24, 8320.995, "pass")], 8324.98, 8316.55),
+]
+
+
+@pytest.fixture
+def real(conn):
+    rows.order(conn, "o-1", state="merged")
+    _ev(conn, "cluster_state", 0.0, **{"from": "held", "to": "starting", "reason": "release"})
+    n = 0
+    for number, opened, reviews, ended, stale in REAL:
+        tid = f"t-{number}"
+        _pr(conn, number, tid, opened)
+        _ev(conn, "pr_opened", opened, pr=number, task_id=tid)
+        for sid, spawn, verdict, kind in reviews:
+            _session(conn, sid, "reviewer", spawn, task=tid)
+            _ev(conn, "session", spawn, session_id=sid, role="reviewer", state="spawning")
+            n += 1
+            _review_cmd(conn, f"c{n}", sid, number, kind, verdict)
+        _ev(conn, "session", ended, session_id=reviews[-1][0], role="reviewer", state="ended")
+        _ev(conn, "pr_state", stale, pr=number, task_id=tid, **{"from": "open", "to": "merged"})
+        _ev(conn, "task_state", stale, pr=number, task_id=tid, reason="merged",
+            **{"from": "in_queue", "to": "integrated"})
+        _ev(conn, "integrated", stale, pr=number, task_id=tid, merge_sha="m", method="squash")
+    return conn
+
+
+def test_review_starts_and_merge_times_keep_the_true_order(real):
+    from cluster import report
+
+    prs = {p["number"]: p for p in report.report(real, "o-1")["prs"]}
+    for p in prs.values():
+        _consistent(p)
+    # the first review started at the reviewer's spawn, not at its verdict
+    assert prs[168]["first_review_at"] == 727.59
+    assert [r["started_at"] for r in prs[168]["reviews"]] == [727.59, 5836.85, 6103.77]
+    # the merge was recorded after the reviewer ended (event order), not at the tick's start
+    assert prs[171]["merged_at"] == 8324.98 and prs[169]["merged_at"] == 6913.43
+    p = prs[168]
+    assert p["wait_before_review_s"] == round(727.59 - 523.32, 3)
+    assert p["review_time_s"] == round((5297.40 - 727.59) + (5883.82 - 5836.85)
+                                       + (6148.37 - 6103.77), 3)
+    assert p["repair_time_s"] == round((5836.85 - 5297.40) + (6103.77 - 5883.82), 3)
+
+
+def test_a_review_start_falls_back_and_is_never_a_copy(conn):
+    """No session row: the `reviewed` event's `started_at`, else the session's first event;
+    a start later than the verdict, or none at all, is null (and so are the durations)"""
+    from cluster import report
+
+    rows.order(conn, "o-1", state="running")
+    _ev(conn, "cluster_state", 0.0, **{"from": "held", "to": "starting", "reason": "release"})
+    for number in (1, 2, 3, 4):
+        _pr(conn, number, f"t-{number}", 10.0, state="open")
+    _ev(conn, "reviewed", 50.0, pr=1, reviewer_session_id="s-1", started_at=20.0,
+        verdict="pass", round=1)
+    _review_cmd(conn, "c1", "s-1", 1, "pass", 50.0)
+    _ev(conn, "session", 30.0, session_id="s-2", role="reviewer", state="spawning")
+    _review_cmd(conn, "c2", "s-2", 2, "pass", 60.0)
+    _session(conn, "s-3", "reviewer", 99.0)  # a row later than the verdict: not its start
+    _review_cmd(conn, "c3", "s-3", 3, "pass", 70.0)
+    _review_cmd(conn, "c4", "s-4", 4, "pass", 80.0)  # nothing known about s-4
+    out = report.report(conn, "o-1")
+    prs = {p["number"]: p for p in out["prs"]}
+    assert (prs[1]["first_review_at"], prs[1]["review_time_s"]) == (20.0, 30.0)
+    assert (prs[2]["first_review_at"], prs[2]["wait_before_review_s"]) == (30.0, 20.0)
+    for n in (3, 4):
+        assert prs[n]["first_review_at"] is None and prs[n]["reviews"][0]["started_at"] is None
+        assert (prs[n]["review_time_s"], prs[n]["wait_before_review_s"]) == (None, None)
+        assert prs[n]["reviews"][0]["verdict_at"] is not None
+    assert out["totals"]["review_time_s"] is None  # one reviewed PR's is unknown: so is the sum
+
+
+def test_the_queue_stamps_a_merge_when_it_lands_not_at_the_tick_start(monkeypatch):
+    from cluster import queuestate as qs
+
+    fields = ("conn", "order_id", "cluster_id", "project", "repo", "default_branch", "branch",
+              "clone", "sessions", "home", "owner", "result")
+    ctx = qs.Ctx(**dict.fromkeys(fields), now=100.0, live_clock=True)  # type: ignore[arg-type]
+    monkeypatch.setattr(qs.db, "now", lambda: 105.5)
+    assert ctx.stamp() == 105.5  # seconds into the tick: the clock now
+    monkeypatch.setattr(qs.db, "now", lambda: 90.0)
+    assert ctx.stamp() == 100.0  # never before the tick's own time
+    ctx.live_clock = False
+    monkeypatch.setattr(qs.db, "now", lambda: 105.5)
+    assert ctx.stamp() == 100.0  # a caller's fixed time is kept

@@ -198,6 +198,31 @@ def test_an_ended_order_shows_no_pause_whatever_hold_key_it_left(cli, conn, ende
     assert c["state"] == ended and "pause" not in c
 
 
+@pytest.mark.parametrize("ended", ["cancelled", "merged", "failed"])
+def test_an_order_that_ends_drops_its_hold_key(conn, ended):
+    """The hold key goes with the order's end (cancel, merge, fail), not only at `resume`"""
+    from cluster import machines
+
+    rows.order(conn, "o-1", "finishing")
+    rows.order(conn, "o-2", "finishing")
+    pause(conn, "o-1", "ceiling", 100.0)
+    pause(conn, "o-2", "ceiling", 100.0)
+    with db.write(conn):
+        machines.move_order(conn, "o-1", "finishing", ended, reason="test")
+    assert capply.hold(conn, "o-1") is None
+    assert capply.hold(conn, "o-2") is not None  # another order's hold stays
+
+
+def test_a_cancel_command_drops_the_hold_key(cli, conn):
+    rows.order(conn, "o-1", "ready_for_main")
+    pause(conn, "o-1", "client_pause", 100.0)
+    code, out = cli("cancel", "o-1", "--command-id", "c-1")
+    assert code == 0, out
+    capply.apply_pending(conn, 200.0)
+    assert conn.execute("SELECT state FROM orders").fetchone()[0] == "cancelled"
+    assert capply.hold(conn, "o-1") is None
+
+
 def test_status_shows_a_moved_pause_and_a_usage_limit_the_cluster_lifts(cli, conn):
     rows.order(conn, "o-1", "running")
     rows.order(conn, "o-2", "finishing")
