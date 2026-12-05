@@ -785,6 +785,45 @@ class Decision:
     reason: str | None = None
     #: Other roster sessions with this session's name (forked copies): reported, never killed
     copies: list[str] = field(default_factory=list)
+    #: The CLI's text behind an `error` (a usage limit's reset), for the caller to record
+    detail: str = ""
+
+
+#: How much of a transcript's end `turn_usage_limit` reads
+LIMIT_TAIL_BYTES = 65536
+
+
+def turn_usage_limit(path: str | None) -> str | None:
+    """The usage-limit text when the transcript's last assistant entry is the CLI's
+    usage-limit error (a turn that hit the limit mid-session, not at start), with the reset
+    as `|<unix seconds>` when the entry gives one (`adapter.reset_time` reads both); None
+    otherwise or when the file cannot be read"""
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - LIMIT_TAIL_BYTES))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "assistant":
+            continue
+        params = entry.get("apiErrorParams") or {}
+        info = params.get("rate_limit_info") or entry.get("quotaLimits") or {}
+        text = str(params.get("plan_limit_line") or "")
+        if entry.get("apiError") != "usage_limit_reached" and not _LIMIT.search(text):
+            return None
+        resets = info.get("resetsAt") if isinstance(info, dict) else None
+        text = text or "usage limit reached"
+        return f"{text}|{int(resets)}" if isinstance(resets, int | float) else text
+    return None
 
 
 def reconcile_one(conn: sqlite3.Connection, session_id: str, rows: Sequence[roster.Row], *,
@@ -888,11 +927,17 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     """A live session: `blocked` when the roster has said so for `blocked_window`, `stalled`
     when `working` with no hook activity for `stall_after` (a lead in an unfinished `cluster
     wait` excepted); each sets `stalled_at` and emits one `stalled` event (`reason` names
-    which); hook activity after `stalled_at` clears it"""
+    which); hook activity after `stalled_at` clears it. A `blocked` session whose last turn
+    ended on a usage limit is an `error` with reason `usage_limit` and the CLI's text in
+    `detail`: the order waits for the reset, it is not nudged"""
     sid = row["session_id"]
     activity = row["last_hook_at"] or row["created_at"]
     reason, minutes = None, 0
     if entry.state == "blocked":
+        hit = turn_usage_limit(row["transcript_path"])
+        if hit is not None:
+            blocked.pop(sid, None)
+            return Decision(sid, "error", row["state"], UsageLimit.code, copies, detail=hit)
         since = blocked.setdefault(sid, ts)
         if ts - since >= blocked_window:
             reason, minutes = "blocked", int((ts - since) // 60)

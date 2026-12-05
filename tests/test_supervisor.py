@@ -378,6 +378,33 @@ def test_a_usage_limit_pauses_the_order_without_burning_a_respawn_and_resumes(w)
     assert w.meta(adapter.limit_key(ORDER)) is None
 
 
+def test_a_usage_limit_hit_mid_turn_pauses_the_order_until_its_reset(w, tmp_path):
+    """Second real run: the limit hit a running reviewer, not a start. The order is paused with
+    reason usage_limit until the reset the transcript gives, with no stall nudges."""
+    lead = running(w)
+    reset = int(w.now) + 3600
+    line = "You've hit your 5-hour limit · resets 7:10pm (America/Los_Angeles)"
+    path = tmp_path / "lead.jsonl"
+    path.write_text(json.dumps({
+        "type": "assistant", "apiError": "usage_limit_reached", "error": "rate_limit",
+        "apiErrorParams": {"rate_limit_info": {"resetsAt": reset}, "plan_limit_line": line},
+        "message": {"role": "assistant", "model": "<synthetic>",
+                    "content": [{"type": "text", "text": line}]}}) + "\n")
+    with db.write(w.conn):
+        w.conn.execute("UPDATE sessions SET transcript_path = ? WHERE session_id = ?",
+                       (str(path), lead))
+    w.claude.set_state(w.session(lead)["short_id"], "blocked")
+    w.tick()
+    o = w.order()
+    assert o["state"] == "paused" and o["reason"] == "usage_limit"
+    held = w.meta(adapter.limit_key(ORDER))
+    assert held["until"] == pytest.approx(reset + adapter.RESET_MARGIN_S)
+    for _ in range(3):
+        w.tick(advance=90)
+    assert w.order()["state"] == "paused"
+    assert w.events("stalled") == []
+
+
 def test_a_usage_limit_at_starting_waits_with_backoff(w):
     w.claude.configure(start_error="Claude usage limit reached.")
     w.push()

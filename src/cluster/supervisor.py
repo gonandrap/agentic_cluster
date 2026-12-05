@@ -577,7 +577,7 @@ class Supervisor:
                 out[sid] = {"error": exc.code}
                 continue
             if d.action in ("error", "lost") and d.reason in ENV_FAILURES:
-                note_start_failure(conn, oid, d.reason, "", now)
+                note_start_failure(conn, oid, d.reason, d.detail, now)
             if d.action not in ("keep", "none", "wait"):
                 out[sid] = {"action": d.action, "reason": d.reason, "copies": d.copies}
         with db.write(conn):
