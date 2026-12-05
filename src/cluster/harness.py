@@ -664,8 +664,23 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                         ("config-dir", config_dir)):
         if value is not None:
             command += f" --{flag} {_quote(value)}"
-    return {event: [{"hooks": [{"type": "command", "command": command}]}]
+    return {event: [{"hooks": [{"type": "command",
+                                "command": fail_closed(command) if event == "PreToolUse"
+                                else command}]}]
             for event in HOOK_EVENTS}
+
+
+#: What the PreToolUse command appends: the hook's own 0 (allow) and 2 (refuse) pass through
+#: with its stdout untouched; any other exit, 126/127 above all (the `cluster` binary removed
+#: or not executable mid-life, which Claude Code would treat as a non-blocking error and run
+#: the tool unguarded), becomes 2 with one line on stderr. PostToolUse/Stop stay fail-open
+FAIL_CLOSED = ('; c=$?; [ "$c" -eq 0 ] || [ "$c" -eq 2 ] || { echo "cluster hook could not'
+               ' run (exit $c): tool call refused" >&2; exit 2; }; exit "$c"')
+
+
+def fail_closed(command: str) -> str:
+    """The PreToolUse form of a hook command: fails closed when the command cannot run"""
+    return command + FAIL_CLOSED
 
 
 def _quote(word: str) -> str:

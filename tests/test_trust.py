@@ -163,9 +163,12 @@ def test_a_writer_that_never_stops_makes_it_give_up_not_clobber(conn, cfg, dirs,
         return real(path, data, expected)
 
     monkeypatch.setattr(trust, "_replace", always_racing)
+    monkeypatch.setattr(trust, "DEADLINE_S", 0.3)  # retried for a time, not a count
+    t0 = time.monotonic()
     with pytest.raises(trust.TrustError):
         trust.trust_dirs(conn, "o-1", dirs, config=cfg)
-    assert json.loads(cfg.read_text())["counter"] == trust.ATTEMPTS
+    assert 0.3 <= time.monotonic() - t0 < 3.0 and n[0] > 1
+    assert json.loads(cfg.read_text())["counter"] == n[0]  # the racer's last write stands
     assert not any(trust.is_trusted(d, config=cfg) for d in dirs)
 
 
@@ -240,7 +243,7 @@ def test_an_existing_empty_file_is_a_writer_mid_write_never_an_empty_config(
     before the rename land in that window, an empty read taken as `{}` would put a
     projects-only file over the config and drop every other key (seen once as a flaky
     `numStartups` failure of the threaded test). Deterministic: the window held open."""
-    monkeypatch.setattr(trust, "BACKOFF_S", 0)
+    monkeypatch.setattr(trust, "DEADLINE_S", 0.1)
     cfg.write_text("")
     with pytest.raises(trust.TrustError, match="is empty"):
         trust.trust_dirs(conn, "o-1", dirs[:1], config=cfg)

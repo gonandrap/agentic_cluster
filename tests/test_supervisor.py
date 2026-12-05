@@ -522,7 +522,16 @@ def test_sigterm_stops_the_loop_cleanly(cluster_home, tmp_path):
         if lock.exists() and lock.read_text().strip() == str(p.pid):
             break
         time.sleep(0.1)
-    time.sleep(0.5)
+    # the self-test runs before the first tick: under load that takes a while, so wait for
+    # the first tick's heartbeat rather than a fixed sleep
+    for _ in range(300):
+        c = db.connect()
+        try:
+            if c.execute("SELECT 1 FROM meta WHERE key = 'as_of'").fetchone():
+                break
+        finally:
+            c.close()
+        time.sleep(0.1)
     p.send_signal(signal.SIGTERM)
     out, err = p.communicate(timeout=30)
     assert p.returncode == 0, err

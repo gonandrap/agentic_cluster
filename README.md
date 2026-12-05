@@ -43,7 +43,7 @@ uv run pytest tests/test_queue.py -n 0       # serial, for debugging (pdb, print
   deadline bounds), the hook's cold-start latency budget (`tests/test_hook.py`), the trust
   test racing two config writers (`tests/test_trust.py`) and two concurrent waits against one
   writer (`tests/test_wait.py`). Mark a new test `serial` only when it
-  measures time.
+  measures time or races writers for a lock on purpose (deliberate lock contention).
 - CI (`.github/workflows/ci.yml`) runs these jobs side by side: ruff and pyright; the parallel
   suite split over 4 runners (`TEST_SHARD=i/4`, a stable hash of each test id, handled in
   `tests/conftest.py`); and the serial group on its own runner. The required check `ci` passes

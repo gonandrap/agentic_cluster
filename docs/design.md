@@ -132,7 +132,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `escalated` | `question_id, from_owner, to_owner, level, cause` (`timeout`, `explicit`, `owner_lost`) |
 | `answered` | `question_id, by` |
 | `answer_refused` | `question_id, by, current_owner, state, text` (the refused answer, shown to the owner) |
-| `question_withdrawn` | `question_id, reason` (asker's task ended; `withdrawn_by_lead`, `withdrawn_by_client`) |
+| `question_withdrawn` | `question_id, reason` (asker's task ended; `withdrawn_by_lead`, `withdrawn_by_client`; `order_ended`, `lead_lost`) |
 | `edge` | `edge_id, kind` (`declared`, `observed`), `from, to, paths` |
 | `edge_dropped` | `edge_id, reason` (`target_dead`, `lead_override`) |
 | `pr_opened` | `task_id, pr, base, head_sha` |
@@ -144,6 +144,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `merged` | `pr, merge_sha` |
 | `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
+| `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`), `role, task_id`; `surfaced: true` on the second |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
@@ -197,7 +198,10 @@ Only observed edges to dead targets are dropped. Between orders, a dead declared
 
 **Question:** `open` (deadline now + 5 min) to `claimed` (lease: deadline = claim + 5 min) or
 `answered`; `open` or `claimed` past its deadline becomes `open` at the owner's parent
-(`escalated`); `withdrawn` when the asker's task ends or by `cluster withdraw`. An owner session
+(`escalated`); `withdrawn` when the asker's task ends or by `cluster withdraw`. A lost lead's own
+questions are not withdrawn while its order is live: they wait for its replacement, however long
+a usage limit or a pause delays it, and move to it; they go when the order ends (`lead_lost` when
+the lead was given up, else `order_ended`). An owner session
 that ended hands it at the next tick to its replacement (a replaced lead's successor) at the same
 level, else one level up (`owner_lost`). Owned by `client`: no deadline, never answered by itself;
 open past 5 min, its order shows as waiting on the user. The depth cap
@@ -325,11 +329,19 @@ no free-form options field); 0 turns a limit off.
 executable path (the running one, else `PATH`) and writes that path into every hook command; the
 unit carries it and the `PATH` captured when the unit was printed, nothing else. Before anything
 is spawned it runs the composed PreToolUse hook command twice in a throwaway home: a harmless
-call must exit 0, a push to the default branch must exit 2; else it refuses to run.
+call must exit 0, a push to the default branch must exit 2; else it refuses to run. The
+PreToolUse command itself fails closed: any exit but the hook's own 0 and 2 (126/127 above all:
+the binary removed or not executable mid-life) becomes 2, its stdout untouched; PostToolUse and
+Stop stay fail-open. The loop re-runs the self-test every 5 minutes (every tick while it fails):
+a failure pauses every live order (`guard_unavailable`, one `guard_unavailable` event each), a
+pass lifts exactly those pauses.
 
 **Stopping the supervisor does not stop sessions**, and `pause`/`cancel` are applied by the loop:
-with the loop down, `cluster supervisor stop-all [--order <id>]` stops every live session and
-exits non-zero if any remain.
+`cluster supervisor stop-all [--order <id>]` works with the loop up or down. It first pauses each
+affected order (reason `client_stop`, written in the store directly; an order paused for a reason
+the loop lifts by itself takes `client_stop` instead; only `cluster resume` lifts it), then stops
+every live session, marks its row stopped, and exits non-zero if any remain. The loop resumes and
+starts nothing of a paused order.
 
 ### 3.3 Clone, branches, trust
 

@@ -73,31 +73,35 @@ def cluster_home(tmp_path, monkeypatch) -> Path:
     return home
 
 
-def _snapshot(path: Path) -> list[tuple[str, int, int]] | None:
-    """What `path` holds, one level down: (name, mtime_ns, size) per entry; None if absent"""
-    if not path.exists():
-        return None
-    st = path.stat()
-    out = [(".", st.st_mtime_ns, st.st_size)]
-    if path.is_dir():
-        for entry in sorted(path.iterdir()):
-            try:
-                s = entry.stat()
-            except OSError:
-                continue
-            out.append((entry.name, s.st_mtime_ns, s.st_size))
-    return out
+#: The user's real home and cluster home, read once at import (before any test redirects HOME):
+#: only compared against, never opened
+REAL_HOME = Path(os.path.expanduser("~")).resolve()
+REAL_CLUSTER_HOME = REAL_HOME / ".cluster"
 
 
 @pytest.fixture(autouse=True)
-def never_the_real_home(cluster_home):
-    """Every test: `$CLUSTER_HOME` is not the user's `~/.cluster`, and that directory is the
-    same after the test as before (a reviewer once wrote into it by accident)"""
-    real = Path(os.path.expanduser("~")) / ".cluster"
-    assert Path(os.environ["CLUSTER_HOME"]).resolve() != real.resolve()
-    before = _snapshot(real)
+def never_the_real_home(tmp_path, cluster_home, monkeypatch):
+    """Every test runs with `HOME` and `$CLUSTER_HOME` inside its own tmp directory, so the code
+    under test cannot resolve the user's `~/.cluster` (a real supervisor may be writing there
+    meanwhile: the guard checks where the tests point, never that directory's contents)"""
+    fake_home = tmp_path / "test-user-home"
+    fake_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    _assert_isolated(tmp_path)
     yield
-    assert _snapshot(real) == before, f"a test changed {real}"
+    _assert_isolated(tmp_path)
+
+
+def _assert_isolated(tmp_path: Path) -> None:
+    from cluster import home as home_mod
+
+    root = tmp_path.resolve()
+    home = os.environ.get("HOME")
+    assert home and Path(home).resolve().is_relative_to(root), f"HOME={home} left the tmp dir"
+    # a test may unset `$CLUSTER_HOME` (the `~/.cluster` default): it then resolves in HOME
+    resolved = home_mod.cluster_home().resolve()
+    assert resolved.is_relative_to(root) and resolved != REAL_CLUSTER_HOME
+    assert Path.home().resolve() != REAL_HOME
 
 
 @pytest.fixture
