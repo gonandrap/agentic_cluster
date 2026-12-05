@@ -3,8 +3,10 @@
     cluster client run [--once]          the loop: events, notices, PR polling, releases
     cluster client push <order file>     validate an order file and push it (it lands held)
     cluster client answer <qid> <text>   record your answer and deliver it to the cluster
-                                         (or `--text-file <path>`, `-` for standard input)
-    cluster client inbox                 what needs you: questions, ready PRs (FIFO), failures
+                                         (or `--text-file <path>`, `-` for standard input;
+                                         `--project <p>`: refused unless it is p's question)
+    cluster client inbox                 what needs you: questions, ready PRs (FIFO), failures,
+                                         held orders and why (`--project`, `--order` narrow)
 
 It talks to the cluster only through public verbs (`cluster <verb> --json`) and to GitHub only
 through `gh pr view`; it never merges. Configuration: `$CLUSTER_HOME/client.toml`
@@ -26,6 +28,7 @@ from ..client_verbs import ArgsError, Parser, read_text_arg
 from . import config as config_mod
 from . import judge as judge_mod
 from . import orderfile
+from . import state as state_mod
 from .client import (
     Backoff,
     Client,
@@ -77,14 +80,62 @@ def push(path: Path, transport: Transport, state: StateFile) -> dict[str, Any]:
     return {**out, "order_id": order.order_id, "kind": order.kind}
 
 
+def _question_project(qid: str, transport: Transport,
+                      state: StateFile) -> tuple[str | None, str | None]:
+    """(project, order_id) of a question: from the client's own record, else from the open
+    questions `status` lists; (None, None) when neither knows it"""
+    q = state.read()["questions"].get(qid)
+    if q and q.get("project"):
+        return q["project"], q.get("order_id")
+    code, out = checked(transport)("status")
+    if not out.get("ok"):
+        raise RuntimeError(f"status: {out.get('error')} ({code})")
+    for project, p in out["projects"].items():
+        for cluster in p["clusters"]:
+            if any(x["question_id"] == qid for x in cluster["questions"]):
+                return project, cluster["order_id"]
+    return None, None
+
+
+def project_refusal(qid: str, expected: str, transport: Transport,
+                    state: StateFile) -> dict[str, Any] | None:
+    """`client answer --project <p>`: a refusal when the question belongs to another project
+    (`wrong_project`) or its project cannot be confirmed (`unknown_question`); None when it
+    is that project's. Checked before anything is recorded"""
+    try:
+        project, order_id = _question_project(qid, transport, state)
+    except ContractMismatch as exc:
+        return _mismatch(exc)
+    except RuntimeError as exc:
+        return {"ok": False, "error": "unavailable", "question_id": qid, "detail": str(exc)}
+    if project == expected:
+        return None
+    if project is None:
+        return {"ok": False, "error": "unknown_question", "question_id": qid,
+                "detail": f"cannot confirm question {qid} belongs to project {expected!r}:"
+                " this client has no record of it and it is not open in the cluster; nothing"
+                " was recorded"}
+    return {"ok": False, "error": "wrong_project", "question_id": qid, "order_id": order_id,
+            "project": project, "expected": expected,
+            "detail": f"question {qid} belongs to project {project!r} (order {order_id}), not"
+            f" {expected!r}; nothing was recorded"}
+
+
 def answer(qid: str, text: str, transport: Transport, state: StateFile,
            cfg: config_mod.Config | None = None,
-           clock: Callable[[], float] = time.time) -> dict[str, Any]:
+           clock: Callable[[], float] = time.time, project: str | None = None
+           ) -> dict[str, Any]:
     """Record the user's answer first, then deliver it; the loop retries an undelivered one.
     A question the user already answered (`delivered`, e.g. an interim `wait`) takes another
-    answer: the cluster mails it to the asker as a follow-up and the question stays answered"""
+    answer: the cluster mails it to the asker as a follow-up and the question stays answered.
+    `project`: refused, nothing recorded, unless the question is that project's
+    (`project_refusal`)"""
     if not text.strip():
         return {"ok": False, "error": "bad_args", "detail": "answer text is empty"}
+    if project is not None:
+        refusal = project_refusal(qid, project, transport, state)
+        if refusal is not None:
+            return refusal
     with state.transaction() as data:
         q = data["questions"].setdefault(qid, {**new_question(None, None, None, clock()),
                                                "judged": True})
@@ -107,34 +158,66 @@ def answer(qid: str, text: str, transport: Transport, state: StateFile,
             "detail": f"recorded; `client run` will deliver it ({out.get('error')})"}
 
 
-def inbox(state: StateFile, cfg: config_mod.Config | None = None) -> dict[str, Any]:
-    """The client's view of what needs the user, ready PRs oldest-pushed first"""
+def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str | None = None,
+          order_id: str | None = None, now: float | None = None) -> dict[str, Any]:
+    """The client's view of what needs the user, ready PRs oldest-pushed first. Every row
+    carries its `project`; `project` / `order_id` narrow every list (and count) to it.
+    `held`: why each held order waited at the loop's last tick; `client_loop`: that tick, and
+    `loop_down` in words when it is too old"""
     cfg = cfg or config_mod.Config()
     data = state.read()
     orders = data["orders"]
-    questions = [{"question_id": qid, "order_id": q["order_id"], "text": q["text"],
+
+    def keep(p: str | None, oid: str | None) -> bool:
+        return ((project is None or p == project)
+                and (order_id is None or oid == order_id))
+
+    def proj(oid: str | None) -> str | None:
+        return orders.get(oid or "", {}).get("project")
+
+    questions = [{"question_id": qid, "order_id": q["order_id"],
+                  "project": q.get("project") or proj(q["order_id"]), "text": q["text"],
                   "state": q["state"], **({"error": q["error"]} if q.get("error") else {})}
                  for qid, q in data["questions"].items()
                  if q["state"] in ("awaiting", "answered", "failed")]
-    ready = sorted(((o.get("seq") or 0, oid, o) for oid, o in orders.items()
+    questions = [q for q in questions if keep(q["project"], q["order_id"])]
+    mine = {oid: o for oid, o in orders.items() if keep(o.get("project"), oid)}
+    ready = sorted(((o.get("seq") or 0, oid, o) for oid, o in mine.items()
                     if o.get("state") == "ready"), key=lambda x: (x[0], x[1]))
+    held = [{"order_id": oid, **why, "title": orders.get(oid, {}).get("title")}
+            for oid, why in (data.get("held_why") or {}).items()
+            if keep(why.get("project"), oid)
+            and orders.get(oid, {}).get("state") in (None, "held")]
+    held.sort(key=lambda x: (str(x.get("project")), x.get("position") or 0))
+    loop = state_mod.loop_view(data.get("last_tick"), cfg.tick_seconds, now)
     out: dict[str, Any] = {
         "ok": True,
         "questions": questions,
-        "ready": [{"order_id": oid, "title": o.get("title"), "pr": o.get("pr"),
-                   "url": o.get("url")} for _, oid, o in ready],
+        "ready": [{"order_id": oid, "project": o.get("project"), "title": o.get("title"),
+                   "pr": o.get("pr"), "url": o.get("url")} for _, oid, o in ready],
         "ready_waiting": len(ready),
-        "failed": [{"order_id": oid, "title": o.get("title"), "reason": o.get("reason")}
-                   for oid, o in orders.items() if o.get("state") == "failed"],
-        "stalled": [{"order_id": oid, **o["stalled"]} for oid, o in orders.items()
+        "failed": [{"order_id": oid, "project": o.get("project"), "title": o.get("title"),
+                    "reason": o.get("reason")}
+                   for oid, o in mine.items() if o.get("state") == "failed"],
+        "stalled": [{"order_id": oid, "project": o.get("project"), **o["stalled"]}
+                    for oid, o in mine.items()
                     if o.get("stalled") and o.get("state") in (
                         "starting", "running", "paused", "finishing")],
-        "releases_held": data.get("holds") or {},
-        "unsent_notices": len(data["outbox"]),
-        "unfiled_learnings": len(data["learnings"]),
-        "failing_learnings": [{"key": x["key"], "error": x.get("error"),
+        "releases_held": {p: r for p, r in (data.get("holds") or {}).items()
+                          if project is None or p == project},
+        "held": held,
+        "client_loop": loop,
+        "unsent_notices": sum(1 for n in data["outbox"]
+                              if keep(n.get("project"), n.get("order_id"))),
+        "unfiled_learnings": sum(1 for x in data["learnings"]
+                                 if keep(x.get("project"), x.get("order_id"))),
+        "failing_learnings": [{"key": x["key"], "project": x.get("project"),
+                               "order_id": x.get("order_id"), "error": x.get("error"),
                                "attempts": x.get("attempts")}
-                              for x in data["learnings"] if x.get("attempts")]}
+                              for x in data["learnings"] if x.get("attempts")
+                              and keep(x.get("project"), x.get("order_id"))]}
+    if loop["down"]:
+        out["loop_down"] = loop["detail"]
     if cfg.max_ready and len(ready) >= cfg.max_ready:
         out["warning"] = (f"{len(ready)} PRs await your merge (max_ready = {cfg.max_ready});"
                           " further held orders are not released until you merge or close one")
@@ -191,7 +274,12 @@ def _parser() -> Parser:
     a.add_argument("question_id")
     a.add_argument("text", nargs="?")
     a.add_argument("--text-file", help="read the answer from this file (`-`: standard input)")
-    sub.add_parser("inbox", help="questions, ready PRs (FIFO), failures, stalls")
+    a.add_argument("--project", help="refuse, recording nothing, unless the question belongs"
+                   " to this project (wrong_project)")
+    i = sub.add_parser("inbox", help="questions, ready PRs (FIFO), failures, stalls, held"
+                       " orders and why, the loop's last tick")
+    i.add_argument("--project", help="only this project's rows")
+    i.add_argument("--order", help="only this order's rows")
     for s in sub.choices.values():
         s.add_argument("--json", action="store_true", help="one JSON object on one line")
     return p
@@ -229,9 +317,9 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
         if text is None:
             return {"ok": False, "error": "bad_args",
                     "detail": "answer needs <text> or --text-file"}
-        return answer(ns.question_id, text, t, state, cfg)
+        return answer(ns.question_id, text, t, state, cfg, project=ns.project)
     if ns.sub == "inbox":
-        return inbox(state, cfg)
+        return inbox(state, cfg, project=ns.project, order_id=ns.order)
     return run_loop(cfg, ns.once, transport)
 
 

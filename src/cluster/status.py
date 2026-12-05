@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, graph, machines, telemetry
+from . import CONTRACT, db, graph, machines, telemetry, whyheld
 from .errors import VerbError
 
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
@@ -26,7 +26,8 @@ def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str,
             **(extra or {})}
 
 
-def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
+def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
+             held_why: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     oid = o["order_id"]
     sessions = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                             (oid,)).fetchall()
@@ -50,10 +51,17 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
             "review_state": p["review_state"], "state": p["state"],
             **tel["prs"][p["number"]]}
            for p in conn.execute("SELECT * FROM prs WHERE order_id = ? ORDER BY number", (oid,))]
-    return {"order_id": oid, "cluster_id": o["cluster_id"], "title": o["title"],
-            "state": o["state"], "reason": o["reason"], "main_pr": o["main_pr"],
-            "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
-            "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"]}
+    out = {"order_id": oid, "cluster_id": o["cluster_id"], "title": o["title"],
+           "state": o["state"], "reason": o["reason"], "main_pr": o["main_pr"],
+           "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
+           "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"]}
+    # additive: only on a paused order (held in place or `paused`) and on a held one
+    paused = whyheld.pause(conn, o)
+    if paused is not None:
+        out["pause"] = paused
+    if o["state"] == "held" and held_why and oid in held_why:
+        out["held_why"] = held_why[oid]
+    return out
 
 
 def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
@@ -66,7 +74,8 @@ def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
             for e in graph.edges(conn, project, live_only=True)]
 
 
-def _project(conn: sqlite3.Connection, project: str, order_id: str | None) -> dict[str, Any]:
+def _project(conn: sqlite3.Connection, project: str, order_id: str | None,
+             loop: dict[str, Any]) -> dict[str, Any]:
     marks = ", ".join("?" for _ in LIVE)
     live = conn.execute(f"SELECT COUNT(*) FROM orders WHERE project = ? AND state IN ({marks})",
                         (project, *LIVE)).fetchone()[0]
@@ -81,8 +90,9 @@ def _project(conn: sqlite3.Connection, project: str, order_id: str | None) -> di
             f"SELECT * FROM orders WHERE project = ? AND state NOT IN"
             f" ({', '.join('?' for _ in terminal)}) ORDER BY created_at, rowid",
             (project, *terminal)).fetchall()
-    return {"live_count": live, "held": held, "clusters": [_cluster(conn, o) for o in rows],
-            "edges": _edges(conn, project)}
+    why = whyheld.project_held(conn, project, loop) if held else {}
+    return {"live_count": live, "held": held,
+            "clusters": [_cluster(conn, o, why) for o in rows], "edges": _edges(conn, project)}
 
 
 def status(conn: sqlite3.Connection, project: str | None = None,
@@ -109,6 +119,7 @@ def _status(conn: sqlite3.Connection, project: str | None,
         projects = [r[0] for r in conn.execute(
             "SELECT DISTINCT project FROM orders ORDER BY project")]
     as_of = conn.execute("SELECT value FROM meta WHERE key = 'as_of'").fetchone()
+    loop = whyheld.client_loop()
     return {"ok": True, "contract": CONTRACT,
             "as_of": None if as_of is None else float(as_of[0]),
-            "projects": {p: _project(conn, p, order_id) for p in projects}}
+            "projects": {p: _project(conn, p, order_id, loop) for p in projects}}

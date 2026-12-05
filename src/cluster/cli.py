@@ -21,10 +21,10 @@ GROUPS: dict[str, dict[str, str]] = {
         "resume": "resume a paused order",
         "sync": "merge current main into a cluster branch",
         "purge": "delete what a failed cluster kept",
-        "status": "what the UI shows",
-        "events": "events after a cursor",
+        "status": "what the UI shows; why an order is paused or held",
+        "events": "events after a cursor, or the last N (--tail); --project, --order",
         "report": "review telemetry of one order: per PR, per round",
-        "inbox": "client-owned questions, ready and failed orders",
+        "inbox": "client-owned questions, ready, failed, held and paused orders",
     },
     "Lead verbs (2.2)": {
         "task": "new | send | cancel | reopen",

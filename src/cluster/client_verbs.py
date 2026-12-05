@@ -133,7 +133,9 @@ def _answer() -> tuple[Parser, Handler]:
     p = _with_command_id(_parser("answer", "answer a question owned by client"))
     p.add_argument("question_id")
     p.add_argument("text")
-    return p, lambda conn, a: client_commands.answer(conn, a.question_id, a.text, a.command_id)
+    p.add_argument("--project", help="refuse (wrong_project) a question of another project")
+    return p, lambda conn, a: client_commands.answer(conn, a.question_id, a.text, a.command_id,
+                                                     project=a.project)
 
 
 def _feedback() -> tuple[Parser, Handler]:
@@ -156,21 +158,37 @@ def _sync() -> tuple[Parser, Handler]:
 
 
 def _status() -> tuple[Parser, Handler]:
-    p = _parser("status", "projects, live counts, clusters, edges")
+    p = _parser("status", "projects, live counts, clusters, edges; a paused order's `pause`"
+                " (reason, since, who lifts it), a held order's `held_why`")
     p.add_argument("--project")
     p.add_argument("--order")
     return p, lambda conn, a: status.status(conn, a.project, a.order)
 
 
 def _events() -> tuple[Parser, Handler]:
-    p = _parser("events", "events after a cursor, in id order")
-    p.add_argument("--after", required=True, type=_int(0, INT64_MAX),
-                   help="the last event id you handled")
-    p.add_argument("--limit", type=_int(1, events.MAX_LIMIT), default=100,
-                   help=f"at most {events.MAX_LIMIT}")
+    p = _parser("events", "events after a cursor, in id order; --tail N: the last N, and the"
+                " cursor to continue from")
+    start = p.add_mutually_exclusive_group(required=True)
+    start.add_argument("--after", type=_int(0, INT64_MAX),
+                       help="the last event id you handled")
+    start.add_argument("--tail", type=_int(1, events.MAX_LIMIT),
+                       help=f"the last N matching events (at most {events.MAX_LIMIT}), oldest"
+                       " first; next_after is the newest event id, to continue with --after")
+    p.add_argument("--limit", type=_int(1, events.MAX_LIMIT),
+                   help=f"default 100, at most {events.MAX_LIMIT} (with --after only; --tail N"
+                   " is its own count)")
+    p.add_argument("--project", help="only this project's events")
+    p.add_argument("--order", help="only this order's events")
 
     def run(conn: sqlite3.Connection, a: argparse.Namespace) -> dict[str, Any]:
-        return {"ok": True, "contract": CONTRACT, **events.read_after(conn, a.after, a.limit)}
+        if a.tail is not None and a.limit is not None:
+            raise VerbError("bad_args", detail="--tail N is the count: give --tail or --limit,"
+                            " not both")
+        if a.tail is not None:
+            return {"ok": True, "contract": CONTRACT,
+                    **events.tail(conn, a.tail, a.project, a.order)}
+        return {"ok": True, "contract": CONTRACT,
+                **events.read_after(conn, a.after, a.limit or 100, a.project, a.order)}
 
     return p, run
 

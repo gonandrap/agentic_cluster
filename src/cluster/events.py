@@ -3,6 +3,12 @@
 Events are appended in the same transaction as the change they report. A consumer's cursor is
 the last `id` it handled: `read_after(N)` returns `id > N` in id order with `next_after`. Writes
 serialise under BEGIN IMMEDIATE, so ids commit in order and a reader never skips one.
+
+Filters (`project`, `order_id`) narrow a read to one project's or one order's events. A filtered
+read first takes the highest id now (`hi`) and reads only up to it; when fewer than `limit`
+events matched, every id up to `hi` was looked at, so `next_after` is `hi` and the next read
+does not scan the other projects' events again. `tail(n)` returns the last `n` matching events
+(oldest first) and `next_after` = `hi`: a new consumer starts near the end without a cursor.
 """
 
 import json
@@ -53,12 +59,62 @@ def envelope(row: sqlite3.Row) -> dict[str, Any]:
             "cluster_id": row["cluster_id"], **json.loads(row["payload"])}
 
 
-def read_after(conn: sqlite3.Connection, after: int, limit: int = 100) -> dict[str, Any]:
-    """Events with `id > after`, oldest first, at most `limit`; `next_after` is the new cursor"""
+def _filters(project: str | None, order_id: str | None) -> tuple[str, list[Any]]:
+    sql, args = "", []
+    if project is not None:
+        sql += " AND project = ?"
+        args.append(project)
+    if order_id is not None:
+        sql += " AND order_id = ?"
+        args.append(order_id)
+    return sql, args
+
+
+_COLUMNS = "SELECT id, ts, type, project, order_id, cluster_id, payload FROM events"
+
+
+def _high(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
+
+
+def read_after(conn: sqlite3.Connection, after: int, limit: int = 100,
+               project: str | None = None, order_id: str | None = None) -> dict[str, Any]:
+    """Events with `id > after`, oldest first, at most `limit`; `next_after` is the new cursor.
+    With `project` / `order_id`, only matching events (see the module's note on the cursor)"""
     limit = max(1, min(limit, MAX_LIMIT))
+    if project is not None or order_id is not None:
+        where, args = _filters(project, order_id)
+
+        def filtered() -> tuple[int, list[sqlite3.Row]]:
+            hi = _high(conn)
+            return hi, conn.execute(_COLUMNS + " WHERE id > ? AND id <= ?" + where
+                                    + " ORDER BY id LIMIT ?",
+                                    (after, hi, *args, limit)).fetchall()
+
+        hi, found = db.retrying(filtered, db.deadline_of(conn), "events", conn)
+        items = [envelope(r) for r in found]
+        if len(items) < limit:
+            return {"events": items, "next_after": max(after, hi)}
+        return {"events": items, "next_after": items[-1]["id"]}
     rows = db.retrying(lambda: conn.execute(
         "SELECT id, ts, type, project, order_id, cluster_id, payload FROM events"
         " WHERE id > ? ORDER BY id LIMIT ?", (after, limit)).fetchall(),
         db.deadline_of(conn), "events", conn)
     items = [envelope(r) for r in rows]
     return {"events": items, "next_after": items[-1]["id"] if items else after}
+
+
+def tail(conn: sqlite3.Connection, n: int, project: str | None = None,
+         order_id: str | None = None) -> dict[str, Any]:
+    """The last `n` matching events, oldest first; `next_after` is the highest event id now,
+    so `read_after(next_after)` with the same filters continues from here"""
+    n = max(1, min(n, MAX_LIMIT))
+    where, args = _filters(project, order_id)
+
+    def last() -> tuple[int, list[sqlite3.Row]]:
+        hi = _high(conn)
+        return hi, conn.execute(_COLUMNS + " WHERE id <= ?" + where + " ORDER BY id DESC"
+                                " LIMIT ?", (hi, *args, n)).fetchall()
+
+    hi, found = db.retrying(last, db.deadline_of(conn), "events", conn)
+    return {"events": [envelope(r) for r in reversed(found)], "next_after": hi}

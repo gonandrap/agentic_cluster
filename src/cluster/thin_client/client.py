@@ -107,6 +107,8 @@ class Client:
         self.clock, self._log = clock, log
         self.learn_runner = learn_runner
         self.backoff = Backoff(cfg.backoff_max_seconds, rng)
+        #: When this client took `cfg` (it is loaded once, as the loop starts)
+        self.started_at = clock()
 
     def log(self, message: str) -> None:
         print(f"cluster client: {message}", file=self._log or sys.stderr, flush=True)
@@ -471,6 +473,12 @@ class Client:
         now = self.clock()
         every = self.cfg.remind_minutes * 60
         with self.state.transaction() as data:
+            # the loop is alive: `status` (read by `release` next) must not call it down, and
+            # follows the settings this loop runs with, not a client.toml edited since
+            data["last_tick"] = now
+            data["config"] = {"cap": self.cfg.cap, "max_ready": self.cfg.max_ready,
+                              "tick_seconds": self.cfg.tick_seconds,
+                              "loaded_at": self.started_at}
             for qid, q in data["questions"].items():
                 if q["state"] != "awaiting" or now - q["notified_at"] < every:
                     continue
@@ -484,11 +492,15 @@ class Client:
     # -- 8. releases
 
     def release(self) -> None:
+        """Release under the cap; then record why each order still held waits (`held_why`,
+        from `status`) and this tick's time (`last_tick`, for `client inbox` and `cluster
+        inbox` to tell a loop that is down)"""
         code, out = self.call("status")
         if not out.get("ok"):
             self.log(f"status failed ({code}): {out.get('error')}")
             return
         holds: dict[str, str] = {}
+        released: set[str] = set()
         for project, p in out["projects"].items():
             live = int(p["live_count"])
             ready = sum(1 for c in p["clusters"] if c["state"] == "ready_for_main")
@@ -504,13 +516,24 @@ class Client:
                                       [("command-id", f"client-release-{oid}")])
                 if res.get("ok"):
                     live += 1
+                    released.add(oid)
                 elif res.get("error") == "state_changed":
                     continue
                 else:
                     self.log(f"release {oid} in {project} failed: {res.get('error')}")
                     break
+        if released:  # the status read above predates these releases: read the queue again
+            code, again = self.call("status")
+            if again.get("ok"):
+                out = again
+        held_why = {c["order_id"]: {"project": project, **c["held_why"]}
+                    for project, p in out["projects"].items() for c in p["clusters"]
+                    if c.get("state") == "held" and c.get("held_why")
+                    and c["order_id"] not in released}
         with self.state.transaction() as data:
             data["holds"] = holds
+            data["held_why"] = held_why
+            data["last_tick"] = self.clock()
 
     # -- the loop
 

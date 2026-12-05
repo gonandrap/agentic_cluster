@@ -178,6 +178,8 @@ def _parser(verb: str) -> Parser:
         p.add_argument("question_id")
         p.add_argument("text")
         p.add_argument("--command-id")
+        p.add_argument("--project",
+                       help="refuse (wrong_project) a question of another project's order")
     elif verb == "ask":
         p.add_argument("text")
     elif verb == "wait":
@@ -274,7 +276,8 @@ def _client(conn: sqlite3.Connection, verb: str, ns: argparse.Namespace,
     if not ns.command_id:
         raise VerbError("bad_args", detail=f"the client's {verb} needs --command-id")
     if verb == "answer":
-        return client_commands.answer(conn, ns.question_id, ns.text, ns.command_id, now)
+        return client_commands.answer(conn, ns.question_id, ns.text, ns.command_id, now,
+                                      project=ns.project)
     q = conn.execute("SELECT order_id FROM questions WHERE question_id = ?",
                      (ns.question_id,)).fetchone()
     return idempotency.run(
@@ -318,6 +321,8 @@ def execute(verb: str, argv: list[str], env: Mapping[str, str],
             return apply(conn, caller, "delivered", {"pr": ns.pr},
                          lambda: delivery.delivered(conn, caller, ns.pr, view, target, now),
                          now)
+        if verb == "answer":
+            client_commands.project_guard(conn, ns.question_id, ns.project)
         name, args, fn = _effect(conn, caller, verb, ns, now)
         return apply(conn, caller, name, args, fn, now)
     finally:
