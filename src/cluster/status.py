@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, machines
+from . import CONTRACT, db, graph, machines, telemetry
 from .errors import VerbError
 
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
@@ -19,19 +19,22 @@ def _json(value: str | None) -> Any:
     return None if value is None else json.loads(value)
 
 
-def _session(row: sqlite3.Row) -> dict[str, Any]:
+def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": row["session_id"], "role": row["role"], "state": row["state"],
             "start_context": row["start_context"], "last_wake_calls": row["last_wake_calls"],
-            "last_wake_reads": row["last_wake_reads"], "usage": _json(row["usage"])}
+            "last_wake_reads": row["last_wake_reads"], "usage": _json(row["usage"]),
+            **(extra or {})}
 
 
 def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
     oid = o["order_id"]
     sessions = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                             (oid,)).fetchall()
+    tel = telemetry.order_telemetry(conn, o)
     by_task: dict[str | None, list[dict[str, Any]]] = {}
     for s in sessions:
-        by_task.setdefault(s["task_id"], []).append(_session(s))
+        by_task.setdefault(s["task_id"], []).append(
+            _session(s, tel["sessions"].get(s["session_id"])))
     tasks = [{"task_id": t["task_id"], "kind": t["kind"], "state": t["state"], "pr": t["pr"],
               "sessions": by_task.get(t["task_id"], [])}
              for t in conn.execute("SELECT * FROM tasks WHERE order_id = ? ORDER BY created_at,"
@@ -44,20 +47,23 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
                      " ORDER BY created_at, rowid", (oid, *OPEN_QUESTIONS))]
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "head_sha": p["head_sha"], "ci_state": p["ci_state"],
-            "review_state": p["review_state"], "state": p["state"]}
+            "review_state": p["review_state"], "state": p["state"],
+            **tel["prs"][p["number"]]}
            for p in conn.execute("SELECT * FROM prs WHERE order_id = ? ORDER BY number", (oid,))]
     return {"order_id": oid, "cluster_id": o["cluster_id"], "title": o["title"],
             "state": o["state"], "reason": o["reason"], "main_pr": o["main_pr"],
             "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
-            "prs": prs}
+            "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"]}
 
 
 def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
-    return [{"edge_id": e["edge_id"], "kind": e["kind"], "from_type": e["from_type"],
-             "from": e["from_id"], "to_type": e["to_type"], "to": e["to_id"],
-             "paths": _json(e["paths"])}
-            for e in conn.execute("SELECT * FROM edges WHERE project = ? AND state = 'active'"
-                                  " ORDER BY created_at, rowid", (project,))]
+    """Active edges whose dependent's order has not ended, as the UI's graph shows them
+    (`graph.edges(live_only=True)`). An ended order's edges stay in the store as history (a
+    declared edge to a dead target stays by design; the edge machine drops only `target_dead`
+    and `lead_override`), but they hold nothing and are not shown"""
+    return [{"edge_id": e.edge_id, "kind": e.kind, "from_type": e.from_type,
+             "from": e.from_id, "to_type": e.to_type, "to": e.to_id, "paths": list(e.paths)}
+            for e in graph.edges(conn, project, live_only=True)]
 
 
 def _project(conn: sqlite3.Connection, project: str, order_id: str | None) -> dict[str, Any]:

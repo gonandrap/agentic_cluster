@@ -244,7 +244,8 @@ class Runtime:
 
     def stop(self, conn: sqlite3.Connection, session_id: str, *, end: bool = False,
              remove: bool = False) -> sqlite3.Row:
-        return sessions.stop(conn, session_id, end=end, remove=remove, env=self.env)
+        return sessions.stop(conn, session_id, end=end, remove=remove, env=self.env,
+                             home=self.home)
 
 
 def live_sessions(conn: sqlite3.Connection, *, order_id: str | None = None,

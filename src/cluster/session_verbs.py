@@ -25,7 +25,7 @@ no command; the asker's read of an answer and `inbox --id` are its delivery.
 | `inbox [--id N]` | lead, worker, integrator | own messages; `--id`: one whole, delivered |
 | `wait [--timeout N]` | lead, worker, integrator | blocks, prints a digest (one wait per session) |
 | `delivered --pr <n>` | worker, integrator | PR checked, task `in_queue` |
-| `review <n> --pass/--fail --notes` | reviewer (the assigned one) | verdict on `prs` |
+| `review <n> --pass/--fail --notes [--findings N]` | reviewer (assigned) | verdict, `reviewed` |
 | `learning <text>` | all | `learning` event |
 """
 
@@ -99,6 +99,16 @@ def _positive(value: str) -> int:
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
     if not 1 <= n <= 2**31 - 1:
+        raise argparse.ArgumentTypeError(f"{value} is out of range")
+    return n
+
+
+def _count(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+    if not 0 <= n <= 2**31 - 1:
         raise argparse.ArgumentTypeError(f"{value} is out of range")
     return n
 
@@ -180,6 +190,8 @@ def _parser(verb: str) -> Parser:
         g.add_argument("--pass", dest="verdict", action="store_const", const="pass")
         g.add_argument("--fail", dest="verdict", action="store_const", const="fail")
         p.add_argument("--notes", required=True)
+        p.add_argument("--findings", type=_count,
+                       help="how many real defects the verdict names (0 on a clean pass)")
     elif verb == "learning":
         p.add_argument("text")
     return p
@@ -246,8 +258,11 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
     if verb == "ask":
         return "ask", {"text": ns.text}, lambda: questions.ask(conn, c, ns.text, now)
     if verb == "review":
-        return "review", {"pr": ns.pr, "verdict": ns.verdict, "notes": ns.notes}, \
-            lambda: delivery.review(conn, c, ns.pr, ns.verdict, ns.notes, now)
+        args = {"pr": ns.pr, "verdict": ns.verdict, "notes": ns.notes,
+                **({"findings": ns.findings} if ns.findings is not None else {})}
+        return "review", args, \
+            lambda: delivery.review(conn, c, ns.pr, ns.verdict, ns.notes, now,
+                                    findings=ns.findings)
     if verb == "learning":
         return "learning", {"text": ns.text}, lambda: _learning(conn, c, ns.text, now)
     raise AssertionError(verb)
