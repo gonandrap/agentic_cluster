@@ -250,6 +250,41 @@ def test_complete_refused_behind_a_pending_pause(as_, conn):
     assert (out["error"], out["projected"]) == ("invalid_state", "paused")
 
 
+def test_complete_refused_while_client_feedback_is_on_its_way(as_, conn):
+    with db.write(conn):
+        machines.move_task(conn, w.T1, "running", "cancelled")
+        machines.move_task(conn, w.T2, "running", "cancelled")
+        conn.execute("INSERT INTO commands (command_id, verb, issuer, order_id, mode, args,"
+                     " args_hash, state, created_at) VALUES ('c-f', 'feedback', 'client', ?,"
+                     " 'A', ?, 'h', 'pending', 1)",
+                     (w.ORDER, json.dumps({"order_id": w.ORDER, "kind": "review", "text": "x"})))
+    out = as_(w.LEAD, "complete", "--summary", "x")[1]
+    assert out["error"] == "invalid_state" and "client review feedback" in out["detail"]
+    with db.write(conn):  # applied: now it is mail the lead has not read yet
+        conn.execute("UPDATE commands SET state = 'applied' WHERE command_id = 'c-f'")
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES (?, NULL, 'client', 'more cases', 1)", (w.ORDER,))
+    assert as_(w.LEAD, "complete", "--summary", "x")[1]["error"] == "invalid_state"
+    with db.write(conn):
+        conn.execute("UPDATE messages SET delivered_at = 2, via = 'hook'")
+    mid = conn.execute("SELECT id FROM messages").fetchone()[0]
+    # delivered is not handled: complete must say what was done about it
+    code, out = as_(w.LEAD, "complete", "--summary", "x")
+    assert (code, out["error"], out["feedback_ids"]) == (2, "bad_args", [mid])
+    assert f"message ids {mid}" in out["detail"] and "--feedback-handled" in out["detail"]
+    code, out = as_(w.LEAD, "complete", "--summary", "x", "--feedback-handled",
+                    "more cases: added to task t-3")
+    assert code == 0, out
+    [ev] = [e for e in w.events_of(conn, "cluster_state") if e.get("reason") == "complete"]
+    assert (ev["feedback_ids"], ev["feedback_handled"]) == (
+        [mid], "more cases: added to task t-3")
+    assert lead_verbs.completion_feedback(conn, w.ORDER) == ["more cases: added to task t-3"]
+    # the next round starts clean: feedback already accounted for is not asked about again
+    with db.write(conn):
+        machines.move_order(conn, w.ORDER, "finishing", "running", reason="feedback")
+    assert as_(w.LEAD, "complete", "--summary", "y")[0] == 0
+
+
 # -- delivered and review ---------------------------------------------------------------------
 
 

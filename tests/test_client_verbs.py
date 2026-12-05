@@ -1,5 +1,6 @@
 """Each client verb end to end through the CLI (design 2.1, build step 3)"""
 
+import io
 import json
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import pytest
 import rows
 
 from cluster import db
+from cluster.errors import VerbError
 
 
 def push(cli, order_id="o-1", *extra, project="p", brief="do it"):
@@ -284,6 +286,69 @@ def test_feedback(cli, conn, state):
         "bad_args")
 
 
+@pytest.mark.parametrize("state", ["running", "paused"])
+def test_review_feedback_is_accepted_during_a_round(cli, conn, state):
+    rows.order(conn, "o-1", state, main_pr=9)
+    code, out = cli("feedback", "o-1", "--kind", "review", "--text", "more cases",
+                    "--command-id", "c-1")
+    assert code == 0 and out["state"] == "pending"
+    dup = cli("feedback", "o-1", "--kind", "review", "--text", "more cases",
+              "--command-id", "c-1")[1]
+    assert dup["duplicate"] and conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 1
+    # merged and closed still need the PR to main to be up for review
+    assert cli("feedback", "o-1", "--kind", "closed", "--command-id", "c-2")[1]["error"] == (
+        "invalid_state")
+    assert conn.execute("SELECT state FROM orders").fetchone()[0] == state
+
+
+@pytest.mark.parametrize("state", ["held", "starting", "merged", "cancelled", "failed"])
+def test_review_feedback_outside_a_round_or_the_pr_is_refused(cli, conn, state):
+    rows.order(conn, "o-1", state, main_pr=9)
+    out = cli("feedback", "o-1", "--kind", "review", "--text", "x", "--command-id", "c-1")[1]
+    assert out["error"] == "invalid_state"
+
+
+def test_review_feedback_on_a_held_in_place_order_is_still_refused(cli, conn):
+    rows.order(conn, "o-1", "ready_for_main", main_pr=9)
+    assert cli("pause", "o-1", "--command-id", "c-1")[0] == 0
+    out = cli("feedback", "o-1", "--kind", "review", "--text", "x", "--command-id", "c-2")[1]
+    assert out["error"] == "order_paused"
+
+
+def test_feedback_text_from_a_file_or_stdin(cli, conn, tmp_path, monkeypatch):
+    rows.order(conn, "o-1", "running", main_pr=9)
+    f = tmp_path / "review.md"
+    f.write_text("line one\n--not-an-option\n", encoding="utf-8")
+    assert cli("feedback", "o-1", "--kind", "review", "--text-file", str(f),
+               "--command-id", "c-1")[0] == 0
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"from stdin\n")))
+    assert cli("feedback", "o-1", "--kind", "review", "--text-file", "-",
+               "--command-id", "c-2")[0] == 0
+    texts = [json.loads(r["args"])["text"] for r in conn.execute(
+        "SELECT args FROM commands ORDER BY rowid")]
+    assert texts == ["line one\n--not-an-option\n", "from stdin\n"]
+    # a file's content, not its path, is the idempotency key's input
+    assert cli("feedback", "o-1", "--kind", "review", "--text", "line one\n--not-an-option\n",
+               "--command-id", "c-1")[1]["duplicate"]
+
+
+def test_feedback_text_and_text_file_together_or_unreadable(cli, conn, tmp_path):
+    rows.order(conn, "o-1", "running", main_pr=9)
+    f = tmp_path / "r.md"
+    f.write_text("x", encoding="utf-8")
+    out = cli("feedback", "o-1", "--kind", "review", "--text", "x", "--text-file", str(f),
+              "--command-id", "c-1")[1]
+    assert (out["error"], out["detail"]) == ("bad_args", "give --text or --text-file, not both")
+    out = cli("feedback", "o-1", "--kind", "review", "--text-file", str(tmp_path / "nope"),
+              "--command-id", "c-2")[1]
+    assert out["error"] == "bad_args"
+    (tmp_path / "big.md").write_bytes(b"a" * (64 * 1024 + 1))
+    out = cli("feedback", "o-1", "--kind", "review", "--text-file", str(tmp_path / "big.md"),
+              "--command-id", "c-3")[1]
+    assert out["error"] == "bad_args"
+    assert conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("kind", ["merged", "closed"])
 def test_feedback_merged_or_closed_during_resync(cli, conn, kind):
     rows.order(conn, "o-1", "finishing", main_pr=9)
@@ -303,9 +368,70 @@ def test_answer_client_owned_question(cli, conn):
     assert cli("answer", "q-1", "use postgres", "--command-id", "c-1")[1]["duplicate"]
     assert cli("answer", "q-1", "use mysql", "--command-id", "c-1")[1]["error"] == (
         "command_id_reused")
-    code, late = cli("answer", "q-1", "again", "--command-id", "c-2")
-    assert (late["error"], late["state"]) == ("state_changed", "answered")
     assert [e["type"] for e in all_events(cli)] == ["answered"]
+
+
+@pytest.mark.parametrize("asker_live", [True, False])
+def test_a_second_client_answer_is_a_follow_up_mailed_to_the_asker(cli, conn, asker_live):
+    """Real run: the client answered `wait` to an escalated question, then the real answer
+    was refused. It is now a follow-up: the question stays answered"""
+    rows.order(conn, "o-1", "running")
+    rows.session(conn, "s-asker", "idle" if asker_live else "done")
+    rows.question(conn, "q-1", owner="client", level=3)
+    assert cli("answer", "q-1", "wait", "--command-id", "c-1")[0] == 0
+    code, out = cli("answer", "q-1", "use postgres 16", "--command-id", "c-2")
+    assert code == 0 and out["follow_up"] and out["state"] == "answered"
+    assert out["to"] == ("s-asker" if asker_live else "lead")
+    q = conn.execute("SELECT state, answer FROM questions").fetchone()
+    assert tuple(q) == ("answered", "wait")
+    [m] = conn.execute("SELECT to_session_id, sender, body FROM messages").fetchall()
+    assert m["to_session_id"] == ("s-asker" if asker_live else None) and m["sender"] == "client"
+    assert m["body"] == "Follow-up to your question q-1 from the client:\nuse postgres 16"
+    assert cli("answer", "q-1", "use postgres 16", "--command-id", "c-2")[1]["duplicate"]
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+    ev = [e for e in all_events(cli) if e["type"] == "client_feedback"]
+    assert [(e["kind"], e["question_id"]) for e in ev] == [("follow_up", "q-1")]
+
+
+@pytest.mark.parametrize("state", ["held", "merged", "cancelled", "failed"])
+def test_a_follow_up_on_a_held_or_ended_order_is_refused_as_send_is(conn, state):
+    """Review of PR 30 (repro): a follow-up on a cancelled order returned ok"""
+    from cluster import client_commands, questions
+
+    rows.order(conn, "o-1", "running")
+    with db.write(conn):
+        qid = questions.ask_client(conn, "o-1", "Required check 'ci' never started: `wait` or"
+                                   " `skip-check`", 10.0)
+    assert client_commands.answer(conn, qid, "wait", "c-1", 11.0)["ok"]
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = ?", (state,))
+    with pytest.raises(VerbError) as exc:
+        client_commands.answer(conn, qid, "later text", "c-3", 13.0)
+    assert exc.value.error == "invalid_state"
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+
+
+def test_a_follow_up_on_a_plain_supervisor_question_is_mailed_to_the_lead(conn):
+    """The repro's question has no `ci_absent` record: not a CI question, so mail"""
+    from cluster import client_commands, questions
+
+    rows.order(conn, "o-1", "running")
+    with db.write(conn):
+        qid = questions.ask_client(conn, "o-1", "which?", 10.0)
+    client_commands.answer(conn, qid, "wait", "c-1", 11.0)
+    out = client_commands.answer(conn, qid, "skip-check", "c-2", 12.0)
+    assert out["follow_up"] and out["to"] == "lead" and "ci" not in out
+    assert conn.execute("SELECT answer FROM questions").fetchone()[0] == "wait"
+
+
+def test_a_question_someone_else_answered_takes_no_client_follow_up(cli, conn):
+    rows.order(conn, "o-1", "running")
+    rows.question(conn, "q-1", owner="s-lead")
+    with db.write(conn):
+        conn.execute("UPDATE questions SET state = 'answered', answered_by = 's-lead'")
+    out = cli("answer", "q-1", "x", "--command-id", "c-1")[1]
+    assert out["error"] == "answer_refused"
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
 
 
 def test_answer_on_someone_elses_question_is_refused(cli, conn):

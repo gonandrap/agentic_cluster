@@ -6,6 +6,8 @@ once `graph.task_spawnable` says its declared dependencies are integrated, using
 effort overrides `task_overrides` returns. `complete` moves the order `running -> finishing`
 only when every task is terminal; its summary is the command's own record
 (`completion_summary`), so it is legal again once feedback sends the order back to `running`.
+It is refused while client review feedback is still on its way to the lead (a pending
+`feedback` command, or the client's mail not yet delivered): that feedback belongs to this round.
 """
 
 import json
@@ -127,9 +129,10 @@ def edge_drop(conn: sqlite3.Connection, caller: Caller, edge_id: str, reason: st
     return graph.drop_edge(conn, edge_id, order_id=caller.order_id, now=now)
 
 
-def complete(conn: sqlite3.Connection, caller: Caller, summary: str,
-             now: float) -> dict[str, Any]:
+def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
+             feedback_handled: str | None = None) -> dict[str, Any]:
     summary = summary.strip()
+    handled = (feedback_handled or "").strip()
     if not summary:
         raise VerbError("bad_args", detail="complete needs --summary")
     assert caller.order_id
@@ -145,10 +148,58 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str,
     if live:
         raise VerbError("invalid_state", order_id=caller.order_id, live_tasks=live,
                         detail="every task must be integrated, failed or cancelled")
+    if _client_feedback_unread(conn, caller):
+        raise VerbError("invalid_state", order_id=caller.order_id,
+                        detail="client review feedback is arriving for this round: read it,"
+                        " fold it into tasks, then complete")
+    feedback = feedback_this_round(conn, caller)
+    if feedback and not handled:
+        raise VerbError("bad_args", order_id=caller.order_id, feedback_ids=feedback,
+                        detail="client feedback reached you this round (message ids "
+                        f"{', '.join(map(str, feedback))}): complete again with "
+                        "--feedback-handled '<one line per feedback: what was done>'")
     machines.move_order(conn, caller.order_id, "running", "finishing", reason="complete",
-                        now=now)
+                        fields={"feedback_ids": feedback, "feedback_handled": handled}
+                        if feedback else None, now=now)
     return {"ok": True, "contract": CONTRACT, "order_id": caller.order_id,
             "state": "finishing"}
+
+
+def feedback_this_round(conn: sqlite3.Connection, caller: Caller) -> list[int]:
+    """Ids of the client's messages delivered to the lead since the last accepted `complete`
+    (the round's start): `complete` must then say what was done about each"""
+    last = conn.execute("SELECT created_at FROM commands WHERE verb = 'complete' AND"
+                        " order_id = ? AND state = 'applied' ORDER BY created_at DESC, rowid"
+                        " DESC LIMIT 1", (caller.order_id,)).fetchone()
+    since = float(last["created_at"]) if last else 0.0
+    return [r["id"] for r in conn.execute(
+        "SELECT id FROM messages WHERE order_id = ? AND sender = 'client' AND delivered_at IS"
+        " NOT NULL AND delivered_at > ? AND (to_session_id IS NULL OR to_session_id = ?)"
+        " ORDER BY id", (caller.order_id, since, caller.session_id))]
+
+
+def completion_feedback(conn: sqlite3.Connection, order_id: str) -> list[str]:
+    """Every accepted `complete --feedback-handled`, oldest first (for the PR to `main`)"""
+    out = []
+    for row in conn.execute("SELECT args FROM commands WHERE verb = 'complete' AND"
+                            " order_id = ? AND state = 'applied' ORDER BY created_at, rowid",
+                            (order_id,)):
+        text = json.loads(row["args"]).get("feedback_handled")
+        if text:
+            out.append(str(text))
+    return out
+
+
+def _client_feedback_unread(conn: sqlite3.Connection, caller: Caller) -> bool:
+    """A pending client `feedback` command for the order, or the client's mail to its lead
+    not yet delivered"""
+    if conn.execute("SELECT 1 FROM commands WHERE order_id = ? AND verb = 'feedback' AND"
+                    " state = 'pending' LIMIT 1", (caller.order_id,)).fetchone():
+        return True
+    return conn.execute(
+        "SELECT 1 FROM messages WHERE order_id = ? AND sender = 'client' AND delivered_at IS"
+        " NULL AND (to_session_id IS NULL OR to_session_id = ?) LIMIT 1",
+        (caller.order_id, caller.session_id)).fetchone() is not None
 
 
 def completion_summary(conn: sqlite3.Connection, order_id: str) -> str | None:

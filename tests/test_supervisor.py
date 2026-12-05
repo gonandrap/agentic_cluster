@@ -60,6 +60,7 @@ def prompt_of(w, sid):
 def test_the_leads_first_message_says_report_a_check_that_never_comes_and_complete(w):
     text = prompt_of(w, running(w))
     assert "never waited on forever" in text and "cluster complete --summary" in text
+    assert "Additional client feedback can arrive as mail during a round" in text
     assert text.index("cluster complete") < text.index("Build the thing")  # before the brief
 
 
@@ -209,6 +210,74 @@ def test_feedback_review_sends_the_order_back_to_its_lead(w):
                           ).fetchone()
     assert "Rename the flag." in body["body"]
     assert "Rename the flag." in json.dumps(w.claude.transcript(w.session(lead)["short_id"]))
+
+
+def test_review_feedback_during_a_round_is_mailed_to_the_lead_and_keeps_the_state(w):
+    lead = running(w)
+    w.end_turn(lead)
+    with db.write(w.conn):
+        w.conn.execute("UPDATE orders SET main_pr = 99 WHERE order_id = ?", (ORDER,))
+    for _ in range(2):  # the same command id twice: one command, one mail
+        code, out = w.cli("feedback", ORDER, "--kind", "review", "--text", "Add a test for 0.",
+                          "--command-id", "c-more")
+        assert code == 0, out
+    w.sup.config.threaded_queue = False
+    w.sup.tick(w.conn, w.now + 1)
+    assert w.order()["state"] == "running"
+    assert [e for e in w.events("cluster_state") if e.get("reason") == "feedback_review"] == []
+    cmd = w.conn.execute("SELECT state, result FROM commands WHERE command_id = 'c-more'"
+                         ).fetchone()
+    assert cmd["state"] == "applied"
+    assert json.loads(cmd["result"]) == {"order_id": ORDER, "state": "running",
+                                         "delivered": "mail"}
+    mail = w.conn.execute("SELECT body, delivered_at FROM messages WHERE sender = 'client'"
+                          ).fetchall()
+    assert len(mail) == 1 and mail[0]["delivered_at"] is not None
+    assert mail[0]["body"].startswith("Additional review feedback from the client:")
+    assert "Add a test for 0." in json.dumps(w.claude.transcript(w.session(lead)["short_id"]))
+    [ev] = w.events("client_feedback")
+    assert (ev["kind"], ev["state"], ev["command_id"], ev["text"]) == (
+        "review", "running", "c-more", "Add a test for 0.")
+
+
+def test_review_feedback_while_paused_waits_for_the_resume(w):
+    lead = running(w)
+    w.end_turn(lead)
+    w.client("pause", ORDER)
+    w.tick()
+    assert w.order()["state"] == "paused"
+    w.client("feedback", ORDER, "--kind", "review", "--text", "Also cover the empty list.")
+    w.tick()
+    assert w.order()["state"] == "paused"
+    msg = w.conn.execute("SELECT delivered_at FROM messages WHERE sender = 'client'").fetchone()
+    assert msg["delivered_at"] is None  # recorded, not delivered while paused
+    assert w.events("client_feedback")[-1]["state"] == "paused"
+    w.client("resume", ORDER)
+    w.tick()
+    w.tick()
+    assert w.order()["state"] == "running"
+    msg = w.conn.execute("SELECT delivered_at FROM messages WHERE sender = 'client'").fetchone()
+    assert msg["delivered_at"] is not None
+    assert "Also cover the empty list." in json.dumps(
+        w.claude.transcript(w.session(lead)["short_id"]))
+
+
+def test_second_review_feedback_behind_a_pending_first_joins_the_new_round(w):
+    lead = running(w)
+    w.end_turn(lead)
+    with db.write(w.conn):
+        machines.move_order(w.conn, ORDER, "running", "finishing", sets={"main_pr": 99})
+    w.client("feedback", ORDER, "--kind", "review", "--text", "Rename the flag.")
+    w.client("feedback", ORDER, "--kind", "review", "--text", "And the env var.")  # projected
+    w.sup.config.threaded_queue = False
+    w.sup.tick(w.conn, w.now + 1)
+    assert w.order()["state"] == "running"
+    assert [r["state"] for r in w.conn.execute(
+        "SELECT state FROM commands WHERE verb = 'feedback' ORDER BY rowid")] == [
+        "applied", "applied"]
+    assert [e["state"] for e in w.events("client_feedback")] == ["finishing", "running"]
+    text = json.dumps(w.claude.transcript(w.session(lead)["short_id"]))
+    assert "Rename the flag." in text and "And the env var." in text
 
 
 def test_feedback_merged_is_believed_only_when_github_says_so(w):

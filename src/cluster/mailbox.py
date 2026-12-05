@@ -24,6 +24,8 @@ MAX_BODY = 8000
 WORKERS = ("worker", "integrator")
 LIVE_SESSION = ("spawning", "working", "idle", "parked")
 TERMINAL_ORDER = ("merged", "cancelled", "failed")
+#: The sender of the client's messages (`messages.sender`)
+CLIENT = "client"
 #: `inbox` shows the undelivered messages and at most this many recent delivered ones
 RECENT = 10
 
@@ -43,6 +45,20 @@ def _insert(conn: sqlite3.Connection, order_id: str, to: str | None, sender: str
     cur = conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
                        " VALUES (?, ?, ?, ?, ?)", (order_id, to, sender, body, now))
     return int(cur.lastrowid or 0)
+
+
+def client_to_lead(conn: sqlite3.Connection, order_id: str, body: str, now: float) -> int:
+    """The client's message to an order's lead, inside the caller's write: the one path for
+    `send <order_id>` and for review feedback (`commands_apply`); the supervisor's mail stage,
+    the hook or `cluster wait` delivers it"""
+    return _insert(conn, order_id, None, CLIENT, body, now)
+
+
+def client_to_session(conn: sqlite3.Connection, order_id: str, session_id: str, body: str,
+                      now: float) -> int:
+    """The client's follow-up to the session that asked it a question (inside the caller's
+    write), delivered like any other mail"""
+    return _insert(conn, order_id, session_id, CLIENT, body, now)
 
 
 def worker_session(conn: sqlite3.Connection, order_id: str, target: str) -> sqlite3.Row | None:
@@ -87,7 +103,7 @@ def client_send(conn: sqlite3.Connection, order_id: str, text: str, command_id: 
         order = order_row(conn, order_id)
         if order["state"] in TERMINAL_ORDER or order["state"] == "held":
             raise VerbError("invalid_state", order_id=order_id, state=order["state"])
-        mid = _insert(conn, order_id, None, "client", body, ts)
+        mid = client_to_lead(conn, order_id, body, ts)
         return {"ok": True, "contract": CONTRACT, "command_id": command_id,
                 "message_id": mid, "to": "lead"}
 

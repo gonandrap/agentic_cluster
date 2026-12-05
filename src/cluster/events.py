@@ -17,6 +17,7 @@ TYPES = frozenset({
     "edge", "edge_dropped", "pr_opened", "pr_state", "integrated", "needs_repair", "synced",
     "ready_for_main", "merged", "guard_refused", "learning", "stalled", "cleaned",
     "queue_error", "guard_unavailable", "ci_not_reported", "ci_check_skipped",
+    "client_feedback",
 })
 MAX_LIMIT = 1000
 

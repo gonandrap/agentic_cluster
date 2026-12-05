@@ -81,9 +81,9 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 |---|---|---|---|
 | `push` | `--order-id --project --repo <owner/name> --default-branch <name> --title --brief <text or @file>` `[--kind work\|review] [--pr <n>] [--depends-on <order_id,...>] [--model] [--effort] [--ci-check <name>]... [--test-cmd <cmd>] [--ci-timeout <min>] [--bundle <name@version>]` | S | Order `held`. `@file` is read at push and its content stored (UTF-8, at most 64 KiB). Rejects `no_ci` (neither CI flag), `cycle`, `bad_args`, `bad_bundle`. Each `--depends-on` must name an order already pushed, in the same project, not `cancelled` or `failed` (else `bad_args`). `--default-branch` is recorded; no generated branch may contain it (3.1); the supervisor fails the cluster at `starting` if the repository's default branch differs (`default_branch_mismatch`). |
 | `release` | `<order_id>` | S | `held` to `starting`; the supervisor sets it up. |
-| `answer` | `<question_id> <text>` | S | Answers a question owned by `client`. |
-| `send` | `<order_id> <text>` | S | Message to the lead (delivered A). Step 10. |
-| `feedback` | `<order_id> --kind review\|merged\|closed [--text]` | A | Only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`). `review` (needs `--text`): change requests on the `main` PR, to the lead; cluster to `running`. `merged`, `closed`: to `merged`, `cancelled` (also detected by polling). |
+| `answer` | `<question_id> <text>` | S | Answers a question owned by `client` (`cluster client answer` also takes `--text-file <path or ->`). A question the client already answered (an interim `wait`) takes another answer as a follow-up (refused on a `held` or ended order, as `send`): on a `ci_not_reported` question it replaces the answer and the queue handles it as a first answer (`skip-check` under the same rules); on any other, it is mailed to the asker (to the lead once the asker ended) and the question stays answered; `client_feedback` (`follow_up`). |
+| `send` | `<order_id> <text>` | S | Message to the lead (delivered A); the same delivery mid-round review feedback uses. Step 10. |
+| `feedback` | `<order_id> --kind review\|merged\|closed [--text <t> \| --text-file <path or ->]` | A | `merged`, `closed`: only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`); to `merged`, `cancelled` (also detected by polling). `review` (needs text; `--text-file -` reads stdin, not both): in `finishing`/`ready_for_main`, change requests on the `main` PR to the lead, cluster to `running`; in `running` or `paused` (a round in progress), the state is kept and the text is mailed to the lead as additional client feedback (a paused order's lead gets it on resume). Both emit `client_feedback`. |
 | `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. `pause` takes any live state: `running` goes to `paused`; `held`, `starting`, `finishing` and `ready_for_main` are held in place (state kept, sessions stopped, nothing started or resumed) until `resume`. |
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
@@ -103,7 +103,7 @@ A single simple command from a session's Bash tool; identity and role come from 
 | `cluster task cancel <task_id>` | lead | S | Task `cancelled`, its questions withdrawn; the supervisor stops the session. |
 | `cluster edge add <from_task> <to_task>` | lead | S | Declared edge between two of its tasks; a cycle is refused. |
 | `cluster edge drop <edge_id> --reason` | lead | S | Override of an observed edge. |
-| `cluster complete --summary <text>` | lead | S | `running` to `finishing`; refused while a task is not terminal or a command is pending against it. |
+| `cluster complete --summary <text> [--feedback-handled <text>]` | lead | S | `running` to `finishing`; refused while a task is not terminal, a command is pending against it, or client feedback is pending or not yet delivered to the lead. When client mail reached the lead since the last `complete`, `--feedback-handled` (one line per feedback: what was done) is required (`bad_args` naming the message ids); it goes on the `cluster_state` event (`feedback_ids, feedback_handled`) and into the final PR's body. |
 | `cluster wait [--timeout N]` | lead, worker, integrator | read | Blocks until something exists for the caller; prints a bounded digest, one line each; exits (timeout: `timed_out`). One per session: a second is `already_waiting`. An answer or message too long for its line is a preview with its id, not delivered until read whole. |
 | `cluster ask <text>` | lead, worker, integrator | S | To the caller's parent; caller ends its turn, parked. |
 | `cluster claim <qid>` / `answer <qid> <text>` / `escalate <qid>` | lead (`answer`: also the client, 2.1) | S | On questions it owns; another order's question is `unknown_question`, nothing written. |
@@ -145,6 +145,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
 | `ci_not_reported` | `pr, check, head_sha, question_id, task_id`: a required check has no run at all on the PR's head `ci_absent_minutes` (default 5) after the queue first saw it; once per PR, head and check, the lead told and the client asked (`wait` or `skip-check`) |
 | `ci_check_skipped` | `pr, head_sha, check, by`: the client's `skip-check` accepted for that check on that PR at that head |
+| `client_feedback` | `kind` (`review`: `state`, the order's state when applied; `follow_up`: `question_id`), `command_id, text` (first 500 characters), `chars` |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `learning` | `session_id, text` |
@@ -310,7 +311,10 @@ four times the one observed delay) to reappear with a pid (then: keep) before th
 
 **Stalled.** `working` with no hook activity for 30 minutes, except a lead in an unfinished `cluster
 wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-second wait), or
-`blocked` on the roster for a minute: reconcile sets `stalled_at` and emits one `stalled` event;
+`blocked` on the roster for a minute (not a lead waiting on others: inside a `cluster wait` whose
+`waiting_since` is fresher than `STALE_WAIT_S`, or with its turn ended, `idle` or `parked`, while a
+question it asked is open or a task of its order is not terminal; a lead blocked mid-turn is
+flagged as any session): reconcile sets `stalled_at` and emits one `stalled` event;
 the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
 event (`surfaced: true`) for the client.
 

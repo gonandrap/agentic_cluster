@@ -921,6 +921,32 @@ def _retry_stop(conn: sqlite3.Connection, row: sqlite3.Row, ts: float,
     return Decision(row["session_id"], "stopping", row["state"], "abandoned")
 
 
+#: Task states a lead waits on (its workers still have them)
+_LIVE_TASK = ("pending", "running", "asking", "in_queue", "repair")
+
+
+def lead_waits_on_others(conn: sqlite3.Connection, row: sqlite3.Row, now: float) -> bool:
+    """A lead waiting on others, which the roster's LLM classifier reads as `blocked` (real
+    run) though it is not stuck: inside a `cluster wait` whose heartbeat is fresh
+    (`waitverb.STALE_WAIT_S`), or with its turn finished (`idle`, `parked`) while a question
+    it asked is still open or a task of its order is not terminal. A lead blocked mid-turn
+    (a permission prompt, an error) or behind a killed wait is not exempt"""
+    from .waitverb import STALE_WAIT_S
+
+    if row["role"] != "lead":
+        return False
+    if row["waiting_since"] is not None and now - float(row["waiting_since"]) < STALE_WAIT_S:
+        return True
+    if row["state"] not in ("idle", "parked"):
+        return False
+    if conn.execute("SELECT 1 FROM questions WHERE asker_session_id = ? AND state IN"
+                    " ('open', 'claimed') LIMIT 1", (row["session_id"],)).fetchone():
+        return True
+    marks = ",".join("?" * len(_LIVE_TASK))
+    return conn.execute(f"SELECT 1 FROM tasks WHERE order_id = ? AND state IN ({marks}) LIMIT 1",
+                        (row["order_id"], *_LIVE_TASK)).fetchone() is not None
+
+
 def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: float,
            blocked: MutableMapping[str, float], stall_after: float, blocked_window: float,
            copies: list[str]) -> Decision:
@@ -929,7 +955,8 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     wait` excepted); each sets `stalled_at` and emits one `stalled` event (`reason` names
     which); hook activity after `stalled_at` clears it. A `blocked` session whose last turn
     ended on a usage limit is an `error` with reason `usage_limit` and the CLI's text in
-    `detail`: the order waits for the reset, it is not nudged"""
+    `detail`: the order waits for the reset, it is not nudged. A lead the roster's classifier
+    calls `blocked` while it waits on others (`lead_waits_on_others`) is not: that is its job"""
     sid = row["session_id"]
     activity = row["last_hook_at"] or row["created_at"]
     reason, minutes = None, 0
@@ -938,6 +965,9 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
         if hit is not None:
             blocked.pop(sid, None)
             return Decision(sid, "error", row["state"], UsageLimit.code, copies, detail=hit)
+    if entry.state == "blocked" and lead_waits_on_others(conn, row, ts):
+        blocked.pop(sid, None)
+    elif entry.state == "blocked":
         since = blocked.setdefault(sid, ts)
         if ts - since >= blocked_window:
             reason, minutes = "blocked", int((ts - since) // 60)
