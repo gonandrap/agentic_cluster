@@ -431,9 +431,9 @@ REPO_FIELDS = {"squashMergeAllowed", "mergeCommitAllowed", "rebaseMergeAllowed",
 
 
 def repo_view(data: dict, args: list[str]) -> str:
-    opts, rest = _opts(args, REPO | {"--json"})
+    opts, rest = _opts(args, {"--json"})  # as real gh: the repository is positional only
     if rest:
-        opts.setdefault("--repo", rest[0])
+        opts["--repo"] = rest[0]
     repo, bare = _repo(data, opts)
     head = git("--git-dir", bare, "symbolic-ref", "--short", "HEAD").stdout.strip()
     info = {**_settings(data, repo), "nameWithOwner": repo,
