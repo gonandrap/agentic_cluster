@@ -6,9 +6,13 @@ caller's task branch. Anything else (a PR into the default branch, another sessi
 closed PR) is refused (`pr_mismatch`). Then, in one write, the task goes `running` or `repair`
 to `in_queue` and the `prs` row the merge queue reads is created (`pr_opened`) or refreshed.
 
-`review <n> --pass|--fail --notes` writes `review_state` and `review_notes` on that PR's row,
-only from the reviewer the queue assigned (`reviewer_session_id`) and only while
-`review_state` is `assigned`, by compare-and-set: one verdict per assignment.
+`review <n> --pass|--fail --notes [--findings N]` writes `review_state` and `review_notes` on
+that PR's row, only from the reviewer the queue assigned (`reviewer_session_id`) and only while
+`review_state` is `assigned`, by compare-and-set: one verdict per assignment. The verdict is
+recorded with a `reviewed` event: the PR, its review round (1 for its first verdict, then 2,
+...: counted from the applied `review` commands of that PR, so verdicts given before this event
+existed count too), the verdict, the findings count (null when not given), the reviewer and
+when its session started (`started_at`); the event's `ts` is the verdict's time.
 """
 
 import json
@@ -105,10 +109,23 @@ def delivered(conn: sqlite3.Connection, caller: Caller, number: int, view: dict[
 VERDICTS = ("pass", "fail")
 
 
+def review_round(conn: sqlite3.Connection, order_id: str, number: int) -> int:
+    """The review round the next verdict on PR `number` is: one past the applied `review`
+    commands on it (inside the verb's write, before its own command row is stored)"""
+    done = 0
+    for r in conn.execute("SELECT args FROM commands WHERE verb = 'review' AND order_id = ?"
+                          " AND state = 'applied'", (order_id,)):
+        if json.loads(r["args"]).get("pr") == number:
+            done += 1
+    return done + 1
+
+
 def review(conn: sqlite3.Connection, caller: Caller, number: int, verdict: str, notes: str,
-           now: float) -> dict[str, Any]:
+           now: float, *, findings: int | None = None) -> dict[str, Any]:
     if verdict not in VERDICTS:
         raise VerbError("bad_args", detail="--pass or --fail")
+    if findings is not None and findings < 0:
+        raise VerbError("bad_args", detail="--findings is a count, 0 or more")
     notes = notes.strip()
     if not notes:
         raise VerbError("bad_args", detail="a verdict needs --notes")
@@ -125,5 +142,13 @@ def review(conn: sqlite3.Connection, caller: Caller, number: int, verdict: str, 
         (verdict, notes[:8000], now, caller.order_id, number, caller.session_id))
     if cur.rowcount != 1:
         raise VerbError("state_changed", state=pr["review_state"])
+    assert caller.order_id
+    started = conn.execute("SELECT created_at FROM sessions WHERE session_id = ?",
+                           (caller.session_id,)).fetchone()
+    round_ = review_round(conn, caller.order_id, number)
+    events.append_for_order(conn, "reviewed", caller.order_id, ts=now, task_id=pr["task_id"],
+                            pr=number, round=round_, verdict=verdict, findings=findings,
+                            reviewer_session_id=caller.session_id,
+                            started_at=None if started is None else started["created_at"])
     return {"ok": True, "contract": CONTRACT, "pr": number, "review_state": verdict,
-            "next": "end your turn"}
+            "round": round_, "next": "end your turn"}

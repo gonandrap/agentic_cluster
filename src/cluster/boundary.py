@@ -40,8 +40,11 @@ def code_for(result: dict[str, Any]) -> int:
             "schema_too_new": INTERNAL}.get(str(result.get("error")), REFUSED)
 
 
-def guarded(fn: Callable[[], dict[str, Any]], as_json: bool) -> int:
-    """Run a verb body, print its one object, return its exit code; nothing escapes"""
+def guarded(fn: Callable[[], dict[str, Any]], as_json: bool,
+            render: Callable[[dict[str, Any]], str] | None = None) -> int:
+    """Run a verb body, print its one object, return its exit code; nothing escapes.
+    `render`: a verb's human-readable form of a successful result, printed instead of the
+    indented object when `--json` is not given (a refusal is always the object)"""
     try:
         result = fn()
     except VerbError as exc:
@@ -55,6 +58,14 @@ def guarded(fn: Callable[[], dict[str, Any]], as_json: bool) -> int:
             result = _internal(exc)
     except Exception as exc:  # noqa: BLE001 - the boundary: a crash is reported, not raised
         result = _internal(exc)
+    if render is not None and not as_json and result.get("ok"):
+        try:
+            text = render(result)
+        except Exception as exc:  # noqa: BLE001 - the boundary: a crash is reported
+            result = _internal(exc)
+        else:
+            print(text)
+            return OK
     emit(result, as_json)
     return code_for(result)
 

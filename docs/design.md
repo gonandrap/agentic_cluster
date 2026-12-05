@@ -88,6 +88,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
+| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`. Works for finished and cleaned-up orders. |
 | `events` | `--after <id> [--limit n]` | read | Events in id order. |
 | `inbox` | | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`. Step 13. |
 
@@ -112,7 +113,7 @@ A single simple command from a session's Bash tool; identity and role come from 
 | `cluster send <task_id\|session_id\|lead> <text>` | lead, worker, integrator | S | Lead to its own order's workers, worker to its lead; anything else `message_refused`. |
 | `cluster inbox [--id N]` | lead, worker, integrator | read | The caller's new messages (now delivered) and recent ones; `--id`: one of its messages whole, now delivered. |
 | `cluster delivered --pr <n>` | worker, integrator | S | PR base `cluster/<id>` and head the caller's branch, checked through `gh`; task `in_queue`. |
-| `cluster review <pr> --pass\|--fail --notes <text>` | reviewer | S | Only from that PR's assigned reviewer, once per assignment. |
+| `cluster review <pr> --pass\|--fail --notes <text> [--findings N]` | reviewer | S | Only from that PR's assigned reviewer, once per assignment. `--findings`: how many real defects the notes name (a non-negative integer; the reviewer's role text asks for it). Emits `reviewed`; the result carries its `round`. |
 | `cluster learning <text>` | all | S | Emits `learning`. |
 
 ### 2.3 Events
@@ -126,7 +127,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `command_failed` | `command_id, verb, error` |
 | `cluster_state` | `from, to, reason`; `held: true` (`from` = `to`) when a pause holds a live state in place, `held: false` when it is lifted; with reason `ceiling`: `sessions, max_sessions, hours, max_hours` |
 | `task_state` | `task_id, from, to, reason, pr` (`from` null, reason `created`: a new task) |
-| `session` | `session_id, role, task_id, parent_session_id, state, model, transcript_path, api_calls, first_call_reads, last_call_reads, start_context, usage {input, output, cache_read, cache_write}` (per turn) |
+| `session` | `session_id, role, task_id, parent_session_id, state, model, transcript_path, api_calls, first_call_reads, last_call_reads, start_context, usage {input, output, cache_read, cache_write}` (per turn), `counted {input, output, cache_read, cache_write, api_calls}` (everything this read counted, which may span turns: summing `counted` gives the session's total; absent on events before it existed) |
 | `question` | `question_id, asker_session_id, owner, level, text, deadline` |
 | `claimed` | `question_id, owner, lease_until` |
 | `escalated` | `question_id, from_owner, to_owner, level, cause` (`timeout`, `explicit`, `owner_lost`) |
@@ -145,6 +146,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `queue_error` | `stage` (`gh`, `git`), `error`: a failed call inside a queue tick, once per distinct error |
 | `ci_not_reported` | `pr, check, head_sha, question_id, task_id`: a required check has no run at all on the PR's head `ci_absent_minutes` (default 5) after the queue first saw it; once per PR, head and check, the lead told and the client asked (`wait` or `skip-check`) |
 | `ci_check_skipped` | `pr, head_sha, check, by`: the client's `skip-check` accepted for that check on that PR at that head |
+| `reviewed` | `task_id, pr, round` (1 for the PR's first verdict, then 2, ...), `verdict` (`pass`, `fail`), `findings` (null when not given), `reviewer_session_id, started_at` (the reviewer session's start); the event's `ts` is the verdict's time |
 | `client_feedback` | `kind` (`review`: `state`, the order's state when applied; `follow_up`: `question_id`), `command_id, text` (first 500 characters), `chars` |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
@@ -232,10 +234,33 @@ inserted `failed`. **Edge:** `active` to `dropped` (`edge_dropped`).
 
 `{contract, as_of, projects: {<p>: {live_count, held: [order_id, oldest first], clusters: [{order_id,
 cluster_id, title, state, reason, main_pr, tasks: [{task_id, kind, state, pr, sessions}],
-sessions, questions, prs}], edges}}}`; a cluster's `sessions` are those without a task (the
+sessions, questions, prs, rounds, totals}], edges}}}`; a cluster's `sessions` are those without a task (the
 lead). `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage}`. Never settings, env, prompts or transcript text.
+
+**Review telemetry** (additive; derived from the store, nothing new is written but the `reviewed`
+event and the `session` event's `counted`; `src/cluster/telemetry.py`). Missing data is null,
+never estimated. A PR object also carries:
+
+| Field | Meaning |
+|---|---|
+| `review_rounds` | verdicts given on it (its applied `review` commands, so older orders count too) |
+| `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` `{input, output, cache_read, cache_write, api_calls}` or null when none was counted |
+| `ci_red_repairs` | its moves to `repair` with reason `ci_red` |
+| `opened_at`, `first_review_at`, `merged_at` | the row's creation (`delivered`), the first verdict, its `integrated`/`merged` |
+
+A cluster also carries `rounds` and `totals`. Round 1 (`kind: build`) starts at the release
+(`cluster_state` `held` to `starting`); each later round (`kind: feedback`) at a `cluster_state`
+with reason `feedback_review` (client review feedback accepted on the PR to the default branch,
+with its `client_feedback`; feedback mailed while a round runs starts none). A round: `{round, kind,
+started_at, ready_at` (its first `ready_for_main`), `sessions` (created in it, by role), `usage`
+(by role, the sum of `counted` of the `session` events in it; null for a role with older events),
+`prs` (internal PRs opened in it), `review_rounds` (verdicts given in it), `reviewed_prs,
+first_pass_prs, first_pass_rate}` (of its PRs reviewed at least once, those whose first verdict was
+`pass`; null with none). `totals`: `{rounds, prs` (internal), `review_rounds, reviewed_prs,
+first_pass_prs, first_pass_rate, ci_red_repairs, sessions, usage` (by role, from the sessions'
+running totals), `sessions_without_usage}` (by role: sessions no usage was ever counted for).
 
 ## 3. Internals
 
@@ -414,7 +439,10 @@ turn started as soon as the background command finished, with nobody attached (4
 had ended). Fallback: a lead event unread for 10 minutes while the lead is idle goes by guarded
 resume.
 
-**Usage.** At each Stop the supervisor reads the turn's transcript entries: API calls are distinct
+**Usage.** At each Stop, and once more whenever a session is stopped, ends or is lost (any role:
+a reviewer is stopped right after its verdict, before its turn ends), the supervisor reads the
+transcript past what it already counted (one offset, compare-and-set: nothing is counted twice).
+The transcript's path is recorded at the first PostToolUse or Stop. It reads the turn's transcript entries: API calls are distinct
 assistant `message.id`s; a call's reads are `input + cache_read + cache_write`; `start_context` is
 the first call's reads in the session's first turn. Entries with model `<synthetic>` (written for an
 interrupted tool call) are not API calls.
@@ -576,7 +604,7 @@ several (two sessions ran the identical command): refused. The process's `CLUSTE
 picks a record (under `--bg` a session's process environment is not trustworthy); set and naming
 another session than the record's, the call is refused (`forged_session`). A script's verb call has no record.
 
-PostToolUse (paths, mail), Stop (turn end, usage) and StopFailure never block; failures are logged.
+PostToolUse (paths, mail, the transcript's path), Stop (turn end, usage) and StopFailure never block; failures are logged.
 
 **Pre-push hooks.** The clone's hook refuses any remote ref but `refs/heads/work/<cluster_id>/*`. The
 supervisor pushes with `-c core.hooksPath=$CLUSTER_HOME/hooks/supervisor`, whose hook refuses a

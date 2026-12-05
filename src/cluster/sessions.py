@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import Any
 
 from . import db, events, harness, ids, layout, machines, prepush, roster, transcript, trust
-from .errors import StateChanged, VerbError
+from .errors import Busy, StateChanged, VerbError
 from .orders import order_row
 
 #: Seconds a session without a process that we did not stop gets to come back by itself
@@ -286,8 +286,10 @@ def _lose(conn: sqlite3.Connection, session_id: str, reason: str, now: float | N
         row = session_row(conn, session_id)
         if row["state"] in TERMINAL:
             return None
-        return machines.move_session(conn, session_id, row["state"], "lost",
-                                     fields={"reason": reason, **fields}, now=now)
+        moved = machines.move_session(conn, session_id, row["state"], "lost",
+                                      fields={"reason": reason, **fields}, now=now)
+    count_final_usage(conn, session_id)
+    return moved
 
 
 def _abandon(conn: sqlite3.Connection, session_id: str, reason: str, **fields: Any) -> None:
@@ -304,6 +306,7 @@ def _abandon(conn: sqlite3.Connection, session_id: str, reason: str, **fields: A
                                 parent_session_id=row["parent_session_id"], state=row["state"],
                                 model=row["model"], transcript_path=row["transcript_path"],
                                 reason=reason, abandoned=True, **fields)
+    count_final_usage(conn, session_id)
 
 
 def _stop_remove(row: sqlite3.Row, shorts: Sequence[str] | None, env: Mapping[str, str],
@@ -717,9 +720,11 @@ def _resumed(conn: sqlite3.Connection, session_id: str, short: str) -> sqlite3.R
 
 def stop(conn: sqlite3.Connection, session_id: str, *, end: bool = False,
          remove: bool = False, env: Mapping[str, str] | None = None,
-         wait: float = STOP_WAIT_S) -> sqlite3.Row:
+         wait: float = STOP_WAIT_S, home: Path | None = None) -> sqlite3.Row:
     """Stop the session's process (recorded as stopped by us, guard 3); `end` also moves it
-    to `ended`, `remove` also runs `claude rm`. Idempotent."""
+    to `ended`, `remove` also runs `claude rm`. Then its usage is counted once more
+    (`count_final_usage`): a session stopped before its turn ended is not left uncounted.
+    Idempotent."""
     row = session_row(conn, session_id)
     if row["short_id"]:
         if not stop_process(row["short_id"], env, wait):
@@ -734,6 +739,7 @@ def stop(conn: sqlite3.Connection, session_id: str, *, end: bool = False,
         if end and row["state"] not in TERMINAL:
             row = machines.move_session(conn, session_id, row["state"], "ended",
                                         fields={"reason": "stopped"})
+    count_final_usage(conn, session_id, home=home)
     return row
 
 
@@ -1105,8 +1111,21 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
                 state=row["state"], model=row["model"], transcript_path=path,
                 api_calls=wake.api_calls, first_call_reads=wake.first_call_reads,
                 last_call_reads=wake.last_call_reads, start_context=start,
-                start_context_target=target, usage=wake.totals())
+                start_context_target=target, usage=wake.totals(), counted=u.totals())
     return u
+
+
+def count_final_usage(conn: sqlite3.Connection, session_id: str, *,
+                      home: Path | None = None) -> transcript.Usage | None:
+    """`record_usage` once more when a session is stopped or ends, whatever its role: a session
+    stopped before its turn ended (a reviewer right after its verdict) would otherwise never be
+    counted, since the turn-end count needs `last_turn_at`. The same offset compare-and-set as
+    the turn-end count, so nothing is counted twice. Never raises for an unreadable transcript
+    or a busy store: the supervisor's `turns` stage counts an ended session once more."""
+    try:
+        return record_usage(conn, session_id, home=home)
+    except (OSError, ValueError, Busy):
+        return None
 
 
 # -- cleanup (step 5's seam)
@@ -1141,6 +1160,7 @@ def stop_sessions(conn: sqlite3.Connection, order_id: str, *,
             if ended:
                 machines.move_session(conn, row["session_id"], current["state"], "ended",
                                       fields={"reason": "cleanup"})
+        count_final_usage(conn, row["session_id"])
         if mine or ended:
             done.append(row["session_id"])
     return done

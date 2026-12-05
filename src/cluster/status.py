@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, machines
+from . import CONTRACT, db, machines, telemetry
 from .errors import VerbError
 
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
@@ -42,14 +42,16 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
                  for q in conn.execute(
                      "SELECT * FROM questions WHERE order_id = ? AND state IN (?, ?)"
                      " ORDER BY created_at, rowid", (oid, *OPEN_QUESTIONS))]
+    tel = telemetry.order_telemetry(conn, o)
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "head_sha": p["head_sha"], "ci_state": p["ci_state"],
-            "review_state": p["review_state"], "state": p["state"]}
+            "review_state": p["review_state"], "state": p["state"],
+            **tel["prs"][p["number"]]}
            for p in conn.execute("SELECT * FROM prs WHERE order_id = ? ORDER BY number", (oid,))]
     return {"order_id": oid, "cluster_id": o["cluster_id"], "title": o["title"],
             "state": o["state"], "reason": o["reason"], "main_pr": o["main_pr"],
             "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
-            "prs": prs}
+            "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"]}
 
 
 def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:

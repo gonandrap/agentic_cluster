@@ -23,6 +23,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "purge": "delete what a failed cluster kept",
         "status": "what the UI shows",
         "events": "events after a cursor",
+        "report": "review telemetry of one order: per PR, per round",
         "inbox": "client-owned questions, ready and failed orders",
     },
     "Lead verbs (2.2)": {
@@ -68,6 +69,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "sync": ("cluster.client_verbs:run", 3),
     "status": ("cluster.client_verbs:run", 3),
     "events": ("cluster.client_verbs:run", 3),
+    "report": ("cluster.client_verbs:run", 3),
     "send": ("cluster.mailbox:send_verb", 10),
     "purge": ("cluster.commands_apply:purge_verb", 9),
     # `inbox` is a client verb (2.1, step 13) and a session verb (2.2): a verb record routes
