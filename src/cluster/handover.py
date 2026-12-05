@@ -44,7 +44,9 @@ def _cluster_branch(order: sqlite3.Row) -> str:
 #: Rules the real runs showed a lead needs from its first message
 LEAD_RULES = ("A task whose PR cannot get a required check (`ci_not_reported`, a CI timeout) "
               "is reported to the user with `cluster ask`, never waited on forever. Once every "
-              "task is merged, finish with `cluster complete --summary '<what it delivered>'`. "
+              "task is merged, finish with `cluster complete --summary '<summary>'`: the summary "
+              "is the PR body, Markdown with real line breaks inside the quotes, any heading "
+              "this order requires on its own line. "
               "Additional client feedback can arrive as mail during a round: fold it into the "
               "open tasks or a new task before you complete, then say what was done about "
               "each with `cluster complete --feedback-handled '<one line each>'`.")

@@ -44,6 +44,24 @@ Only one `client run` at a time (`flock` on `$CLUSTER_HOME/client.lock`); a seco
 `client_running`. Every command prints one JSON object (`--json`: on one line); `run` also prints
 its notices, one line each, before that object.
 
+## The body of the PR to the default branch
+
+The cluster writes it from the lead's latest `cluster complete --summary`, byte for byte (through
+`gh --body-file`), followed by the skipped-checks and feedback-handled sections and the footer; it
+rewrites it on every round and on every re-sync with the default branch. A summary the lead passed
+as one line arrives as one paragraph: a heading a project's CI requires on its own line is then
+missing. To repair an order already at `ready_for_main`:
+
+- Ask for it as review feedback: a `/cluster` comment on the PR such as `/cluster re-complete with
+  the same summary as Markdown, the heading "## How to validate in production" on its own line`.
+  The order goes back to `running`, the lead completes again (no task is needed), and the body is
+  rewritten; CI is re-verified on the same head.
+- Editing the body on GitHub by hand holds only until the cluster next writes it (the next round or
+  re-sync), which puts the stored summary back.
+
+There is no verb that replaces the stored summary without a round: the lead's session is stopped
+while the order is `ready_for_main`, and `complete` is accepted only from `running`.
+
 ## Several leads on one home: filters and guards
 
 Each project's lead reads and acts on its own project only. Without these flags every output is as

@@ -1,5 +1,6 @@
 """The merge queue on a local bare remote and the fake `gh` (design 3.10, step 12)"""
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -715,6 +716,42 @@ def test_the_final_pr_body_lists_the_client_feedback_handled(w):
     w.tick()
     body = w.pr(w.order()["main_pr"])["body"]
     assert "**Client feedback handled:**\nempty cart: covered by t-2" in body
+
+
+#: A lead's Markdown summary: a heading a project's CI greps for on its own line, blank lines,
+#: a list, a fenced block, `$` and backticks (no apostrophe: the lead single-quotes it)
+SUMMARY_MD = ("Delivered the report.\n\n## How to validate in production\n\nRun:\n\n"
+              "```bash\necho \"$HOME\" | wc -c\n```\n\n- reads `cluster status`\n"
+              "- costs $5\n\n  indented line\nlast line")
+
+
+def test_a_multi_line_summary_reaches_the_final_pr_body_byte_for_byte_on_create_and_update(w):
+    """Regression: a flattened body lost a required `## ...` heading. The lead's Bash call is
+    split as the shell does, parsed by the verb, stored, and written through `gh` unchanged"""
+    import shlex
+
+    from cluster import session_verbs
+
+    typed = f"cluster complete --summary '{SUMMARY_MD}'"
+    ns = session_verbs._parser("complete").parse_args(shlex.split(typed)[2:])
+    assert ns.summary == SUMMARY_MD
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w, ns.summary)
+    w.tick()
+    footer = (f"\n\n---\nOpened by the cluster for order {OID} ({BRANCH}). The cluster never "
+              "merges this PR: you do.")
+    number = w.order()["main_pr"]
+    assert w.pr(number)["body"] == SUMMARY_MD + footer
+    # a later round's summary replaces it, still byte for byte
+    second = SUMMARY_MD.replace("Delivered the report.", "Round two:\n\n1. fixed\n2. retested")
+    with db.write(w.conn):
+        w.conn.execute("UPDATE commands SET args = ? WHERE command_id = 'c-done'",
+                       (json.dumps({"summary": second, "feedback_handled": "a: done"}),))
+    w.tick()
+    assert w.pr(number)["body"] == (second + "\n\n**Client feedback handled:**\na: done"
+                                    + footer)
+    assert any(c["argv"][:2] == ["pr", "edit"] for c in w.gh.calls())
 
 
 def _main_merges(w: World) -> list[list[str]]:

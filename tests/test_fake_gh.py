@@ -122,6 +122,24 @@ def test_edit_base(remote, fake_gh):
     assert gh("pr", "edit", n, "--base", "nope", check=False).returncode == 1
 
 
+def test_body_file_is_kept_byte_for_byte(remote, fake_gh, tmp_path):
+    """Like real gh: no newline translation, no stripping; `-` reads stdin; an edit without a
+    body keeps it"""
+    branch(remote[1], "work/k-1/t-1", "b.txt", "two\n")
+    text = "# T\r\n\r\n## How to validate\n\n```sh\necho `x` $Y\n```\n  \n"
+    f = tmp_path / "body.md"
+    f.write_bytes(text.encode())
+    out = gh("pr", "create", "--base", "cluster/k-1", "--head", "work/k-1/t-1", "--title", "t",
+             f"--body-file={f}")
+    n = out.stdout.strip().rsplit("/", 1)[-1]
+    assert view(n, "body") == {"body": text}
+    subprocess.run(["gh", "pr", "edit", n, "--body-file", "-", "--repo", REPO],
+                   input="two\n\nlines\n", text=True, check=True, capture_output=True)
+    assert view(n, "body") == {"body": "two\n\nlines\n"}
+    gh("pr", "edit", n, "--title", "t2")
+    assert view(n, "body") == {"body": "two\n\nlines\n"}
+
+
 @pytest.mark.parametrize("status", [200, 403, 404])
 def test_api_ruleset_read(fake_gh, status):
     path = f"repos/{REPO}/rulesets"
