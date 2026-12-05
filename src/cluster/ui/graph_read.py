@@ -18,7 +18,9 @@ from typing import Any
 from .. import machines
 
 OPEN_ORDER_STATES = tuple(sorted(machines.CLUSTER.states - machines.CLUSTER.terminal))
-OPEN_TASK_STATES = tuple(sorted(machines.TASK.states - machines.TASK.terminal))
+#: `integrated` has one move (the lead's reopen) but is not open work
+OPEN_TASK_STATES = tuple(sorted(machines.TASK.states - machines.TASK.terminal
+                                - {"integrated"}))
 MAX_EDGES = 300
 MAX_NODES = 500
 TITLE_MAX = 120

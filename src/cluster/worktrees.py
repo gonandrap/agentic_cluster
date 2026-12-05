@@ -58,6 +58,11 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
     `origin/cluster/<id>`, trust it, and return its path. Idempotent."""
     cluster_id, default_branch, clone = _context(conn, order_id, home)
     branch = layout.task_branch(cluster_id, task_id, default_branch)
+    row = conn.execute("SELECT branch FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    recorded = row["branch"] if row is not None else None
+    if recorded and recorded != branch and recorded.startswith(f"{branch}-r") and (
+            layout.branch_task_id(recorded.rsplit("/", 1)[-1]) == task_id):
+        branch = recorded  # a reopened task's own `-r<n>` branch (design 3.11)
     path = layout.task_worktree(cluster_id, task_id, home)
     prepush.ensure_guard(clone, home)
     gitcmd.run("worktree", "prune", cwd=clone)
@@ -99,9 +104,13 @@ def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, 
             gitcmd.run("worktree", "remove", "--force", str(path), cwd=clone)
             removed = True
         branch = f"work/{cluster_id}/{task_id}"
-        if _has_branch(clone, branch):
-            gitcmd.run("branch", "-q", "-D", branch, cwd=clone)
-            removed = True
+        # and its reopen branches `<branch>-r<n>` (design 3.11)
+        reopened = gitcmd.run("for-each-ref", "--format=%(refname:short)",
+                              f"refs/heads/{branch}-r*", cwd=clone, check=False).stdout.split()
+        for b in [branch, *reopened]:
+            if _has_branch(clone, b):
+                gitcmd.run("branch", "-q", "-D", b, cwd=clone)
+                removed = True
         gitcmd.run("worktree", "prune", cwd=clone)
     if path.exists():
         shutil.rmtree(path)

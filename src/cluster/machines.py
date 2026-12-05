@@ -59,14 +59,16 @@ CLUSTER = Machine("cluster", "orders", ("order_id",), _table(
     merged=(), cancelled=(), failed=(),
 ), stamps_updated_at=True)
 
-#: Task, design 2.4. `asking` returns to the state it was entered from (`asked_from`)
+#: Task, design 2.4. `asking` returns to the state it was entered from (`asked_from`).
+#: `integrated -> running` is the lead's `task reopen` (its own worker, resumed); `running ->
+#: integrated` only takes a reopen back when that worker could not be resumed (`reopen.fail`)
 TASK = Machine("task", "tasks", ("task_id",), _table(
     pending=("running", "failed", "cancelled"),
-    running=("asking", "in_queue", "failed", "cancelled"),
+    running=("asking", "in_queue", "integrated", "failed", "cancelled"),
     asking=("running", "repair", "failed", "cancelled"),
     in_queue=("repair", "integrated", "failed", "cancelled"),
     repair=("in_queue", "asking", "failed", "cancelled"),
-    integrated=(), failed=(), cancelled=(),
+    integrated=("running",), failed=(), cancelled=(),
 ), stamps_updated_at=True)
 
 #: Question, design 2.4: `open -> open` is escalation to the owner's parent

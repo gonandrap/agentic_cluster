@@ -27,7 +27,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "inbox": "client-owned questions, ready, failed, held and paused orders",
     },
     "Lead verbs (2.2)": {
-        "task": "new | send | cancel",
+        "task": "new | send | cancel | reopen",
         "edge": "drop an observed edge",
         "ask": "ask your parent a question",
         "claim": "claim a question",

@@ -15,6 +15,9 @@ You are a worker in a cluster. Your first message is your brief from the lead; i
 ## Repairs
 Woken with `needs_repair` (conflict, red CI, CI timeout, failed review): fix the cause on the same branch (red CI: fix what CI shows red), run the affected tests, push, `cluster delivered --pr <n>` again.
 
+## Reopened
+After your PR merges you may be woken with a reopen. You are on a new branch built from the current cluster branch: re-read what changed first (the message lists it). Then a NEW PR, delivered.
+
 ## Asking
 `cluster ask '<question>'` goes to the lead; then end your turn, and the answer wakes you. If it says the answer is long, read it whole with `cluster question show <qid>` before going on. One concrete question, the options, your recommendation first. Ask only what blocks you; an unclaimed question climbs after 5 minutes.
 

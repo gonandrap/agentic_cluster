@@ -36,9 +36,10 @@ Internal PRs (task branch -> `cluster/<id>`) merge without the client:
   of the two makes. Anything else, or the PR leaving `current`, resets the review.
 - **Merge**: re-read; base and head must still be what was verified; `gh pr merge
   --match-head-commit`; a `main_sync` task by fast-forward push.
-- **After**: task `integrated`, worker ended, lead told, lead checkout refreshed; the remote
-  task branch deleted only when its tip is on the integration branch or is the head of that
-  task's merged PR.
+- **After**: task `integrated`, its integrator ended and its worker left resting (stopped,
+  resumable, its worktree kept) for a lead's reopen until the order ends (`reopen`), lead
+  told, lead checkout refreshed; the remote task branch deleted only when its tip is on the
+  integration branch or is the head of that task's merged PR.
 - **Repair**: the worker if alive (mailbox), else an integrator on the PR's own head branch;
   the queue moves on.
 - **Cancelled tasks**: their PRs are never taken, and are closed (`ghcmd.close_pr`).
@@ -63,7 +64,19 @@ import sqlite3
 import uuid
 from typing import Any
 
-from . import db, events, ghcmd, gitcmd, graph, layout, machines, mainsync, prepush, questions
+from . import (
+    db,
+    events,
+    ghcmd,
+    gitcmd,
+    graph,
+    layout,
+    machines,
+    mainsync,
+    prepush,
+    questions,
+    reopen,
+)
 from . import queuestate as qs
 from .errors import StateChanged, VerbError
 from .orders import order_row
@@ -252,6 +265,11 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
         except (ghcmd.GhError, gitcmd.GitError) as exc:
             result.error = str(exc)
             qs.record_error(ctx, "gh" if isinstance(exc, ghcmd.GhError) else "git", str(exc))
+        except VerbError as exc:  # a backstop: a refusal is recorded and told, never raised
+            if isinstance(exc, (db.Busy, StateChanged)):
+                raise  # a race: the caller's retry handles it, as before
+            result.error = f"{exc.error}: {exc.fields}"
+            qs.record_error(ctx, "verb", result.error)
         result.state = ctx.order()["state"]
         return result
     finally:
@@ -957,6 +975,7 @@ def _land(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], head: str, method: s
                 (ctx.order_id, number, tid, ctx.branch, head, merge_sha, ctx.now, ctx.now))
         machines.move_task(ctx.conn, tid, "in_queue", "integrated", reason="merged",
                            now=ctx.now)
+        reopen.merged(ctx.conn, tid, number, ctx.now)
         events.append_for_order(ctx.conn, "integrated", ctx.order_id, ts=ctx.now, task_id=tid,
                                 pr=number, merge_sha=merge_sha, method=method)
         qs.tell(ctx.conn, ctx.order_id,
@@ -1026,8 +1045,12 @@ def _spawn_repairer(ctx: Ctx, task_id: str) -> None:
     saved = qs.get(ctx.conn, qs.key(task_id, "repair")) or {}
     cause = saved.get("cause") or task["reason"] or "ci_red"
     brief = saved.get("brief") or f"Repair PR #{task['pr']} ({cause})."
-    sid = ctx.sessions.spawn_integrator(ctx.conn, ctx.order_id, task_id, _task_branch(ctx, task),
-                                        brief)
+    try:
+        sid = ctx.sessions.spawn_integrator(ctx.conn, ctx.order_id, task_id,
+                                            _task_branch(ctx, task), brief)
+    except VerbError as exc:
+        _repairer_unstartable(ctx, task, exc)
+        return
     if sid is None:
         ctx.wait(task_id, "waiting for a repairer to be spawned")
         return
@@ -1036,6 +1059,32 @@ def _spawn_repairer(ctx: Ctx, task_id: str) -> None:
                                 task_id=task_id, pr=saved.get("pr", task["pr"]), cause=cause,
                                 repairer_session_id=sid)
     ctx.did(f"integrator {sid} repairs {task_id}")
+
+
+def _repairer_unstartable(ctx: Ctx, task: sqlite3.Row, exc: VerbError) -> None:
+    """A repairer that cannot be started for one task (its worktree refused, ...) never stops
+    the order's queue: a `queue_error` event for that task, and its repair given up where the
+    lead sees it. A reopened task's reopen fails (the task is `integrated` again on its merged
+    PR, design 3.11); any other task fails (`repair_unstartable`)"""
+    tid = task["task_id"]
+    detail = str(exc.fields.get("detail") or exc.fields)[:300]
+    why = f"no repairer could be started ({exc.error}: {detail[:200]})"
+    with db.write(ctx.conn):
+        events.append_for_order(ctx.conn, "queue_error", ctx.order_id, ts=ctx.now,
+                                stage="repairer", task_id=tid, pr=task["pr"], error=exc.error,
+                                detail=detail)
+    if reopen.live(ctx.conn, tid):
+        reopen.fail(ctx.conn, tid, why, ctx.now)
+    else:
+        with db.write(ctx.conn):
+            cur = _task(ctx, tid)
+            if cur is not None and cur["state"] == "repair":
+                questions.withdraw_for_task(ctx.conn, tid, "task_ended", ctx.now)
+                machines.move_task(ctx.conn, tid, "repair", "failed",
+                                   reason="repair_unstartable", now=ctx.now)
+                qs.tell(ctx.conn, ctx.order_id, f"Task {tid} failed: {why}. Decide what "
+                        "replaces it.", ctx.now)
+    ctx.did(f"repair of {tid} given up: {exc.error}")
 
 
 def _branch_landed(ctx: Ctx, task: sqlite3.Row, tip: str) -> bool:
@@ -1075,8 +1124,8 @@ def _tidy(ctx: Ctx) -> None:
                     qs.tell_once(ctx, f"kept/{t['task_id']}",
                                  f"task {t['task_id']} is integrated but its branch {branch} "
                                  f"has commits past what merged ({qs.short(tip)}): kept.")
-            if qs.live_session(conn, t["task_id"]) is not None:
-                ctx.sessions.end_task(conn, ctx.order_id, t["task_id"])
+            if reopen.needs_rest(conn, t):
+                ctx.sessions.rest_task(conn, ctx.order_id, t["task_id"])
     for t in tasks:
         if t["state"] == "repair" and qs.live_session(conn, t["task_id"]) is None:
             _spawn_repairer(ctx, t["task_id"])
@@ -1090,8 +1139,12 @@ def _close_cancelled(ctx: Ctx) -> None:
     PR based on the integration branch, never the PR to the default branch)"""
     rows = ctx.conn.execute("SELECT * FROM tasks WHERE order_id = ? AND state = 'cancelled' AND"
                             " pr IS NOT NULL", (ctx.order_id,)).fetchall()
-    for task in rows:
-        number = int(task["pr"])
+    # and the new PR of a reopen given up or cancelled after it was delivered (its task is
+    # `integrated` again on its merged PR)
+    todo = [(t["task_id"], int(t["pr"])) for t in rows] + reopen.prs_to_close(ctx.conn,
+                                                                            ctx.order_id)
+    for tid, number in todo:
+        task = {"task_id": tid}
         done = qs.key(ctx.order_id, f"closed/{number}")
         if qs.get(ctx.conn, done):
             continue

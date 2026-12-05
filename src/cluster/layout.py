@@ -96,6 +96,20 @@ def task_branch(cluster_id: str, task_id: str, default_branch: str) -> str:
                   default_branch)
 
 
+def reopen_branch(cluster_id: str, task_id: str, n: int, default_branch: str) -> str:
+    """`work/<cluster_id>/<task_id>-r<n>`: the task's branch for its n-th reopen (design 3.11),
+    a new name each time so its push is never a force push over the merged branch"""
+    if n < 1:
+        raise ValueError(f"reopen number {n}")
+    return _clean(f"{ids.task_branch(check_cluster_id(cluster_id), check_task_id(task_id))}"
+                  f"-r{int(n)}", default_branch)
+
+
+def branch_task_id(segment: str) -> str:
+    """The task id in the last segment of a task branch: `t-…` or a reopen's `t-…-r<n>`"""
+    return re.sub(r"-r[0-9]+$", "", segment)
+
+
 def _clean(branch: str, default_branch: str) -> str:
     if check_default_branch(default_branch) in branch:
         raise VerbError("bad_args", detail=f"branch {branch!r} contains the default branch "
