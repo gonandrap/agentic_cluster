@@ -1046,18 +1046,25 @@ def start_context_target(bundle: harness.Bundle, role: str) -> int | None:
     return targets["worker"] if role in ("worker", "integrator") else None
 
 
+#: The resume cache writes a session's `usage` keeps (the latest)
+MAX_RESUME_WRITES = 500
+
+
 def record_usage(conn: sqlite3.Connection, session_id: str, *,
                  home: Path | None = None) -> transcript.Usage | None:
     """Count the transcript past the stored offset into the session's columns: the offset,
     `start_context` (the first read that sees a call), `last_wake_calls` and `last_wake_reads`
     (the latest turn with calls), and `usage` (running totals plus `api_calls`, `context_now`,
-    `start_context_target`, and what the next read resumes from: `last_message_id`, the last
-    call counted, whose lines may continue past the offset, and `counted_path`), with a
-    `session` event. The only writer of these columns (the hook records only
-    `transcript_path` and the turn's end). A file shorter than the offset, or a
-    `transcript_path` other than the one counted, adds nothing: the offset moves to the file's
-    end. Compare-and-set on the offset and `usage`, so two readers never count a stretch twice;
-    None when nothing changed or another reader won."""
+    `start_context_target`, the cache write split `cache_write_5m` / `cache_write_1h` and
+    `resume_cache_writes` (the first call's cache write after each resume; these three null
+    for a session counted before they existed), and what the next read resumes from:
+    `last_message_id`, the last call counted, whose lines may continue past the offset, and
+    `counted_path`), with a `session` event. The only writer of these columns (the hook
+    records only `transcript_path`, at its first PostToolUse or Stop, and the turn's end). A
+    file shorter than the offset, or a `transcript_path` other than the one counted, adds
+    nothing: the offset moves to the file's end. Compare-and-set on the offset and `usage`,
+    so two readers never count a stretch twice; None when nothing changed or another reader
+    won."""
     row = session_row(conn, session_id)
     path = row["transcript_path"]
     if not path:
@@ -1083,8 +1090,21 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
         except harness.BundleError:
             target = None
     before = row["usage"]
+    # nothing counted yet: the split and the resume list start now; a session counted before
+    # they existed keeps them null rather than a partial number
+    fresh = not int(total.get("api_calls") or 0)
     for k, v in u.totals().items():
         total[k] = int(total.get(k, 0)) + v
+    split = u.cache_split()
+    for k, v in split.items():
+        known = fresh or total.get(k) is not None
+        total[k] = int(total.get(k) or 0) + v if known and v is not None else None
+    if fresh or total.get("resume_cache_writes") is not None:
+        writes = list(total.get("resume_cache_writes") or [])
+        writes += u.resume_cache_writes(session_start=stored == 0 and fresh)
+        total["resume_cache_writes"] = writes[-MAX_RESUME_WRITES:]
+    else:
+        total["resume_cache_writes"] = None
     if u.context_now is not None:
         total["context_now"] = u.context_now
     total.update(start_context_target=target, last_message_id=u.last_message_id,
@@ -1111,7 +1131,8 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
                 state=row["state"], model=row["model"], transcript_path=path,
                 api_calls=wake.api_calls, first_call_reads=wake.first_call_reads,
                 last_call_reads=wake.last_call_reads, start_context=start,
-                start_context_target=target, usage=wake.totals(), counted=u.totals())
+                start_context_target=target, usage=wake.totals(),
+                counted={**u.totals(), **split})
     return u
 
 

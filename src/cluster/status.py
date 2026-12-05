@@ -19,19 +19,22 @@ def _json(value: str | None) -> Any:
     return None if value is None else json.loads(value)
 
 
-def _session(row: sqlite3.Row) -> dict[str, Any]:
+def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": row["session_id"], "role": row["role"], "state": row["state"],
             "start_context": row["start_context"], "last_wake_calls": row["last_wake_calls"],
-            "last_wake_reads": row["last_wake_reads"], "usage": _json(row["usage"])}
+            "last_wake_reads": row["last_wake_reads"], "usage": _json(row["usage"]),
+            **(extra or {})}
 
 
 def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
     oid = o["order_id"]
     sessions = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                             (oid,)).fetchall()
+    tel = telemetry.order_telemetry(conn, o)
     by_task: dict[str | None, list[dict[str, Any]]] = {}
     for s in sessions:
-        by_task.setdefault(s["task_id"], []).append(_session(s))
+        by_task.setdefault(s["task_id"], []).append(
+            _session(s, tel["sessions"].get(s["session_id"])))
     tasks = [{"task_id": t["task_id"], "kind": t["kind"], "state": t["state"], "pr": t["pr"],
               "sessions": by_task.get(t["task_id"], [])}
              for t in conn.execute("SELECT * FROM tasks WHERE order_id = ? ORDER BY created_at,"
@@ -42,7 +45,6 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row) -> dict[str, Any]:
                  for q in conn.execute(
                      "SELECT * FROM questions WHERE order_id = ? AND state IN (?, ?)"
                      " ORDER BY created_at, rowid", (oid, *OPEN_QUESTIONS))]
-    tel = telemetry.order_telemetry(conn, o)
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "head_sha": p["head_sha"], "ci_state": p["ci_state"],
             "review_state": p["review_state"], "state": p["state"],

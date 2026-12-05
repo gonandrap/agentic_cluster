@@ -21,11 +21,17 @@ def no_session_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def _assistant(mid: str, output: int = 5) -> str:
+def _assistant(mid: str, output: int = 5, *, read: int = 100, write: int = 0,
+               split: tuple[int, int] | None = None) -> str:
+    usage: dict[str, object] = {
+        "input_tokens": 10, "output_tokens": output, "cache_read_input_tokens": read,
+        "cache_creation_input_tokens": write}
+    if split is not None:
+        usage["cache_creation"] = {"ephemeral_5m_input_tokens": split[0],
+                                   "ephemeral_1h_input_tokens": split[1]}
     return json.dumps({"type": "assistant", "message": {
         "id": mid, "model": "m", "content": [{"type": "text", "text": "x"}],
-        "usage": {"input_tokens": 10, "output_tokens": output, "cache_read_input_tokens": 100,
-                  "cache_creation_input_tokens": 0}}}) + "\n"
+        "usage": usage}}) + "\n"
 
 
 def _user(text: str) -> str:
@@ -54,8 +60,9 @@ def test_a_session_stopped_before_its_turn_ended_is_counted_once(conn, tmp_path)
     usage = json.loads(sessions.session_row(conn, "s-rev")["usage"])
     assert (usage["api_calls"], usage["output"], usage["input"]) == (2, 12, 20)
     [ev] = _usage_events(conn, "s-rev")
+    # no `cache_creation` in these entries: the lifetime split is unknown, not 0
     assert ev["counted"] == {"input": 20, "output": 12, "cache_read": 200, "cache_write": 0,
-                             "api_calls": 2}
+                             "api_calls": 2, "cache_write_5m": None, "cache_write_1h": None}
     # the turn-end count and further stops add nothing
     assert sessions.record_usage(conn, "s-rev") is None
     sessions.stop(conn, "s-rev", end=True)
@@ -78,6 +85,63 @@ def test_a_lost_session_is_counted_and_an_unreadable_transcript_never_raises(con
     assert json.loads(sessions.session_row(conn, "s-w")["usage"])["api_calls"] == 1
     assert sessions._lose(conn, "s-gone", "spawn_timeout") is not None
     assert sessions.session_row(conn, "s-gone")["state"] == "lost"
+
+
+def _point(conn, sid, path):
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET transcript_path = ? WHERE session_id = ?",
+                     (str(path), sid))
+
+
+def test_cache_hits_misses_split_and_cold_resume_writes(conn, tmp_path):
+    rows.order(conn, "o-1", state="running")
+    rows.session(conn, "s-l", "idle", role="lead")
+    path = tmp_path / "t.jsonl"
+    path.write_text(_user("start") + _assistant("m1", read=0, write=5000, split=(0, 5000))
+                    + _assistant("m2", read=5000, write=200, split=(0, 200)))
+    _point(conn, "s-l", path)
+    sessions.record_usage(conn, "s-l")
+    u = json.loads(sessions.session_row(conn, "s-l")["usage"])
+    assert (u["input"], u["cache_read"], u["cache_write"], u["cache_write_5m"],
+            u["cache_write_1h"]) == (20, 5000, 5200, 0, 5200)
+    assert u["resume_cache_writes"] == []  # the first prompt is the start, not a resume
+    with open(path, "a") as f:  # a resume after the cache expired, then a notification wake
+        f.write(_user("wake up: new mail") + _assistant("m3", read=0, write=6000,
+                                                          split=(6000, 0)))
+        f.write(_user("<task-notification>done</task-notification>")
+                + _assistant("m4", read=6000, write=10, split=(10, 0)))
+        f.write(_user("again") + _assistant("m5", read=6010, write=40, split=(40, 0)))
+    sessions.record_usage(conn, "s-l")
+    u = json.loads(sessions.session_row(conn, "s-l")["usage"])
+    assert u["resume_cache_writes"] == [6000, 40]
+    assert (u["cache_write_5m"], u["cache_write_1h"], u["api_calls"]) == (6050, 5200, 5)
+    # a call without the split makes the session's split unknown from then on
+    with open(path, "a") as f:
+        f.write(_assistant("m6", write=7))
+    sessions.record_usage(conn, "s-l")
+    u = json.loads(sessions.session_row(conn, "s-l")["usage"])
+    assert (u["cache_write_5m"], u["cache_write_1h"]) == (None, None)
+    assert u["cache_write"] == 5200 + 6050 + 7
+
+
+def test_a_session_counted_before_the_split_keeps_it_null(conn, tmp_path):
+    rows.order(conn, "o-1", state="running")
+    rows.session(conn, "s-old", "idle", role="lead")
+    path = tmp_path / "t.jsonl"
+    path.write_text(_user("start") + _assistant("m1"))
+    old = {"input": 10, "output": 5, "cache_read": 100, "cache_write": 0, "api_calls": 1,
+           "counted_path": str(path), "last_message_id": "m1"}
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET usage = ?, transcript_offset = ?, transcript_path = ?"
+                     " WHERE session_id = 's-old'",
+                     (json.dumps(old), path.stat().st_size, str(path)))
+    with open(path, "a") as f:
+        f.write(_user("resumed") + _assistant("m2", write=900, split=(900, 0)))
+    sessions.record_usage(conn, "s-old")
+    u = json.loads(sessions.session_row(conn, "s-old")["usage"])
+    assert u["api_calls"] == 2 and u["cache_write"] == 900
+    assert (u["cache_write_5m"], u["cache_write_1h"], u["resume_cache_writes"]) == (
+        None, None, None)
 
 
 # -- 2. `cluster review --findings` and the `reviewed` event ----------------------------------
@@ -168,7 +232,12 @@ def _pr(conn, number, task, created, base="cluster/k-o-1", state="merged"):
                      " 'pass', ?, ?)", (number, task, base, state, created, created))
 
 
-U = {"input": 1, "output": 10, "cache_read": 100, "cache_write": 0, "api_calls": 2}
+U = {"input": 1, "output": 10, "cache_read": 100, "cache_write": 0, "cache_write_5m": 0,
+     "cache_write_1h": 0, "api_calls": 2}
+#: U as reported: with its hit rate, 100 / (100 + 0 + 1)
+UR = {**U, "cache_hit_rate": 0.9901}
+#: A running total counted before the lifetime split existed
+OLD_U = {"input": 1, "output": 10, "cache_read": 100, "cache_write": 0, "api_calls": 2}
 
 
 @pytest.fixture
@@ -180,12 +249,15 @@ def finished(conn):
     with db.write(conn):
         conn.execute("UPDATE orders SET released_at = 100, cleaned_at = 900")
     _ev(conn, "cluster_state", 100, **{"from": "held", "to": "starting", "reason": "release"})
-    _session(conn, "s-lead", "lead", 101, usage={**U, "counted_path": "/x"})
+    _session(conn, "s-lead", "lead", 101, usage={**U, "counted_path": "/x",
+                                                  "resume_cache_writes": [500]})
     _session(conn, "s-w1", "worker", 110, usage=U, task="t-1")
-    _session(conn, "s-w2", "worker", 111, usage=U, task="t-2")
+    _session(conn, "s-w2", "worker", 111, usage=OLD_U, task="t-2")
     _session(conn, "s-r1", "reviewer", 130, usage=None, task="t-1")
     _session(conn, "s-r2", "reviewer", 160, usage=U, task="t-1")
     _session(conn, "s-r3", "reviewer", 170, usage=U, task="t-2")
+    _ev(conn, "session", 115, session_id="s-lead", role="lead", state="working",
+        reason="resumed")
     _pr(conn, 11, "t-1", 120)
     _pr(conn, 12, "t-2", 125)
     # an old usage event: no `counted` field
@@ -235,7 +307,7 @@ def test_status_per_pr_fields_on_a_finished_order(finished, cli):
                   "reviewer_session_id": "s-r1", "started_at": 130, "verdict_at": 150,
                   "duration_s": 20, "reviewer_usage": None}
     assert (r2["round"], r2["verdict"], r2["findings"], r2["reviewer_usage"]) == (
-        2, "pass", 0, U)
+        2, "pass", 0, UR)
     assert (prs[12]["review_rounds"], prs[12]["ci_red_repairs"]) == (1, 1)
     assert (prs[20]["review_rounds"], prs[20]["reviews"], prs[20]["merged_at"]) == (0, [], 600)
     # the existing fields are kept
@@ -254,14 +326,26 @@ def test_status_rounds_and_totals_on_a_finished_order(finished, cli):
     assert (f["round"], f["kind"], f["started_at"], f["ready_at"]) == (2, "feedback", 400, 500)
     assert f["sessions"] == {"worker": 1, "reviewer": 1} and f["prs"] == [13]
     assert (f["review_rounds"], f["first_pass_rate"]) == (1, 0.0)
-    assert f["usage"] == {"worker": U}
+    assert f["usage"] == {"worker": UR} and f["usage_total"] == UR
     t = c["totals"]
     assert (t["rounds"], t["prs"], t["review_rounds"], t["ci_red_repairs"]) == (2, 3, 4, 1)
     assert (t["reviewed_prs"], t["first_pass_prs"], t["first_pass_rate"]) == (3, 1, 0.3333)
     assert t["sessions"] == {"lead": 1, "worker": 3, "reviewer": 4}
     assert t["sessions_without_usage"] == {"reviewer": 1}
-    assert t["usage"]["reviewer"] == {k: v * 3 for k, v in U.items()}
-    assert t["usage"]["lead"] == U  # bookkeeping keys are not reported
+    assert b["usage_total"] is None  # a role's round usage is unknown
+    assert t["usage"]["reviewer"] == {**{k: v * 3 for k, v in U.items()},
+                                      "cache_hit_rate": 0.9901}
+    assert t["usage"]["lead"] == UR  # bookkeeping keys are not reported
+    # one worker was counted before the lifetime split: the role's split is unknown
+    assert t["usage"]["worker"]["cache_write_5m"] is None
+    assert t["usage"]["worker"]["cache_read"] == 300
+    assert t["usage_total"]["api_calls"] == 2 * 7 and t["usage_total"]["cache_write_1h"] is None
+    lead = c["sessions"][0]
+    assert (lead["resumes"], lead["resume_cache_writes"], lead["cache_hit_rate"]) == (
+        1, [500], 0.9901)
+    w2 = next(s for s in cli("report", "--order", "o-1")[1]["sessions"]
+              if s["session_id"] == "s-w2")
+    assert (w2["resumes"], w2["resume_cache_writes"]) == (0, None)
 
 
 def test_an_order_never_released_has_no_rounds(conn, cli):
@@ -283,6 +367,10 @@ def test_report_json_and_text(finished, cli, capsys):
     assert "#20 main" in text and "Rounds" in text and "feedback" in text
     assert "first pass 1/3 33%" in text
     assert "sessions with no usage counted: reviewer=1" in text
+    assert "cache read" in text and "write 1h" in text and "99%" in text
+    assert "Usage by round and role" in text and "resume writes" in text
+    lead = next(s for s in out["sessions"] if s["session_id"] == "s-lead")
+    assert lead["usage"] == UR and lead["resumes"] == 1
 
 
 def test_report_of_an_unknown_order_is_refused(conn, cli):

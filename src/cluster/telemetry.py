@@ -17,8 +17,16 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   were created in, PRs to the round they were opened in, verdicts to the round they were given
   in. A round's usage is the sum of the `counted` field of the `session` usage events inside
   it; a role whose events predate that field shows null.
-- **Order totals**: usage by role from the sessions' running totals; `sessions_without_usage`
-  counts the sessions no usage was ever counted for.
+- **Order totals**: usage by role from the sessions' running totals (and `usage_total`, all
+  roles); `sessions_without_usage` counts the sessions no usage was ever counted for.
+- **Usage** everywhere: `input` (uncached), `cache_read` (hits), `cache_write` (misses
+  written) and its split `cache_write_5m` / `cache_write_1h` (null when the transcript or an
+  older count did not give it), `output`, `api_calls`, and `cache_hit_rate` = cache_read /
+  (cache_read + cache_write + input), null when that is 0.
+- **Per session**: `cache_hit_rate`, `resumes` (the supervisor's resumes of an idle or parked
+  session: `session` events with reason `resumed`) and `resume_cache_writes` (the first call's
+  cache write after each new prompt in the transcript, i.e. each resume's cold cost; null for
+  a session counted before it existed).
 
 Missing data is null, never estimated.
 """
@@ -28,26 +36,50 @@ import sqlite3
 from collections.abc import Iterable
 from typing import Any
 
-#: The usage keys reported (the stored JSON also keeps bookkeeping such as `counted_path`)
-USAGE_KEYS = ("input", "output", "cache_read", "cache_write", "api_calls")
+#: The usage counts reported. `input` is the uncached input; `cache_read` the cache hits;
+#: `cache_write` the cache misses written, split by lifetime when the transcript said
+#: (`cache_write_5m`, `cache_write_1h`, else null). The stored JSON also keeps bookkeeping
+#: such as `counted_path`, not reported.
+BASE_KEYS = ("input", "output", "cache_read", "cache_write", "api_calls")
+SPLIT_KEYS = ("cache_write_5m", "cache_write_1h")
+USAGE_KEYS = BASE_KEYS + SPLIT_KEYS
+
+Usage = dict[str, Any]
 
 
-def _usage(raw: str | dict[str, Any] | None) -> dict[str, int] | None:
+def hit_rate(u: Usage) -> float | None:
+    """cache_read / (cache_read + cache_write + uncached input); null when that is 0"""
+    den = int(u.get("cache_read") or 0) + int(u.get("cache_write") or 0) + int(
+        u.get("input") or 0)
+    return None if den == 0 else round(int(u.get("cache_read") or 0) / den, 4)
+
+
+def _usage(raw: str | dict[str, Any] | None) -> Usage | None:
+    """The reported usage of a stored running total or an event's `counted`, with its
+    `cache_hit_rate`; a lifetime split the source predates is null"""
     if raw is None:
         return None
     u = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(u, dict):
         return None
-    return {k: int(u.get(k) or 0) for k in USAGE_KEYS}
+    out: Usage = {k: int(u.get(k) or 0) for k in BASE_KEYS}
+    for k in SPLIT_KEYS:
+        v = u.get(k, None if out["api_calls"] else 0)
+        out[k] = v if isinstance(v, int) else None
+    out["cache_hit_rate"] = hit_rate(out)
+    return out
 
 
-def _add(into: dict[str, int], u: dict[str, int]) -> None:
-    for k in USAGE_KEYS:
+def _add(into: Usage, u: Usage) -> None:
+    for k in BASE_KEYS:
         into[k] = into.get(k, 0) + int(u.get(k) or 0)
+    for k in SPLIT_KEYS:
+        into[k] = None if into.get(k) is None or u.get(k) is None else into[k] + u[k]
+    into["cache_hit_rate"] = hit_rate(into)
 
 
-def _zero() -> dict[str, int]:
-    return {k: 0 for k in USAGE_KEYS}
+def _zero() -> Usage:
+    return {**{k: 0 for k in USAGE_KEYS}, "cache_hit_rate": None}
 
 
 def _rate(passed: int, reviewed: int) -> float | None:
@@ -134,10 +166,10 @@ def _ts_in(ts: float | None, lo: float, hi: float | None) -> bool:
     return ts is not None and ts >= lo and (hi is None or ts < hi)
 
 
-def _round_usage(evs: Iterable[dict[str, Any]]) -> dict[str, dict[str, int] | None]:
+def _round_usage(evs: Iterable[dict[str, Any]]) -> dict[str, Usage | None]:
     """Usage by role from the `counted` field of `session` usage events; null for a role with
     an event from before that field existed"""
-    out: dict[str, dict[str, int] | None] = {}
+    out: dict[str, Usage | None] = {}
     for e in evs:
         if e["type"] != "session" or "usage" not in e:
             continue
@@ -193,7 +225,7 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
                                                                           len(reviewed))})
 
     sessions_by_role: dict[str, int] = {}
-    usage_by_role: dict[str, dict[str, int]] = {}
+    usage_by_role: dict[str, Usage] = {}
     without: dict[str, int] = {}
     for s in session_rows:
         role = s["role"]
@@ -212,5 +244,37 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
               "first_pass_rate": _rate(passed_all, len(reviewed_all)),
               "ci_red_repairs": sum(prs[n]["ci_red_repairs"] for n in internal),
               "sessions": sessions_by_role, "usage": usage_by_role,
+              "usage_total": total(usage_by_role.values()),
               "sessions_without_usage": without}
-    return {"prs": prs, "rounds": rounds, "totals": totals}
+    resumes: dict[str, int] = {}
+    for e in evs:
+        if e["type"] == "session" and e.get("reason") == "resumed":
+            sid = str(e.get("session_id"))
+            resumes[sid] = resumes.get(sid, 0) + 1
+    per_session = {}
+    for s in session_rows:
+        stored = json.loads(s["usage"]) if s["usage"] else None
+        u = _usage(stored)
+        writes = None if stored is None else stored.get("resume_cache_writes")
+        per_session[s["session_id"]] = {
+            "cache_hit_rate": None if u is None else u["cache_hit_rate"],
+            "resumes": resumes.get(s["session_id"], 0),
+            "resume_cache_writes": writes if isinstance(writes, list) else None}
+    for r in rounds:
+        r["usage_total"] = (None if any(v is None for v in r["usage"].values())
+                            else total(r["usage"].values()))
+    return {"prs": prs, "rounds": rounds, "totals": totals, "sessions": per_session}
+
+
+def session_usage(raw: str | None) -> Usage | None:
+    """A session's stored running total as reported (cache hits and misses apart)"""
+    return _usage(raw)
+
+
+def total(usages: Iterable[Usage | None]) -> Usage:
+    """The sum of usages (an unknown one skipped), with its hit rate"""
+    acc = _zero()
+    for u in usages:
+        if u is not None:
+            _add(acc, u)
+    return acc

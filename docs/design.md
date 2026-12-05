@@ -127,7 +127,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `command_failed` | `command_id, verb, error` |
 | `cluster_state` | `from, to, reason`; `held: true` (`from` = `to`) when a pause holds a live state in place, `held: false` when it is lifted; with reason `ceiling`: `sessions, max_sessions, hours, max_hours` |
 | `task_state` | `task_id, from, to, reason, pr` (`from` null, reason `created`: a new task) |
-| `session` | `session_id, role, task_id, parent_session_id, state, model, transcript_path, api_calls, first_call_reads, last_call_reads, start_context, usage {input, output, cache_read, cache_write}` (per turn), `counted {input, output, cache_read, cache_write, api_calls}` (everything this read counted, which may span turns: summing `counted` gives the session's total; absent on events before it existed) |
+| `session` | `session_id, role, task_id, parent_session_id, state, model, transcript_path, api_calls, first_call_reads, last_call_reads, start_context, usage {input, output, cache_read, cache_write}` (per turn), `counted {input, output, cache_read, cache_write, cache_write_5m, cache_write_1h, api_calls}` (everything this read counted; the 5m/1h split null when an entry lacked it, which may span turns: summing `counted` gives the session's total; absent on events before it existed) |
 | `question` | `question_id, asker_session_id, owner, level, text, deadline` |
 | `claimed` | `question_id, owner, lease_until` |
 | `escalated` | `question_id, from_owner, to_owner, level, cause` (`timeout`, `explicit`, `owner_lost`) |
@@ -238,7 +238,14 @@ sessions, questions, prs, rounds, totals}], edges}}}`; a cluster's `sessions` ar
 lead). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
 graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
-last_wake_calls, last_wake_reads, usage}`. Never settings, env, prompts or transcript text.
+last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes}`.
+Never settings, env, prompts or transcript text. A session's `usage` (its running totals) keeps
+cache hits and misses apart: `input` (uncached), `cache_read` (hits), `cache_write` (misses
+written) with `cache_write_5m` / `cache_write_1h` (the transcript's `cache_creation` split),
+`output`, `api_calls`, and `resume_cache_writes` (the first call's cache write of each turn a new
+prompt started after the first: a cluster session gets a prompt only by a resume, so each is a
+cold resume's cost). The split and the list are null for a session counted before they existed.
+`resumes`: the supervisor's resumes of the session (`session` events with reason `resumed`).
 
 **Review telemetry** (additive; derived from the store, nothing new is written but the `reviewed`
 event and the `session` event's `counted`; `src/cluster/telemetry.py`). Missing data is null,
@@ -247,7 +254,7 @@ never estimated. A PR object also carries:
 | Field | Meaning |
 |---|---|
 | `review_rounds` | verdicts given on it (its applied `review` commands, so older orders count too) |
-| `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` `{input, output, cache_read, cache_write, api_calls}` or null when none was counted |
+| `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` a reported usage (below) or null when none was counted |
 | `ci_red_repairs` | its moves to `repair` with reason `ci_red` |
 | `opened_at`, `first_review_at`, `merged_at` | the row's creation (`delivered`), the first verdict, its `integrated`/`merged` |
 
@@ -261,7 +268,13 @@ started_at, ready_at` (its first `ready_for_main`), `sessions` (created in it, b
 first_pass_prs, first_pass_rate}` (of its PRs reviewed at least once, those whose first verdict was
 `pass`; null with none). `totals`: `{rounds, prs` (internal), `review_rounds, reviewed_prs,
 first_pass_prs, first_pass_rate, ci_red_repairs, sessions, usage` (by role, from the sessions'
-running totals), `sessions_without_usage}` (by role: sessions no usage was ever counted for).
+running totals), `usage_total` (all roles), `sessions_without_usage}` (by role: sessions no usage
+was ever counted for). A round also has `usage_total` (null when a role's is).
+
+A **reported usage** (everywhere above, and in `cluster report`): `{input` (uncached input),
+`cache_read` (cache hits), `cache_write` (cache misses written), `cache_write_5m, cache_write_1h`
+(null when unknown), `output, api_calls, cache_hit_rate}` with `cache_hit_rate` = cache_read /
+(cache_read + cache_write + input), null when that is 0.
 
 ## 3. Internals
 
