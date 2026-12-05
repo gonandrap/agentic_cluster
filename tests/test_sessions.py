@@ -722,6 +722,50 @@ def test_a_session_the_roster_shows_blocked_is_reported(conn, idle_lead, fake_cl
     assert blocked == {}
 
 
+def _limit_entry(resets=1796440200):
+    """The assistant entry the CLI writes when a turn hits the usage limit (real run, 2.1.337)"""
+    line = "You've hit your 5-hour limit · resets 7:10pm (America/Los_Angeles)"
+    return {"type": "assistant", "apiError": "usage_limit_reached", "error": "rate_limit",
+            "apiErrorParams": {"rate_limit_info": {"status": "rejected", "resetsAt": resets},
+                               "plan_limit_line": line},
+            "message": {"role": "assistant", "model": "<synthetic>",
+                        "content": [{"type": "text", "text": line}]}}
+
+
+def test_a_blocked_session_whose_turn_hit_the_usage_limit_is_a_usage_limit(conn, idle_lead,
+                                                                         fake_claude, tmp_path):
+    """Second real run: a reviewer blocked on the 5-hour limit was flagged stalled and nudged
+    every minute for 75 minutes. Its transcript says usage limit: that is an environment
+    failure for the order, not a stall."""
+    sid = idle_lead["session_id"]
+    path = tmp_path / "t.jsonl"
+    path.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "go"}})
+                    + "\n" + json.dumps(_limit_entry()) + "\n")
+    _point_at(conn, sid, str(path))
+    fake_claude.set_state(idle_lead["short_id"], "blocked")
+    blocked: dict[str, float] = {}
+    d = rec(conn, sid, roster.read(), blocked=blocked, now=1000.0)
+    assert (d.action, d.reason) == ("error", "usage_limit")
+    assert d.detail.endswith("|1796440200") and "5-hour limit" in d.detail
+    d = rec(conn, sid, roster.read(), blocked=blocked, now=1000.0 + 120)
+    assert d.reason == "usage_limit"
+    assert session_events(conn, sid, "stalled") == []
+    assert blocked == {}
+
+
+@pytest.mark.parametrize("entries", [
+    [],
+    [{"type": "assistant", "message": {"role": "assistant", "content": []}}],
+    [_limit_entry(), {"type": "assistant", "message": {"role": "assistant", "content": []}}],
+])
+def test_a_transcript_without_a_last_turn_limit_is_not_a_usage_limit(tmp_path, entries):
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries) + "not json\n")
+    assert sessions.turn_usage_limit(str(path)) is None
+    assert sessions.turn_usage_limit(str(tmp_path / "missing.jsonl")) is None
+    assert sessions.turn_usage_limit(None) is None
+
+
 # -- review 3, 7: usage counted once
 
 
