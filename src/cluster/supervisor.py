@@ -817,6 +817,13 @@ class Supervisor:
                 reopen.stopped(conn, tid)
                 out[tid] = {"stopped": sid}
                 continue
+            if reopen.drop_pending(conn, tid) is not None:  # its branch never carried forward
+                try:
+                    out[tid] = reopen.drop_branch(conn, tid, now=now, home=self.rt.home) or {
+                        "waiting": "the merge queue holds the clone"}
+                except (gitcmd.GitError, OSError) as exc:
+                    out[tid] = {"drop_error": str(exc)[:200]}
+                continue
             if not reopen.awaiting(conn, tid):
                 continue
             t = conn.execute("SELECT order_id FROM tasks WHERE task_id = ?", (tid,)).fetchone()

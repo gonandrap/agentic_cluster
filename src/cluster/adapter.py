@@ -33,7 +33,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import db, harness, machines, questions, sessions, worktrees
+from . import db, harness, machines, questions, reopen, sessions, worktrees
 from . import queuestate as qs
 from .commands_apply import hold, pause_order
 from .errors import VerbError
@@ -347,6 +347,9 @@ class SessionsAdapter:
         order = order_row(conn, order_id)
         text = (f"Task {task_id}: repair. Your branch: {branch}; its PR goes into "
                 f"cluster/{order['cluster_id']}.\n\n{brief}")
+        context = reopen.repair_context(conn, task_id)
+        if context:  # a reopened task: what the lead asked for, and that the code moved
+            text += "\n\n" + context
         repair = qs.get(conn, qs.key(task_id, "repair")) or {}
         return self._start(conn, order_id, "integrator", task_id, text,
                            take=str(repair.get("at") or repair.get("pr") or ""))

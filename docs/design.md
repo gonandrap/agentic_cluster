@@ -765,10 +765,12 @@ the order's queue lease (the clone's git is the queue's too; a lease held by the
 out, not counted as a try). It builds the new branch in the worktree by code: fetch; the worktree
 re-added if it is gone; tracked edits and untracked files removed and named (they were never in
 the merged PR, and `git add -A` would carry them into the new one; ignored files, build caches,
-stay); if the old branch holds nothing past what merged (its tip is on `cluster/<id>` or is the
-merged PR's head), the new branch at `origin/cluster/<id>`; otherwise at the old tip with the
-integration head merged in, and on a conflict the merge is aborted and the new branch put at the
-integration head, the old tip named to the worker. It rewrites the worker's settings file for the
+stay); the new branch at `origin/cluster/<id>`, **always**: nothing unmerged is carried forward
+(commits past the merged PR, or a given-up reopen's work, are left off and their tip named to the
+worker as not part of the request), and earlier reopen branches still in the clone or on the
+remote are deleted. A crash of the supervisor mid-refresh leaves the lease held until it expires
+(`reopen.LEASE_S`, 300 s, above the 180 s remote git timeout a refresh may wait on): the order's
+merge queue pauses that long, then takes the lease back; nothing is lost. It rewrites the worker's settings file for the
 new `CLUSTER_BRANCH` (same path: the saved options still carry it). Then it mails the worker,
 plainly, that the code has moved, the files changed on `cluster/<id>` since its PR merged (`git
 diff --name-only <merge_sha> <head>`, at most 100 listed), the rule to re-read before trusting
@@ -782,13 +784,18 @@ Never a silent fresh session: a worker lost or abandoned before the reopen's new
 (before or after its resume), a resume refused or forked, or three failed tries (refresh or
 resume) give the reopen up (`reopen` `failed`, `error: worker_gone` when the worker is gone). The
 task goes back to `integrated` on its merged PR and branch, the mail still queued for the worker
-is withdrawn (`via = 'withdrawn'`), a new PR already delivered is closed by the queue, and the lead
-is told, with its original request, to create a new task. `cluster task cancel` on a reopened
+is withdrawn (`via = 'withdrawn'`), a new PR already delivered is closed by the queue, the
+reopen's branch is deleted, remote and local, once the worker's process is stopped (the `reopen`
+stage, under the lease), and the lead is told, with its original request, to create a new task. `cluster task cancel` on a reopened
 task cancels **the reopen**, never the merged work, the same way (`reopen` `cancelled`; the
 worker's process stopped if it was mid-turn). A usage limit, expired login or missing CLI pauses
 the order as any start does and is retried after. A loss after the new PR is delivered (in the
-queue or a repair) follows the ordinary repair rules (3.10: a fresh integrator on the PR's
-branch). The order's cleanup deletes its reopen records.
+queue or a repair) follows the ordinary repair rules (3.10): a fresh integrator, in the task's
+worktree on the reopen's `-r<n>` branch, whose prompt carries the lead's request and that the
+code moved. A repairer that cannot be started for one task (its worktree refused, ...) never
+stops the order's queue: a `queue_error` event names the task, and its repair is given up where
+the lead sees it (a reopen fails as above; any other task fails `repair_unstartable`). The
+order's cleanup deletes its reopen records.
 
 ## 4. The thin client
 

@@ -421,3 +421,111 @@ def test_a_kept_worker_is_counted_once_and_report_shows_both_prs(w):
     assert set(mine) == {first, pr}
     assert mine[first]["review_rounds"] == 1 and mine[pr]["review_rounds"] == 2
     assert [v["verdict"] for v in mine[pr]["reviews"]] == ["fail", "pass"]
+
+
+# -- re-review fixes ---------------------------------------------------------------------------
+
+
+def _delivered_then_lost_then_failed(w, lead, t1, worker1, *, reopened=True):
+    """The worker delivers (a reopen's new PR, or the task's first), is lost, and the review
+    fails: the queue must hand the repair to an integrator"""
+    if reopened:
+        _reopen(w, lead, t1, "Rename a.txt to c.txt")
+        w.tick()
+    pr = w.work(t1, {"c.txt": "c\n"})
+    with db.write(w.conn):
+        machines.move_session(w.conn, worker1, w.session(worker1)["state"], "lost")
+    w.until(lambda: w.conn.execute("SELECT review_state FROM prs WHERE number = ?",
+                                   (pr,)).fetchone()["review_state"] == "assigned")
+    assert w.review_pending("--fail") == [pr]
+    return pr
+
+
+def test_an_integrator_repairs_a_reopened_task_on_its_reopen_branch_with_its_request(w):
+    """Re-review 1a: the integrator works in the worktree on `<branch>-r<n>`, and its prompt
+    carries the lead's request and that the code moved, not only the repair cause"""
+    lead, t1, _t2, worker1 = _two_merged(w)
+    _delivered_then_lost_then_failed(w, lead, t1, worker1)
+    w.until(lambda: w.sessions_of("integrator", t1) != [])
+    [integ] = w.sessions_of("integrator", t1)
+    assert w.task(t1)["state"] == "repair" and integ["state"] != "lost"
+    wt = layout.task_worktree(w.order()["cluster_id"], t1)
+    assert integ["cwd"] == str(wt)
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt).stdout.strip() == \
+        w.task(t1)["branch"]
+    prompt = w.claude.transcript(integ["short_id"])[0]["message"]["content"]
+    assert "Rename a.txt to c.txt" in prompt and "code has moved" in prompt
+    assert w.task(t1)["branch"] in prompt
+
+
+@pytest.mark.parametrize("reopened", [True, False])
+def test_a_repairer_that_cannot_start_never_stops_the_queue(w, monkeypatch, reopened):
+    """Re-review 1b: one task's refusal (here its worktree) is a `queue_error` for that task
+    and a repair given up where the lead sees it; every tick still runs clean"""
+    from cluster import worktrees
+    from cluster.errors import VerbError
+
+    if reopened:
+        lead, t1, t2, worker1 = _two_merged(w)
+    else:
+        w.push()
+        w.tick()
+        lead = w.lead()["session_id"]
+        code, t = w.as_(lead, "task", "new", "--title", "One", "--brief", "Write a.txt")
+        assert code == 0, t
+        t1 = t["task_id"]
+        w.end_turn(lead)
+        w.tick()
+        worker1 = w.worker(t1)["session_id"]
+    merged_pr = w.task(t1)["pr"]
+
+    def refuse(*_a, **_k):
+        raise VerbError("worktree_mismatch", detail="refused for the test")
+
+    monkeypatch.setattr(worktrees, "add_task_worktree", refuse)
+    _delivered_then_lost_then_failed(w, lead, t1, worker1, reopened=reopened)
+    for _ in range(4):
+        w.tick()  # asserts no tick error
+    errs = [e for e in w.events("queue_error") if e.get("task_id") == t1]
+    assert errs and errs[-1]["error"] == "worktree_mismatch"
+    told = _lead_mail(w)
+    if reopened:
+        assert w.task(t1)["state"] == "integrated" and w.task(t1)["pr"] == merged_pr
+        assert w.events("reopen")[-1]["phase"] == "failed"
+        assert any("Reopen of task" in m and "no repairer" in m for m in told)
+    else:
+        assert w.task(t1)["state"] == "failed" and w.task(t1)["reason"] == "repair_unstartable"
+        assert any(f"Task {t1} failed" in m for m in told)
+
+
+def test_a_cancelled_reopens_work_is_never_carried_into_the_next(w):
+    """Re-review 2: reopen 1 commits and pushes, then is cancelled: its branch goes (remote and
+    local), and reopen 2's branch starts at the integration head without that commit"""
+    lead, t1, _t2, worker1 = _two_merged(w)
+    o = w.order()
+    wt = layout.task_worktree(o["cluster_id"], t1)
+    clone = layout.clone_dir(o["cluster_id"])
+    _reopen(w, lead, t1, "first try")
+    w.tick()
+    r1 = w.task(t1)["branch"]
+    (wt / "junk.txt").write_text("unwanted\n")
+    git("add", "-A", cwd=wt)
+    git("commit", "-q", "-m", "reopen 1 work", cwd=wt)
+    git("push", "-q", "origin", f"HEAD:refs/heads/{r1}", cwd=wt)
+    code, out = w.as_(lead, "task", "cancel", t1)
+    assert code == 0, out
+    w.tick()
+    w.tick()
+    remote = git("--git-dir", str(w.bare), "for-each-ref", "--format=%(refname)").stdout
+    assert f"refs/heads/{r1}" not in remote.split()
+    assert git("rev-parse", "-q", "--verify", f"refs/heads/{r1}", cwd=clone,
+               check=False).returncode != 0
+    assert (reopen.record(w.conn, t1) or {}).get("dropped") == r1
+    _reopen(w, lead, t1, "second try")
+    w.tick()
+    integ = git("rev-parse", f"refs/remotes/origin/cluster/{o['cluster_id']}",
+                cwd=clone).stdout.strip()
+    assert git("rev-parse", "HEAD", cwd=wt).stdout.strip() == integ
+    assert not (wt / "junk.txt").exists()
+    mail = _user_texts(w, worker1)[-1]
+    assert "second try" in mail and "NOT on the new branch" in mail

@@ -262,8 +262,9 @@ def _revert(conn: sqlite3.Connection, task_id: str, rec: dict[str, Any], phase: 
     w = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
     stop = bool(w is not None and w["state"] in ("spawning", "working", "idle", "parked")
                 and w["short_id"] and w["stopped_at"] is None)
+    drop = rec.get("branch") if rec.get("branch") != rec.get("from_branch") else None
     qs.put(conn, key(task_id), {**rec, "state": phase, "why": why, "ended_at": now,
-                                "close_pr": rec.get("pr"), "stop": stop,
+                                "close_pr": rec.get("pr"), "stop": stop, "drop": drop,
                                 "withdrawn": len(withdrawn)})
     fields: dict[str, Any] = {"reason": why}
     if error:
@@ -342,17 +343,25 @@ def refresh(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row,
         return bool(sha and ref) and qs.git("merge-base", "--is-ancestor", str(sha), str(ref),
                                             cwd=wt, check=False).returncode == 0
 
+    # the new branch starts at the integration head, always: nothing unmerged is carried
+    # forward (not the old branch's extra commits, not a cancelled or failed reopen's work);
+    # what is left behind is named to the worker
     landed = tip is None or under(tip, integ) or under(tip, rec.get("head_sha"))
-    kept_tip = None
-    if landed:
-        qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, integ, cwd=wt)
-    else:
-        qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, str(tip), cwd=wt)
-        done = qs.git("merge", "-q", "--no-edit", integ, cwd=wt, check=False, config=qs.IDENT)
-        if done.returncode != 0:
-            qs.git("merge", "--abort", cwd=wt, check=False)
-            qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, integ, cwd=wt)
-            kept_tip = tip
+    kept_tip = None if landed else tip
+    qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, integ, cwd=wt)
+    base = layout.task_branch(cid, tid, order["default_branch"])
+    for old in qs.git("for-each-ref", "--format=%(refname:short)", f"refs/heads/{base}-r*",
+                      cwd=clone).stdout.split():
+        if old != branch:  # an earlier reopen's branch, given up or merged
+            qs.git("branch", "-q", "-D", old, cwd=clone, check=False)
+    stale = [line.split("\t", 1)[1] for line in qs.git(
+        "ls-remote", "--heads", "origin", f"refs/heads/{base}-r*", cwd=clone,
+        timeout=qs.GIT_REMOTE_TIMEOUT_S).stdout.splitlines() if "\t" in line]
+    stale = [ref for ref in stale if ref != f"refs/heads/{branch}"]
+    if stale:  # a given-up reopen's branch its own drop did not reach
+        from . import prepush
+
+        prepush.supervisor_push(clone, "-q", "origin", "--delete", *stale, home=home)
     head = qs.out("rev-parse", "HEAD", cwd=wt)
     since = rec.get("merge_sha") or rec.get("head_sha")
     files: list[str] | None = None
@@ -393,9 +402,11 @@ def compose(task: sqlite3.Row, rec: dict[str, Any], done: dict[str, Any]) -> str
         lines.append("Untracked files left in your worktree were removed (they were never in "
                      "your merged PR): " + ", ".join(done["removed"][:20]) + ".")
     if done["kept_tip"]:
-        lines.append(f"Your old branch had commits past what merged (tip "
-                     f"{_short(done['kept_tip'])}) that conflict with {integ}; they are not on "
-                     f"the new branch (`git show {_short(done['kept_tip'])}` if you need them).")
+        lines.append(f"Your worktree held commits that never merged (tip "
+                     f"{_short(done['kept_tip'])}: past your merged PR, or an earlier reopen that "
+                     f"was given up); they are NOT on the new branch and are not part of this "
+                     f"request (`git show {_short(done['kept_tip'])}` only if the lead's request "
+                     f"asks for them).")
     lines += ["", f"Then do what the lead asks, run the affected tests, push the new branch "
               f"(`git push origin HEAD:{branch}`), open a NEW PR from {branch} into {integ} "
               f"(PR #{old} is merged and takes nothing more) and `cluster delivered --pr <its "
@@ -480,6 +491,67 @@ def stop_pending(conn: sqlite3.Connection, task_id: str) -> str | None:
     if rec is None or rec.get("state") not in ("failed", "cancelled") or not rec.get("stop"):
         return None
     return str(rec.get("session_id"))
+
+
+def repair_context(conn: sqlite3.Connection, task_id: str) -> str | None:
+    """For an integrator repairing a reopened task's new PR (its worker gone): the lead's
+    request and what moved, so the repair keeps to what the reopen was for"""
+    rec = record(conn, task_id)
+    if rec is None or rec.get("state") not in LIVE:
+        return None
+    text = str(rec.get("text") or "")
+    quoted = text if len(text) <= QUOTE else text[:QUOTE] + " [...]"
+    return (f"This task was reopened (reopen {rec.get('n')}): its first PR #{rec.get('from_pr')} "
+            f"merged earlier, and the PR you repair is the reopen's new one, on {rec.get('branch')}"
+            f", which was built from the integration branch's head at "
+            f"{_short(rec.get('head'))}. The code has moved since that first PR: re-read every "
+            f"file you touch from disk. Keep the repair to the reopen's purpose; the lead's "
+            f"request was:\n\n{quoted}")
+
+
+def drop_pending(conn: sqlite3.Connection, task_id: str) -> str | None:
+    """The branch of a given-up or cancelled reopen still to delete (local and remote)"""
+    rec = record(conn, task_id)
+    if rec is None or rec.get("state") not in ("failed", "cancelled") or rec.get("stop"):
+        return None  # the worker's process is stopped first: it may still be pushing
+    return str(rec["drop"]) if rec.get("drop") else None
+
+
+def drop_branch(conn: sqlite3.Connection, task_id: str, *, now: float,
+                home: Path | None = None) -> dict[str, Any] | None:
+    """Delete a given-up or cancelled reopen's branch, remote and local, so nothing of it is
+    ever carried forward; under the order's queue lease. None: the queue holds the clone"""
+    from . import prepush
+
+    branch = drop_pending(conn, task_id)
+    if branch is None:
+        return {}
+    task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    order = conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                         (task["order_id"],)).fetchone()
+    cid = order["cluster_id"]
+    clone = layout.clone_dir(cid, home)
+    owner = f"reopen/{task_id}"
+    if not qs.claim(conn, order["order_id"], owner, now, lease=LEASE_S):
+        return None
+    try:
+        listed = qs.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}", cwd=clone,
+                        timeout=qs.GIT_REMOTE_TIMEOUT_S).stdout
+        if listed.strip():
+            prepush.supervisor_push(clone, "-q", "origin", "--delete", f"refs/heads/{branch}",
+                                    home=home)
+        wt = layout.task_worktree(cid, task_id, home)
+        if wt.is_dir():
+            on = qs.git("symbolic-ref", "-q", "--short", "HEAD", cwd=wt, check=False)
+            if on.stdout.strip() == branch:
+                qs.git("checkout", "-q", "--force", "--detach", cwd=wt)
+        qs.git("branch", "-q", "-D", branch, cwd=clone, check=False)
+    finally:
+        qs.release(conn, order["order_id"], owner)
+    with db.write(conn):
+        rec = record(conn, task_id) or {}
+        qs.put(conn, key(task_id), {**rec, "drop": None, "dropped": branch})
+    return {"dropped": branch}
 
 
 def stopped(conn: sqlite3.Connection, task_id: str) -> None:

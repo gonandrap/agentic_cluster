@@ -265,6 +265,11 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
         except (ghcmd.GhError, gitcmd.GitError) as exc:
             result.error = str(exc)
             qs.record_error(ctx, "gh" if isinstance(exc, ghcmd.GhError) else "git", str(exc))
+        except VerbError as exc:  # a backstop: a refusal is recorded and told, never raised
+            if isinstance(exc, (db.Busy, StateChanged)):
+                raise  # a race: the caller's retry handles it, as before
+            result.error = f"{exc.error}: {exc.fields}"
+            qs.record_error(ctx, "verb", result.error)
         result.state = ctx.order()["state"]
         return result
     finally:
@@ -1040,8 +1045,12 @@ def _spawn_repairer(ctx: Ctx, task_id: str) -> None:
     saved = qs.get(ctx.conn, qs.key(task_id, "repair")) or {}
     cause = saved.get("cause") or task["reason"] or "ci_red"
     brief = saved.get("brief") or f"Repair PR #{task['pr']} ({cause})."
-    sid = ctx.sessions.spawn_integrator(ctx.conn, ctx.order_id, task_id, _task_branch(ctx, task),
-                                        brief)
+    try:
+        sid = ctx.sessions.spawn_integrator(ctx.conn, ctx.order_id, task_id,
+                                            _task_branch(ctx, task), brief)
+    except VerbError as exc:
+        _repairer_unstartable(ctx, task, exc)
+        return
     if sid is None:
         ctx.wait(task_id, "waiting for a repairer to be spawned")
         return
@@ -1050,6 +1059,32 @@ def _spawn_repairer(ctx: Ctx, task_id: str) -> None:
                                 task_id=task_id, pr=saved.get("pr", task["pr"]), cause=cause,
                                 repairer_session_id=sid)
     ctx.did(f"integrator {sid} repairs {task_id}")
+
+
+def _repairer_unstartable(ctx: Ctx, task: sqlite3.Row, exc: VerbError) -> None:
+    """A repairer that cannot be started for one task (its worktree refused, ...) never stops
+    the order's queue: a `queue_error` event for that task, and its repair given up where the
+    lead sees it. A reopened task's reopen fails (the task is `integrated` again on its merged
+    PR, design 3.11); any other task fails (`repair_unstartable`)"""
+    tid = task["task_id"]
+    detail = str(exc.fields.get("detail") or exc.fields)[:300]
+    why = f"no repairer could be started ({exc.error}: {detail[:200]})"
+    with db.write(ctx.conn):
+        events.append_for_order(ctx.conn, "queue_error", ctx.order_id, ts=ctx.now,
+                                stage="repairer", task_id=tid, pr=task["pr"], error=exc.error,
+                                detail=detail)
+    if reopen.live(ctx.conn, tid):
+        reopen.fail(ctx.conn, tid, why, ctx.now)
+    else:
+        with db.write(ctx.conn):
+            cur = _task(ctx, tid)
+            if cur is not None and cur["state"] == "repair":
+                questions.withdraw_for_task(ctx.conn, tid, "task_ended", ctx.now)
+                machines.move_task(ctx.conn, tid, "repair", "failed",
+                                   reason="repair_unstartable", now=ctx.now)
+                qs.tell(ctx.conn, ctx.order_id, f"Task {tid} failed: {why}. Decide what "
+                        "replaces it.", ctx.now)
+    ctx.did(f"repair of {tid} given up: {exc.error}")
 
 
 def _branch_landed(ctx: Ctx, task: sqlite3.Row, tip: str) -> bool:
