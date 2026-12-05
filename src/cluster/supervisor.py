@@ -26,7 +26,9 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `answers`: a parked worker's answer by resume, then delivered (`claude --resume`).
 - `reopen`: a lead's reopen of a merged task: its resting worker's branch refreshed onto the
   integration head, the request mailed with what moved, the same session resumed (`git`,
-  `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`).
+  `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`). A
+  resumed reopen whose worker sits idle `reopen_idle_s` with no new commit: the lead is told
+  once, and one `stalled` event (`reason: reopen_idle`) (`git rev-parse`).
 - `mail`: an idle session's mail by resume; an idle lead's unread items (`claude --resume`).
   A resting worker (its PR merged) is not woken by mail: only a reopen wakes it.
 - `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`), resting ones not.
@@ -195,6 +197,8 @@ class Config:
     lead_replacements: int = 2
     stall_s: float = sessions.STALL_S
     stall_surface_s: float = 1800.0
+    #: A resumed reopen whose worker sits idle this long with no new commit: the lead is told
+    reopen_idle_s: float = reopen.IDLE_S
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
     #: Transient setup failures (git) before a `starting` order fails
@@ -828,6 +832,12 @@ class Supervisor:
                     out[tid] = {"drop_error": str(exc)[:200]}
                 continue
             if not reopen.awaiting(conn, tid):
+                # handed to its worker, which went idle with nothing committed: the lead is
+                # told once (cancel it or send the change) and the client sees a `stalled`
+                idle = reopen.idle_stall(conn, tid, now=now, after_s=self.config.reopen_idle_s,
+                                         home=self.rt.home)
+                if idle:
+                    out[tid] = idle
                 continue
             t = conn.execute("SELECT order_id FROM tasks WHERE task_id = ?", (tid,)).fetchone()
             if t is None:

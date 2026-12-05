@@ -20,9 +20,12 @@ writes and a crash leaves the old or the new file, never half of one.
     holds      {project: reason}: why releases wait beyond the cap (`max_ready`)
     held_why   {order_id: {project, reason, since, detail, ...}}: why each held order waited
                at the last tick (from `status`)
+    waiting    {order_id: {project, title, reason, since, waited_s, on, edges, detail}}: orders
+               held at `finishing` by another order for `wait_minutes` or longer at the last
+               tick (from `status`'s `waiting`)
     last_tick  when the loop last ticked (Unix time); `cluster inbox` reads it too
-    config     {cap, max_ready, tick_seconds, loaded_at}: the settings the running loop
-               loaded (at its start), published each tick; `cluster status` follows these
+    config     {cap, max_ready, tick_seconds, wait_minutes, loaded_at}: the settings the running
+               loop loaded (at its start), published each tick; `cluster status` follows these
 """
 
 import contextlib
@@ -45,8 +48,8 @@ MAPS = ("orders", "questions")
 def empty() -> dict[str, Any]:
     return {"version": VERSION, "cursor": 0, "orders": {}, "questions": {}, "outbox": [],
             "learnings": [], "done": [], "rebuilding": False, "suppressed": [],
-            "recovered": None, "halted": None, "holds": {}, "held_why": {}, "last_tick": None,
-            "config": None}
+            "recovered": None, "halted": None, "holds": {}, "held_why": {}, "waiting": {},
+            "last_tick": None, "config": None}
 
 
 def _valid(data: Any) -> bool:

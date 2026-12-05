@@ -88,10 +88,10 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
-| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`. Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. |
-| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, and `problems`. The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
+| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, edges, on, reason}`) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. |
+| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
-| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `client_loop` (the thin client's last tick and the settings it runs with) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
+| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` (3.11), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
 ### 2.2 Session verbs
 
@@ -106,7 +106,7 @@ A single simple command from a session's Bash tool; identity and role come from 
 | `cluster task reopen <task_id> --text <t>\|--text-file <f>` | lead | S | A merged (`integrated`) `work` task back to `running` with its own resting worker, on a new branch `<branch>-r<n>` (3.11): the supervisor builds that branch from the integration head, mails it the text with the files changed since its PR merged, and resumes the same session; it opens a new PR. `worker_gone` when that worker cannot be resumed: create a new task instead. |
 | `cluster edge add <from_task> <to_task>` | lead | S | Declared edge between two of its tasks; a cycle is refused. |
 | `cluster edge drop <edge_id> --reason` | lead | S | Override of an observed edge. |
-| `cluster complete --summary <text> [--feedback-handled <text>]` | lead | S | `running` to `finishing`; refused while a task is not terminal, a command is pending against it, or client feedback is pending or not yet delivered to the lead. When client mail reached the lead since the last `complete`, `--feedback-handled` (one line per feedback: what was done) is required (`bad_args` naming the message ids); it goes on the `cluster_state` event (`feedback_ids, feedback_handled`) and into the final PR's body. A summary that looks flattened is refused with `bad_args` before anything is applied (a `##` to `######` heading marker after text on its line, outside fences, code spans, table rows and indented code; or over 300 characters with no line break, with its own message); the lead completes again with a multi-line argument. |
+| `cluster complete --summary <text> [--feedback-handled <text>]` | lead | S | `running` to `finishing`; refused while a task is not terminal, a command is pending against it, or client feedback is pending or not yet delivered to the lead. When client mail reached the lead since the last `complete`, `--feedback-handled` (one line per feedback: what was done) is required (`bad_args` naming the message ids); it goes on the `cluster_state` event (`feedback_ids, feedback_handled`) and into the final PR's body. A summary that looks flattened is refused with `bad_args` before anything is applied (a `##` to `######` heading marker after text on its line, outside fences, code spans, table rows and indented code; or over 300 characters with no line break, with its own message); the lead completes again with a multi-line argument. Additive: when the order will wait on other orders (2.5), the result carries `waiting` (as `status`'s) and `next` naming each blocking order and its PR. A repeated `complete` on an order already `finishing` (or `ready_for_main`) stays `invalid_state`, with `already` (its state), a `detail` saying it was already completed and what it waits for, and `waiting` when it waits on other orders. |
 | `cluster wait [--timeout N]` | lead, worker, integrator | read | Blocks until something exists for the caller; prints a bounded digest, one line each; exits (timeout: `timed_out`). One per session: a second is `already_waiting`. An answer or message too long for its line is a preview with its id, not delivered until read whole. |
 | `cluster ask <text>` | lead, worker, integrator | S | To the caller's parent; caller ends its turn, parked. |
 | `cluster claim <qid>` / `answer <qid> <text>` / `escalate <qid>` | lead (`answer`: also the client, 2.1) | S | On questions it owns; another order's question is `unknown_question`, nothing written. |
@@ -154,7 +154,8 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `learning` | `session_id, text` |
-| `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`), `role, task_id`; `surfaced: true` on the second |
+| `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr` |
+| `order_wait` | `phase` (`started`, `ended`), `since, edges, on` (the holding edge ids and the orders they point at); `until, waited_s, reason` on `ended` (`ready for main`, `left finishing for <state>`): an order held at `finishing` by other orders (2.5, 3.9), recorded by the merge queue once per wait |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
 
 `owner` is a session id or `client`.
@@ -243,7 +244,17 @@ lead). Additive: a paused cluster (`paused`, or a pause held in place) carries `
 held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended order), a `held` one `held_why: {reason (cap |
 max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
 depends_on_unmet, detail, config_source}`, the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
-graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
+graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. Each
+edge is `{edge_id, kind, from_type, from, to_type, to, paths}` plus, additive, `level` (`task` |
+`order`) and `blocking` (it holds its dependent now, as the UI graph's). A cluster in `finishing`
+whose PR to the default branch is held by order-level edges (3.9) carries, additive, `waiting:
+{reason: "orders", since, waited_s, on: [{order_id, title, state, main_pr, url}], edges: [{edge_id,
+kind (observed | declared), level, from, from_type, to, to_type, to_order, paths, created_at}],
+detail}`: `on` the blocking orders (their final PR when they have one), `edges` what caused it,
+`since` when the wait began (the merge queue's record, `meta` `queue/<id>/order_wait`, else the
+later of the order's last entry into `finishing` and the earliest holding edge), `detail` the
+`wait_reasons` line plus what clears it (that PR merging). One source with `wait_reasons`
+(`graph._waits`); it never changes when an edge is drawn or satisfied. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes}`.
 Never settings, env, prompts or transcript text. A session's `usage` (its running totals) keeps
@@ -323,7 +334,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -757,7 +768,9 @@ its process is stopped (`stopped_at` set, its row `idle`), and its worktree and 
 A resting worker is not live work: it is never flagged stalled or nudged, never woken by mail or
 after a pause, and it does not hold up `complete` or the PR to `main` (both read task states, and
 `integrated` is settled). The order's end (merged, closed, cancelled, failed) stops and removes it
-with every other session (cleanup). A lead's `cluster send` to it is refused, naming the reopen.
+with every other session (cleanup). A lead's `cluster send` to it is refused (with the task's
+merged `pr`): for information about its work the lead reads the merged PR and its diff itself; a
+reopen is only for a change to the code.
 
 `cluster task reopen <task_id> --text|--text-file` (lead, mode S) sends that worker back when the
 client's feedback concerns code it wrote; new work, or a change across several workers' code, is a
@@ -794,6 +807,15 @@ delivers it by guarded resume of the same session id (`reopen` event `resumed`, 
 `files_changed`). The new PR goes through CI, review and the queue as any other; a failed review
 repairs with the same worker. Its `delivered` appends `reopen` `delivered` with the PR number; its
 merge settles the reopen.
+
+A reopen with nothing to deliver does not sit: when a reopen is `resumed`, its worker's turn has
+ended (`idle` or `parked`) at least `reopen_idle_s` ago (supervisor `Config`, default 15 minutes,
+`reopen.IDLE_S`) and the worktree's HEAD is still the refreshed head (no new commit on the reopen
+branch), the `reopen` stage tells the lead once per reopen (send the worker the change wanted, or
+`cluster task cancel` the reopen; for information, read the merged PR) and appends one `stalled`
+event (`reason: reopen_idle`, `reopens, branch, from_pr`), which the client notices and both inboxes
+list under `stalled`. The record gets `idle_noticed_at`; nothing else moves, the worker is not
+nudged.
 
 Never a silent fresh session: a worker lost or abandoned before the reopen's new PR is delivered
 (before or after its resume), a resume refused or forked, or three failed tries (refresh or

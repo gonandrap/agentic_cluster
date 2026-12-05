@@ -529,3 +529,75 @@ def test_a_cancelled_reopens_work_is_never_carried_into_the_next(w):
     assert not (wt / "junk.txt").exists()
     mail = _user_texts(w, worker1)[-1]
     assert "second try" in mail and "NOT on the new branch" in mail
+
+
+def test_a_merged_tasks_refusal_says_read_the_pr_for_information(w):
+    lead, t1, _t2, _worker1 = _two_merged(w)
+    code, out = w.as_(lead, "send", t1, "what did you change?")
+    assert code != 0 and out["error"] == "message_refused"
+    pr = w.task(t1)["pr"]
+    assert out["pr"] == pr and f"merged PR #{pr} and its diff yourself" in out["detail"]
+    assert "only for a change to the code" in out["detail"]
+
+
+def _idle_reopen(w):
+    """t1 reopened only to ask: its worker answers and ends its turn with no commit"""
+    lead, t1, _t2, worker1 = _two_merged(w)
+    _reopen(w, lead, t1, "What did you change in a.txt?")
+    w.tick()
+    assert w.events("reopen")[-1]["phase"] == "resumed"
+    w.end_turn(worker1)
+    w.tick()
+    assert w.session(worker1)["state"] in ("idle", "parked")
+    return lead, t1, worker1
+
+
+def test_a_reopen_whose_worker_idles_with_no_commits_tells_the_lead_once(w):
+    lead, t1, worker1 = _idle_reopen(w)
+    w.tick(advance=reopen.IDLE_S - 300)  # not yet (the margin: the test clock runs ahead)
+    assert not [e for e in w.events("stalled") if e.get("reason") == reopen.IDLE_REASON]
+    for _ in range(3):
+        w.tick(advance=120)
+    stalls = [e for e in w.events("stalled") if e.get("reason") == reopen.IDLE_REASON]
+    assert len(stalls) == 1  # once per reopen, not per tick
+    s = stalls[0]
+    assert (s["session_id"], s["task_id"], s["role"]) == (worker1, t1, "worker")
+    assert s["minutes"] >= 15 and s["reopens"] == 1
+    told = [m for m in _lead_mail(w) if f"Reopen of task {t1} is stalled" in m]
+    assert len(told) == 1
+    assert f"cluster task cancel {t1}" in told[0] and f"cluster task send {t1}" in told[0]
+    assert "no new commits" in told[0] and "merged PR #" in told[0]
+    # nothing moved: the task still runs its reopen, the worker is not nudged or stopped
+    assert w.task(t1)["state"] == "running"
+    assert (reopen.record(w.conn, t1) or {}).get("state") == "resumed"
+    assert w.session(worker1)["stalled_at"] is None
+    # surfaced where stalls are: `cluster inbox`'s `stalled`
+    code, box = w.cli("inbox", "--project", "p")
+    assert code == 0, box
+    [row] = [x for x in box["stalled"] if x.get("reason") == reopen.IDLE_REASON]
+    assert row["task_id"] == t1 and row["session_id"] == worker1
+    assert w.cli("inbox", "--order", "o-1")[1]["stalled"] == box["stalled"]
+    # cancelled: no longer listed
+    code, out = w.as_(lead, "task", "cancel", t1)
+    assert code == 0, out
+    assert not [x for x in w.cli("inbox")[1]["stalled"] if x.get("reason") == "reopen_idle"]
+
+
+def test_a_reopen_with_new_commits_is_not_idle(w):
+    lead, t1, worker1 = _idle_reopen(w)
+    wt = layout.task_worktree(w.order()["cluster_id"], t1)
+    (wt / "c.txt").write_text("c\n")
+    git("add", "-A", cwd=wt)
+    git("commit", "-q", "-m", "the change", cwd=wt)
+    for _ in range(3):
+        w.tick(advance=reopen.IDLE_S)
+    assert not [e for e in w.events("stalled") if e.get("reason") == reopen.IDLE_REASON]
+    assert not [m for m in _lead_mail(w) if "is stalled" in m]
+
+
+def test_the_reopen_idle_threshold_is_configurable(conn, cli, fake_claude, fake_gh, tmp_path):
+    w = make(conn, cli, fake_claude, fake_gh, tmp_path, reopen_idle_s=60.0)
+    _lead, t1, _worker1 = _idle_reopen(w)
+    w.tick(advance=90)
+    assert [e["task_id"] for e in w.events("stalled")
+            if e.get("reason") == reopen.IDLE_REASON] == [t1]

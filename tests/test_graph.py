@@ -631,4 +631,5 @@ def test_status_shows_no_edges_of_an_order_that_ended(conn):
                              to_type="order", to_id="o-1")
     assert status.status(conn, "p")["projects"]["p"]["edges"] == [
         {"edge_id": eid, "kind": "declared", "from_type": "order", "from": "o-2",
-         "to_type": "order", "to": "o-1", "paths": []}]
+         "to_type": "order", "to": "o-1", "paths": [], "level": "order",
+         "blocking": False}]  # o-1 merged: the edge holds nothing

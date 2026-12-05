@@ -2,10 +2,10 @@
 
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
-age_s, loop, down, detail}, problems}`. The store's content is never written: it is opened
-read-only (`mode=ro`), never created or migrated (a missing store is reported). Reading a WAL
-store as any SQLite reader does may create its `-wal` / `-shm` companion files when absent;
-the database itself is unchanged. The thin client's `client/state.json` is only read.
+age_s, loop, down, detail}, order_waits, problems}`. The store's content is never written: it
+is opened read-only (`mode=ro`), never created or migrated (a missing store is reported).
+Reading a WAL store as any SQLite reader does may create its `-wal` / `-shm` companion files
+when absent; the database itself is unchanged. The thin client's `client/state.json` is only read.
 
 A doctor never crashes on what it inspects: a corrupt or locked store, a non-numeric
 `meta.as_of`, a missing home or unreadable client state become `problems` lines (the value
@@ -20,8 +20,13 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   (`direct_url.json` of a `uv tool install git+...`), null when not known.
 - `supervisor.last_tick`: the supervisor's last reconcile (`meta.as_of`, written every tick);
   `age_s` its age. `client_loop`: the thin client loop's last tick, as `cluster inbox` shows it.
+- `order_waits`: orders held at `finishing` by another order for the client's `wait_minutes`
+  (default 15) or longer, as `cluster inbox`'s `waiting` (`{order_id, project, title, since,
+  waited_s, minutes, on, edges, detail}`); null without a readable store.
 - `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
-  newer schema, missing indexes, no or unreadable tick); empty when nothing does. The exit
+  newer schema, missing indexes, no or unreadable tick, an order waiting on another order
+  past `wait_minutes`: which order, its PR, and that the PR's merge clears it); empty when
+  nothing does. The exit
   code stays 0: it is a report, not a check.
 """
 
@@ -31,7 +36,7 @@ import sqlite3
 from importlib import metadata
 from typing import Any
 
-from . import CONTRACT, __version__, boundary, db, home, schema, whyheld
+from . import CONTRACT, __version__, boundary, db, graph, home, schema, whyheld
 
 DIST = "agentic-cluster"
 _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
@@ -90,11 +95,15 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems.append("the supervisor never ticked on this home")
     out["client_loop"] = {"last_tick": None, "age_s": None, "loop": None, "down": None,
                           "detail": None}
+    loop: dict[str, Any] = {}
     try:
         loop = whyheld.client_loop(ts)
         out["client_loop"] = {k: loop[k] for k in out["client_loop"]}
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
+    out["order_waits"] = None
+    if out["db_exists"] and out["schema_version"]:
+        problems += _waits(out, path, loop, ts)
     out["problems"] = problems
     return out
 
@@ -134,6 +143,28 @@ def _store(out: dict[str, Any], path: Any, expected: list[str], ts: float) -> li
     finally:
         conn.close()
     return problems
+
+
+def _waits(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> list[str]:
+    """`order_waits`: orders held at `finishing` by another order for `wait_minutes` or longer
+    (`graph.long_waits`, read-only), one problem line each; never raised"""
+    from .inbox import wait_threshold_s
+
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"order waits unreadable: {type(exc).__name__}: {exc}"]
+    conn.row_factory = sqlite3.Row
+    try:
+        waits = graph.long_waits(conn, wait_threshold_s(loop), now=ts)
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        return [f"order waits unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    out["order_waits"] = [{k: w[k] for k in ("order_id", "project", "title", "since",
+                                             "waited_s", "minutes", "on", "edges", "detail")}
+                          for w in waits]
+    return [w["detail"] for w in waits]
 
 
 def _when(age: float | None) -> str:

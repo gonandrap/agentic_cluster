@@ -474,6 +474,97 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
     return {"resumed": sid, "reopens": rec.get("n")}
 
 
+#: The reason on the `stalled` event of a reopen whose worker went idle with nothing new
+IDLE_REASON = "reopen_idle"
+#: Seconds a resumed reopen's worker may sit idle with no new commit before the lead is told
+IDLE_S = 15 * 60.0
+
+
+def idle_stall(conn: sqlite3.Connection, task_id: str, *, now: float, after_s: float = IDLE_S,
+               home: Path | None = None) -> dict[str, Any] | None:
+    """A reopen handed to its worker (`resumed`) whose worker ended its turn (`idle` or
+    `parked`) at least `after_s` ago while the reopen branch has no new commit (the worktree's
+    HEAD is still the refreshed head): told to the lead once per reopen (cancel it, or send the
+    worker the change wanted; for information, read the merged PR) with one `stalled` event
+    (`reason: reopen_idle`). Marks the record `idle_noticed_at`; nothing else moves. None when
+    there is nothing to tell"""
+    rec = record(conn, task_id)
+    if rec is None or rec.get("state") != "resumed" or rec.get("idle_noticed_at") is not None:
+        return None
+    sid = str(rec.get("session_id"))
+    w = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+    if w is None or w["state"] not in ("idle", "parked") or w["last_turn_at"] is None:
+        return None
+    # the resume made it `working` (`sessions._resumed`): idle again, its turn ended since
+    idle_since = float(w["last_turn_at"])
+    if now - idle_since < after_s:
+        return None
+    task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    if task is None or task["state"] != "running" or not rec.get("head"):
+        return None
+    order = conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                         (task["order_id"],)).fetchone()
+    if order is None:
+        return None
+    wt = layout.task_worktree(order["cluster_id"], task_id, home)
+    try:
+        tip = qs.git("rev-parse", "-q", "--verify", "HEAD", cwd=wt,
+                     check=False).stdout.strip() if wt.is_dir() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if tip != rec["head"]:
+        return None  # commits on the reopen branch (or no worktree to tell): not idle
+    minutes = int((now - idle_since) // 60)
+    with db.write(conn):
+        cur = record(conn, task_id)
+        if cur is None or cur.get("state") != "resumed" or cur.get("idle_noticed_at") is not None:
+            return None
+        qs.put(conn, key(task_id), {**cur, "idle_noticed_at": now})
+        qs.tell(conn, order["order_id"],
+                f"Reopen of task {task_id} is stalled: its worker {sid} has been idle for "
+                f"{minutes} min and the reopen branch {rec.get('branch')} has no new commits. A "
+                f"reopen is for a change to the code: send the worker the change you want "
+                f"(`cluster task send {task_id} '<the change>'`) or cancel the reopen (`cluster "
+                f"task cancel {task_id}`: the merged work stays). For information, read its "
+                f"merged PR #{rec.get('from_pr')} and its diff yourself.", now)
+        events.append_for_order(conn, "stalled", order["order_id"], ts=now, session_id=sid,
+                                minutes=minutes, reason=IDLE_REASON, role="worker",
+                                task_id=task_id, reopens=rec.get("n"),
+                                branch=rec.get("branch"), from_pr=rec.get("from_pr"))
+    return {"reopen_idle": sid, "minutes": minutes}
+
+
+def idle_stalls(conn: sqlite3.Connection, *, project: str | None = None,
+                order_id: str | None = None, states: tuple[str, ...] = ("running", "finishing"),
+                ) -> list[dict[str, Any]]:
+    """Reopens noticed idle (`idle_stall`) and still `resumed`, for the inbox's `stalled`:
+    `{session_id, order_id, project, role, task_id, stalled_at, reason, reopens, branch,
+    from_pr}`. Opens no transaction"""
+    marks = ", ".join("?" for _ in states)
+    sql = (f"SELECT t.task_id, t.order_id, o.project FROM tasks t JOIN orders o ON"
+           f" o.order_id = t.order_id WHERE o.state IN ({marks}) AND t.state = 'running'"
+           f" AND t.kind = 'work' AND EXISTS (SELECT 1 FROM meta m WHERE"
+           f" m.key = 'queue/' || t.task_id || '/reopen')")
+    args: list[Any] = [*states]
+    if project is not None:
+        sql += " AND o.project = ?"
+        args.append(project)
+    if order_id is not None:
+        sql += " AND o.order_id = ?"
+        args.append(order_id)
+    out = []
+    for r in conn.execute(sql + " ORDER BY t.created_at, t.rowid", args).fetchall():
+        rec = record(conn, r["task_id"])
+        if not rec or rec.get("state") != "resumed" or rec.get("idle_noticed_at") is None:
+            continue
+        out.append({"session_id": rec.get("session_id"), "order_id": r["order_id"],
+                    "project": r["project"], "role": "worker", "task_id": r["task_id"],
+                    "stalled_at": rec["idle_noticed_at"], "reason": IDLE_REASON,
+                    "reopens": rec.get("n"), "branch": rec.get("branch"),
+                    "from_pr": rec.get("from_pr")})
+    return out
+
+
 def _count(conn: sqlite3.Connection, task_id: str, rec: dict[str, Any], why: str,
            now: float) -> dict[str, Any]:
     attempts = int(rec.get("attempts") or 0) + 1

@@ -83,7 +83,9 @@ def _number(value: Any) -> bool:
 
 
 def client_config(state: dict[str, Any]) -> dict[str, Any]:
-    """The cap and `max_ready` releases follow: those the running loop published (its
+    """The cap and `max_ready` releases follow, and `wait_minutes` (how long an order may wait
+    at `finishing` on another order before the inboxes and `doctor` surface it): those the
+    running loop published (its
     effective settings, `source: client_loop`), else `client.toml` (`source: client.toml`, and
     a `note` that a loop started earlier may run with others), else the defaults (`source:
     defaults`, the file does not parse)"""
@@ -92,8 +94,11 @@ def client_config(state: dict[str, Any]) -> dict[str, Any]:
     pub = state.get("config")
     if (isinstance(pub, dict) and isinstance(pub.get("cap"), int)
             and isinstance(pub.get("max_ready"), int) and _number(pub.get("tick_seconds"))):
+        wait: Any = pub.get("wait_minutes")
         return {"cap": pub["cap"], "max_ready": pub["max_ready"],
                 "tick_seconds": float(pub["tick_seconds"]), "loaded_at": pub.get("loaded_at"),
+                "wait_minutes": float(wait) if _number(wait) and float(wait) > 0
+                else cfg_mod.DEFAULT_WAIT_MINUTES,
                 "source": "client_loop"}
     try:
         cfg = cfg_mod.load()
@@ -103,7 +108,8 @@ def client_config(state: dict[str, Any]) -> dict[str, Any]:
         cfg = cfg_mod.Config()
         source, note = "defaults", f"client.toml does not parse ({exc}); defaults assumed"
     return {"cap": cfg.cap, "max_ready": cfg.max_ready, "tick_seconds": cfg.tick_seconds,
-            "loaded_at": None, "source": source, "note": note}
+            "loaded_at": None, "wait_minutes": cfg.wait_minutes, "source": source,
+            "note": note}
 
 
 def client_loop(now: float | None = None) -> dict[str, Any]:

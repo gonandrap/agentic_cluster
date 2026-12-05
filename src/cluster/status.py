@@ -61,6 +61,10 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
         out["pause"] = paused
     if o["state"] == "held" and held_why and oid in held_why:
         out["held_why"] = held_why[oid]
+    # additive: only on an order held at `finishing` by edges to other orders
+    waiting = graph.order_wait(conn, o)
+    if waiting is not None:
+        out["waiting"] = waiting
     return out
 
 
@@ -68,9 +72,11 @@ def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
     """Active edges whose dependent's order has not ended, as the UI's graph shows them
     (`graph.edges(live_only=True)`). An ended order's edges stay in the store as history (a
     declared edge to a dead target stays by design; the edge machine drops only `target_dead`
-    and `lead_override`), but they hold nothing and are not shown"""
+    and `lead_override`), but they hold nothing and are not shown. Additive: `level` (`task` |
+    `order`) and `blocking` (it holds its dependent now: `not Edge.satisfied`, as the UI's)"""
     return [{"edge_id": e.edge_id, "kind": e.kind, "from_type": e.from_type,
-             "from": e.from_id, "to_type": e.to_type, "to": e.to_id, "paths": list(e.paths)}
+             "from": e.from_id, "to_type": e.to_type, "to": e.to_id, "paths": list(e.paths),
+             "level": e.level, "blocking": not e.satisfied}
             for e in graph.edges(conn, project, live_only=True)]
 
 

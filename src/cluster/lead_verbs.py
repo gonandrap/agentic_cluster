@@ -161,6 +161,10 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
     assert caller.order_id
     order = order_row(conn, caller.order_id)
     projected = client_commands.projected_state(conn, caller.order_id, order["state"])
+    if order["state"] in ("finishing", "ready_for_main") and projected == order["state"]:
+        raise VerbError("invalid_state", order_id=caller.order_id, state=order["state"],
+                        projected=projected, already=order["state"],
+                        **_already_detail(conn, order))
     if order["state"] != "running" or projected != "running":
         raise VerbError("invalid_state", order_id=caller.order_id, state=order["state"],
                         projected=projected)
@@ -181,11 +185,40 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
                         detail="client feedback reached you this round (message ids "
                         f"{', '.join(map(str, feedback))}): complete again with "
                         "--feedback-handled '<one line per feedback: what was done>'")
-    machines.move_order(conn, caller.order_id, "running", "finishing", reason="complete",
-                        fields={"feedback_ids": feedback, "feedback_handled": handled}
-                        if feedback else None, now=now)
-    return {"ok": True, "contract": CONTRACT, "order_id": caller.order_id,
-            "state": "finishing"}
+    row = machines.move_order(conn, caller.order_id, "running", "finishing", reason="complete",
+                              fields={"feedback_ids": feedback, "feedback_handled": handled}
+                              if feedback else None, now=now)
+    out: dict[str, Any] = {"ok": True, "contract": CONTRACT, "order_id": caller.order_id,
+                           "state": "finishing"}
+    waiting = graph.order_wait(conn, row, now)
+    if waiting is not None:  # additive: the PR to main waits on other orders first
+        out["waiting"] = waiting
+        out["next"] = (f"completed; the PR to the default branch waits on other orders first:"
+                       f" {_on(waiting)}. {waiting['detail']}. Nothing to do: the cluster"
+                       " opens it once that merges")
+    return out
+
+
+def _on(waiting: dict[str, Any]) -> str:
+    return ", ".join(
+        f"order {o['order_id']} ({o['title']}, {o['state']}"
+        + (f", PR #{o['main_pr']}" if o["main_pr"] is not None else ", no PR to main yet")
+        + ")" for o in waiting["on"])
+
+
+def _already_detail(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any]:
+    """A repeated `complete` on an order past it: already done, and what it waits for now"""
+    if order["state"] == "ready_for_main":
+        return {"detail": f"already completed: the PR #{order['main_pr']} to the default branch "
+                          "is green and waits for the user's merge; nothing to do"}
+    waiting = graph.order_wait(conn, order)
+    detail = ("already completed: the order is finishing (the cluster syncs, opens and "
+              "verifies the PR to the default branch); this complete was not applied and "
+              "nothing more is needed. New feedback, if any, wakes you")
+    if waiting is None:
+        return {"detail": detail}
+    return {"detail": f"{detail}. It waits on other orders first: {_on(waiting)}. "
+                      f"{waiting['detail']}", "waiting": waiting}
 
 
 #: A summary this long on one line was flattened, not written as one paragraph on purpose

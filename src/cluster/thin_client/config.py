@@ -19,6 +19,7 @@ from .. import home
 FILE = "client.toml"
 JUDGES = ("user",)
 DEFAULT_CAP = 3
+DEFAULT_WAIT_MINUTES = 15.0
 
 
 class ConfigError(Exception):
@@ -33,6 +34,8 @@ class Config:
     tick_seconds: float = 2.0
     poll_seconds: float = 60.0
     remind_minutes: float = 30.0
+    #: An order waiting at `finishing` on another order this long is surfaced (inbox, notice)
+    wait_minutes: float = DEFAULT_WAIT_MINUTES
     judge: str = "user"
     gh: str = "gh"
     cluster_cmd: str | None = None
@@ -101,6 +104,7 @@ def parse(raw: dict[str, Any]) -> Config:
                   tick_seconds=_number(raw, "tick_seconds", 2.0),
                   poll_seconds=_number(raw, "poll_seconds", 60.0),
                   remind_minutes=_number(raw, "remind_minutes", 30.0),
+                  wait_minutes=_number(raw, "wait_minutes", DEFAULT_WAIT_MINUTES),
                   judge=judge, gh=gh, cluster_cmd=_template(raw, "cluster_cmd"))
 
 
