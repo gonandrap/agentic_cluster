@@ -11,8 +11,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# lint and test run side by side on separate runners; `ci` stays the one required check and
+# passes only when both did
 jobs:
-  ci:
+  lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -20,7 +22,33 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
+          enable-cache: true
       - run: uv sync --locked
       - run: uv run ruff check
       - run: uv run pyright
-      - run: uv run pytest -q
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --locked
+      - name: pytest, parallel (the serial group is skipped here)
+        run: nproc && uv run pytest -q -n 4
+      - name: pytest, serial group on a quiet runner
+        run: uv run pytest -q -n 0 -m serial
+
+  ci:
+    if: always()
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: lint and test passed
+        run: |
+          test "${{ needs.lint.result }}" = success
+          test "${{ needs.test.result }}" = success

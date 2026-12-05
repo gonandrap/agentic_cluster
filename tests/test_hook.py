@@ -511,6 +511,7 @@ def _cold_run(payload_text: str, env: dict) -> tuple[float, subprocess.Completed
 LATENCY_BUDGET_S = 0.150
 
 
+@pytest.mark.serial  # a 150 ms budget on a cold process: busy neighbours would break it
 def test_allow_decision_latency_budget_cold_start(env, wt):
     """Every tool call of every session pays this: a fresh process, an allow decision"""
     full_env = {**os.environ, **env}

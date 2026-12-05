@@ -8,3 +8,24 @@ merges the final PR to `main`.
 **Status:** v0 in build.
 
 **Spec:** [docs/design.md](docs/design.md) is the source of truth for the build.
+
+## Running tests
+
+**Locally, run only the test files your change touches; CI runs everything.**
+
+```bash
+uv sync
+uv run pytest tests/test_queue.py            # the affected files: parallel by default
+uv run pytest tests/test_queue.py -n 0       # serial, for debugging (pdb, prints, -x)
+```
+
+- Parallel is the default (`pytest-xdist`, `-n auto --dist worksteal` in `pyproject.toml`).
+  Every test has its own `$CLUSTER_HOME`, git remotes and ports, so tests share nothing.
+- Tests marked `serial` assert wall-clock bounds or race real writers, so busy neighbours would
+  make them flaky: a parallel run skips them, and they run in a second, serial invocation:
+  `uv run pytest -n 0 -m serial`. They are `tests/test_busy.py` (SQLite lock holders and
+  deadline bounds), the hook's cold-start latency budget (`tests/test_hook.py`) and the trust
+  test racing two config writers (`tests/test_trust.py`). Mark a new test `serial` only when it
+  measures time.
+- CI (`.github/workflows/ci.yml`): ruff and pyright in one job, pytest in another (the
+  parallel run, then the serial group), and the required check `ci` passes when both do.

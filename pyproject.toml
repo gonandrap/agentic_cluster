@@ -10,7 +10,12 @@ dependencies = []
 cluster = "cluster.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.400"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "pyright>=1.1.400",
+    "pytest-xdist>=3.6",
+]
 
 [build-system]
 requires = ["hatchling>=1.25"]
@@ -21,7 +26,12 @@ packages = ["src/cluster"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+# Parallel by default (pytest-xdist). Tests marked `serial` are skipped in the parallel run and
+# run in a second, serial invocation: `uv run pytest -n 0 -m serial` (README "Running tests")
+addopts = "-ra -n auto --dist worksteal"
+markers = [
+    "serial: timing-sensitive; skipped under xdist, run with `-n 0 -m serial` on a quiet machine",
+]
 
 [tool.pyright]
 include = ["src", "tests"]

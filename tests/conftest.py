@@ -14,6 +14,19 @@ from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
 BLOCKED = ("claude", "gh")
+SERIAL_RUN = "uv run pytest -n 0 -m serial"
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """`serial` tests assert wall-clock bounds or race real writers: other xdist workers
+    loading the machine would make them flaky, so a parallel run skips them and they run in a
+    second, serial invocation"""
+    if not hasattr(config, "workerinput"):  # not an xdist worker: a serial run, keep them all
+        return
+    skip = pytest.mark.skip(reason=f"serial: run with `{SERIAL_RUN}`")
+    for item in items:
+        if item.get_closest_marker("serial"):
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)

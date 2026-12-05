@@ -257,6 +257,7 @@ def test_a_missing_config_is_still_created(conn, tmp_path, dirs):
     assert trust.is_trusted(dirs[0], config=cfg)
 
 
+@pytest.mark.serial  # races two timed writers; see the README's "Running tests"
 def test_trust_alongside_an_in_place_writer_and_a_rename_writer(conn, cfg, dirs):
     """Neither writer takes our lock. Our writes never fail on their half-written files, the
     file stays valid JSON, and after they stop `ensure_trusted` restores anything an old copy
