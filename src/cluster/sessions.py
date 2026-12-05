@@ -921,6 +921,26 @@ def _retry_stop(conn: sqlite3.Connection, row: sqlite3.Row, ts: float,
     return Decision(row["session_id"], "stopping", row["state"], "abandoned")
 
 
+#: Task states a lead waits on (its workers still have them)
+_LIVE_TASK = ("pending", "running", "asking", "in_queue", "repair")
+
+
+def lead_waits_on_others(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """A lead with something to wait for: in a `cluster wait`, parked on its own question, a
+    question it asked still open (the client's answer), or a task of its order not terminal.
+    The roster's LLM classifier reads such a lead as `blocked` (real run): it is not stuck"""
+    if row["role"] != "lead":
+        return False
+    if row["waiting_since"] is not None or row["state"] == "parked":
+        return True
+    if conn.execute("SELECT 1 FROM questions WHERE asker_session_id = ? AND state IN"
+                    " ('open', 'claimed') LIMIT 1", (row["session_id"],)).fetchone():
+        return True
+    marks = ",".join("?" * len(_LIVE_TASK))
+    return conn.execute(f"SELECT 1 FROM tasks WHERE order_id = ? AND state IN ({marks}) LIMIT 1",
+                        (row["order_id"], *_LIVE_TASK)).fetchone() is not None
+
+
 def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: float,
            blocked: MutableMapping[str, float], stall_after: float, blocked_window: float,
            copies: list[str]) -> Decision:
@@ -929,7 +949,8 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     wait` excepted); each sets `stalled_at` and emits one `stalled` event (`reason` names
     which); hook activity after `stalled_at` clears it. A `blocked` session whose last turn
     ended on a usage limit is an `error` with reason `usage_limit` and the CLI's text in
-    `detail`: the order waits for the reset, it is not nudged"""
+    `detail`: the order waits for the reset, it is not nudged. A lead the roster's classifier
+    calls `blocked` while it waits on others (`lead_waits_on_others`) is not: that is its job"""
     sid = row["session_id"]
     activity = row["last_hook_at"] or row["created_at"]
     reason, minutes = None, 0
@@ -938,6 +959,9 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
         if hit is not None:
             blocked.pop(sid, None)
             return Decision(sid, "error", row["state"], UsageLimit.code, copies, detail=hit)
+    if entry.state == "blocked" and lead_waits_on_others(conn, row):
+        blocked.pop(sid, None)
+    elif entry.state == "blocked":
         since = blocked.setdefault(sid, ts)
         if ts - since >= blocked_window:
             reason, minutes = "blocked", int((ts - since) // 60)

@@ -3,6 +3,7 @@
     cluster client run [--once]          the loop: events, notices, PR polling, releases
     cluster client push <order file>     validate an order file and push it (it lands held)
     cluster client answer <qid> <text>   record your answer and deliver it to the cluster
+                                         (or `--text-file <path>`, `-` for standard input)
     cluster client inbox                 what needs you: questions, ready PRs (FIFO), failures
 
 It talks to the cluster only through public verbs (`cluster <verb> --json`) and to GitHub only
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import boundary, home
-from ..client_verbs import ArgsError, Parser
+from ..client_verbs import ArgsError, Parser, read_text_arg
 from . import config as config_mod
 from . import judge as judge_mod
 from . import orderfile
@@ -79,13 +80,15 @@ def push(path: Path, transport: Transport, state: StateFile) -> dict[str, Any]:
 def answer(qid: str, text: str, transport: Transport, state: StateFile,
            cfg: config_mod.Config | None = None,
            clock: Callable[[], float] = time.time) -> dict[str, Any]:
-    """Record the user's answer first, then deliver it; the loop retries an undelivered one"""
+    """Record the user's answer first, then deliver it; the loop retries an undelivered one.
+    A question the user already answered (`delivered`, e.g. an interim `wait`) takes another
+    answer: the cluster mails it to the asker as a follow-up and the question stays answered"""
     if not text.strip():
         return {"ok": False, "error": "bad_args", "detail": "answer text is empty"}
     with state.transaction() as data:
         q = data["questions"].setdefault(qid, {**new_question(None, None, None, clock()),
                                                "judged": True})
-        if q["state"] in ("delivered", "closed"):
+        if q["state"] == "closed":
             return {"ok": False, "error": "invalid_state", "question_id": qid,
                     "state": q["state"]}
         record_answer(q, text, "user", clock())
@@ -186,7 +189,8 @@ def _parser() -> Parser:
     pu.add_argument("--check", action="store_true", help="validate only; push nothing")
     a = sub.add_parser("answer", help="answer a question put to you")
     a.add_argument("question_id")
-    a.add_argument("text")
+    a.add_argument("text", nargs="?")
+    a.add_argument("--text-file", help="read the answer from this file (`-`: standard input)")
     sub.add_parser("inbox", help="questions, ready PRs (FIFO), failures, stalls")
     for s in sub.choices.values():
         s.add_argument("--json", action="store_true", help="one JSON object on one line")
@@ -221,7 +225,11 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
             return {"ok": True, "order_id": order.order_id, "kind": order.kind, "checked": True}
         return push(Path(ns.file), t, state)
     if ns.sub == "answer":
-        return answer(ns.question_id, ns.text, t, state, cfg)
+        text = read_text_arg(ns.text, ns.text_file)
+        if text is None:
+            return {"ok": False, "error": "bad_args",
+                    "detail": "answer needs <text> or --text-file"}
+        return answer(ns.question_id, text, t, state, cfg)
     if ns.sub == "inbox":
         return inbox(state, cfg)
     return run_loop(cfg, ns.once, transport)

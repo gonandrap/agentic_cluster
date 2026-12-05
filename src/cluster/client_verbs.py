@@ -6,10 +6,13 @@ with `--json` on one line, otherwise indented. Exit codes: `boundary`.
 
 import argparse
 import sqlite3
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, NoReturn
 
 from . import CONTRACT, boundary, client_commands, db, events, orders, status
+from .errors import VerbError
 
 Handler = Callable[[sqlite3.Connection, argparse.Namespace], dict[str, Any]]
 
@@ -37,6 +40,28 @@ def _with_command_id(p: Parser) -> Parser:
 
 
 INT64_MAX = 2**63 - 1
+#: Bytes a `--text-file` may hold (as a brief file)
+MAX_TEXT_FILE = orders.MAX_BRIEF_BYTES
+
+
+def read_text_arg(text: str | None, text_file: str | None) -> str | None:
+    """The text of `--text` or `--text-file <path>` (`-`: standard input), not both; read now,
+    UTF-8, at most 64 KiB. None when neither is given"""
+    if text is not None and text_file is not None:
+        raise VerbError("bad_args", detail="give --text or --text-file, not both")
+    if text_file is None:
+        return text
+    try:
+        data = (sys.stdin.buffer.read() if text_file == "-"
+                else Path(text_file).expanduser().read_bytes())
+    except OSError as exc:
+        raise VerbError("bad_args", detail=f"text file: {exc.strerror}") from exc
+    if len(data) > MAX_TEXT_FILE:
+        raise VerbError("bad_args", detail="text file exceeds 64 KiB")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerbError("bad_args", detail="text file is not UTF-8") from exc
 
 
 def _int(lo: int, hi: int) -> Callable[[str], int]:
@@ -109,12 +134,15 @@ def _answer() -> tuple[Parser, Handler]:
 
 
 def _feedback() -> tuple[Parser, Handler]:
-    p = _with_command_id(_parser("feedback", "relay review, merged or closed on the main PR"))
+    p = _with_command_id(_parser(
+        "feedback", "relay review, merged or closed on the main PR; review feedback while a"
+        " round runs (or is paused) is mailed to the lead as additional guidance"))
     p.add_argument("order_id")
     p.add_argument("--kind", required=True, choices=client_commands.FEEDBACK_KINDS)
     p.add_argument("--text")
-    return p, lambda conn, a: client_commands.feedback(conn, a.order_id, a.kind, a.text,
-                                                       a.command_id)
+    p.add_argument("--text-file", help="read the text from this file (`-`: standard input)")
+    return p, lambda conn, a: client_commands.feedback(
+        conn, a.order_id, a.kind, read_text_arg(a.text, a.text_file), a.command_id)
 
 
 def _sync() -> tuple[Parser, Handler]:

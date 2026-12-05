@@ -12,7 +12,9 @@ Each tick, in order:
 5. File queued learnings through `learn_cmd` (default: append to `client/learnings.md`); a
    failing one is retried with backoff and never blocks the others.
 6. Poll each ready PR to the default branch through `gh pr view`; relay merged, closed and
-   review feedback with `cluster feedback`. The client never merges.
+   review feedback with `cluster feedback`. While a round that PR's feedback started is in
+   progress (`running`, `paused`, `finishing`), keep polling it and relay new review feedback
+   only: the cluster mails it to the lead as additional guidance. The client never merges.
 7. Remind about questions still unanswered after `remind_minutes`.
 8. Per project, while `live_count < cap` and fewer than `max_ready` PRs to the default branch
    await the user's merge, release the oldest `held` order (FIFO).
@@ -43,6 +45,9 @@ BACKOFF_BASE = 5.0
 #: The client's own order states after it relayed the user's action on the PR
 REPORTED = {"merged": "merge_reported", "closed": "close_reported"}
 LIVE = ("starting", "running", "paused", "finishing")
+#: Client order states whose PR to the default branch is polled: `ready`, and a round under
+#: way once that PR exists (review feedback only; merged and closed wait for `ready`)
+POLLED = ("ready", "review_reported", "running", "paused", "finishing")
 
 Call = Callable[..., tuple[int, dict[str, Any]]]
 
@@ -380,7 +385,7 @@ class Client:
     def poll_prs(self) -> None:
         now = self.clock()
         for oid, order in self.state.read()["orders"].items():
-            if order["state"] != "ready" or order.get("pr") is None:
+            if order["state"] not in POLLED or order.get("pr") is None:
                 continue
             if now < order.get("next_poll", 0.0):
                 continue
@@ -435,6 +440,8 @@ class Client:
     def _react_to_pr(self, oid: str, order: dict[str, Any], repo: str | None,
                      pr: dict[str, Any]) -> None:
         state = pr.get("state")
+        if state in ("MERGED", "CLOSED") and order["state"] != "ready":
+            return  # mid-round: the supervisor and the next `ready` settle it
         if state in ("MERGED", "CLOSED"):
             kind = "merged" if state == "MERGED" else "closed"
             outcome = self._feedback(oid, kind, None, kind)
@@ -452,7 +459,7 @@ class Client:
             with self.state.transaction() as data:
                 o = data["orders"][oid]
                 o["reviews_relayed"] = sorted(set(o["reviews_relayed"]) | set(keys))
-                if outcome == "sent":
+                if outcome == "sent" and o["state"] == "ready":
                     o["state"] = "review_reported"
                 enqueue_notice(data, f"review:{oid}:{','.join(keys)}", "review",
                                f"[review {oid}] {self._label(data, oid)}: review feedback sent"

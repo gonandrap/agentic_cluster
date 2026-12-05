@@ -15,7 +15,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import db, idempotency, machines
+from . import CONTRACT, db, idempotency, machines
 from .errors import VerbError
 from .orders import order_row
 
@@ -23,6 +23,9 @@ CLUSTER = machines.CLUSTER
 
 #: Where the main PR exists: feedback about it can arrive (design 2.4)
 MAIN_PR_STATES = frozenset({"finishing", "ready_for_main"})
+#: Where `feedback review` joins the round already in progress: no state move, the text is
+#: mailed to the lead (a `paused` order gets it when resumed)
+MID_ROUND_STATES = frozenset({"running", "paused"})
 
 #: Order states each A verb accepts, from the cluster table's moves (design 2.4)
 ACCEPTS: dict[str, frozenset[str]] = {
@@ -89,6 +92,8 @@ def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict
         return {}
     if verb == "pause" and projected in accepts:
         return {}  # `running` moves; the others are held in place
+    if verb == "feedback" and args.get("kind") == "review" and projected in MID_ROUND_STATES:
+        return {}  # more guidance for the round in progress: mailed, no state move
     if verb == "pause" and order["state"] == "paused" and projected == "paused":
         from .commands_apply import AUTO_RESUMED, pause_reason
 
@@ -115,10 +120,13 @@ def record(conn: sqlite3.Connection, verb: str, command_id: str, args: dict[str,
 
 def feedback(conn: sqlite3.Connection, order_id: str, kind: str, text: str | None,
              command_id: str, now: float | None = None) -> dict[str, Any]:
+    """`feedback review` in `finishing`/`ready_for_main` sends the order back to `running`;
+    in `running` or `paused` (a round in progress) it is mailed to the lead as additional
+    guidance and the state is kept"""
     if kind not in FEEDBACK_KINDS:
         raise VerbError("bad_args", detail=f"--kind must be one of {', '.join(FEEDBACK_KINDS)}")
     if kind == "review" and not (text or "").strip():
-        raise VerbError("bad_args", detail="review feedback needs --text")
+        raise VerbError("bad_args", detail="review feedback needs --text or --text-file")
     return record(conn, "feedback", command_id,
                   {"order_id": order_id, "kind": kind, "text": text}, now)
 
@@ -131,12 +139,48 @@ def sync(conn: sqlite3.Connection, order_id: str | None, project: str | None,
     return record(conn, "sync", command_id, args, now)
 
 
+#: The asker's mail for a second client answer to a question the client already answered
+FOLLOW_UP = "Follow-up to your question {qid} from the client:\n{text}"
+_LIVE_SESSION = ("spawning", "working", "idle", "parked")
+
+
+def follow_up(conn: sqlite3.Connection, question_id: str, text: str, command_id: str,
+              now: float) -> dict[str, Any] | None:
+    """A client answer to a question the client itself already answered (an interim `wait`,
+    then the real answer): the question stays answered and the text is mailed to its asker,
+    or to the order's lead once the asker has ended, as a follow-up. None for any other
+    question: the normal answer path decides"""
+    from . import events, mailbox, questions
+
+    q = conn.execute("SELECT * FROM questions WHERE question_id = ?",
+                     (question_id,)).fetchone()
+    if q is None or q["state"] != "answered" or q["answered_by"] != "client":
+        return None
+    body = text.strip()
+    if len(body) > questions.MAX_ANSWER:
+        raise VerbError("bad_args", detail=f"an answer is at most {questions.MAX_ANSWER} bytes")
+    marks = ",".join("?" * len(_LIVE_SESSION))
+    asker = conn.execute(f"SELECT session_id FROM sessions WHERE session_id = ? AND state IN"
+                         f" ({marks})", (q["asker_session_id"], *_LIVE_SESSION)).fetchone()
+    mail = FOLLOW_UP.format(qid=question_id, text=body)
+    if asker is not None:
+        mid = mailbox.client_to_session(conn, q["order_id"], asker["session_id"], mail, now)
+    else:
+        mid = mailbox.client_to_lead(conn, q["order_id"], mail, now)
+    events.append_for_order(conn, "client_feedback", q["order_id"], ts=now, kind="follow_up",
+                            command_id=command_id, question_id=question_id,
+                            text=body[:500], chars=len(body))
+    return {"ok": True, "contract": CONTRACT, "question_id": question_id, "state": "answered",
+            "follow_up": True, "message_id": mid,
+            "to": asker["session_id"] if asker else "lead", "command_id": command_id}
+
+
 def answer(conn: sqlite3.Connection, question_id: str, text: str, command_id: str,
            now: float | None = None) -> dict[str, Any]:
     """Answer a question owned by `client` (mode S), through the one answer path a lead's
-    `cluster answer` takes too (`questions.apply_answer`). Another owner's, or one already
-    answered: `answer_refused`, recorded as an event once; a retry under the same command id
-    replays it"""
+    `cluster answer` takes too (`questions.apply_answer`). Another owner's: `answer_refused`,
+    recorded as an event once; a retry under the same command id replays it. One the client
+    already answered: a follow-up mailed to the asker (`follow_up`)"""
     from . import questions
 
     if not text.strip():
@@ -146,6 +190,9 @@ def answer(conn: sqlite3.Connection, question_id: str, text: str, command_id: st
     def apply() -> dict[str, Any]:
         from .queue import ci_answer_note
 
+        follow = follow_up(conn, question_id, text, command_id, ts)
+        if follow is not None:
+            return follow
         result = questions.apply_answer(conn, question_id, text, "client", ts)
         if not result.get("ok"):
             return result

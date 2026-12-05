@@ -37,6 +37,14 @@ cluster status --order <order_id>      # one order: tasks, PRs, sessions
 cluster client inbox                   # questions for you, ready PRs, failures
 cluster ui                             # the local status page
 cluster client answer <qid> 'wait'     # e.g. a `ci_not_reported` question: wait or skip-check
+cluster client answer <qid> --text-file a.md   # answering again later: a follow-up to the asker
+
+# talking to the lead: which verb when
+#   final PR ready (ready_for_main): feedback --kind review sends the order back to work
+#   round in progress (running, paused): send, or feedback --kind review; both mail the lead
+#   and keep the state (feedback also lands in the event log as client_feedback)
+cluster feedback <order_id> --kind review --text-file review.md --command-id review-1
+cluster send <order_id> 'also cover the empty cart' --command-id note-1
 
 # pause, resume, cancel
 cluster pause <order_id> --command-id pause-1

@@ -722,6 +722,32 @@ def test_a_session_the_roster_shows_blocked_is_reported(conn, idle_lead, fake_cl
     assert blocked == {}
 
 
+@pytest.mark.parametrize("waits_on", ["wait", "question", "task"])
+def test_a_lead_the_roster_calls_blocked_while_it_waits_on_others_is_not_flagged(
+        conn, idle_lead, fake_claude, waits_on):
+    """Real run: a lead waiting on the client's answer or on its workers was flagged
+    `stalled` (blocked) after a minute, then recovered"""
+    sid = idle_lead["session_id"]
+    to_state(conn, sid, "working")
+    _stale(conn, sid, 0)
+    with db.write(conn):
+        if waits_on == "wait":
+            conn.execute("UPDATE sessions SET waiting_since = ?", (db.now(),))
+        elif waits_on == "question":
+            conn.execute("INSERT INTO questions (question_id, order_id, asker_session_id, owner,"
+                         " level, text, state, created_at) VALUES ('q-1', 'o-1', ?, 'client', 5,"
+                         " 'which?', 'open', 1)", (sid,))
+        else:
+            conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state,"
+                         " created_at, updated_at) VALUES ('t-1', 'o-1', 'work', 't', 'b',"
+                         " 'running', 1, 1)")
+    fake_claude.set_state(idle_lead["short_id"], "blocked")
+    blocked: dict[str, float] = {}
+    for now in (1000.0, 1000.0 + 61, 1000.0 + 600):
+        assert rec(conn, sid, roster.read(), blocked=blocked, now=now).action == "keep"
+    assert session_events(conn, sid, "stalled") == [] and blocked == {}
+
+
 def _limit_entry(resets=1796440200):
     """The assistant entry the CLI writes when a turn hits the usage limit (real run, 2.1.337)"""
     line = "You've hit your 5-hour limit · resets 7:10pm (America/Los_Angeles)"

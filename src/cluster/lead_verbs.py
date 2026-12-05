@@ -6,6 +6,8 @@ once `graph.task_spawnable` says its declared dependencies are integrated, using
 effort overrides `task_overrides` returns. `complete` moves the order `running -> finishing`
 only when every task is terminal; its summary is the command's own record
 (`completion_summary`), so it is legal again once feedback sends the order back to `running`.
+It is refused while client review feedback is still on its way to the lead (a pending
+`feedback` command, or the client's mail not yet delivered): that feedback belongs to this round.
 """
 
 import json
@@ -145,10 +147,26 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str,
     if live:
         raise VerbError("invalid_state", order_id=caller.order_id, live_tasks=live,
                         detail="every task must be integrated, failed or cancelled")
+    if _client_feedback_unread(conn, caller):
+        raise VerbError("invalid_state", order_id=caller.order_id,
+                        detail="client review feedback is arriving for this round: read it,"
+                        " fold it into tasks, then complete")
     machines.move_order(conn, caller.order_id, "running", "finishing", reason="complete",
                         now=now)
     return {"ok": True, "contract": CONTRACT, "order_id": caller.order_id,
             "state": "finishing"}
+
+
+def _client_feedback_unread(conn: sqlite3.Connection, caller: Caller) -> bool:
+    """A pending client `feedback` command for the order, or the client's mail to its lead
+    not yet delivered"""
+    if conn.execute("SELECT 1 FROM commands WHERE order_id = ? AND verb = 'feedback' AND"
+                    " state = 'pending' LIMIT 1", (caller.order_id,)).fetchone():
+        return True
+    return conn.execute(
+        "SELECT 1 FROM messages WHERE order_id = ? AND sender = 'client' AND delivered_at IS"
+        " NULL AND (to_session_id IS NULL OR to_session_id = ?) LIMIT 1",
+        (caller.order_id, caller.session_id)).fetchone() is not None
 
 
 def completion_summary(conn: sqlite3.Connection, order_id: str) -> str | None:

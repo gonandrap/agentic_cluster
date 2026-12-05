@@ -250,6 +250,26 @@ def test_complete_refused_behind_a_pending_pause(as_, conn):
     assert (out["error"], out["projected"]) == ("invalid_state", "paused")
 
 
+def test_complete_refused_while_client_feedback_is_on_its_way(as_, conn):
+    with db.write(conn):
+        machines.move_task(conn, w.T1, "running", "cancelled")
+        machines.move_task(conn, w.T2, "running", "cancelled")
+        conn.execute("INSERT INTO commands (command_id, verb, issuer, order_id, mode, args,"
+                     " args_hash, state, created_at) VALUES ('c-f', 'feedback', 'client', ?,"
+                     " 'A', ?, 'h', 'pending', 1)",
+                     (w.ORDER, json.dumps({"order_id": w.ORDER, "kind": "review", "text": "x"})))
+    out = as_(w.LEAD, "complete", "--summary", "x")[1]
+    assert out["error"] == "invalid_state" and "client review feedback" in out["detail"]
+    with db.write(conn):  # applied: now it is mail the lead has not read yet
+        conn.execute("UPDATE commands SET state = 'applied' WHERE command_id = 'c-f'")
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES (?, NULL, 'client', 'more cases', 1)", (w.ORDER,))
+    assert as_(w.LEAD, "complete", "--summary", "x")[1]["error"] == "invalid_state"
+    with db.write(conn):
+        conn.execute("UPDATE messages SET delivered_at = 2, via = 'hook'")
+    assert as_(w.LEAD, "complete", "--summary", "x")[0] == 0
+
+
 # -- delivered and review ---------------------------------------------------------------------
 
 

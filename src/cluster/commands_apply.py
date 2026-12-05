@@ -15,6 +15,7 @@ request in `meta`).
 | `pause` | any live state | `running`: `paused`; the others: held in place (below) (3) |
 | `resume` | `paused`, or held | `running`, or the hold lifted; deadlines shift (3.8); woken (2) |
 | `feedback review` | `finishing`, `ready_for_main` | `running`, the text to the lead (1) |
+| `feedback review` | `running`, `paused` | state kept; the text to the lead as guidance (4) |
 | `feedback merged` | `finishing`, `ready_for_main` | `merged`, only if GitHub says the PR merged |
 | `feedback closed` | `finishing`, `ready_for_main` | `cancelled` |
 | `sync` | `running`, `paused`, `finishing`, `ready_for_main` | a default-branch sync requested |
@@ -28,6 +29,9 @@ stage wakes them.
 (3) On an order already paused for a reason the supervisor lifts by itself (`usage_limit`,
 `guard_unavailable`) it is accepted and the pause becomes `client_pause`: no automatic resume
 lifts it and nothing is woken; only `resume` does.
+(4) A round is already in progress: the text is mailed to the lead ("additional review feedback
+from the client"), which the mail stage wakes with it (an order `paused` keeps it until
+resumed, since the mail stage serves only running orders); `client_feedback` records it.
 
 A live state with no edge to `paused` (`held`, `starting`, `finishing`, `ready_for_main`) is
 paused by holding it in place: `meta` `supervisor/<id>/hold` keeps the reason and since when,
@@ -42,9 +46,20 @@ import json
 import sqlite3
 from typing import Any, NoReturn
 
-from . import CONTRACT, boundary, db, events, ghcmd, idempotency, machines, mainsync, questions
+from . import (
+    CONTRACT,
+    boundary,
+    db,
+    events,
+    ghcmd,
+    idempotency,
+    machines,
+    mailbox,
+    mainsync,
+    questions,
+)
 from . import queuestate as qs
-from .client_commands import held_refusal
+from .client_commands import MID_ROUND_STATES, held_refusal
 from .errors import VerbError
 from .orders import order_row
 
@@ -365,13 +380,37 @@ def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
         qs.put(conn, purge_key(oid), {"at": now, "command_id": cmd["command_id"]})
         return {"order_id": oid, "purge": "requested"}
     if verb == "feedback":
-        return _feedback(conn, order, args, view, now)
+        return _feedback(conn, order, args, view, now, cmd["command_id"])
     raise VerbError("unknown_verb", verb=verb)
 
 
+#: The lead's mail for review feedback that arrives while a round is in progress
+ADDITIONAL_REVIEW = ("Additional review feedback from the client:\n{text}\nFold it into the open"
+                     " tasks (`cluster task send`) or a new task before `cluster complete`.")
+#: Characters of the feedback text an event carries (the whole text is in the lead's mail)
+EVENT_TEXT = 500
+
+
+def _mail_client(conn: sqlite3.Connection, order_id: str, body: str, now: float) -> None:
+    """The client's message to the order's current lead, the same delivery as `cluster send`"""
+    mailbox.client_to_lead(conn, order_id, body, now)
+
+
+def _feedback_event(conn: sqlite3.Connection, order: sqlite3.Row, command_id: str, text: str,
+                    now: float) -> None:
+    events.append_for_order(conn, "client_feedback", order["order_id"], ts=now, kind="review",
+                            command_id=command_id, state=order["state"],
+                            text=text[:EVENT_TEXT], chars=len(text))
+
+
 def _feedback(conn: sqlite3.Connection, order: sqlite3.Row, args: dict[str, Any],
-              view: dict[str, Any] | None, now: float) -> dict[str, Any]:
+              view: dict[str, Any] | None, now: float, cmd_id: str) -> dict[str, Any]:
     oid, kind = order["order_id"], args.get("kind")
+    text = args.get("text") or ""
+    if kind == "review" and order["state"] in MID_ROUND_STATES:
+        _mail_client(conn, oid, ADDITIONAL_REVIEW.format(text=text), now)
+        _feedback_event(conn, order, cmd_id, text, now)
+        return {"order_id": oid, "state": order["state"], "delivered": "mail"}
     if order["state"] not in ("finishing", "ready_for_main") or order["main_pr"] is None:
         _refuse(order, "feedback", kind=kind)
     number = int(order["main_pr"])
@@ -379,11 +418,10 @@ def _feedback(conn: sqlite3.Connection, order: sqlite3.Row, args: dict[str, Any]
         raise held_refusal(oid, order["state"])
     if kind == "review":
         _move(conn, order, "running", "feedback_review", now, "feedback")
-        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
-                     " VALUES (?, NULL, ?, ?, ?)",
-                     (oid, CLIENT, f"Review of PR #{number} to {order['default_branch']} "
-                      f"asks for changes:\n{args.get('text') or ''}\nAddress it with tasks, "
-                      "then `cluster complete` again.", now))
+        _mail_client(conn, oid, f"Review of PR #{number} to {order['default_branch']} "
+                     f"asks for changes:\n{text}\nAddress it with tasks, "
+                     "then `cluster complete` again.", now)
+        _feedback_event(conn, order, cmd_id, text, now)
         return {"order_id": oid, "state": "running"}
     if kind == "closed":
         _move(conn, order, "cancelled", "feedback_closed", now, "feedback")

@@ -77,8 +77,9 @@ class Supervisor:
                     to = {"merged": "merged", "closed": "cancelled",
                           "review": "running"}[args["kind"]]
                     state = self.state(c["order_id"])
-                    machines.move_order(self.conn, c["order_id"], state, to,
-                                        reason=f"feedback_{args['kind']}")
+                    if not (args["kind"] == "review" and state in ("running", "paused")):
+                        machines.move_order(self.conn, c["order_id"], state, to,
+                                            reason=f"feedback_{args['kind']}")
                 machines.move_command(self.conn, c["command_id"], "pending", "applied")
                 done.append((c["verb"], args))
         return done
@@ -476,6 +477,71 @@ def test_review_comments_relayed_once_then_ready_again_notifies_again(h, sup, tm
     assert len([line for line in h.lines() if line.startswith("[ready o-1]")]) == 2
 
 
+def test_a_second_review_during_the_round_is_relayed_once_not_dropped(h, sup, tmp_path,
+                                                                     fake_gh, remote, clock):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    number, url = open_main_pr(fake_gh, remote, "cluster/k-o-1")
+    sup.ready("o-1", number, url, head="sha1")
+    c.tick()
+    first = {"id": "r1", "author": {"login": "acme"}, "state": "CHANGES_REQUESTED",
+             "body": "Handle the empty cart."}
+    set_pr(fake_gh, number, reviews=[first])
+    clock.t += 31
+    c.tick()
+    [(_, args)] = sup.apply_commands()
+    assert args["text"] == "acme: Handle the empty cart."
+    c.tick()
+    assert sup.state("o-1") == "running" and h.state.read()["orders"]["o-1"]["state"] == (
+        "running")
+    # two minutes into the round the reviewer adds cases: relayed while the order runs
+    set_pr(fake_gh, number, reviews=[first], comments=[
+        {"id": "c9", "author": {"login": "acme"}, "body": "/cluster Also a cart of 1000 items."}])
+    clock.t += 31
+    c.tick()
+    [(verb, args)] = sup.apply_commands()
+    assert (verb, args["kind"], args["text"]) == (
+        "feedback", "review", "acme: Also a cart of 1000 items.")
+    cmd = sup.conn.execute("SELECT state FROM commands ORDER BY rowid DESC").fetchone()
+    assert cmd["state"] == "applied"
+    o = h.state.read()["orders"]["o-1"]
+    assert o["state"] == "running" and "c:c9" in o["reviews_relayed"]
+    assert sup.state("o-1") == "running"
+    # not resent, neither during the round nor once the PR is ready again
+    clock.t += 31
+    c.tick()
+    assert sup.apply_commands() == []
+    sup.ready("o-1", number, url, head="sha2")
+    clock.t += 31
+    c.tick()
+    assert sup.apply_commands() == []
+    assert "not accepted" not in h.log.getvalue()
+
+
+def test_merged_or_closed_seen_mid_round_waits_for_ready(h, sup, tmp_path, fake_gh, remote,
+                                                         clock):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    number, url = open_main_pr(fake_gh, remote, "cluster/k-o-1")
+    sup.ready("o-1", number, url)
+    c.tick()
+    set_pr(fake_gh, number, reviews=[{"id": "r1", "author": {"login": "acme"},
+                                      "state": "CHANGES_REQUESTED", "body": "fix"}])
+    clock.t += 31
+    c.tick()
+    sup.apply_commands()
+    c.tick()
+    set_pr(fake_gh, number, state="CLOSED")
+    clock.t += 31
+    c.tick()
+    assert sup.apply_commands() == []
+    assert h.state.read()["orders"]["o-1"]["state"] == "running"
+
+
 def test_gh_cli_refuses_pr_merge():
     with pytest.raises(RuntimeError):
         GhCli().run("pr", "merge", "1", "--squash")
@@ -655,6 +721,49 @@ def test_client_push_through_the_cli_subprocess(tmp_path, conn):
                         ).fetchone()[0] == "starting"
     code, out = run_cli("client", "inbox")
     assert code == 0 and out["questions"] == [] and out["ready"] == []
+
+
+def test_client_answer_text_from_a_file_or_stdin(h, sup, tmp_path, conn, monkeypatch):
+    from cluster.errors import VerbError
+    from cluster.thin_client import _parser, dispatch
+
+    push_orders(h, tmp_path, "o-1")
+    h.client().tick()
+    sup.start("o-1")
+    sup.question("o-1", "q-1", "Which table?")
+    sup.question("o-1", "q-2", "Which index?")
+    f = tmp_path / "answer.md"
+    f.write_text("saved_carts\n-- with a note\n", encoding="utf-8")
+    ns = _parser().parse_args(["answer", "q-1", "--text-file", str(f)])
+    assert dispatch(ns, h.transport)["state"] == "delivered"
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"by (cart_id)\n")))
+    ns = _parser().parse_args(["answer", "q-2", "--text-file", "-"])
+    assert dispatch(ns, h.transport)["state"] == "delivered"
+    got = dict(conn.execute("SELECT question_id, answer FROM questions").fetchall())
+    assert got == {"q-1": "saved_carts\n-- with a note", "q-2": "by (cart_id)"}  # stored stripped
+    with pytest.raises(VerbError, match="bad_args"):
+        dispatch(_parser().parse_args(["answer", "q-1", "x", "--text-file", str(f)]),
+                 h.transport)
+    out = dispatch(_parser().parse_args(["answer", "q-1"]), h.transport)
+    assert out["error"] == "bad_args"
+
+
+def test_an_interim_answer_then_the_real_one_is_a_follow_up(h, sup, tmp_path, conn):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    sup.question("o-1", "q-1", "CI never reported: wait or skip-check?")
+    c.tick()
+    assert answer("q-1", "wait", h.transport, h.state)["state"] == "delivered"
+    c.tick()
+    assert h.state.read()["questions"]["q-1"]["state"] == "delivered"
+    out = answer("q-1", "skip-check: the workflow is broken upstream", h.transport, h.state)
+    assert out == {"ok": True, "question_id": "q-1", "state": "delivered"}
+    c.tick()
+    assert conn.execute("SELECT state, answer FROM questions").fetchone()[1] == "wait"
+    body = conn.execute("SELECT body FROM messages").fetchone()[0]
+    assert body.startswith("Follow-up to your question q-1") and "broken upstream" in body
 
 
 def test_bad_client_toml_is_bad_args(cluster_home):
