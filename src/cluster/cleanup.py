@@ -23,7 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import db, events, ghcmd, gitcmd, layout, prepush, trust
+from . import db, events, ghcmd, gitcmd, layout, machines, prepush, trust
 from .errors import VerbError
 from .orders import order_row
 
@@ -130,6 +130,9 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
         from . import reopen
 
         reopen.forget_order(conn, order_id)  # its reopen records (design 3.11)
+        # a pause hold an order ended before it was cleared at its end
+        conn.execute("DELETE FROM meta WHERE key = ?",
+                     (machines.HOLD_KEY.format(order_id=order_id),))
         if anything or seen is None:
             ts = db.now()
             conn.execute("UPDATE orders SET cleaned_at = ? WHERE order_id = ?", (ts, order_id))

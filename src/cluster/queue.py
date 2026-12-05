@@ -232,8 +232,12 @@ def _ci_skip_marker(ctx: Ctx, sha: str) -> str | None:
 
 
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
-         home: Any = None, now: float | None = None, owner: str | None = None) -> TickResult:
-    """One step of the order's queue, sync and PR to the default branch"""
+         home: Any = None, now: float | None = None, owner: str | None = None,
+         live_clock: bool | None = None) -> TickResult:
+    """One step of the order's queue, sync and PR to the default branch. `live_clock`: `now`
+    is the wall clock's (default: when no `now` is given), so a merge is stamped when it
+    lands; False keeps a caller's fixed time"""
+    live = now is None if live_clock is None else live_clock
     ts = db.now() if now is None else now
     owner = owner or uuid.uuid4().hex
     result = TickResult(order_id)
@@ -255,7 +259,7 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
                   default_branch=order["default_branch"],
                   branch=layout.cluster_branch(order["cluster_id"], order["default_branch"]),
                   clone=clone, sessions=sessions, home=home, now=ts, owner=owner,
-                  result=result,
+                  result=result, live_clock=live,
                   resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval))
         try:
             _run(ctx)
@@ -964,23 +968,23 @@ def _land(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], head: str, method: s
     tid, number = task["task_id"], int(cur["pr"])
     merge_sha = merge_sha or head
     with db.write(ctx.conn):
+        at = ctx.stamp()  # the merge happened after the tick began: never stamp it before
         row = _pr_row(ctx, number)
         if row is not None and row["state"] == "open":
             machines.move_pr(ctx.conn, ctx.order_id, number, "open", "merged",
-                             sets={"merge_sha": merge_sha, "head_sha": head}, now=ctx.now)
+                             sets={"merge_sha": merge_sha, "head_sha": head}, now=at)
         elif row is None:
             ctx.conn.execute(
                 "INSERT INTO prs (order_id, number, task_id, base, head_sha, state, merge_sha,"
                 " created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'merged', ?, ?, ?)",
-                (ctx.order_id, number, tid, ctx.branch, head, merge_sha, ctx.now, ctx.now))
-        machines.move_task(ctx.conn, tid, "in_queue", "integrated", reason="merged",
-                           now=ctx.now)
-        reopen.merged(ctx.conn, tid, number, ctx.now)
-        events.append_for_order(ctx.conn, "integrated", ctx.order_id, ts=ctx.now, task_id=tid,
+                (ctx.order_id, number, tid, ctx.branch, head, merge_sha, at, at))
+        machines.move_task(ctx.conn, tid, "in_queue", "integrated", reason="merged", now=at)
+        reopen.merged(ctx.conn, tid, number, at)
+        events.append_for_order(ctx.conn, "integrated", ctx.order_id, ts=at, task_id=tid,
                                 pr=number, merge_sha=merge_sha, method=method)
         qs.tell(ctx.conn, ctx.order_id,
                 f"task {tid} integrated: PR #{number} merged into {ctx.branch} at "
-                f"{qs.short(merge_sha)} ({method}).", ctx.now)
+                f"{qs.short(merge_sha)} ({method}).", at)
         qs.put(ctx.conn, qs.key(ctx.order_id, "current"), None)
         qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
         qs.put(ctx.conn, qs.key(ctx.order_id, f"ci_timeout/{number}"), None)

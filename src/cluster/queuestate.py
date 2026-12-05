@@ -123,6 +123,14 @@ class Ctx:
     owner: str
     result: TickResult
     resync_interval_s: float = 600.0
+    #: `now` is the tick's start: True when it came from the wall clock (not a caller's fixed
+    #: time), so `stamp()` reads the clock again
+    live_clock: bool = False
+
+    def stamp(self) -> float:
+        """The time to record a step that happened now, late in a tick (a merge lands seconds
+        after the tick began): the wall clock, never before `now`; `now` under a fixed time"""
+        return max(self.now, db.now()) if self.live_clock else self.now
 
     def order(self) -> sqlite3.Row:
         return self.conn.execute("SELECT * FROM orders WHERE order_id = ?",

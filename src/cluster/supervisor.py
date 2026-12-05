@@ -265,6 +265,9 @@ class Supervisor:
 
     def tick(self, conn: sqlite3.Connection, now: float | None = None) -> TickResult:
         ts = db.now() if now is None else now
+        #: the tick runs on the wall clock (no caller's fixed time): the inline queue stamps
+        #: a merge when it lands, not at the tick's start
+        self._live_clock = now is None
         result = TickResult(ts)
         self._spent = {}
         self._roster = None
@@ -1054,7 +1057,8 @@ class Supervisor:
                     continue
                 with self._timed(oid):
                     r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt, now),
-                                   home=self.rt.home, now=now, owner="supervisor")
+                                   home=self.rt.home, now=now, owner="supervisor",
+                                   live_clock=getattr(self, "_live_clock", False))
                 out[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                             "waiting": r.waiting}
         return out

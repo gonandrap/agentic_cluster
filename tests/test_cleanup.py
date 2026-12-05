@@ -155,3 +155,17 @@ def test_a_cluster_never_set_up_is_cleaned_without_gh(conn):
     out = cleanup.cleanup(conn, "o-1")  # the guard's `gh` would fail if called
     assert not any(out["removed"].values())
     assert len(_cleaned(conn)) == 1
+
+
+def test_cleanup_drops_a_hold_key_the_order_left_behind(conn):
+    """An order that ended before its end cleared the pause hold: cleanup removes it"""
+    from cluster import queuestate as qs
+
+    order(conn, state="held")
+    with db.write(conn):
+        machines.move_order(conn, "o-1", "held", "cancelled", reason="test")
+        qs.put(conn, machines.HOLD_KEY.format(order_id="o-1"), {"reason": "ceiling"})
+        qs.put(conn, machines.HOLD_KEY.format(order_id="o-9"), {"reason": "ceiling"})
+    cleanup.cleanup(conn, "o-1")
+    assert qs.get(conn, machines.HOLD_KEY.format(order_id="o-1")) is None
+    assert qs.get(conn, machines.HOLD_KEY.format(order_id="o-9")) is not None

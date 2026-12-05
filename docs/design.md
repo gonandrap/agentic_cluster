@@ -84,11 +84,12 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `answer` | `<question_id> <text> [--project p]` | S | `--project` (client or lead): refused, nothing recorded, with `wrong_project` when the question's order is in another project. Answers a question owned by `client` (`cluster client answer` also takes `--text-file <path or ->`). A question the client already answered (an interim `wait`) takes another answer as a follow-up (refused on a `held` or ended order, as `send`): on a `ci_not_reported` question it replaces the answer and the queue handles it as a first answer (`skip-check` under the same rules); on any other, it is mailed to the asker (to the lead once the asker ended) and the question stays answered; `client_feedback` (`follow_up`). |
 | `send` | `<order_id> <text>` | S | Message to the lead (delivered A); the same delivery mid-round review feedback uses. Step 10. |
 | `feedback` | `<order_id> --kind review\|merged\|closed [--text <t> \| --text-file <path or ->]` | A | `merged`, `closed`: only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`); to `merged`, `cancelled` (also detected by polling). `review` (needs text; `--text-file -` reads stdin, not both): in `finishing`/`ready_for_main`, change requests on the `main` PR to the lead, cluster to `running`; in `running` or `paused` (a round in progress), the state is kept and the text is mailed to the lead as additional client feedback (a paused order's lead gets it on resume). Both emit `client_feedback`. |
-| `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. `pause` takes any live state: `running` goes to `paused`; `held`, `starting`, `finishing` and `ready_for_main` are held in place (state kept, sessions stopped, nothing started or resumed) until `resume`. |
+| `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. `pause` takes any live state: `running` goes to `paused`; `held`, `starting`, `finishing` and `ready_for_main` are held in place (state kept, sessions stopped, nothing started or resumed) until `resume`. The hold (`meta` `supervisor/<id>/hold`) is removed when the order ends (`merged`, `cancelled`, `failed`) and at its cleanup. |
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
-| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`. Works for finished and cleaned-up orders. |
+| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`. Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. |
+| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, and `problems`. The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
 | `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `client_loop` (the thin client's last tick and the settings it runs with) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
@@ -139,7 +140,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `edge_dropped` | `edge_id, reason` (`target_dead`, `lead_override`) |
 | `pr_opened` | `task_id, pr, base, head_sha` |
 | `pr_state` | `task_id, pr, from, to` (internal PR mirror, 2.4) |
-| `integrated` | `task_id, pr, merge_sha, method` (`squash`, `merge`, `local`, `fast_forward`) |
+| `integrated` | `task_id, pr, merge_sha, method` (`squash`, `merge`, `local`, `fast_forward`); its `ts` (and its `pr_state` and `task_state`) is when the merge was recorded, read from the clock then, not the queue tick's start |
 | `reopen` | `phase` (`requested`, `resumed`, `delivered`, `failed`, `cancelled`), `task_id, session_id` (the worker), `reopens` (how many times this task was reopened), `from_pr`; `branch, chars` (requested), `branch, head_sha, files_changed` (resumed), `pr` (delivered: the new PR; failed, cancelled: the new PR closed), `reason` and `error` (`worker_gone`) (failed, cancelled) |
 | `needs_repair` | `task_id, pr, cause` (`sync_conflict`, `ci_red`, `review_fail`, `main_conflict`, `bad_pr`), `repairer_session_id` |
 | `synced` | `main_sha, cluster_sha` |
@@ -262,9 +263,18 @@ never estimated. A PR object also carries:
 | Field | Meaning |
 |---|---|
 | `review_rounds` | verdicts given on it (its applied `review` commands, so older orders count too) |
-| `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` a reported usage (below) or null when none was counted |
+| `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` a reported usage (below) or null when none was counted. `started_at`: when that review started, the reviewer session's spawn for the PR (its row's `created_at`, else the `reviewed` event's `started_at`, else the session's first event; null when none, or when later than the verdict); `verdict_at`: when the `review` verb ran; `duration_s` = verdict_at - started_at |
 | `ci_red_repairs` | its moves to `repair` with reason `ci_red` |
-| `opened_at`, `first_review_at`, `merged_at` | the row's creation (`delivered`), the first verdict, its `integrated`/`merged` |
+| `opened_at` | the row's creation (`delivered`) |
+| `first_review_at` | kept for compatibility, meaning unchanged: the first verdict (= `first_verdict_at`) |
+| `first_review_started_at` | when its first review started (the first review's `started_at`, never a verdict time) |
+| `first_verdict_at` | the first review's `verdict_at` |
+| `merged_at` | when its merge was recorded: its first `integrated`, `merged` or `pr_state` merged event, at the latest `ts` among the order's events up to and including it (ids are commit order; the queue once stamped a tick's events with the tick's start, before the merge they record). A pass verdict is never later than the merge it allowed |
+| `review_time_s` | the sum over its reviews of verdict_at - started_at |
+| `wait_before_review_s` | opened_at -> first_review_started_at |
+| `repair_time_s` | the sum over its failed reviews followed by another review of the next review's started_at - the failed verdict_at (0 when none failed) |
+
+The three durations are seconds, null when a time they need is null (all null with no review).
 
 A cluster also carries `rounds` and `totals`. Round 1 (`kind: build`) starts at the release
 (`cluster_state` `held` to `starting`); each later round (`kind: feedback`) at a `cluster_state`
@@ -277,7 +287,9 @@ first_pass_prs, first_pass_rate}` (of its PRs reviewed at least once, those whos
 `pass`; null with none). `totals`: `{rounds, prs` (internal), `review_rounds, reviewed_prs,
 first_pass_prs, first_pass_rate, ci_red_repairs, sessions, usage` (by role, from the sessions'
 running totals), `usage_total` (all roles), `sessions_without_usage}` (by role: sessions no usage
-was ever counted for). A round also has `usage_total` (null when a role's is).
+was ever counted for). A round also has `usage_total` (null when a role's is). A round and
+`totals` also carry `review_time_s, wait_before_review_s, repair_time_s`: those of their PRs
+reviewed at least once, summed (null when one's is null, or none was reviewed).
 
 A **reported usage** (everywhere above, and in `cluster report`): `{input` (uncached input),
 `cache_read` (cache hits), `cache_write` (cache misses written), `cache_write_5m, cache_write_1h`

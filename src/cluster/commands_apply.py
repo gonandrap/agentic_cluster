@@ -66,8 +66,9 @@ from .orders import order_row
 CLUSTER = machines.CLUSTER
 #: Where a purge request waits for the cleanup stage
 PURGE_KEY = "supervisor/{order_id}/purge"
-#: A pause held in place (a live state with no edge to `paused`): {from, reason, at}
-HOLD_KEY = "supervisor/{order_id}/hold"
+#: A pause held in place (a live state with no edge to `paused`): {from, reason, at}; removed
+#: when the order ends (`machines.move_order`) and at its cleanup
+HOLD_KEY = machines.HOLD_KEY
 #: Live states a pause holds in place instead of moving to `paused`
 HOLDABLE = ("held", "starting", "finishing", "ready_for_main")
 #: Seconds the order spent held in place by pauses so far (the fuse's wall time excludes them)

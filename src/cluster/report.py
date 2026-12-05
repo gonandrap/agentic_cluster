@@ -8,6 +8,14 @@ cache writes and their 5m/1h split, output, calls, hit rate), the order's totals
 session. Times are UTC; a dash
 is a value the store does not have (never an estimate). Works for any order, finished and
 cleaned-up ones included.
+
+Per PR (`HELP`): `review start` is when the first review started (the reviewer's spawn for
+that PR, `first_review_started_at`), `1st verdict` its verdict (`first_verdict_at`, the same as
+the compatibility field `first_review_at`), `merged` when the merge was recorded; `wait` =
+opened -> first review start (`wait_before_review_s`); `review time` = the sum over its
+reviews of verdict - that review's start (`review_time_s`); `repair` = the sum over its
+failed reviews of verdict -> the next review's start (`repair_time_s`). Rounds and totals sum
+the three over their reviewed PRs.
 """
 
 import sqlite3
@@ -16,6 +24,21 @@ from typing import Any
 
 from . import CONTRACT, db, telemetry
 from .errors import VerbError
+
+#: `cluster report --help`: what the times and durations are
+HELP = """per PR, times (UTC) and durations (null / '-' when the store lacks a time):
+  opened          the PR's delivery (opened_at)
+  review start    when its first review started: the reviewer's spawn for it
+                  (first_review_started_at; each review's started_at likewise)
+  1st verdict     its first verdict (first_verdict_at; first_review_at, kept for
+                  compatibility, is the same)
+  merged          when its merge was recorded (merged_at); a pass verdict is never later
+  wait            opened -> first review start (wait_before_review_s)
+  review time     sum over its reviews of verdict_at - started_at (review_time_s)
+  repair          sum over its failed reviews of verdict_at -> the next review's
+                  started_at (repair_time_s; 0 when no review failed)
+per round (the PRs opened in it) and per order: the same three summed over the reviewed PRs,
+and the first-pass rate (reviewed PRs whose first verdict was pass)."""
 
 
 def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
@@ -88,6 +111,18 @@ def _usage_cells(u: dict[str, Any] | None) -> list[str]:
             _pct(u["cache_hit_rate"])]
 
 
+#: The review durations' columns (`telemetry.DURATIONS`) and what they mean
+DUR_HEAD = ["wait", "review time", "repair"]
+DUR_NOTE = ("  wait: opened -> first review started; review time: sum over its reviews of"
+            " verdict - review start; repair: sum over its failed reviews of verdict -> next"
+            " review start")
+
+
+def _dur_cells(x: dict[str, Any]) -> list[str]:
+    return [_dur(x["wait_before_review_s"]), _dur(x["review_time_s"]),
+            _dur(x["repair_time_s"])]
+
+
 def _rate(r: float | None, passed: int, reviewed: int) -> str:
     return "-" if r is None else f"{passed}/{reviewed} {round(r * 100)}%"
 
@@ -121,23 +156,25 @@ def render(r: dict[str, Any]) -> str:
     pr_rows = []
     for p in r["prs"]:
         reviews = p["reviews"]
-        took = [x["duration_s"] for x in reviews]
         pr_rows.append([
             f"#{p['number']}" + (" main" if p["main"] else ""), _n(p["task_id"]), p["state"],
             _t(p["opened_at"]), str(p["review_rounds"]), _verdicts(reviews),
-            str(p["ci_red_repairs"]), _t(p["first_review_at"]), _t(p["merged_at"]),
-            "-" if not took or None in took else _dur(sum(took)),
-            *_usage_cells(_review_usage(reviews))])
-    out += ["PRs (verdicts: verdict(findings), oldest first; usage: its reviewers')"]
+            str(p["ci_red_repairs"]), _t(p["first_review_started_at"]),
+            _t(p["first_verdict_at"]), _t(p["merged_at"]),
+            *_dur_cells(p), *_usage_cells(_review_usage(reviews))])
+    out += ["PRs (verdicts: verdict(findings), oldest first; review start: the first review's"
+            " reviewer spawn; usage: its reviewers')"]
     out += _table(["pr", "task", "state", "opened", "reviews", "verdicts", "ci_red",
-                   "1st review", "merged", "review time", *USAGE_HEAD], pr_rows)
+                   "review start", "1st verdict", "merged", *DUR_HEAD, *USAGE_HEAD], pr_rows)
+    out.append(DUR_NOTE)
     round_rows = [[str(x["round"]), x["kind"], _t(x["started_at"]), _t(x["ready_at"]),
                    _by_role(x["sessions"]), str(len(x["prs"])), str(x["review_rounds"]),
-                   _rate(x["first_pass_rate"], x["first_pass_prs"], x["reviewed_prs"])]
+                   _rate(x["first_pass_rate"], x["first_pass_prs"], x["reviewed_prs"]),
+                   *_dur_cells(x)]
                   for x in r["rounds"]]
-    out += ["", "Rounds"]
+    out += ["", "Rounds (times: summed over the round's reviewed PRs)"]
     out += _table(["round", "kind", "started", "ready", "sessions", "prs", "reviews",
-                   "first pass"], round_rows)
+                   "first pass", *DUR_HEAD], round_rows)
     t = r["totals"]
     usage_rows = []
     for x in r["rounds"]:
@@ -153,6 +190,9 @@ def render(r: dict[str, Any]) -> str:
     out += ["", f"Totals: {t['rounds']} rounds, {t['prs']} PRs, {t['review_rounds']} reviews,"
             f" first pass {_rate(t['first_pass_rate'], t['first_pass_prs'], t['reviewed_prs'])},"
             f" {t['ci_red_repairs']} CI-red repairs",
+            f"  wait {_dur(t['wait_before_review_s'])}, review time"
+            f" {_dur(t['review_time_s'])}, repair {_dur(t['repair_time_s'])}"
+            " (summed over the reviewed PRs)",
             f"  sessions: {_by_role(t['sessions'])}"]
     if t["sessions_without_usage"]:
         out.append(f"  sessions with no usage counted: {_by_role(t['sessions_without_usage'])}")
