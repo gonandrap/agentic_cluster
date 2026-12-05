@@ -454,8 +454,10 @@ diffs; the hook keeps the lead out of `~/.claude/projects` (transcripts).
 
 ### 3.6 Harness bundle
 
-A versioned directory (`cluster harness add <dir>`); `cluster harness init --from-user` seeds a first
-bundle from the user's settings, once. At run time user settings are never read.
+A versioned directory, installed with `cluster harness add <dir>` (validated, then copied to
+`$CLUSTER_HOME/bundles/<name>/<version>`; a version is immutable). There is no `init`: a new bundle
+starts as a copy of the packaged default (`src/cluster/bundles/default/`). At run time user
+settings are never read.
 
 **Manifest (`manifest.json`), all keys required.** First-class keys are validated and written by
 the cluster into the settings file (and flags):

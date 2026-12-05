@@ -771,3 +771,29 @@ def install_agents(bundle: Bundle, tree: Path | str,
         os.replace(tmp, path)
         written.append(path)
     return written
+
+
+# -- the verb
+
+
+def harness_verb(_verb: str, argv: list[str]) -> int:
+    """`cluster harness add <dir> [--json]`: validate a bundle directory and install it under
+    `$CLUSTER_HOME/bundles/<name>/<version>` (`add`); prints `{ok, ref, path}` or
+    `{ok: false, error: "bad_bundle", errors}`"""
+    from . import boundary, home
+
+    as_json = "--json" in argv
+    args = [a for a in argv if a != "--json"]
+    if len(args) != 2 or args[0] != "add":
+        boundary.emit({"ok": False, "error": "bad_args",
+                       "detail": "usage: cluster harness add <dir> [--json]"}, as_json)
+        return boundary.BAD_ARGS
+
+    def body() -> dict[str, Any]:
+        try:
+            dest = add(args[1], home.cluster_home())
+        except BundleError as exc:
+            return {"ok": False, "error": "bad_bundle", "errors": exc.errors}
+        return {"ok": True, "ref": load(dest).ref, "path": str(dest)}
+
+    return boundary.guarded(body, as_json)

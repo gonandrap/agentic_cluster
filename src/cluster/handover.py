@@ -41,11 +41,18 @@ def _cluster_branch(order: sqlite3.Row) -> str:
     return layout.cluster_branch(order["cluster_id"], order["default_branch"])
 
 
+#: Two rules the first real run showed a lead needs from its first message
+LEAD_RULES = ("A task whose PR cannot get a required check (`ci_not_reported`, a CI timeout) "
+              "is reported to the user with `cluster ask`, never waited on forever. Once every "
+              "task is merged, finish with `cluster complete --summary '<what it delivered>'`.")
+
+
 def lead_prompt(order: sqlite3.Row) -> str:
-    """The lead's first message: the order's id, title and brief"""
+    """The lead's first message: the order's id, title and brief, and `LEAD_RULES`"""
     return (f"Order {order['order_id']}: {order['title']}\n"
             f"Cluster {order['cluster_id']}; integration branch {_cluster_branch(order)}; "
-            f"records: `cluster status --order {order['order_id']}`.\n\n{order['brief']}")
+            f"records: `cluster status --order {order['order_id']}`.\n{LEAD_RULES}\n\n"
+            f"{order['brief']}")
 
 
 def worker_brief(order: sqlite3.Row, task: sqlite3.Row) -> str:

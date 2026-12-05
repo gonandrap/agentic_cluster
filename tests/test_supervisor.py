@@ -57,6 +57,12 @@ def prompt_of(w, sid):
     return w.claude.transcript(w.session(sid)["short_id"])[0]["message"]["content"]
 
 
+def test_the_leads_first_message_says_report_a_check_that_never_comes_and_complete(w):
+    text = prompt_of(w, running(w))
+    assert "never waited on forever" in text and "cluster complete --summary" in text
+    assert text.index("cluster complete") < text.index("Build the thing")  # before the brief
+
+
 # -- crash safety
 
 

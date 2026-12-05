@@ -43,7 +43,7 @@ GROUPS: dict[str, dict[str, str]] = {
     },
     "Host (3.2, 3.5, 3.6, 4, 5)": {
         "supervisor": "run | tick | unit | stop-all",
-        "harness": "add | init",
+        "harness": "add <dir>: install a harness bundle",
         "hook": "the sessions' hook entry point",
         "client": "the thin client: run | push",
         "ui": "the local status page",
