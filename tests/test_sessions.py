@@ -728,11 +728,12 @@ def test_a_lead_the_roster_calls_blocked_while_it_waits_on_others_is_not_flagged
     """Real run: a lead waiting on the client's answer or on its workers was flagged
     `stalled` (blocked) after a minute, then recovered"""
     sid = idle_lead["session_id"]
-    to_state(conn, sid, "working")
+    if waits_on == "wait":  # inside a fresh `cluster wait` (working); else its turn ended
+        to_state(conn, sid, "working")
     _stale(conn, sid, 0)
     with db.write(conn):
         if waits_on == "wait":
-            conn.execute("UPDATE sessions SET waiting_since = ?", (db.now(),))
+            conn.execute("UPDATE sessions SET waiting_since = 1050")
         elif waits_on == "question":
             conn.execute("INSERT INTO questions (question_id, order_id, asker_session_id, owner,"
                          " level, text, state, created_at) VALUES ('q-1', 'o-1', ?, 'client', 5,"
@@ -743,9 +744,33 @@ def test_a_lead_the_roster_calls_blocked_while_it_waits_on_others_is_not_flagged
                          " 'running', 1, 1)")
     fake_claude.set_state(idle_lead["short_id"], "blocked")
     blocked: dict[str, float] = {}
-    for now in (1000.0, 1000.0 + 61, 1000.0 + 600):
+    for now in (1000.0, 1000.0 + 61, 1000.0 + 120):
         assert rec(conn, sid, roster.read(), blocked=blocked, now=now).action == "keep"
     assert session_events(conn, sid, "stalled") == [] and blocked == {}
+
+
+@pytest.mark.parametrize("case", ["stale_wait", "mid_turn_with_tasks"])
+def test_a_lead_blocked_mid_turn_or_behind_a_killed_wait_is_flagged_at_once(
+        conn, idle_lead, fake_claude, case):
+    """Review of PR 30: the exemption is only for a lead whose turn ended or inside a fresh
+    wait; a permission prompt or error mid-turn is flagged at the normal 1-minute speed, live
+    tasks or not, and so is a lead whose `cluster wait` was killed (`waiting_since` stale)"""
+    sid = idle_lead["session_id"]
+    to_state(conn, sid, "working")
+    _stale(conn, sid, 0)
+    with db.write(conn):
+        conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state,"
+                     " created_at, updated_at) VALUES ('t-1', 'o-1', 'work', 't', 'b',"
+                     " 'running', 1, 1)")
+        if case == "stale_wait":
+            conn.execute("UPDATE sessions SET waiting_since = 100")  # long before `now`
+    fake_claude.set_state(idle_lead["short_id"], "blocked")
+    blocked: dict[str, float] = {}
+    assert rec(conn, sid, roster.read(), blocked=blocked, now=1000.0).action == "keep"
+    d = rec(conn, sid, roster.read(), blocked=blocked, now=1000.0 + 61)
+    assert (d.action, d.reason) == ("blocked", "blocked")
+    [event] = session_events(conn, sid, "stalled")
+    assert event["reason"] == "blocked"
 
 
 def _limit_entry(resets=1796440200):

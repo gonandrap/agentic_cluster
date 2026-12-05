@@ -165,6 +165,39 @@ def ci_answer_note(conn: sqlite3.Connection, question_id: str, text: str) -> str
             "`skip-check` (exactly)")
 
 
+def ci_follow_up(conn: sqlite3.Connection, question_id: str, text: str,
+                 now: float) -> str | None:
+    """Inside the caller's write: the client's later answer to a `ci_not_reported` question
+    it already answered (`wait`, then `skip-check`) becomes that question's answer and the
+    queue handles it again exactly as a first answer (`_ci_answers`: the narrow skip rules,
+    its event, a refusal asked again). None when the question is not one of these"""
+    row = conn.execute("SELECT order_id FROM questions WHERE question_id = ?",
+                       (question_id,)).fetchone()
+    if row is None:
+        return None
+    prefix = qs.key(row["order_id"], "ci_absent/")
+    for (k,) in conn.execute("SELECT key FROM meta WHERE substr(key, 1, ?) = ?",
+                             (len(prefix), prefix)).fetchall():
+        rec = qs.get(conn, k)
+        if not rec or rec.get("question_id") != question_id:
+            continue
+        before = rec.get("answer")
+        conn.execute("UPDATE questions SET answer = ?, answered_at = ? WHERE question_id = ?",
+                     (text, now, question_id))
+        qs.put(conn, k, {key: v for key, v in rec.items() if key != "answer"}
+               | {"handled": False})
+        said = text.strip().lower()
+        what = ("`skip-check` goes to the queue now: it skips that check on that PR at that "
+                "head only if another required check passed there (else it is refused and "
+                "you are asked again)" if said == "skip-check" else
+                "`wait`: the queue keeps waiting" if said == "wait" else
+                "not understood, taken as `wait`: the two answers understood are `wait` and "
+                "`skip-check` (exactly)")
+        return (f"replaces the earlier answer ({before or 'not yet handled'}) for check "
+                f"{rec['check']!r} on PR #{rec['pr']}: {what}")
+    return None
+
+
 def _absent_record(conn: sqlite3.Connection, order_id: str, question_id: str
                    ) -> dict[str, Any] | None:
     prefix = qs.key(order_id, "ci_absent/")
@@ -1113,6 +1146,12 @@ def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
         footer = ("\n\n**Checks skipped:**\n" + "\n".join(
             f"- check {s['check']} was skipped by the owner on PR {s['pr']} (head "
             f"{qs.short(s['sha'])}): it never started there" for s in skips)) + footer
+    from .lead_verbs import completion_feedback
+
+    handled = completion_feedback(ctx.conn, ctx.order_id)
+    if handled:
+        footer = ("\n\n**Client feedback handled:**\n" + "\n".join(
+            _clip(h, 2000) for h in handled)) + footer
     body = _clip(_summary(ctx), BODY_MAX - len(footer)) + footer
     return _clip(title, TITLE_MAX), body
 

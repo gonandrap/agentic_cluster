@@ -9,6 +9,7 @@ import pytest
 import rows
 
 from cluster import db
+from cluster.errors import VerbError
 
 
 def push(cli, order_id="o-1", *extra, project="p", brief="do it"):
@@ -390,6 +391,37 @@ def test_a_second_client_answer_is_a_follow_up_mailed_to_the_asker(cli, conn, as
     assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
     ev = [e for e in all_events(cli) if e["type"] == "client_feedback"]
     assert [(e["kind"], e["question_id"]) for e in ev] == [("follow_up", "q-1")]
+
+
+@pytest.mark.parametrize("state", ["held", "merged", "cancelled", "failed"])
+def test_a_follow_up_on_a_held_or_ended_order_is_refused_as_send_is(conn, state):
+    """Review of PR 30 (repro): a follow-up on a cancelled order returned ok"""
+    from cluster import client_commands, questions
+
+    rows.order(conn, "o-1", "running")
+    with db.write(conn):
+        qid = questions.ask_client(conn, "o-1", "Required check 'ci' never started: `wait` or"
+                                   " `skip-check`", 10.0)
+    assert client_commands.answer(conn, qid, "wait", "c-1", 11.0)["ok"]
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = ?", (state,))
+    with pytest.raises(VerbError) as exc:
+        client_commands.answer(conn, qid, "later text", "c-3", 13.0)
+    assert exc.value.error == "invalid_state"
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+
+
+def test_a_follow_up_on_a_plain_supervisor_question_is_mailed_to_the_lead(conn):
+    """The repro's question has no `ci_absent` record: not a CI question, so mail"""
+    from cluster import client_commands, questions
+
+    rows.order(conn, "o-1", "running")
+    with db.write(conn):
+        qid = questions.ask_client(conn, "o-1", "which?", 10.0)
+    client_commands.answer(conn, qid, "wait", "c-1", 11.0)
+    out = client_commands.answer(conn, qid, "skip-check", "c-2", 12.0)
+    assert out["follow_up"] and out["to"] == "lead" and "ci" not in out
+    assert conn.execute("SELECT answer FROM questions").fetchone()[0] == "wait"
 
 
 def test_a_question_someone_else_answered_takes_no_client_follow_up(cli, conn):

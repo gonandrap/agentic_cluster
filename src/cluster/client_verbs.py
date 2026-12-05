@@ -51,9 +51,12 @@ def read_text_arg(text: str | None, text_file: str | None) -> str | None:
         raise VerbError("bad_args", detail="give --text or --text-file, not both")
     if text_file is None:
         return text
-    try:
-        data = (sys.stdin.buffer.read() if text_file == "-"
-                else Path(text_file).expanduser().read_bytes())
+    try:  # at most one byte past the limit is read, whatever the source holds
+        if text_file == "-":
+            data = sys.stdin.buffer.read(MAX_TEXT_FILE + 1)
+        else:
+            with Path(text_file).expanduser().open("rb") as f:
+                data = f.read(MAX_TEXT_FILE + 1)
     except OSError as exc:
         raise VerbError("bad_args", detail=f"text file: {exc.strerror}") from exc
     if len(data) > MAX_TEXT_FILE:

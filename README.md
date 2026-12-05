@@ -37,7 +37,8 @@ cluster status --order <order_id>      # one order: tasks, PRs, sessions
 cluster client inbox                   # questions for you, ready PRs, failures
 cluster ui                             # the local status page
 cluster client answer <qid> 'wait'     # e.g. a `ci_not_reported` question: wait or skip-check
-cluster client answer <qid> --text-file a.md   # answering again later: a follow-up to the asker
+cluster client answer <qid> 'skip-check'   # later: replaces `wait`; the queue applies it (skip rules hold)
+cluster client answer <qid> --text-file a.md   # any other question answered again: mailed to the asker
 
 # talking to the lead: which verb when
 #   final PR ready (ready_for_main): feedback --kind review sends the order back to work

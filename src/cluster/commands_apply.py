@@ -386,7 +386,8 @@ def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
 
 #: The lead's mail for review feedback that arrives while a round is in progress
 ADDITIONAL_REVIEW = ("Additional review feedback from the client:\n{text}\nFold it into the open"
-                     " tasks (`cluster task send`) or a new task before `cluster complete`.")
+                     " tasks (`cluster task send`) or a new task, then `cluster complete`"
+                     " with `--feedback-handled`.")
 #: Characters of the feedback text an event carries (the whole text is in the lead's mail)
 EVENT_TEXT = 500
 
@@ -420,7 +421,7 @@ def _feedback(conn: sqlite3.Connection, order: sqlite3.Row, args: dict[str, Any]
         _move(conn, order, "running", "feedback_review", now, "feedback")
         _mail_client(conn, oid, f"Review of PR #{number} to {order['default_branch']} "
                      f"asks for changes:\n{text}\nAddress it with tasks, "
-                     "then `cluster complete` again.", now)
+                     "then `cluster complete` again with `--feedback-handled`.", now)
         _feedback_event(conn, order, cmd_id, text, now)
         return {"order_id": oid, "state": "running"}
     if kind == "closed":

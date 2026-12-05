@@ -46,7 +46,8 @@ LEAD_RULES = ("A task whose PR cannot get a required check (`ci_not_reported`, a
               "is reported to the user with `cluster ask`, never waited on forever. Once every "
               "task is merged, finish with `cluster complete --summary '<what it delivered>'`. "
               "Additional client feedback can arrive as mail during a round: fold it into the "
-              "open tasks or a new task before you complete.")
+              "open tasks or a new task before you complete, then say what was done about "
+              "each with `cluster complete --feedback-handled '<one line each>'`.")
 
 
 def lead_prompt(order: sqlite3.Row) -> str:

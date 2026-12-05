@@ -925,14 +925,20 @@ def _retry_stop(conn: sqlite3.Connection, row: sqlite3.Row, ts: float,
 _LIVE_TASK = ("pending", "running", "asking", "in_queue", "repair")
 
 
-def lead_waits_on_others(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
-    """A lead with something to wait for: in a `cluster wait`, parked on its own question, a
-    question it asked still open (the client's answer), or a task of its order not terminal.
-    The roster's LLM classifier reads such a lead as `blocked` (real run): it is not stuck"""
+def lead_waits_on_others(conn: sqlite3.Connection, row: sqlite3.Row, now: float) -> bool:
+    """A lead waiting on others, which the roster's LLM classifier reads as `blocked` (real
+    run) though it is not stuck: inside a `cluster wait` whose heartbeat is fresh
+    (`waitverb.STALE_WAIT_S`), or with its turn finished (`idle`, `parked`) while a question
+    it asked is still open or a task of its order is not terminal. A lead blocked mid-turn
+    (a permission prompt, an error) or behind a killed wait is not exempt"""
+    from .waitverb import STALE_WAIT_S
+
     if row["role"] != "lead":
         return False
-    if row["waiting_since"] is not None or row["state"] == "parked":
+    if row["waiting_since"] is not None and now - float(row["waiting_since"]) < STALE_WAIT_S:
         return True
+    if row["state"] not in ("idle", "parked"):
+        return False
     if conn.execute("SELECT 1 FROM questions WHERE asker_session_id = ? AND state IN"
                     " ('open', 'claimed') LIMIT 1", (row["session_id"],)).fetchone():
         return True
@@ -959,7 +965,7 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
         if hit is not None:
             blocked.pop(sid, None)
             return Decision(sid, "error", row["state"], UsageLimit.code, copies, detail=hit)
-    if entry.state == "blocked" and lead_waits_on_others(conn, row):
+    if entry.state == "blocked" and lead_waits_on_others(conn, row, ts):
         blocked.pop(sid, None)
     elif entry.state == "blocked":
         since = blocked.setdefault(sid, ts)

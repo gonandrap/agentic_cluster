@@ -143,6 +143,8 @@ def _parser(verb: str) -> Parser:
         drop.add_argument("--reason", required=True)
     elif verb == "complete":
         p.add_argument("--summary", required=True)
+        p.add_argument("--feedback-handled",
+                       help="one line per client feedback this round: what was done")
     elif verb in ("claim", "escalate"):
         p.add_argument("question_id")
     elif verb == "withdraw":
@@ -211,8 +213,10 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
         return "edge drop", {"edge_id": ns.edge_id, "reason": ns.reason}, \
             lambda: lead_verbs.edge_drop(conn, c, ns.edge_id, ns.reason, now)
     if verb == "complete":
-        return "complete", {"summary": ns.summary}, \
-            lambda: lead_verbs.complete(conn, c, ns.summary, now)
+        handled = ns.feedback_handled
+        return "complete", {"summary": ns.summary,
+                            **({"feedback_handled": handled} if handled else {})}, \
+            lambda: lead_verbs.complete(conn, c, ns.summary, now, feedback_handled=handled)
     if verb == "claim":
         return "claim", {"question_id": ns.question_id}, \
             lambda: questions.claim(conn, c, ns.question_id, now)

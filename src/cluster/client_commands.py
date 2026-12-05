@@ -148,9 +148,12 @@ def follow_up(conn: sqlite3.Connection, question_id: str, text: str, command_id:
               now: float) -> dict[str, Any] | None:
     """A client answer to a question the client itself already answered (an interim `wait`,
     then the real answer): the question stays answered and the text is mailed to its asker,
-    or to the order's lead once the asker has ended, as a follow-up. None for any other
+    or to the order's lead once the asker has ended, as a follow-up. On a `ci_not_reported`
+    question it replaces the answer instead and the queue handles it as a first answer
+    (`queue.ci_follow_up`). Refused on a held or ended order, as `send` is. None for any other
     question: the normal answer path decides"""
     from . import events, mailbox, questions
+    from .queue import ci_follow_up
 
     q = conn.execute("SELECT * FROM questions WHERE question_id = ?",
                      (question_id,)).fetchone()
@@ -159,6 +162,18 @@ def follow_up(conn: sqlite3.Connection, question_id: str, text: str, command_id:
     body = text.strip()
     if len(body) > questions.MAX_ANSWER:
         raise VerbError("bad_args", detail=f"an answer is at most {questions.MAX_ANSWER} bytes")
+    order = order_row(conn, q["order_id"])
+    if order["state"] in mailbox.TERMINAL_ORDER or order["state"] == "held":
+        raise VerbError("invalid_state", order_id=order["order_id"], state=order["state"],
+                        question_id=question_id)
+    reply = {"ok": True, "contract": CONTRACT, "question_id": question_id, "state": "answered",
+             "follow_up": True, "command_id": command_id}
+    ci = ci_follow_up(conn, question_id, body, now)
+    if ci is not None:
+        events.append_for_order(conn, "client_feedback", q["order_id"], ts=now,
+                                kind="follow_up", command_id=command_id,
+                                question_id=question_id, text=body[:500], chars=len(body))
+        return {**reply, "ci": ci}
     marks = ",".join("?" * len(_LIVE_SESSION))
     asker = conn.execute(f"SELECT session_id FROM sessions WHERE session_id = ? AND state IN"
                          f" ({marks})", (q["asker_session_id"], *_LIVE_SESSION)).fetchone()
@@ -170,9 +185,7 @@ def follow_up(conn: sqlite3.Connection, question_id: str, text: str, command_id:
     events.append_for_order(conn, "client_feedback", q["order_id"], ts=now, kind="follow_up",
                             command_id=command_id, question_id=question_id,
                             text=body[:500], chars=len(body))
-    return {"ok": True, "contract": CONTRACT, "question_id": question_id, "state": "answered",
-            "follow_up": True, "message_id": mid,
-            "to": asker["session_id"] if asker else "lead", "command_id": command_id}
+    return {**reply, "message_id": mid, "to": asker["session_id"] if asker else "lead"}
 
 
 def answer(conn: sqlite3.Connection, question_id: str, text: str, command_id: str,

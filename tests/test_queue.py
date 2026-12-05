@@ -291,6 +291,47 @@ def test_only_the_exact_answer_skips_and_the_reply_names_the_two_understood(
     assert len(told) == 1 and "`wait` and `skip-check`" in told[0]
 
 
+def test_skip_check_after_an_interim_wait_is_handled_as_a_first_answer(conn, tmp_path,
+                                                                       fake_gh):
+    """Review of PR 30: `wait`, then a `skip-check` follow-up was only mailed to the lead, who
+    cannot skip a check, so the queue waited the full CI timeout"""
+    from cluster import client_commands
+
+    w = _two_checks(conn, tmp_path, fake_gh)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    q = _asked(w, one)
+    head = w.pr(one)["headRefOid"]
+    assert client_commands.answer(w.conn, q["question_id"], "wait", "c-w", now=w.now)["ok"]
+    w.tick()
+    assert queue.skipped_checks(w.conn, OID) == []
+    out = client_commands.answer(w.conn, q["question_id"], "skip-check", "c-s", now=w.now)
+    assert out["ok"] and out["follow_up"] and "skip-check" in out["ci"]
+    assert "message_id" not in out  # not mail: the queue acts on it
+    w.tick()
+    [skip] = queue.skipped_checks(w.conn, OID)
+    assert (skip["pr"], skip["sha"], skip["check"]) == (one, head, "docs")
+    assert len(w.events("ci_check_skipped")) == 1
+    w.drive(w.integrated("t-00000001"))
+
+
+def test_skip_check_after_wait_keeps_the_narrow_rules(w):
+    from cluster import client_commands
+
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.tick()
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)
+    [q] = _client_questions(w)
+    client_commands.answer(w.conn, q["question_id"], "wait", "c-w", now=w.now)
+    w.tick()
+    out = client_commands.answer(w.conn, q["question_id"], "skip-check", "c-s", now=w.now)
+    assert out["ok"] and "ci" in out
+    w.tick()
+    assert queue.skipped_checks(w.conn, OID) == [] and w.events("ci_check_skipped") == []
+    again = _client_questions(w)
+    assert len(again) == 2 and "only required check" in again[1]["text"]
+    assert w.task("t-00000001")["state"] == "in_queue"
+
+
 def test_a_skip_on_one_pr_does_not_cover_another_prs_red_check(conn, tmp_path, fake_gh):
     w = _two_checks(conn, tmp_path, fake_gh)
     one = w.work("t-00000001", {"one.txt": "1\n"})
@@ -661,6 +702,18 @@ def _finished_cluster(w: World) -> None:
     w.work("t-00000001", {"one.txt": "1\n"})
     w.drive(w.integrated("t-00000001"))
     complete(w)
+
+
+def test_the_final_pr_body_lists_the_client_feedback_handled(w):
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w)
+    with db.write(w.conn):
+        w.conn.execute("UPDATE commands SET args = ? WHERE command_id = 'c-done'",
+                       ('{"summary": "s", "feedback_handled": "empty cart: covered by t-2"}',))
+    w.tick()
+    body = w.pr(w.order()["main_pr"])["body"]
+    assert "**Client feedback handled:**\nempty cart: covered by t-2" in body
 
 
 def _main_merges(w: World) -> list[list[str]]:
