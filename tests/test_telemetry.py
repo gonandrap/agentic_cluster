@@ -447,3 +447,75 @@ def test_a_reviewer_stopped_after_its_verdict_has_its_usage(conn, cli, fake_clau
     p = subprocess.run(["gh", "pr", "view", str(pr), "--repo", REPO, "--json", "state"],
                        capture_output=True, text=True)
     assert json.loads(p.stdout)["state"] == "MERGED"
+
+
+# -- review fixes ------------------------------------------------------------------------------
+
+
+def test_every_resume_counts_whatever_its_cause(conn, tmp_path):
+    """A resume of an idle session moves it; a reconcile resume of an interrupted `working`
+    one does not, yet both are resumes: `resumes` and `resume_cache_writes` count the same"""
+    from cluster import report
+
+    rows.order(conn, "o-1", state="running")
+    rows.session(conn, "s-l", "idle", role="lead")
+    path = tmp_path / "t.jsonl"
+    path.write_text(_user("start") + _assistant("m1", write=5000, split=(0, 5000)))
+    _point(conn, "s-l", path)
+    sessions.record_usage(conn, "s-l")
+    assert sessions._resumed(conn, "s-l", "abc")["state"] == "working"  # idle: moved
+    with path.open("a") as f:
+        f.write(_user("new items") + _assistant("m2", write=700, split=(700, 0)))
+    sessions.record_usage(conn, "s-l")
+    assert sessions._resumed(conn, "s-l", "abc")["state"] == "working"  # interrupted: kept
+    with path.open("a") as f:
+        f.write(_user("You were interrupted; continue.") + _assistant("m3", write=40,
+                                                                      split=(40, 0)))
+    sessions.record_usage(conn, "s-l")
+    [s] = report.report(conn, "o-1")["sessions"]
+    assert s["resumes"] == 2 and s["resume_cache_writes"] == [700, 40]
+    assert sessions.session_row(conn, "s-l")["state"] == "working"
+
+
+def test_a_busy_final_count_is_retried_next_tick(conn, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cluster import supervisor
+    from cluster.errors import Busy
+
+    rows.order(conn, "o-1", state="running")
+    rows.session(conn, "s-rev", "ended", role="reviewer")
+    calls = []
+
+    def record(c, sid, *, home=None):
+        calls.append(sid)
+        if len(calls) == 1:
+            raise Busy(1.0, "locked")
+        return None
+
+    monkeypatch.setattr(sessions, "record_usage", record)
+    sup = SimpleNamespace(turns={}, rt=SimpleNamespace(home=tmp_path))
+    out = supervisor.Supervisor.stage_turns(sup, conn, 0.0)  # type: ignore[arg-type]
+    assert out == {"s-rev": {"usage_busy": True}} and sup.turns == {}
+    supervisor.Supervisor.stage_turns(sup, conn, 0.0)  # type: ignore[arg-type]
+    supervisor.Supervisor.stage_turns(sup, conn, 0.0)  # type: ignore[arg-type]
+    assert calls == ["s-rev", "s-rev"]  # retried once, then marked
+
+
+def test_final_counts_use_the_runtime_home(conn, tmp_path, monkeypatch):
+    rows.order(conn, "o-1", state="running")
+    for sid in ("s-a", "s-b", "s-c"):
+        rows.session(conn, sid, "working")
+    homes: list[tuple[str, object]] = []
+
+    def record(c, sid, *, home=None):
+        homes.append((sid, home))
+
+    monkeypatch.setattr(sessions, "record_usage", record)
+    monkeypatch.setattr(sessions.roster, "list_all", lambda env: [])
+    rt_home = tmp_path / "rt-home"
+    sessions._lose(conn, "s-a", "spawn_timeout", home=rt_home)
+    sessions._abandon(conn, "s-b", "abandoned", home=rt_home)
+    sessions.stop_sessions(conn, "o-1", env={}, home=rt_home)
+    assert {sid for sid, _ in homes} == {"s-a", "s-b", "s-c"}
+    assert all(h == rt_home for _, h in homes), homes  # never the default home

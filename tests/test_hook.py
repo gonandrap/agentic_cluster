@@ -576,7 +576,7 @@ def test_the_first_main_thread_hook_feeds_the_role_check(env, wt, conn):
     session_row(conn)
     calls = []
 
-    def check(c, sid, agent_type):
+    def check(c, sid, agent_type, **kw):
         calls.append((sid, agent_type))
         return True
 

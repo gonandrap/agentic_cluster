@@ -23,8 +23,8 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   written) and its split `cache_write_5m` / `cache_write_1h` (null when the transcript or an
   older count did not give it), `output`, `api_calls`, and `cache_hit_rate` = cache_read /
   (cache_read + cache_write + input), null when that is 0.
-- **Per session**: `cache_hit_rate`, `resumes` (the supervisor's resumes of an idle or parked
-  session: `session` events with reason `resumed`) and `resume_cache_writes` (the first call's
+- **Per session**: `cache_hit_rate`, `resumes` (every resume of the session, whatever its
+  cause: `session` events with reason `resumed`) and `resume_cache_writes` (the first call's
   cache write after each new prompt in the transcript, i.e. each resume's cold cost; null for
   a session counted before it existed).
 

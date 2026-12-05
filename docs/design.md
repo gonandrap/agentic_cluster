@@ -245,7 +245,9 @@ written) with `cache_write_5m` / `cache_write_1h` (the transcript's `cache_creat
 `output`, `api_calls`, and `resume_cache_writes` (the first call's cache write of each turn a new
 prompt started after the first: a cluster session gets a prompt only by a resume, so each is a
 cold resume's cost). The split and the list are null for a session counted before they existed.
-`resumes`: the supervisor's resumes of the session (`session` events with reason `resumed`).
+`resumes`: every resume of the session, whatever its cause (`session` events with reason
+`resumed`: one moves an idle or parked session to `working`, a reconcile resume of an
+interrupted session keeps its state), the same resumes `resume_cache_writes` lists.
 
 **Review telemetry** (additive; derived from the store, nothing new is written but the `reviewed`
 event and the `session` event's `counted`; `src/cluster/telemetry.py`). Missing data is null,
@@ -313,7 +315,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 | `prs` | (`order_id, number`) PK, `task_id, base, head_sha, verified_sha, ci_state, ci_deadline, review_state, reviewer_session_id, state` (2.4), `url, test_state, review_notes, merge_sha, queued_at, created_at, updated_at` |
 | `touched_paths` | (`task_id, path`) PK, `session_id` |
 | `verb_calls` | `tool_use_id` PK, `claude_session_id, session_id, command, created_at, consumed_at` |
-| `commands` | `command_id` TEXT PK; `verb` NOT NULL; `issuer` NOT NULL (`client` or a session id); `order_id`; `mode` (`S`, `A`); `args` NOT NULL; `args_hash` NOT NULL; `state` NOT NULL (`pending`, `applied`, `failed`); `result, error, created_at` NOT NULL, `applied_at`; index (`state, created_at`) |
+| `commands` | `command_id` TEXT PK; `verb` NOT NULL; `issuer` NOT NULL (`client` or a session id); `order_id`; `mode` (`S`, `A`); `args` NOT NULL; `args_hash` NOT NULL; `state` NOT NULL (`pending`, `applied`, `failed`); `result, error, created_at` NOT NULL, `applied_at`; index (`state, created_at`); additive index (`order_id, verb`), created on open when missing, the version staying 1 |
 | `trust` | `path` PK, `order_id` |
 | `events` | `id` INTEGER PRIMARY KEY AUTOINCREMENT; `ts` NOT NULL; `type` NOT NULL; `project, order_id, cluster_id`; `payload` NOT NULL; indexes (`order_id, id`), (`type, id`) |
 

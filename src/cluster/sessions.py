@@ -278,8 +278,8 @@ def session_name(cluster_id: str, role: str, task_id: str | None, n: int) -> str
     return f"{cluster_id}-{role}-{task_id or 'lead'}-{n}"
 
 
-def _lose(conn: sqlite3.Connection, session_id: str, reason: str, now: float | None = None,
-          **fields: Any) -> sqlite3.Row | None:
+def _lose(conn: sqlite3.Connection, session_id: str, reason: str, now: float | None = None, *,
+          home: Path | None = None, **fields: Any) -> sqlite3.Row | None:
     """Move a non-terminal session to `lost` with `reason` on its event; None if it already
     was terminal"""
     with db.write(conn):
@@ -288,11 +288,12 @@ def _lose(conn: sqlite3.Connection, session_id: str, reason: str, now: float | N
             return None
         moved = machines.move_session(conn, session_id, row["state"], "lost",
                                       fields={"reason": reason, **fields}, now=now)
-    count_final_usage(conn, session_id)
+    count_final_usage(conn, session_id, home=home)
     return moved
 
 
-def _abandon(conn: sqlite3.Connection, session_id: str, reason: str, **fields: Any) -> None:
+def _abandon(conn: sqlite3.Connection, session_id: str, reason: str, *,
+             home: Path | None = None, **fields: Any) -> None:
     """Mark a row whose session could not be confirmed gone: reconcile retries the stop and
     only then moves it to `lost` (state kept meanwhile; one event)"""
     with db.write(conn):
@@ -306,7 +307,7 @@ def _abandon(conn: sqlite3.Connection, session_id: str, reason: str, **fields: A
                                 parent_session_id=row["parent_session_id"], state=row["state"],
                                 model=row["model"], transcript_path=row["transcript_path"],
                                 reason=reason, abandoned=True, **fields)
-    count_final_usage(conn, session_id)
+    count_final_usage(conn, session_id, home=home)
 
 
 def _stop_remove(row: sqlite3.Row, shorts: Sequence[str] | None, env: Mapping[str, str],
@@ -327,7 +328,8 @@ def _stop_remove(row: sqlite3.Row, shorts: Sequence[str] | None, env: Mapping[st
 
 def _finish_off(conn: sqlite3.Connection, session_id: str, reason: str, *,
                 shorts: Sequence[str] | None = None, env: Mapping[str, str],
-                wait: float = STOP_WAIT_S, now: float | None = None, **fields: Any) -> bool:
+                wait: float = STOP_WAIT_S, now: float | None = None, home: Path | None = None,
+                **fields: Any) -> bool:
     """Stop and remove what may run for the row (`shorts`, else its recorded short id, else
     its exact name), then `lost` with `reason` once the roster no longer lists it; else the row
     is abandoned for reconcile to retry. True when it is gone."""
@@ -339,9 +341,9 @@ def _finish_off(conn: sqlite3.Connection, session_id: str, reason: str, *,
     except (roster.RosterError, SessionError):
         gone = False
     if gone:
-        _lose(conn, session_id, reason, now, **fields)
+        _lose(conn, session_id, reason, now, home=home, **fields)
     else:
-        _abandon(conn, session_id, reason, **fields)
+        _abandon(conn, session_id, reason, home=home, **fields)
     return gone
 
 
@@ -570,7 +572,7 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
     sid = row["session_id"]
     base = _base_env(env)
     if shutil.which("claude", path=base.get("PATH")) is None:
-        _lose(conn, sid, CliMissing.code)
+        _lose(conn, sid, CliMissing.code, home=home)
         raise CliMissing("claude is not on PATH", session_id=sid)
     composed = _compose(conn, row, order, cluster_bin, home)
     composed.write()
@@ -578,7 +580,7 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
     named = roster.by_name(roster.list_all(base), row["name"])
     if len(named) > 1:
         shorts = [r.short_id for r in named]
-        gone = _finish_off(conn, sid, DuplicateName.code, shorts=shorts, env=base)
+        gone = _finish_off(conn, sid, DuplicateName.code, shorts=shorts, env=base, home=home)
         raise DuplicateName(f"{len(named)} roster sessions are named {row['name']}",
                             session_id=sid, short_ids=shorts, abandoned=not gone)
     if named:
@@ -598,7 +600,7 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
     except StartFailed as e:
         # the CLI ran: whatever it may have started is stopped before the row is `lost`
         gone = _finish_off(conn, sid, e.code, shorts=[short] if short else None, env=base,
-                           detail=e.detail[:300])
+                           home=home, detail=e.detail[:300])
         e.fields.update(session_id=sid, abandoned=not gone)
         raise
     return _record_ids(conn, sid, entry)
@@ -608,7 +610,7 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
 
 
 def check_agent(conn: sqlite3.Connection, session_id: str, agent_type: str | None, *,
-                env: Mapping[str, str] | None = None) -> bool:
+                env: Mapping[str, str] | None = None, home: Path | None = None) -> bool:
     """Whether the session runs as its role. `agent_type` is the first hook payload's (absent:
     None). Step 6: a definition found nowhere starts silently with the default prompt; such a
     session is stopped and removed (by short id, else by its exact name: the hook can run before
@@ -621,7 +623,7 @@ def check_agent(conn: sqlite3.Connection, session_id: str, agent_type: str | Non
         return True
     if row["state"] in TERMINAL:
         return False
-    if not _finish_off(conn, session_id, "agent_missing", env=_base_env(env),
+    if not _finish_off(conn, session_id, "agent_missing", env=_base_env(env), home=home,
                        agent_type=agent_type, expected=expected):
         raise StopFailed("the session failed the role check and is still listed",
                          session_id=session_id, abandoned=True)
@@ -658,7 +660,7 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
                           session_id=session_id)
     # 2. the saved options must carry our settings file
     if not carries_settings(saved_flags(entry.short_id, base), row["settings_path"]):
-        _lose(conn, session_id, "settings_not_carried")
+        _lose(conn, session_id, "settings_not_carried", home=home)
         raise ResumeRefused(f"saved options lack --settings {row['settings_path']}",
                             session_id=session_id, reason="settings_not_carried")
     # 3. a process, or no process without our stop: stop it first and wait for the pid
@@ -674,7 +676,7 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         raise classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)
     got = short_id_of(p.stdout)
     if got != entry.short_id:
-        _drop_copy(conn, session_id, got, "forked", base, stop_wait, p.stderr)
+        _drop_copy(conn, session_id, got, "forked", base, stop_wait, p.stderr, home)
     return _resumed(conn, session_id, entry.short_id)
 
 
@@ -692,17 +694,18 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     got = short_id_of(p.stdout)
     entry = _wait_appear(got, base, APPEAR_WAIT_S) if got else None
     if entry is None or entry.session_id != cid:
-        _drop_copy(conn, sid, got, "fork_on_resume", base, stop_wait, p.stderr)
+        _drop_copy(conn, sid, got, "fork_on_resume", base, stop_wait, p.stderr, home)
     assert entry is not None
     return _resumed(conn, sid, entry.short_id)
 
 
 def _drop_copy(conn: sqlite3.Connection, session_id: str, copy: str | None, reason: str,
-               base: Mapping[str, str], wait: float, stderr: str) -> None:
+               base: Mapping[str, str], wait: float, stderr: str,
+               home: Path | None = None) -> None:
     """A resume started a copy: stop and remove it (by short id; none printed: by name), then
     `lost` (or abandoned), and raise `ResumeForked`"""
     gone = _finish_off(conn, session_id, reason, shorts=[copy] if copy else None, env=base,
-                       wait=wait, copy=copy)
+                       wait=wait, home=home, copy=copy)
     raise ResumeForked(f"resume started a copy ({copy}): {stderr.strip()[:200]}",
                        session_id=session_id, reason=reason, copy=copy, abandoned=not gone)
 
@@ -715,6 +718,12 @@ def _resumed(conn: sqlite3.Connection, session_id: str, short: str) -> sqlite3.R
         if row["state"] in ("idle", "parked"):
             row = machines.move_session(conn, session_id, row["state"], "working",
                                         fields={"reason": "resumed"})
+        else:  # a reconcile resume of an interrupted session: no move, still a resume
+            events.append_for_order(
+                conn, "session", row["order_id"], session_id=session_id, role=row["role"],
+                task_id=row["task_id"], parent_session_id=row["parent_session_id"],
+                state=row["state"], model=row["model"],
+                transcript_path=row["transcript_path"], reason="resumed")
     return row
 
 
@@ -886,7 +895,7 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     if row["state"] in TERMINAL:
         return Decision(sid, "none", row["state"])
     if row["respawns"] == ABANDONED:
-        return _retry_stop(conn, row, ts, env)
+        return _retry_stop(conn, row, ts, env, home)
     cid = row["claude_session_id"]
     if not cid:
         return _reconcile_unrecorded(conn, row, rows, ts, spawn_timeout, cluster_bin, env,
@@ -914,7 +923,7 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
 
 
 def _retry_stop(conn: sqlite3.Connection, row: sqlite3.Row, ts: float,
-                env: Mapping[str, str] | None) -> Decision:
+                env: Mapping[str, str] | None, home: Path | None = None) -> Decision:
     """An abandoned row: stop and remove its recorded session and anything by its name"""
     base = _base_env(env)
     listed = roster.list_all(base)
@@ -922,7 +931,7 @@ def _retry_stop(conn: sqlite3.Connection, row: sqlite3.Row, ts: float,
     if row["short_id"]:
         shorts.add(row["short_id"])
     if _finish_off(conn, row["session_id"], "abandoned", shorts=sorted(shorts), env=base,
-                   now=ts):
+                   now=ts, home=home):
         return Decision(row["session_id"], "lost", "lost", "abandoned")
     return Decision(row["session_id"], "stopping", row["state"], "abandoned")
 
@@ -1009,7 +1018,8 @@ def _reconcile_unrecorded(conn: sqlite3.Connection, row: sqlite3.Row,
     named = roster.by_name(rows, row["name"])
     if len(named) > 1:
         shorts = [r.short_id for r in named]
-        if _finish_off(conn, sid, DuplicateName.code, shorts=shorts, env=_base_env(env), now=ts):
+        if _finish_off(conn, sid, DuplicateName.code, shorts=shorts, env=_base_env(env), now=ts,
+                       home=home):
             return Decision(sid, "lost", "lost", DuplicateName.code, shorts)
         return Decision(sid, "stopping", row["state"], DuplicateName.code, shorts)
     if named:
@@ -1021,7 +1031,7 @@ def _reconcile_unrecorded(conn: sqlite3.Connection, row: sqlite3.Row,
     if claim is None and ts - row["created_at"] < spawn_timeout:
         return Decision(sid, "wait", row["state"], "spawning")
     if row["respawns"] >= SPAWN_RESPAWNS:
-        _lose(conn, sid, "spawn_timeout", now=ts)
+        _lose(conn, sid, "spawn_timeout", now=ts, home=home)
         return Decision(sid, "lost", "lost", "spawn_timeout")
     if not _claim(conn, sid, ts, after=claim, respawns=row["respawns"]):
         return Decision(sid, "wait", _state_of(conn, sid), "claimed")
@@ -1154,7 +1164,7 @@ def count_final_usage(conn: sqlite3.Connection, session_id: str, *,
 
 def stop_sessions(conn: sqlite3.Connection, order_id: str, *,
                   env: Mapping[str, str] | None = None,
-                  wait: float = STOP_WAIT_S) -> list[str]:
+                  wait: float = STOP_WAIT_S, home: Path | None = None) -> list[str]:
     """Stop and `claude rm` every session of the order, the CLI's copies under its names and
     an unrecorded start included; non-terminal rows go to `ended`. Returns the session ids
     this run stopped, removed or ended (empty on a re-run). `cleanup.cleanup`'s
@@ -1181,7 +1191,7 @@ def stop_sessions(conn: sqlite3.Connection, order_id: str, *,
             if ended:
                 machines.move_session(conn, row["session_id"], current["state"], "ended",
                                       fields={"reason": "cleanup"})
-        count_final_usage(conn, row["session_id"])
+        count_final_usage(conn, row["session_id"], home=home)
         if mine or ended:
             done.append(row["session_id"])
     return done

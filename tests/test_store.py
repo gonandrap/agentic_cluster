@@ -104,3 +104,20 @@ def test_events_only_inside_a_write(conn):
         events.append(conn, "learning", session_id="s-1", text="x")
     with pytest.raises(ValueError, match="unknown event type"), db.write(conn):
         events.append(conn, "nonsense")
+
+
+def test_additive_index_on_open_keeps_version_1_both_ways(conn, cluster_home):
+    """The review lookup's index: created on open, version kept at 1; a store without it (one
+    made before it) gets it on the next open, and one with it still passes the v1 shape"""
+    plan = " ".join(r[3] for r in conn.execute(
+        "EXPLAIN QUERY PLAN SELECT args FROM commands WHERE verb = 'review' AND order_id = ?"
+        " AND state = 'applied'", ("o-1",)))
+    assert "commands_order_verb" in plan
+    conn.execute("DROP INDEX commands_order_verb")  # a store from before the index
+    again = db.connect()
+    names = {r[0] for r in again.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "commands_order_verb" in names
+    assert schema.version(again) == schema.SCHEMA_VERSION == 1
+    assert schema.migrate(again) == 1  # nothing missing: a read only
+    # older code returns early on version 1 and checks only tables and columns: unaffected
+    assert _tables(again) == set(SPEC_COLUMNS)

@@ -112,7 +112,7 @@ from .adapter import (
     note_start_failure,
     resolve_cluster_bin,
 )
-from .errors import VerbError
+from .errors import Busy, VerbError
 from .lead_verbs import task_overrides
 from .orders import order_row
 
@@ -851,15 +851,18 @@ class Supervisor:
             seen = self.turns.get(sid)
             if seen == mark:
                 continue
-            self.turns[sid] = mark
             turn_ended = s["last_turn_at"] is not None and (seen is None
                                                             or seen[0] != s["last_turn_at"])
             done: dict[str, Any] = {}
             try:
                 u = sessions.record_usage(conn, sid, home=self.rt.home)
                 done["usage"] = u is not None
+            except Busy:  # the mark stays unset: the next tick counts it again
+                out[sid] = {"usage_busy": True}
+                continue
             except (OSError, ValueError) as exc:
                 done["usage_error"] = str(exc)[:200]
+            self.turns[sid] = mark  # set only once the count ran
             if turn_ended and s["task_id"] and s["role"] in ("worker", "integrator"):
                 wt = layout.task_worktree(s["cluster_id"], s["task_id"], self.rt.home)
                 if wt.is_dir():
@@ -1028,12 +1031,12 @@ class Supervisor:
                     purge = qs.get(conn, capply.purge_key(oid))
                     if purge is None:
                         if live_sessions(conn, order_id=oid):
-                            out[oid] = {"stopped": sessions.stop_sessions(conn, oid,
-                                                                          env=self.rt.env)}
+                            out[oid] = {"stopped": sessions.stop_sessions(
+                                conn, oid, env=self.rt.env, home=self.rt.home)}
                         continue
                 r = cleanup.cleanup(conn, oid, purge=o["state"] == "failed",
                                     stop_sessions=sessions.stop_sessions_for(
-                                        conn, env=self.rt.env),
+                                        conn, env=self.rt.env, home=self.rt.home),
                                     config=self.rt.claude_config, home=self.rt.home)
                 for k in ("purge", "limit", "handover", "setup", "lead_start"):
                     if k == "purge" or qs.get(conn, _key(oid, k)) is not None:
