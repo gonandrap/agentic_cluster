@@ -157,7 +157,7 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
         raise VerbError("bad_args", detail="complete needs --summary")
     problem = summary_problem(summary)
     if problem:
-        raise VerbError("bad_args", detail=f"{problem}: {SUMMARY_HOW}")
+        raise VerbError("bad_args", detail=problem)
     assert caller.order_id
     order = order_row(conn, caller.order_id)
     projected = client_commands.projected_state(conn, caller.order_id, order["state"])
@@ -188,38 +188,52 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
             "state": "finishing"}
 
 
-#: The summary becomes the body of the PR to the default branch, byte for byte
-SUMMARY_HOW = ("the summary is the PR body, so pass it as one single-quoted argument that spans"
-               " several lines, each Markdown heading on its own line, then complete again")
 #: A summary this long on one line was flattened, not written as one paragraph on purpose
 FLAT_SUMMARY_MAX = 300
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_CODE_SPAN = re.compile(r"(`+).*?\1")
-_QUOTE = re.compile(r"^[\s>]*")  # indentation and blockquote markers
-#: A heading marker after other text on its line: not `C# `, `#123`, `a#frag` or `##x`
-_INLINE_HEADING = re.compile(r"(?<![\w#&/])#{1,6} +\S")
+#: Container prefixes before a line's content: blockquote markers and list-item markers
+_PREFIX = re.compile(r"^(?:[ \t]*(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*")
+#: A fence opener (after any prefix or indentation); a backtick one has no backtick after it
+_FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
+#: A code span: a backtick run closed by a run of the same length (an unclosed one is literal)
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+#: The flattened shape only: `##`..`######` and a space or tab, after whitespace that follows
+#: other text on the line. A single `#` (`C# x`, `issue # 12`, `make # c`) is never refused
+_MID_HEADING = re.compile(r"(?<=\S)[ \t]+(#{2,6})[ \t]")
 
 
 def summary_problem(summary: str) -> str | None:
-    """Why a `complete --summary` would make a flattened PR body, or None: a Markdown heading
-    marker that is not at the start of its line (outside fenced blocks and code spans), or a
-    long summary with no line break"""
+    """Why a `complete --summary` would make a flattened PR body, as the message for the lead,
+    or None. Narrow on purpose: a `##`..`######` heading marker after text on its line
+    (outside fences, code spans, table rows and indented code), or a long single line"""
     fence: str | None = None
     for line in summary.split("\n"):
-        opener = _FENCE.match(line)
+        prefix = _PREFIX.match(line)
+        assert prefix is not None  # every part of it is optional
+        body = line[prefix.end():]
+        opener = _FENCE.match(body)
         if fence is not None:
-            if opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence):
+            run, rest = (opener.group(1), opener.group(2)) if opener else ("", "x")
+            if run[:1] == fence[0] and len(run) >= len(fence) and not rest.strip():
                 fence = None
             continue
-        if opener:
+        if opener and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
             fence = opener.group(1)
             continue
-        text = _CODE_SPAN.sub("", _QUOTE.sub("", line))
-        heading = _INLINE_HEADING.search(text, 1)
+        if line.startswith(("    ", "\t")) and not prefix.group().strip():
+            continue  # indented code
+        if body.startswith("|"):
+            continue  # a table row
+        text = _CODE_SPAN.sub(" ", body)
+        heading = _MID_HEADING.search(text)
         if heading:
-            return f"a Markdown heading is not on its own line ({text[heading.start():][:40]!r})"
+            return ("a Markdown heading is not on its own line "
+                    f"({text[heading.start(1):][:40]!r}): the summary is the PR body, so pass "
+                    "it as one single-quoted argument spanning several lines, each heading on "
+                    "its own line, then complete again")
     if len(summary) > FLAT_SUMMARY_MAX and "\n" not in summary:
-        return f"the summary is one line of {len(summary)} characters"
+        return (f"the summary is one line of {len(summary)} characters: it is the PR body, so "
+                "break it into lines (paragraphs, lists) inside the single quotes, then "
+                "complete again")
     return None
 
 

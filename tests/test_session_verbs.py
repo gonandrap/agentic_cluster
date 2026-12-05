@@ -244,21 +244,37 @@ FLAT = "x" * 301
 
 @pytest.mark.parametrize("summary", [
     "Shipped it. ## How to validate in production: run it",   # the flattened real case
-    "Done.\nSee below. # Heading after text",
+    "Done.\nSee below. ### Heading after text",
     "Done.\n\nSteps ###### Six",
-    "> quoted ## heading after text",
-    FLAT,
+    "Done.\tthen\t##\tTabbed heading",                      # a tab after `##`
+    "> quoted text ## heading after it",
+    "- item text ## heading after it",
+    "```x``` Done. ## How to validate: x",                   # an inline span, not a fence
+    "Run `make. ## How to validate: x",                      # an unclosed span is literal
+    "Uses ``a`` then ` and later. ## How to validate: x",
 ])
-def test_summary_problem_refuses_a_flattened_body(summary):
-    assert lead_verbs.summary_problem(summary)
+def test_summary_problem_refuses_a_heading_after_text(summary):
+    problem = lead_verbs.summary_problem(summary)
+    assert problem and "heading is not on its own line" in problem and "single-quoted" in problem
+
+
+def test_summary_problem_refuses_a_long_single_line_with_its_own_message():
+    problem = lead_verbs.summary_problem(FLAT)
+    assert problem and "break it into lines" in problem and "heading" not in problem
 
 
 @pytest.mark.parametrize("summary", [
     "Done.\n\n## How to validate in production\n\nRun it.",
     "   ### indented heading\n> ## quoted heading\n#### deep",
-    "Uses `x ## y` and ``a # b`` in code spans",
+    "- ## H\n1. ## H\n2) ### H\n* > ## H",                  # headings nested in list items
+    "| # | Task | PR |\n|---|---|---|\n| 1 | x ## y | 3 |",   # table rows
+    "issue # 12 and make test # quick",                      # a single `#` mid-line
+    "an escaped \\# x and a\\## y",
+    "    make  # c\n    foo ## bar\n\tbaz ## qux",           # indented code
+    "Uses `x ## y` and ``a ## b`` in code spans",
     "```bash\necho hi # comment\nfoo ## bar\n```\nafter",
     "~~~\nx ## y\n~~~~\n## real",
+    "- step:\n      ```sh\n      run ## it\n      ```\n- next",   # a fence nested in a list item
     "Ported to C# and F# today",
     "Fixes #123, a ##-style rule, #x and a trailing ##",
     "See https://example.invalid/doc#section and a#b",
