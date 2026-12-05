@@ -437,6 +437,15 @@ def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     return harness.compose(bundle, row["role"], ctx)
 
 
+def recompose(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
+              home: Path | None = None) -> None:
+    """Write the session's settings file again from the store, before a resume reads it: a
+    reopened task's worker runs on the task's new branch (`CLUSTER_BRANCH`, design 3.11). The
+    path is the same, so the saved options still carry it (resume guard 2)"""
+    row = session_row(conn, session_id)
+    _compose(conn, row, order_row(conn, row["order_id"]), cluster_bin, home).write()
+
+
 def _guard(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
            config: Path | None, home: Path | None) -> None:
     """Step 5's guard and trust, right before the CLI runs; a repair is reported"""

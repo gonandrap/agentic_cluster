@@ -88,7 +88,12 @@ def task_cancel(conn: sqlite3.Connection, caller: Caller, task_id: str,
     `in_queue`. The PR itself is not touched here: `prs.state` mirrors GitHub and only the
     supervisor writes it. The intent to close it is this commit's `task_state` event (`to`
     `cancelled`, reason `lead_cancel`, `pr`), which the supervisor acts on"""
+    from . import reopen
+
     t = _own_task(conn, caller, task_id)
+    if t["state"] not in TERMINAL_TASK and reopen.live(conn, task_id):
+        # a reopened task: the reopen is cancelled, never the merged work (design 3.11)
+        return reopen.cancel(conn, task_id, now)
     if t["state"] in TERMINAL_TASK:
         raise VerbError("invalid_state", task_id=task_id, state=t["state"])
     machines.move_task(conn, task_id, t["state"], "cancelled", reason="lead_cancel", now=now)

@@ -127,6 +127,9 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
     with db.write(conn):
         seen = conn.execute("SELECT cleaned_at FROM orders WHERE order_id = ?",
                             (order_id,)).fetchone()["cleaned_at"]
+        from . import reopen
+
+        reopen.forget_order(conn, order_id)  # its reopen records (design 3.11)
         if anything or seen is None:
             ts = db.now()
             conn.execute("UPDATE orders SET cleaned_at = ? WHERE order_id = ?", (ts, order_id))

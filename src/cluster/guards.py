@@ -275,7 +275,8 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     if role in PUSHERS:
         if len(parts) != 3 or parts[0] != "work" or not all(parts):
             raise IdentityError(f"a {role} runs on work/<cluster>/<task>, not {branch!r}")
-        cluster_id, task_id = parts[1], parts[2]
+        # a reopened task's branch is `<task>-r<n>` (design 3.11); its worktree is the task's
+        cluster_id, task_id = parts[1], re.sub(r"-r[0-9]+$", "", parts[2])
     else:
         if len(parts) < 2 or parts[0] not in ("cluster", "work") or not all(parts):
             raise IdentityError(f"no cluster id in {branch!r}")

@@ -970,6 +970,7 @@ def _land(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], head: str, method: s
                 (ctx.order_id, number, tid, ctx.branch, head, merge_sha, ctx.now, ctx.now))
         machines.move_task(ctx.conn, tid, "in_queue", "integrated", reason="merged",
                            now=ctx.now)
+        reopen.merged(ctx.conn, tid, number, ctx.now)
         events.append_for_order(ctx.conn, "integrated", ctx.order_id, ts=ctx.now, task_id=tid,
                                 pr=number, merge_sha=merge_sha, method=method)
         qs.tell(ctx.conn, ctx.order_id,
@@ -1103,8 +1104,12 @@ def _close_cancelled(ctx: Ctx) -> None:
     PR based on the integration branch, never the PR to the default branch)"""
     rows = ctx.conn.execute("SELECT * FROM tasks WHERE order_id = ? AND state = 'cancelled' AND"
                             " pr IS NOT NULL", (ctx.order_id,)).fetchall()
-    for task in rows:
-        number = int(task["pr"])
+    # and the new PR of a reopen given up or cancelled after it was delivered (its task is
+    # `integrated` again on its merged PR)
+    todo = [(t["task_id"], int(t["pr"])) for t in rows] + reopen.prs_to_close(ctx.conn,
+                                                                            ctx.order_id)
+    for tid, number in todo:
+        task = {"task_id": tid}
         done = qs.key(ctx.order_id, f"closed/{number}")
         if qs.get(ctx.conn, done):
             continue

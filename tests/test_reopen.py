@@ -206,3 +206,218 @@ def test_reopen_reads_its_text_from_a_file(w, tmp_path: Path):
     code, out = w.as_(lead, "task", "reopen", t1, "--text-file", str(f))
     assert code == 0, out
     assert (reopen.record(w.conn, t1) or {}).get("text") == "From a file"
+
+
+# -- review fixes ------------------------------------------------------------------------------
+
+
+def _reopen(w, lead, t1, text="again"):
+    code, out = w.as_(lead, "task", "reopen", t1, "--text", text)
+    assert code == 0, out
+    w.end_turn(lead)
+    return out
+
+
+def _lead_mail(w):
+    return [r["body"] for r in w.conn.execute(
+        "SELECT body FROM messages WHERE to_session_id IS NULL ORDER BY id")]
+
+
+def test_a_worker_lost_after_its_reopen_resumed_it_is_not_respawned(w):
+    """Item 1: lost mid-reopen, the worker is not replaced by a fresh one that would see only
+    its first brief; the reopen fails `worker_gone`, the task is `integrated` on its merged PR,
+    and the lead gets its request back"""
+    lead, t1, _t2, worker1 = _two_merged(w)
+    merged_pr, branch = w.task(t1)["pr"], w.task(t1)["branch"]
+    _reopen(w, lead, t1, "Rename a.txt to c.txt")
+    w.tick()
+    assert w.events("reopen")[-1]["phase"] == "resumed"
+    with db.write(w.conn):
+        machines.move_session(w.conn, worker1, "working", "lost")
+    for _ in range(3):
+        w.tick(errors_ok=True)
+    t = w.task(t1)
+    assert t["state"] == "integrated" and t["pr"] == merged_pr and t["branch"] == branch
+    assert len(w.sessions_of("worker", t1)) == 1  # no respawn
+    failed = w.events("reopen")[-1]
+    assert failed["phase"] == "failed" and failed["error"] == "worker_gone"
+    told = _lead_mail(w)[-1]
+    assert "worker_gone" in told and "cluster task new" in told
+    assert "Rename a.txt to c.txt" in told
+
+
+def test_cancelling_a_reopen_cancels_the_reopen_not_the_merged_task(w):
+    """Item 2: `task cancel` on a reopened task: the task is `integrated` on its merged PR,
+    the worker stopped again, and nothing tells the lead otherwise"""
+    lead, t1, _t2, worker1 = _two_merged(w)
+    merged_pr, branch = w.task(t1)["pr"], w.task(t1)["branch"]
+    _reopen(w, lead, t1)
+    w.tick()
+    assert w.session(worker1)["stopped_at"] is None  # resumed, mid-turn
+    code, out = w.as_(lead, "task", "cancel", t1)
+    assert code == 0, out
+    assert out["state"] == "integrated" and out["reopen"] == "cancelled"
+    t = w.task(t1)
+    assert t["state"] == "integrated" and t["pr"] == merged_pr and t["branch"] == branch
+    assert w.events("reopen")[-1]["phase"] == "cancelled"
+    w.tick()
+    s = w.session(worker1)
+    assert s["state"] not in ("ended", "lost") and s["stopped_at"] is not None
+    assert not [m for m in _lead_mail(w) if "Reopen of task" in m]
+    assert _reopen(w, lead, t1)["reopens"] == 2  # and it can be reopened again
+
+
+def test_a_given_up_reopen_withdraws_its_mail_and_lead_mail_waits_for_the_resume(
+        w, monkeypatch):
+    """Item 3: the mail of a reopen that never reached its worker is withdrawn, so the next
+    reopen does not deliver it; a lead's mail is refused until the worker has the request"""
+    from cluster.errors import VerbError
+
+    lead, t1, _t2, worker1 = _two_merged(w)
+    _reopen(w, lead, t1, "FIRST REQUEST")
+    code, out = w.as_(lead, "task", "send", t1, "early note")
+    assert code != 0 and out["error"] == "message_refused" and "resumed" in out["detail"]
+
+    def busy(*_a, **_k):
+        raise VerbError("session_busy")
+
+    with monkeypatch.context() as m:
+        m.setattr(sessions, "send", busy)
+        w.tick()
+    assert (reopen.record(w.conn, t1) or {}).get("state") == "mailed"
+    code, out = w.as_(lead, "task", "cancel", t1)
+    assert code == 0, out
+    vias = [r["via"] for r in w.conn.execute(
+        "SELECT via FROM messages WHERE to_session_id = ?", (worker1,))]
+    assert "withdrawn" in vias
+    _reopen(w, lead, t1, "SECOND REQUEST")
+    w.tick()
+    mail = _user_texts(w, worker1)[-1]
+    assert "SECOND REQUEST" in mail and "FIRST REQUEST" not in mail
+    code, out = w.as_(lead, "task", "send", t1, "a later note")
+    assert code == 0, out
+
+
+def test_a_reopen_pushes_a_new_branch_never_over_the_merged_one(w):
+    """Item 4: the old remote branch still there (kept, or a failed delete): the reopen works
+    on `<branch>-r<n>`, the guard lets the worker push that name only, plainly"""
+    from cluster import worktrees
+
+    lead, t1, _t2, worker1 = _two_merged(w)
+    o = w.order()
+    old = w.task(t1)["branch"]
+    merged_head = w.conn.execute("SELECT head_sha FROM prs WHERE number = ?",
+                                 (w.task(t1)["pr"],)).fetchone()["head_sha"]
+    git("--git-dir", str(w.bare), "update-ref", f"refs/heads/{old}", merged_head)
+    out = _reopen(w, lead, t1)
+    new = f"{old}-r1"
+    assert out["branch"] == new and w.task(t1)["branch"] == new
+    w.tick()
+    wt = layout.task_worktree(o["cluster_id"], t1)
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt).stdout.strip() == new
+    short = w.session(worker1)["short_id"]
+    assert not w.claude.bash(short, f"git push origin HEAD:{new}").blocked
+    assert w.claude.bash(short, f"git push origin HEAD:{old}").blocked
+    pr = w.work(t1, {"c.txt": "c\n"})  # a plain push: no force
+    remote_old = git("--git-dir", str(w.bare), "rev-parse", f"refs/heads/{old}").stdout
+    assert remote_old.strip() == merged_head
+    w.until(lambda: w.review_pending() != [] or w.task(t1)["state"] == "integrated")
+    w.until(lambda: w.task(t1)["state"] == "integrated")
+    assert w.task(t1)["pr"] == pr and (reopen.record(w.conn, t1) or {})["state"] == "done"
+    # the worktree's removal takes the reopen branches with it
+    worktrees.remove_task_worktree(w.conn, o["order_id"], t1)
+    left = git("for-each-ref", "--format=%(refname:short)", f"refs/heads/{old}*",
+               cwd=layout.clone_dir(o["cluster_id"])).stdout.split()
+    assert left == []
+
+
+def test_reopen_records_go_with_the_order_and_ended_orders_are_not_scanned(w):
+    """Item 5"""
+    lead, t1, _t2, _worker1 = _two_merged(w)
+    _reopen(w, lead, t1)
+    assert reopen.tasks_of_active(w.conn, ("running", "finishing")) == [t1]
+    w.client("cancel", "o-1")
+    w.until(lambda: w.order()["state"] == "cancelled", green=False)
+    assert reopen.tasks_of_active(w.conn, ("running", "finishing")) == []
+    w.until(lambda: w.order()["cleaned_at"] is not None, green=False)
+    assert w.meta(reopen.key(t1)) is None
+
+
+def test_a_refresh_waits_for_the_queue_lease_without_spending_a_try(w):
+    """Item 6: the merge queue holds the clone: the refresh waits, no attempt counted"""
+    from cluster import queuestate as qs
+
+    lead, t1, _t2, _worker1 = _two_merged(w)
+    _reopen(w, lead, t1)
+    assert qs.claim(w.conn, "o-1", "someone-else", w.now + 10, lease=3600)
+    w.sup.stage_reopen(w.conn, w.now + 11)
+    rec = reopen.record(w.conn, t1) or {}
+    assert rec["state"] == "requested" and rec["attempts"] == 0
+    qs.release(w.conn, "o-1", "someone-else")
+    w.tick()
+    assert (reopen.record(w.conn, t1) or {})["state"] == "resumed"
+
+
+def test_untracked_leftovers_are_removed_and_named(w):
+    """Item 7: an untracked file the merged PR never had would land in the new PR by `git add
+    -A`: it is removed, and the mail names it"""
+    lead, t1, _t2, worker1 = _two_merged(w)
+    wt = layout.task_worktree(w.order()["cluster_id"], t1)
+    (wt / "scratch.log").write_text("x\n")
+    _reopen(w, lead, t1)
+    w.tick()
+    assert not (wt / "scratch.log").exists()
+    mail = _user_texts(w, worker1)[-1]
+    assert "Untracked files" in mail and "scratch.log" in mail
+
+
+def test_a_kept_worker_is_counted_once_and_report_shows_both_prs(w):
+    """Item 8, with the telemetry: a worker stopped at its merge, resumed by a reopen and by a
+    repair, and ended at cleanup counts each API call once; every resume is in `resumes` and
+    `resume_cache_writes`; the report lists both PRs under the task with their own reviews"""
+    import subprocess
+
+    from supfix import REPO
+
+    from cluster import report
+
+    lead, t1, _t2, worker1 = _two_merged(w)
+    first = w.task(t1)["pr"]
+    _reopen(w, lead, t1)
+    w.tick()
+    pr = w.work(t1, {"c.txt": "c\n"})
+    w.until(lambda: w.conn.execute("SELECT review_state FROM prs WHERE number = ?",
+                                   (pr,)).fetchone()["review_state"] == "assigned")
+    assert w.review_pending("--fail") == [pr]
+    w.until(lambda: w.worker(t1)["state"] == "working")
+    code, out = w.as_(worker1, "delivered", "--pr", str(pr))
+    assert code == 0, out
+    w.end_turn(worker1)
+    w.until(lambda: w.review_pending() != [] or w.task(t1)["state"] == "integrated")
+    w.until(lambda: w.task(t1)["state"] == "integrated")
+    code, out = w.as_(lead, "complete", "--summary", "done")
+    assert code == 0, out
+    w.end_turn(lead)
+    w.until(lambda: w.order()["state"] == "ready_for_main")
+    p = subprocess.run(["gh", "pr", "merge", str(w.order()["main_pr"]), "--repo", REPO,
+                        "--merge"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    w.until(lambda: w.order()["cleaned_at"] is not None, green=False)
+
+    import json
+
+    calls: dict[str, int] = {}
+    path = Path(w.session(worker1)["transcript_path"])  # the roster row is gone with cleanup
+    for line in map(json.loads, path.read_text().splitlines()):
+        if line.get("type") == "assistant":
+            calls[line["message"]["id"]] = line["message"]["usage"]["output_tokens"]
+    r = report.report(w.conn, "o-1")
+    s = next(x for x in r["sessions"] if x["session_id"] == worker1)
+    assert s["usage"]["api_calls"] == len(calls)
+    assert s["usage"]["output"] == sum(calls.values())
+    assert s["resumes"] == 2  # the reopen, then the repair
+    assert s["resume_cache_writes"] is not None and len(s["resume_cache_writes"]) == 2
+    mine = {x["number"]: x for x in r["prs"] if x["task_id"] == t1}
+    assert set(mine) == {first, pr}
+    assert mine[first]["review_rounds"] == 1 and mine[pr]["review_rounds"] == 2
+    assert [v["verdict"] for v in mine[pr]["reviews"]] == ["fail", "pass"]

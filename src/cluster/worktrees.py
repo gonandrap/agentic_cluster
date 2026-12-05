@@ -99,9 +99,13 @@ def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, 
             gitcmd.run("worktree", "remove", "--force", str(path), cwd=clone)
             removed = True
         branch = f"work/{cluster_id}/{task_id}"
-        if _has_branch(clone, branch):
-            gitcmd.run("branch", "-q", "-D", branch, cwd=clone)
-            removed = True
+        # and its reopen branches `<branch>-r<n>` (design 3.11)
+        reopened = gitcmd.run("for-each-ref", "--format=%(refname:short)",
+                              f"refs/heads/{branch}-r*", cwd=clone, check=False).stdout.split()
+        for b in [branch, *reopened]:
+            if _has_branch(clone, b):
+                gitcmd.run("branch", "-q", "-D", b, cwd=clone)
+                removed = True
         gitcmd.run("worktree", "prune", cwd=clone)
     if path.exists():
         shutil.rmtree(path)

@@ -13,32 +13,39 @@ worker back to its task when the client's feedback concerns code it wrote:
 1. The verb, in its own write: the task must be the caller's, a `work` task, `integrated`, and
    its last worker session must be resumable (not `ended` or `lost`, not abandoned, started).
    Else `worker_gone`, naming the alternative: a new task. Then the task goes `integrated ->
-   running` (reason `reopened`, `pr` cleared so the new PR is the task's), the request is
-   recorded in `meta` (`queue/<task_id>/reopen`) and a `reopen` event (`phase: requested`) is
-   appended. No session is started, so the order's session fuse is not touched.
-2. The supervisor (`deliver`, its `reopen` stage), before the worker sees anything: fetches,
-   and refreshes the worktree **by code** onto the current integration head (`git checkout
-   -B <branch> origin/cluster/<id>` when the branch holds nothing unmerged, else a merge of the
-   integration head into it; tracked edits left in the tree are discarded and named). It then
-   mails the worker the request, prefixed with what moved: the files changed on the
-   integration branch since its PR merged, and the rule to re-read before trusting memory, and
-   resumes the same session id (`sessions.send`, a guarded resume). `phase: resumed`.
-3. The worker opens a new PR (the old one is merged) and calls `cluster delivered`; the PR goes
-   through CI, review and the queue like any other, and a failed review repairs with the same
-   worker. Its `delivered` appends `phase: delivered` with the new PR number.
+   running` (reason `reopened`) on a NEW branch `work/<cluster>/<task>-r<n>` (`pr` cleared: the
+   new PR becomes the task's), the request is recorded in `meta` (`queue/<task_id>/reopen`) and
+   a `reopen` event (`phase: requested`) is appended. No session is started, so the order's
+   session fuse is not touched. A lead's mail to the task is refused until the worker has the
+   request, so nothing reaches it before the notice that the code moved.
+2. The supervisor (`deliver`, its `reopen` stage), before the worker sees anything and under the
+   order's queue lease (the clone's git is the queue's too): fetches, and builds the new branch
+   in the worktree **by code**: from the current integration head when the old branch holds
+   nothing unmerged, else the old tip with the integration head merged in. Tracked edits and
+   untracked files left in the tree are removed and named (they belong to work that merged, and
+   `git add -A` would carry them into the new PR). It rewrites the worker's settings file for the
+   new branch, mails it what moved (the files changed on the integration branch since its PR
+   merged, the rule to re-read before trusting memory) with the request, and resumes the same
+   session id (`sessions.send`, a guarded resume). `phase: resumed`.
+3. The worker pushes the new branch (a plain push: the name is new), opens a new PR and calls
+   `cluster delivered`; the PR goes through CI, review and the queue like any other, and a failed
+   review repairs with the same worker. `phase: delivered` with the new PR number; its merge
+   settles the reopen (`done`).
 
-A worker that cannot be resumed (lost before or during the resume, abandoned, or past
-`ATTEMPTS` failed tries) is never silently replaced: `fail` takes the task back to
-`integrated` (its old PR restored), tells the lead to create a new task instead, and appends
-`phase: failed`. Once the worker has the request, a loss follows the ordinary lost-worker rules
-(respawn with what was done, up to the respawn cap).
+Never a silent fresh session. A worker lost or abandoned before its reopen's PR is delivered,
+a resume refused or forked, or `ATTEMPTS` failed tries give the reopen up (`fail`, `phase:
+failed`, error `worker_gone` when the worker is gone): the task goes back to `integrated` on its
+merged PR and branch, the mail still queued for the worker is withdrawn, and the lead is told,
+with its original request, to create a new task instead. `cluster task cancel` on a reopened
+task cancels the reopen the same way (`phase: cancelled`), never the merged work. A new PR the
+reopen already delivered is closed by the queue.
 """
 
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-from . import CONTRACT, db, events, layout, machines, sessions, worktrees
+from . import CONTRACT, db, events, layout, machines, questions, sessions, worktrees
 from . import queuestate as qs
 from .errors import VerbError
 
@@ -48,12 +55,18 @@ MAX_TEXT = 32 * 1024
 MAX_FILES = 100
 #: Failed resumes (or refreshes) before the reopen is given up and the lead told
 ATTEMPTS = 3
+#: The queue lease a refresh holds while it works in the clone
+LEASE_S = 300.0
 #: Reopen phases on the `reopen` event
-PHASES = ("requested", "resumed", "delivered", "failed")
+PHASES = ("requested", "resumed", "delivered", "failed", "cancelled")
 #: Record states in which the worker has not been handed the request yet
 AWAITING = ("requested", "mailed")
+#: Record states of a reopen under way (its new PR not merged yet)
+LIVE = ("requested", "mailed", "resumed", "delivered")
 NEW_TASK_HINT = ("create a new task with `cluster task new` and brief it with what changed "
                  "and where")
+#: Characters of the original request quoted back to the lead when a reopen is given up
+QUOTE = 4000
 
 
 def key(task_id: str) -> str:
@@ -69,6 +82,18 @@ def awaiting(conn: sqlite3.Connection, task_id: str) -> bool:
     """A reopen was asked for and its worker has not been resumed with it yet"""
     rec = record(conn, task_id)
     return bool(rec) and rec.get("state") in AWAITING
+
+
+def live(conn: sqlite3.Connection, task_id: str) -> bool:
+    """A reopen is under way: asked for, and its new PR not merged yet"""
+    rec = record(conn, task_id)
+    return bool(rec) and rec.get("state") in LIVE
+
+
+def before_delivery(conn: sqlite3.Connection, task_id: str) -> bool:
+    """A reopen under way whose new PR is not delivered yet: its worker's loss gives it up"""
+    rec = record(conn, task_id)
+    return bool(rec) and rec.get("state") in (*AWAITING, "resumed")
 
 
 def resting(conn: sqlite3.Connection, session: sqlite3.Row) -> bool:
@@ -107,7 +132,39 @@ def needs_rest(conn: sqlite3.Connection, task: sqlite3.Row) -> bool:
     return False
 
 
-# -- the lead's verb ---------------------------------------------------------------------------
+def tasks_of_active(conn: sqlite3.Connection, states: tuple[str, ...]) -> list[str]:
+    """Task ids of orders in `states` that have a reopen record (the supervisor's scan: ended
+    orders are never looked at again)"""
+    marks = ",".join("?" * len(states))
+    rows = conn.execute(
+        f"SELECT t.task_id FROM tasks t JOIN orders o ON o.order_id = t.order_id WHERE"
+        f" o.state IN ({marks}) AND t.kind = 'work' AND EXISTS (SELECT 1 FROM meta m WHERE"
+        f" m.key = 'queue/' || t.task_id || '/reopen') ORDER BY t.created_at, t.rowid",
+        states).fetchall()
+    return [r["task_id"] for r in rows]
+
+
+def forget_order(conn: sqlite3.Connection, order_id: str) -> int:
+    """Inside the caller's write, at the order's cleanup: its tasks' reopen records go"""
+    db.require_write(conn)
+    cur = conn.execute("DELETE FROM meta WHERE key IN (SELECT 'queue/' || task_id || '/reopen'"
+                       " FROM tasks WHERE order_id = ?)", (order_id,))
+    return cur.rowcount
+
+
+def prs_to_close(conn: sqlite3.Connection, order_id: str) -> list[tuple[str, int]]:
+    """(task id, PR) of reopens given up or cancelled after their new PR was delivered: the
+    queue closes each once (`_close_cancelled`)"""
+    out = []
+    for r in conn.execute("SELECT task_id FROM tasks WHERE order_id = ? AND kind = 'work'",
+                          (order_id,)).fetchall():
+        rec = record(conn, r["task_id"])
+        if rec and rec.get("state") in ("failed", "cancelled") and rec.get("close_pr"):
+            out.append((r["task_id"], int(rec["close_pr"])))
+    return out
+
+
+# -- the lead's verbs --------------------------------------------------------------------------
 
 
 def request(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row, text: str,
@@ -135,48 +192,120 @@ def request(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row, tex
     assert w is not None
     prior = record(conn, tid) or {}
     n = int(prior.get("n") or 0) + 1
+    try:
+        branch = layout.reopen_branch(order["cluster_id"], tid, n, order["default_branch"])
+    except ValueError as exc:
+        raise VerbError("invalid_state", task_id=tid, detail=f"no reopen branch: {exc}") from None
     old = task["pr"]
     pr = conn.execute("SELECT merge_sha, head_sha FROM prs WHERE order_id = ? AND number = ?",
                       (order["order_id"], old)).fetchone() if old is not None else None
     machines.move_task(conn, tid, "integrated", "running", reason="reopened",
-                       sets={"pr": None, "delivered_at": None}, now=now)
+                       sets={"pr": None, "delivered_at": None, "branch": branch}, now=now)
     qs.put(conn, key(tid), {
         "n": n, "state": "requested", "session_id": w["session_id"], "text": text,
-        "from_pr": old, "merge_sha": pr["merge_sha"] if pr else None,
+        "from_pr": old, "from_branch": task["branch"], "from_delivered_at": task["delivered_at"],
+        "branch": branch, "merge_sha": pr["merge_sha"] if pr else None,
         "head_sha": pr["head_sha"] if pr else None, "at": now, "attempts": 0})
     events.append_for_order(conn, "reopen", order["order_id"], ts=now, phase="requested",
                             task_id=tid, session_id=w["session_id"], reopens=n, from_pr=old,
-                            chars=len(text))
+                            branch=branch, chars=len(text))
     return {"ok": True, "contract": CONTRACT, "task_id": tid, "state": "running",
-            "session_id": w["session_id"], "reopens": n, "from_pr": old,
-            "next": "the supervisor refreshes its branch onto the integration branch, mails it "
+            "session_id": w["session_id"], "reopens": n, "from_pr": old, "branch": branch,
+            "next": "the supervisor refreshes its worktree onto the integration branch, mails it "
                     "your text with the files changed since its PR merged, and resumes it; its "
                     "new PR comes back through the queue"}
 
 
-# -- the supervisor's side ---------------------------------------------------------------------
+def cancel(conn: sqlite3.Connection, task_id: str, now: float) -> dict[str, Any]:
+    """`cluster task cancel` on a reopened task, inside the verb's write: the reopen is
+    cancelled, never the merged work. The task is `integrated` again on its merged PR"""
+    rec = record(conn, task_id)
+    assert rec is not None and rec.get("state") in LIVE
+    _revert(conn, task_id, rec, "cancelled", "cancelled by the lead", now)
+    return {"ok": True, "contract": CONTRACT, "task_id": task_id, "state": "integrated",
+            "pr": rec.get("from_pr"), "reopen": "cancelled",
+            "next": "the reopen is cancelled; the merged work and its PR stay as they were"
+                    + (f"; its new PR #{rec['pr']} is closed" if rec.get("pr") else "")}
 
 
-def fail(conn: sqlite3.Connection, task_id: str, why: str, now: float) -> dict[str, Any]:
-    """Outside any write (it takes its own): the reopen is given up. The task goes back to
-    `integrated` (its old PR restored), the lead is told to create a new task, `phase: failed`"""
+# -- giving a reopen up ------------------------------------------------------------------------
+
+
+def _revert(conn: sqlite3.Connection, task_id: str, rec: dict[str, Any], phase: str, why: str,
+            now: float, error: str | None = None) -> None:
+    """Inside the caller's write: the task back to `integrated` on its merged PR and branch,
+    the worker's undelivered mail withdrawn, a new PR marked for closing, the worker's process
+    marked for stopping, `phase` recorded and appended"""
+    db.require_write(conn)
+    t = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    restore = {"pr": rec.get("from_pr"), "branch": rec.get("from_branch"),
+               "delivered_at": rec.get("from_delivered_at")}
+    state = t["state"]
+    if state == "asking":
+        questions.withdraw_for_task(conn, task_id, "task_ended", now)
+        back = t["asked_from"] or "running"
+        machines.move_task(conn, task_id, "asking", back, reason=f"reopen_{phase}", now=now)
+        state = back
+    if state == "repair":
+        machines.move_task(conn, task_id, "repair", "in_queue", reason=f"reopen_{phase}",
+                           now=now)
+        state = "in_queue"
+    if state in ("running", "in_queue"):
+        machines.move_task(conn, task_id, state, "integrated", reason=f"reopen_{phase}",
+                           sets=restore, now=now)
+    sid = rec.get("session_id")
+    withdrawn = [m["id"] for m in conn.execute(
+        "SELECT id FROM messages WHERE to_session_id = ? AND delivered_at IS NULL",
+        (sid,)).fetchall()]
+    conn.executemany("UPDATE messages SET delivered_at = ?, via = 'withdrawn' WHERE id = ?"
+                     " AND delivered_at IS NULL", [(now, m) for m in withdrawn])
+    w = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+    stop = bool(w is not None and w["state"] in ("spawning", "working", "idle", "parked")
+                and w["short_id"] and w["stopped_at"] is None)
+    qs.put(conn, key(task_id), {**rec, "state": phase, "why": why, "ended_at": now,
+                                "close_pr": rec.get("pr"), "stop": stop,
+                                "withdrawn": len(withdrawn)})
+    fields: dict[str, Any] = {"reason": why}
+    if error:
+        fields["error"] = error
+    if rec.get("pr"):
+        fields["pr"] = rec["pr"]
+    events.append_for_order(conn, "reopen", t["order_id"], ts=now, phase=phase,
+                            task_id=task_id, session_id=sid, reopens=rec.get("n"),
+                            from_pr=rec.get("from_pr"), **fields)
+
+
+def fail(conn: sqlite3.Connection, task_id: str, why: str, now: float, *,
+         gone: bool = False) -> dict[str, Any]:
+    """Outside any write (it takes its own): the reopen is given up (`phase: failed`; error
+    `worker_gone` when its worker is gone). The task is `integrated` again on its merged PR, and
+    the lead is told, with its request, to create a new task"""
     with db.write(conn):
         rec = record(conn, task_id)
         t = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-        if rec is None or rec.get("state") not in AWAITING or t is None:
+        if rec is None or rec.get("state") not in LIVE or t is None:
             return {"skipped": True}
-        if t["state"] == "running":
-            machines.move_task(conn, task_id, "running", "integrated", reason="reopen_failed",
-                               sets={"pr": rec.get("from_pr")}, now=now)
-        qs.put(conn, key(task_id), {**rec, "state": "failed", "why": why, "failed_at": now})
-        events.append_for_order(conn, "reopen", t["order_id"], ts=now, phase="failed",
-                                task_id=task_id, session_id=rec.get("session_id"),
-                                reopens=rec.get("n"), from_pr=rec.get("from_pr"), reason=why)
+        error = "worker_gone" if gone else None
+        _revert(conn, task_id, rec, "failed", why, now, error=error)
+        text = str(rec.get("text") or "")
+        quoted = text if len(text) <= QUOTE else text[:QUOTE] + " [...]"
+        closing = (f" Its new PR #{rec['pr']} is closed." if rec.get("pr") else "")
         qs.tell(conn, t["order_id"],
-                f"Reopen of task {task_id} failed: {why}. The task is `integrated` again (PR "
-                f"#{rec.get('from_pr')}); nothing was started in its place. To act on the "
-                f"feedback, {NEW_TASK_HINT}.", now)
-    return {"failed": why}
+                f"Reopen of task {task_id} failed{' (worker_gone)' if gone else ''}: {why}. "
+                f"The task is `integrated` again on its merged PR #{rec.get('from_pr')}; nothing "
+                f"was started in its place.{closing} To act on the feedback, {NEW_TASK_HINT}. "
+                f"Your reopen request was:\n\n{quoted}", now)
+    return {"failed": why, **({"error": error} if error else {})}
+
+
+def merged(conn: sqlite3.Connection, task_id: str, pr: int, now: float) -> None:
+    """Inside the queue's write: the reopen's new PR merged, the reopen is settled"""
+    rec = record(conn, task_id)
+    if rec is not None and rec.get("state") in LIVE:
+        qs.put(conn, key(task_id), {**rec, "state": "done", "merged_pr": pr, "ended_at": now})
+
+
+# -- the supervisor's side ---------------------------------------------------------------------
 
 
 def _short(sha: str | None) -> str:
@@ -186,24 +315,28 @@ def _short(sha: str | None) -> str:
 def refresh(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row,
             rec: dict[str, Any], *, home: Path | None = None,
             config: Path | None = None) -> dict[str, Any]:
-    """Bring the task's worktree onto the current integration head, by code: fetch; with
-    nothing unmerged on the branch, `checkout -B <branch> origin/cluster/<id>`; else merge the
-    integration head in (a conflict: aborted, and the branch reset there, the old tip named).
-    Returns {head, files (changed on the integration branch since the PR merged, or None),
-    discarded (tracked edits dropped), kept_tip (unmerged commits not carried over)}"""
+    """Build the reopen's branch in the task's worktree, by code: fetch; with nothing unmerged
+    on the old branch, the new branch at the integration head; else at the old tip with the
+    integration head merged in (a conflict: aborted, the new branch at the integration head,
+    the old tip named). Tracked edits and untracked files are removed first (ignored ones are
+    left: build caches). Returns {head, files (changed on the integration branch since the PR
+    merged, or None), discarded, removed (untracked), kept_tip, branch, integration}"""
     cid, tid = order["cluster_id"], task["task_id"]
     clone = layout.clone_dir(cid, home)
     integ_branch = layout.cluster_branch(cid, order["default_branch"])
-    branch = task["branch"] or layout.task_branch(cid, tid, order["default_branch"])
+    branch = str(task["branch"])
     qs.git("fetch", "-q", "--prune", "origin", cwd=clone, timeout=qs.GIT_REMOTE_TIMEOUT_S)
     integ = f"refs/remotes/origin/{integ_branch}"
     wt = layout.task_worktree(cid, tid, home)
     if not wt.is_dir():
         worktrees.add_task_worktree(conn, order["order_id"], tid, config=config, home=home)
-    tip = qs.git("rev-parse", "-q", "--verify", f"refs/heads/{branch}", cwd=wt,
-                 check=False).stdout.strip() or None
+    tip = qs.git("rev-parse", "-q", "--verify", "HEAD", cwd=wt, check=False).stdout.strip() or None
     discarded = [line[3:] for line in qs.git("status", "--porcelain", "--untracked-files=no",
                                             cwd=wt).stdout.splitlines() if line.strip()]
+    qs.git("reset", "-q", "--hard", cwd=wt)
+    removed = [line.removeprefix("Removing ").strip()
+               for line in qs.git("clean", "-fd", cwd=wt).stdout.splitlines()
+               if line.startswith("Removing ")]
 
     def under(sha: str | None, ref: str | None) -> bool:
         return bool(sha and ref) and qs.git("merge-base", "--is-ancestor", str(sha), str(ref),
@@ -214,10 +347,9 @@ def refresh(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row,
     if landed:
         qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, integ, cwd=wt)
     else:
-        qs.git("checkout", "-q", "--force", branch, cwd=wt)
-        merged = qs.git("merge", "-q", "--no-edit", integ, cwd=wt, check=False,
-                        config=qs.IDENT)
-        if merged.returncode != 0:
+        qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, str(tip), cwd=wt)
+        done = qs.git("merge", "-q", "--no-edit", integ, cwd=wt, check=False, config=qs.IDENT)
+        if done.returncode != 0:
             qs.git("merge", "--abort", cwd=wt, check=False)
             qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, integ, cwd=wt)
             kept_tip = tip
@@ -228,8 +360,8 @@ def refresh(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row,
         p = qs.git("diff", "--name-only", str(since), integ, cwd=clone, check=False)
         if p.returncode == 0:
             files = [f for f in p.stdout.splitlines() if f.strip()]
-    return {"head": head, "files": files, "discarded": discarded, "kept_tip": kept_tip,
-            "branch": branch, "integration": integ_branch}
+    return {"head": head, "files": files, "discarded": discarded, "removed": removed,
+            "kept_tip": kept_tip, "branch": branch, "integration": integ_branch}
 
 
 def compose(task: sqlite3.Row, rec: dict[str, Any], done: dict[str, Any]) -> str:
@@ -238,8 +370,8 @@ def compose(task: sqlite3.Row, rec: dict[str, Any], done: dict[str, Any]) -> str
     old = rec.get("from_pr")
     lines = [f"Task {task['task_id']} is reopened (reopen {rec.get('n')}): your PR #{old} merged "
              f"into {integ}, and the lead sends you back to it with the request below.", "",
-             f"The code has moved since you last looked. The supervisor refreshed your branch "
-             f"{branch} onto the current head of {integ} ({_short(done['head'])}): it holds "
+             f"The code has moved since you last looked. Your worktree is now on a NEW branch, "
+             f"{branch}, at the current head of {integ} ({_short(done['head'])}): it holds "
              "your merged work and everything merged after it."]
     if files is None:
         lines.append(f"The files changed on {integ} since your PR merged could not be listed: "
@@ -257,14 +389,17 @@ def compose(task: sqlite3.Row, rec: dict[str, Any], done: dict[str, Any]) -> str
     if done["discarded"]:
         lines.append("Uncommitted edits left in your worktree were discarded: "
                      + ", ".join(done["discarded"][:20]) + ".")
+    if done.get("removed"):
+        lines.append("Untracked files left in your worktree were removed (they were never in "
+                     "your merged PR): " + ", ".join(done["removed"][:20]) + ".")
     if done["kept_tip"]:
-        lines.append(f"Your branch had commits past what merged (tip {_short(done['kept_tip'])}) "
-                     f"that conflict with {integ}; they are not on your branch now (`git show "
-                     f"{_short(done['kept_tip'])}` if you need them).")
-    lines += ["", f"Then do what the lead asks on your branch, run the affected tests, push it "
-              f"(`git push origin HEAD:{branch}`), open a NEW PR into {integ} (PR #{old} is "
-              f"merged and takes nothing more) and `cluster delivered --pr <its number>`.", "",
-              "The lead's request:", str(rec.get("text") or "")]
+        lines.append(f"Your old branch had commits past what merged (tip "
+                     f"{_short(done['kept_tip'])}) that conflict with {integ}; they are not on "
+                     f"the new branch (`git show {_short(done['kept_tip'])}` if you need them).")
+    lines += ["", f"Then do what the lead asks, run the affected tests, push the new branch "
+              f"(`git push origin HEAD:{branch}`), open a NEW PR from {branch} into {integ} "
+              f"(PR #{old} is merged and takes nothing more) and `cluster delivered --pr <its "
+              f"number>`.", "", "The lead's request:", str(rec.get("text") or "")]
     return "\n".join(lines)
 
 
@@ -273,7 +408,8 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
             home: Path | None = None) -> dict[str, Any] | None:
     """Hand one asked-for reopen to its worker: refresh, mail, resume (the supervisor's `reopen`
     stage). An environment failure (`sessions.UsageLimit`, ...) is raised for the caller to
-    record for the order; any other failed try counts, and `ATTEMPTS` of them give it up"""
+    record for the order; any other failed try counts, and `ATTEMPTS` of them give it up. The
+    queue holding the order's lease is not a try: the refresh waits for the next tick"""
     rec = record(conn, task_id)
     if rec is None or rec.get("state") not in AWAITING:
         return None
@@ -286,15 +422,20 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
         state = "gone" if w is None else (
             "abandoned" if w["respawns"] == sessions.ABANDONED else w["state"])
         return fail(conn, task_id, f"its worker session {sid} is {state} and cannot be resumed",
-                    now)
+                    now, gone=True)
     if task["state"] != "running":
         return fail(conn, task_id, f"the task left `running` ({task['state']}) before its "
                     "worker was resumed", now)
     if rec["state"] == "requested":
+        owner = f"reopen/{task_id}"
+        if not qs.claim(conn, order["order_id"], owner, now, lease=LEASE_S):
+            return {"waiting": "the merge queue holds the clone"}
         try:
             done = refresh(conn, order, task, rec, home=home, config=config)
         except Exception as exc:  # git or a worktree refusal: counted, retried, then given up
             return _count(conn, task_id, rec, f"refresh failed: {str(exc)[:200]}", now)
+        finally:
+            qs.release(conn, order["order_id"], owner)
         body = compose(task, rec, done)
         with db.write(conn):
             qs.tell(conn, order["order_id"], body, now, to=sid)
@@ -302,22 +443,23 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
                    "files_changed": None if done["files"] is None else len(done["files"])}
             qs.put(conn, key(task_id), rec)
     try:
+        sessions.recompose(conn, sid, cluster_bin=cluster_bin, home=home)  # the new branch
         sessions.send(conn, sid, cluster_bin=cluster_bin, env=env, config=config, home=home,
                       states=sessions.REOPEN_STATES)
     except (sessions.ResumeRefused, sessions.ResumeForked) as exc:
         return fail(conn, task_id, f"its worker session {sid} could not be resumed ({exc.error})",
-                    now)
+                    now, gone=True)
     except (sessions.UsageLimit, sessions.AuthFailed, sessions.CliMissing):
         raise
-    except VerbError as exc:  # busy, a stop that failed, a CLI error: try again
-        return _count(conn, task_id, rec, f"resume failed: {exc.error}", now)
+    except (VerbError, OSError) as exc:  # busy, a stop that failed, a CLI error: try again
+        return _count(conn, task_id, rec, f"resume failed: {getattr(exc, 'error', exc)}", now)
     with db.write(conn):
         rec = {**rec, "state": "resumed", "resumed_at": now}
         qs.put(conn, key(task_id), rec)
         events.append_for_order(conn, "reopen", order["order_id"], ts=now, phase="resumed",
                                 task_id=task_id, session_id=sid, reopens=rec.get("n"),
-                                from_pr=rec.get("from_pr"), head_sha=rec.get("head"),
-                                files_changed=rec.get("files_changed"))
+                                from_pr=rec.get("from_pr"), branch=rec.get("branch"),
+                                head_sha=rec.get("head"), files_changed=rec.get("files_changed"))
     return {"resumed": sid, "reopens": rec.get("n")}
 
 
@@ -330,6 +472,21 @@ def _count(conn: sqlite3.Connection, task_id: str, rec: dict[str, Any], why: str
         cur = record(conn, task_id) or rec
         qs.put(conn, key(task_id), {**cur, "attempts": attempts, "last_error": why})
     return {"retry": attempts, "error": why}
+
+
+def stop_pending(conn: sqlite3.Connection, task_id: str) -> str | None:
+    """The worker session a given-up or cancelled reopen left running (its process to stop)"""
+    rec = record(conn, task_id)
+    if rec is None or rec.get("state") not in ("failed", "cancelled") or not rec.get("stop"):
+        return None
+    return str(rec.get("session_id"))
+
+
+def stopped(conn: sqlite3.Connection, task_id: str) -> None:
+    with db.write(conn):
+        rec = record(conn, task_id)
+        if rec is not None:
+            qs.put(conn, key(task_id), {**rec, "stop": False})
 
 
 def delivered(conn: sqlite3.Connection, task_id: str, session_id: str | None, pr: int,

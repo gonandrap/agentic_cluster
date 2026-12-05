@@ -705,12 +705,14 @@ class Supervisor:
                 continue
             if last["state"] == "ended":
                 continue  # ended on purpose (the task is in someone else's hands)
-            if reopen.awaiting(conn, tid):
-                # a reopen whose worker was lost before it got the request: never a fresh
-                # session in its place; the lead is told to create a new task
+            if reopen.before_delivery(conn, tid):
+                # a reopen's worker lost before its new PR was delivered: never a fresh session
+                # in its place (it would see only the first brief and redo merged work); the
+                # task is `integrated` again and the lead told, with its request, to create a
+                # new task
                 out[tid] = reopen.fail(conn, tid, f"its worker session {last['session_id']} "
                                        f"was lost ({lost_reason(conn, last['session_id'])})",
-                                       now)
+                                       now, gone=True)
                 continue
             reason = lost_reason(conn, last["session_id"])
             with db.write(conn):
@@ -801,11 +803,20 @@ class Supervisor:
         the integration head, then the request with what moved, by resume of the same session
         (`reopen.deliver`); one that cannot be resumed gives the reopen up, the lead told"""
         out: dict[str, Any] = {}
-        prefix = "queue/t-"
-        rows = conn.execute("SELECT key FROM meta WHERE substr(key, 1, ?) = ? AND"
-                            " key LIKE '%/reopen'", (len(prefix), prefix)).fetchall()
-        for (k,) in rows:
-            tid = k.split("/")[1]
+        for tid in reopen.tasks_of_active(conn, ACTIVE):
+            sid = reopen.stop_pending(conn, tid)
+            if sid is not None:  # a reopen given up or cancelled with its worker mid-turn
+                row = conn.execute("SELECT * FROM sessions WHERE session_id = ?",
+                                   (sid,)).fetchone()
+                if row is not None and row["state"] not in sessions.TERMINAL:
+                    try:
+                        self.rt.stop(conn, sid)
+                    except VerbError as exc:
+                        out[tid] = {"stop_error": exc.error}
+                        continue
+                reopen.stopped(conn, tid)
+                out[tid] = {"stopped": sid}
+                continue
             if not reopen.awaiting(conn, tid):
                 continue
             t = conn.execute("SELECT order_id FROM tasks WHERE task_id = ?", (tid,)).fetchone()
