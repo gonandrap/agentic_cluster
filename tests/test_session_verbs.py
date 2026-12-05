@@ -239,6 +239,52 @@ def test_complete_refused_while_tasks_live_then_legal_again_after_feedback(as_, 
     assert lead_verbs.completion_summary(conn, w.ORDER) == "fixed review"
 
 
+FLAT = "x" * 301
+
+
+@pytest.mark.parametrize("summary", [
+    "Shipped it. ## How to validate in production: run it",   # the flattened real case
+    "Done.\nSee below. # Heading after text",
+    "Done.\n\nSteps ###### Six",
+    "> quoted ## heading after text",
+    FLAT,
+])
+def test_summary_problem_refuses_a_flattened_body(summary):
+    assert lead_verbs.summary_problem(summary)
+
+
+@pytest.mark.parametrize("summary", [
+    "Done.\n\n## How to validate in production\n\nRun it.",
+    "   ### indented heading\n> ## quoted heading\n#### deep",
+    "Uses `x ## y` and ``a # b`` in code spans",
+    "```bash\necho hi # comment\nfoo ## bar\n```\nafter",
+    "~~~\nx ## y\n~~~~\n## real",
+    "Ported to C# and F# today",
+    "Fixes #123, a ##-style rule, #x and a trailing ##",
+    "See https://example.invalid/doc#section and a#b",
+    "x" * 300,
+    "x" * 400 + "\nsecond line",
+    "short one-line summary",
+])
+def test_summary_problem_allows_legitimate_text(summary):
+    assert lead_verbs.summary_problem(summary) is None
+
+
+def test_complete_refuses_a_flattened_summary_and_changes_nothing(as_, conn):
+    with db.write(conn):
+        machines.move_task(conn, w.T1, "running", "cancelled")
+        machines.move_task(conn, w.T2, "running", "cancelled")
+    code, out = as_(w.LEAD, "complete", "--summary", "Done. ## How to validate in production")
+    assert (code, out["error"]) == (2, "bad_args")
+    assert "single-quoted" in out["detail"] and "own line" in out["detail"]
+    assert w.state(conn, "orders", "order_id", w.ORDER) == "running"
+    assert lead_verbs.completion_summary(conn, w.ORDER) is None
+    assert as_(w.LEAD, "complete", "--summary", FLAT)[1]["error"] == "bad_args"
+    fixed = "Done.\n\n## How to validate in production\n\nRun it."
+    assert as_(w.LEAD, "complete", "--summary", fixed)[0] == 0
+    assert lead_verbs.completion_summary(conn, w.ORDER) == fixed
+
+
 def test_complete_refused_behind_a_pending_pause(as_, conn):
     with db.write(conn):
         machines.move_task(conn, w.T1, "running", "cancelled")

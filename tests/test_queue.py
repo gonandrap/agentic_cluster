@@ -1,6 +1,5 @@
 """The merge queue on a local bare remote and the fake `gh` (design 3.10, step 12)"""
 
-import json
 import sqlite3
 import subprocess
 import sys
@@ -725,33 +724,61 @@ SUMMARY_MD = ("Delivered the report.\n\n## How to validate in production\n\nRun:
               "- costs $5\n\n  indented line\nlast line")
 
 
-def test_a_multi_line_summary_reaches_the_final_pr_body_byte_for_byte_on_create_and_update(w):
-    """Regression: a flattened body lost a required `## ...` heading. The lead's Bash call is
-    split as the shell does, parsed by the verb, stored, and written through `gh` unchanged"""
+def _lead_complete(w: World, typed: str, call: str) -> dict:
+    """The lead's Bash call as the shell splits it, through the verb's parser, effect and
+    idempotent apply (as `cluster complete` runs it)"""
     import shlex
 
     from cluster import session_verbs
+    from cluster.identity import Caller
 
-    typed = f"cluster complete --summary '{SUMMARY_MD}'"
+    caller = Caller(role="lead", session_id="s-lead", order_id=OID, tool_use_id=call)
     ns = session_verbs._parser("complete").parse_args(shlex.split(typed)[2:])
-    assert ns.summary == SUMMARY_MD
+    name, args, fn = session_verbs._effect(w.conn, caller, "complete", ns, w.now)
+    return session_verbs.apply(w.conn, caller, name, args, fn, w.now)
+
+
+def _last_body_sent(w: World, verb: str) -> str:
+    """The body the last `gh pr <verb>` call sent: its `--body-file`, read before any rewrite"""
+    [*_, argv] = [c["argv"] for c in w.gh.calls() if c["argv"][:2] == ["pr", verb]]
+    [path] = [a.split("=", 1)[1] for a in argv if a.startswith("--body-file=")]
+    return Path(path).read_bytes().decode("utf-8")
+
+
+def test_a_multi_line_summary_reaches_the_final_pr_body_byte_for_byte_on_create_and_update(w):
+    """Regression: a flattened body lost a required `## ...` heading. Two real rounds: the
+    lead's typed `complete`, the PR created; client review feedback, `running`, the lead's
+    second `complete`, the PR edited. Each body sent equals the summary plus its sections"""
+    from cluster import client_commands, commands_apply, mailbox
+
+    with db.write(w.conn):
+        w.conn.execute("INSERT INTO sessions (session_id, name, order_id, role, state,"
+                       " created_at) VALUES ('s-lead', 'lead', ?, 'lead', 'working', 1)", (OID,))
     w.work("t-00000001", {"one.txt": "1\n"})
     w.drive(w.integrated("t-00000001"))
-    complete(w, ns.summary)
+    assert _lead_complete(w, f"cluster complete --summary '{SUMMARY_MD}'", "tu-1")["ok"]
     w.tick()
     footer = (f"\n\n---\nOpened by the cluster for order {OID} ({BRANCH}). The cluster never "
               "merges this PR: you do.")
     number = w.order()["main_pr"]
+    assert _last_body_sent(w, "create") == SUMMARY_MD + footer
     assert w.pr(number)["body"] == SUMMARY_MD + footer
-    # a later round's summary replaces it, still byte for byte
-    second = SUMMARY_MD.replace("Delivered the report.", "Round two:\n\n1. fixed\n2. retested")
+    # round two: review feedback sends the order back to the lead
+    client_commands.feedback(w.conn, OID, "review", "say more", "c-fb", now=w.now)
+    commands_apply.apply_pending(w.conn, w.now)
+    assert w.order()["state"] == "running"
     with db.write(w.conn):
-        w.conn.execute("UPDATE commands SET args = ? WHERE command_id = 'c-done'",
-                       (json.dumps({"summary": second, "feedback_handled": "a: done"}),))
+        lead = w.conn.execute("SELECT * FROM sessions WHERE session_id = 's-lead'").fetchone()
+        mailbox.mark_delivered(w.conn, [m["id"] for m in mailbox.pending_for(w.conn, lead)],
+                               "test", w.now)
+    w.now += 1
+    second = SUMMARY_MD.replace("Delivered the report.", "Round two:\n\n1. fixed\n2. retested")
+    typed = f"cluster complete --summary '{second}' --feedback-handled 'more: said'"
+    assert _lead_complete(w, typed, "tu-2")["state"] == "finishing"
     w.tick()
-    assert w.pr(number)["body"] == (second + "\n\n**Client feedback handled:**\na: done"
-                                    + footer)
-    assert any(c["argv"][:2] == ["pr", "edit"] for c in w.gh.calls())
+    expected = second + "\n\n**Client feedback handled:**\nmore: said" + footer
+    assert _last_body_sent(w, "edit") == expected
+    assert w.pr(number)["body"] == expected
 
 
 def _main_merges(w: World) -> list[list[str]]:

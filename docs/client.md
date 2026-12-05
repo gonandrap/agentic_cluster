@@ -50,7 +50,9 @@ The cluster writes it from the lead's latest `cluster complete --summary`, byte 
 `gh --body-file`), followed by the skipped-checks and feedback-handled sections and the footer; it
 rewrites it on every round and on every re-sync with the default branch. A summary the lead passed
 as one line arrives as one paragraph: a heading a project's CI requires on its own line is then
-missing. To repair an order already at `ready_for_main`:
+missing. The lead's `complete` now refuses such a summary (`bad_args`: a heading after text on its
+line, or over 300 characters with no line break), so the lead retries with line breaks. To repair
+an order already at `ready_for_main`:
 
 - Ask for it as review feedback: a `/cluster` comment on the PR such as `/cluster re-complete with
   the same summary as Markdown, the heading "## How to validate in production" on its own line`.
