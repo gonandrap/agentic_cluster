@@ -91,6 +91,8 @@ QUEUE_STATES = ("running", "finishing")
 UPDATE_GRACE_S = 120.0
 HEAD_MOVED = "Head branch was modified"
 RESYNC_INTERVAL_S = 600.0
+#: Seconds between two reads of a red final PR's checks while its order is back in `running`
+RED_WATCH_S = 60.0
 #: How often a PR paused on `ci_timeout` is re-read for new CI activity
 PAUSE_RECHECK_S = 60.0
 #: GitHub's limits on a pull request's title and body, in characters
@@ -237,10 +239,11 @@ def _ci_skip_marker(ctx: Ctx, sha: str) -> str | None:
 
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
          home: Any = None, now: float | None = None, owner: str | None = None,
-         live_clock: bool | None = None) -> TickResult:
+         live_clock: bool | None = None, red_watch_s: float = RED_WATCH_S) -> TickResult:
     """One step of the order's queue, sync and PR to the default branch. `live_clock`: `now`
     is the wall clock's (default: when no `now` is given), so a merge is stamped when it
-    lands; False keeps a caller's fixed time"""
+    lands; False keeps a caller's fixed time. `red_watch_s`: the least time between two reads
+    of a red final PR's checks while the order is back in `running` (`_red_watch`)"""
     live = now is None if live_clock is None else live_clock
     ts = db.now() if now is None else now
     owner = owner or uuid.uuid4().hex
@@ -264,7 +267,8 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
                   branch=layout.cluster_branch(order["cluster_id"], order["default_branch"]),
                   clone=clone, sessions=sessions, home=home, now=ts, owner=owner,
                   result=result, live_clock=live,
-                  resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval))
+                  resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval),
+                  red_watch_s=red_watch_s)
         try:
             _run(ctx)
             qs.clear_error(ctx)
@@ -1330,6 +1334,8 @@ def _finish(ctx: Ctx) -> None:
         with db.write(conn):
             machines.move_order(conn, ctx.order_id, "finishing", "running", reason="ci_red",
                                 now=ctx.now)
+            # watched until green (`_red_watch`), through any pause and resume
+            qs.put(conn, red_watch_key(ctx.order_id), {"pr": number, "since": ctx.now})
             conn.execute("UPDATE prs SET verified_sha = NULL, ci_state = NULL, test_state = NULL,"
                          " ci_deadline = NULL WHERE order_id = ? AND number = ?",
                          (ctx.order_id, number))
@@ -1349,26 +1355,45 @@ def _finish(ctx: Ctx) -> None:
     ctx.did(f"ready_for_main PR #{number}")
 
 
+def red_watch_key(order_id: str) -> str:
+    return machines.RED_WATCH_KEY.format(order_id=order_id)
+
+
 def _red_watch(ctx: Ctx) -> None:
-    """An order sent back to `running` by its red final PR (`ci_red`): that PR's required
-    checks are still read every tick, as in `finishing`. Once every one is green on the PR's
-    current head, and that head is the integration branch's (nothing merged since that the PR
-    has not caught up with), the lead is told once per head: complete again, cancelling first
-    any task that turned out to need no change (a re-run job went green). Nothing moves by
-    code: `running -> finishing` is the lead's `complete`, which re-verifies"""
+    """An order sent back to `running` by its red final PR: the watch record
+    (`machines.RED_WATCH_KEY`, set with that move, kept through pauses and resumes whatever
+    their reason, gone once the order leaves `running` otherwise) keeps that PR's required
+    checks read, at most once per `red_watch_s` (one `gh pr view`), and not at all while the
+    integration branch's local head is the one already told green. Once every check is green
+    on the PR's head, and that head is the integration branch's (nothing merged since that the
+    PR has not caught up with), the lead is told once per head: complete again, cancelling
+    first any task that turned out to need no change (a re-run job went green). Nothing moves
+    by code: `running -> finishing` is the lead's `complete`, which re-verifies. An order
+    already `running` with reason `ci_red` and no record (from before the record existed)
+    gets one"""
+    conn, k = ctx.conn, red_watch_key(ctx.order_id)
     order = ctx.order()
-    if order["reason"] != "ci_red" or order["main_pr"] is None:
+    watch = qs.get(conn, k)
+    if watch is None and order["reason"] == "ci_red" and order["main_pr"] is not None:
+        watch = {"pr": int(order["main_pr"]), "since": ctx.now}
+        qs.store(conn, k, watch)
+    if not watch or order["main_pr"] is None:
         return
     number = int(order["main_pr"])
     required = json.loads(order["ci_checks"] or "[]")
     if not required:
         return
+    local = qs.rev(ctx, qs.cluster_ref(ctx))
+    if not local or watch.get("told") == local:
+        return  # told green on this very head: nothing new to ask GitHub
+    polled = watch.get("polled_at")
+    if polled is not None and ctx.now < float(polled) + ctx.red_watch_s:
+        return
+    watch = {**watch, "polled_at": ctx.now}
+    qs.store(conn, k, watch)
     view = ghcmd.view(ctx.repo, number)
     head = view.get("headRefOid")
-    if view.get("state") != "OPEN" or not head or head != qs.rev(ctx, qs.cluster_ref(ctx)):
-        return
-    told = qs.key(ctx.order_id, f"told/ci_green/{number}")
-    if qs.get(ctx.conn, told) == head:
+    if view.get("state") != "OPEN" or not head or head != local:
         return
     rollup = view.get("statusCheckRollup")
     states = ghcmd.check_states(rollup)
@@ -1387,11 +1412,12 @@ def _red_watch(ctx: Ctx) -> None:
         todo = "Every task is done: run `cluster complete` again."
     body = (f"PR #{number} to {ctx.default_branch} is green now on {qs.short(head)}: every "
             f"required check passed. {todo}")
-    with db.write(ctx.conn):
-        if qs.get(ctx.conn, told) == head:
+    with db.write(conn):
+        cur = qs.get(conn, k)
+        if not cur or cur.get("told") == head:
             return
-        qs.put(ctx.conn, told, head)
-        qs.tell(ctx.conn, ctx.order_id, body, ctx.now)
+        qs.put(conn, k, {**cur, "told": head})
+        qs.tell(conn, ctx.order_id, body, ctx.now)
     ctx.did(f"PR #{number} to {ctx.default_branch}: green again on {qs.short(head)}, lead told")
 
 

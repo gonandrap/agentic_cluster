@@ -133,6 +133,43 @@ def test_never_while_mail_waits_for_the_worker(w):
     assert _stalls(w) == []
 
 
+def _other_session(w, tid, role, state):
+    from cluster import db
+
+    sid = f"s-{role[:3]}{tid[-5:]}"
+    with db.write(w.conn):
+        w.conn.execute(
+            "INSERT INTO sessions (session_id, name, order_id, task_id, role, state,"
+            " last_turn_at, created_at) VALUES (?, ?, 'o-1', ?, ?, ?, 1, ?)",
+            (sid, f"name-{sid}", tid, role, state, w.now + 1))
+    return sid
+
+
+def test_a_lingering_idle_integrator_is_not_reported_while_the_worker_works(w):
+    _lead, tid, worker = _idle_worker(w)
+    from cluster import db, machines
+
+    _other_session(w, tid, "integrator", "idle")
+    with db.write(w.conn):
+        machines.move_session(w.conn, worker, "idle", "working")
+    assert reopen.task_idle_stall(w.conn, tid, now=w.now + reopen.IDLE_S * 3) is None
+    assert _stalls(w) == []
+
+
+def test_an_idle_worker_is_not_reported_while_another_session_of_the_task_works(w):
+    _lead, tid, worker = _idle_worker(w)
+    _other_session(w, tid, "integrator", "working")
+    assert reopen.task_idle_stall(w.conn, tid, now=w.now + reopen.IDLE_S * 3) is None
+    assert _stalls(w) == []
+
+
+def test_the_worker_owns_the_turn_over_an_idle_integrator(w):
+    _lead, tid, worker = _idle_worker(w)
+    _other_session(w, tid, "integrator", "idle")  # newer, idle too
+    got = reopen.task_idle_stall(w.conn, tid, now=w.now + reopen.IDLE_S * 3)
+    assert got is not None and got["worker_idle"] == worker
+
+
 def test_the_worker_idle_threshold_is_configurable(conn, cli, fake_claude, fake_gh, tmp_path):
     w = make(conn, cli, fake_claude, fake_gh, tmp_path, worker_idle_s=60.0)
     _lead, tid, _worker = _idle_worker(w)

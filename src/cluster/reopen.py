@@ -582,11 +582,19 @@ def running_tasks(conn: sqlite3.Connection, states: tuple[str, ...]) -> list[str
 
 
 def _task_session(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
-    """The task's live worker or integrator session, newest first"""
-    return conn.execute(
+    """The session that owns the task's turn, only when it is `idle`: its newest live worker,
+    else (no live worker) its newest live integrator. None when any live session of the task
+    is spawning, working or parked: a lingering idle integrator is never reported while the
+    worker is busy, nor the other way round"""
+    live_rows = conn.execute(
         "SELECT * FROM sessions WHERE task_id = ? AND role IN ('worker', 'integrator') AND"
         " state IN ('spawning', 'working', 'idle', 'parked') ORDER BY created_at DESC,"
-        " rowid DESC LIMIT 1", (task_id,)).fetchone()
+        " rowid DESC", (task_id,)).fetchall()
+    if any(s["state"] != "idle" for s in live_rows):
+        return None
+    owner = next((s for s in live_rows if s["role"] == "worker"), None) or next(
+        iter(live_rows), None)
+    return owner
 
 
 def task_idle_stall(conn: sqlite3.Connection, task_id: str, *, now: float,

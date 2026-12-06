@@ -661,6 +661,10 @@ command at the same instant never collide, and a process in one session's direct
 another session's record. The process's `CLUSTER_SESSION` never
 picks a record (under `--bg` a session's process environment is not trustworthy); set and naming
 another session than the record's, the call is refused (`forged_session`). A script's verb call has no record.
+Two cases are as before this binding: sessions that share a directory (the lead and its
+reviewers in the clone; an integrator in its task worker's worktree) are still told apart only
+by the exact command text within the 30 s window, and a call from outside every session's
+directory falls back to the old rule (every matching record of the window counts).
 
 PostToolUse (paths, mail, the transcript's path), Stop (turn end, usage) and StopFailure never block; failures are logged.
 
@@ -762,10 +766,15 @@ push); then back to `in_queue`.
 `main_sync` task. Then `gh pr create --base main --head cluster/<id>` (once; an existing one is
 adopted, its title and body set from the lead's summary), and CI green on its head, which is the
 cluster branch (project CI runs on `pull_request`), else `running` with the lead told; then
-`ready_for_main`. Back in `running` with reason `ci_red`, the PR's required checks are still read
-every tick: once all are green on the PR's head, and that head is the cluster branch's, the lead
-is told once per head (meta `told/ci_green/<pr>`) to cancel the tasks that turned out to need no
-change (a re-run job that went green) and `cluster complete` again. No state moves by code:
+`ready_for_main`. The move back to `running` with reason `ci_red` writes the red watch (meta
+`queue/<order_id>/ci_red_watch`: `pr, since, polled_at, told`), which a pause and its resume
+keep (they replace the reason, not the watch); `move_order` deletes it when the order leaves
+`running`/`paused` for anything else or ends, and cleanup deletes it with the hold. While it is
+there and the order is `running`, the PR's required checks are read at most once per
+`red_watch_s` (supervisor `Config`, default 60 s), and not at all once `told` equals the cluster
+branch's head: once all are green on the PR's head, and that head is the cluster branch's, the
+lead is told once per head (`told`) to cancel the tasks that turned out to need no change (a
+re-run job that went green) and `cluster complete` again. No state moves by code:
 `running -> finishing` stays the lead's `complete`, which re-verifies. Main is synced at start (recorded only), here, on `sync`, and, for every other
 open cluster, after each `merged` in the project; a `ready_for_main` order whose `main` moved goes
 back to `finishing` to re-sync and re-verify ("re-syncing with `main`"), at most once per re-sync
@@ -837,7 +846,9 @@ moves, the worker is not nudged. A commit on the reopen branch after the notice 
 
 The same idle clock (`reopen._idle_s`: unpaused time since the latest of the turn's end and the
 order's last resume, nothing while paused, held in place or with mail on its way) covers any
-`running` task with no reopen under way: when its worker or integrator is `idle` (not `parked`),
+`running` task with no reopen under way: when the session owning its turn (its newest live
+worker, else its newest live integrator) is `idle` (not `parked`) and no other live session of
+the task is spawning, working or parked,
 has no question open, claimed or answered-but-undelivered, and `worker_idle_s` (supervisor
 `Config`, default 15 minutes) have passed, the `reopen` stage tells the lead once per idle turn
 (ask the worker what it found and how to report, or cancel a task that needs no change) and

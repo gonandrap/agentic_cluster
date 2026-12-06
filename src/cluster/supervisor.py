@@ -205,6 +205,9 @@ class Config:
     #: A running task's worker idle this long with nothing delivered, asked or mailed: the
     #: lead is told once per idle turn (`reopen.task_idle_stall`)
     worker_idle_s: float = reopen.IDLE_S
+    #: Seconds between two reads of a red final PR's checks while its order is back in
+    #: `running` (`queue._red_watch`)
+    red_watch_s: float = queue.RED_WATCH_S
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
     #: Transient setup failures (git) before a `starting` order fails
@@ -1080,7 +1083,8 @@ class Supervisor:
                 with self._timed(oid):
                     r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt, now),
                                    home=self.rt.home, now=now, owner="supervisor",
-                                   live_clock=getattr(self, "_live_clock", False))
+                                   live_clock=getattr(self, "_live_clock", False),
+                                   red_watch_s=self.config.red_watch_s)
                 out[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                             "waiting": r.waiting}
         return out
@@ -1089,7 +1093,7 @@ class Supervisor:
         conn = db.connect()
         try:
             r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt), home=self.rt.home,
-                           owner="supervisor")
+                           owner="supervisor", red_watch_s=self.config.red_watch_s)
             self.queue_results[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                                        "waiting": r.waiting}
         except Exception as exc:

@@ -111,6 +111,11 @@ MACHINES = (CLUSTER, TASK, QUESTION, SESSION, COMMAND, EDGE, PR)
 #: `meta` key of a pause that holds an order in place (`commands_apply.hold`); removed when
 #: the order ends (`move_order` to a terminal state) and at its cleanup
 HOLD_KEY = "supervisor/{order_id}/hold"
+#: `meta` key of an order sent back to `running` by its red PR to the default branch: the
+#: queue watches that PR until it is green (`queue._red_watch`). Set with the `finishing ->
+#: running` (`ci_red`) move; it survives a pause and its resume (whatever their reason) and
+#: goes when the order leaves `running` for anything but `paused`, or ends
+RED_WATCH_KEY = "queue/{order_id}/ci_red_watch"
 
 _IDENT = re.compile(r"^[a-z_]+$")
 _OPS = frozenset({"=", "!=", "<", "<=", ">", ">=", "IS", "IS NOT"})
@@ -173,6 +178,11 @@ def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
     row = _cas(conn, CLUSTER, order_id, frm, to, guards, {"reason": reason, **(sets or {})}, ts)
     if to in CLUSTER.terminal:  # an ended order holds nothing: its pause hold goes with it
         conn.execute("DELETE FROM meta WHERE key = ?", (HOLD_KEY.format(order_id=order_id),))
+    if (frm in ("running", "paused") and to not in ("running", "paused")) or (
+            to in CLUSTER.terminal):
+        # completed (`finishing`), cancelled, failed: the red PR watch ends with `running`
+        conn.execute("DELETE FROM meta WHERE key = ?",
+                     (RED_WATCH_KEY.format(order_id=order_id),))
     if frm == "finishing":  # a wait on other orders ends with the state it was held in
         orderwait.end(conn, order_id, ts, f"left finishing for {to}")
     events.append(conn, "cluster_state", project=row["project"], order_id=order_id,
