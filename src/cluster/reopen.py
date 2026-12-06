@@ -145,10 +145,13 @@ def tasks_of_active(conn: sqlite3.Connection, states: tuple[str, ...]) -> list[s
 
 
 def forget_order(conn: sqlite3.Connection, order_id: str) -> int:
-    """Inside the caller's write, at the order's cleanup: its tasks' reopen records go"""
+    """Inside the caller's write, at the order's cleanup: its tasks' reopen records go (and
+    their idle notices, `task_idle_stall`); the count is of reopen records"""
     db.require_write(conn)
     cur = conn.execute("DELETE FROM meta WHERE key IN (SELECT 'queue/' || task_id || '/reopen'"
                        " FROM tasks WHERE order_id = ?)", (order_id,))
+    conn.execute("DELETE FROM meta WHERE key IN (SELECT 'queue/' || task_id || '/idle'"
+                 " FROM tasks WHERE order_id = ?)", (order_id,))
     return cur.rowcount
 
 
@@ -507,19 +510,10 @@ def idle_stall(conn: sqlite3.Connection, task_id: str, *, now: float, after_s: f
         return None
     order = conn.execute("SELECT * FROM orders WHERE order_id = ?",
                          (task["order_id"],)).fetchone()
-    if order is None or order["state"] == "paused" or qs.get(
-            conn, machines.HOLD_KEY.format(order_id=order["order_id"])) is not None:
-        return None  # paused, or held in place: nobody is expected to work
-    if conn.execute("SELECT 1 FROM messages WHERE order_id = ? AND to_session_id = ? AND"
-                    " delivered_at IS NULL LIMIT 1", (order["order_id"], sid)).fetchone():
-        return None  # mail on its way to the worker (a resume's `RESUMED`, the lead's change)
     # idle since the latest of: its turn's end, the reopen's resume, the order's last resume
-    # from a pause; only unpaused time counts
-    marks = [float(w["last_turn_at"]), float(rec.get("resumed_at") or 0.0),
-             orderwait.last_unpaused(conn, order["order_id"], now) or 0.0]
-    idle_since = max(marks)
-    idle_s = orderwait.unpaused(conn, order["order_id"], idle_since, now)
-    if idle_s < after_s:
+    idle_s = _idle_s(conn, order, sid, [float(w["last_turn_at"]),
+                                        float(rec.get("resumed_at") or 0.0)], now)
+    if idle_s is None or idle_s < after_s:
         return None
     if _tip(order["cluster_id"], task_id, home) != rec["head"]:
         return None  # commits on the reopen branch (or no worktree to tell): not idle
@@ -541,6 +535,109 @@ def idle_stall(conn: sqlite3.Connection, task_id: str, *, now: float, after_s: f
                                 task_id=task_id, reopens=rec.get("n"),
                                 branch=rec.get("branch"), from_pr=rec.get("from_pr"))
     return {"reopen_idle": sid, "minutes": minutes}
+
+
+def _idle_s(conn: sqlite3.Connection, order: sqlite3.Row | None, sid: str,
+            marks: list[float], now: float) -> float | None:
+    """Unpaused seconds session `sid` has sat idle since the latest of `marks` and the order's
+    last resume from a pause; None when nobody is expected to work (the order paused or held
+    in place) or mail is on its way to the session (a resume's `RESUMED`, the lead's word).
+    The one idle clock of `idle_stall` and `task_idle_stall`"""
+    if order is None or order["state"] == "paused" or qs.get(
+            conn, machines.HOLD_KEY.format(order_id=order["order_id"])) is not None:
+        return None
+    if conn.execute("SELECT 1 FROM messages WHERE order_id = ? AND to_session_id = ? AND"
+                    " delivered_at IS NULL LIMIT 1", (order["order_id"], sid)).fetchone():
+        return None
+    since = max([*marks, orderwait.last_unpaused(conn, order["order_id"], now) or 0.0])
+    return orderwait.unpaused(conn, order["order_id"], since, now)
+
+
+#: The reason on the `stalled` event of a running task whose worker went idle with nothing
+#: delivered, asked or waiting
+WORKER_IDLE_REASON = "worker_idle"
+
+
+def idle_key(task_id: str) -> str:
+    return qs.key(task_id, "idle")
+
+
+def _waits_on_answer(conn: sqlite3.Connection, sid: str) -> bool:
+    """The session asked a question that is open, claimed, or answered but not delivered"""
+    return conn.execute(
+        "SELECT 1 FROM questions WHERE asker_session_id = ? AND (state IN ('open', 'claimed')"
+        " OR (state = 'answered' AND answer_delivered_at IS NULL)) LIMIT 1",
+        (sid,)).fetchone() is not None
+
+
+def running_tasks(conn: sqlite3.Connection, states: tuple[str, ...]) -> list[str]:
+    """Task ids `running` in orders in `states`, with no reopen under way (`idle_stall` covers
+    those)"""
+    marks = ",".join("?" * len(states))
+    rows = conn.execute(
+        f"SELECT t.task_id FROM tasks t JOIN orders o ON o.order_id = t.order_id WHERE"
+        f" o.state IN ({marks}) AND t.state = 'running' ORDER BY t.created_at, t.rowid",
+        states).fetchall()
+    return [r["task_id"] for r in rows if not live(conn, r["task_id"])]
+
+
+def _task_session(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    """The task's live worker or integrator session, newest first"""
+    return conn.execute(
+        "SELECT * FROM sessions WHERE task_id = ? AND role IN ('worker', 'integrator') AND"
+        " state IN ('spawning', 'working', 'idle', 'parked') ORDER BY created_at DESC,"
+        " rowid DESC LIMIT 1", (task_id,)).fetchone()
+
+
+def task_idle_stall(conn: sqlite3.Connection, task_id: str, *, now: float,
+                    after_s: float = IDLE_S) -> dict[str, Any] | None:
+    """A `running` task (no reopen under way) whose worker or integrator ended its turn
+    (`idle`) at least `after_s` of unpaused time ago, counted from the latest of that turn's
+    end and the order's last resume, with nothing delivered (the task would have left
+    `running`), no question waiting on an answer and no mail on its way: told to the lead
+    once per idle turn (send it what to do, or cancel a task that turned out to need no
+    change) with one `stalled` event (`reason: worker_idle`). Never while the order is paused
+    or held in place. Recorded in `meta` (`queue/<task_id>/idle`: the session and the turn
+    end it was noticed on); a new turn ends the stall. Nothing moves. None when there is
+    nothing to tell"""
+    s = _task_session(conn, task_id)
+    if s is None or s["state"] != "idle" or s["last_turn_at"] is None:
+        return None  # working, parked on a question, or never ended a turn
+    sid, turn = str(s["session_id"]), float(s["last_turn_at"])
+    seen = qs.get(conn, idle_key(task_id))
+    if seen and seen.get("session_id") == sid and seen.get("turn") == turn:
+        return None  # this idle turn was told already
+    task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    if task is None or task["state"] != "running" or live(conn, task_id):
+        return None
+    if _waits_on_answer(conn, sid):
+        return None
+    order = conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                         (task["order_id"],)).fetchone()
+    if order is None or order["state"] not in ("running", "finishing"):
+        return None
+    idle_s = _idle_s(conn, order, sid, [turn], now)
+    if idle_s is None or idle_s < after_s:
+        return None
+    minutes = int(idle_s // 60)
+    role = s["role"]
+    with db.write(conn):
+        cur = conn.execute("SELECT state, last_turn_at FROM sessions WHERE session_id = ?",
+                           (sid,)).fetchone()
+        if cur is None or cur["state"] != "idle" or cur["last_turn_at"] != s["last_turn_at"]:
+            return None
+        qs.put(conn, idle_key(task_id), {"session_id": sid, "turn": turn, "noticed_at": now,
+                                          "minutes": minutes, "role": role})
+        qs.tell(conn, order["order_id"],
+                f"Task {task_id} is stalled: its {role} {sid} ended its turn {minutes} min ago "
+                f"with the task still running: no PR delivered, no question, no mail waiting. "
+                f"Ask it what it found (`cluster task send {task_id} '<what to do; report with "
+                f"cluster send lead>'`), or, if the task turned out to need no change, cancel "
+                f"it (`cluster task cancel {task_id}`).", now)
+        events.append_for_order(conn, "stalled", order["order_id"], ts=now, session_id=sid,
+                                minutes=minutes, reason=WORKER_IDLE_REASON, role=role,
+                                task_id=task_id)
+    return {"worker_idle": sid, "minutes": minutes}
 
 
 def _tip(cluster_id: str, task_id: str, home: Path | None) -> str | None:
@@ -575,7 +672,9 @@ def idle_stalls(conn: sqlite3.Connection, *, project: str | None = None,
                 ) -> list[dict[str, Any]]:
     """Reopens noticed idle (`idle_stall`) and still `resumed`, for the inbox's `stalled`:
     `{session_id, order_id, project, role, task_id, stalled_at, reason, reopens, branch,
-    from_pr}`. Opens no transaction"""
+    from_pr}`; then running tasks whose worker was noticed idle (`task_idle_stall`) and has
+    taken no turn since: `{session_id, order_id, project, role, task_id, stalled_at, reason:
+    worker_idle, minutes}`. Opens no transaction"""
     marks = ", ".join("?" for _ in states)
     sql = (f"SELECT t.task_id, t.order_id, o.project FROM tasks t JOIN orders o ON"
            f" o.order_id = t.order_id WHERE o.state IN ({marks}) AND t.state = 'running'"
@@ -599,6 +698,29 @@ def idle_stalls(conn: sqlite3.Connection, *, project: str | None = None,
                     "stalled_at": rec["idle_noticed_at"], "reason": IDLE_REASON,
                     "reopens": rec.get("n"), "branch": rec.get("branch"),
                     "from_pr": rec.get("from_pr")})
+    # running tasks whose worker was noticed idle (`task_idle_stall`) and has not taken a turn
+    sql = (f"SELECT t.task_id, t.order_id, o.project FROM tasks t JOIN orders o ON"
+           f" o.order_id = t.order_id WHERE o.state IN ({marks}) AND t.state = 'running'"
+           f" AND EXISTS (SELECT 1 FROM meta m WHERE m.key = 'queue/' || t.task_id || '/idle')")
+    args = [*states]
+    if project is not None:
+        sql += " AND o.project = ?"
+        args.append(project)
+    if order_id is not None:
+        sql += " AND o.order_id = ?"
+        args.append(order_id)
+    for r in conn.execute(sql + " ORDER BY t.created_at, t.rowid", args).fetchall():
+        seen = qs.get(conn, idle_key(r["task_id"]))
+        if not seen or live(conn, r["task_id"]):
+            continue
+        s = conn.execute("SELECT state, last_turn_at FROM sessions WHERE session_id = ?",
+                         (seen.get("session_id"),)).fetchone()
+        if s is None or s["state"] != "idle" or s["last_turn_at"] != seen.get("turn"):
+            continue  # it took a turn since the notice: no longer idle
+        out.append({"session_id": seen.get("session_id"), "order_id": r["order_id"],
+                    "project": r["project"], "role": seen.get("role") or "worker",
+                    "task_id": r["task_id"], "stalled_at": seen.get("noticed_at"),
+                    "reason": WORKER_IDLE_REASON, "minutes": seen.get("minutes")})
     return out
 
 

@@ -28,7 +28,10 @@ Stages, in tick order (what each calls outside the store in brackets):
   integration head, the request mailed with what moved, the same session resumed (`git`,
   `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`). A
   resumed reopen whose worker sits idle `reopen_idle_s` with no new commit: the lead is told
-  once, and one `stalled` event (`reason: reopen_idle`) (`git rev-parse`).
+  once, and one `stalled` event (`reason: reopen_idle`) (`git rev-parse`). A running task
+  whose worker sits idle `worker_idle_s` with nothing delivered, no question waiting and no
+  mail on its way: the lead is told once per idle turn, one `stalled` (`reason:
+  worker_idle`).
 - `mail`: an idle session's mail by resume; an idle lead's unread items (`claude --resume`).
   A resting worker (its PR merged) is not woken by mail: only a reopen wakes it.
 - `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`), resting ones not.
@@ -199,6 +202,9 @@ class Config:
     stall_surface_s: float = 1800.0
     #: A resumed reopen whose worker sits idle this long with no new commit: the lead is told
     reopen_idle_s: float = reopen.IDLE_S
+    #: A running task's worker idle this long with nothing delivered, asked or mailed: the
+    #: lead is told once per idle turn (`reopen.task_idle_stall`)
+    worker_idle_s: float = reopen.IDLE_S
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
     #: Transient setup failures (git) before a `starting` order fails
@@ -856,6 +862,12 @@ class Supervisor:
                 r = {"error": exc.code}
             if r:
                 out[tid] = r
+        for tid in reopen.running_tasks(conn, ACTIVE):
+            # a running task's worker idle with nothing delivered, asked or mailed: the lead
+            # is told once per idle turn, and the client sees a `stalled`
+            idle = reopen.task_idle_stall(conn, tid, now=now, after_s=self.config.worker_idle_s)
+            if idle:
+                out[tid] = idle
         return out
 
     def stage_mail(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:

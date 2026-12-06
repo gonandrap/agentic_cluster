@@ -269,11 +269,17 @@ class Client:
                                                "minutes": e.get("minutes"),
                                                **({"reason": e["reason"], "task_id":
                                                    e.get("task_id")}
-                                                  if e.get("reason") == "reopen_idle" else {})}
+                                                  if e.get("reason") in ("reopen_idle",
+                                                                         "worker_idle")
+                                                  else {})}
             if e.get("reason") == "reopen_idle":
                 line = (f"[stalled {oid}] {self._label(data, oid)}: reopen of task"
                         f" {e.get('task_id')}: its worker idle {e.get('minutes')} min with no new"
                         " commits; the lead was told to cancel the reopen or send the change")
+            elif e.get("reason") == "worker_idle":
+                line = (f"[stalled {oid}] {self._label(data, oid)}: task {e.get('task_id')}:"
+                        f" its {e.get('role') or 'worker'} idle {e.get('minutes')} min with"
+                        " nothing delivered or asked; the lead was told")
             else:
                 line = (f"[stalled {oid}] {self._label(data, oid)}: session"
                         f" {e.get('session_id')} silent {e.get('minutes')} min")

@@ -52,7 +52,10 @@ integration branch by fast-forward through its pre-push hook; GitHub then marks 
 The PR to the default branch (`finishing`): every task terminal and the graph's predecessors
 merged; the default branch merged in (`mainsync`); the PR created once (or adopted, its title
 and body updated) from the lead's summary; its CI on the exact head: green -> `ready_for_main`,
-red -> `running` with the lead told, timeout -> waits, the lead told once. In `ready_for_main`
+red -> `running` with the lead told, timeout -> waits, the lead told once. Back in `running`
+(`ci_red`) its required checks are still read every tick: all green on the PR's head, which is
+the integration head, the lead is told once per head to cancel the tasks that need no change
+and complete again; nothing moves by code. In `ready_for_main`
 the queue watches it: the user's merge -> `merged` (and every other open cluster of the project
 syncs), closed -> `cancelled`, the default branch moved -> `finishing` (re-sync, re-verify) at
 most once per `resync_interval` unless the PR now conflicts. The cluster never merges it, never
@@ -293,7 +296,9 @@ def _run(ctx: Ctx) -> None:
     if state in QUEUE_STATES:
         _queue_step(ctx)
     state = ctx.order()["state"]
-    if state == "finishing":
+    if state == "running":
+        _red_watch(ctx)
+    elif state == "finishing":
         _finish_step(ctx)
     elif state == "ready_for_main":
         _ready_step(ctx)
@@ -1342,6 +1347,52 @@ def _finish(ctx: Ctx) -> None:
                 f"PR #{number} to {ctx.default_branch} is green and waits for the user's merge.",
                 ctx.now)
     ctx.did(f"ready_for_main PR #{number}")
+
+
+def _red_watch(ctx: Ctx) -> None:
+    """An order sent back to `running` by its red final PR (`ci_red`): that PR's required
+    checks are still read every tick, as in `finishing`. Once every one is green on the PR's
+    current head, and that head is the integration branch's (nothing merged since that the PR
+    has not caught up with), the lead is told once per head: complete again, cancelling first
+    any task that turned out to need no change (a re-run job went green). Nothing moves by
+    code: `running -> finishing` is the lead's `complete`, which re-verifies"""
+    order = ctx.order()
+    if order["reason"] != "ci_red" or order["main_pr"] is None:
+        return
+    number = int(order["main_pr"])
+    required = json.loads(order["ci_checks"] or "[]")
+    if not required:
+        return
+    view = ghcmd.view(ctx.repo, number)
+    head = view.get("headRefOid")
+    if view.get("state") != "OPEN" or not head or head != qs.rev(ctx, qs.cluster_ref(ctx)):
+        return
+    told = qs.key(ctx.order_id, f"told/ci_green/{number}")
+    if qs.get(ctx.conn, told) == head:
+        return
+    rollup = view.get("statusCheckRollup")
+    states = ghcmd.check_states(rollup)
+    skipped = {n for n in _skipped_on(ctx.conn, ctx.order_id, number, head) if n not in states}
+    names = [n for n in required if n not in skipped] or list(required)
+    if ghcmd.required_checks(rollup, names)[0] != "green":
+        return
+    open_tasks = [r["task_id"] for r in ctx.conn.execute(
+        "SELECT task_id FROM tasks WHERE order_id = ? AND state NOT IN (?, ?, ?)"
+        " ORDER BY created_at, rowid", (ctx.order_id, *qs.TERMINAL_TASK))]
+    if open_tasks:
+        todo = (f"Tasks still open: {', '.join(open_tasks)}. Cancel each one that needs no "
+                "change (`cluster task cancel <task_id>`: a re-run job that went green "
+                "needs none) and let the others deliver, then run `cluster complete` again.")
+    else:
+        todo = "Every task is done: run `cluster complete` again."
+    body = (f"PR #{number} to {ctx.default_branch} is green now on {qs.short(head)}: every "
+            f"required check passed. {todo}")
+    with db.write(ctx.conn):
+        if qs.get(ctx.conn, told) == head:
+            return
+        qs.put(ctx.conn, told, head)
+        qs.tell(ctx.conn, ctx.order_id, body, ctx.now)
+    ctx.did(f"PR #{number} to {ctx.default_branch}: green again on {qs.short(head)}, lead told")
 
 
 def _main_pr_settled(ctx: Ctx, view: dict[str, Any] | None = None) -> bool:
