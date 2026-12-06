@@ -769,7 +769,10 @@ cluster branch (project CI runs on `pull_request`), else `running` with the lead
 `ready_for_main`. The move back to `running` with reason `ci_red` writes the red watch (meta
 `queue/<order_id>/ci_red_watch`: `pr, since, polled_at, told`), which a pause and its resume
 keep (they replace the reason, not the watch); `move_order` deletes it when the order leaves
-`running`/`paused` for anything else or ends, and cleanup deletes it with the hold. While it is
+`running`/`paused` for anything else, enters them from anything else (a feedback round starts
+with none) or ends, and cleanup deletes it with the hold. The queue writes the watch only
+inside a write that re-reads the order still `running` or `paused` and, for an update, the key
+still there, so a `complete` landing between its read and its write is never undone. While it is
 there and the order is `running`, the PR's required checks are read at most once per
 `red_watch_s` (supervisor `Config`, default 60 s), and not at all once `told` equals the cluster
 branch's head: once all are green on the PR's head, and that head is the cluster branch's, the

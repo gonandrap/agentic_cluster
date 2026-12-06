@@ -1359,6 +1359,25 @@ def red_watch_key(order_id: str) -> str:
     return machines.RED_WATCH_KEY.format(order_id=order_id)
 
 
+def _store_watch(ctx: Ctx, k: str, watch: dict[str, Any], *, create: bool) -> bool:
+    """Write the red watch in one write that re-reads what it depends on: only while the order
+    is still `running` (with reason `ci_red` when `create`) or `paused`, and, for an update,
+    while the key still exists. The lead's `complete` runs outside the queue lease and deletes
+    the key with its move; a write landing after it must not bring the key back"""
+    with db.write(ctx.conn):
+        row = ctx.conn.execute("SELECT state, reason FROM orders WHERE order_id = ?",
+                               (ctx.order_id,)).fetchone()
+        if row is None or row["state"] not in ("running", "paused"):
+            return False
+        exists = ctx.conn.execute("SELECT 1 FROM meta WHERE key = ?", (k,)).fetchone()
+        if create and (exists or row["reason"] != "ci_red"):
+            return False
+        if not create and not exists:
+            return False
+        qs.put(ctx.conn, k, watch)
+    return True
+
+
 def _red_watch(ctx: Ctx) -> None:
     """An order sent back to `running` by its red final PR: the watch record
     (`machines.RED_WATCH_KEY`, set with that move, kept through pauses and resumes whatever
@@ -1376,7 +1395,8 @@ def _red_watch(ctx: Ctx) -> None:
     watch = qs.get(conn, k)
     if watch is None and order["reason"] == "ci_red" and order["main_pr"] is not None:
         watch = {"pr": int(order["main_pr"]), "since": ctx.now}
-        qs.store(conn, k, watch)
+        if not _store_watch(ctx, k, watch, create=True):
+            return
     if not watch or order["main_pr"] is None:
         return
     number = int(order["main_pr"])
@@ -1390,7 +1410,8 @@ def _red_watch(ctx: Ctx) -> None:
     if polled is not None and ctx.now < float(polled) + ctx.red_watch_s:
         return
     watch = {**watch, "polled_at": ctx.now}
-    qs.store(conn, k, watch)
+    if not _store_watch(ctx, k, watch, create=False):
+        return  # completed or ended since it was read: the watch is gone, stays gone
     view = ghcmd.view(ctx.repo, number)
     head = view.get("headRefOid")
     if view.get("state") != "OPEN" or not head or head != local:

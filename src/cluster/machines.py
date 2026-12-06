@@ -178,9 +178,11 @@ def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
     row = _cas(conn, CLUSTER, order_id, frm, to, guards, {"reason": reason, **(sets or {})}, ts)
     if to in CLUSTER.terminal:  # an ended order holds nothing: its pause hold goes with it
         conn.execute("DELETE FROM meta WHERE key = ?", (HOLD_KEY.format(order_id=order_id),))
-    if (frm in ("running", "paused") and to not in ("running", "paused")) or (
+    if (frm in ("running", "paused")) != (to in ("running", "paused")) or (
             to in CLUSTER.terminal):
-        # completed (`finishing`), cancelled, failed: the red PR watch ends with `running`
+        # completed (`finishing`), cancelled, failed: the red PR watch ends with `running`;
+        # and none survives into a new `running` round (`ready_for_main -> running` on
+        # feedback): only the ci_red move writes one, after this
         conn.execute("DELETE FROM meta WHERE key = ?",
                      (RED_WATCH_KEY.format(order_id=order_id),))
     if frm == "finishing":  # a wait on other orders ends with the state it was held in

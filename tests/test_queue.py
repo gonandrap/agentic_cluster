@@ -939,6 +939,52 @@ def test_the_red_watch_ends_with_complete_and_with_cancel(w):
     assert _watch(w) is None
 
 
+def _complete_now(w):
+    with db.write(w.conn):  # the lead's `complete`, from its own process, outside the lease
+        machines.move_order(w.conn, OID, "running", "finishing", reason="complete")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_complete_between_the_watch_read_and_its_write_is_not_undone(w, monkeypatch, legacy):
+    """`_red_watch` read the order (running) and the watch; the lead's `complete` lands before
+    its write (`polled_at`, or the record a pre-upgrade ci_red order gets): no key comes back"""
+    main, _head = _red_final_pr(w)
+    if legacy:
+        with db.write(w.conn):  # a pre-upgrade ci_red order: no watch record
+            qs.put(w.conn, queue.red_watch_key(OID), None)
+    real, fired = queue._store_watch, []
+
+    def store(ctx, k, watch, *, create):  # the reads are done; the write is next
+        fired.append(create)
+        _complete_now(w)
+        return real(ctx, k, watch, create=create)
+
+    monkeypatch.setattr(queue, "_store_watch", store)
+    views = _final_views(w, main)
+    w.tick(advance=61)
+    monkeypatch.setattr(queue, "_store_watch", real)
+    assert fired == [legacy]
+    assert w.order()["state"] == "finishing"
+    assert _watch(w) is None  # not recreated on the finishing order
+    assert _final_views(w, main) == views  # and GitHub was not asked for the dead watch
+
+
+def test_a_feedback_round_never_inherits_a_red_watch(w):
+    """A watch left behind (any way) is gone when `ready_for_main` goes back to `running`, so
+    the new round's lead is not told to complete again by a stale record"""
+    _finished_cluster(w)
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+    main = w.order()["main_pr"]
+    with db.write(w.conn):
+        qs.put(w.conn, queue.red_watch_key(OID), {"pr": main, "since": w.now})
+        machines.move_order(w.conn, OID, "ready_for_main", "running", reason="feedback")
+    assert _watch(w) is None
+    told = len(w.messages())
+    for _ in range(3):
+        w.tick(advance=61)
+    assert not [m for m in w.messages()[told:] if "is green now" in m]
+
+
 def test_a_merge_ends_the_red_watch(w):
     _red_final_pr(w)
     with db.write(w.conn):
