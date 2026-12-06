@@ -25,7 +25,7 @@ from queue_fix import (
     world,
 )
 
-from cluster import db, graph, mainsync, questions, queue
+from cluster import db, graph, machines, mainsync, questions, queue
 
 W = f"work/{CID}"
 
@@ -844,6 +844,153 @@ def test_red_ci_on_the_final_pr_goes_back_to_the_lead(w):
     w.tick()
     assert w.order()["state"] == "running" and w.order()["reason"] == "ci_red"
     assert "not green" in w.messages()[-1]
+
+
+def test_a_red_final_pr_gone_green_while_running_wakes_the_lead_once(w):
+    """A repair task's worker re-ran the failed job and it went green, with no change: the
+    lead is told (once per head) to cancel what needs no change and complete; nothing moves"""
+    _finished_cluster(w)
+    w.tick()
+    main = w.order()["main_pr"]
+    head = w.pr(main)["headRefOid"]
+    w.gh.set_checks(head, {"ci": "FAILURE"})
+    w.tick()
+    w.add_task("t-00000009")  # the lead's repair task, its worker running
+    told = len(w.messages())
+    w.tick(advance=61)
+    assert len(w.messages()) == told  # still red: nothing to say
+    w.gh.set_checks(head, {"ci": "PENDING"})
+    w.tick(advance=61)
+    assert len(w.messages()) == told
+    w.gh.set_checks(head, {"ci": "SUCCESS"})
+    w.tick(advance=61)
+    msgs = w.messages()
+    assert len(msgs) == told + 1
+    assert f"PR #{main} to {DEFAULT} is green now" in msgs[-1]
+    assert "t-00000009" in msgs[-1] and "cluster task cancel" in msgs[-1]
+    assert "cluster complete" in msgs[-1]
+    views = _final_views(w, main)
+    for _ in range(3):
+        w.tick(advance=61)
+    assert len(w.messages()) == told + 1
+    assert _final_views(w, main) == views  # told on this head: GitHub is not asked again
+    assert w.order()["state"] == "running" and w.order()["reason"] == "ci_red"
+    assert w.task("t-00000009")["state"] == "running"
+
+
+def _final_views(w, number):
+    return len([c for c in w.gh.calls() if c["argv"][:3] == ["pr", "view", str(number)]])
+
+
+def _red_final_pr(w):
+    _finished_cluster(w)
+    w.tick()
+    main = w.order()["main_pr"]
+    head = w.pr(main)["headRefOid"]
+    w.gh.set_checks(head, {"ci": "FAILURE"})
+    w.tick()
+    assert w.order()["state"] == "running" and w.order()["reason"] == "ci_red"
+    assert w.conn.execute("SELECT 1 FROM meta WHERE key = ?",
+                          (queue.red_watch_key(OID),)).fetchone()
+    return main, head
+
+
+def _watch(w):
+    return qs.get(w.conn, queue.red_watch_key(OID))
+
+
+@pytest.mark.parametrize("reason", ["client_pause", "usage_limit", "guard_unavailable"])
+def test_the_red_watch_survives_a_pause_and_its_resume(w, reason):
+    from cluster import commands_apply as capply
+
+    main, head = _red_final_pr(w)
+    with db.write(w.conn):
+        capply.pause_order(w.conn, w.order(), reason, w.now)
+    assert w.order()["state"] == "paused"
+    with db.write(w.conn):
+        capply.resume_order(w.conn, w.order(), "client_resume", w.now)
+    assert w.order()["state"] == "running" and w.order()["reason"] != "ci_red"
+    told = len(w.messages())
+    w.gh.set_checks(head, {"ci": "SUCCESS"})
+    for _ in range(3):
+        w.tick(advance=61)
+    assert len(w.messages()) == told + 1
+    assert f"PR #{main} to {DEFAULT} is green now" in w.messages()[-1]
+
+
+def test_a_red_final_pr_is_read_once_per_interval_not_per_tick(w):
+    main, _head = _red_final_pr(w)
+    w.tick()
+    before = _final_views(w, main)
+    for _ in range(30):  # 30 ticks of 1 s
+        w.tick()
+    assert _final_views(w, main) - before <= 1
+
+
+def test_the_red_watch_ends_with_complete_and_with_cancel(w):
+    _red_final_pr(w)
+    with db.write(w.conn):  # the lead's `complete` again
+        machines.move_order(w.conn, OID, "running", "finishing", reason="complete")
+    assert _watch(w) is None
+    with db.write(w.conn):  # back to red, then cancelled
+        machines.move_order(w.conn, OID, "finishing", "running", reason="ci_red")
+        qs.put(w.conn, queue.red_watch_key(OID), {"pr": w.order()["main_pr"], "since": w.now})
+        machines.move_order(w.conn, OID, "running", "cancelled", reason="cancelled")
+    assert _watch(w) is None
+
+
+def _complete_now(w):
+    with db.write(w.conn):  # the lead's `complete`, from its own process, outside the lease
+        machines.move_order(w.conn, OID, "running", "finishing", reason="complete")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_complete_between_the_watch_read_and_its_write_is_not_undone(w, monkeypatch, legacy):
+    """`_red_watch` read the order (running) and the watch; the lead's `complete` lands before
+    its write (`polled_at`, or the record a pre-upgrade ci_red order gets): no key comes back"""
+    main, _head = _red_final_pr(w)
+    if legacy:
+        with db.write(w.conn):  # a pre-upgrade ci_red order: no watch record
+            qs.put(w.conn, queue.red_watch_key(OID), None)
+    real, fired = queue._store_watch, []
+
+    def store(ctx, k, watch, *, create):  # the reads are done; the write is next
+        fired.append(create)
+        _complete_now(w)
+        return real(ctx, k, watch, create=create)
+
+    monkeypatch.setattr(queue, "_store_watch", store)
+    views = _final_views(w, main)
+    w.tick(advance=61)
+    monkeypatch.setattr(queue, "_store_watch", real)
+    assert fired == [legacy]
+    assert w.order()["state"] == "finishing"
+    assert _watch(w) is None  # not recreated on the finishing order
+    assert _final_views(w, main) == views  # and GitHub was not asked for the dead watch
+
+
+def test_a_feedback_round_never_inherits_a_red_watch(w):
+    """A watch left behind (any way) is gone when `ready_for_main` goes back to `running`, so
+    the new round's lead is not told to complete again by a stale record"""
+    _finished_cluster(w)
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+    main = w.order()["main_pr"]
+    with db.write(w.conn):
+        qs.put(w.conn, queue.red_watch_key(OID), {"pr": main, "since": w.now})
+        machines.move_order(w.conn, OID, "ready_for_main", "running", reason="feedback")
+    assert _watch(w) is None
+    told = len(w.messages())
+    for _ in range(3):
+        w.tick(advance=61)
+    assert not [m for m in w.messages()[told:] if "is green now" in m]
+
+
+def test_a_merge_ends_the_red_watch(w):
+    _red_final_pr(w)
+    with db.write(w.conn):
+        machines.move_order(w.conn, OID, "running", "finishing", reason="complete")
+        machines.move_order(w.conn, OID, "finishing", "merged", reason="user_merged")
+    assert _watch(w) is None
 
 
 @pytest.mark.parametrize("point", ["final.create", "final.created", "main_sync.push",

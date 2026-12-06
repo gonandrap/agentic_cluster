@@ -89,6 +89,11 @@ def test_role_definitions_name_their_verbs():
     for role in ("worker", "integrator"):
         assert "cluster ask" in agents[role].prompt
         assert "cluster delivered --pr" in agents[role].prompt
+    # a task that needs no change is reported, not left idle; a lead asking for a check
+    # says how to report it
+    assert "Nothing to change after all: `cluster send lead" in agents["worker"].prompt
+    assert "asking for a check, say how to report (`cluster send lead`)" in agents[
+        "lead"].prompt
     assert "cluster review <n> --pass" in agents["reviewer"].prompt
     assert "cluster review <n> --fail" in agents["reviewer"].prompt
 

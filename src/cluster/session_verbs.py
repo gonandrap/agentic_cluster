@@ -287,6 +287,23 @@ def _client(conn: sqlite3.Connection, verb: str, ns: argparse.Namespace,
                                                now), "command_id": ns.command_id}, now=now)
 
 
+def _discard(verb: str, argv: list[str]) -> None:
+    """A call refused before it authenticates leaves no record behind (`identity.discard`);
+    without a store there is none, and none is created"""
+    from . import home
+
+    try:
+        if not home.db_path().is_file():
+            return
+        conn = db.connect()
+    except Exception:  # noqa: BLE001 - best effort: the refusal stands either way
+        return
+    try:
+        identity.discard(conn, verb, argv)
+    finally:
+        conn.close()
+
+
 def execute(verb: str, argv: list[str], env: Mapping[str, str],
             emit: waitverb.Emit | None = None) -> dict[str, Any]:
     """Authenticate, check the role, apply; returns the verb's one object (raises VerbError).
@@ -294,7 +311,11 @@ def execute(verb: str, argv: list[str], env: Mapping[str, str],
     try:
         ns = _parser(verb).parse_args(argv)
     except ArgsError as exc:
+        _discard(verb, argv)
         raise VerbError("bad_args", detail=str(exc)) from None
+    except SystemExit:  # `--help`: printed, nothing to run; its record goes too
+        _discard(verb, argv)
+        raise
     conn = db.connect()
     try:
         now = db.now()

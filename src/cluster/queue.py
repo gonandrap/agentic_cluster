@@ -52,7 +52,10 @@ integration branch by fast-forward through its pre-push hook; GitHub then marks 
 The PR to the default branch (`finishing`): every task terminal and the graph's predecessors
 merged; the default branch merged in (`mainsync`); the PR created once (or adopted, its title
 and body updated) from the lead's summary; its CI on the exact head: green -> `ready_for_main`,
-red -> `running` with the lead told, timeout -> waits, the lead told once. In `ready_for_main`
+red -> `running` with the lead told, timeout -> waits, the lead told once. Back in `running`
+(`ci_red`) its required checks are still read every tick: all green on the PR's head, which is
+the integration head, the lead is told once per head to cancel the tasks that need no change
+and complete again; nothing moves by code. In `ready_for_main`
 the queue watches it: the user's merge -> `merged` (and every other open cluster of the project
 syncs), closed -> `cancelled`, the default branch moved -> `finishing` (re-sync, re-verify) at
 most once per `resync_interval` unless the PR now conflicts. The cluster never merges it, never
@@ -88,6 +91,8 @@ QUEUE_STATES = ("running", "finishing")
 UPDATE_GRACE_S = 120.0
 HEAD_MOVED = "Head branch was modified"
 RESYNC_INTERVAL_S = 600.0
+#: Seconds between two reads of a red final PR's checks while its order is back in `running`
+RED_WATCH_S = 60.0
 #: How often a PR paused on `ci_timeout` is re-read for new CI activity
 PAUSE_RECHECK_S = 60.0
 #: GitHub's limits on a pull request's title and body, in characters
@@ -234,10 +239,11 @@ def _ci_skip_marker(ctx: Ctx, sha: str) -> str | None:
 
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
          home: Any = None, now: float | None = None, owner: str | None = None,
-         live_clock: bool | None = None) -> TickResult:
+         live_clock: bool | None = None, red_watch_s: float = RED_WATCH_S) -> TickResult:
     """One step of the order's queue, sync and PR to the default branch. `live_clock`: `now`
     is the wall clock's (default: when no `now` is given), so a merge is stamped when it
-    lands; False keeps a caller's fixed time"""
+    lands; False keeps a caller's fixed time. `red_watch_s`: the least time between two reads
+    of a red final PR's checks while the order is back in `running` (`_red_watch`)"""
     live = now is None if live_clock is None else live_clock
     ts = db.now() if now is None else now
     owner = owner or uuid.uuid4().hex
@@ -261,7 +267,8 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
                   branch=layout.cluster_branch(order["cluster_id"], order["default_branch"]),
                   clone=clone, sessions=sessions, home=home, now=ts, owner=owner,
                   result=result, live_clock=live,
-                  resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval))
+                  resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval),
+                  red_watch_s=red_watch_s)
         try:
             _run(ctx)
             qs.clear_error(ctx)
@@ -293,7 +300,9 @@ def _run(ctx: Ctx) -> None:
     if state in QUEUE_STATES:
         _queue_step(ctx)
     state = ctx.order()["state"]
-    if state == "finishing":
+    if state == "running":
+        _red_watch(ctx)
+    elif state == "finishing":
         _finish_step(ctx)
     elif state == "ready_for_main":
         _ready_step(ctx)
@@ -1325,6 +1334,8 @@ def _finish(ctx: Ctx) -> None:
         with db.write(conn):
             machines.move_order(conn, ctx.order_id, "finishing", "running", reason="ci_red",
                                 now=ctx.now)
+            # watched until green (`_red_watch`), through any pause and resume
+            qs.put(conn, red_watch_key(ctx.order_id), {"pr": number, "since": ctx.now})
             conn.execute("UPDATE prs SET verified_sha = NULL, ci_state = NULL, test_state = NULL,"
                          " ci_deadline = NULL WHERE order_id = ? AND number = ?",
                          (ctx.order_id, number))
@@ -1342,6 +1353,93 @@ def _finish(ctx: Ctx) -> None:
                 f"PR #{number} to {ctx.default_branch} is green and waits for the user's merge.",
                 ctx.now)
     ctx.did(f"ready_for_main PR #{number}")
+
+
+def red_watch_key(order_id: str) -> str:
+    return machines.RED_WATCH_KEY.format(order_id=order_id)
+
+
+def _store_watch(ctx: Ctx, k: str, watch: dict[str, Any], *, create: bool) -> bool:
+    """Write the red watch in one write that re-reads what it depends on: only while the order
+    is still `running` (with reason `ci_red` when `create`) or `paused`, and, for an update,
+    while the key still exists. The lead's `complete` runs outside the queue lease and deletes
+    the key with its move; a write landing after it must not bring the key back"""
+    with db.write(ctx.conn):
+        row = ctx.conn.execute("SELECT state, reason FROM orders WHERE order_id = ?",
+                               (ctx.order_id,)).fetchone()
+        if row is None or row["state"] not in ("running", "paused"):
+            return False
+        exists = ctx.conn.execute("SELECT 1 FROM meta WHERE key = ?", (k,)).fetchone()
+        if create and (exists or row["reason"] != "ci_red"):
+            return False
+        if not create and not exists:
+            return False
+        qs.put(ctx.conn, k, watch)
+    return True
+
+
+def _red_watch(ctx: Ctx) -> None:
+    """An order sent back to `running` by its red final PR: the watch record
+    (`machines.RED_WATCH_KEY`, set with that move, kept through pauses and resumes whatever
+    their reason, gone once the order leaves `running` otherwise) keeps that PR's required
+    checks read, at most once per `red_watch_s` (one `gh pr view`), and not at all while the
+    integration branch's local head is the one already told green. Once every check is green
+    on the PR's head, and that head is the integration branch's (nothing merged since that the
+    PR has not caught up with), the lead is told once per head: complete again, cancelling
+    first any task that turned out to need no change (a re-run job went green). Nothing moves
+    by code: `running -> finishing` is the lead's `complete`, which re-verifies. An order
+    already `running` with reason `ci_red` and no record (from before the record existed)
+    gets one"""
+    conn, k = ctx.conn, red_watch_key(ctx.order_id)
+    order = ctx.order()
+    watch = qs.get(conn, k)
+    if watch is None and order["reason"] == "ci_red" and order["main_pr"] is not None:
+        watch = {"pr": int(order["main_pr"]), "since": ctx.now}
+        if not _store_watch(ctx, k, watch, create=True):
+            return
+    if not watch or order["main_pr"] is None:
+        return
+    number = int(order["main_pr"])
+    required = json.loads(order["ci_checks"] or "[]")
+    if not required:
+        return
+    local = qs.rev(ctx, qs.cluster_ref(ctx))
+    if not local or watch.get("told") == local:
+        return  # told green on this very head: nothing new to ask GitHub
+    polled = watch.get("polled_at")
+    if polled is not None and ctx.now < float(polled) + ctx.red_watch_s:
+        return
+    watch = {**watch, "polled_at": ctx.now}
+    if not _store_watch(ctx, k, watch, create=False):
+        return  # completed or ended since it was read: the watch is gone, stays gone
+    view = ghcmd.view(ctx.repo, number)
+    head = view.get("headRefOid")
+    if view.get("state") != "OPEN" or not head or head != local:
+        return
+    rollup = view.get("statusCheckRollup")
+    states = ghcmd.check_states(rollup)
+    skipped = {n for n in _skipped_on(ctx.conn, ctx.order_id, number, head) if n not in states}
+    names = [n for n in required if n not in skipped] or list(required)
+    if ghcmd.required_checks(rollup, names)[0] != "green":
+        return
+    open_tasks = [r["task_id"] for r in ctx.conn.execute(
+        "SELECT task_id FROM tasks WHERE order_id = ? AND state NOT IN (?, ?, ?)"
+        " ORDER BY created_at, rowid", (ctx.order_id, *qs.TERMINAL_TASK))]
+    if open_tasks:
+        todo = (f"Tasks still open: {', '.join(open_tasks)}. Cancel each one that needs no "
+                "change (`cluster task cancel <task_id>`: a re-run job that went green "
+                "needs none) and let the others deliver, then run `cluster complete` again.")
+    else:
+        todo = "Every task is done: run `cluster complete` again."
+    body = (f"PR #{number} to {ctx.default_branch} is green now on {qs.short(head)}: every "
+            f"required check passed. {todo}")
+    with db.write(conn):
+        cur = qs.get(conn, k)
+        if not cur or cur.get("told") == head:
+            return
+        qs.put(conn, k, {**cur, "told": head})
+        qs.tell(conn, ctx.order_id, body, ctx.now)
+    ctx.did(f"PR #{number} to {ctx.default_branch}: green again on {qs.short(head)}, lead told")
 
 
 def _main_pr_settled(ctx: Ctx, view: dict[str, Any] | None = None) -> bool:

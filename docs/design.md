@@ -91,7 +91,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. |
 | `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
-| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` (3.11), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
+| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
 ### 2.2 Session verbs
 
@@ -154,7 +154,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `learning` | `session_id, text` |
-| `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr` |
+| `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`, `worker_idle`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr`; `worker_idle` (3.11, once per idle turn of a running task's worker) |
 | `order_wait` | `phase` (`started`, `ended`), `since, edges, on` (the holding edge ids and the orders they point at); `until, waited_s, paused_s, reason` on `ended` (`until`: when the last holding edge stopped holding, its drop or its target's merge, so a merge during a pause ends the wait then; `waited_s` unpaused time only) (`ready for main`, `left finishing for <state>`): an order held at `finishing` by other orders (2.5, 3.9), recorded by the merge queue once per wait |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
 
@@ -645,12 +645,26 @@ exits 2 on any exception (fail closed). Refused, with `guard_refused` recorded b
 
 **Verb records.** For an allowed `cluster` command PreToolUse then writes `verb_calls`
 (`tool_use_id`, Claude `session_id`, `CLUSTER_SESSION` from the hook's own environment, command);
-if the write fails it exits 2. The verb finds the one unconsumed record from the last 30 s whose
-shell-split command equals its argv, consumes it by compare-and-set, and takes identity and role
-from it (the `sessions` row it names, whose recorded Claude session id must match); none or
-several (two sessions ran the identical command): refused. The process's `CLUSTER_SESSION` never
+if the write fails it exits 2. The verb takes the unconsumed records from the last 30 s whose
+shell-split command equals its argv, grouped by session (one session's several records are one
+caller: its own retries; the oldest serves). It binds the call to a session by the directory it
+runs in: the live sessions whose `sessions.cwd` (a lead's or reviewer's clone, a worker's or
+integrator's worktree) holds the verb's working directory most closely own it, and only their
+records count; outside every session's directory none is excluded. One session left: its record
+is consumed by compare-and-set, and identity and role come from the `sessions` row it names,
+whose recorded Claude session id must match. None: refused (`no_verb_record`), nobody else's
+record touched. Several (two sessions ran the identical command in the same directory):
+refused (`ambiguous_verb_record`), and all of those records are consumed so the collision does
+not outlive the call. A call refused before it authenticates (bad arguments, `--help`) consumes
+the record it would have taken. So sessions in different clones or worktrees running the same
+command at the same instant never collide, and a process in one session's directory never takes
+another session's record. The process's `CLUSTER_SESSION` never
 picks a record (under `--bg` a session's process environment is not trustworthy); set and naming
 another session than the record's, the call is refused (`forged_session`). A script's verb call has no record.
+Two cases are as before this binding: sessions that share a directory (the lead and its
+reviewers in the clone; an integrator in its task worker's worktree) are still told apart only
+by the exact command text within the 30 s window, and a call from outside every session's
+directory falls back to the old rule (every matching record of the window counts).
 
 PostToolUse (paths, mail, the transcript's path), Stop (turn end, usage) and StopFailure never block; failures are logged.
 
@@ -752,7 +766,19 @@ push); then back to `in_queue`.
 `main_sync` task. Then `gh pr create --base main --head cluster/<id>` (once; an existing one is
 adopted, its title and body set from the lead's summary), and CI green on its head, which is the
 cluster branch (project CI runs on `pull_request`), else `running` with the lead told; then
-`ready_for_main`. Main is synced at start (recorded only), here, on `sync`, and, for every other
+`ready_for_main`. The move back to `running` with reason `ci_red` writes the red watch (meta
+`queue/<order_id>/ci_red_watch`: `pr, since, polled_at, told`), which a pause and its resume
+keep (they replace the reason, not the watch); `move_order` deletes it when the order leaves
+`running`/`paused` for anything else, enters them from anything else (a feedback round starts
+with none) or ends, and cleanup deletes it with the hold. The queue writes the watch only
+inside a write that re-reads the order still `running` or `paused` and, for an update, the key
+still there, so a `complete` landing between its read and its write is never undone. While it is
+there and the order is `running`, the PR's required checks are read at most once per
+`red_watch_s` (supervisor `Config`, default 60 s), and not at all once `told` equals the cluster
+branch's head: once all are green on the PR's head, and that head is the cluster branch's, the
+lead is told once per head (`told`) to cancel the tasks that turned out to need no change (a
+re-run job that went green) and `cluster complete` again. No state moves by code:
+`running -> finishing` stays the lead's `complete`, which re-verifies. Main is synced at start (recorded only), here, on `sync`, and, for every other
 open cluster, after each `merged` in the project; a `ready_for_main` order whose `main` moved goes
 back to `finishing` to re-sync and re-verify ("re-syncing with `main`"), at most once per re-sync
 interval (`queue.set_resync_interval`, default 10 minutes) unless the PR now conflicts. Its title
@@ -820,6 +846,19 @@ event (`reason: reopen_idle`, `reopens, branch, from_pr`), which the client noti
 list under `stalled` (sorted by `stalled_at`). The record gets `idle_noticed_at`; nothing else
 moves, the worker is not nudged. A commit on the reopen branch after the notice sets
 `idle_cleared_at` at the next tick: no longer listed, never told again.
+
+The same idle clock (`reopen._idle_s`: unpaused time since the latest of the turn's end and the
+order's last resume, nothing while paused, held in place or with mail on its way) covers any
+`running` task with no reopen under way: when the session owning its turn (its newest live
+worker, else its newest live integrator) is `idle` (not `parked`) and no other live session of
+the task is spawning, working or parked,
+has no question open, claimed or answered-but-undelivered, and `worker_idle_s` (supervisor
+`Config`, default 15 minutes) have passed, the `reopen` stage tells the lead once per idle turn
+(ask the worker what it found and how to report, or cancel a task that needs no change) and
+appends one `stalled` event (`reason: worker_idle`, `session_id, role, task_id, minutes`). The
+notice is kept in `meta` (`queue/<task_id>/idle`: session, turn end, `noticed_at`, `minutes`,
+`role`); both inboxes list it under `stalled` until the session takes another turn or the task
+leaves `running`. A later idle turn is a new notice. Nothing moves.
 
 Never a silent fresh session: a worker lost or abandoned before the reopen's new PR is delivered
 (before or after its resume), a resume refused or forked, or three failed tries (refresh or

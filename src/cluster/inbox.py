@@ -2,7 +2,8 @@
 
 Client-owned open questions; orders `ready_for_main` (oldest pushed first, the order to merge
 in); `failed` orders not yet purged; stalled sessions of live orders (and, with `reason:
-reopen_idle`, a reopen whose worker went idle with no new commit: `reopen.idle_stalls`); and,
+reopen_idle`, a reopen whose worker went idle with no new commit, and `reason: worker_idle`, a
+running task's worker idle with nothing delivered, asked or mailed: `reopen.idle_stalls`); and,
 when `client.toml` names no `learn_cmd` (unset or empty), the most recent learnings. Every
 row carries its `project`. Additive: `held` (each held order and why it waits, `whyheld`),
 `paused` (orders a pause holds, with who lifts it), `waiting` (orders held at `finishing` by

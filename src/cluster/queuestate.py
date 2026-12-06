@@ -123,6 +123,8 @@ class Ctx:
     owner: str
     result: TickResult
     resync_interval_s: float = 600.0
+    #: Seconds between two reads of a red final PR's checks while the order is `running`
+    red_watch_s: float = 60.0
     #: `now` is the tick's start: True when it came from the wall clock (not a caller's fixed
     #: time), so `stamp()` reads the clock again
     live_clock: bool = False

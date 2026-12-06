@@ -131,8 +131,9 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
 
         reopen.forget_order(conn, order_id)  # its reopen records (design 3.11)
         # a pause hold an order ended before it was cleared at its end
-        conn.execute("DELETE FROM meta WHERE key = ?",
-                     (machines.HOLD_KEY.format(order_id=order_id),))
+        conn.execute("DELETE FROM meta WHERE key IN (?, ?)",
+                     (machines.HOLD_KEY.format(order_id=order_id),
+                      machines.RED_WATCH_KEY.format(order_id=order_id)))
         if anything or seen is None:
             ts = db.now()
             conn.execute("UPDATE orders SET cleaned_at = ? WHERE order_id = ?", (ts, order_id))
