@@ -81,13 +81,16 @@ def send(conn: sqlite3.Connection, caller: Caller, target: str, text: str,
         if row is None:
             raise VerbError("message_refused", target=target,
                             detail="a lead messages only a live worker of its own order")
-        task = conn.execute("SELECT state FROM tasks WHERE task_id = ?",
+        task = conn.execute("SELECT state, pr FROM tasks WHERE task_id = ?",
                             (row["task_id"],)).fetchone()
         if task is not None and task["state"] == "integrated":
             raise VerbError("message_refused", target=target, task_id=row["task_id"],
-                            detail="that task is merged and its worker rests: send it back "
-                            f"with `cluster task reopen {row['task_id']} --text '<what>'`, "
-                            "which first refreshes its branch")
+                            pr=task["pr"],
+                            detail="that task is merged and its worker rests. For information "
+                            f"about its work, read its merged PR #{task['pr']} and its diff "
+                            "yourself. Reopen only for a change to the code: `cluster task "
+                            f"reopen {row['task_id']} --text '<the change>'`, which first "
+                            "refreshes its branch")
         from . import reopen
 
         if row["task_id"] and reopen.awaiting(conn, row["task_id"]):

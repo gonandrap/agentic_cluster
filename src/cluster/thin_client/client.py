@@ -17,7 +17,9 @@ Each tick, in order:
    only: the cluster mails it to the lead as additional guidance. The client never merges.
 7. Remind about questions still unanswered after `remind_minutes`.
 8. Per project, while `live_count < cap` and fewer than `max_ready` PRs to the default branch
-   await the user's merge, release the oldest `held` order (FIFO).
+   await the user's merge, release the oldest `held` order (FIFO). From the same `status`:
+   orders held at `finishing` by another order for `wait_minutes` or longer are kept for
+   `client inbox` (`waiting`) and noticed once per wait (`[waiting ...]`).
 
 Every reply and event must carry this client's contract; a mismatch (or `schema_too_new`)
 raises `ContractMismatch`, which stops the loop with a notice and a mark in the inbox.
@@ -264,10 +266,18 @@ class Client:
                                oid, project)
         elif t == "stalled" and oid:
             self._order(data, e)["stalled"] = {"session_id": e.get("session_id"),
-                                               "minutes": e.get("minutes")}
-            enqueue_notice(data, f"event:{e['id']}", "stalled",
-                           f"[stalled {oid}] {self._label(data, oid)}: session"
-                           f" {e.get('session_id')} silent {e.get('minutes')} min", oid, project)
+                                               "minutes": e.get("minutes"),
+                                               **({"reason": e["reason"], "task_id":
+                                                   e.get("task_id")}
+                                                  if e.get("reason") == "reopen_idle" else {})}
+            if e.get("reason") == "reopen_idle":
+                line = (f"[stalled {oid}] {self._label(data, oid)}: reopen of task"
+                        f" {e.get('task_id')}: its worker idle {e.get('minutes')} min with no new"
+                        " commits; the lead was told to cancel the reopen or send the change")
+            else:
+                line = (f"[stalled {oid}] {self._label(data, oid)}: session"
+                        f" {e.get('session_id')} silent {e.get('minutes')} min")
+            enqueue_notice(data, f"event:{e['id']}", "stalled", line, oid, project)
         elif t == "command_failed":
             enqueue_notice(data, f"event:{e['id']}", "command_failed",
                            f"[command_failed {oid}] {e.get('verb')} {e.get('command_id')}:"
@@ -478,6 +488,7 @@ class Client:
             data["last_tick"] = now
             data["config"] = {"cap": self.cfg.cap, "max_ready": self.cfg.max_ready,
                               "tick_seconds": self.cfg.tick_seconds,
+                              "wait_minutes": self.cfg.wait_minutes,
                               "loaded_at": self.started_at}
             for qid, q in data["questions"].items():
                 if q["state"] != "awaiting" or now - q["notified_at"] < every:
@@ -530,9 +541,28 @@ class Client:
                     for project, p in out["projects"].items() for c in p["clusters"]
                     if c.get("state") == "held" and c.get("held_why")
                     and c["order_id"] not in released}
+        now = self.clock()
+
+        def waited(w: dict[str, Any]) -> float:  # paused time is not waiting on others
+            return now - float(w["since"]) - float(w.get("paused_s") or 0.0)
+
+        waits = {c["order_id"]: {"project": project, "title": c.get("title"), **c["waiting"]}
+                 for project, p in out["projects"].items() for c in p["clusters"]
+                 if isinstance(c.get("waiting"), dict) and c["waiting"].get("since") is not None
+                 and waited(c["waiting"]) >= self.cfg.wait_minutes * 60}
         with self.state.transaction() as data:
             data["holds"] = holds
             data["held_why"] = held_why
+            data["waiting"] = waits
+            for oid, w in waits.items():  # once per wait: its key is the wait's start
+                on = ", ".join(
+                    f"{x.get('order_id')}"
+                    + (f" (PR #{x['main_pr']})" if x.get("main_pr") is not None else "")
+                    for x in w.get("on") or [])
+                enqueue_notice(data, f"waiting:{oid}:{w['since']}", "waiting",
+                               f"[waiting {oid}] {self._label(data, oid)}: its PR to the default"
+                               f" branch has waited {int(waited(w) // 60)} min"
+                               f" on {on}: {w.get('detail')}", oid, w["project"])
             data["last_tick"] = self.clock()
 
     # -- the loop

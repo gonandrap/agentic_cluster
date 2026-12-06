@@ -1,12 +1,12 @@
 """`cluster report --order <id>`: one order's review-efficiency telemetry (`telemetry`)
 
 `--json` prints `{ok, contract, order_id, title, state, main_pr, prs, rounds, totals,
-sessions}`: the same per-PR fields and `rounds`/`totals` that `status --order` carries, and
-each session's reported usage (cache hits and misses apart), resumes and resume cache writes.
-Without it, tables: per PR, per round, usage by round and role (uncached input, cache reads,
-cache writes and their 5m/1h split, output, calls, hit rate), the order's totals, per
-session. Times are UTC; a dash
-is a value the store does not have (never an estimate). Works for any order, finished and
+sessions, waiting, order_waits, waited_on_orders_s}`: the same per-PR fields and
+`rounds`/`totals` that `status --order` carries, and each session's reported usage (cache
+hits and misses apart), resumes and resume cache writes. Without it, tables: per PR, per
+round, usage by round and role (uncached input, cache reads, cache writes and their 5m/1h
+split, output, calls, hit rate), the order's totals, per session. Times are UTC; a dash is a
+value the store does not have (never an estimate). Works for any order, finished and
 cleaned-up ones included.
 
 Per PR (`HELP`): `review start` is when the first review started (the reviewer's spawn for
@@ -16,13 +16,19 @@ opened -> first review start (`wait_before_review_s`); `review time` = the sum o
 reviews of verdict - that review's start (`review_time_s`); `repair` = the sum over its
 failed reviews of verdict -> the next review's start (`repair_time_s`). Rounds and totals sum
 the three over their reviewed PRs.
+
+Waiting on other orders is its own number, never folded into the review durations: `waiting`
+is the wait under way at `finishing` (as `status`'s, null when none), `order_waits` the ended
+ones (`orderwait.history`: `{since, until, waited_s, paused_s, edges, on, reason}`; one that
+cleared but whose end the queue has not recorded yet is listed as ended when it cleared), and
+`waited_on_orders_s` their sum plus the one under way. Paused time is never waiting.
 """
 
 import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from . import CONTRACT, db, telemetry
+from . import CONTRACT, db, graph, orderwait, telemetry
 from .errors import VerbError
 
 #: `cluster report --help`: what the times and durations are
@@ -51,12 +57,25 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
                              " WHERE order_id = ? ORDER BY created_at", (order_id,)).fetchall()
         rows = conn.execute("SELECT number, task_id, base, state, ci_state, review_state FROM"
                             " prs WHERE order_id = ? ORDER BY number", (order_id,)).fetchall()
+        now = db.now()
+        waiting = graph.order_wait(conn, o, now)
+        ended = orderwait.history(conn, order_id)
+        seen = orderwait.current(conn, order_id)
+        if waiting is None and seen is not None:
+            # cleared, its end not yet recorded (the queue's next tick, or after a pause):
+            # counted as ended at the time it cleared, so the total never leaves it out
+            ended.append(orderwait.settle(conn, order_id, seen, now,
+                                          "cleared (recorded at the queue's next tick)"))
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "state": p["state"], "ci_state": p["ci_state"], "review_state": p["review_state"],
             "main": p["number"] == o["main_pr"], **tel["prs"][p["number"]]} for p in rows]
+    waited = sum(float(w.get("waited_s") or 0.0) for w in ended)
+    if waiting is not None:
+        waited += float(waiting["waited_s"])
     return {"ok": True, "contract": CONTRACT, "order_id": order_id, "title": o["title"],
             "state": o["state"], "main_pr": o["main_pr"], "prs": prs, "rounds": tel["rounds"],
-            "totals": tel["totals"],
+            "totals": tel["totals"], "waiting": waiting, "order_waits": ended,
+            "waited_on_orders_s": round(waited, 1),
             "sessions": [{"session_id": s["session_id"], "role": s["role"],
                           "task_id": s["task_id"], "state": s["state"],
                           "usage": telemetry.session_usage(s["usage"]),
@@ -193,7 +212,16 @@ def render(r: dict[str, Any]) -> str:
             f"  wait {_dur(t['wait_before_review_s'])}, review time"
             f" {_dur(t['review_time_s'])}, repair {_dur(t['repair_time_s'])}"
             " (summed over the reviewed PRs)",
-            f"  sessions: {_by_role(t['sessions'])}"]
+            f"  sessions: {_by_role(t['sessions'])}",
+            f"  waited on other orders: {_dur(r['waited_on_orders_s'])}"
+            f" ({len(r['order_waits'])} ended wait{'' if len(r['order_waits']) == 1 else 's'}"
+            + ("; one under way" if r["waiting"] else "") + ")"]
+    if r["waiting"]:
+        out.append(f"  waiting now (since {_t(r['waiting']['since'])}):"
+                   f" {r['waiting']['detail']}")
+        out += [f"    edge {e['edge_id']} {e['kind']} {e['from']} -> {e['to']}"
+                f" (order {e['to_order']})" + (f": {', '.join(e['paths'])}" if e["paths"] else "")
+                for e in r["waiting"]["edges"]]
     if t["sessions_without_usage"]:
         out.append(f"  sessions with no usage counted: {_by_role(t['sessions_without_usage'])}")
     sess = [[s["session_id"], s["role"], str(s["resumes"]),

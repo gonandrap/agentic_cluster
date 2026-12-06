@@ -1,12 +1,16 @@
 """`cluster inbox` (design 2.1, build step 13): what waits on the client, read from the store
 
 Client-owned open questions; orders `ready_for_main` (oldest pushed first, the order to merge
-in); `failed` orders not yet purged; stalled sessions of live orders; and, when `client.toml`
-names no `learn_cmd` (unset or empty), the most recent learnings. Every row carries its
-`project`. Additive: `held` (each held order and why it waits, `whyheld`), `paused` (orders a
-pause holds, with who lifts it) and `client_loop` (the thin client's last tick); `loop_down`
-says so in words when that tick is too old. `--project` / `--order` narrow every list to one
-project or one order. One read snapshot; never settings, env, prompts or transcript text.
+in); `failed` orders not yet purged; stalled sessions of live orders (and, with `reason:
+reopen_idle`, a reopen whose worker went idle with no new commit: `reopen.idle_stalls`); and,
+when `client.toml` names no `learn_cmd` (unset or empty), the most recent learnings. Every
+row carries its `project`. Additive: `held` (each held order and why it waits, `whyheld`),
+`paused` (orders a pause holds, with who lifts it), `waiting` (orders held at `finishing` by
+another order for `wait_minutes` or longer, `graph.long_waits`: the blocking order, its PR
+to the default branch and what clears it) and `client_loop` (the thin client's last tick);
+`loop_down` says so in words when that tick is too old. `--project` / `--order` narrow every
+list to one project or one order. One read snapshot; never settings, env, prompts or
+transcript text.
 """
 
 import json
@@ -14,7 +18,7 @@ import sqlite3
 import tomllib
 from typing import Any
 
-from . import CONTRACT, boundary, db, home, whyheld
+from . import CONTRACT, boundary, db, graph, home, reopen, whyheld
 from .client_verbs import ArgsError, Parser
 from .errors import VerbError
 from .status import LIVE
@@ -40,6 +44,15 @@ def _scope(project: str | None, order_id: str | None, alias: str = "o") -> tuple
         sql += f" AND {alias}.order_id = ?"
         args.append(order_id)
     return sql, args
+
+
+def wait_threshold_s(loop: dict[str, Any]) -> float:
+    """Seconds an order may wait at `finishing` on another order before it is listed:
+    `wait_minutes` of the settings the client loop runs with (`whyheld.client_config`)"""
+    from .thin_client.config import DEFAULT_WAIT_MINUTES
+
+    minutes = (loop.get("config") or {}).get("wait_minutes")
+    return float(minutes if isinstance(minutes, int | float) else DEFAULT_WAIT_MINUTES) * 60
 
 
 def _ready(conn: sqlite3.Connection, project: str | None = None,
@@ -128,6 +141,10 @@ def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
                        " WHERE s.stalled_at IS NOT NULL AND s.state = 'working'"
                        f" AND o.state IN ({marks})" + where + " ORDER BY s.stalled_at",
                        (*LIVE, *args))]
+        # additive: a reopen whose worker went idle with nothing committed (`reason`)
+        stalled += reopen.idle_stalls(conn, project=project, order_id=order_id)
+        stalled.sort(key=lambda s: (s["stalled_at"] or 0.0, s["session_id"] or "",
+                                    s.get("task_id") or ""))
         learnings: list[dict[str, Any]] = []
         if show_learnings:
             rows = conn.execute("SELECT * FROM events o WHERE type = 'learning'" + where
@@ -141,7 +158,10 @@ def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
                "ready_for_main": _ready(conn, project, order_id), "failed": failed,
                "stalled": stalled, "learnings": learnings,
                "held": _held(conn, project, order_id, loop),
-               "paused": _paused(conn, project, order_id), "client_loop": loop}
+               "paused": _paused(conn, project, order_id),
+               "waiting": graph.long_waits(conn, wait_threshold_s(loop), project=project,
+                                           order_id=order_id),
+               "client_loop": loop}
         if loop["down"]:
             out["loop_down"] = loop["detail"]
         return out

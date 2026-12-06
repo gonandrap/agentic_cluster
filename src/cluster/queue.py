@@ -73,6 +73,7 @@ from . import (
     layout,
     machines,
     mainsync,
+    orderwait,
     prepush,
     questions,
     reopen,
@@ -1264,10 +1265,17 @@ def _finish(ctx: Ctx) -> None:
     if open_tasks:
         ctx.wait(ctx.order_id, f"tasks not terminal: {', '.join(open_tasks)}")
         return
-    if not graph.order_ready_for_main(conn, ctx.order_id):
+    held = graph.order_blocking_edges(conn, ctx.order_id)
+    if held:
         why = graph.wait_reasons(conn, ctx.project).get(ctx.order_id, "predecessors")
+        # recorded only: when it began and on whom (status, report, inbox); nothing moves
+        orderwait.note(conn, ctx.order_id, [e.edge_id for e in held],
+                       [e.to_order or e.to_id for e in held],
+                       orderwait.started_at(conn, ctx.order_id,
+                                            [e.created_at for e in held], ctx.now), ctx.now)
         ctx.wait(ctx.order_id, why)
         return
+    orderwait.finish(conn, ctx.order_id, ctx.now, "ready for main")
     if ctx.order()["main_pr"] is not None and _main_pr_settled(ctx):
         return
     if mainsync.sync_main(ctx, force=True) not in ("current", "synced"):

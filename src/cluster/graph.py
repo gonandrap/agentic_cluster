@@ -30,7 +30,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-from . import CONTRACT, db, events, ids, machines, overlap
+from . import CONTRACT, db, events, ids, machines, orderwait, overlap
 from .errors import VerbError
 
 DEAD_TASK = ("failed", "cancelled")
@@ -322,16 +322,21 @@ def next_ready(conn: sqlite3.Connection, order_id: str) -> str | None:
     return ready[0] if ready else None
 
 
-def order_blockers(conn: sqlite3.Connection, order_id: str) -> list[str]:
-    """Edge ids that keep the order's PR to `main` waiting: declared order edges and observed
-    edges from its live tasks into other orders, whose target order has not merged. A failed
-    or cancelled task's edges hold nothing: its work never reaches the cluster branch"""
+def order_blocking_edges(conn: sqlite3.Connection, order_id: str) -> list[Edge]:
+    """The edges `order_blockers` names, as rows, oldest first"""
     found = [e for e in _edges_from(conn, "order", order_id) if not e.satisfied]
     for t in conn.execute("SELECT task_id FROM tasks WHERE order_id = ? AND state NOT IN"
                           " (?, ?)", (order_id, *DEAD_TASK)):
         found += [e for e in _edges_from(conn, "task", t["task_id"])
                   if e.level == "order" and not e.satisfied]
-    return [e.edge_id for e in sorted(found, key=lambda e: (e.created_at, e.edge_id))]
+    return sorted(found, key=lambda e: (e.created_at, e.edge_id))
+
+
+def order_blockers(conn: sqlite3.Connection, order_id: str) -> list[str]:
+    """Edge ids that keep the order's PR to `main` waiting: declared order edges and observed
+    edges from its live tasks into other orders, whose target order has not merged. A failed
+    or cancelled task's edges hold nothing: its work never reaches the cluster branch"""
+    return [e.edge_id for e in order_blocking_edges(conn, order_id)]
 
 
 def order_ready_for_main(conn: sqlite3.Connection, order_id: str) -> bool:
@@ -697,13 +702,11 @@ def _project_graph(conn: sqlite3.Connection, project: str, include_terminal: boo
     return {"contract": CONTRACT, "project": project, "nodes": nodes, "edges": out_edges}
 
 
-def wait_reasons(conn: sqlite3.Connection, project: str) -> dict[str, str]:
-    """One human line per waiting order or task of the project's live orders, keyed by id:
-    "waiting on task <title> to integrate", "waiting on <order title>'s merge to <default
-    branch>", or "dependency <title> ended as <state>: waiting for your answer". Several
-    reasons show the first and "(+n more)". Opens no transaction: call it inside the
-    caller's read snapshot (`status`, the UI) or alone."""
-    lines: dict[str, list[str]] = {}
+def _waits(conn: sqlite3.Connection, project: str) -> dict[str, list[tuple[Edge, str]]]:
+    """Every unsatisfied edge of the project's live orders with its human line, keyed by the
+    waiting task (task level) or order (order level), in creation order: the one source of
+    `wait_reasons` and `order_wait`. Opens no transaction"""
+    out: dict[str, list[tuple[Edge, str]]] = {}
     titles: dict[str, sqlite3.Row | None] = {}
 
     def title(table: str, key: str, id_: str) -> sqlite3.Row | None:
@@ -718,19 +721,107 @@ def wait_reasons(conn: sqlite3.Connection, project: str) -> dict[str, str]:
         if e.level == "task":
             t = title("tasks", "task_id", e.to_id)
             name = t["title"] if t is not None else e.to_id
-            lines.setdefault(e.from_id, []).append(f"waiting on task {name} to integrate")
+            out.setdefault(e.from_id, []).append((e, f"waiting on task {name} to integrate"))
             continue
         target = title("orders", "order_id", e.to_order or e.to_id)
         name = target["title"] if target is not None else (e.to_order or e.to_id)
-        dependent = e.from_order or e.from_id
         if e.kind == "declared" and e.target_dead:
             line = (f"dependency {name} ended as {e.to_order_state or 'unknown'}: waiting for "
                     f"your answer")
         else:
             branch = target["default_branch"] if target is not None else "main"
             line = f"waiting on {name}'s merge to {branch}"
-        bucket = lines.setdefault(dependent, [])
-        if line not in bucket:
-            bucket.append(line)
-    return {k: v[0] + (f" (+{len(v) - 1} more)" if len(v) > 1 else "")
-            for k, v in lines.items()}
+        out.setdefault(e.from_order or e.from_id, []).append((e, line))
+    return out
+
+
+def _line(lines: list[str]) -> str:
+    unique = list(dict.fromkeys(lines))
+    return unique[0] + (f" (+{len(unique) - 1} more)" if len(unique) > 1 else "")
+
+
+def wait_reasons(conn: sqlite3.Connection, project: str) -> dict[str, str]:
+    """One human line per waiting order or task of the project's live orders, keyed by id:
+    "waiting on task <title> to integrate", "waiting on <order title>'s merge to <default
+    branch>", or "dependency <title> ended as <state>: waiting for your answer". Several
+    reasons show the first and "(+n more)". Opens no transaction: call it inside the
+    caller's read snapshot (`status`, the UI) or alone."""
+    return {k: _line([line for _, line in v]) for k, v in _waits(conn, project).items()}
+
+
+def order_wait(conn: sqlite3.Connection, order: sqlite3.Row,
+               now: float | None = None) -> dict[str, Any] | None:
+    """Why an order in `finishing` waits on other orders, or None (another state, or nothing
+    holds it): `{reason: "orders", since, waited_s, on: [{order_id, title, state, main_pr,
+    url}], edges: [{edge_id, kind, level, from, from_type, to, to_type, to_order, paths,
+    created_at}], detail, paused_s}`; `waited_s` counts only time the order was not paused.
+    Built from `_waits`, as `wait_reasons` is; `since` from the
+    queue's record (`orderwait`), else when the wait began by the store
+    (`orderwait.started_at`). Opens no transaction"""
+    if order["state"] != "finishing":
+        return None
+    oid = order["order_id"]
+    held = [(e, line) for e, line in _waits(conn, order["project"]).get(oid, [])
+            if e.level == "order"]
+    if not held:
+        return None
+    ts = db.now() if now is None else now
+    seen = orderwait.current(conn, oid)
+    since = (float(seen["since"]) if seen and seen.get("since") is not None
+             else orderwait.started_at(conn, oid, [e.created_at for e, _ in held], ts))
+    on: list[dict[str, Any]] = []
+    for target in dict.fromkeys(e.to_order or e.to_id for e, _ in held):
+        row = conn.execute("SELECT order_id, title, state, main_pr FROM orders WHERE"
+                           " order_id = ?", (target,)).fetchone()
+        pr = row["main_pr"] if row is not None else None
+        url = None
+        if pr is not None:
+            got = conn.execute("SELECT url FROM prs WHERE order_id = ? AND number = ?",
+                               (target, pr)).fetchone()
+            url = got["url"] if got is not None else None
+        on.append({"order_id": target, "title": row["title"] if row else None,
+                   "state": row["state"] if row else None, "main_pr": pr, "url": url})
+    clears = "; ".join(
+        f"it clears when {o['order_id']}'s PR #{o['main_pr']} merges"
+        if o["main_pr"] is not None
+        else f"it clears when {o['order_id']} opens its PR to the default branch and it merges"
+        for o in on)
+    since = min(since, ts)
+    waited = orderwait.unpaused(conn, oid, since, ts)  # a pause is not waiting on others
+    return {"reason": "orders", "since": since, "waited_s": round(waited, 1),
+            "paused_s": round(max(0.0, ts - since - waited), 1), "on": on,
+            "edges": [{"edge_id": e.edge_id, "kind": e.kind, "level": e.level,
+                       "from": e.from_id, "from_type": e.from_type, "to": e.to_id,
+                       "to_type": e.to_type, "to_order": e.to_order, "paths": list(e.paths),
+                       "created_at": e.created_at} for e, _ in held],
+            "detail": f"{_line([line for _, line in held])}: {clears}"}
+
+
+def long_waits(conn: sqlite3.Connection, threshold_s: float, *, project: str | None = None,
+               order_id: str | None = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Orders in `finishing` that have waited on other orders for `threshold_s` or longer,
+    oldest wait first: `{order_id, project, title, minutes, **order_wait}`, `detail` naming
+    the blocking order, its PR and what clears it. Opens no transaction"""
+    ts = db.now() if now is None else now
+    sql, args = "SELECT * FROM orders WHERE state = 'finishing'", []
+    if project is not None:
+        sql += " AND project = ?"
+        args.append(project)
+    if order_id is not None:
+        sql += " AND order_id = ?"
+        args.append(order_id)
+    out = []
+    for o in conn.execute(sql + " ORDER BY created_at, rowid", args).fetchall():
+        w = order_wait(conn, o, ts)
+        if w is None or w["waited_s"] < threshold_s:
+            continue
+        minutes = int(w["waited_s"] // 60)
+        names = ", ".join(
+            f"{x['order_id']} ({x['state']}"
+            + (f", PR #{x['main_pr']}" if x["main_pr"] is not None else ", no PR to main yet")
+            + ")" for x in w["on"])
+        out.append({"order_id": o["order_id"], "project": o["project"], "title": o["title"],
+                    "minutes": minutes, **w,
+                    "detail": f"order {o['order_id']} has waited {minutes} min at finishing on "
+                              f"{names}: {w['detail']}"})
+    return sorted(out, key=lambda x: (x["since"], x["order_id"]))

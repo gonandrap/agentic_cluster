@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import db, events
+from . import db, events, orderwait
 from .errors import IllegalTransition, StateChanged
 
 
@@ -173,6 +173,8 @@ def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
     row = _cas(conn, CLUSTER, order_id, frm, to, guards, {"reason": reason, **(sets or {})}, ts)
     if to in CLUSTER.terminal:  # an ended order holds nothing: its pause hold goes with it
         conn.execute("DELETE FROM meta WHERE key = ?", (HOLD_KEY.format(order_id=order_id),))
+    if frm == "finishing":  # a wait on other orders ends with the state it was held in
+        orderwait.end(conn, order_id, ts, f"left finishing for {to}")
     events.append(conn, "cluster_state", project=row["project"], order_id=order_id,
                   cluster_id=row["cluster_id"], ts=ts,
                   **{**(fields or {}), "from": frm, "to": to, "reason": reason})

@@ -162,7 +162,8 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
           order_id: str | None = None, now: float | None = None) -> dict[str, Any]:
     """The client's view of what needs the user, ready PRs oldest-pushed first. Every row
     carries its `project`; `project` / `order_id` narrow every list (and count) to it.
-    `held`: why each held order waited at the loop's last tick; `client_loop`: that tick, and
+    `held`: why each held order waited at the loop's last tick; `waiting`: orders held at
+    `finishing` by another order for `wait_minutes` or longer then; `client_loop`: that tick, and
     `loop_down` in words when it is too old"""
     cfg = cfg or config_mod.Config()
     data = state.read()
@@ -206,6 +207,11 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
         "releases_held": {p: r for p, r in (data.get("holds") or {}).items()
                           if project is None or p == project},
         "held": held,
+        "waiting": sorted(({"order_id": oid, **w}
+                           for oid, w in (data.get("waiting") or {}).items()
+                           if keep(w.get("project"), oid)
+                           and orders.get(oid, {}).get("state") in (None, "finishing")),
+                          key=lambda x: (float(x.get("since") or 0), x["order_id"])),
         "client_loop": loop,
         "unsent_notices": sum(1 for n in data["outbox"]
                               if keep(n.get("project"), n.get("order_id"))),
