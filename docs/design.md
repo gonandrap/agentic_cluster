@@ -645,10 +645,20 @@ exits 2 on any exception (fail closed). Refused, with `guard_refused` recorded b
 
 **Verb records.** For an allowed `cluster` command PreToolUse then writes `verb_calls`
 (`tool_use_id`, Claude `session_id`, `CLUSTER_SESSION` from the hook's own environment, command);
-if the write fails it exits 2. The verb finds the one unconsumed record from the last 30 s whose
-shell-split command equals its argv, consumes it by compare-and-set, and takes identity and role
-from it (the `sessions` row it names, whose recorded Claude session id must match); none or
-several (two sessions ran the identical command): refused. The process's `CLUSTER_SESSION` never
+if the write fails it exits 2. The verb takes the unconsumed records from the last 30 s whose
+shell-split command equals its argv, grouped by session (one session's several records are one
+caller: its own retries; the oldest serves). It binds the call to a session by the directory it
+runs in: the live sessions whose `sessions.cwd` (a lead's or reviewer's clone, a worker's or
+integrator's worktree) holds the verb's working directory most closely own it, and only their
+records count; outside every session's directory none is excluded. One session left: its record
+is consumed by compare-and-set, and identity and role come from the `sessions` row it names,
+whose recorded Claude session id must match. None: refused (`no_verb_record`), nobody else's
+record touched. Several (two sessions ran the identical command in the same directory):
+refused (`ambiguous_verb_record`), and all of those records are consumed so the collision does
+not outlive the call. A call refused before it authenticates (bad arguments, `--help`) consumes
+the record it would have taken. So sessions in different clones or worktrees running the same
+command at the same instant never collide, and a process in one session's directory never takes
+another session's record. The process's `CLUSTER_SESSION` never
 picks a record (under `--bg` a session's process environment is not trustworthy); set and naming
 another session than the record's, the call is refused (`forged_session`). A script's verb call has no record.
 

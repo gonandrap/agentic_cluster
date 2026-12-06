@@ -110,10 +110,15 @@ def test_the_role_comes_from_the_record_not_the_environment(as_, conn, cli, monk
 
 def test_identical_commands_of_two_sessions_are_refused_whatever_the_hint(as_, conn, cli,
                                                                           monkeypatch):
-    """The process hint never picks a record: two identical records are ambiguous"""
+    """The process hint never picks a record: two identical records of sessions with no
+    directory to tell them apart are ambiguous, and the refusal consumes both"""
     w.record(conn, w.WORKER, "learning", "same")
     w.record(conn, w.INTEGRATOR, "learning", "same")
     assert cli("learning", "same")[1]["error"] == "ambiguous_verb_record"
+    assert conn.execute("SELECT COUNT(*) FROM verb_calls WHERE consumed_at IS NULL"
+                        ).fetchone()[0] == 0
+    w.record(conn, w.WORKER, "learning", "same")
+    w.record(conn, w.INTEGRATOR, "learning", "same")
     monkeypatch.setenv("CLUSTER_SESSION", w.INTEGRATOR)
     assert cli("learning", "same")[1]["error"] == "ambiguous_verb_record"
     assert w.events_of(conn, "learning") == []
