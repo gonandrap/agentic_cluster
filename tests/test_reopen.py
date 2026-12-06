@@ -583,6 +583,64 @@ def test_a_reopen_whose_worker_idles_with_no_commits_tells_the_lead_once(w):
     assert not [x for x in w.cli("inbox")[1]["stalled"] if x.get("reason") == "reopen_idle"]
 
 
+def _idle_stalls(w):
+    return [e for e in w.events("stalled") if e.get("reason") == reopen.IDLE_REASON]
+
+
+def test_a_pause_is_not_idle_time_and_a_resume_starts_the_count_again(w):
+    """The review's repro: worker idle 1 min, order paused 16 min, resumed: nothing on that
+    tick (nor while paused); the count starts at the resume, unpaused time only"""
+    _lead, _t1, worker1 = _idle_reopen(w)
+    w.tick(advance=60)
+    w.client("pause", "o-1")
+    w.tick()
+    assert w.order()["state"] == "paused"
+    for _ in range(4):
+        w.tick(advance=reopen.IDLE_S / 4 + 60)
+    assert _idle_stalls(w) == []
+    w.client("resume", "o-1")
+    w.tick()
+    assert w.order()["state"] == "running"
+    w.tick()
+    assert _idle_stalls(w) == []  # never on the ticks right after a resume
+    if w.session(worker1)["state"] == "working":  # woken by `RESUMED`: its turn ends
+        w.end_turn(worker1)
+        w.tick()
+    w.tick(advance=reopen.IDLE_S - 300)
+    assert _idle_stalls(w) == []
+    w.tick(advance=600)
+    [s] = _idle_stalls(w)
+    assert 15 <= s["minutes"] <= 21  # since the resume; the paused 16+ min are not in it
+
+
+def test_a_reopen_in_an_order_held_in_place_is_never_flagged(w):
+    from cluster import queuestate as qs
+
+    _lead, _t1, _worker1 = _idle_reopen(w)
+    with db.write(w.conn):
+        qs.put(w.conn, machines.HOLD_KEY.format(order_id="o-1"),
+               {"from": "running", "reason": "client_pause", "at": w.now})
+    for _ in range(3):
+        w.tick(advance=reopen.IDLE_S)
+    assert _idle_stalls(w) == []
+
+
+def test_a_noticed_reopen_leaves_the_inbox_once_its_branch_has_a_commit(w):
+    _lead, t1, _worker1 = _idle_reopen(w)
+    w.tick(advance=reopen.IDLE_S + 60)
+    assert len(_idle_stalls(w)) == 1
+    assert [x["task_id"] for x in w.cli("inbox")[1]["stalled"]] == [t1]
+    wt = layout.task_worktree(w.order()["cluster_id"], t1)
+    (wt / "c.txt").write_text("c\n")
+    git("add", "-A", cwd=wt)
+    git("commit", "-q", "-m", "the change", cwd=wt)
+    w.tick()
+    assert w.cli("inbox")[1]["stalled"] == []
+    assert (reopen.record(w.conn, t1) or {}).get("idle_cleared_at") is not None
+    w.tick(advance=reopen.IDLE_S + 60)
+    assert len(_idle_stalls(w)) == 1  # never told again
+
+
 def test_a_reopen_with_new_commits_is_not_idle(w):
     lead, t1, worker1 = _idle_reopen(w)
     wt = layout.task_worktree(w.order()["cluster_id"], t1)

@@ -19,8 +19,9 @@ the three over their reviewed PRs.
 
 Waiting on other orders is its own number, never folded into the review durations: `waiting`
 is the wait under way at `finishing` (as `status`'s, null when none), `order_waits` the ended
-ones (`orderwait.history`: `{since, until, waited_s, edges, on, reason}`), and
-`waited_on_orders_s` their sum plus the one under way.
+ones (`orderwait.history`: `{since, until, waited_s, paused_s, edges, on, reason}`; one that
+cleared but whose end the queue has not recorded yet is listed as ended when it cleared), and
+`waited_on_orders_s` their sum plus the one under way. Paused time is never waiting.
 """
 
 import sqlite3
@@ -56,8 +57,15 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
                              " WHERE order_id = ? ORDER BY created_at", (order_id,)).fetchall()
         rows = conn.execute("SELECT number, task_id, base, state, ci_state, review_state FROM"
                             " prs WHERE order_id = ? ORDER BY number", (order_id,)).fetchall()
-        waiting = graph.order_wait(conn, o)
+        now = db.now()
+        waiting = graph.order_wait(conn, o, now)
         ended = orderwait.history(conn, order_id)
+        seen = orderwait.current(conn, order_id)
+        if waiting is None and seen is not None:
+            # cleared, its end not yet recorded (the queue's next tick, or after a pause):
+            # counted as ended at the time it cleared, so the total never leaves it out
+            ended.append(orderwait.settle(conn, order_id, seen, now,
+                                          "cleared (recorded at the queue's next tick)"))
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "state": p["state"], "ci_state": p["ci_state"], "review_state": p["review_state"],
             "main": p["number"] == o["main_pr"], **tel["prs"][p["number"]]} for p in rows]

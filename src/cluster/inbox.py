@@ -143,6 +143,8 @@ def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
                        (*LIVE, *args))]
         # additive: a reopen whose worker went idle with nothing committed (`reason`)
         stalled += reopen.idle_stalls(conn, project=project, order_id=order_id)
+        stalled.sort(key=lambda s: (s["stalled_at"] or 0.0, s["session_id"] or "",
+                                    s.get("task_id") or ""))
         learnings: list[dict[str, Any]] = []
         if show_learnings:
             rows = conn.execute("SELECT * FROM events o WHERE type = 'learning'" + where

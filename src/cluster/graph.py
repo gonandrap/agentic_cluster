@@ -754,7 +754,8 @@ def order_wait(conn: sqlite3.Connection, order: sqlite3.Row,
     """Why an order in `finishing` waits on other orders, or None (another state, or nothing
     holds it): `{reason: "orders", since, waited_s, on: [{order_id, title, state, main_pr,
     url}], edges: [{edge_id, kind, level, from, from_type, to, to_type, to_order, paths,
-    created_at}], detail}`. Built from `_waits`, as `wait_reasons` is; `since` from the
+    created_at}], detail, paused_s}`; `waited_s` counts only time the order was not paused.
+    Built from `_waits`, as `wait_reasons` is; `since` from the
     queue's record (`orderwait`), else when the wait began by the store
     (`orderwait.started_at`). Opens no transaction"""
     if order["state"] != "finishing":
@@ -785,8 +786,10 @@ def order_wait(conn: sqlite3.Connection, order: sqlite3.Row,
         if o["main_pr"] is not None
         else f"it clears when {o['order_id']} opens its PR to the default branch and it merges"
         for o in on)
-    return {"reason": "orders", "since": since, "waited_s": round(max(0.0, ts - since), 1),
-            "on": on,
+    since = min(since, ts)
+    waited = orderwait.unpaused(conn, oid, since, ts)  # a pause is not waiting on others
+    return {"reason": "orders", "since": since, "waited_s": round(waited, 1),
+            "paused_s": round(max(0.0, ts - since - waited), 1), "on": on,
             "edges": [{"edge_id": e.edge_id, "kind": e.kind, "level": e.level,
                        "from": e.from_id, "from_type": e.from_type, "to": e.to_id,
                        "to_type": e.to_type, "to_order": e.to_order, "paths": list(e.paths),

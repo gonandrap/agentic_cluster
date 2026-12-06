@@ -105,8 +105,8 @@ def test_the_queue_records_one_wait_and_its_end(conn):
     assert orderwait.finish(conn, "o-2", T0 + 900, "ready for main")
     assert orderwait.current(conn, "o-2") is None
     [ended] = orderwait.history(conn, "o-2")
-    assert ended == {"since": T0, "until": T0 + 900, "waited_s": 900.0, "edges": [eid],
-                     "on": ["o-1"], "reason": "ready for main"}
+    assert ended == {"since": T0, "until": T0 + 900, "waited_s": 900.0, "paused_s": 0.0,
+                     "edges": [eid], "on": ["o-1"], "reason": "ready for main"}
     r = report.report(conn, "o-2")
     assert r["waiting"] is None and r["waited_on_orders_s"] == 900.0
     assert r["totals"].get("waited_on_orders_s") is None  # not folded into the review totals
@@ -122,6 +122,51 @@ def test_leaving_finishing_ends_the_wait(conn):
     [ended] = orderwait.history(conn, "o-2")
     assert ended["waited_s"] == 60.0 and ended["reason"] == "left finishing for running"
     assert orderwait.current(conn, "o-2") is None
+
+
+def _walk(conn, oid, path, at):
+    from cluster import machines
+
+    with db.write(conn):
+        for frm, to in zip(path, path[1:], strict=False):
+            machines.move_order(conn, oid, frm, to, reason="test", now=at)
+
+
+def test_paused_time_is_not_waiting_and_a_merge_in_a_pause_ends_the_wait_then(conn):
+    """o-2 waits from T0; held in place at T0+100; o-1 merges at T0+300 during the pause; the
+    pause lifts at T0+1000. The wait is 100 s (the pause is not waiting, and it ended at the
+    merge, not at the first tick after resume); the report counts it before the queue records
+    its end, and once it is recorded, the same"""
+    from cluster import commands_apply
+
+    eid = _held(conn)
+    orderwait.note(conn, "o-2", [eid], ["o-1"], T0, T0 + 1)
+    with db.write(conn):
+        commands_apply.pause_order(conn, _order(conn, "o-2"), "client_pause", T0 + 100)
+    w = graph.order_wait(conn, _order(conn, "o-2"), T0 + 250)
+    assert w is not None and (w["waited_s"], w["paused_s"]) == (100.0, 150.0)
+    _walk(conn, "o-1", ["running", "finishing", "ready_for_main", "merged"], T0 + 300)
+    with db.write(conn):
+        commands_apply.resume_order(conn, _order(conn, "o-2"), "resume", T0 + 1000)
+    # cleared, not yet recorded: `waiting` is null and the total still holds the wait
+    r = report.report(conn, "o-2")
+    assert r["waiting"] is None
+    [pending] = r["order_waits"]
+    assert (pending["until"], pending["waited_s"], pending["paused_s"]) == (T0 + 300, 100.0,
+                                                                             200.0)
+    assert r["waited_on_orders_s"] == 100.0
+    assert orderwait.finish(conn, "o-2", T0 + 1001, "ready for main")
+    [ended] = orderwait.history(conn, "o-2")
+    assert (ended["until"], ended["waited_s"], ended["paused_s"]) == (T0 + 300, 100.0, 200.0)
+    assert report.report(conn, "o-2")["waited_on_orders_s"] == 100.0
+
+
+def test_waiting_and_the_total_agree_while_a_wait_is_open(conn):
+    eid = _held(conn)
+    orderwait.note(conn, "o-2", [eid], ["o-1"], T0, T0 + 1)
+    r = report.report(conn, "o-2")
+    assert r["waiting"] is not None and r["order_waits"] == []
+    assert r["waited_on_orders_s"] == r["waiting"]["waited_s"]
 
 
 def test_long_waits_past_the_threshold_only(conn):

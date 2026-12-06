@@ -542,10 +542,14 @@ class Client:
                     if c.get("state") == "held" and c.get("held_why")
                     and c["order_id"] not in released}
         now = self.clock()
+
+        def waited(w: dict[str, Any]) -> float:  # paused time is not waiting on others
+            return now - float(w["since"]) - float(w.get("paused_s") or 0.0)
+
         waits = {c["order_id"]: {"project": project, "title": c.get("title"), **c["waiting"]}
                  for project, p in out["projects"].items() for c in p["clusters"]
                  if isinstance(c.get("waiting"), dict) and c["waiting"].get("since") is not None
-                 and now - float(c["waiting"]["since"]) >= self.cfg.wait_minutes * 60}
+                 and waited(c["waiting"]) >= self.cfg.wait_minutes * 60}
         with self.state.transaction() as data:
             data["holds"] = holds
             data["held_why"] = held_why
@@ -557,7 +561,7 @@ class Client:
                     for x in w.get("on") or [])
                 enqueue_notice(data, f"waiting:{oid}:{w['since']}", "waiting",
                                f"[waiting {oid}] {self._label(data, oid)}: its PR to the default"
-                               f" branch has waited {int((now - float(w['since'])) // 60)} min"
+                               f" branch has waited {int(waited(w) // 60)} min"
                                f" on {on}: {w.get('detail')}", oid, w["project"])
             data["last_tick"] = self.clock()
 
