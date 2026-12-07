@@ -1,0 +1,124 @@
+# Decision log: vendor-agnostic sessions (2026-12-07)
+
+Decisions taken without the user, for review. Each has what was chosen, why, and what was turned
+down. "Reverse" says what changing it later costs. The design is in [../vendors.md](../vendors.md).
+Later entries (from the build) are appended at the end.
+
+## Needs your eye first
+
+- **D3**: the contract number stays 1 although `push` gains a flag.
+- **D7**: Codex is built from documentation only; the CLI is not installed here.
+- **D10**: a hook timeout lets a tool call run on Codex and `agy`; accepted and documented.
+- **D12**: Codex login shared through a symlinked `auth.json`.
+- **D13**: `agy` runs with `toolPermission: "always-proceed"` and the user's global `~/.gemini`.
+
+## Interface
+
+**D1. The option is called `vendor`** (`vendor = "codex"`, `--vendor`, `orders.vendor`).
+Why: you asked to "specify the harness", but `harness` already names bundles in this code
+(`harness.py`, `cluster harness`, design 3.6). Two meanings for one word in one interface would
+mislead. Turned down: `harness`, `cli`, `runtime`. Reverse: a rename across the flag, the key and
+two columns.
+
+**D2. One vendor per order; default `claude`.** Every role of the order runs on it.
+Why: smallest interface that meets the request; the lead's prompts and wake behaviour differ per
+vendor, so a mixed cluster needs more design. `sessions.vendor` is stored per session, so a
+per-task or per-role override later needs no schema change. Turned down: `task new --vendor`,
+per-role vendors in the bundle.
+
+**D3. `CONTRACT` stays 1.** The flag is optional and its default is today's behaviour; old clients
+and installed bundles keep working. design.md 9.1 says a new `push` flag "needs a contract change":
+read here as a change to the written contract (made in design.md section 2), not to the number.
+Turned down: `CONTRACT = 2`, which would refuse every installed bundle (`contract` must equal it)
+for no behaviour change. Reverse: bump the constant and the bundles.
+
+**D4. Schema version 2**: `orders.vendor`, `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`, by
+`ALTER TABLE` in `MIGRATIONS[2]`. Existing stores migrate in place; existing rows are Claude.
+
+**D5. `sessions.claude_session_id` keeps its name** and holds the vendor's session id for any
+vendor (Codex thread id, `agy` conversation id). Why: a rename touches about 15 modules and most
+test files for no behaviour. Turned down: `RENAME COLUMN` to `vendor_session_id`. Reverse: a
+mechanical rename in a later change.
+
+**D6. `effort` is checked at push against the vendor's set; refusal `bad_effort`.** Today a bad
+order effort passes push and raises an uncaught `ValueError` at spawn. Sets: claude
+`low|medium|high|xhigh|max`; codex `minimal|low|medium|high|xhigh`; agy `low|medium|high|xhigh|max`
+(the model may still refuse one at start; that is a start failure). `model` stays a free string
+checked by the vendor's pattern only.
+
+## Architecture
+
+**D7. Codex is built against documentation and a fake.** `codex` is not installed here and
+installing software on your machine was not asked for. The adapter follows rust-v0.174.0 docs and
+source; unverified points (the `apply_patch` hook payload, hook trust in `exec`, effort values,
+`auth.json` symlink behaviour, the stop signal) are listed in vendors.md section 5 and covered by
+a smoke script you can run once `codex` is installed. Codex is documented as experimental.
+
+**D8. Today's Claude shapes are the canonical internal formats; adapters translate at the edge.**
+Why: `guards.py` (1,800 lines), `hook.py`, the supervisor and telemetry are the safety model and
+are well tested; a neutral re-model of all of them would be a rewrite with real regression risk.
+Turned down: a new neutral event model with three translators.
+
+**D9. A session host process (`cluster host run`) gives Codex and `agy` the daemon they lack.**
+One detached process per session; it stays alive between turns, takes messages from an inbox
+directory, runs one CLI process per turn. Why: reconcile, the resume guards, stop and the roster
+assume a long-lived process with a pid; the host keeps those semantics, so `sessions.py` changes
+little. Turned down: (a) one detached process per turn with no host: "idle" would have no pid,
+which reconcile treats as a crash; (b) `codex app-server` and `agy acp`: richer, but two different
+protocols, one labelled experimental, and neither can gate every tool call by approvals;
+(c) `agy`'s long-lived `--input-format stream-json`: `agy` only, so the host would still be needed
+for Codex.
+
+**D10. Hooks stay the guard on every vendor; the timeout gap is accepted.** Codex and `agy` both
+have a pre-tool hook; both let the call run when the hook errors or times out. A shell wrapper
+turns every crash into a refusal (Codex: exit 2; `agy`: a deny reply), which leaves only the
+timeout. Mitigations kept: Codex sandbox, `agy` deny rules, the pre-push hooks, the supervisor as
+sole merger. Turned down: refusing to support vendors whose hooks can fail open.
+
+**D11. Tools the adapter does not know are refused** on Codex and `agy` (fail closed), with a short
+allowlist of harmless ones. Sub-agent, browser and web tools are refused. Why: `agy` lists 60
+tools; an unmapped tool would pass the path guards unseen. Cost: a new CLI version's new tool is
+refused until mapped; the refusal names the tool.
+
+**D12. Codex: one `CODEX_HOME` per session; login by `CODEX_API_KEY`, else a symlink to the user's
+`auth.json`.** Why per session: it is the only switch that keeps the user's global `AGENTS.md`,
+hooks, rules and memories out, and it keeps the cluster's hooks out of the user's home. Risk: the
+docs warn against sharing `auth.json`; a refresh may replace the link with a stale copy. Outcome
+then: `auth_failed`, the order pauses, `resume` after a re-link. Turned down: the user's real
+`CODEX_HOME` with `--ignore-user-config` (their global instructions and hooks would still load,
+and our hooks would have to go in by untested `-c` overrides).
+
+**D13. `agy` runs in the user's `~/.gemini`, with `toolPermission: "always-proceed"`.** No setting
+moves its home; a different `HOME` loses the login. So the user's global rules and hooks load
+(`user_memory: exclude` is not enforced for `agy`). Always-proceed, because headless `agy` silently
+skips any tool that would ask; the verified hook deny is the guard, as on Claude. Turned down:
+`proceed-in-sandbox` as the default (its limits on the store, git and the network are unprobed;
+the bundle can select it); agents with `inheritCustomizations: false` (whether workspace hooks
+still fire under it is unverified, and the hooks matter more than a lean context).
+
+**D14. `agy` identity comes from the host's environment**, because `.agents/hooks.json` is per
+tree, not per session (the lead and reviewers share the clone). Fallback: the payload's
+conversation id looked up in the store. Neither: refused.
+
+**D15. Lead wake without background commands**: the lead's prompt for such vendors says to end the
+turn; the supervisor's existing unread-event fallback delivers by resume with no delay. Turned
+down: the host running `cluster wait` for the session (a second identity path for verbs).
+
+**D16. Usage for hosted vendors is written by the host as canonical transcript entries**, one per
+turn. `api_calls` then counts turns and cache-write splits are zero. Telemetry stays one code path.
+
+**D17. Bundles: one manifest, an optional `vendors` table.** Top-level keys keep their Claude
+meaning; `vendors.<name>` carries role models, efforts, prompt variants and vendor options. Turned
+down: one bundle per vendor (three copies of four prompts to keep in step).
+
+## Process
+
+**D18. One branch, one draft PR, four phases**, each implemented, independently tested and reviewed
+by separate subagents (Opus 5.5) before the next starts. The orchestrator writes design and
+decisions only.
+
+**D19. Real-CLI probing is limited.** `agy`: a few tiny turns on its cheapest model, in scratch
+directories. Side effect seen: the first `agy` call self-updated the binary from 1.5.11 to 1.5.25
+(its own background updater; `agy update` was not run). Codex: none.
+
+## Added during the build
