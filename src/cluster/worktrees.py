@@ -17,7 +17,7 @@ import shutil
 import sqlite3
 from pathlib import Path
 
-from . import clones, gitcmd, layout, machines, prepush, trust
+from . import clones, gitcmd, layout, machines, prepush, vendors
 from .errors import VerbError
 from .orders import order_row
 
@@ -86,7 +86,8 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
             gitcmd.run("worktree", "add", "-q", "--no-track", "-b", branch, str(path), base,
                        cwd=clone)
     clones.tracked_settings(path)
-    trust.trust_dirs(conn, order_id, [path], config=config, home=home)
+    vendors.of(order_row(conn, order_id)).trust(conn, order_id, [path], config=config,
+                                                home=home)
     return path
 
 
@@ -98,7 +99,8 @@ def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, 
     cluster_id = order["cluster_id"]
     clone = layout.clone_dir(cluster_id, home)
     path = layout.task_worktree(cluster_id, task_id, home)
-    removed = bool(trust.untrust(conn, order_id, [path], config=config, home=home))
+    removed = bool(vendors.of(order).untrust(conn, order_id, [path], config=config,
+                                             home=home))
     if (clone / ".git").is_dir():
         if str(path.resolve()) in _registered(clone):
             gitcmd.run("worktree", "remove", "--force", str(path), cwd=clone)

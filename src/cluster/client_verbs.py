@@ -88,7 +88,7 @@ def _push(conn: sqlite3.Connection, a: argparse.Namespace) -> dict[str, Any]:
         default_branch=a.default_branch, title=a.title,
         brief=orders.read_brief(a.brief), kind=a.kind, pr=a.pr, depends_on=a.depends_on,
         model=a.model, effort=a.effort, ci_checks=a.ci_check, test_cmd=a.test_cmd,
-        ci_timeout_min=a.ci_timeout, bundle=a.bundle)
+        ci_timeout_min=a.ci_timeout, bundle=a.bundle, vendor=a.vendor)
     return orders.push(conn, args)
 
 
@@ -110,6 +110,7 @@ def _push_parser() -> Parser:
     p.add_argument("--test-cmd")
     p.add_argument("--ci-timeout", type=_int(1, 7 * 24 * 60), help="minutes, default 45")
     p.add_argument("--bundle", help="name@version")
+    p.add_argument("--vendor", help="the CLI every session runs on (default claude)")
     return p
 
 

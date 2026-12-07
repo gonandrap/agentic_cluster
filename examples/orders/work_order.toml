@@ -10,4 +10,5 @@ ci_checks = ["ci"]
 test_cmd = "make test"
 model = "claude-sonnet-5"
 effort = "medium"
+# vendor = "claude"   # optional: the CLI every session of the order runs on (default claude)
 brief = "Add a badge with the number of saved carts next to the cart icon in the header."

@@ -2,11 +2,15 @@
 
 Later steps add no tables or columns without a spec change. JSON columns: `depends_on,
 ci_checks, paths, usage, args, result, payload`. Times are REAL Unix seconds.
+
+Version 2 (docs/vendors.md): `orders.vendor` and `sessions.vendor`, the session CLI, `claude`
+for every row from before. A fresh store runs every migration in turn, so it ends with the
+same schema as a migrated one.
 """
 
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: Version 1: every table the spec names, created in one migration
 V1: tuple[str, ...] = (
@@ -206,7 +210,13 @@ V1: tuple[str, ...] = (
     "CREATE INDEX events_type ON events (type, id)",
 )
 
-MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1}
+#: Version 2: the session CLI of an order and of each session (docs/vendors.md, decision D4)
+V2: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN vendor TEXT NOT NULL DEFAULT 'claude'",
+    "ALTER TABLE sessions ADD COLUMN vendor TEXT NOT NULL DEFAULT 'claude'",
+)
+
+MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2}
 
 #: Indexes added within a schema version: no table or column changes, so the version stays and
 #: a store opens with or without them, by code from before or after. Each is created on open

@@ -114,13 +114,19 @@ def list_all(env: Mapping[str, str] | None = None, timeout: float = LIST_TIMEOUT
     return parse(p.stdout)
 
 
+def select(rows: Iterable[Row], ids: Iterable[str] = (), *,
+           names: re.Pattern[str] = NAME_PREFIX) -> list[Row]:
+    """The background rows that are the cluster's: a name the cluster gives, or a session id
+    in `ids` (the store's recorded ids). Any vendor's rows (`vendors.Vendor.roster`)"""
+    wanted = set(ids)
+    return [r for r in rows if r.kind == "background"
+            and (r.session_id in wanted or names.match(r.name))]
+
+
 def read(ids: Iterable[str] = (), *, names: re.Pattern[str] = NAME_PREFIX,
          env: Mapping[str, str] | None = None) -> list[Row]:
-    """One roster call; the background rows that are the cluster's: a name the cluster gives,
-    or a Claude session id in `ids` (the store's recorded ids)"""
-    wanted = set(ids)
-    return [r for r in list_all(env) if r.kind == "background"
-            and (r.session_id in wanted or names.match(r.name))]
+    """One `claude` roster call, `select`ed"""
+    return select(list_all(env), ids, names=names)
 
 
 def by_id(rows: Sequence[Row], session_id: str) -> Row | None:

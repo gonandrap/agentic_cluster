@@ -31,12 +31,19 @@ flags the settings file's `env` supplies it. Never by anything a tool call's com
   when first seen; the session goes `working` to `idle` (a `parked` one stays parked). They
   write no usage: the sessions step's `record_usage` is the only writer of those columns.
 
+**Vendors** (docs/vendors.md 3.3): `--vendor <name>` (default `claude`) names the session's
+CLI. Its adapter turns the CLI's stdin into the canonical (Claude-shaped) payload
+(`Vendor.hook_payload`; None refuses) and the canonical reply into the CLI's exit code and output
+(`Vendor.hook_reply`); both are identity for Claude, whose reply goes straight to the real
+streams. A vendor that is not enabled, or a payload the adapter cannot read, fails closed.
+
 PostToolUse, Stop and StopFailure never block: a failure is one line on stderr and exit 0.
 An event name the hook does not know exits 2 when the payload is shaped like a PreToolUse
 (fail closed), 0 otherwise. The hook never creates the store: without one a verb call is
 refused, and the other events do nothing.
 """
 
+import io
 import json
 import os
 import sys
@@ -93,19 +100,59 @@ def identity_env(argv: Sequence[str], environ: Mapping[str, str]
     return rest, env
 
 
+def vendor_arg(argv: Sequence[str]) -> tuple[list[str], str | None]:
+    """argv without `--vendor <name>`, and that name (None: not given). Without a value, or
+    given twice, is malformed"""
+    rest: list[str] = []
+    name: str | None = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--vendor":
+            if i + 1 >= len(argv) or name is not None:
+                raise ValueError("hook argument --vendor")
+            name = argv[i + 1]
+            i += 2
+            continue
+        rest.append(argv[i])
+        i += 1
+    return rest, name
+
+
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster hook [--home --session --role --branch] [<event>]`: the payload on stdin"""
+    """`cluster hook [--vendor --home --session --role --branch] [<event>]`: the payload on
+    stdin"""
     try:
         raw = sys.stdin.read()
     except Exception as e:  # noqa: BLE001 - fail closed, whatever the event
         print(f"cluster hook: unreadable stdin: {e}", file=sys.stderr)
         return 2
+    from . import vendors
+
+    try:
+        argv, name = vendor_arg(argv)
+        adapter = vendors.get(name)
+        payload = adapter.hook_payload(raw)
+    except Exception as e:  # noqa: BLE001 - an unknown vendor or an unreadable payload
+        print(f"cluster: refused (vendor): {e}", file=sys.stderr)
+        return 2 if _event_of(argv, raw) in (PRE, None) else 0
+    if payload is None:
+        print(f"cluster: refused (vendor): a {adapter.name} hook payload it cannot read",
+              file=sys.stderr)
+        return 2 if _event_of(argv, raw) in (PRE, None) else 0
     try:
         rest, env = identity_env(argv, os.environ)
     except ValueError as e:
         print(f"cluster: refused (identity): {e}", file=sys.stderr)
-        return 2 if _event_of(argv, raw) in (PRE, None) else 0
-    return run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+        return 2 if _event_of(argv, payload) in (PRE, None) else 0
+    if adapter.canonical_hooks:  # the reply is the CLI's own: straight to the real streams
+        code = run(rest, payload, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+        return adapter.hook_reply(vendors.HookReply(code)).code
+    out, err = io.StringIO(), io.StringIO()
+    code = run(rest, payload, env, out, err, check_agent=_check_agent)
+    reply = adapter.hook_reply(vendors.HookReply(code, out.getvalue(), err.getvalue()))
+    sys.stdout.write(reply.out)
+    sys.stderr.write(reply.err)
+    return reply.code
 
 
 def _check_agent(conn: Any, session_id: str, agent_type: str | None, *,

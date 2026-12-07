@@ -23,8 +23,10 @@ Tracked `hooks`, `permissions` and other keys are allowed and returned as `track
 `ensure_guard` (prepush) re-pins `core.hooksPath` at setup and on every lead refresh.
 
 Role definitions: by default the order's bundle (`orders.bundle`, else the packaged default) is
-loaded and `harness.install_agents` writes `.claude/agents/cluster-<role>.md` into the clone,
-listed in the clone's `info/exclude` so no commit carries them. `install_roles` replaces that.
+loaded and the order's vendor writes the files its CLI reads (`Vendor.prepare_tree`; Claude:
+`.claude/agents/cluster-<role>.md`) into the clone, listed in the clone's `info/exclude`
+(`Vendor.tree_excludes`) so no commit carries them. `install_roles` replaces that. Trust goes to
+the vendor's trust store (`Vendor.trust`).
 """
 
 import json
@@ -36,15 +38,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import gitcmd, harness, layout, prepush, trust
+from . import gitcmd, harness, layout, prepush, vendors
 from .errors import VerbError
 from .orders import order_row
 
 #: Writes the bundle's role definitions into a tree
 InstallRoles = Callable[[Path], Any]
 
-#: Untracked files the cluster writes into the clone, kept out of every commit
-EXCLUDES = ("/.claude/agents/cluster-*.md",)
+#: Untracked files the cluster writes into the clone for Claude, kept out of every commit
+EXCLUDES = vendors.get(vendors.DEFAULT).tree_excludes()
 
 
 #: Tracked settings files a tree may carry (project scope; `local` when committed)
@@ -119,9 +121,10 @@ def _clone(source: str, dest: Path) -> None:
     os.replace(partial, dest)
 
 
-def _configure(clone: Path, home: Path | None) -> None:
+def _configure(clone: Path, home: Path | None,
+               excludes: tuple[str, ...] = EXCLUDES) -> None:
     """First pin of `core.hooksPath` (a fresh clone has none); a changed pin is left for
-    `ensure_guard` to repair and report"""
+    `ensure_guard` to repair and report. `excludes`: the vendor's untracked files"""
     if gitcmd.run("config", "--local", "--get-all", "core.hooksPath", cwd=clone,
                   check=False).returncode == 1:
         gitcmd.run("config", "--local", "core.hooksPath", str(layout.hooks_dir("session", home)),
@@ -129,7 +132,7 @@ def _configure(clone: Path, home: Path | None) -> None:
     exclude = clone / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     lines = exclude.read_text().splitlines() if exclude.exists() else []
-    missing = [e for e in EXCLUDES if e not in lines]
+    missing = [e for e in excludes if e not in lines]
     if missing:
         exclude.write_text("\n".join([*lines, *missing]) + "\n")
 
@@ -184,11 +187,14 @@ def tracked_settings(tree: Path, rev: str = "HEAD") -> TrackedSettings:
     return out
 
 
-def order_roles(bundle_ref: str | None, home: Path | None = None) -> InstallRoles:
-    """The order's bundle (or the packaged default), installed by step 4's `install_agents`"""
+def order_roles(bundle_ref: str | None, home: Path | None = None,
+                vendor: str | None = None) -> InstallRoles:
+    """The order's bundle (or the packaged default), installed by the vendor's `prepare_tree`
+    (Claude: step 4's `install_agents`)"""
     bundle = harness.load(harness.bundle_dir(layout.home_dir(home),
                                              bundle_ref or harness.DEFAULT_REF))
-    return lambda tree: harness.install_agents(bundle, tree)
+    v = vendors.get(vendor)
+    return lambda tree: v.prepare_tree(tree, bundle)
 
 
 def refresh_lead_checkout(clone: Path, cluster_id: str,
@@ -216,15 +222,16 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
     if not source or source.startswith("-"):
         raise VerbError("bad_args", detail="bad project source")
     cluster_id, default_branch = order["cluster_id"], order["default_branch"]
+    v = vendors.of(order)
     if install_roles is None:
-        install_roles = order_roles(order["bundle"], home)
+        install_roles = order_roles(order["bundle"], home, v.name)
     branch = layout.cluster_branch(cluster_id, default_branch)
     layout.ensure_clusters_dir(home)
     prepush.ensure_hooks(home)
     _write_default_branch(cluster_id, default_branch, home)
     clone = layout.clone_dir(cluster_id, home)
     _clone(source, clone)
-    _configure(clone, home)
+    _configure(clone, home, v.tree_excludes())
     gitcmd.run("fetch", "-q", "--prune", "origin", cwd=clone)
     _check_remote_default(clone, default_branch)
     tracked_settings(clone, f"refs/remotes/origin/{default_branch}")  # before anything is pushed
@@ -237,6 +244,6 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
                   check=False).returncode == 0:
         gitcmd.run("branch", "-q", "-D", default_branch, cwd=clone)
     install_roles(clone)
-    trust.trust_dirs(conn, order_id, [clone], config=config, home=home)
+    v.trust(conn, order_id, [clone], config=config, home=home)
     return Clone(order_id, cluster_id, default_branch, clone, branch, head, found,
                  guard.tampered)

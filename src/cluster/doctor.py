@@ -43,9 +43,9 @@ _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
 
 
 def expected_indexes() -> list[str]:
-    """Every index the schema version and its additive indexes create"""
-    names = [m.group(1) for sql in schema.MIGRATIONS[schema.SCHEMA_VERSION]
-             if (m := _INDEX.match(sql.strip()))]
+    """Every index the schema's migrations and its additive indexes create"""
+    names = [m.group(1) for v in range(1, schema.SCHEMA_VERSION + 1)
+             for sql in schema.MIGRATIONS[v] if (m := _INDEX.match(sql.strip()))]
     return sorted({*names, *schema.ADDITIVE_INDEXES})
 
 

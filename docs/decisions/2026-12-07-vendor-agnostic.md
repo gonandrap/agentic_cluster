@@ -122,3 +122,42 @@ directories. Side effect seen: the first `agy` call self-updated the binary from
 (its own background updater; `agy update` was not run). Codex: none.
 
 ## Added during the build
+
+**D20. Registry by module presence plus an `enabled` flag** (phase 1). `vendors.KNOWN` lists
+`claude`, `codex`, `agy`; a name is registered when `cluster.vendors.<name>` exists and defines
+`VENDOR`, and accepted (push, spawn, hook) only when that adapter's `enabled` is true. Phases 2
+and 3 add a module; nothing in the core or the registry changes. Why: no second list to keep in
+step, and an adapter can land disabled until its tests pass. Turned down: an explicit name-to-class
+dict (one more edit per vendor); entry points (packaging for an internal seam).
+
+**D21. The adapter's process methods are thinner than vendors.md 3.1's table** (phase 1).
+`start(name, composed, prompt, cwd=, env=)` returns the printed short id only; the session id comes
+from the roster row `sessions` already waits for. `resume(session_id, message, cwd=, env=,
+full=(name, composed) | None)` returns `(short id or None, stderr)`, the stderr quoted when a copy
+is refused. `stop`/`remove`/`roster`/`settings_carried` take a short id and an environment rather
+than a store row. `settings_carried` (resume guard 2) is a member the table did not list: guard 2
+reads Claude's saved `respawnFlags`; a hosted vendor answers true. `classify` returns the error
+object, not just its code. Why: the guarded-resume logic, adoption by name and copy detection stay
+in `sessions.py` unchanged, so Claude's behaviour is byte-identical and a hosted vendor only has
+to supply these primitives. Turned down: moving the guards into the adapter (a rewrite of tested
+code for no phase-1 gain).
+
+**D22. `cluster hook --vendor`, absent means `claude`; Claude's hook command is not changed**
+(phase 1). The composed hook command carries no `--vendor` for Claude, so settings goldens stay
+byte-identical. `Vendor.canonical_hooks` true (Claude): the hook writes to the real streams as
+before (the refusal line is flushed before the best-effort refusal record) and `hook_reply` sees
+only the exit code; false: output is buffered and `hook_reply` rewrites code and streams. An
+unknown vendor, a malformed `--vendor`, or `hook_payload` returning None fails closed (2 on a
+PreToolUse-shaped event, 0 on the others, as for identity errors). `cluster.vendors` imports no
+`sqlite3` at module level (the hook's allow path is tested for it).
+
+**D23. The supervisor reads one roster per vendor with a watched session, none without** (phase
+1). `sessions.read_roster` merges the rosters of the enabled vendors of `spawning|working|idle|
+parked` sessions. Before, every reconcile tick ran `claude agents` even with no session; now no
+CLI is called then. Why: a machine without `claude` must be able to run a `codex` order (phase 2).
+Effect on Claude: one fewer `claude agents` call per idle tick; nothing else.
+
+**D24. Efforts and models are checked against the order's vendor everywhere** (phase 1): push
+(`bad_effort`), `task new --effort` (`bad_args`, as before, with the vendor's set) and
+`sessions.spawn` (`Vendor.efforts`, `Vendor.check_model`). `--vendor claude` given explicitly is
+normalised out of `args_hash`, so it is the same push as no flag.

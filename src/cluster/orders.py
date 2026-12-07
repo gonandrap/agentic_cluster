@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import CONTRACT, db, events, harness, home, idempotency, ids, machines
+from . import CONTRACT, db, events, harness, home, idempotency, ids, machines, vendors
 from .errors import VerbError
 
 MAX_BRIEF_BYTES = 64 * 1024
@@ -20,7 +20,9 @@ DEAD = ("cancelled", "failed")
 
 @dataclass(frozen=True)
 class PushArgs:
-    """A push's arguments after normalisation; their canonical JSON is the order's args_hash"""
+    """A push's arguments after normalisation; their canonical JSON is the order's args_hash.
+    `vendor` is in it only when it is not the default, so a push from before vendors existed
+    (or one that leaves `--vendor` out) hashes as it always did"""
 
     order_id: str
     project: str
@@ -37,9 +39,17 @@ class PushArgs:
     test_cmd: str | None = None
     ci_timeout_min: int = DEFAULT_CI_TIMEOUT_MIN
     bundle: str | None = None
+    vendor: str = vendors.DEFAULT
+
+    def hashed(self) -> dict[str, Any]:
+        """The arguments the hash covers"""
+        args = asdict(self)
+        if args["vendor"] == vendors.DEFAULT:
+            del args["vendor"]
+        return args
 
     def digest(self) -> str:
-        return idempotency.args_hash(asdict(self))
+        return idempotency.args_hash(self.hashed())
 
 
 def read_brief(value: str) -> str:
@@ -72,15 +82,18 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
               kind: str = "work", pr: int | None = None, depends_on: list[str] | None = None,
               model: str | None = None, effort: str | None = None,
               ci_checks: list[str] | None = None, test_cmd: str | None = None,
-              ci_timeout_min: int | None = None, bundle: str | None = None) -> PushArgs:
-    """Normalised push arguments; the brief is already resolved to its content"""
+              ci_timeout_min: int | None = None, bundle: str | None = None,
+              vendor: str | None = None) -> PushArgs:
+    """Normalised push arguments; the brief is already resolved to its content. No vendor:
+    the default"""
     return PushArgs(order_id=order_id.strip(), project=project.strip(), repo=repo.strip(),
                     default_branch=default_branch.strip(),
                     title=title.strip(), brief=brief, kind=kind, pr=pr,
                     depends_on=_split(depends_on), model=model, effort=effort,
                     ci_checks=_split(ci_checks), test_cmd=test_cmd or None,
                     ci_timeout_min=DEFAULT_CI_TIMEOUT_MIN if ci_timeout_min is None
-                    else ci_timeout_min, bundle=bundle)
+                    else ci_timeout_min, bundle=bundle,
+                    vendor=(vendor or "").strip() or vendors.DEFAULT)
 
 
 def _invalid(a: PushArgs) -> tuple[str, str] | None:
@@ -106,6 +119,11 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
         return "no_ci", "neither --ci-check nor --test-cmd"
     if a.order_id in a.depends_on:
         return "cycle", "an order cannot depend on itself"
+    if not vendors.enabled(a.vendor):
+        return "unknown_vendor", f"vendor must be one of {', '.join(vendors.names())}"
+    efforts = vendors.get(a.vendor).efforts
+    if a.effort is not None and a.effort not in efforts:
+        return "bad_effort", f"{a.vendor} takes effort {', '.join(efforts)}"
     return None
 
 
@@ -137,7 +155,7 @@ def _store_rejection(conn: sqlite3.Connection, a: PushArgs, digest: str, reason:
     events.append(conn, "rejected", project=a.project or None, order_id=a.order_id or None,
                   reason=reason, ts=ts)
     idempotency.record_command(conn, command_id=rejection_key(a.order_id), verb="push",
-                               mode="S", args=asdict(a), digest=digest, order_id=a.order_id,
+                               mode="S", args=a.hashed(), digest=digest, order_id=a.order_id,
                                state="failed", result=refusal.payload(), error=reason, now=ts)
     return refusal
 
@@ -211,11 +229,11 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
     conn.execute(
         "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, pr, title,"
         " brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle,"
-        " default_branch, state, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?)",
+        " default_branch, state, created_at, updated_at, vendor)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?)",
         (a.order_id, cluster_id, digest, a.project, a.repo, a.kind, a.pr, a.title, a.brief,
          json.dumps(a.depends_on), json.dumps(a.ci_checks), a.test_cmd, a.ci_timeout_min,
-         a.model, a.effort, a.bundle, a.default_branch, ts, ts))
+         a.model, a.effort, a.bundle, a.default_branch, ts, ts, a.vendor))
     envelope = {"project": a.project, "order_id": a.order_id, "cluster_id": cluster_id, "ts": ts}
     events.append(conn, "accepted", state="held", **envelope)
     for dep in a.depends_on:

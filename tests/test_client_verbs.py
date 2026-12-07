@@ -473,7 +473,7 @@ def test_status_live_count_held_queue_and_clusters(cli, conn):
     assert c1["tasks"][0]["sessions"][0]["session_id"] == "s-w"
     assert set(c1["tasks"][0]["sessions"][0]) == {
         "session_id", "role", "state", "start_context", "last_wake_calls", "last_wake_reads",
-        "usage", "cache_hit_rate", "resumes", "resume_cache_writes"}
+        "usage", "cache_hit_rate", "resumes", "resume_cache_writes", "vendor"}
     assert c1["questions"][0]["question_id"] == "q-1"
     assert out["projects"]["other"]["held"] == ["x-1"]
     code, one = cli("status", "--project", "other")
@@ -504,7 +504,7 @@ def test_events_cursor_through_cli(cli):
 
 
 def test_too_new_schema_is_reported_not_crashed(cli, conn):
-    conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+    conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
     code, out = cli("status")
     assert (code, out["ok"], out["error"]) == (4, False, "schema_too_new")
 
