@@ -2,7 +2,7 @@
 
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
-age_s, loop, down, detail}, order_waits, stalls, problems}`. The store's content is never
+age_s, loop, down, detail}, processes, order_waits, stalls, problems}`. The store's content is never
 written: it is opened read-only (`mode=ro`), never created or migrated (a missing store is
 reported). Reading a WAL store as any SQLite reader does may create its `-wal` / `-shm`
 companion files when absent; the database itself is unchanged. The thin client's
@@ -29,6 +29,11 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   inbox`'s `stalls` (`{order_id, project, title, state, since, minutes, waiting_on, detail}`;
   `waiting_on` names each review assigned to an idle or gone reviewer and since when, idle
   sessions, unanswered questions, CI pending, another order); null without a readable store.
+- `processes` (additive): the long-running cluster processes alive on this home (`cluster
+  supervisor run`, `cluster client run`, `cluster ui`), from the records each writes as it
+  starts (`procs`): `{kind, pid, version, commit, started_at, stale}`; `stale` when it runs
+  other code than the installed package (it was not restarted after an install), which is
+  also a problem line naming it.
 - `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
   newer schema, missing indexes, no or unreadable tick, an order waiting on another order
   past `wait_minutes`: which order, its PR, and that the PR's merge clears it; a stall and
@@ -43,7 +48,18 @@ import sqlite3
 from importlib import metadata
 from typing import Any
 
-from . import CONTRACT, __version__, boundary, db, graph, home, schema, stalls, whyheld
+from . import (
+    CONTRACT,
+    __version__,
+    boundary,
+    db,
+    graph,
+    home,
+    procs,
+    schema,
+    stalls,
+    whyheld,
+)
 
 DIST = "agentic-cluster"
 _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
@@ -108,6 +124,7 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         out["client_loop"] = {k: loop[k] for k in out["client_loop"]}
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
+    problems += _processes(out, version, commit)
     out["order_waits"] = None
     out["stalls"] = None
     if out["db_exists"] and out["schema_version"]:
@@ -115,6 +132,28 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems += _stalls(out, path, loop, ts)
     out["problems"] = problems
     return out
+
+
+def _processes(out: dict[str, Any], version: str, commit: str | None) -> list[str]:
+    """`processes`: the live records (`procs.listed`); a problem line for each that runs other
+    code than the installed package. Never raised"""
+    try:
+        found = procs.listed()
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        out["processes"] = None
+        return [f"process records unreadable: {type(exc).__name__}: {exc}"]
+    rows = []
+    problems = []
+    for p in found:
+        old = procs.stale(p, version, commit)
+        rows.append({k: p[k] for k in ("kind", "pid", "version", "commit", "started_at")}
+                    | {"stale": old})
+        if old:
+            problems.append(
+                f"{p['kind']} (pid {p['pid']}) runs {procs.short(p['commit'], p['version'])},"
+                f" installed is {procs.short(commit, version)}: restart it")
+    out["processes"] = rows
+    return problems
 
 
 #: Seconds a doctor waits for a locked store before reporting it
@@ -214,6 +253,9 @@ def render(r: dict[str, Any]) -> str:
         f"client loop {r['client_loop']['loop'] or '-'},"
         f" last tick {_when(r['client_loop']['age_s'])}",
     ]
+    lines += [f"process     {p['kind']} pid {p['pid']}"
+              f" ({procs.short(p['commit'], p['version'])})" + (" STALE" if p["stale"] else "")
+              for p in r.get("processes") or []]
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)
 

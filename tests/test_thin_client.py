@@ -379,9 +379,31 @@ def test_second_run_refused_while_one_holds_the_lock(cluster_home):
 def test_run_stops_cleanly_when_asked(h):
     c = h.client()
     ticks = []
-    c.tick = lambda: ticks.append(1)  # type: ignore[method-assign]
+    c.tick = lambda *_: ticks.append(1)  # type: ignore[method-assign]
     c.run(lambda: len(ticks) >= 2, sleep=lambda s: None)
     assert len(ticks) == 2
+
+
+def test_a_stop_finishes_the_step_in_flight_and_starts_no_later_one(h):
+    """SIGTERM mid-tick (`client run` under its unit's `KillMode=mixed`): the step in flight
+    runs to its end, the later ones wait for the next run"""
+    from cluster.thin_client.client import TICK_STEPS
+
+    c = h.client()
+    ran: list[str] = []
+    stop = {"now": False}
+    for name in TICK_STEPS:
+        def step(name: str = name) -> None:
+            ran.append(name)
+            if name == "deliver_answers":
+                stop["now"] = True  # the signal arrives during this step
+        setattr(c, name, step)
+    assert c.tick(lambda: stop["now"]) == list(TICK_STEPS[3:])
+    assert ran == ["drain_events", "judge_questions", "deliver_answers"]
+    ran.clear()
+    assert c.run(lambda: stop["now"], sleep=lambda s: None) is None and ran == []
+    stop["now"] = False
+    assert c.tick() == [] and ran == list(TICK_STEPS)
 
 
 # -- the PR to the default branch
@@ -809,6 +831,7 @@ def test_client_reads_the_cluster_only_through_verbs():
     import ast
 
     allowed = {"boundary", "home", "client_verbs", "cli"}  # output, paths, argparse, verbs
+    allowed |= {"procs", "units"}  # its own process record, its unit's text: not the store
     root = Path(__file__).parent.parent / "src" / "cluster" / "thin_client"
     allowed.add("CONTRACT")
     for path in root.glob("*.py"):

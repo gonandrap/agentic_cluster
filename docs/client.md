@@ -22,7 +22,8 @@ nothing of that kind to surface yet.
 ## Commands
 
 ```bash
-cluster client run                        # the loop; Ctrl-C or SIGTERM ends it after the tick
+cluster client run                        # the loop; Ctrl-C or SIGTERM ends it after the step in flight
+cluster client unit                       # a systemd user unit for it (below)
 cluster client run --once                 # one tick (for cron or a test)
 cluster client push examples/orders/feature.toml
 cluster client push --check my-order.toml # validate only
@@ -43,6 +44,40 @@ cluster answer q-1a2b3c4d "Use SQLite" --project app --command-id c-1   # the ve
 Only one `client run` at a time (`flock` on `$CLUSTER_HOME/client.lock`); a second one exits with
 `client_running`. Every command prints one JSON object (`--json`: on one line); `run` also prints
 its notices, one line each, before that object.
+
+## Running the loop as a service
+
+`cluster client unit` prints a systemd user unit for `client run`, as `cluster supervisor unit`
+does for the supervisor: the absolute `cluster`, `CLUSTER_HOME` and the `PATH` captured when it
+is printed, `Restart=on-failure`, `After=cluster-supervisor.service`, and `KillMode=mixed` with
+`TimeoutStopSec=90`. A stop sends SIGTERM to the loop only: the step in flight (a `cluster` or
+`gh pr view` child included) runs to its end, no later step of the tick starts, and the loop
+exits 0. Each step is resumable from `client/state.json`, so the next start continues.
+
+```bash
+cluster client unit > ~/.config/systemd/user/cluster-client.service
+systemctl --user daemon-reload
+systemctl --user enable --now cluster-client
+```
+
+**Moving off the transient unit.** A loop started with `systemd-run --user --unit=cluster-client
+... client run` runs in a transient unit: it has no file, is gone once stopped, and its
+`KillMode` is the default (every child signalled). One-time migration, at a quiet moment (no
+session `working` or `spawning`):
+
+```bash
+cluster client unit > ~/.config/systemd/user/cluster-client.service   # with CLUSTER_HOME set
+systemctl --user kill --kill-whom=main --signal=SIGTERM cluster-client  # the loop only
+while systemctl --user is-active --quiet cluster-client; do sleep 1; done
+systemctl --user reset-failed cluster-client 2>/dev/null || true       # forget the transient unit
+systemctl --user daemon-reload
+systemctl --user enable --now cluster-client
+systemctl --user cat cluster-client | grep -E 'KillMode|ExecStart'     # the file, not a transient
+```
+
+The supervisor's unit file is replaced the same way (`cluster supervisor unit >
+~/.config/systemd/user/cluster-supervisor.service`, `daemon-reload`): the new one adds
+`KillMode=mixed` and `TimeoutStopSec=180`; it takes effect at the unit's next start.
 
 ## The body of the PR to the default branch
 

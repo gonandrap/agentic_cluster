@@ -277,19 +277,9 @@ def session_live(conn: sqlite3.Connection, session_id: str | None) -> bool:
 
 def git(*args: str, cwd: Path, check: bool = True, config: Sequence[str] = (),
         timeout: float = GIT_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
-    """`gitcmd.run` with a timeout: a hung git raises `GitError` (code 124), never blocks"""
-    argv = ["git"]
-    for item in config:
-        argv += ["-c", item]
-    argv += list(args)
-    try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=gitcmd.env(),
-                           timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        raise gitcmd.GitError(argv[1:], 124, f"timed out after {int(timeout)} s") from exc
-    if check and p.returncode != 0:
-        raise gitcmd.GitError(argv[1:], p.returncode, p.stderr)
-    return p
+    """`gitcmd.run` with a timeout: a hung git raises `GitError` (code 124), never blocks;
+    a git killed by a signal raises too, `check` or not (its exit code is no answer)"""
+    return gitcmd.run(*args, cwd=cwd, check=check, config=config, timeout=timeout)
 
 
 def out(*args: str, cwd: Path, config: Sequence[str] = ()) -> str:
