@@ -204,7 +204,8 @@ def _merged_at(conn: sqlite3.Connection, order_id: str, number: int,
 #: The per-PR review durations (seconds), summed per round and per order. The first three are
 #: gross (wall time, paused time included: their meaning since they were added); the last four,
 #: additive, split the review and review-repair times into the part the order was not paused
-#: (`*_net_s`) and the part it was (`*_paused_s`): net + paused = gross
+#: (`*_net_s`) and the part it was (`*_paused_s`): net + paused = gross. Per PR: unlike the
+#: order's phases (`phases`), where CI repair wins over a review repair at the same second
 DURATIONS = ("review_time_s", "wait_before_review_s", "repair_time_s",
              "review_time_net_s", "review_time_paused_s", "repair_time_net_s",
              "repair_time_paused_s")

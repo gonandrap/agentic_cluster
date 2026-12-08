@@ -297,8 +297,8 @@ never estimated. A PR object also carries:
 | `review_time_s` | the sum over its reviews of verdict_at - started_at |
 | `wait_before_review_s` | opened_at -> first_review_started_at |
 | `repair_time_s` | the sum over its failed reviews followed by another review of the next review's started_at - the failed verdict_at (0 when none failed) |
-| `review_time_net_s`, `review_time_paused_s` | additive: `review_time_s` split into the part the order was not paused (net) and the part it was (`orderwait.pause_spans`, the pauses the order cost reads): net + paused = `review_time_s`; null when it is |
-| `repair_time_net_s`, `repair_time_paused_s` | additive: the same split of `repair_time_s` (the review repair). The CI-red repair of the PR to the default branch is an order-level figure: `cost.phases.ci_repair` |
+| `review_time_net_s`, `review_time_paused_s` | additive: `review_time_s` split into the part the order was not paused (net) and the part it was (`orderwait.pauses`, as on main): net + paused = `review_time_s`; null when it is. A per-PR figure: PRs reviewed at once each count the same seconds, unlike `cost.phases` |
+| `repair_time_net_s`, `repair_time_paused_s` | additive: the same split of `repair_time_s` (the review repair). Rule against `cost.phases`: this PR's fail -> next review counts here whatever else the order did; in the phases, a second the order was also repairing a red PR to the default branch is `ci_repair` (CI repair wins), so the two can differ. The CI-red repair of the PR to the default branch is an order-level figure: `cost.phases.ci_repair` |
 
 The three durations are seconds, null when a time they need is null (all null with no review).
 
@@ -492,36 +492,50 @@ that matches winning: `held` (push -> release); `waiting_on_orders` (a wait on o
 branch turned red, `finishing -> running` with reason `ci_red`, until the order's next move to
 `finishing`, i.e. the lead's `complete` putting the repaired head back in CI, or its end),
 `review` (a review under way on any of its PRs: reviewer spawn -> verdict), `review_repair` (a
-failed verdict -> that PR's next review start), `work` (the rest). Each phase is `{net_s,
-paused_s}`: its seconds the order was not paused and those it was (pauses and holds in place, the
-spans `orderwait.pause_spans` derives, the same the order cost's `paused_*_s` and `orderwait`'s
-unpaused waits read). Fields besides the phases: `basis`, `open`, `wall_s`, `paused_s` (every
-paused second, = the sum of the phases' `paused_s` plus any unplaced), `paused_usage_limit_s`,
-`paused_other_s`, `ci_repairs` (times the PR to the default branch turned red),
-`ci_repairs_completed` (those followed by a move back to `finishing`), `ci_repair_spans` (`[{since,
-until, net_s, paused_s, outcome}]`, outcome `repaired`, `open`, or the end state when the order
-ended first, e.g. `cancelled`), `review_repairs`, `complete`, and `reconciliation: {identity, sum_s,
-unplaced_s, difference_s, balanced}`: the phases' `net_s` + `paused_s` + `unplaced_s` = `wall_s`
-(within 1 s of rounding). They agree with the order cost: `held` net + paused =
-`held_before_release_s`, `waiting_on_orders` net = `waiting_on_orders_s`, `waiting_for_merge` net =
-`ready_for_main_s`, `paused_s` = `paused_usage_limit_s` + `paused_other_s`, and `work` + `review` +
-`review_repair` + `ci_repair` + `finishing` net = `working_s`.
+failed verdict -> that PR's next review start), `work` (the rest). CI repair wins over a review or
+a review repair under way at the same second, so a PR's `repair_time_net_s` can exceed the
+order's `review_repair`. Each phase is `{net_s, paused_s}`: its seconds the order was not paused
+and those it was (pauses and holds in place: `ordercost.pause_spans`, the derivation the order
+cost's `paused_*_s` use, run on the phases' event view below). Fields besides the phases:
+`basis`, `open`, `wall_s`, `paused_s` (every paused second, = the sum of the phases' `paused_s`
+plus any unplaced), `paused_usage_limit_s`, `paused_other_s`, `ci_repairs` (times the PR to the
+default branch turned red), `ci_repairs_completed` (those followed by a move back to
+`finishing`), `ci_repair_spans` (`[{since, until, net_s, paused_s, outcome}]`, outcome `repaired`,
+`open`, or the end state when the order ended first, e.g. `cancelled`; a span is clamped to the
+order's life, never reversed), `ci_unattributed_moves` (moves from `finishing` back to `running`
+naming no reason: not attributed to CI, their span `unplaced_s`), `review_repairs`, `complete`
+(no null phase and no unattributed move), and `reconciliation`.
+
+`reconciliation`: `{identity, sum_s, unplaced_s, difference_s, balanced}`: the phases' `net_s` +
+`paused_s` + `unplaced_s` = `wall_s` (within 1 s of rounding); and `vs_cost_fields` (each of
+`wall_s`, `held_before_release_s` (held net + paused), `paused_s` (against `paused_usage_limit_s` +
+`paused_other_s`), `waiting_on_orders_s`, `ready_for_main_s` (`waiting_for_merge` net) and
+`working_s` (`work` + `review` + `review_repair` + `ci_repair` + `finishing` net) as `{phases,
+cost, difference_s}`) with `agrees_with_cost_fields` (every difference within 1 s).
+
+Event times: the phases read the order's `cluster_state` events in commit order with each time
+raised to the one committed before it when it is earlier (the queue stamps a move with its
+tick's start; other writes use the clock), so no phase is negative. Only the phases read that
+view. The order cost's older fields, `orderwait.pauses` / `unpaused` / `last_unpaused` and
+everything the supervisor decides read the raw times exactly as before, so on skewed events the
+net phases and those gross fields can disagree slightly: `vs_cost_fields` reports each
+difference (for example `wall_s` 700 against 650 when the merge event was stamped 50 s before
+the move it follows) and `agrees_with_cost_fields` is false. Whether the legacy path should handle
+skew too is a separate change, not this one.
 
 What the store does not have is null with a reason, never 0, and its seconds are `unplaced_s`:
 `{net_s: null, paused_s: null, reason}` with reason `no_state_events` (no `cluster_state` event:
-every state-derived phase), `review_start_unknown` (a review whose start is unknown: `work`,
-`review`, `review_repair`) or `ci_red_reason_unknown` (a move from `finishing` back to `running`
-naming no reason: `ci_repair`). Event times are read in commit order and never go back (an event
-stamped before one committed earlier is read at that one's time), so no duration is negative.
+every state-derived phase) or `review_start_unknown` (a review whose start is unknown: `work`,
+`review`, `review_repair`). Cost: one sort of the span boundaries, then one pass.
 
 Field names: `review_time_s`, `repair_time_s` and the order cost's time fields keep their meaning
-(gross: `status`, the golden report test and these docs read them); the net figures are new fields
-(`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration of the contract.
+and values (gross: `status`, the golden report test and these docs read them); the net figures
+are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration of the contract.
 
-`report --orders` adds `phase_aggregates: {basis, overall, projects: {<project>}}`: per phase (and
-`paused`) over the listed orders, the NET seconds `{orders, total_s, mean_s, median_s,
-excluded_null}`: an order whose figure is null is left out of that phase and counted in
-`excluded_null`; and `ci_repairs`, their sum.
+`report --orders` adds `phase_aggregates: {basis, overall, projects: {<project>}}`: per block
+`orders` and `open_orders` (open orders are included, measured to now), per phase (and `paused`)
+the NET seconds `{orders, total_s, mean_s, median_s, excluded_null}` (an order whose figure is
+null is left out of that phase and counted in `excluded_null`), and `ci_repairs`, their sum.
 
 `report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
 `overall`, `store` (every cluster-session call of the listed orders, own transcripts and

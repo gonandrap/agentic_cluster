@@ -62,12 +62,17 @@ phase, every figure net of paused time with the paused part apart:
   review          a review under way on any of its PRs (reviewer spawn -> verdict)
   review repair   a failed review -> that PR's next review starting
   CI repair       the PR to the default branch turned red (finishing -> running, ci_red)
-                  -> the order back at finishing (the repaired head in CI again) or its end
+                  -> the order back at finishing (the repaired head in CI again) or its end;
+                  it wins over a review or review repair at the same time, so a PR's
+                  repair net can exceed the order's review repair
   finishing       the PR to the default branch: sync, create, CI on its head
   waiting on orders   held at finishing by other orders
   waiting for merge   ready_for_main, the human merge
   net phases + paused + unplaced = wall (reconciliation); a phase the store cannot place
-  (events from before they existed) is null with a reason, its time unplaced, never 0."""
+  (events from before they existed) is null with a reason, its time unplaced, never 0; a
+  move back to running naming no reason is counted (unattributed), its time unplaced.
+  The phases read event times never going back; the older fields read them raw, as
+  before: on skewed events they can differ, and the report says by how much."""
 
 
 def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
@@ -384,9 +389,15 @@ def _phase_lines(ph: dict[str, Any] | None) -> list[str]:
                f" ({ph['ci_repairs_completed']} back to finishing)"
                + "".join(f"; {_t(x['since'])} {x['outcome']} net {_dur(x['net_s'])}"
                          f" paused {_dur(x['paused_s'])}" for x in reps)
-               + f"; review repairs: {ph['review_repairs']}")
+               + f"; review repairs: {ph['review_repairs']}"
+               + (f"; unattributed moves back to running: {ph['ci_unattributed_moves']}"
+                  if ph.get("ci_unattributed_moves") else ""))
     out.append(f"  reconciliation: net + paused + unplaced = {_dur(rc['sum_s'])}, wall"
                f" {_dur(ph['wall_s'])}" + ("" if rc["balanced"] else " (NOT BALANCED)"))
+    if rc.get("agrees_with_cost_fields") is False:
+        diffs = ", ".join(f"{k} {v['difference_s']:+}s" for k, v in rc["vs_cost_fields"].items()
+                          if v["difference_s"])
+        out.append(f"  differs from the time line above (skewed event times): {diffs}")
     return out
 
 

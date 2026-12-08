@@ -123,10 +123,43 @@ def _usage_add(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, 
 # -- times
 
 
-#: The order's `cluster_state` events, clock skew evened out, and its pauses by reason: the one
-#: derivation `orderwait` keeps (its `pauses` and `unpaused` read the same), never a second one
-_cluster_events = orderwait.state_events
-pause_spans = orderwait.pause_spans
+def _cluster_events(conn: sqlite3.Connection, oid: str) -> list[tuple[float, dict[str, Any]]]:
+    out = []
+    for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND"
+                          " type = 'cluster_state' ORDER BY id", (oid,)):
+        try:
+            p = json.loads(r[1])
+        except ValueError:
+            continue
+        if isinstance(p, dict):
+            out.append((float(r[0]), p))
+    return out
+
+
+def pause_spans(evs: list[tuple[float, dict[str, Any]]], now: float
+                ) -> list[tuple[float, float, str]]:
+    """The order's pauses as `(start, end, reason)`: as `orderwait.pauses` (a move to `paused`
+    or a hold in place starts one; the move out of `paused`, the hold lifted or the order's
+    end closes it), split where a pause changes its reason (a usage-limit pause the client
+    takes over: `from` = `to`)"""
+    out: list[tuple[float, float, str]] = []
+    start: float | None = None
+    reason = ""
+    for ts, p in evs:
+        if p.get("to") == "paused" or p.get("held") is True:
+            new = str(p.get("reason") or "")
+            if start is None:
+                start, reason = ts, new
+            elif new != reason:
+                out.append((start, ts, reason))
+                start, reason = ts, new
+        elif start is not None and (p.get("held") is False or p.get("from") == "paused"
+                                    or p.get("to") in TERMINAL):
+            out.append((start, ts, reason))
+            start = None
+    if start is not None:
+        out.append((start, max(start, now), reason))
+    return out
 
 
 def _state_spans(evs: list[tuple[float, dict[str, Any]]], state: str, now: float
@@ -423,12 +456,17 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
     times = _times(conn, o, rows, evs, now)
     waiting = times.pop("_waiting")
     wait_spans = times.pop("_wait_spans")
+    # the phases read the events in their own monotone view; every field above reads them raw,
+    # as before (`reconciliation.vs_cost_fields` reports any difference)
+    mono = phases.monotone(evs)
+    mono_end = phases.end_of(mono)
     phase_obj = phases.partition(
         pushed=times["pushed_at"],
-        end=times["ended_at"] if times["ended_at"] is not None else now,
-        released=times["released_at"], open_=times["ended_at"] is None, evs=evs,
-        pauses=pause_spans(evs, now), waits=wait_spans,
-        reviews=telemetry.reviews_of(conn, oid))
+        end=(mono_end if mono_end is not None
+             else times["ended_at"] if times["ended_at"] is not None else now),
+        released=times["released_at"], open_=times["ended_at"] is None, evs=mono,
+        pauses=pause_spans(mono, now), waits=wait_spans,
+        reviews=telemetry.reviews_of(conn, oid), cost_times=times)
     sub_state = subagents.load(conn, oid)
 
     roles: dict[str, dict[str, Any]] = {}

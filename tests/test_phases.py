@@ -262,8 +262,6 @@ def test_orders_from_before_the_events_existed_are_null_with_a_reason(conn):
 
     f.order(conn, "o-2", state="merged")
     _states(conn, *BUILD, (300, "running", "finishing", "complete"),
-            (310, "finishing", "running", None),  # type: ignore[arg-type]
-            (400, "running", "finishing", "complete"),
             (500, "finishing", "merged", "merged"), oid="o-2")
     _pr(conn, 11, 20, oid="o-2")
     with db.write(conn):  # a verdict whose reviewer left no trace of its start
@@ -274,15 +272,33 @@ def test_orders_from_before_the_events_existed_are_null_with_a_reason(conn):
     ph = _cost(conn, 900, "o-2")["phases"]
     for k in phases.RUNNING:
         assert ph[k]["net_s"] is None and ph[k]["reason"] == "review_start_unknown"
-    assert ph["ci_repair"] == {"net_s": None, "paused_s": None,
-                               "reason": "ci_red_reason_unknown"}
-    assert ph["finishing"]["net_s"] == 10 + 100
-    assert ph["reconciliation"]["unplaced_s"] == 500 - 10 - 110
+    assert ph["finishing"]["net_s"] == 200
+    assert ph["reconciliation"]["unplaced_s"] == 300 - 10
     _balanced(ph)
 
 
-def test_clock_skew_never_makes_a_duration_negative(conn):
-    """Events committed later but stamped earlier: each is read at the latest earlier time"""
+def test_a_move_back_to_running_with_no_reason_is_counted_not_a_null_ci_repair(conn):
+    """The attributable CI repairs are still timed; the unattributed move is counted and its
+    span unplaced"""
+    f.order(conn, "o-1", state="merged", main_pr=20)
+    _states(conn, *BUILD, (100, "running", "finishing", "complete"),
+            (110, "finishing", "running", None),  # type: ignore[arg-type]
+            (200, "running", "finishing", "complete"),
+            (210, "finishing", "running", "ci_red"),
+            (300, "running", "finishing", "complete"),
+            (310, "finishing", "ready_for_main", "green"),
+            (400, "ready_for_main", "merged", "merged"))
+    ph = _cost(conn, 900)["phases"]
+    assert ph["ci_repair"] == {"net_s": 90.0, "paused_s": 0.0}
+    assert (ph["ci_repairs"], ph["ci_unattributed_moves"]) == (1, 1)
+    assert ph["reconciliation"]["unplaced_s"] == 90 and ph["complete"] is False
+    _balanced(ph)
+
+
+def test_clock_skew_never_makes_a_duration_negative_and_the_old_fields_keep_main_values(conn):
+    """Events committed later but stamped earlier (the queue stamps a move with its tick's
+    start): the phases read each at the latest earlier time; the order cost's older fields
+    keep main's values (raw times), and the difference is reported, not hidden"""
     f.order(conn, "o-1", state="merged", main_pr=20)
     _states(conn, *BUILD, (300, "running", "finishing", "complete"),
             (290, "finishing", "running", "ci_red"),  # stamped before the move it follows
@@ -295,20 +311,156 @@ def test_clock_skew_never_makes_a_duration_negative(conn):
     ph = c["phases"]
     _balanced(ph)
     assert ph["ci_repair"]["net_s"] == 0 and ph["ci_repair"]["paused_s"] == 200
-    assert ph["wall_s"] == 700 == c["wall_s"]
     assert all(x["net_s"] >= 0 and x["paused_s"] >= 0 for x in ph["ci_repair_spans"])
+    assert (c["wall_s"], c["paused_usage_limit_s"], c["working_s"]) == (650, 220, 420)
+    assert ph["wall_s"] == 700
+    rc = ph["reconciliation"]
+    assert rc["vs_cost_fields"]["wall_s"] == {"phases": 700, "cost": 650, "difference_s": 50}
+    assert rc["vs_cost_fields"]["paused_s"]["difference_s"] == -20
+    assert rc["agrees_with_cost_fields"] is False
+
+
+#: main's values of the order cost's time fields and of the supervisor's pause helpers for
+#: these sequences (computed on main's code, hard-coded): this change must not move them.
+#: `(t, from, to, reason, held)`; `skew_hold` shows main's reversed spans on skewed holds,
+#: frozen as they are (a follow-up, not this change)
+LEGACY = {
+    "skew": ([(10, "held", "starting", "release", None),
+              (12, "starting", "running", "started", None),
+              (300, "running", "finishing", "complete", None),
+              (290, "finishing", "running", "ci_red", None),
+              (280, "running", "paused", "usage_limit", None),
+              (500, "paused", "running", "usage_limit_reset", None),
+              (450, "running", "finishing", "complete", None),
+              (700, "finishing", "ready_for_main", "green", None),
+              (650, "ready_for_main", "merged", "merged", None)],
+             {"wall_s": 650.0, "ended_at": 650.0, "held_before_release_s": 10.0,
+              "paused_usage_limit_s": 220.0, "paused_other_s": 0, "waiting_on_orders_s": 0,
+              "ready_for_main_s": 0, "working_s": 420.0, "pauses": [[280.0, 500.0]],
+              "unpaused": 680.0, "last_unpaused": 500.0}),
+    "nested": ([(10, "held", "starting", "release", None),
+                (12, "starting", "running", "started", None),
+                (100, "running", "paused", "usage_limit", None),
+                (120, "paused", "paused", "client_pause", True),
+                (150, "paused", "running", "resume", None),
+                (200, "running", "paused", "client_pause", None),
+                (230, "paused", "running", "resume", None),
+                (240, "running", "running", "client_pause", True),
+                (260, "running", "running", "client_pause", False),
+                (300, "running", "merged", "merged", None)],
+               {"wall_s": 300.0, "ended_at": 300.0, "held_before_release_s": 10.0,
+                "paused_usage_limit_s": 20.0, "paused_other_s": 80.0,
+                "waiting_on_orders_s": 0, "ready_for_main_s": 0, "working_s": 190.0,
+                "pauses": [[100.0, 150.0], [200.0, 230.0], [240.0, 260.0]],
+                "unpaused": 800.0, "last_unpaused": 260.0}),
+    "skew_hold": ([(10, "held", "starting", "release", None),
+                   (12, "starting", "running", "started", None),
+                   (200, "running", "running", "client_pause", True),
+                   (150, "running", "running", "client_pause", False),
+                   (400, "running", "paused", "usage_limit", None),
+                   (380, "paused", "running", "usage_limit_reset", None),
+                   (600, "running", "cancelled", "cancel", None)],
+                  {"wall_s": 600.0, "ended_at": 600.0, "held_before_release_s": 10.0,
+                   "paused_usage_limit_s": 0, "paused_other_s": 0, "waiting_on_orders_s": 0,
+                   "ready_for_main_s": 0, "working_s": 590.0,
+                   "pauses": [[200.0, 150.0], [400.0, 380.0]], "unpaused": 900.0,
+                   "last_unpaused": 380.0}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(LEGACY))
+def test_old_fields_and_supervisor_helpers_keep_main_values(conn, name):
+    seq, want = LEGACY[name]
+    oid = f"o-{name}"
+    f.order(conn, oid, state="cancelled" if name == "skew_hold" else "merged")
+    for t, a, b, r, held in seq:
+        extra = {} if held is None else {"held": held}
+        f.ev(conn, "cluster_state", t, order_id=oid, **{"from": a, "to": b, "reason": r,
+                                                       **extra})
+    c = _cost(conn, 900, oid)
+    got = {k: (c[k] - T0 if k == "ended_at" else c[k]) for k in want
+           if k not in ("pauses", "unpaused", "last_unpaused")}
+    with db.read(conn):
+        got["pauses"] = [[x - T0, y - T0] for x, y in orderwait.pauses(conn, oid, T0 + 900)]
+        got["unpaused"] = orderwait.unpaused(conn, oid, T0, T0 + 900)
+        last = orderwait.last_unpaused(conn, oid, T0 + 900)
+        got["last_unpaused"] = None if last is None else last - T0
+    assert got == want
+    _balanced(c["phases"])
+
+
+def test_a_ci_red_window_starting_after_the_end_is_empty_not_reversed():
+    evs = [(10.0, {"from": "held", "to": "starting"}),
+           (12.0, {"from": "starting", "to": "running"}),
+           (100.0, {"from": "running", "to": "finishing"}),
+           (900.0, {"from": "finishing", "to": "running", "reason": "ci_red"})]
+    ph = phases.partition(pushed=0.0, end=800.0, released=10.0, open_=False, evs=evs,
+                          pauses=[], waits=[], reviews={})
+    [span] = ph["ci_repair_spans"]
+    assert span["since"] == span["until"] == 800 and span["net_s"] == 0
+    _balanced(ph)
+
+
+def test_ci_repair_wins_over_a_review_repair_at_the_same_time(conn, cli):
+    """A review failed while the PR to main was red: the PR's own `repair_time_net_s` counts
+    its fail -> next review, the order's phases give that time to `ci_repair` (one phase per
+    second); both rules are documented on both fields"""
+    f.order(conn, "o-1", state="merged", main_pr=20)
+    _states(conn, *BUILD, (100, "running", "finishing", "complete"),
+            (110, "finishing", "running", "ci_red"),
+            (700, "running", "finishing", "complete"),
+            (710, "finishing", "ready_for_main", "green"),
+            (800, "ready_for_main", "merged", "merged"))
+    _pr(conn, 11, 120)
+    _review(conn, "c1", "s-r1", 11, "fail", 130, 150)
+    _review(conn, "c2", "s-r2", 11, "pass", 600, 650)
+    code, r = cli("report", "--order", "o-1")
+    assert code == 0
+    [p11] = [p for p in r["prs"] if p["number"] == 11]
+    assert p11["repair_time_net_s"] == 450
+    ph = r["cost"]["phases"]
+    assert ph["review_repair"]["net_s"] == 0 and ph["review"]["net_s"] == 0
+    assert ph["ci_repair"]["net_s"] == 590
+    _balanced(ph)
+
+
+def test_partition_is_one_pass_over_its_boundaries():
+    """A size bound, not a clock: the pass's steps grow linearly with the events"""
+    def run(n: int) -> int:
+        evs: list[tuple[float, dict]] = [(10.0, {"from": "held", "to": "starting"}),
+                                         (11.0, {"from": "starting", "to": "running"})]
+        t = 11.0
+        for _ in range(n):
+            evs.append((t + 1, {"from": "running", "to": "paused", "reason": "usage_limit"}))
+            evs.append((t + 2, {"from": "paused", "to": "running", "reason": "x"}))
+            evs.append((t + 3, {"from": "running", "to": "finishing", "reason": "complete"}))
+            evs.append((t + 4, {"from": "finishing", "to": "running", "reason": "ci_red"}))
+            t += 5
+        reviews = {i: [{"started_at": 12.0 + 5 * i, "verdict_at": 14.0 + 5 * i,
+                        "verdict": "fail"},
+                       {"started_at": 15.0 + 5 * i, "verdict_at": 16.0 + 5 * i,
+                        "verdict": "pass"}] for i in range(n)}
+        pauses = ordercost.pause_spans(evs, t + 10)
+        phases.partition(pushed=0.0, end=t + 10, released=10.0, open_=True, evs=evs,
+                         pauses=pauses, waits=[], reviews=reviews)
+        return phases.OPS[0]
+
+    small, big = run(1000), run(4000)
+    assert big <= 30 * 4000 * 4  # a constant per event
+    assert big <= 4.5 * small  # linear, not quadratic (which would be 16x)
 
 
 # -- 3. the partition, on random event sequences ----------------------------------------------
 
 
-def _random_order(conn, rng: random.Random, oid: str) -> float:
+def _random_order(conn, rng: random.Random, oid: str) -> tuple[float, bool]:
     """A random legal life of `oid` (pauses, holds in place, CI-red repairs, waits on other
     orders, reviews, clock skew); returns the `now` to report at"""
     f.order(conn, oid, main_pr=20)
     t, state = 10.0, "starting"
     _states(conn, (t, "held", "starting", "release"), oid=oid)
     held = False
+    skewed = False
     mono = t
     finishing_spans: list[tuple[float, float]] = []
     fin_since: float | None = None
@@ -322,6 +474,7 @@ def _random_order(conn, rng: random.Random, oid: str) -> float:
             held = not held
             _hold(conn, t, state, held, reason=rng.choice(["client_pause", "usage_limit"]),
                   oid=oid)
+            skewed = skewed or t < mono
             mono = max(mono, t)
             continue
         nxt = sorted(CLUSTER.moves[state])
@@ -330,6 +483,7 @@ def _random_order(conn, rng: random.Random, oid: str) -> float:
         to = rng.choice(nxt)
         reason = rng.choice(reasons.get((state, to), ["x"]))
         _states(conn, (t, state, to, reason), oid=oid)
+        skewed = skewed or t < mono
         mono = max(mono, t)  # as the store reads it (`orderwait.state_events`)
         if to == "finishing":
             fin_since = mono
@@ -361,33 +515,32 @@ def _random_order(conn, rng: random.Random, oid: str) -> float:
             at = start + rng.uniform(0, 300)
             _review(conn, f"{oid}-c{n}-{k}", f"{oid}-r{n}-{k}", 30 + n,
                     rng.choice(["pass", "fail"]), start, at, oid=oid)
-    return now
+    return now, skewed
 
 
-@pytest.mark.parametrize("seed", range(60))
+@pytest.mark.parametrize("seed", range(120))
 def test_phases_partition_the_order_life_and_agree_with_the_order_cost(conn, seed):
+    """The identity always; the old fields agree with the phases when no time is skewed, and
+    any difference is reported as it is"""
     rng = random.Random(seed)
     oid = f"o-{seed}"
-    now = _random_order(conn, rng, oid)
+    now, skewed = _random_order(conn, rng, oid)
     c = _cost(conn, now, oid)
     ph = c["phases"]
     _balanced(ph)
     assert ph["complete"] is True and ph["reconciliation"]["unplaced_s"] == 0
-    assert ph["wall_s"] == pytest.approx(c["wall_s"], abs=0.1)
-    # the same pauses, waits and ready time the order cost reports
-    assert ph["paused_s"] == pytest.approx(c["paused_usage_limit_s"] + c["paused_other_s"],
-                                           abs=0.3)
-    assert ph["paused_usage_limit_s"] == pytest.approx(c["paused_usage_limit_s"], abs=0.2)
-    assert ph["held"]["net_s"] + ph["held"]["paused_s"] == pytest.approx(
-        c["held_before_release_s"], abs=0.2)
-    assert ph["waiting_for_merge"]["net_s"] == pytest.approx(c["ready_for_main_s"], abs=0.2)
-    assert ph["waiting_on_orders"]["net_s"] == pytest.approx(c["waiting_on_orders_s"],
-                                                             abs=0.5)
-    working = sum(ph[k]["net_s"] for k in ("work", "review", "review_repair", "ci_repair",
-                                           "finishing"))
-    assert working == pytest.approx(c["working_s"], abs=0.6)
+    rc = ph["reconciliation"]
+    for k, row in rc["vs_cost_fields"].items():
+        assert row["cost"] == (round(c["paused_usage_limit_s"] + c["paused_other_s"], 1)
+                               if k == "paused_s" else c[k])
+        assert row["difference_s"] == pytest.approx(row["phases"] - row["cost"], abs=0.11)
+    if not skewed:
+        assert rc["agrees_with_cost_fields"] is True, rc["vs_cost_fields"]
+        assert ph["paused_usage_limit_s"] == pytest.approx(c["paused_usage_limit_s"], abs=0.2)
     assert sum(x["net_s"] for x in ph["ci_repair_spans"]) == pytest.approx(
         ph["ci_repair"]["net_s"], abs=0.1 * (1 + len(ph["ci_repair_spans"])))
+    for x in ph["ci_repair_spans"]:
+        assert x["until"] >= x["since"]
 
 
 # -- 4. aggregates over orders ----------------------------------------------------------------
@@ -416,6 +569,7 @@ def test_report_orders_aggregates_net_figures_and_counts_the_null_ones(conn, cli
     assert ag["overall"]["paused"]["total_s"] == 1000
     assert ag["projects"]["q"]["held"]["orders"] == 1
     assert ag["overall"]["ci_repairs"] == 1
+    assert (ag["overall"]["orders"], ag["overall"]["open_orders"]) == (2, 0)
     capsys.readouterr()
     assert main(["report", "--orders", "--since", f.iso(-1)]) == 0
     text = capsys.readouterr().out
