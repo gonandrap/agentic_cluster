@@ -49,7 +49,9 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `tasks`: ready tasks get a worktree and a worker; sessions of ended tasks and reviewers with
   a verdict are stopped (`git worktree`, `claude`).
 - `queue`: `queue.tick` per `running`, `finishing` and `ready_for_main` order, one thread each
-  (`git`, `gh` through `ghcmd`, `claude`).
+  (`git`, `gh` through `ghcmd`, `claude`). The PR to the default branch is read from GitHub
+  only when due (`queue._final_due`; `ready_poll_s`, `ready_poll_slow_s`,
+  `ready_slow_after_s`, `finish_poll_s`), each read counted for `cluster doctor`'s `gh_reads`.
 - `cleanup`: `merged` and `cancelled` orders, purged `failed` ones (`git push --delete`,
   `gh pr close`, `claude rm`).
 
@@ -203,6 +205,16 @@ class Config:
     #: Seconds between two reads of a red final PR's checks while its order is back in
     #: `running` (`queue._red_watch`)
     red_watch_s: float = queue.RED_WATCH_S
+    #: Seconds between two reads of the PR to the default branch while its order waits in
+    #: `ready_for_main` with nothing changing: `ready_poll_s` during its first
+    #: `ready_slow_after_s` in that state, `ready_poll_slow_s` after; and while its CI is
+    #: pending in `finishing`, `finish_poll_s`. A move of the default branch (a merge), a
+    #: push of the integration branch, entering the state, a restart and a client command
+    #: still read at once (`queue._final_due`). Each must be a positive number (`bad_args`)
+    ready_poll_s: float = queue.READY_POLL_S
+    ready_poll_slow_s: float = queue.READY_POLL_SLOW_S
+    ready_slow_after_s: float = queue.READY_SLOW_AFTER_S
+    finish_poll_s: float = queue.FINISH_POLL_S
     #: An assigned reviewer idle this long with no verdict is re-driven (woken, or replaced
     #: when it made no API call), and `review_redrives` re-drives per PR head before the
     #: review is escalated to the lead and the client (`redrive`); the same bound caps the
@@ -238,6 +250,14 @@ class Config:
     stop_grace_s: float = 20.0
     source: Callable[[sqlite3.Row], str] = default_source
     rt: Runtime = field(default_factory=Runtime)
+
+    def __post_init__(self) -> None:
+        for name in POLL_KEYS:  # 0 or a non-number would read GitHub every tick: refused
+            queue.check_poll(name, getattr(self, name))
+
+
+#: The `Config` keys of the final PR's read cadence (`queue._final_due`)
+POLL_KEYS = ("ready_poll_s", "ready_poll_slow_s", "ready_slow_after_s", "finish_poll_s")
 
 
 @dataclass
@@ -1159,7 +1179,11 @@ class Supervisor:
                                    live_clock=getattr(self, "_live_clock", False),
                                    red_watch_s=self.config.red_watch_s,
                                    reviewer_idle_s=self.config.reviewer_idle_s,
-                                   review_redrives=self.config.review_redrives)
+                                   review_redrives=self.config.review_redrives,
+                                   ready_poll_s=self.config.ready_poll_s,
+                                   ready_poll_slow_s=self.config.ready_poll_slow_s,
+                                   ready_slow_after_s=self.config.ready_slow_after_s,
+                                   finish_poll_s=self.config.finish_poll_s)
                 out[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                             "waiting": r.waiting}
         return out
@@ -1170,7 +1194,11 @@ class Supervisor:
             r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt), home=self.rt.home,
                            owner="supervisor", red_watch_s=self.config.red_watch_s,
                            reviewer_idle_s=self.config.reviewer_idle_s,
-                           review_redrives=self.config.review_redrives)
+                           review_redrives=self.config.review_redrives,
+                           ready_poll_s=self.config.ready_poll_s,
+                           ready_poll_slow_s=self.config.ready_poll_slow_s,
+                           ready_slow_after_s=self.config.ready_slow_after_s,
+                           finish_poll_s=self.config.finish_poll_s)
             self.queue_results[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                                        "waiting": r.waiting}
         except Exception as exc:

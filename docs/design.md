@@ -1112,6 +1112,35 @@ never merges or closes it. Every `gh` and `git` call has a timeout and a retry b
 queue lease; a failure inside a tick is a `queue_error` event, told to the lead once, never a
 crash.
 
+**Reading the PR to `main`** (`queue._final_due`). The tick's own git work (fetch, the
+merge-tree conflict check, `main` moved) runs every tick; `gh pr view` of the PR to `main` does
+not. In `ready_for_main` it is read on the first tick after any of: the fetched `main` SHA
+changed since the last read (a merge always moves it, so the user's merge is seen on the next
+tick); the order entered the state (its latest `cluster_state` event); this supervisor process
+has not read it yet (after a restart: one read per waiting order, never "nothing changed"); a
+client `feedback` (any kind) or `sync` command for the order was recorded or applied since the
+last read. Otherwise once per `ready_poll_s` (default 60 s) during the order's first
+`ready_slow_after_s` (default 1 hour) in the state, then once per `ready_poll_slow_s` (default
+5 minutes): a close without a merge is seen within that interval. In `finishing` there is one
+view per read (the read before the `main` sync is reused after it), and while the read found
+CI pending it is read again at most once per `finish_poll_s` (default 30 s), at once when
+`main` or the cluster branch head moved (the cluster pushed), on entering the state, after a
+restart and on a client command; any other `finishing` wait (the PR not caught up with the
+branch, a `ci_timeout` pause) reads every tick as before. The intervals are supervisor
+`Config` keys; each must be a positive number (0, a negative, a non-number: `bad_args`, never
+a per-tick poll). The record is meta `queue/<order_id>/final_read` (`run, state, entered,
+since, at, main, head, pending, detail, fails, retry_at`; no schema change). A failed read
+(`gh` error or timeout, after `ghcmd`'s own retries of a transient failure: 2, 4, 8, 16 s
+within its 600 s budget) is a `queue_error` as before and never counts as a read: the record
+keeps what the last answered read saw, so its trigger fires again, and the next try is the next
+tick, then 4, 8, 16 ... s apart, never longer than the state's interval; until a read answers,
+the order makes no move on what it may have missed (no re-sync of a moved `main`). Every read
+of the PR to `main` (these, the red watch's and the `feedback merged` check) is counted per
+minute in meta `supervisor/gh_reads` (`ghreads`): `cluster doctor --json` reports the last hour
+as `gh_reads: {window_s, total, failed, by: [{state, trigger, reads, failed}]}` (additive), the
+triggers being `entered`, `restart`, `default-branch-moved`, `head-moved`, `signal`,
+`interval`, `not-pending` and `feedback`.
+
 ### 3.11 Resting workers and reopen
 
 A worker is not ended when its PR merges into `cluster/<id>`. It **rests**: once its turn ends

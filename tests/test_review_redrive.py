@@ -8,6 +8,7 @@ recovers by itself; `cluster doctor`, `inbox` and `status` name the stall"""
 import json
 
 import pytest
+from queue_fix import pr_number
 from supfix import ORDER, SupWorld, make
 
 from cluster import commands_apply as ca
@@ -486,7 +487,8 @@ def test_the_queue_tick_takes_the_re_drive_settings():
 
 
 def _views_of(fake_gh, number: int) -> int:
-    return len([c for c in fake_gh.calls() if c["argv"][:3] == ["pr", "view", str(number)]])
+    return len([c for c in fake_gh.calls() if c["argv"][:2] == ["pr", "view"]
+                and pr_number(c["argv"]) == number])
 
 
 def test_queued_prs_ci_is_polled_while_the_taken_pr_waits_on_review(conn, cli, fake_claude,

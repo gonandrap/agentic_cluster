@@ -52,6 +52,7 @@ from . import (
     db,
     events,
     ghcmd,
+    ghreads,
     idempotency,
     machines,
     mailbox,
@@ -161,17 +162,25 @@ def apply_pending(conn: sqlite3.Connection, now: float, limit: int = BATCH
     return out
 
 
-def _main_pr_view(conn: sqlite3.Connection, cmd: sqlite3.Row) -> dict[str, Any] | None:
-    """`feedback merged` is believed only when GitHub says so: read before the write"""
+def _main_pr_view(conn: sqlite3.Connection, cmd: sqlite3.Row,
+                  now: float) -> dict[str, Any] | None:
+    """`feedback merged` is believed only when GitHub says so: read before the write (counted
+    in `ghreads` as the `feedback` trigger)"""
     args = json.loads(cmd["args"])
     if cmd["verb"] != "feedback" or args.get("kind") != "merged" or not cmd["order_id"]:
         return None
-    order = conn.execute("SELECT repo, main_pr FROM orders WHERE order_id = ?",
+    order = conn.execute("SELECT repo, main_pr, state FROM orders WHERE order_id = ?",
                          (cmd["order_id"],)).fetchone()
     if order is None or order["main_pr"] is None:
         return None
-    return ghcmd.view(order["repo"], int(order["main_pr"]),
-                      "number,state,url,mergeCommit,headRefOid")
+    try:
+        view = ghcmd.view(order["repo"], int(order["main_pr"]),
+                          "number,state,url,mergeCommit,headRefOid")
+    except ghcmd.GhError:
+        ghreads.note(conn, order["state"], "feedback", False, now)
+        raise
+    ghreads.note(conn, order["state"], "feedback", True, now)
+    return view
 
 
 def apply_one(conn: sqlite3.Connection, command_id: str, now: float) -> dict[str, Any]:
@@ -179,7 +188,7 @@ def apply_one(conn: sqlite3.Connection, command_id: str, now: float) -> dict[str
     cmd = conn.execute("SELECT * FROM commands WHERE command_id = ?", (command_id,)).fetchone()
     if cmd is None or cmd["state"] != "pending":
         return {"command_id": command_id, "state": cmd["state"] if cmd else None}
-    view = _main_pr_view(conn, cmd)
+    view = _main_pr_view(conn, cmd, now)
     with db.write(conn):
         cmd = conn.execute("SELECT * FROM commands WHERE command_id = ?",
                            (command_id,)).fetchone()
