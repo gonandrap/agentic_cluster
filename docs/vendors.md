@@ -266,13 +266,15 @@ The tree gets `.agents/hooks.json` (the cluster's PreToolUse and PostToolUse com
 identity in it) and `.agents/agents/cluster-<role>.md` (the role prompt and a `tools:` list:
 `run_command, read_file, write_file, edit_file, manage_task, update_steps`, less the file tools
 a role's `deny_tools` takes away), both in `.git/info/exclude`; a tree that tracks
-`.agents/hooks.json` is refused at setup. The host writes both before every turn (refusing a
-`.agents` that resolves outside the tree) and compares them after it: a change is
+`.agents/hooks.json` is refused at setup. The host writes both before every turn (refusing
+any link on the way, `.agents` included; a link at a file's own name is replaced, not
+followed) and compares them after it: a change, or a link anywhere on the way, is
 `vendor_files_changed`, which pauses the order (D76). Never `inheritCustomizations: false`: it
 drops the workspace hooks too (probed). Turns (one process each, D74): `agy --output-format
-stream-json --dangerously-skip-permissions --agent cluster-<role> --log-file <host dir>/agy.log
-[--model m] [--effort e] [--conversation <id>] -p=<message>` in the tree; the message is the
-argument (agy takes no prompt on stdin), at most 120 KiB. Environment: the host's,
+stream-json --input-format stream-json --dangerously-skip-permissions --agent cluster-<role>
+--log-file <host dir>/agy.log [--model m] [--effort e] [--conversation <id>]` in the tree; the
+message is one stdin line, `{"event": "user", "message": {"content": "<text>"}}`, never an
+argument (`ps` would show it). Environment: the host's,
 `AGY_CLI_DISABLE_AUTO_UPDATE=1`, and the session's `CLUSTER_*`. No `--sandbox` (D75). Session
 id: the `init` event's `conversation_id`. Usage: the `result` event's `usage`, the
 conversation's running total, turned into per-turn deltas; `cache_read_tokens` is outside
@@ -325,8 +327,10 @@ named under "Never").
   refuses every read or write of `~/.gemini`.
 - The session's own hooks file is in its writable tree. The guard refuses any write to
   `.agents/` (any case, real path); the host rewrites the files before every turn and pauses
-  the order when a turn changed them. A change made and undone within one turn is not seen,
-  and agy may read the file again mid-turn (unknown).
+  the order when a turn changed them or put a link on their way. A change made and undone
+  within one turn is not seen, and agy may read the file again mid-turn (unknown). A process
+  a turn left running (`nohup ... &`) could change the files between the host's write and the
+  next turn's start.
 - The pause for a changed hooks file is the environment-failure pause, which retries after
   its backoff; the files are rewritten before that retry's turn.
 - Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`.

@@ -38,17 +38,18 @@ EFFORTS = harness.VENDOR_EFFORTS["agy"]
 NO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 #: One headless turn (D73): `--output-format stream-json`; tools run without a prompt under
 #: `--dangerously-skip-permissions` (permission_mode `always-proceed` in the init event) and
-#: the PreToolUse hook still fires and its deny blocks (agy3/p2, p5). `-p` takes its value:
-#: `-p=<message>` (a bare `-p` reading stdin is refused: "flag needs an argument: -p")
-TURN_FLAGS = ("--output-format", "stream-json", "--dangerously-skip-permissions")
-PROMPT_FLAG = "-p="
+#: the PreToolUse hook still fires and its deny blocks (agy3/p2, p5). The message comes on
+#: stdin, never in the argv (ps shows an argv to every local user): `--input-format
+#: stream-json` reads one NDJSON line per turn, `{"event": "user", "message": {"content":
+#: "<text>"}}`, and the process ends at EOF after that turn (agy3/pstdin: a turn and a resume;
+#: a bare `-p` reading stdin is refused: "flag needs an argument: -p")
+TURN_FLAGS = ("--output-format", "stream-json", "--input-format", "stream-json",
+              "--dangerously-skip-permissions")
 RESUME_FLAG = "--conversation"
 AGENT_FLAG = "--agent"
 #: The CLI's own log, in the host directory: also the argv marker naming this session's turn
 LOG_FLAG = "--log-file"
 CONVERSATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-#: Linux refuses one argv string over 128 KiB (MAX_ARG_STRLEN): a longer message fails the turn
-MAX_PROMPT_BYTES = 120 * 1024
 
 #: The tree's files (agy reads `<workspace>/.agents/hooks.json` and `.agents/agents/*.md`;
 #: agy-probe/hooks-log.json, agy3/p1). `hooks.json` is `{<group name>: {<event>: [{matcher,
@@ -117,7 +118,7 @@ def turn_argv(cli: str, *, role: str, log: str, model: str | None, effort: str |
               conversation: str | None) -> list[str]:
     """`agy --output-format stream-json --dangerously-skip-permissions --agent cluster-<role>
     --log-file <host dir>/agy.log [--model m] [--effort e] [--conversation <id>]`; the message
-    is appended by `with_prompt` as `-p=<message>`"""
+    goes on stdin (`stdin_text`)"""
     argv = [cli, *TURN_FLAGS, AGENT_FLAG, f"cluster-{role}", LOG_FLAG, log]
     if model:
         argv += ["--model", model]
@@ -238,8 +239,6 @@ class Agy(hosted.Hosted):
     child_programs = ("agy",)
     #: A tree tracking the files the cluster writes there is refused at setup
     tracked_refused = (HOOKS_FILE,)
-    #: The message is an argument (`-p=`): nothing on stdin
-    prompt_on_stdin = False
 
     def check_model(self, model: str) -> bool:
         from .. import sessions
@@ -295,10 +294,8 @@ class Agy(hosted.Hosted):
                          model=spec.get("model"), effort=effort,
                          conversation=vendor_session_id)
 
-    def with_prompt(self, argv: list[str], text: str) -> list[str]:
-        if len(text.encode()) > MAX_PROMPT_BYTES:
-            raise ValueError(f"a message over {MAX_PROMPT_BYTES} bytes")
-        return [*argv, f"{PROMPT_FLAG}{text}"]
+    def stdin_text(self, text: str) -> str:
+        return json.dumps({"event": "user", "message": {"content": text}}) + "\n"
 
     def child_markers(self, d: Path, cwd: str | None = None) -> tuple[str, ...]:
         return (f" {LOG_FLAG} {d / 'agy.log'} ",)

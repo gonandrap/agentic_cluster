@@ -544,7 +544,7 @@ def smoke_agy(model: str | None, keep: bool, scratch_root: str | None = None) ->
                                                    subprocess.CompletedProcess]:
         argv = agy.turn_argv(cli, role="smoke", log=log, model=model, effort="low",
                              conversation=conv)
-        p = _run(agy.VENDOR.with_prompt(argv, text), cwd=tree, env=env, timeout=600)
+        p = _run(argv, cwd=tree, env=env, stdin=agy.VENDOR.stdin_text(text), timeout=600)
         return _events(p.stdout), _hook_log(probe), p
 
     def result(evs: list[dict[str, Any]]) -> dict[str, Any]:

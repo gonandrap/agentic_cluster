@@ -2,6 +2,8 @@
  "agy",
  "--output-format",
  "stream-json",
+ "--input-format",
+ "stream-json",
  "--dangerously-skip-permissions",
  "--agent",
  "cluster-integrator",

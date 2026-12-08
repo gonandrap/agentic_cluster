@@ -101,9 +101,6 @@ class Hosted(Vendor):
     host_between_turns = True
     #: The signal a stop sends the turn's CLI first (SIGKILL follows the grace)
     stop_signal: int = signal.SIGTERM
-    #: The message goes on the turn's stdin (Codex); False: `with_prompt` puts it in the argv
-    #: and stdin is closed at once (agy)
-    prompt_on_stdin: bool = True
 
     # -- the CLI: supplied by the subclass
 
@@ -120,10 +117,10 @@ class Hosted(Vendor):
     def parse_event(self, obj: Mapping[str, Any]) -> Iterable[Event]:
         """The host's facts in one JSON event of the CLI's stream"""
 
-    def with_prompt(self, argv: list[str], text: str) -> list[str]:
-        """The turn's argv with the message, for a CLI that takes it as an argument
-        (`prompt_on_stdin` False); ValueError: a message it cannot take"""
-        return argv
+    def stdin_text(self, text: str) -> str:
+        """What the turn's stdin carries for the message (the message itself; agy: one
+        NDJSON line); ValueError: a message it cannot take. Never the argv (ps shows it)"""
+        return text
 
     def file_roots(self, spec: Mapping[str, Any]) -> tuple[str, ...]:
         """Directories outside the host directory the composed files may be written to (agy:

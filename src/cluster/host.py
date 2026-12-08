@@ -133,6 +133,13 @@ def write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def unlinked(path: str, root: str) -> bool:
+    """No link from `root` (itself included) to `path`'s directory: each resolves to itself"""
+    d = os.path.dirname(path)
+    return (os.path.realpath(root) == root and os.path.realpath(d) == os.path.normpath(d)
+            and (d + "/").startswith(root + "/"))
+
+
 def post(directory: Path, text: str) -> Path:
     """Drop one message into a host's inbox (written aside, then renamed into place)"""
     inbox = directory / "inbox"
@@ -530,33 +537,50 @@ class Host:
             raise RuntimeError(f"no hosted adapter for vendor {spec.get('vendor')!r}")
         return found
 
-    def _roots(self) -> list[str]:
-        """Where the composed files may be: this directory, and the adapter's `file_roots`"""
+    def _adapter_roots(self) -> list[str]:
+        """The adapter's `file_roots` as composed (real paths taken when the session was
+        composed, never resolved again: D76)"""
         extra = self.adapter(self._spec).file_roots(self._spec) if self._spec else ()
-        return [os.path.realpath(self.dir), *(str(r) for r in extra)]
+        return [os.path.normpath(str(r)) for r in extra]
+
+    def _root_of(self, name: str) -> str | None:
+        """The adapter root a composed file is declared under, by its composed path"""
+        path = os.path.normpath(name)
+        return next((r for r in self._adapter_roots() if path.startswith(r + "/")), None)
 
     def write_files(self) -> None:
-        """The CLI's own files, from memory, inside this directory or the adapter's roots
-        only (a parent that resolves elsewhere, through a link, is refused)"""
-        roots = self._roots()
+        """The CLI's own files, from memory. A file declared under an adapter root is written
+        only when no link is anywhere on its way (the root included) and never through a
+        link at its own name (replaced); any other file only inside this directory"""
+        own = os.path.realpath(self.dir)
         for name, text in self.files.items():
-            target = Path(name)
-            parent = os.path.realpath(target.parent)
-            if not target.is_absolute() or not any((parent + "/").startswith(r + "/")
-                                                   for r in roots):
-                raise RuntimeError(f"a composed file outside the host directory: {name}")
-            write_text(target, text)
+            target = Path(os.path.normpath(name))
+            if not target.is_absolute():
+                raise RuntimeError(f"a composed file that is not absolute: {name}")
+            root = self._root_of(name)
+            if root is None:
+                if not (os.path.realpath(target.parent) + "/").startswith(own + "/"):
+                    raise RuntimeError(f"a composed file outside the host directory: {name}")
+            else:
+                if not unlinked(str(target), root):
+                    raise RuntimeError(f"a link on the way to {name}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not unlinked(str(target), root):
+                    raise RuntimeError(f"a link on the way to {name}")
+            write_text(target, text)  # a link at the name itself is replaced, not followed
 
     def files_changed(self) -> list[str]:
-        """The composed files outside this directory (the adapter's roots) that are no longer
-        what the host wrote: changed, removed, or replaced by a link"""
-        own = os.path.realpath(self.dir) + "/"
+        """The composed files under the adapter's roots that are no longer what the host
+        wrote: changed, removed, replaced by a link, or reached through one"""
         changed = []
         for name, text in self.files.items():
-            if (os.path.realpath(Path(name).parent) + "/").startswith(own):
+            root = self._root_of(name)
+            if root is None:
                 continue
+            path = Path(os.path.normpath(name))
             try:
-                same = not Path(name).is_symlink() and Path(name).read_text() == text
+                same = (unlinked(str(path), root) and not path.is_symlink()
+                        and path.read_text() == text)
             except (OSError, UnicodeDecodeError):
                 same = False
             if not same:
@@ -796,10 +820,9 @@ class Host:
         self.timed_out = False
         try:
             argv = adapter.turn_argv(spec, vsid)
-            if not adapter.prompt_on_stdin:
-                argv = adapter.with_prompt(argv, text)
+            stdin = adapter.stdin_text(text)
         except ValueError as e:
-            argv, failure, rc = [adapter.cli], f"no turn: {e}", None
+            argv, stdin, failure, rc = [adapter.cli], "", f"no turn: {e}", None
         self.note(f"turn {state['turns']}: {argv[:3]} resume={bool(vsid)}")
         with open(self.dir / "turn.err", "wb") as err, \
                 open(self.dir / "stream.jsonl", "ab") as stream:
@@ -825,7 +848,7 @@ class Host:
                 done = threading.Event()
                 watch = threading.Thread(target=self._watch, args=(child, done), daemon=True)
                 watch.start()
-                self._feed(child, text if adapter.prompt_on_stdin else "")
+                self._feed(child, stdin)
                 assert child.stdout is not None
                 for line in child.stdout:
                     self.last_output = time.monotonic()

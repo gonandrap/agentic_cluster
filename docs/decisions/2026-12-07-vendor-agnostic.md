@@ -769,15 +769,18 @@ quoted `"[["`, `'{'` or `"if"` is a program and gets the program checks. A `[[` 
 must end with its own plain `]]` as the command's last word, else the command is refused
 (`[[ a ]] git push` is a syntax error to bash, not a test).
 
-**D74. agy runs as a hosted vendor, one `agy` process per turn, the message as `-p=<text>`**
+**D74. agy runs as a hosted vendor, one `agy` process per turn, the message on stdin**
 (decisions A, H, I; probed on agy 1.5.25/1.5.26, 2026-12-08, the user's login, scratch
 trees). agy has no long-lived headless mode: `-p` runs one turn and exits; `--conversation
 <id>` resumes it (same id, same context, probed). So it reuses `vendors/hosted.py` and `cluster
 host run` as Codex does: per-turn processes, the host between turns, mail at turn end
 (`mid_turn_mail` false, `background_wait` false, `self_restarts` false, `canonical_hooks`
-false). The prompt is the argument `-p=<text>` (a bare `-p` reading stdin fails: "flag needs an
-argument"), so the hosted base gained `prompt_on_stdin` and `with_prompt`; a message over
-120 KiB is refused rather than cut. Session id: the `init` event's `conversation_id`. Usage:
+false). The message goes on stdin, never in the argv (which `ps` shows every local user):
+`--input-format stream-json` reads one NDJSON line, `{"event": "user", "message": {"content":
+"<text>"}}`, runs that turn and ends at EOF (probed: a turn and a resume of it; the event and
+field names were found from the CLI's own errors). The hosted base's `stdin_text` shapes the
+line. (A first build passed `-p=<text>`: a bare `-p` reading stdin fails, "flag needs an
+argument"; a security review flagged the argv exposure.) Session id: the `init` event's `conversation_id`. Usage:
 `result.usage` is the conversation's running total across processes (probed: 9732 then 14218
 input), turned into per-turn deltas; `cache_read_tokens` is outside `input_tokens`;
 `thinking_tokens` counts as output. Efforts: one list in harness.VENDOR_EFFORTS; a model is
@@ -810,8 +813,11 @@ be removed and are refused). `inheritCustomizations: false` is never used: it al
 the workspace hooks (probed: a deny hook never ran). The files (`.agents/hooks.json`, the
 agent file) live in the tree, so: the guard refuses any write to `.agents/`; both are in
 `.git/info/exclude` and a tree tracking the hooks file is refused; the host rewrites them
-before every turn (never through a `.agents` that resolves outside the tree) and hashes them
-after it; a change is `vendor_files_changed`, a StopFailure that pauses the order. Turned
+before every turn and compares them after it. Which files are the adapter's is decided by
+the composed path, never a resolved one; such a file is written or judged unchanged only when
+no link lies on its way, the `.agents` root included (its real path was taken when the
+session was composed), and a link at the file's own name is replaced, never followed. A
+change, a removal or any such link is `vendor_files_changed`, a StopFailure that pauses the order. Turned
 down: `~/.gemini/config/hooks.json` (the user's global file, shared by every agy use);
 trusting the files between turns without a check.
 

@@ -11,9 +11,10 @@ session's tree (by allowed tools):
     $FAKE_AGY_STATE/queue/<key>/*.json       scripted turns in name order; `key` is the turn's
                                              CLUSTER_SESSION (its environment), else `_any`
 
-What it reads, as the real one: `-p=<message>` (a bare `-p` is refused: "flag needs an
-argument: -p"), `--output-format stream-json`, `--agent <name>` (`<cwd>/.agents/agents/<name>
-.md` must exist), `--conversation <id>` (must exist), `<cwd>/.agents/hooks.json`
+What it reads, as the real one: the message as `-p=<message>` or, with `--input-format
+stream-json`, the first stdin line `{"event": "user", "message": {"content": "<text>"}}` (a
+bare `-p` is refused: "flag needs an argument: -p"), `--output-format stream-json`, `--agent
+<name>` (`<cwd>/.agents/agents/<name>.md` must exist), `--conversation <id>` (must exist), `<cwd>/.agents/hooks.json`
 (`{group: {event: [{matcher, hooks: [{command, timeout}]}]}}`). A hook runs with `/bin/sh -c`,
 the turn's environment, cwd `<cwd>/.agents`, the payload on stdin; its stdout
 `{"decision": "deny", "reason"}` blocks the call; ANY other outcome (exit 2, a crash, no JSON,
@@ -26,7 +27,8 @@ conversation's running total. SIGTERM/SIGINT: exit at once (130).
 A turn (all keys optional): {"tools": [{"name", "args", "files": {path: text}}],
 "usage": {input_tokens, output_tokens, thinking_tokens, cache_read_tokens} (this turn's),
 "text": "...", "fail": "<result error>", "stderr_fail": "<stderr, exit 1 before init>",
-"hang": true, "write": {path: text} (written without any hook: a tamper)}.
+"hang": true, "write": {path: text}, "shell": [command] (written or run without any hook:
+a tamper)}.
 """
 
 import json
@@ -44,7 +46,8 @@ DEFAULT_USAGE = {"input_tokens": 1000, "output_tokens": 40, "thinking_tokens": 1
                  "cache_read_tokens": 300}
 FIELDS = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-VALUED = ("--output-format", "--agent", "--log-file", "--model", "--effort", "--conversation")
+VALUED = ("--output-format", "--input-format", "--agent", "--log-file", "--model", "--effort",
+          "--conversation")
 SWITCHES = ("--dangerously-skip-permissions",)
 
 
@@ -145,6 +148,16 @@ def turn(argv: list[str]) -> int:
     except SystemExit as e:
         return int(e.code or 2)
     cwd = os.getcwd()
+    if opts.get("--input-format") == "stream-json":
+        line = sys.stdin.readline()
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return _usage_error("failed to decode stream input")
+        content = (msg.get("message") or {}).get("content") if isinstance(msg, dict) else None
+        if not isinstance(msg, dict) or msg.get("event") != "user" or not content:
+            return _usage_error('stream input "user" message has no content')
+        opts["prompt"] = content
     _append(state / "calls.jsonl", {"argv": argv, "cwd": cwd, "prompt": opts.get("prompt"),
                                     "session": os.environ.get("CLUSTER_SESSION"),
                                     "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")})
@@ -215,6 +228,8 @@ def turn(argv: list[str]) -> int:
         step += 1
     for f, text in (script.get("write") or {}).items():
         Path(f).write_text(text)
+    for command in script.get("shell") or ():
+        subprocess.run(["/bin/sh", "-c", command], cwd=cwd, check=True)
     if script.get("hang"):
         while True:
             time.sleep(0.2)

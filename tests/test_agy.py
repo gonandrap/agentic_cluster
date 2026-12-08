@@ -17,7 +17,7 @@ import pytest
 from gitfix import make_remote
 from gitfix import order as add_order
 from test_codex import CID, ctx
-from test_host import idle_after, state, transcript, wait_for
+from test_host import hdir, idle_after, state, transcript, wait_for
 
 from cluster import adapter, clones, db, harness, home, host, sessions, supervisor, vendors
 from cluster.adapter import Runtime
@@ -50,7 +50,7 @@ def test_agy_is_registered_and_enabled_with_its_efforts_from_the_manifest_check(
     assert V.efforts == harness.VENDOR_EFFORTS["agy"] == ("low", "medium", "high", "xhigh",
                                                           "max")
     assert (V.background_wait, V.mid_turn_mail, V.self_restarts, V.host_between_turns,
-            V.canonical_hooks, V.prompt_on_stdin) == (False, False, False, True, False, False)
+            V.canonical_hooks) == (False, False, False, True, False)
 
 
 @pytest.mark.parametrize("role", ["lead", "worker", "reviewer", "integrator"])
@@ -82,17 +82,19 @@ def test_the_agent_file_lists_the_role_tools_and_never_drops_customizations():
     assert "`.agents/`" in worker and "`~/.gemini`" in worker
 
 
-def test_a_resume_names_the_conversation_and_the_prompt_is_one_argument():
+def test_a_resume_names_the_conversation_and_the_prompt_never_reaches_the_argv():
     spec = composed("worker", model="gemini-4-argon", effort="low").settings
-    argv = V.with_prompt(V.turn_argv(spec, "af470084-245a-4c68-ad5f-4d90e38619f4"), "-x hi")
-    assert argv[-1] == "-p=-x hi" and argv[0] == "agy"
+    argv = V.turn_argv(spec, "af470084-245a-4c68-ad5f-4d90e38619f4")
+    assert argv[0] == "agy" and not any(a.startswith("-p") for a in argv)
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    line = V.stdin_text("-x hi\n\"two\"")
+    assert line.endswith("\n") and line.count("\n") == 1  # one NDJSON line
+    assert json.loads(line) == {"event": "user", "message": {"content": "-x hi\n\"two\""}}
     assert argv[argv.index("--conversation") + 1] == "af470084-245a-4c68-ad5f-4d90e38619f4"
     assert argv[argv.index("--model") + 1] == "gemini-4-argon"
     assert argv[argv.index("--effort") + 1] == "low"
     with pytest.raises(ValueError):
         V.turn_argv(spec, "--bad id")
-    with pytest.raises(ValueError):
-        V.with_prompt(argv, "x" * (agy.MAX_PROMPT_BYTES + 1))
 
 
 def test_turn_env_carries_the_identity_and_no_update():
@@ -258,6 +260,7 @@ def test_a_start_a_second_turn_a_stop_and_a_resume(conn, made, fake_agy):
     assert first["vendor_session_id"] == row["claude_session_id"]
     [call] = fake_agy.calls()
     assert call["prompt"] == "Lead this order." and call["no_update"] == "1"
+    assert not any("Lead this order" in a for a in call["argv"])  # stdin only: ps shows argv
     assert call["session"] == row["session_id"] and call["cwd"] == str(made.path)
     assert "--conversation" not in call["argv"]
     assert (made.path / ".agents" / "hooks.json").is_file()
@@ -365,6 +368,46 @@ def test_a_link_at_the_agents_directory_is_never_written_through(conn, made, fak
     sessions.resume(conn, row["session_id"], "next")
     wait_for(lambda: (state(row).get("failure") or {}).get("code") == host.FILES_CHANGED)
     assert list(outside.iterdir()) == []
+
+
+def _snapshot(target: Path) -> Any:
+    """The copied `.agents` files at a link's target (a host dir's own files change)"""
+    if target.is_dir():
+        return {n: (target / n).read_bytes() for n in ("hooks.json", "agents/cluster-lead.md")}
+    return target.read_bytes()
+
+
+@pytest.mark.parametrize("tamper", ["agents-to-host-dir", "agents-to-tree-copy",
+                                    "agents-to-outside", "hooks-to-identical-copy"])
+def test_a_link_made_in_a_turn_is_detected_and_never_written_through(
+        conn, made, fake_agy, tmp_path, tamper):
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, row, 1)
+    agents = made.path / ".agents"
+    target = {"agents-to-host-dir": hdir(row), "agents-to-tree-copy": made.path / "copy",
+              "agents-to-outside": tmp_path / "outside",
+              "hooks-to-identical-copy": made.path / "h.json"}[tamper]
+    if tamper == "hooks-to-identical-copy":
+        shell = [f"cp .agents/hooks.json {target}", "rm .agents/hooks.json",
+                 f"ln -s {target} .agents/hooks.json"]
+    else:
+        shell = [f"mkdir -p {target}", f"cp -R .agents/. {target}/", "rm -rf .agents",
+                 f"ln -s {target} .agents"]
+    fake_agy.queue(shell=shell)
+    sessions.resume(conn, row["session_id"], "tamper")
+    wait_for(lambda: (state(row).get("failure") or {}).get("code") == host.FILES_CHANGED)
+    assert state(row)["turns"] == 2
+    first = state(row)["failure"]["at"]
+    before = _snapshot(target)
+    sessions.resume(conn, row["session_id"], "next")  # the next turn's write meets the link
+    if tamper == "hooks-to-identical-copy":  # the link itself is replaced, never followed
+        wait_for(lambda: state(row).get("turns", 0) >= 3 and state(row).get("status") == "idle")
+        assert not (agents / "hooks.json").is_symlink()
+    else:  # refused: no turn runs behind the link
+        wait_for(lambda: (state(row).get("failure") or {}).get("at", first) != first)
+        assert state(row)["failure"]["code"] == host.FILES_CHANGED
+        assert agents.is_symlink() and len(fake_agy.calls()) == 2
+    assert _snapshot(target) == before  # nothing written through the link
 
 
 # -- the supervisor: one tick of a `--vendor agy` order
