@@ -66,6 +66,23 @@ def test_a_session_push_to_anything_else_is_refused(env, spec):
     assert sha(bare, "refs/tags/v1") is None
 
 
+@pytest.mark.parametrize("name", ["t-0000000c", "t-0000000c-r1", TASK + "x", TASK + "-r",
+                                  TASK + "-rx"])
+def test_a_task_worktree_pushes_no_other_task_s_branch(env, name):
+    """G3: the hook takes the task from the worktree's own git dir (real path), so a push
+    from one task's worktree onto a sibling task's branch is refused"""
+    bare, _, wt = env
+    p = push(wt, f"HEAD:refs/heads/work/{CID}/{name}")
+    assert refused(p), p.stderr
+    assert sha(bare, f"refs/heads/work/{CID}/{name}") is None
+
+
+def test_a_task_worktree_pushes_its_reopened_branch(env):
+    bare, _, wt = env
+    p = push(wt, f"HEAD:refs/heads/work/{CID}/{TASK}-r2")
+    assert p.returncode == 0, p.stderr
+
+
 @pytest.mark.parametrize("flag", ["--all", "--mirror"])
 def test_all_and_mirror_from_a_session_are_refused(env, flag):
     bare, made, wt = env
