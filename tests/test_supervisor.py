@@ -11,7 +11,7 @@ import time
 import pytest
 from supfix import ORDER, make
 
-from cluster import adapter, commands_apply, db, gitcmd, layout, machines, queue, sessions
+from cluster import adapter, commands_apply, db, gitcmd, layout, machines, queue, sessions, waitverb
 from cluster import supervisor as sv
 from cluster.adapter import Runtime
 from cluster.cli import main
@@ -538,6 +538,84 @@ def test_a_question_escalates_to_the_client_and_the_answer_reaches_the_parked_wo
     last = w.claude.transcript(w.session(worker)["short_id"])[-1]["message"]["content"]
     assert "Blue." in last and q["question_id"] in last
     assert w.conn.execute("SELECT answer_delivered_at FROM questions").fetchone()[0]
+
+
+def test_a_client_answer_to_a_question_the_lead_escalated_reaches_both(w):
+    """Live report: the lead escalated a worker's question, the client answered, the worker
+    acted, but the lead never heard and the worker's PR claimed the lead's approval. Now the
+    worker is told the client decided it, and the lead is woken with the same answer"""
+    lead, tid = with_task(w)
+    worker = w.worker(tid)["session_id"]
+    code, q = w.as_(worker, "ask", "Which colour?")
+    assert code == 0, q
+    w.end_turn(worker)
+    code, out = w.as_(lead, "escalate", q["question_id"])
+    assert code == 0 and out["owner"] == "client", out
+    w.end_turn(lead)
+    w.client("answer", q["question_id"], "Blue.")
+    w.tick()
+    assert w.task(tid)["state"] == "running"  # the worker did not wait on the lead
+    last = w.claude.transcript(w.session(worker)["short_id"])[-1]["message"]["content"]
+    assert f"Answer to your question {q['question_id']} from the client (not your lead)" in (
+        json.dumps(last))
+    w.tick()
+    lead_seen = json.dumps(w.claude.transcript(w.session(lead)["short_id"]))
+    assert f"The client answered question {q['question_id']}" in lead_seen
+    assert "Blue." in lead_seen
+    [a] = w.cli("status", "--order", ORDER)[1]["projects"]["p"]["clusters"][0]["answers"]
+    assert (a["asker_session_id"], a["escalated_by"], a["answered_by"]) == (
+        worker, [lead], "client")
+    assert a["asker_delivered_at"] and a["lead_notice"]["delivered_at"]
+
+
+def test_a_usage_limited_order_holds_the_lead_notice_then_delivers_it_once(w):
+    """The client answers while the order is paused by a usage limit: nothing is resumed until
+    the reset; then the worker gets its answer and the lead its notice, each exactly once, and
+    the answer's own records never wake the lead again (no LEAD_ITEMS turn for nothing)"""
+    ca = commands_apply
+    lead, tid = with_task(w)
+    worker = w.worker(tid)["session_id"]
+    code, q = w.as_(worker, "ask", "Which colour?")
+    assert code == 0, q
+    w.end_turn(worker)
+    code, out = w.as_(lead, "escalate", q["question_id"])
+    assert code == 0, out
+    w.end_turn(lead)
+    w.tick()
+    until = w.now + 3600
+    with db.write(w.conn):
+        assert ca.pause_order(w.conn, w.order(), "usage_limit", w.now) is not None
+    ca.qs.store(w.conn, adapter.limit_key(ORDER), {"code": "usage_limit", "at": w.now,
+                                                   "until": until})
+    w.client("answer", q["question_id"], "Blue.")
+    notice = "The client answered question " + q["question_id"]
+
+    def seen(sid, text):
+        return sum(text in json.dumps(e) for e in
+                   w.claude.transcript(w.session(sid)["short_id"]))
+
+    for _ in range(3):
+        w.tick(advance=600)
+    assert adapter.limited(w.conn, ORDER, w.now)
+    assert seen(lead, notice) == 0 and seen(worker, "Blue.") == 0
+    [m] = w.conn.execute("SELECT delivered_at FROM messages WHERE sender = 'supervisor' AND"
+                         " body LIKE 'The client answered%'").fetchall()
+    assert m["delivered_at"] is None
+    w.now = until + 1
+    for _ in range(3):
+        w.tick()
+    assert not adapter.limited(w.conn, ORDER, w.now)
+    assert w.order()["state"] == "running"
+    assert seen(worker, "Blue.") == 1 and seen(lead, notice) == 1
+    w.end_turn(lead)
+    # the lead's `wait` prints the order's own lines (its pause and resume), none for the answer
+    lines = waitverb.collect(w.conn, lead, w.now).lines
+    assert lines[-1] == "order resumed (usage_limit_reset)"
+    assert not any("Blue." in x or "answered" in x for x in lines)
+    for _ in range(3):  # past `lead_unread_s`: nothing left for the lead
+        w.tick(advance=w.sup.config.lead_unread_s + 60)
+    assert seen(lead, notice) == 1
+    assert seen(lead, sv.LEAD_ITEMS) == 0
 
 
 # -- stalls, heartbeat, agents
