@@ -50,13 +50,21 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   cache write after each new prompt in the transcript, i.e. each resume's cold cost; null for
   a session counted before it existed).
 
-Missing data is null, never estimated.
+- **Estimated dollars** (`totals.estimated_usd` by role, `estimated_usd_total`): each
+  session's counts per model (`by_model` in its stored usage) at the list prices of
+  `prices.py`; null for a role when one of its counted sessions predates `by_model`, ran a
+  model the table does not price, or wrote cache without the 5m/1h split. An estimate at list
+  prices, never a bill (plan usage is not billed this way).
+
+Missing data is null, never estimated (the dollar estimate above is the one, labelled, exception).
 """
 
 import json
 import sqlite3
 from collections.abc import Iterable
 from typing import Any
+
+from . import prices
 
 #: The usage counts reported. `input` is the uncached input; `cache_read` the cache hits;
 #: `cache_write` the cache misses written, split by lifetime when the transcript said
@@ -287,9 +295,35 @@ def _round_usage(evs: Iterable[dict[str, Any]]) -> dict[str, Usage | None]:
     return out
 
 
-def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any]:
+def _by_model(raw: str | None) -> tuple[bool, dict[str, Any] | None]:
+    """(counted at all, its `by_model` or None when it predates that field)"""
+    if not raw:
+        return False, None
+    u = json.loads(raw)
+    if not isinstance(u, dict):
+        return False, None
+    bm = u.get("by_model")
+    return True, bm if isinstance(bm, dict) else None
+
+
+def role_usd(session_rows: Iterable[sqlite3.Row], table: prices.Table
+             ) -> dict[str, float | None]:
+    """Estimated dollars by role (`prices.estimate` of each counted session's `by_model`)"""
+    out: dict[str, float | None] = {}
+    for s in session_rows:
+        counted, bm = _by_model(s["usage"])
+        role = s["role"]
+        out.setdefault(role, 0.0)
+        if not counted:
+            continue
+        out[role] = prices.add(out[role], prices.estimate(bm, table))
+    return out
+
+
+def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
+                    table: prices.Table | None = None) -> dict[str, Any]:
     """`{prs: {number: fields}, rounds: [...], totals: {...}}` for one order (inside the
-    caller's read)"""
+    caller's read); `table`: the price table (default `prices.load()`)"""
     oid = order["order_id"]
     session_rows = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                                 (oid,)).fetchall()
@@ -350,6 +384,9 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
               "sessions": sessions_by_role, "usage": usage_by_role,
               "usage_total": total(usage_by_role.values()),
               "sessions_without_usage": without}
+    usd = role_usd(session_rows, table or prices.load())
+    totals["estimated_usd"] = usd
+    totals["estimated_usd_total"] = _usd_sum(usd.values())
     resumes: dict[str, int] = {}
     for e in evs:
         if e["type"] == "session" and e.get("reason") == "resumed":
@@ -381,4 +418,11 @@ def total(usages: Iterable[Usage | None]) -> Usage:
     for u in usages:
         if u is not None:
             _add(acc, u)
+    return acc
+
+
+def _usd_sum(values: Iterable[float | None]) -> float | None:
+    acc: float | None = 0.0
+    for v in values:
+        acc = prices.add(acc, v)
     return acc

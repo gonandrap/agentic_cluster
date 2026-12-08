@@ -27,6 +27,15 @@ writes and a crash leaves the old or the new file, never half of one.
     config     {cap, max_ready, tick_seconds, wait_minutes, stall_minutes, loaded_at}: the
                settings the running loop loaded (at its start), published each tick;
                `cluster status` follows these
+    lead_calls {orders: {order_id: {project, sessions: {session_id: {transcript, name, cwd,
+               first, last, calls}}}}, projects: {project: {session_id: {...}}}}: the Claude
+               sessions seen calling verbs (`leadcost`)
+    lead_usage {orders: {order_id: {project, by_model, subagent_by_model, sessions, last,
+               pruned}}, other: {order_id: {...the same}}, unattributed, ignored, uncounted:
+               {project: {...}}, transcripts: {path: read position, open turn, held counts},
+               seen_bytes (the id store's length these counts cover), resume_at, read_at}: the
+               project leads' usage attributed to orders (`leadcost`); only the loop's
+               `read_lead_usage` writes it. Counted message ids: `lead_seen.bin` beside it
 """
 
 import contextlib
@@ -50,7 +59,7 @@ def empty() -> dict[str, Any]:
     return {"version": VERSION, "cursor": 0, "orders": {}, "questions": {}, "outbox": [],
             "learnings": [], "done": [], "rebuilding": False, "suppressed": [],
             "recovered": None, "halted": None, "holds": {}, "held_why": {}, "waiting": {},
-            "last_tick": None, "config": None}
+            "last_tick": None, "config": None, "lead_calls": {}, "lead_usage": {}}
 
 
 def _valid(data: Any) -> bool:
@@ -105,6 +114,13 @@ class StateFile:
         """A consistent snapshot, taken under the lock (recovering a corrupt file)"""
         with self.transaction() as data:
             return copy.deepcopy(data)
+
+    def peek(self) -> dict[str, Any]:
+        """A consistent snapshot, taken under the lock, and nothing written back"""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._load()
 
     def _write(self, data: dict[str, Any]) -> None:
         tmp = self.path.with_name(f".state.{os.getpid()}.tmp")

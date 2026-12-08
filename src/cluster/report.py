@@ -1,7 +1,9 @@
 """`cluster report --order <id>`: one order's review-efficiency telemetry (`telemetry`)
 
 `--json` prints `{ok, contract, order_id, title, state, main_pr, prs, rounds, totals,
-sessions, waiting, order_waits, waited_on_orders_s}`: the same per-PR fields and
+sessions, waiting, order_waits, waited_on_orders_s, client_lead, client_lead_project, prices}`
+(the last three: the client-side project lead's usage, `leadview`, and the price table behind
+every `estimated_usd`): the same per-PR fields and
 `rounds`/`totals` that `status --order` carries, and each session's reported usage (cache
 hits and misses apart), resumes and resume cache writes. Without it, tables: per PR, per
 round, usage by round and role (uncached input, cache reads, cache writes and their 5m/1h
@@ -28,7 +30,7 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from . import CONTRACT, db, graph, orderwait, telemetry
+from . import CONTRACT, db, graph, leadview, orderwait, prices, telemetry
 from .errors import VerbError
 
 #: `cluster report --help`: what the times and durations are
@@ -52,7 +54,8 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
         o = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
         if o is None:
             raise VerbError("unknown_order", order_id=order_id)
-        tel = telemetry.order_telemetry(conn, o)
+        table = prices.load()
+        tel = telemetry.order_telemetry(conn, o, table)
         srows = conn.execute("SELECT session_id, role, task_id, state, usage FROM sessions"
                              " WHERE order_id = ? ORDER BY created_at", (order_id,)).fetchall()
         rows = conn.execute("SELECT number, task_id, base, state, ci_state, review_state FROM"
@@ -69,6 +72,9 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "state": p["state"], "ci_state": p["ci_state"], "review_state": p["review_state"],
             "main": p["number"] == o["main_pr"], **tel["prs"][p["number"]]} for p in rows]
+    client = leadview.client_state()
+    lead = leadview.order_block(client, order_id, table)
+    leadview.extend_totals(tel["totals"], lead)
     waited = sum(float(w.get("waited_s") or 0.0) for w in ended)
     if waiting is not None:
         waited += float(waiting["waited_s"])
@@ -76,6 +82,9 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
             "state": o["state"], "main_pr": o["main_pr"], "prs": prs, "rounds": tel["rounds"],
             "totals": tel["totals"], "waiting": waiting, "order_waits": ended,
             "waited_on_orders_s": round(waited, 1),
+            "client_lead": lead,
+            "client_lead_project": leadview.project_block(client, o["project"], table),
+            "prices": table.describe(),
             "sessions": [{"session_id": s["session_id"], "role": s["role"],
                           "task_id": s["task_id"], "state": s["state"],
                           "usage": telemetry.session_usage(s["usage"]),
@@ -83,6 +92,51 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
 
 
 # -- the human-readable form
+
+
+def _usd(v: float | None) -> str:
+    return "-" if v is None else f"${v:,.2f}"
+
+
+def _lead_lines(r: dict[str, Any]) -> list[str]:
+    """The order's client-lead line, its totals with it, and the project's footer"""
+    lead, proj, t = r.get("client_lead"), r.get("client_lead_project"), r["totals"]
+    if lead is None:
+        return ["  client lead: not measured (the client loop has not read a lead transcript)"]
+    u = lead["usage"]
+    lines = [f"  client lead: {_n(u['api_calls'])} calls, input {_k(u['input'])}, cache read"
+             f" {_k(u['cache_read'])}, cache write {_k(u['cache_write'])}, output"
+             f" {_k(u['output'])}, hit {_pct(u['cache_hit_rate'])}; subagents"
+             f" {_n(lead['subagent_usage']['api_calls'])} calls;"
+             f" {len(lead['sessions'])} session(s); ~{_usd(lead['estimated_usd'])}",
+             f"  order total with client lead: {_n(t['usage_total_with_client']['api_calls'])}"
+             f" calls, ~{_usd(t.get('estimated_usd_total_with_client'))} (cluster alone"
+             f" ~{_usd(t.get('estimated_usd_total'))}; list prices, an estimate)"]
+    if proj is not None:
+        a, un = proj["attributed"], proj["unattributed"]
+        lines.append(f"  project lead (all orders): attributed {_n(a['api_calls'])} calls"
+                     f" ~{_usd(proj['estimated_usd']['attributed'])}, unattributed"
+                     f" {_n(un['api_calls'])} calls ~{_usd(proj['estimated_usd']['unattributed'])}"
+                     f", total {_n(proj['total']['api_calls'])} calls"
+                     f" ~{_usd(proj['estimated_usd']['total'])}"
+                     + (f"; {proj['skipped_lines']} line(s) skipped (too long)"
+                        if proj.get("skipped_lines") else "")
+                     + "".join(
+                         f"; {label} {_n(proj[key]['api_calls'])} calls"
+                         for key, label in (
+                             ("ignored", "other sessions naming no order (ignored)"),
+                             ("uncounted", "not counted (id store full)"))
+                         if (proj.get(key) or {}).get("api_calls")))
+    po = proj.get("other_sessions") if proj is not None else None
+    if po is not None:
+        lines.append(f"  other sessions (all orders, not the project lead): "
+                     f"{_n(po['usage']['api_calls'])} calls ~{_usd(po['estimated_usd'])}")
+    other = lead.get("other_sessions")
+    if other is not None:
+        lines.append(f"  other sessions naming this order (not the project lead; not in the"
+                     f" total): {_n(other['usage']['api_calls'])} calls"
+                     f" ~{_usd(other['estimated_usd'])}, {len(other['sessions'])} session(s)")
+    return lines
 
 
 def _t(ts: float | None) -> str:
@@ -225,6 +279,7 @@ def render(r: dict[str, Any]) -> str:
                 for e in r["waiting"]["edges"]]
     if t["sessions_without_usage"]:
         out.append(f"  sessions with no usage counted: {_by_role(t['sessions_without_usage'])}")
+    out += _lead_lines(r)
     sess = [[s["session_id"], s["role"], str(s["resumes"]),
              "-" if s["resume_cache_writes"] is None
              else " ".join(_k(n) for n in s["resume_cache_writes"]) or "none",

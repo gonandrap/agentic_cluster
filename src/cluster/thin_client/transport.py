@@ -11,6 +11,7 @@ dash stays a value), then `--json`, then `--`, then the positionals (so an answe
 import contextlib
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -71,8 +72,10 @@ class SubprocessTransport:
     def call(self, verb: str, positionals: Sequence[str] = (),
              options: Options = ()) -> tuple[int, dict[str, Any]]:
         try:
+            # the client's own calls are not the project lead's: `leadcost` records none
             p = subprocess.run([*self.prefix, *command(verb, positionals, options)],
-                               capture_output=True, text=True, timeout=self.timeout)
+                               capture_output=True, text=True, timeout=self.timeout,
+                               env={**os.environ, "CLUSTER_CLIENT_LOOP": "1"})
         except (OSError, subprocess.TimeoutExpired) as exc:
             return 4, {"ok": False, "error": "internal", "detail": str(exc), "transport": True}
         return _parse(p.returncode, p.stdout)
