@@ -55,6 +55,7 @@ import fcntl
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -187,16 +188,20 @@ def write_beneath(base: str, rel: str, text: str) -> None:
         os.close(fd)
 
 
-def read_beneath(base: str, rel: str) -> str:
-    """`base`/`rel`'s text, no link followed on the way or at the name; OSError otherwise"""
+def read_beneath(base: str, rel: str, limit: int) -> bytes:
+    """At most `limit` bytes of `base`/`rel`, no link followed on the way or at the name, and
+    only from a regular file (a FIFO or a device would block the host: opened non-blocking,
+    then refused); OSError otherwise"""
     folder, name = os.path.split(rel)
     fd = open_dir(base, folder, create=False)
     try:
-        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     finally:
         os.close(fd)
-    with os.fdopen(f) as fh:
-        return fh.read()
+    with os.fdopen(f, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {rel}")
+        return fh.read(limit)
 
 
 def post(directory: Path, text: str) -> Path:
@@ -637,9 +642,10 @@ class Host:
             where = self._beneath(name)
             if where is None:
                 continue
+            want = text.encode()
             try:
-                same = read_beneath(*where) == text
-            except (OSError, UnicodeDecodeError):
+                same = read_beneath(*where, len(want) + 1) == want
+            except OSError:
                 same = False
             if not same:
                 changed.append(name)

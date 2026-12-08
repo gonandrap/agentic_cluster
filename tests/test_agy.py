@@ -476,7 +476,7 @@ def test_a_link_swapped_in_between_the_walk_and_the_write_is_never_followed(
     with pytest.raises(OSError):
         host.write_beneath(str(tree), ".agents/hooks.json", "two")
     with pytest.raises(OSError):
-        host.read_beneath(str(tree), ".agents/hooks.json")
+        host.read_beneath(str(tree), ".agents/hooks.json", 100)
     assert list(outside.iterdir()) == []
     assert (tree / "moved" / "hooks.json").read_text() == "one"
 
@@ -487,7 +487,7 @@ def test_the_walk_refuses_a_link_at_the_name_and_a_file_on_the_way(tmp_path):
     (tmp_path / "real.json").write_text("x")
     (tree / ".agents" / "hooks.json").symlink_to(tmp_path / "real.json")
     with pytest.raises(OSError):
-        host.read_beneath(str(tree), ".agents/hooks.json")
+        host.read_beneath(str(tree), ".agents/hooks.json", 100)
     host.write_beneath(str(tree), ".agents/hooks.json", "new")  # the link is replaced
     assert not (tree / ".agents" / "hooks.json").is_symlink()
     assert (tmp_path / "real.json").read_text() == "x"
@@ -496,3 +496,20 @@ def test_the_walk_refuses_a_link_at_the_name_and_a_file_on_the_way(tmp_path):
         host.write_beneath(str(tree), ".agents/agents/cluster-lead.md", "x")
     with pytest.raises(OSError):
         host.write_beneath(str(tree), ".agents/../x", "x")
+
+
+def test_a_fifo_or_a_directory_at_the_hooks_path_is_tampering_and_never_blocks(tmp_path):
+    tree = tmp_path / "tree"
+    (tree / ".agents").mkdir(parents=True)
+    hooks = tree / ".agents" / "hooks.json"
+    os.mkfifo(hooks)  # no writer: a blocking open would hang the host
+    with pytest.raises(OSError):
+        host.read_beneath(str(tree), ".agents/hooks.json", 100)
+    host.write_beneath(str(tree), ".agents/hooks.json", "new")  # renamed over the FIFO
+    assert hooks.read_text() == "new"
+    hooks.unlink()
+    hooks.mkdir()
+    with pytest.raises(OSError):
+        host.read_beneath(str(tree), ".agents/hooks.json", 100)
+    with pytest.raises(OSError):
+        host.write_beneath(str(tree), ".agents/hooks.json", "x")
