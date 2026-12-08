@@ -177,7 +177,7 @@ def test_a_recursive_lister_above_a_guarded_home_reads_it(w):
 
 @pytest.mark.parametrize("command", [
     "npm install @openai/codex-sdk", "pip install claude-sdk", "make codex",
-    "python3 -c \"print('the agy tool')\"", "npm install -g @openai/codex", "make test",
+    "npm install -g @openai/codex", "make test",
     "uv pip install codex-utils", "echo codex"])
 def test_a_mention_of_a_cli_is_allowed(w, command):
     assert w.bash(command) is None, command
@@ -196,3 +196,37 @@ def test_a_mention_of_a_cli_is_allowed(w, command):
     "/opt/homebrew/bin/cod?x exec hi"])
 def test_a_cli_run_through_another_program_is_refused(w, command):
     assert w.bash(command) is not None, command
+
+
+# -- security review of D72 (D73): interpreter code naming a CLI anywhere, an opaque program
+# word with an opaque verb
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex", "agy"])
+@pytest.mark.parametrize("form", [
+    "python3 -c \"import subprocess; subprocess.run('env {cli} exec hi'.split())\"",
+    "python3 -c \"import os; os.system('nice {cli} -p hi')\"",
+    "node -e \"require('child_process').execSync('timeout 9 {cli} -p hi')\""])
+def test_interpreter_code_running_a_cli_from_any_position_is_refused(w, cli, form):
+    assert w.bash(form.format(cli=cli)) is not None
+
+
+def test_prose_naming_a_cli_in_interpreter_code_is_refused_the_safe_side(w):
+    assert w.bash("python3 -c \"print('the agy tool')\"") == "vendor_child"
+
+
+@pytest.mark.parametrize("command", [
+    "$(echo git) $x origin HEAD:main", "`which gh` $v merge 1"])
+def test_an_opaque_program_with_an_opaque_verb_is_refused(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "[[ $(git push origin HEAD:main) ]]", "[[ -n `gh pr merge 1` ]]",
+    "[[ x == y ]] && $(echo git) $x origin HEAD:main"])
+def test_a_conditional_still_checks_what_it_runs(w, command):
+    assert w.bash(command) is not None, command
+
+
+def test_a_python_import_of_a_module_named_like_a_cli_is_allowed(w):
+    assert w.bash('python3 -c "from cluster.vendors import codex; print(1)"') is None

@@ -919,10 +919,12 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
 
 # -- mention scan: text the guard cannot parse as commands
 
-#: A coding CLI's name where text would run it: at the start, after a quote, a `/` or a
-#: shell separator (`os.system('codex exec')`, `['claude', '-p']`, `x && agy`), not as a word
-#: of prose (`print('the agy tool')`) nor an import (`import codex`)
-_RUN_AT = r"(?:^|(?<=['\"`/;&|(\n])|(?<=['\"`/;&|(\n][ \t])|(?<=['\"`/;&|(\n][ \t]{2}))"
+#: A coding CLI's name as a word anywhere in text the guard cannot parse (interpreter code,
+#: an unparsed line): text may run it from any position (`subprocess.run('env codex exec'
+#: .split())`, `os.system('nice claude -p')`), so prose naming one is refused too
+#: (`print('the agy tool')`): the safe side (D73). A package (`claude-sdk`) or a path segment
+#: (`@openai/codex-sdk`) or a Python import (`from x import codex`) is not the CLI's name
+_CLI_WORD = r"(?<![\w./-])(?<!import )"
 _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_settings", re.compile(r"\.claude[/\\]+settings", re.I)),
     ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)", re.I)),
@@ -945,9 +947,9 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("vendor_config", re.compile(r"(?<!\w)\.(codex|agents)\b|AGENTS\.override\.md", re.I)),
     ("vendor_home", re.compile(r"(?<!\w)\.gemini\b", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
-    ("claude_child", re.compile(_RUN_AT + r"claude(?![\w.-])|claude-code\b(?!-)|"
+    ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
-    ("vendor_child", re.compile(_RUN_AT + r"(codex|agy)(?![\w.-])|@openai/codex(?![\w-])",
+    ("vendor_child", re.compile(_CLI_WORD + r"(codex|agy)(?![\w.-])|@openai/codex(?![\w-])",
                                 re.I)),
     ("apply_patch_shell", re.compile(r"(?<![\w.])apply_?patch(?![\w.])", re.I)),
 )
@@ -1570,6 +1572,10 @@ class _Checker:
             if words[0].text in ("for", "select", "case"):
                 listed, words = words[1:], []
                 break
+            if words[0].text == "[[":  # a conditional: operands, never a program (D73);
+                # what a substitution in it runs is checked as its own command line
+                listed, words = [w for w in words[1:] if w.text != "]]" or w.opaque], []
+                break
             words = words[2:] if words[0].text == "function" else words[1:]
         # every word, assignment value and redirection target, read as a path; a bare
         # program name is looked up on PATH, not in the working directory
@@ -1827,9 +1833,7 @@ class _Checker:
         for guess in ("git", "gh"):
             refusal, _ = self.program([Word(guess, head.raw), *words[1:]], cmd, cwd, depth,
                                       True, tail_opaque)
-            if refusal and not (refusal.rule in ("git_unreadable", "gh_unreadable") and (
-                    "not a plain word" in refusal.detail or "before gh's" in refusal.detail)):
-                # (a guess's verb that is no plain word says nothing: `$a =~ ^b` in `[[`)
+            if refusal:  # every refusal of a guess stands (an opaque verb too: G3)
                 return Refusal(refusal.rule, f"an unreadable program word ({refusal.reason})")
         raw = " ".join(w.raw for w in words)
         rule = mention_rule(raw, self.ctx)

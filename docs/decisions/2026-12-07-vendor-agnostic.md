@@ -739,3 +739,22 @@ stay refused (security review). A make target's recipe may run the CLI: the reci
 seen by the hook anyway (module docstring). A program word whose own name comes from a
 substitution or a glob (`$(which codex)`, `.../cod?x`) is refused. Reverse: each part is
 one function in guards.py / hook_shell.py.
+
+**D73. A coding CLI named anywhere in text the guard cannot parse is refused; a guess at an
+opaque program word never waives its refusal** (security review of D72; reverses D72(f) in
+part). (a) In interpreter code and unparsed lines the CLI names (`claude`, `codex`, `agy`)
+count as a run wherever they stand as a word, not only after a quote, `/` or separator:
+`subprocess.run('env codex exec hi'.split())`, `os.system('nice claude -p hi')` and
+`execSync('timeout 9 agy -p hi')` ran a CLI past D72's position rule. Prose in interpreter
+code (`print('the agy tool')`) is now refused too: code cannot be told from a run safely,
+and refusing is the safe side. Packages and path segments (`claude-sdk`, `@openai/codex-sdk`)
+a Python import (`from cluster.vendors import codex`) and parsed commands (`make codex`,
+`echo codex`) are unchanged. (b) A program word that is
+opaque (`$(echo git)`, `` `which gh` ``) is checked as git and as gh; every refusal of those
+guesses now stands, the opaque-verb one included (`$(echo git) $x origin HEAD:main`,
+`` `which gh` $v merge 1 ``), where D72 waived it by matching its detail text. The everyday
+form the waiver was for, `[[ $a =~ ^b ]]`, is handled by its caller instead: the words of a
+`[[ ... ]]` conditional are operands read as paths, never a program (a substitution in it is
+still checked as its own command line); the everyday payload set is unchanged but for the
+prose line above. Turned down: applying `_ACTION_WORDS` to interpreter
+code only (the same false refusal, a second rule to keep in step).
