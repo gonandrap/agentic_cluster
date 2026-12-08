@@ -161,3 +161,29 @@ Effect on Claude: one fewer `claude agents` call per idle tick; nothing else.
 (`bad_effort`), `task new --effort` (`bad_args`, as before, with the vendor's set) and
 `sessions.spawn` (`Vendor.efforts`, `Vendor.check_model`). `--vendor claude` given explicitly is
 normalised out of `args_hash`, so it is the same push as no flag.
+
+**D25. Early hook failures for a vendor other than Claude always refuse, in the vendor's
+protocol** (phase 1 review fix; amends D22). Before the hook's own logic runs (unknown vendor,
+an adapter that raises or returns no payload, malformed identity flags) the old rule picked the
+exit code from the raw payload's event name, so a vendor naming its events differently failed
+open, and the refusal skipped `hook_reply` (an `agy` refusal is exit 0 plus a deny). Now: for an
+adapter whose protocol is not Claude's, every early failure is a refusal unless the adapter
+positively says the event cannot gate a tool call (`Vendor.not_pre_tool`, default "refuse"),
+and the refusal goes out through `hook_reply`. Claude, and a vendor with no adapter, keep the
+old rule, widened to "the argument OR the payload names PreToolUse". The import of
+`cluster.vendors` and both reply calls sit inside handlers that fall back to exit 2. Turned
+down: deciding from the payload for every vendor (each CLI names events its own way).
+
+**D26. An empty or blank `--vendor` is refused** (phase 1 review fix): `push --vendor ''` is
+`bad_args` (it used to mean `claude`, while the order file refused `vendor = ""`), and
+`cluster hook --vendor ''` is a malformed argument (refused, not Claude). Absent still means
+`claude`, so no hash changes.
+
+**D27. A vendor this install has no adapter for** (phase 1 review fix). Teardown skips what
+only the adapter could do and says so: cleanup's untrust is skipped with a `notes` entry (in the
+result and the `cleaned` event), `stop_sessions` ends the rows with a `note` on the event,
+`remove_task_worktree` skips the untrust. A claimed start or a resume of such a session is
+`lost` with reason `unknown_vendor` (`sessions.VendorMissing`, a `StartFailed`), instead of
+raising before anything was recorded and leaving a claimed row `spawning`. Why lost is safe:
+nothing on this machine could have started a process for it. `unknown_vendor` is not an
+environment failure: it does not pause the order (it is not a reason `resume` could fix).

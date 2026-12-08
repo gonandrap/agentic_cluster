@@ -121,7 +121,12 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
         for ref in local:
             gitcmd.run("branch", "-q", "-D", ref.removeprefix("refs/heads/"), cwd=clone)
         removed["branches"] += [r.removeprefix("refs/heads/") for r in local]
-    removed["trust"] = vendors.of(order).untrust(conn, order_id, config=config, home=home)
+    notes: list[str] = []
+    v = vendors.for_teardown(order)
+    if v is None:  # nothing of a vendor this install lacks could have been trusted here
+        notes.append(f"trust: vendor {order['vendor']!r} has no adapter here; skipped")
+    else:
+        removed["trust"] = v.untrust(conn, order_id, config=config, home=home)
     removed["clone"] = _remove_dir(cluster_id, home)
     anything = any(removed.values())
     with db.write(conn):
@@ -137,5 +142,9 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
         if anything or seen is None:
             ts = db.now()
             conn.execute("UPDATE orders SET cleaned_at = ? WHERE order_id = ?", (ts, order_id))
-            events.append_for_order(conn, "cleaned", order_id, ts=ts, removed=removed)
-    return {"ok": True, "order_id": order_id, "removed": removed}
+            extra = {"notes": notes} if notes else {}
+            events.append_for_order(conn, "cleaned", order_id, ts=ts, removed=removed, **extra)
+    out: dict[str, Any] = {"ok": True, "order_id": order_id, "removed": removed}
+    if notes:
+        out["notes"] = notes
+    return out

@@ -85,7 +85,7 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
               ci_timeout_min: int | None = None, bundle: str | None = None,
               vendor: str | None = None) -> PushArgs:
     """Normalised push arguments; the brief is already resolved to its content. No vendor:
-    the default"""
+    the default; an empty or blank one is kept, and refused (`bad_args`)"""
     return PushArgs(order_id=order_id.strip(), project=project.strip(), repo=repo.strip(),
                     default_branch=default_branch.strip(),
                     title=title.strip(), brief=brief, kind=kind, pr=pr,
@@ -93,7 +93,7 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
                     ci_checks=_split(ci_checks), test_cmd=test_cmd or None,
                     ci_timeout_min=DEFAULT_CI_TIMEOUT_MIN if ci_timeout_min is None
                     else ci_timeout_min, bundle=bundle,
-                    vendor=(vendor or "").strip() or vendors.DEFAULT)
+                    vendor=vendors.DEFAULT if vendor is None else vendor.strip())
 
 
 def _invalid(a: PushArgs) -> tuple[str, str] | None:
@@ -119,6 +119,8 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
         return "no_ci", "neither --ci-check nor --test-cmd"
     if a.order_id in a.depends_on:
         return "cycle", "an order cannot depend on itself"
+    if not a.vendor:
+        return "bad_args", "vendor is empty"
     if not vendors.enabled(a.vendor):
         return "unknown_vendor", f"vendor must be one of {', '.join(vendors.names())}"
     efforts = vendors.get(a.vendor).efforts

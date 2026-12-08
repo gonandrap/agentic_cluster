@@ -177,6 +177,12 @@ class Vendor(ABC):
         """The canonical reply as the vendor's exit code and output"""
         return reply
 
+    def not_pre_tool(self, raw: str, arg_event: str | None) -> bool:
+        """For a failure before the hook's own logic: True only when this vendor's raw payload
+        and the hook command's event argument (`arg_event`) positively name an event that
+        cannot gate a tool call; the default, False, refuses (fail closed)"""
+        return False
+
 
 def _load(name: str) -> Vendor | None:
     if name not in KNOWN:
@@ -222,3 +228,15 @@ def get(name: str | None) -> Vendor:
 def of(row: Any) -> Vendor:
     """The adapter for a store row with a `vendor` column (an order or a session)"""
     return get(row["vendor"])
+
+
+def for_teardown(row: Any) -> Vendor | None:
+    """The adapter that can undo what a row's vendor did (stop, remove, untrust), enabled or
+    not; None when this install has none: the caller skips that step and reports it"""
+    return registered(row["vendor"] or DEFAULT)
+
+
+def check_effort(v: Vendor, effort: str | None) -> None:
+    """`bad_args` unless `effort` is None or one `v` takes"""
+    if effort is not None and effort not in v.efforts:
+        raise VerbError("bad_args", detail=f"effort must be one of {', '.join(v.efforts)}")

@@ -275,7 +275,8 @@ def test_a_session_of_a_vendor_not_enabled_is_an_error_not_a_crash(conn):
         conn.execute("UPDATE sessions SET vendor = 'agy', claude_session_id = 'x'")
     assert sessions.read_roster(conn) == []  # no enabled vendor has a session: no CLI call
     d = sessions.reconcile_one(conn, "s-1", [], pidless_since={}, blocked_since={})
-    assert (d.action, d.reason) == ("error", "unknown_vendor")
+    # nothing here could run it: lost with the reason (phase 1 review fix)
+    assert (d.action, d.reason) == ("lost", "unknown_vendor")
 
 
 def test_read_roster_calls_no_cli_without_sessions(conn):
@@ -342,7 +343,8 @@ def test_hook_vendor_flag_default_and_refusals(monkeypatch):
 
 def test_hook_translates_through_a_non_canonical_adapter(monkeypatch, codex):
     code, out, err = _main(monkeypatch, ["--vendor", "codex"], {"tool": "Bash"})
-    assert code == 2 and "cannot read" in err  # an unreadable payload fails closed
+    # an unreadable payload fails closed, refused in the vendor's own protocol (review fix)
+    assert code == 0 and "cannot read" in json.loads(out)["reason"]
     vendor_pre = {"event": "PreToolUse", "tool": "Bash",
                   "input": {"command": "git push origin HEAD:refs/heads/main"}}
     code, out, err = _main(monkeypatch, ["--vendor", "codex"], vendor_pre)

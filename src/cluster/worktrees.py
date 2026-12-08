@@ -99,8 +99,8 @@ def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, 
     cluster_id = order["cluster_id"]
     clone = layout.clone_dir(cluster_id, home)
     path = layout.task_worktree(cluster_id, task_id, home)
-    removed = bool(vendors.of(order).untrust(conn, order_id, [path], config=config,
-                                             home=home))
+    v = vendors.for_teardown(order)  # none: nothing of that vendor could be trusted here
+    removed = bool(v.untrust(conn, order_id, [path], config=config, home=home)) if v else False
     if (clone / ".git").is_dir():
         if str(path.resolve()) in _registered(clone):
             gitcmd.run("worktree", "remove", "--force", str(path), cwd=clone)

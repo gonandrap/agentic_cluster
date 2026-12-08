@@ -53,10 +53,7 @@ def task_new(conn: sqlite3.Connection, caller: Caller, *, title: str, brief: str
     if effort is not None:
         found = conn.execute("SELECT vendor FROM orders WHERE order_id = ?",
                              (caller.order_id,)).fetchone()
-        v = vendors.registered(found["vendor"] if found else vendors.DEFAULT)
-        allowed = v.efforts if v is not None else ()
-        if effort not in allowed:
-            raise VerbError("bad_args", detail=f"--effort is one of {', '.join(allowed)}")
+        vendors.check_effort(vendors.get(found["vendor"] if found else None), effort)
     order = _running_order(conn, caller)
 
     def taken(tid: str) -> bool:

@@ -204,7 +204,8 @@ EVENTS = {
 }
 BAD_VENDOR_ARGS = [["--vendor", "nope"], ["--vendor", "codex"], ["--vendor", "agy"],
                    ["--vendor", "Claude"], ["--vendor"], ["--vendor", "claude", "--vendor",
-                                                          "claude"]]
+                                                          "claude"],
+                   ["--vendor", ""], ["--vendor", " "]]
 
 
 @pytest.mark.parametrize("event", list(EVENTS))

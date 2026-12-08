@@ -35,7 +35,10 @@ flags the settings file's `env` supplies it. Never by anything a tool call's com
 CLI. Its adapter turns the CLI's stdin into the canonical (Claude-shaped) payload
 (`Vendor.hook_payload`; None refuses) and the canonical reply into the CLI's exit code and output
 (`Vendor.hook_reply`); both are identity for Claude, whose reply goes straight to the real
-streams. A vendor that is not enabled, or a payload the adapter cannot read, fails closed.
+streams. A vendor that is not enabled, or a payload the adapter cannot read, fails closed. For
+a vendor other than Claude every failure before the hook's own logic is a refusal, sent in the
+vendor's protocol, unless the adapter positively says the event is not a pre-tool one
+(`Vendor.not_pre_tool`); anything that fails while replying exits 2.
 
 PostToolUse, Stop and StopFailure never block: a failure is one line on stderr and exit 0.
 An event name the hook does not know exits 2 when the payload is shaped like a PreToolUse
@@ -101,14 +104,14 @@ def identity_env(argv: Sequence[str], environ: Mapping[str, str]
 
 
 def vendor_arg(argv: Sequence[str]) -> tuple[list[str], str | None]:
-    """argv without `--vendor <name>`, and that name (None: not given). Without a value, or
-    given twice, is malformed"""
+    """argv without `--vendor <name>`, and that name (None: not given). Without a value, with
+    an empty one, or given twice, is malformed"""
     rest: list[str] = []
     name: str | None = None
     i = 0
     while i < len(argv):
         if argv[i] == "--vendor":
-            if i + 1 >= len(argv) or name is not None:
+            if i + 1 >= len(argv) or name is not None or not argv[i + 1].strip():
                 raise ValueError("hook argument --vendor")
             name = argv[i + 1]
             i += 2
@@ -126,33 +129,81 @@ def main(verb: str, argv: list[str]) -> int:
     except Exception as e:  # noqa: BLE001 - fail closed, whatever the event
         print(f"cluster hook: unreadable stdin: {e}", file=sys.stderr)
         return 2
-    from . import vendors
-
+    try:
+        from . import vendors
+    except BaseException as e:  # noqa: BLE001 - nothing can be decided without it
+        print(f"cluster: refused (internal): {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    adapter: Any = None
     try:
         argv, name = vendor_arg(argv)
         adapter = vendors.get(name)
         payload = adapter.hook_payload(raw)
     except Exception as e:  # noqa: BLE001 - an unknown vendor or an unreadable payload
-        print(f"cluster: refused (vendor): {e}", file=sys.stderr)
-        return 2 if _event_of(argv, raw) in (PRE, None) else 0
+        return _early(adapter, argv, raw, f"cluster: refused (vendor): {e}")
     if payload is None:
-        print(f"cluster: refused (vendor): a {adapter.name} hook payload it cannot read",
-              file=sys.stderr)
-        return 2 if _event_of(argv, raw) in (PRE, None) else 0
+        return _early(adapter, argv, raw, f"cluster: refused (vendor): a {adapter.name} hook"
+                      " payload it cannot read")
     try:
         rest, env = identity_env(argv, os.environ)
     except ValueError as e:
-        print(f"cluster: refused (identity): {e}", file=sys.stderr)
-        return 2 if _event_of(argv, payload) in (PRE, None) else 0
-    if adapter.canonical_hooks:  # the reply is the CLI's own: straight to the real streams
-        code = run(rest, payload, env, sys.stdout, sys.stderr, check_agent=_check_agent)
-        return adapter.hook_reply(vendors.HookReply(code)).code
-    out, err = io.StringIO(), io.StringIO()
-    code = run(rest, payload, env, out, err, check_agent=_check_agent)
-    reply = adapter.hook_reply(vendors.HookReply(code, out.getvalue(), err.getvalue()))
-    sys.stdout.write(reply.out)
-    sys.stderr.write(reply.err)
-    return reply.code
+        return _early(adapter, argv, payload, f"cluster: refused (identity): {e}")
+    try:
+        if adapter.canonical_hooks:  # the reply is the CLI's own: straight to the real streams
+            code = run(rest, payload, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+            return adapter.hook_reply(vendors.HookReply(code)).code
+        out, err = io.StringIO(), io.StringIO()
+        code = run(rest, payload, env, out, err, check_agent=_check_agent)
+        reply = adapter.hook_reply(vendors.HookReply(code, out.getvalue(), err.getvalue()))
+        sys.stdout.write(reply.out)
+        sys.stderr.write(reply.err)
+        return reply.code
+    except BaseException as e:  # noqa: BLE001 - a reply that cannot be made refuses
+        print(f"cluster: refused (internal): {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+
+
+def _early(adapter: Any, argv: Sequence[str], raw: str, line: str) -> int:
+    """A failure before the hook's own logic runs. Claude (and a vendor with no adapter):
+    2 when the event is, or may be, a PreToolUse (the argument or the payload names it, or
+    neither names an event), else 0. Any other vendor: a refusal unless its adapter positively
+    says the event is not a pre-tool one (`Vendor.not_pre_tool`); the refusal goes out in the
+    vendor's protocol (`hook_reply`). Whatever fails here exits 2"""
+    try:
+        if adapter is None or adapter.canonical_hooks:
+            print(line, file=sys.stderr)
+            code = 2 if _maybe_pre(argv, raw) else 0
+            return code if adapter is None else adapter.hook_reply(_reply(code)).code
+        code = 0 if adapter.not_pre_tool(raw, _arg_event(argv)) else 2
+        reply = adapter.hook_reply(_reply(code, err=line + "\n"))
+        sys.stdout.write(reply.out)
+        sys.stderr.write(reply.err)
+        return reply.code
+    except BaseException as e:  # noqa: BLE001 - fail closed
+        print(f"{line}\ncluster: refused (internal): {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+
+
+def _reply(code: int, err: str = "") -> Any:
+    from . import vendors
+
+    return vendors.HookReply(code, "", err)
+
+
+def _arg_event(argv: Sequence[str]) -> str | None:
+    return next((a for a in argv if a in EVENTS), None)
+
+
+def _maybe_pre(argv: Sequence[str], raw: str) -> bool:
+    """The event may be a PreToolUse: the argument or the payload names it, or neither names
+    any event"""
+    try:
+        data = json.loads(raw)
+        named = data.get("hook_event_name") if isinstance(data, dict) else None
+    except ValueError:
+        named = None
+    arg = _arg_event(argv)
+    return PRE in (named, arg) or (named is None and arg is None)
 
 
 def _check_agent(conn: Any, session_id: str, agent_type: str | None, *,
@@ -160,15 +211,6 @@ def _check_agent(conn: Any, session_id: str, agent_type: str | None, *,
     from . import sessions  # imported only off the allow path
 
     return sessions.check_agent(conn, session_id, agent_type, home=home)
-
-
-def _event_of(argv: Sequence[str], raw: str) -> str | None:
-    """The event, best effort, for deciding how an early failure exits"""
-    try:
-        named = json.loads(raw).get("hook_event_name")
-    except (ValueError, AttributeError):
-        named = None
-    return named or next((a for a in argv if a in EVENTS), None)
 
 
 #: `sessions.check_agent`: the role check fed with the session's first payload's
