@@ -435,3 +435,39 @@ def test_the_composed_config_is_known_to_the_strict_fake():
     for role in ("lead", "worker"):
         cfg = tomllib.loads(file_of(composed(role, harness.load_default()), "config.toml"))
         assert [k for k in fake._leaves(cfg) if not fake._known(k)] == []  # noqa: SLF001
+
+
+# -- a resume right after a turn: the previous turn's end is not the new turn's
+
+
+@pytest.mark.parametrize(("started_ago", "applied"), [(0.5, False), (-0.1, True)])
+def test_a_turn_that_started_before_the_resume_does_not_end_it(monkeypatch, started_ago,
+                                                               applied):
+    """`_ended_meanwhile` applies a hosted turn's end the resume missed, only for a turn that
+    started after the resume: the previous turn, started and ended within a second before it
+    (a fast machine), leaves the row `working`"""
+    from types import SimpleNamespace
+
+    from cluster import roster
+
+    since = time.time()
+    started = since - started_ago
+    entry = roster.Row(short_id="abc", session_id="v-1", name="n", cwd="/", pid=os.getpid(),
+                       status="idle", state="", kind="background",
+                       raw={"turn_started_at": started, "turn_ended_at": started + 0.05})
+    v = SimpleNamespace(host_between_turns=True, roster=lambda _home, _env: [entry])
+    row = {"state": "working", "short_id": "abc", "session_id": "s-00000001"}
+    writes = []
+
+    def write(_conn):
+        writes.append(1)
+        raise RuntimeError("the turn's end applied")
+
+    monkeypatch.setattr(sessions.db, "write", write)
+    try:
+        out = sessions._ended_meanwhile(None, row, v, SimpleNamespace(home=None),  # type: ignore[arg-type]
+                                        {}, since)
+    except RuntimeError:
+        out = None
+    assert bool(writes) is applied
+    assert (out is row) is not applied

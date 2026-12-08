@@ -803,7 +803,10 @@ def _ended_meanwhile(conn: sqlite3.Connection, row: sqlite3.Row, v: vendors.Vend
                      ref: vendors.Ref, base: Mapping[str, str], since: float) -> sqlite3.Row:
     """A hosted turn can start and end before the resume marks the row `working`: its turn
     end then found the row idle and changed nothing. Seen from the host's state (a turn
-    started after `since` and ended), it is applied now, as the Stop hook would"""
+    started after `since` and ended), it is applied now, as the Stop hook would. No slack
+    before `since`: the host stamps a turn's start with the same clock once it took the
+    message, so a turn that started earlier is the previous one (which, ended less than a
+    second before a resume, would end the new turn's row while that turn runs)"""
     if not v.host_between_turns or row["state"] != "working":
         return row
     entry = roster.by_short(v.roster(ref.home, base), row["short_id"] or "")
@@ -811,7 +814,7 @@ def _ended_meanwhile(conn: sqlite3.Connection, row: sqlite3.Row, v: vendors.Vend
     started, ended = raw.get("turn_started_at"), raw.get("turn_ended_at")
     if not (entry is not None and entry.alive and entry.status == "idle"
             and isinstance(started, int | float) and isinstance(ended, int | float)
-            and started >= since - 1 and ended >= started):
+            and started >= since and ended >= started):
         return row
     with db.write(conn):
         now = db.now()
