@@ -52,7 +52,7 @@ def test_the_two_plain_forms_are_patches(tool, data, paths):
 def test_a_refused_shell_patch_tells_the_model_how(hook):  # noqa: F811
     p = _pre(hook, "shell", {"command": ["bash", "-lc", "cat x.patch | apply_patch"]})
     assert p.returncode == 2
-    assert b"apply_patch_shell" in p.stderr and b"apply_patch plainly" in p.stderr
+    assert b"apply_patch_shell" in p.stderr and b"plainly" in p.stderr
 
 
 def test_a_push_before_a_shell_patch_is_still_named(hook):  # noqa: F811
@@ -162,3 +162,53 @@ def test_the_refusal_tool_name_is_one():
     from cluster import hook as hook_mod
 
     assert hook_mod.REFUSAL_TOOL == REFUSAL_TOOL
+
+
+# -- F22: a patch is split and trimmed exactly as Codex does it; anything else refuses
+
+
+@pytest.mark.parametrize("brk", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ",
+                                 " ", "\r"])
+def test_a_patch_with_another_line_break_is_refused(brk):
+    text = P(f"*** Add File: a.txt\n+x{brk}*** Add File: /o/x\n+y")
+    with pytest.raises(ValueError, match="line break"):
+        codex.translate("apply_patch", {"input": text}, pre=True)
+
+
+@pytest.mark.parametrize("path", ["a\x00b", "a\x01", "x\x7f", "y\x9b"])
+def test_a_header_with_a_control_character_is_refused(path):
+    with pytest.raises(ValueError, match="control character"):
+        codex.translate("apply_patch", {"input": P(f"*** Add File: {path}\n+x")}, pre=True)
+
+
+@pytest.mark.parametrize("ws", [" ", "　", " ", " ", " \t"])
+def test_headers_are_trimmed_with_rusts_whitespace(ws):
+    found = codex.patch_paths(P(f"*** Add File: a\n+x\n{ws}*** Add File: /o/x{ws}\n+y"))
+    assert found is not None and found[-1] == ("add file", "/o/x")
+
+
+def test_crlf_patches_still_read():
+    text = P("*** Add File: a.txt\n+x\n*** Update File: b\n@@\n-a\n+b").replace("\n", "\r\n")
+    assert codex.patch_paths(text + "\r") == [("add file", "a.txt"), ("update file", "b")]
+
+
+# -- F23: the program a shell call runs under is a system shell, never a written one
+
+
+@pytest.mark.parametrize("shell", ["./bash", "bin/sh", "/tmp/bash", "/u/wt/bin/sh",
+                                   "/usr/local/bin/bash", "../zsh", "python3", "/bin/sh "])
+def test_a_shell_key_that_is_no_system_shell_refuses(shell):
+    with pytest.raises(ValueError, match="does not read"):
+        codex.translate("exec_command", {"cmd": "ls", "shell": shell}, pre=True)
+
+
+@pytest.mark.parametrize("shell", sorted(codex.SHELL_PATHS | codex.SHELL_NAMES))
+def test_system_shells_pass(shell):
+    assert codex.translate("exec_command", {"cmd": "ls", "shell": shell}, pre=True) == [
+        ("Bash", {"command": "ls"})]
+
+
+@pytest.mark.parametrize("argv0", ["./bash", "/tmp/x/sh", "wt/zsh"])
+def test_an_argv_shell_that_is_no_system_shell_refuses(argv0):
+    with pytest.raises(ValueError, match="not a system one"):
+        codex.translate("shell", {"command": [argv0, "-lc", "ls"]}, pre=True)

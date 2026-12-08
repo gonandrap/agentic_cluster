@@ -67,8 +67,12 @@ SHELL_TOOLS: dict[str, tuple[str, ...]] = {
 SHELL_HARMLESS_KEYS = frozenset({"workdir", "timeout", "timeout_ms", "yield_time_ms",
                                  "max_output_tokens", "login", "tty", "justification",
                                  "with_escalated_permissions"})
-#: `exec_command`'s `shell` (the program the command runs under): only one of `SHELLS`
+#: `exec_command`'s `shell` (the program the command runs under): only a system shell by its
+#: absolute path, or a bare name of one (never a path the session could have written)
 SHELL_KEY = "shell"
+SHELL_PATHS = frozenset({"/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/zsh", "/usr/bin/zsh",
+                         "/bin/dash"})
+SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash"})
 #: An argv command `[<shell>, "-c" | "-lc", <script>]` is its script
 SHELLS = ("sh", "bash", "zsh", "dash")
 #: The names Codex takes as `apply_patch` in a shell call (codex-rs `invocation.rs`, which
@@ -82,6 +86,14 @@ PATCH_BEGIN = re.compile(r"\*\*\*\s*begin\s+patch", re.IGNORECASE)
 PATCH_HEADER = re.compile(r"\*\*\*\s*(add file|update file|delete file|move to)\s*:\s*(.*?)\s*",
                           re.IGNORECASE)
 PATCH_MARKERS = re.compile(r"\*\*\*\s*(begin patch|end patch|end of file)\s*", re.IGNORECASE)
+#: Codex splits a patch as Rust's `str::lines` (on `\n`, one trailing `\r` dropped) and trims as
+#: `str::trim` (Unicode White_Space). Any other line or paragraph break refuses the patch, so
+#: no line is seen one way by Codex and another way here
+PATCH_ODD_BREAK = re.compile("[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]|\r(?!\n|\\Z)")
+RUST_WHITESPACE = ("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004"
+                   "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+#: A header holding a control character (NUL included; a tab is whitespace) refuses
+PATCH_PATH_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 #: Tools that neither write nor run anything (decision D11's allowlist)
 HARMLESS_TOOLS = ("update_plan", "todo_write", "TodoWrite", "todo_list")
 #: Tools that read one file: checked as the canonical Read of that path
@@ -473,12 +485,19 @@ def patch_paths(tool_input: Any) -> list[tuple[str, str]] | None:
         return None
     found: list[tuple[str, str]] = []
     for text in texts:
-        for line in text.splitlines():
-            t = line.strip()
+        odd = PATCH_ODD_BREAK.search(text)
+        if odd:
+            raise ValueError(f"a patch with a line break other than \\n ({odd.group()!r}):"
+                             " refused")
+        for line in text.split("\n"):  # as Rust's `str::lines`
+            t = line.removesuffix("\r").strip(RUST_WHITESPACE)  # as Rust's `str::trim`
             if not t.startswith("***"):
                 continue
             m = PATCH_HEADER.fullmatch(t)
             if m and m.group(2):
+                if PATCH_PATH_CONTROL.search(t):
+                    raise ValueError(f"a patch header with a control character "
+                                     f"({t[:80]!r}): refused")
                 found.append((m.group(1).lower(), m.group(2)))
             elif not PATCH_MARKERS.fullmatch(t):
                 raise ValueError(f"a patch line the cluster cannot read ({t[:80]!r}): refused")
@@ -535,7 +554,7 @@ def _command(tool: str, data: dict[str, Any]) -> Any:
             continue
         if k == "workdir" and isinstance(v, str):
             continue
-        if k == SHELL_KEY and isinstance(v, str) and os.path.basename(v) in SHELLS:
+        if k == SHELL_KEY and v in SHELL_PATHS | SHELL_NAMES:
             continue
         if k in SHELL_HARMLESS_KEYS and k != "workdir" and isinstance(v, str):
             continue
@@ -556,7 +575,11 @@ def _shell(tool: str, data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     if isinstance(command, list) and command and all(isinstance(w, str) for w in command):
         if command[0] in APPLY_PATCH_NAMES and len(command) == 2:
             return _patch_paths(tool, command[1], workdir)
-        if (len(command) == 3 and os.path.basename(command[0]) in SHELLS
+        if os.path.basename(command[0]) in SHELLS and \
+                command[0] not in SHELL_PATHS | SHELL_NAMES:
+            raise ValueError(f"{tool}: a shell that is not a system one ({command[0][:80]!r}):"
+                             " refused")
+        if (len(command) == 3 and command[0] in SHELL_PATHS | SHELL_NAMES
                 and command[1] in ("-c", "-lc")):
             command = command[2]  # `["bash", "-lc", "<script>"]`: the script is the call
         else:
