@@ -82,7 +82,7 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
   if [ -n "$own" ]; then
     case "${{remote_ref#refs/heads/work/"$cluster"/}}" in
       "$own"|"$own"-r[0-9]|"$own"-r[0-9][0-9]|"$own"-r[0-9][0-9][0-9]) ;;
-      *) refuse "a task worktree pushes only its own branch work/$cluster/$own (got '$remote_ref')" ;;
+      *) refuse "a task worktree pushes only work/$cluster/$own (got '$remote_ref')" ;;
     esac
   fi
 done <<EOF
