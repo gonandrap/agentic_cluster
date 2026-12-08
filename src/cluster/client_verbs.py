@@ -246,7 +246,10 @@ def _note_lead(verb: str, ns: argparse.Namespace) -> None:
     """A client verb naming an order or a project, run by a Claude session outside the
     cluster (the client-side project lead): a sighting for its usage (`leadcost.note`;
     nothing from a plain shell, a cluster session or the client loop; never raises)"""
-    from .thin_client import leadcost
+    try:
+        from .thin_client import leadcost
 
-    order = getattr(ns, "order_id", None) or getattr(ns, "order", None)
-    leadcost.note(verb, [order], getattr(ns, "project", None))
+        order = getattr(ns, "order_id", None) or getattr(ns, "order", None)
+        leadcost.note(verb, [order], getattr(ns, "project", None))
+    except Exception:  # noqa: BLE001, S110 - a sighting never fails a verb
+        pass

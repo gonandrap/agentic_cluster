@@ -10,7 +10,8 @@ argument, so a learning's text is one argument and is never parsed by a shell.
 
 import shlex
 import tomllib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,10 @@ class Config:
     lead_cost: bool = True
     #: A lead turn with no new line this long is counted although no next prompt closed it
     lead_settle_minutes: float = 10.0
+    #: {project: path}: a session whose cwd is inside it is that project's lead
+    lead_checkouts: Mapping[str, str] = field(default_factory=dict)
+    #: Final orders and idle transcripts keep only their totals after this many days
+    lead_keep_days: float = 30.0
 
     @property
     def files_learnings(self) -> bool:
@@ -107,8 +112,15 @@ def parse(raw: dict[str, Any]) -> Config:
     lead_cost = raw.get("lead_cost", True)
     if not isinstance(lead_cost, bool):
         raise ConfigError("lead_cost must be true or false")
+    checkouts = raw.get("lead_checkouts", {})
+    if not isinstance(checkouts, dict) or not all(
+            isinstance(k, str) and k and isinstance(v, str) and v.strip()
+            for k, v in checkouts.items()):
+        raise ConfigError("lead_checkouts must be a table of project = \"<path>\"")
     return Config(cap=cap, max_ready=max_ready, lead_cost=lead_cost,
                   lead_settle_minutes=_number(raw, "lead_settle_minutes", 10.0),
+                  lead_checkouts={k: v.strip() for k, v in checkouts.items()},
+                  lead_keep_days=_number(raw, "lead_keep_days", 30.0),
                   review_marker=marker.strip(),
                   review_login=login,
                   backoff_max_seconds=_number(raw, "backoff_max_seconds", 300.0),

@@ -120,6 +120,7 @@ class Client:
         self.started_at = clock()
         #: When `read_lead_usage` may read the lead's transcripts again
         self.next_lead_read = 0.0
+        self.lead_seen = leadcost.Seen(state.dir / leadcost.SEEN_FILE)
 
     def log(self, message: str) -> None:
         print(f"cluster client: {message}", file=self._log or sys.stderr, flush=True)
@@ -606,8 +607,13 @@ class Client:
 
     def read_lead_usage(self) -> None:
         """Fold the lead sessions seen calling verbs into the state and read their transcripts
-        into per-order usage (`leadcost`), at most every `poll_seconds`; a failure is logged
-        and the next read starts where the last saved one stopped (nothing counted twice)"""
+        into per-order usage (`leadcost`), at most every `poll_seconds`. The transcripts are
+        read outside the state's lock, on a snapshot, within a per-tick budget (`client push`,
+        `answer` and `inbox` never wait on it); the lock is taken again only to write
+        `lead_usage` and `lead_calls` back, and only when something changed. Only this step
+        writes those two keys. The counted message ids are saved first, so a crash before the
+        state is written under-counts, never counts twice. A failure is logged and the next
+        read starts where the last saved one stopped"""
         if not self.cfg.lead_cost:
             return
         now = self.clock()
@@ -616,11 +622,22 @@ class Client:
         self.next_lead_read = now + self.cfg.poll_seconds
         try:
             files = leadcost.take_spool(self.state.dir)
-            with self.state.transaction() as data:
-                leadcost.fold(data, files)
-                leadcost.read(data, now, self.cfg.lead_settle_minutes * 60)
-            leadcost.drop_spool(files)
+            if files:
+                with self.state.transaction() as data:
+                    leadcost.fold(data, files)
+                leadcost.drop_spool(files)
+            snap = self.state.peek()
+            self.lead_seen.load()
+            changed = leadcost.read(snap, now, self.cfg.lead_settle_minutes * 60,
+                                    self.lead_seen, checkouts=self.cfg.lead_checkouts,
+                                    keep_days=self.cfg.lead_keep_days)
+            if changed:
+                self.lead_seen.flush()
+                with self.state.transaction() as data:
+                    data["lead_usage"] = snap["lead_usage"]
+                    data["lead_calls"] = snap["lead_calls"]
         except Exception as exc:  # noqa: BLE001 - lead usage is a report, never a stop
+            self.lead_seen.discard()
             self.log(f"lead usage not read: {exc!r}")
 
     # -- the loop

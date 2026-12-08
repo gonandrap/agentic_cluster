@@ -136,42 +136,67 @@ model call (`src/cluster/thin_client/leadcost.py`):
   its transcript `<claude config>/projects/<cwd, non-alphanumerics as ->/<id>.jsonl`, else the one
   `projects/*/<id>.jsonl`. Nothing is recorded from a plain shell (no session found), from a
   cluster session (`CLUSTER_SESSION`/`CLUSTER_ROLE`: the cluster counts those) or from the loop's
-  own `cluster` children (it sets `CLUSTER_CLIENT_LOOP`). The append takes no lock and every error
-  is swallowed: a sighting never slows or breaks a verb. A plain `cluster status` names no order
-  and records nothing.
+  own `cluster` children (it sets `CLUSTER_CLIENT_LOOP`). The line is appended outside any store
+  transaction (`send` records it after the verb has run), takes no lock, and every error is
+  swallowed: a sighting never slows or fails a verb. A plain `cluster status` names no order and
+  records nothing.
+- **Which sessions count.** A sighted session is project P's **lead** when its cwd is inside P's
+  registered checkout (`lead_checkouts`), or, for a project with none registered, when its name
+  is `cluster-lead-<P>`. A lead's whole transcript counts for P. Any other sighted session (one
+  that merely ran a verb) adds only its turns that name an order, shown apart as
+  `other_sessions` and never in the order total; the rest of its transcript is counted nowhere.
 - **Folding.** The loop moves the spool aside and folds it into `state.json` `lead_calls`: per order
-  (and per project), each lead session's `{transcript, name, first, last, calls}`. A lead restarted
-  under a new session id is a second session of the same order; both transcripts are read.
-- **Attribution.** At most every `poll_seconds` the loop reads each lead transcript incrementally.
-  The unit is the **turn** (a user prompt to the next; tool results, Stop-hook feedback and
-  compaction summaries continue it), not the API call: the order is usually named once (the
-  prompt, a `--order` argument, a tool result) while the turn's other calls serve the same
-  request. A turn's orders are those of the transcript's projects whose order id, cluster id
-  (`k-...`) or PR to the default branch (`#<n>`, `/pull/<n>`) appear in its prompt, its tool
-  calls' inputs or its tool results (assistant prose is not read). Each API call of the turn (a
-  distinct `message.id`, not `<synthetic>`, not an API error) is split equally between them:
-  tokens by integer division with the remainder to the first orders by id, `api_calls` as a
-  fraction (a call shared by two orders counts 0.5 to each). A turn naming none goes to the
-  project's `unattributed` bucket (split equally when the transcript was seen for several
-  projects). Attributed plus unattributed is therefore every call of the lead's transcripts.
-  Subagent transcripts (`<session>/subagents/*.jsonl`) go wholly to the turn that spawned them:
-  the turn whose prompt, tool calls or results name the file's agent id, else the turn whose time
-  span holds the subagent's first entry; they are also kept apart (`subagent_usage`).
-- **Counting once.** A turn is counted once it is closed (the next prompt is in the file) or the
-  file has had no new line for `lead_settle_minutes`; an open turn is read again from its first
-  line next time, and a turn counted while idle that then goes on keeps its orders. Each
-  transcript keeps its offset and the last message ids counted, so re-reading never counts twice.
-  A file shorter than its offset (rewritten) counts nothing and restarts at its end (`resets`); a
-  missing one is marked `missing` and skipped; neither fails the loop or a report.
+  (and per project), each session's `{transcript, name, cwd, first, last, calls}`. A lead
+  restarted under a new session id is a second session of the same order; both are read.
+- **Attribution.** At most every `poll_seconds` the loop reads each sighted transcript
+  incrementally. The unit is the **turn** (a user prompt to the next; tool results, Stop-hook
+  feedback and compaction summaries continue it), not the API call: the order is usually named
+  once (the prompt, a `--order` argument, a tool result) while the turn's other calls serve the
+  same request. A turn's orders are those of the transcript's projects named in its prompt, its
+  tool calls' inputs or its tool results (assistant prose is not read): the order id or cluster
+  id (`k-...`), not followed by a letter, digit, `_`, `-` or a `.` that goes on (`o-1.5` is not
+  `o-1`; `o-1.` at a sentence's end is); the URL of the order's PR in the order's own repository
+  (`github.com/<owner>/<repo>/pull/<n>`); or `PR #<n>` / `gh pr <verb> <n>`, only in a turn that
+  names no other repository (a GitHub URL, `--repo`/`-R`, `owner/repo#n`). In doubt, a turn names
+  nothing. Each API call of the turn (a distinct `message.id`, not `<synthetic>`, not an API
+  error) is split equally between its orders by the largest remainder: tokens, and calls kept as
+  integer units (720720 per call), so every share sums back exactly; a call shared by three
+  orders shows 0.3333 calls each and the totals stay exact. A lead's turn naming none goes to its
+  project's `unattributed` bucket (split equally between the projects it leads). Attributed plus
+  unattributed is therefore every call of the lead's transcripts, field by field. Subagent
+  transcripts (`<session>/subagents/*.jsonl`) go wholly to the turn that spawned them: the turn
+  whose prompt, tool calls or results name the file's agent id, else the turn whose time span
+  holds the subagent's first entry; they are also kept apart (`subagent_usage`).
+- **Counting once.** A turn is counted once it is closed (the next prompt) or the file has had no
+  new line for `lead_settle_minutes`; the open turn is kept in the state, so no line is read
+  twice. Every call counts at most once across all transcripts and subagent files, by its
+  message id: a forked or resumed session copies earlier messages, ids included, into a new file.
+  The counted ids are 8-byte digests appended to `client/lead_seen.bin`, at most 1,000,000 (8 MB);
+  past that bound a new call is not counted (`uncounted_api_calls`), an under-count, never a
+  double count. The ids are saved before the state, so a crash in between under-counts too. A
+  file that is no longer the one read (another inode, shorter than the position, or other bytes
+  just before it) is read again from its start (`resets`); its calls already counted are skipped
+  by id. A line longer than 32 MiB is skipped unparsed, streamed past, never held whole
+  (`skipped_lines`); a missing file is marked `missing`. None of these fails the loop or a report.
+- **Lock and budget.** The transcripts are read outside the state's lock, on a snapshot, at most
+  64 MiB and 5 s per tick (16 MiB per file; the next tick resumes where this one stopped). The lock
+  is taken only to fold the spool and to write `lead_usage` and `lead_calls` back, and
+  `state.json` is written only when something changed, so `client push`, `answer` and `inbox`
+  never wait on a read. Only this loop step writes those two keys.
+- **Pruning.** An order in a final state (`merged`, `cancelled`, `failed`, or its merge or close
+  reported) whose last lead call is older than `lead_keep_days` keeps only its totals: its
+  sightings and session list go. A transcript not modified for as long keeps its position and
+  totals, not its turns (a subagent file appearing later lands in `unattributed`).
 - **Limits.** Turns before an order id exists (eliciting the order before it is pushed) name no
-  order: they land in `unattributed`. Aliases are those known when a turn is counted (the cluster
+  order: they land in `unattributed`. Aliases are those known when a line is read (the cluster
   id from the order's first event, the PR from `ready_for_main`). A `cluster status` with no
   `--order` lists every live order, so the turn it ran in is shared by all of them. The supervisor
   never reads any of this; `cluster status` and `cluster report` only read `state.json`.
 
 `cluster status` and `cluster report --order` show it (design 2.5 "Client lead"): `client_lead`
-per order, `usage_total_with_client` and `estimated_usd_total_with_client` in its totals, and per
-project the attributed, unattributed and total usage of the lead.
+per order (with `other_sessions`), `usage_total_with_client` and
+`estimated_usd_total_with_client` in its totals, and per project the attributed, unattributed and
+total usage of the lead, `other_sessions`, `skipped_lines` and `uncounted_api_calls`.
 
 ## Configuration: `$CLUSTER_HOME/client.toml`
 
@@ -196,6 +221,8 @@ Every key is optional; an unknown key or a bad value is refused (`bad_args`).
 | `backoff_max_seconds` | `300` | ceiling of the jittered exponential backoff (5 s, 10 s, ... times 0.5 to 1) on failing notices, learnings, answer deliveries and `gh` reads |
 | `lead_cost` | `true` | read the client-side project lead's transcripts into usage per order ("Lead cost"); `false`: sightings are still appended, nothing is read |
 | `lead_settle_minutes` | `10` | a lead turn with no new line in its transcript this long is counted although no next prompt has closed it |
+| `lead_checkouts` | `{}` | a table `project = "<path>"`: a session whose cwd is inside that path is the project's lead ("Lead cost"); a project not listed takes the session named `cluster-lead-<project>` |
+| `lead_keep_days` | `30` | after this many days a final order's lead usage keeps only its totals, and a transcript not modified keeps only its position and totals |
 
 Templates are split like a shell line and each placeholder is replaced inside its own argument; no
 shell ever parses a learning's or a notice's text. A text can still start with a dash, so put `--`
@@ -215,14 +242,16 @@ learn_cmd = "jarvis learn add --project {project} -- {text}"
 notices (with the channels each was delivered on), the learnings still to file, why each held order
 waited at the last tick (`held_why`), the orders waiting at `finishing` on another order for
 `wait_minutes` or longer at that tick (`waiting`) and that tick's time (`last_tick`), and the
-project lead's sessions and usage ("Lead cost"): `lead_calls` (`{orders: {order_id: {project,
-sessions: {session_id: {transcript, name, first, last, calls}}}}, projects: {project:
+project leads' sessions and usage ("Lead cost"): `lead_calls` (`{orders: {order_id: {project,
+sessions: {session_id: {transcript, name, cwd, first, last, calls}}}}, projects: {project:
 {session_id: ...}}}`) and `lead_usage` (`{orders: {order_id: {project, by_model,
-subagent_by_model, sessions}}, unattributed: {project: {by_model, subagent_by_model, sessions}},
-transcripts: {path: {session_id, projects, offset, recent_ids, carry, turns, subagents, missing,
-resets}}, read_at}`; `by_model`: `{model: {input, output, cache_read, cache_write, cache_write_5m,
-cache_write_1h, cache_write_unsplit, api_calls}}`). Sightings wait in `lead_calls.jsonl` (append
-only) until the loop folds them. An order record also keeps its `cluster_id` (from its events). It is rewritten
+subagent_by_model, sessions, last, pruned}}, other: {order_id: ...the same}, unattributed:
+{project: {by_model, subagent_by_model, sessions, last}}, transcripts: {path: {session_id,
+projects, leads, offset, ino, tail, skipping, skipped_lines, open, carry, turns, subagents,
+missing, resets, mtime, uncounted_calls, ignored_calls, pruned}}, resume_at, read_at}`;
+`by_model`: `{model: {input, output, cache_read, cache_write, cache_write_5m, cache_write_1h,
+cache_write_unsplit, api_units}}`, 720720 units per call). Sightings wait in `lead_calls.jsonl`
+(append only) until the loop folds them; the counted message ids are in `lead_seen.bin`. An order record also keeps its `cluster_id` (from its events). It is rewritten
 under `flock` on `state.lock` by temp file and rename. An event's reactions and the cursor past it
 are written together, so after a crash an event is handled again only if nothing of it was saved;
 every reaction is keyed (question id, order and head SHA, event id), so handling it twice queues

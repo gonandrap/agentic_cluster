@@ -118,7 +118,16 @@ def _lead_lines(r: dict[str, Any]) -> list[str]:
                      f" ~{_usd(proj['estimated_usd']['attributed'])}, unattributed"
                      f" {_n(un['api_calls'])} calls ~{_usd(proj['estimated_usd']['unattributed'])}"
                      f", total {_n(proj['total']['api_calls'])} calls"
-                     f" ~{_usd(proj['estimated_usd']['total'])}")
+                     f" ~{_usd(proj['estimated_usd']['total'])}"
+                     + (f"; {proj['skipped_lines']} line(s) skipped (too long)"
+                        if proj.get("skipped_lines") else "")
+                     + (f"; {proj['uncounted_api_calls']} call(s) not counted (id store full)"
+                        if proj.get("uncounted_api_calls") else ""))
+    other = lead.get("other_sessions")
+    if other is not None:
+        lines.append(f"  other sessions naming this order (not the project lead; not in the"
+                     f" total): {_n(other['usage']['api_calls'])} calls"
+                     f" ~{_usd(other['estimated_usd'])}, {len(other['sessions'])} session(s)")
     return lines
 
 

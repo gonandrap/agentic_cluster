@@ -4,6 +4,7 @@ in `status` and `report` (`leadview`), and the dollar estimate (`prices`)
 Every transcript here is a small hand-written fixture; nothing under the real Claude config is
 read, and no `claude` runs (`CLAUDE_CONFIG_DIR` is a scratch directory, conftest)."""
 
+import fcntl
 import json
 import os
 from datetime import UTC, datetime
@@ -77,16 +78,18 @@ def transcript_for(root: Path, sid: str, cwd: str = "/work/proj") -> Path:
     return d / f"{sid}.jsonl"
 
 
-def state_with(orders: dict[str, dict[str, Any]], seen: dict[str, list[tuple[str, str]]]
+def state_with(orders: dict[str, dict[str, Any]], seen: dict[str, list[tuple[str, str]]],
+               name: str | None = "cluster-lead-p", cwd: str = "/work/proj"
                ) -> dict[str, Any]:
-    """A client state knowing `orders` and lead sessions `seen` per order"""
+    """A client state knowing `orders` and sessions `seen` per order (named as project p's
+    lead by default)"""
     data: dict[str, Any] = {"orders": {oid: dict(o) for oid, o in orders.items()}}
     lines = []
     for oid, sessions in seen.items():
         for sid, path in sessions:
             lines.append({"ts": T0, "verb": "status", "orders": [oid],
                           "project": orders[oid]["project"], "session_id": sid,
-                          "transcript": path, "name": "cluster-lead-p"})
+                          "transcript": path, "name": name, "cwd": cwd})
     return {**data, "_lines": lines}
 
 
@@ -94,6 +97,12 @@ def fold_lines(data: dict[str, Any], tmp_path: Path) -> None:
     spool = tmp_path / "spool.jsonl.1.fold"
     spool.write_text("".join(json.dumps(x) + "\n" for x in data.pop("_lines")))
     leadcost.fold(data, [spool])
+
+
+def rd(data: dict[str, Any], now: float | None = None, **kw: Any) -> bool:
+    """`leadcost.read` with one id store per state (as the loop keeps one)"""
+    seen = data.setdefault("_seen", leadcost.Seen())
+    return leadcost.read(data, NOW if now is None else now, seen=seen, **kw)
 
 
 def old(path: Path, age: float = 3600) -> None:
@@ -135,7 +144,7 @@ def test_turns_are_attributed_to_the_orders_they_name(tmp_path, claude_home):
     standard(path)
     data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW, settle_s=600)  # the last turn is open: the file is fresh
+    rd(data, settle_s=600)  # the last turn is open: the file is fresh
     os.utime(path, (NOW, NOW))
     lu = data["lead_usage"]
     o1, o2 = lu["orders"]["o-1"], lu["orders"]["o-2"]
@@ -144,11 +153,12 @@ def test_turns_are_attributed_to_the_orders_they_name(tmp_path, claude_home):
     assert totals(o1)["api_calls"] == 3 and totals(o2)["api_calls"] == 1
     assert totals(o1)["input"] == 20 + 30 + 6 + 20 and totals(o2)["input"] == 5 + 20
     assert totals(un)["api_calls"] == 1 and totals(un)["input"] == 7
-    # the open turn (PR #12) is not counted yet
-    assert lu["transcripts"][str(path)]["offset"] < path.stat().st_size
+    # the open turn (PR #12) is not counted yet: kept, its line not read again
+    t = lu["transcripts"][str(path)]
+    assert t["open"] is not None and t["offset"] == path.stat().st_size
 
     old(path)
-    leadcost.read(data, NOW, settle_s=600)
+    rd(data, settle_s=600)
     assert totals(lu["orders"]["o-2"])["api_calls"] == 2
     assert totals(lu["orders"]["o-2"])["input"] == 25 + 50
     # attributed + unattributed = every call of the transcript, each counted once
@@ -164,15 +174,15 @@ def test_reading_again_never_counts_twice_and_appends_count_once(tmp_path, claud
     old(path)
     data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW)
+    rd(data)
     before = json.loads(json.dumps(data["lead_usage"]["orders"]))
-    leadcost.read(data, NOW)
-    leadcost.read(data, NOW + 5)
+    rd(data)
+    rd(data, now=NOW + 5)
     assert data["lead_usage"]["orders"] == before
     with open(path, "a") as f:  # a new turn naming o-2, and a repeat line of a counted call
         f.write(call("a6", 181, inp=50) + prompt("o-2 again", 300) + call("a7", 301, inp=9))
     old(path)
-    leadcost.read(data, NOW)
+    rd(data)
     o2 = totals(data["lead_usage"]["orders"]["o-2"])
     assert o2["api_calls"] == 3 and o2["input"] == 25 + 50 + 9
 
@@ -183,11 +193,11 @@ def test_a_turn_continued_after_being_counted_keeps_its_orders(tmp_path, claude_
     old(path)
     data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW)
+    rd(data)
     with open(path, "a") as f:  # the same turn goes on: a tool result, another call
         f.write(result("done", 2) + call("b2", 3))
     old(path)
-    leadcost.read(data, NOW)
+    rd(data)
     assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 2
     assert not data["lead_usage"]["unattributed"].get("p")
 
@@ -209,12 +219,12 @@ def test_a_subagent_lands_on_the_turn_that_spawned_it(tmp_path, claude_home):
     old(path)
     data = state_with(ORDERS, {"o-2": [(SID, str(path))]})
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW)
+    rd(data)
     o2 = data["lead_usage"]["orders"]["o-2"]
     assert totals(o2)["api_calls"] == 2 + 3
     sub_u = leadview.usage_of(o2["subagent_by_model"])
     assert sub_u["api_calls"] == 3 and sub_u["input"] == 301 and sub_u["output"] == 705
-    leadcost.read(data, NOW)  # read again: nothing twice
+    rd(data)  # read again: nothing twice
     assert totals(data["lead_usage"]["orders"]["o-2"])["api_calls"] == 5
 
 
@@ -227,11 +237,11 @@ def test_a_subagent_of_an_open_turn_waits_for_it(tmp_path, claude_home):
     os.utime(path, (NOW, NOW))  # fresh: the turn is still open
     data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW)
+    rd(data)
     assert "o-1" not in data["lead_usage"]["orders"]
     assert data["lead_usage"]["transcripts"][str(path)]["subagents"][sub.name]["orders"] is None
     old(path)
-    leadcost.read(data, NOW)
+    rd(data)
     assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 2
 
 
@@ -244,7 +254,7 @@ def test_a_lead_restarted_under_a_new_session_id_counts_both(tmp_path, claude_ho
     old(second)
     data = state_with(ORDERS, {"o-1": [(SID, str(first)), (SID2, str(second))]})
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW)
+    rd(data)
     o1 = data["lead_usage"]["orders"]["o-1"]
     assert totals(o1)["input"] == 7 and sorted(o1["sessions"]) == sorted([SID, SID2])
     assert sorted(data["lead_calls"]["orders"]["o-1"]["sessions"]) == sorted([SID, SID2])
@@ -257,11 +267,11 @@ def test_missing_and_rewritten_transcripts_do_not_fail(tmp_path, claude_home):
     old(path)
     data = state_with(ORDERS, {"o-1": [(SID, str(path)), (SID2, gone)]})
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW)
+    rd(data)
     assert data["lead_usage"]["transcripts"][gone]["missing"] is True
     assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 2
     path.write_text(prompt("o-1", 0))  # rewritten shorter (compacted, rotated)
-    leadcost.read(data, NOW)
+    rd(data)
     t = data["lead_usage"]["transcripts"][str(path)]
     assert t["resets"] == 1 and t["offset"] == path.stat().st_size
     assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 2
@@ -273,9 +283,10 @@ def test_a_turn_naming_no_order_of_several_projects_is_split_between_them(tmp_pa
     path.write_text(prompt("good morning", 0) + call("i1", 1, inp=11))
     old(path)
     orders = {"o-1": {"project": "p"}, "x-1": {"project": "q"}}
-    data = state_with(orders, {"o-1": [(SID, str(path))], "x-1": [(SID, str(path))]})
+    data = state_with(orders, {"o-1": [(SID, str(path))], "x-1": [(SID, str(path))]},
+                      name=None, cwd="/work/proj/sub")
     fold_lines(data, tmp_path)
-    leadcost.read(data, NOW)
+    rd(data, checkouts={"p": "/work", "q": "/work/proj"})
     un = data["lead_usage"]["unattributed"]
     assert totals(un["p"])["input"] + totals(un["q"])["input"] == 11
     assert totals(un["p"])["api_calls"] == 0.5
@@ -289,7 +300,8 @@ def test_the_caller_is_found_from_the_session_env(claude_home, tmp_path):
     path.write_text("")
     env = {"CLAUDE_CODE_SESSION_ID": SID, "CLAUDE_CONFIG_DIR": str(claude_home)}
     who = leadcost.caller(env, proc=tmp_path / "noproc", cwd="/work/proj/sub")
-    assert who == {"session_id": SID, "transcript": str(path), "name": None}
+    assert who == {"session_id": SID, "transcript": str(path), "name": None,
+                   "cwd": "/work/proj/sub"}
     # elsewhere: the unique `projects/*/<id>.jsonl`
     elsewhere = leadcost.caller(env, proc=tmp_path / "noproc", cwd="/else")
     assert elsewhere is not None and elsewhere["transcript"] == str(path)
@@ -309,7 +321,8 @@ def test_the_caller_is_found_through_the_parent_processes(claude_home, tmp_path)
     path.write_text("")
     env = {"CLAUDE_CONFIG_DIR": str(claude_home)}
     who = leadcost.caller(env, proc=proc, pid=300, cwd="/tmp")
-    assert who == {"session_id": SID, "transcript": str(path), "name": "cluster-lead-p"}
+    assert who == {"session_id": SID, "transcript": str(path), "name": "cluster-lead-p",
+                   "cwd": "/work/proj"}
 
 
 def test_a_shell_outside_claude_records_nothing(cluster_home, claude_home, tmp_path, cli):
@@ -347,7 +360,8 @@ def test_a_claude_session_calling_a_verb_is_recorded_and_read(cluster_home, clau
     state = StateFile(cluster_home / "client")
     with state.transaction() as data:
         data["orders"]["o-1"] = {"project": "p", "cluster_id": "k-abc", "pr": None}
-    client = Client(config.Config(), InProcessTransport(), GhCli(), DefaultNotifier(None),
+    cfg = config.Config(lead_checkouts={"p": os.getcwd()})  # the caller's cwd: the lead
+    client = Client(cfg, InProcessTransport(), GhCli(), DefaultNotifier(None),
                     AskUser(), state, clock=lambda: NOW)
     client.read_lead_usage()
     assert not spool.exists()
@@ -388,10 +402,10 @@ def test_the_report_prints_the_client_lead_line_and_footer(cluster_home, capsys)
         data["lead_usage"] = {"read_at": NOW, "orders": {"o-1": {"project": "p", "by_model": {
             MODEL: {"input": 1, "output": 2, "cache_read": 3, "cache_write": 0,
                     "cache_write_5m": 0, "cache_write_1h": 0, "cache_write_unsplit": 0,
-                    "api_calls": 1.5}}, "sessions": [SID]}},
+                    "api_units": leadcost.API_UNIT * 3 // 2}}, "sessions": [SID]}},
             "unattributed": {"p": {"by_model": {"mystery-model": {
                 "input": 5, "output": 0, "cache_read": 0, "cache_write": 0,
-                "api_calls": 1}}}}, "transcripts": {}}
+                "api_units": leadcost.API_UNIT}}}}, "transcripts": {}}
     main(["report", "--order", "o-1"])
     text = capsys.readouterr().out
     assert "client lead: 1.5 calls" in text
@@ -465,3 +479,292 @@ def test_cluster_sessions_get_estimated_dollars_by_role(cluster_home, tmp_path, 
     assert usd == {"worker": 4.0, "reviewer": None, "integrator": None}
     assert out["totals"]["estimated_usd_total"] is None
     assert out["totals"]["usage_total"]["api_calls"] == 3
+
+
+# -- review fixes: each test failed on the first version of this PR --------------------------
+
+
+def test_a_fork_copying_earlier_messages_counts_them_once(tmp_path, claude_home):
+    """A forked or resumed session writes a new file holding the earlier messages, ids and
+    all: each call counts once across every transcript (and so does a subagent file found
+    under both sessions)"""
+    first = transcript_for(claude_home, SID)
+    first.write_text(prompt("work on o-1", 0) + call("m1", 1, inp=100))
+    fork = transcript_for(claude_home, SID2)
+    fork.write_text(prompt("work on o-1", 0) + call("m1", 1, inp=100)
+                    + prompt("go on with o-1", 50) + call("m2", 51, inp=7))
+    for path in (first, fork):
+        sub = path.with_suffix("") / "subagents" / "agent-abc123def.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text(prompt("review", 2) + call("s1", 3, inp=1000))
+        old(path)
+    data = state_with(ORDERS, {"o-1": [(SID, str(first)), (SID2, str(fork))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    o1 = totals(data["lead_usage"]["orders"]["o-1"])
+    assert (o1["input"], o1["api_calls"]) == (100 + 7 + 1000, 3)
+
+
+def test_counted_ids_survive_the_loop_and_their_bound_under_counts(tmp_path):
+    store = tmp_path / "seen.bin"
+    a = leadcost.Seen(store)
+    assert [a.take("m1"), a.take("m1"), a.take("m2")] == ["new", "seen", "new"]
+    a.flush()
+    b = leadcost.Seen(store)
+    b.load()
+    assert b.take("m1") == "seen" and b.take("m3") == "new"
+    b.discard()  # not saved: forgotten, so a later read counts it
+    assert b.take("m3") == "new"
+    full = leadcost.Seen(limit=1)
+    assert [full.take("x"), full.take("y"), full.take("x")] == ["new", "full", "seen"]
+
+
+def test_past_the_id_bound_calls_are_not_counted(tmp_path, claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("n1", 1, inp=5) + call("n2", 2, inp=6))
+    old(path)
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    data["_seen"] = leadcost.Seen(limit=1)
+    rd(data)
+    assert totals(data["lead_usage"]["orders"]["o-1"])["input"] == 5
+    assert data["lead_usage"]["transcripts"][str(path)]["uncounted_calls"] == 1
+
+
+REPO_ORDERS = {"o-1": {"project": "p", "cluster_id": "k-abc", "pr": None, "repo": "acme/shop"},
+               "o-2": {"project": "p", "cluster_id": "k-def", "pr": 12, "repo": "acme/shop"}}
+
+
+@pytest.mark.parametrize(("text", "orders"), [
+    ("https://github.com/other/repo/pull/12", []),
+    ("issue #12 in other repo", []),
+    ("color #12abcd", []),
+    ("see #12", []),
+    ("PR #12 of other/repo#3", []),
+    ("review PR #12 please", ["o-2"]),
+    ("gh pr view 12 --json state", ["o-2"]),
+    ("https://github.com/acme/shop/pull/12/files", ["o-2"]),
+    ("https://github.com/acme/shop/pull/123", []),
+    ("version o-1.5 of the plan", []),
+    ("o-10 and o-1_x and xo-1", []),
+    ("done with o-1.", ["o-1"]),
+    ("cluster k-abc, merged", ["o-1"]),
+])
+def test_an_order_is_named_only_by_its_own_words(text, orders):
+    data = {"orders": REPO_ORDERS}
+    assert leadcost.mentions(text, leadcost.aliases(data, "p")) == orders
+
+
+def test_a_pr_number_in_a_turn_naming_another_repo_is_not_the_orders(tmp_path, claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("review PR #12", 0)
+                    + call("p1", 1, command="gh pr view 12 --repo other/tool")
+                    + result("an unrelated PR", 2) + call("p2", 3))
+    old(path)
+    data = state_with(REPO_ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    assert "o-2" not in data["lead_usage"]["orders"]
+    assert totals(data["lead_usage"]["unattributed"]["p"])["api_calls"] == 2
+
+
+def test_a_line_longer_than_the_cap_is_skipped_never_stalls(tmp_path, claude_home,
+                                                            monkeypatch):
+    monkeypatch.setattr(leadcost, "MAX_LINE", 1000)
+    monkeypatch.setattr(leadcost, "BLOCK", 256)
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("l1", 1, inp=1)
+                    + result("x" * 5000, 2) + call("l2", 3, inp=2)
+                    + prompt("o-1 again", 10) + call("l3", 11, inp=4)
+                    + '{"type": "user", "content": "' + "y" * 3000)  # no newline yet
+    old(path)
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    t = data["lead_usage"]["transcripts"][str(path)]
+    assert t["offset"] == path.stat().st_size and t["skipping"] is True
+    with open(path, "a") as f:
+        f.write('"}\n' + prompt("o-1 once more", 20) + call("l4", 21, inp=8))
+    old(path)
+    rd(data)
+    assert totals(data["lead_usage"]["orders"]["o-1"])["input"] == 1 + 2 + 4 + 8
+    assert t["skipped_lines"] == 2 and t["skipping"] is False
+
+
+def test_the_read_runs_outside_the_state_lock_and_writes_only_on_change(
+        cluster_home, claude_home, monkeypatch):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("q1", 1))
+    old(path)
+    state = StateFile(cluster_home / "client")
+    with state.transaction() as data:
+        data["orders"]["o-1"] = dict(ORDERS["o-1"])
+    leadcost.note("status", ["o-1"], "p", base=cluster_home,
+                  env={"CLAUDE_CODE_SESSION_ID": SID, "CLAUDE_CONFIG_DIR": str(claude_home)},
+                  proc=cluster_home / "noproc")
+    real = leadcost.read
+    held = []
+
+    def probe(*a: Any, **kw: Any) -> bool:
+        with open(state.lock_path, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(leadcost, "read", probe)
+    cfg = config.Config(lead_checkouts={"p": "/"})
+    client = Client(cfg, InProcessTransport(), GhCli(), DefaultNotifier(None), AskUser(),
+                    state, clock=lambda: NOW)
+    client.read_lead_usage()
+    assert held == [False]
+    assert totals(state.peek()["lead_usage"]["orders"]["o-1"])["api_calls"] == 1
+    ino = state.path.stat().st_ino
+    client.next_lead_read = 0.0
+    client.read_lead_usage()  # nothing new: state.json is not rewritten
+    assert state.path.stat().st_ino == ino
+    assert (state.dir / leadcost.SEEN_FILE).stat().st_size == 8
+
+
+def test_a_tick_reads_within_its_budget_and_resumes(tmp_path, claude_home):
+    a, b = transcript_for(claude_home, SID), transcript_for(claude_home, SID2)
+    a.write_text(prompt("o-1", 0) + call("r1", 1))
+    b.write_text(prompt("o-1", 0) + call("r2", 1))
+    old(a)
+    old(b)
+    data = state_with(ORDERS, {"o-1": [(SID, str(a)), (SID2, str(b))]})
+    fold_lines(data, tmp_path)
+    budget = a.stat().st_size  # one file's worth per tick
+    rd(data, budget_bytes=budget)
+    assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 1
+    assert data["lead_usage"]["resume_at"] == str(b)
+    rd(data, budget_bytes=budget)
+    assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 2
+
+
+def test_a_file_replaced_in_place_by_a_longer_one_is_read_from_its_start(tmp_path,
+                                                                        claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("work on o-1", 0) + call("x1", 1, inp=1))
+    old(path)
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    new = path.with_name("new.jsonl")
+    new.write_text(prompt("now o-2 " + "z" * 2000, 100) + call("y1", 101, inp=5)
+                   + call("y2", 102, inp=6) + prompt("o-1 again", 200) + call("x1", 1, inp=1))
+    new.replace(path)
+    old(path)
+    rd(data)
+    lu = data["lead_usage"]
+    assert totals(lu["orders"]["o-2"])["input"] == 11
+    assert totals(lu["orders"]["o-1"])["input"] == 1  # its copied call: not again
+    assert lu["transcripts"][str(path)]["resets"] == 1
+
+
+def test_a_call_split_three_ways_sums_back_exactly(tmp_path, claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1, o-2 and o-3", 0) + call("e1", 1, inp=10, read=1000))
+    old(path)
+    orders = {**ORDERS, "o-3": {"project": "p"}}
+    data = state_with(orders, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    lu = data["lead_usage"]
+    units = sum(m["api_units"] for o in lu["orders"].values() for m in o["by_model"].values())
+    assert units == leadcost.API_UNIT
+    proj = leadview.project_block(data, "p", prices.load())
+    assert proj is not None
+    assert proj["attributed"]["api_calls"] == 1 and proj["total"]["api_calls"] == 1
+    assert proj["total"]["input"] == 10 and proj["total"]["cache_read"] == 1000
+
+
+def test_final_orders_and_idle_transcripts_keep_only_their_totals(tmp_path, claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("g1", 1, inp=3) + prompt("o-2", 5) + call("g2", 6))
+    old(path)
+    orders = {"o-1": {**ORDERS["o-1"], "state": "merged"},
+              "o-2": {**ORDERS["o-2"], "state": "running"}}
+    data = state_with(orders, {"o-1": [(SID, str(path))], "o-2": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    later = NOW + 40 * 86400
+    rd(data, now=later, keep_days=30)
+    lu = data["lead_usage"]
+    o1, o2 = lu["orders"]["o-1"], lu["orders"]["o-2"]
+    assert o1["pruned"] is True and "sessions" not in o1 and totals(o1)["input"] == 3
+    assert "o-1" not in data["lead_calls"]["orders"]
+    assert o2.get("pruned") is None and o2["sessions"] == [SID]  # still running
+    t = lu["transcripts"][str(path)]
+    assert t["pruned"] is True and t["turns"] == [] and t["offset"] == path.stat().st_size
+
+
+def test_the_view_reads_the_units_the_client_writes():
+    assert (leadview.API_UNIT, leadview.KEYS) == (leadcost.API_UNIT, leadcost.KEYS)
+
+
+def test_the_lead_config_keys_are_validated():
+    cfg = config.parse({"lead_checkouts": {"p": " ~/src/p "}, "lead_keep_days": 7})
+    assert cfg.lead_checkouts == {"p": "~/src/p"} and cfg.lead_keep_days == 7.0
+    for bad in ({"lead_checkouts": ["x"]}, {"lead_checkouts": {"p": ""}},
+                {"lead_keep_days": 0}):
+        with pytest.raises(config.ConfigError):
+            config.parse(bad)
+
+
+def test_a_session_that_is_not_the_lead_adds_only_its_turns_naming_an_order(tmp_path,
+                                                                           claude_home):
+    lead = transcript_for(claude_home, SID)
+    lead.write_text(prompt("plan things", 0) + call("w1", 1, inp=1)
+                    + prompt("o-1", 5) + call("w2", 6, inp=2))
+    other = transcript_for(claude_home, SID2, "/elsewhere")
+    other.write_text(prompt("unrelated work", 0) + call("v1", 1, inp=500)
+                     + prompt("how is o-1", 5) + call("v2", 6, inp=20))
+    old(lead)
+    old(other)
+    data = state_with(ORDERS, {"o-1": [(SID, str(lead))]}, name=None, cwd="/work/proj/a")
+    more = state_with(ORDERS, {"o-1": [(SID2, str(other))]}, name=None, cwd="/elsewhere")
+    data["_lines"] += more["_lines"]
+    fold_lines(data, tmp_path)
+    rd(data, checkouts={"p": "/work/proj"})
+    lu = data["lead_usage"]
+    assert totals(lu["orders"]["o-1"])["input"] == 2
+    assert totals(lu["unattributed"]["p"])["input"] == 1  # the other's 500: nowhere
+    assert totals(lu["other"]["o-1"])["input"] == 20
+    assert lu["transcripts"][str(other)]["ignored_calls"] == 1
+    block = leadview.order_block(data, "o-1", prices.load())
+    assert block is not None and block["other_sessions"]["usage"]["input"] == 20
+    assert [(s["session_id"], s["lead"]) for s in block["sessions"]] == [(SID, True),
+                                                                         (SID2, False)]
+    proj = leadview.project_block(data, "p", prices.load())
+    assert proj is not None and proj["total"]["input"] == 3 and proj["sessions"] == [SID]
+
+
+def test_client_send_records_its_sighting_after_the_verb_and_never_fails_it(
+        conn, cli, monkeypatch):
+    import verbworld as w
+
+    from cluster import mailbox
+
+    w.world(conn)
+    steps: list[str] = []
+    real_send = mailbox.client_send
+
+    def send(*a: Any, **kw: Any) -> Any:
+        steps.append("send")
+        return real_send(*a, **kw)
+
+    def note(*a: Any, **kw: Any) -> None:
+        steps.append("note")
+        raise RuntimeError("the sighting failed")
+
+    monkeypatch.setattr(mailbox, "client_send", send)
+    monkeypatch.setattr(leadcost, "note", note)
+    code, out = cli("send", w.ORDER, "please prioritise auth", "--command-id", "c-1")
+    assert (code, out["to"]) == (0, "lead")
+    assert steps == ["send", "note"]
+    code, out = cli("status", "--order", w.ORDER)  # a client verb's sighting fails too
+    assert code == 0 and out["ok"]

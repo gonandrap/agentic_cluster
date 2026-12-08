@@ -338,7 +338,10 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
         if text is None:
             return {"ok": False, "error": "bad_args",
                     "detail": "answer needs <text> or --text-file"}
-        q = state.read()["questions"].get(ns.question_id) or {}
+        try:  # a read-only look (no write back); a sighting never fails the verb
+            q = state.peek()["questions"].get(ns.question_id) or {}
+        except Exception:  # noqa: BLE001
+            q = {}
         leadcost.note("client answer", [q.get("order_id")], ns.project or q.get("project"))
         return answer(ns.question_id, text, t, state, cfg, project=ns.project)
     if ns.sub == "inbox":

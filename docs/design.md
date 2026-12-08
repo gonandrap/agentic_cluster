@@ -332,17 +332,22 @@ cluster.
 the cluster; docs/client.md "Lead cost"). A cluster in `status`, and `cluster report --order`,
 carry `client_lead`: null when the client has not measured the lead (no loop has read a lead
 transcript), else `{usage` (a reported usage; `api_calls` may be fractional: a call split between
-n orders counts 1/n), `subagent_usage` (the part the lead's subagents spent), `by_model`
-(`{model: {input, output, cache_read, cache_write, cache_write_5m, cache_write_1h,
-cache_write_unsplit, api_calls}}`), `sessions` (`[{session_id, name, first, last, calls}]`: the
-lead sessions seen for the order, and those whose turns were attributed to it), `estimated_usd`,
-`unpriced_models, read_at}`. Its `totals` add `usage_total_with_client` (`usage_total` plus the
-lead's usage; equal to it when not measured) and `estimated_usd_total_with_client` (null when
-either part is). Per project, `status`'s `projects.<p>.client_lead` and `report`'s
-`client_lead_project`: `{attributed, unattributed, total` (reported usages: attributed +
-unattributed = total = every call of the lead transcripts seen for the project since the client
-began reading them), `estimated_usd: {attributed, unattributed, total}, sessions,
-missing_transcripts, unpriced_models, read_at}`. `report --json` also carries `prices` (the price
+n orders counts 1/n, kept exactly by the client and rounded to 4 places here), `subagent_usage`
+(the part the lead's subagents spent), `by_model` (`{model: {input, output, cache_read,
+cache_write, cache_write_5m, cache_write_1h, cache_write_unsplit, api_calls}}`), `sessions`
+(`[{session_id, name, first, last, calls, lead}]`: the sessions seen for the order, and those
+whose turns were attributed to it; `lead` whether it is the project's lead), `estimated_usd`,
+`unpriced_models`, `other_sessions` (null, or `{usage, estimated_usd, sessions}`: the turns
+naming the order in sighted sessions that are not the project's lead; in no total), `read_at}`.
+Its `totals` add `usage_total_with_client` (`usage_total` plus the lead's usage; equal to it when
+not measured) and `estimated_usd_total_with_client` (null when either part is). Per project,
+`status`'s `projects.<p>.client_lead` and `report`'s `client_lead_project`: `{attributed,
+unattributed, total` (reported usages: attributed + unattributed = total, field by field = every
+call of the project's lead transcripts since the client began reading them), `estimated_usd:
+{attributed, unattributed, total}, sessions` (the lead sessions), `missing_transcripts,
+skipped_lines` (transcript lines too long to read), `uncounted_api_calls` (calls past the
+client's bound on counted ids: an under-count), `unpriced_models, other_sessions, read_at}`.
+Which sessions are a project's lead, and how turns name orders: docs/client.md "Lead cost". `report --json` also carries `prices` (the price
 table's `as_of`, `source`, `note`, `file`). The human-readable report prints one `client lead`
 line, the order total with it, and a `project lead` footer.
 

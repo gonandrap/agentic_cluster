@@ -5,9 +5,9 @@ it writes and pushes orders, reads `status`/`events`/`report`, answers, relays f
 verifies the final PR. It has no hook and no session row, so the cluster never counts it. This
 module counts it, mechanically (no model call), in two halves:
 
-**Sightings** (`note`, run inside every `cluster client ...` verb and every client verb of the
-cluster that names an order or a project). The calling Claude session is found from the
-process itself (`caller`), in this order:
+**Sightings** (`note`, run by every `cluster client ...` verb and every client verb of the
+cluster that names an order or a project, outside any store transaction). The calling Claude
+session is found from the process itself (`caller`), in this order:
 1. `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for its tool subprocesses (a subagent's
    Bash gets its parent session's id: the lead's reviewer subagent maps to the lead);
 2. else `<claude config>/sessions/<pid>.json` (`sessionId`, `name`, `cwd`) for `CLAUDE_PID`,
@@ -19,38 +19,48 @@ counted by the cluster itself) or `CLUSTER_CLIENT_LOOP` (the loop's own children
 nothing; so does a shell outside Claude Code (no id is found). A sighting is one appended line
 in `client/lead_calls.jsonl` (no lock, never blocks a verb, every error swallowed); the loop
 folds it into `state.json` `lead_calls` (`fold`): per order and per project, each session's
-`{transcript, name, first, last, calls}`. A lead restarted under a new session id is a second
-session of the same order.
+`{transcript, name, cwd, first, last, calls}`. A lead restarted under a new session id is a
+second session of the same order.
 
-**Reading** (`read`, a step of the client loop). Every transcript seen for a project is read
-incrementally. The unit of attribution is the **turn** (a user prompt to the next one: tool
-results, Stop-hook feedback and compaction summaries continue it), not the API call: an
-order's id is typically named once (in the prompt, a `cluster ... --order` call or its result)
-while the calls before and after it in the same turn serve the same request; per call, most
-calls would name nothing. A turn's orders are those whose id, cluster id (`k-...`) or PR to the
-default branch (`#<n>`, `/pull/<n>`) appear in its prompt, its tool calls' inputs or its tool
-results (assistant prose is not read). Each API call of the turn (a distinct `message.id`;
-`<synthetic>` and API-error entries are not calls) is split equally between them (tokens by
-integer division, the remainder to the first orders by id; `api_calls` as a fraction); a turn
-naming none goes to the project's `unattributed` bucket (split equally when the transcript was
-seen for several projects). So attributed + unattributed = everything the lead's transcripts
-hold. Subagent transcripts (`<session>/subagents/*.jsonl`) go wholly to the turn that spawned
-them: the finalized turn whose text names the file's agent id, else the one whose time span
-holds the subagent's first entry; they are also kept apart as `subagent` counts.
+**Which sessions count** (`is_lead`). A sighted session is project P's lead when its cwd is
+inside P's registered checkout (`lead_checkouts` in `client.toml`), or, for a project with no
+checkout registered, when its name is `cluster-lead-<P>`. A lead's whole transcript counts for
+P: its turns naming orders go to them, the rest to P's `unattributed`. Any other sighted
+session (one that merely ran a verb) adds only its turns that name an order, kept apart
+(`other`); the rest of its transcript is counted nowhere (`ignored_calls`).
 
-A turn is counted once it is closed (the next prompt is in the file) or the file has been idle
-for `settle_seconds`; an open turn is re-read from its first line at the next read. Nothing is
-counted twice: each transcript keeps the offset it has counted to and the last message ids
-counted (one message's lines may straddle a read). A file shorter than its offset (rewritten)
-counts nothing and restarts at its end (`resets`); a missing one is marked `missing` and
-skipped. Cache reads of a long-lived lead are large on every call: they are its real cost and
-are kept, apart, as everywhere.
+**Reading** (`read`, a step of the client loop, run outside the state's lock on a snapshot,
+within a budget of bytes and seconds per tick). Every sighted transcript is read once,
+incrementally: the open turn is kept in the state, never re-read. The unit of attribution is
+the **turn** (a user prompt to the next one: tool results, Stop-hook feedback and compaction
+summaries continue it), not the API call: an order's id is typically named once (in the
+prompt, a `cluster ... --order` call or its result) while the turn's other calls serve the same
+request. A turn's orders are those named in its prompt, its tool calls' inputs or its tool
+results (assistant prose is not read): the order id or cluster id (`k-...`), not followed by a
+word character, `-` or a `.` that goes on; the URL of its PR in its own repository; or `PR #<n>`
+/ `gh pr <verb> <n>`, only in a turn that names no other repository. Each API call of the turn
+is split equally between them (largest remainder: tokens, and `api_units`, `API_UNIT` per call,
+sum back exactly); a lead's turn naming none goes to its project's `unattributed`. Subagent
+transcripts (`<session>/subagents/*.jsonl`) go wholly to the turn that spawned them: the
+counted turn whose text names the file's agent id, else the one whose time span holds the
+subagent's first entry; they are also kept apart as `subagent` counts.
+
+**Counting once.** A turn is counted once it is closed (the next prompt) or the file has been
+idle for `settle_seconds`. Every call is counted at most once across all transcripts by its
+`message.id` (`Seen`: a fork or a resumed session copies earlier messages, ids included, into a
+new file). A file that is not the one read before (another inode, shorter, or other bytes just
+before the offset) is read again from its start (`resets`): its copied calls are skipped by id.
+A line longer than `MAX_LINE` is skipped (`skipped_lines`); a missing file is marked `missing`.
+Cache reads of a long-lived lead are large on every call: they are its real cost and are kept,
+apart, as everywhere.
 """
 
+import hashlib
 import json
 import os
 import re
-from collections.abc import Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -60,12 +70,29 @@ LOOP_ENV = "CLUSTER_CLIENT_LOOP"
 #: A cluster session's own environment (identity.SESSION_ENV): counted by the cluster
 SESSION_ENV = ("CLUSTER_SESSION", "CLUSTER_ROLE")
 SPOOL = "lead_calls.jsonl"
-MAX_BYTES = 16 * 1024 * 1024
+SEEN_FILE = "lead_seen.bin"
 MAX_PARENTS = 64
-#: Kept per transcript: the last message ids counted, and the latest finalized turns' spans
-RECENT_IDS = 200
+#: Message ids kept counted (`Seen`, 8 bytes each on disk): past it new calls are not counted
+MAX_SEEN = 1_000_000
+#: Read per transcript per tick, and per tick overall (bytes, seconds); the rest next tick
+FILE_BUDGET = 16 * 1024 * 1024
+TICK_BYTES = 64 * 1024 * 1024
+TICK_SECONDS = 5.0
+BLOCK = 1024 * 1024
+#: A transcript line longer than this is skipped unparsed (`skipped_lines`), never held whole
+MAX_LINE = 32 * 1024 * 1024
+#: Calls an open turn holds before it is counted so far (its continuation keeps its orders)
+MAX_PENDING = 1000
+#: The counted turns' spans kept per transcript (subagents are matched against them)
 KEEP_TURNS = 500
+#: Bytes before the offset whose digest tells a file replaced in place
+TAIL = 64
+#: `api_calls` are kept as integer units: a call split between k orders sums back exactly
+API_UNIT = 720720
 DEFAULT_SETTLE_S = 600.0
+DEFAULT_KEEP_DAYS = 30.0
+#: The client's order states after which an order's lead usage is final
+TERMINAL = ("merged", "cancelled", "failed", "merge_reported", "close_reported")
 KEYS = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h",
         "cache_write_unsplit")
 SYNTHETIC = "<synthetic>"
@@ -121,8 +148,9 @@ def _find_transcript(sid: str, root: Path, cwds: Iterable[str]) -> str | None:
 
 def caller(env: Mapping[str, str] | None = None, *, proc: Path = Path("/proc"),
            pid: int | None = None, cwd: str | None = None) -> dict[str, Any] | None:
-    """`{session_id, transcript, name}` of the Claude Code session running this process, or
-    None (a cluster session, the loop's own child, or no Claude session found)"""
+    """`{session_id, transcript, name, cwd}` of the Claude Code session running this process,
+    or None (a cluster session, the loop's own child, or no Claude session found); `cwd` the
+    session's own (its sessions file), else this process's"""
     env = os.environ if env is None else env
     if any(env.get(k) for k in (*SESSION_ENV, LOOP_ENV)):
         return None
@@ -151,7 +179,7 @@ def caller(env: Mapping[str, str] | None = None, *, proc: Path = Path("/proc"),
     cwds = [c for c in ((info or {}).get("cwd"), here) if isinstance(c, str) and c]
     name = (info or {}).get("name")
     return {"session_id": sid, "transcript": _find_transcript(sid, root, cwds),
-            "name": name if isinstance(name, str) else None}
+            "name": name if isinstance(name, str) else None, "cwd": cwds[0] if cwds else None}
 
 
 def note(verb: str, orders: Iterable[str | None] = (), project: str | None = None, *,
@@ -190,15 +218,14 @@ def note(verb: str, orders: Iterable[str | None] = (), project: str | None = Non
 
 
 def _seen(into: dict[str, Any], rec: dict[str, Any]) -> None:
-    s = into.setdefault(rec["session_id"], {"transcript": None, "name": None,
+    s = into.setdefault(rec["session_id"], {"transcript": None, "name": None, "cwd": None,
                                             "first": rec["ts"], "last": rec["ts"], "calls": 0})
     s["first"] = min(float(s["first"]), float(rec["ts"]))
     s["last"] = max(float(s["last"]), float(rec["ts"]))
     s["calls"] = int(s.get("calls") or 0) + 1
-    if rec.get("transcript"):
-        s["transcript"] = rec["transcript"]
-    if rec.get("name"):
-        s["name"] = rec["name"]
+    for key in ("transcript", "name", "cwd"):
+        if isinstance(rec.get(key), str) and rec[key]:
+            s[key] = rec[key]
 
 
 def spool_files(directory: Path) -> list[Path]:
@@ -260,8 +287,85 @@ def drop_spool(files: Iterable[Path]) -> None:
 # -- reading transcripts
 
 
+class Seen:
+    """Message ids already counted, across every lead transcript and subagent file (a fork or
+    a resumed session copies earlier messages with their ids into a new file): 8-byte digests
+    in an append-only file (`client/lead_seen.bin`), at most `limit`. Past the bound a new call
+    is not counted (`uncounted_calls`): an under-count, never a double count. A digest
+    collision also skips a call (under-count). `path` None: in memory only"""
+
+    def __init__(self, path: Path | None = None, limit: int | None = None):
+        self.path, self.limit = path, MAX_SEEN if limit is None else limit
+        self.ids: set[int] = set()
+        self.new: list[int] = []
+        self.loaded = 0
+
+    @staticmethod
+    def key(mid: str) -> int:
+        return int.from_bytes(hashlib.blake2b(mid.encode("utf-8", "replace"),
+                                              digest_size=8).digest(), "big")
+
+    def load(self) -> None:
+        """Read what other runs appended since (a torn tail is cut off)"""
+        if self.path is None:
+            return
+        try:
+            with open(self.path, "rb+") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size % 8:
+                    size -= size % 8
+                    f.truncate(size)
+                f.seek(self.loaded)
+                raw = f.read(size - self.loaded) if size > self.loaded else b""
+        except FileNotFoundError:
+            return
+        for i in range(0, len(raw), 8):
+            self.ids.add(int.from_bytes(raw[i:i + 8], "big"))
+        self.loaded += len(raw)
+
+    def take(self, mid: str) -> str:
+        """`new` (now counted), `seen` (counted before) or `full` (not counted: the bound)"""
+        k = self.key(mid)
+        if k in self.ids:
+            return "seen"
+        if len(self.ids) >= self.limit:
+            return "full"
+        self.ids.add(k)
+        self.new.append(k)
+        return "new"
+
+    def flush(self) -> None:
+        """Append the ids taken since the last flush; before the state that counts them is
+        written, so a crash in between under-counts"""
+        if self.path is None or not self.new:
+            self.new = []
+            return
+        raw = b"".join(k.to_bytes(8, "big") for k in self.new)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.loaded += len(raw)
+        self.new = []
+
+    def discard(self) -> None:
+        """Forget the ids taken since the last flush (their counts were not saved)"""
+        for k in self.new:
+            self.ids.discard(k)
+        self.new = []
+
+
+def _units(n: int, k: int, i: int) -> int:
+    """Share `i` of `k` of `n` (largest remainder: the shares sum to `n` exactly)"""
+    base, rem = divmod(n, k)
+    return base + (1 if i < rem else 0)
+
+
 def _zero() -> dict[str, Any]:
-    return {**dict.fromkeys(KEYS, 0), "api_calls": 0.0}
+    return {**dict.fromkeys(KEYS, 0), "api_units": 0}
 
 
 def _ts(obj: dict[str, Any]) -> float | None:
@@ -307,18 +411,6 @@ def _prompt(obj: dict[str, Any]) -> str | None:
     return text
 
 
-class _Turn:
-    def __init__(self, start: int, ts: float | None, text: str = "", continued: bool = False):
-        self.start, self.ts, self.continued = start, ts, continued
-        self.texts = [text] if text else []
-        self.calls: list[tuple[str, str, dict[str, int]]] = []
-        self.last_ts = ts
-
-    @property
-    def text(self) -> str:
-        return "\n".join(self.texts)
-
-
 def _call(obj: dict[str, Any]) -> tuple[str, str, dict[str, int]] | None:
     msg = obj.get("message")
     if obj.get("isApiErrorMessage") or not isinstance(msg, dict):
@@ -339,231 +431,342 @@ def _call(obj: dict[str, Any]) -> tuple[str, str, dict[str, int]] | None:
     return mid, str(model or "unknown"), counts
 
 
-def parse(data: bytes, offset: int) -> list[_Turn]:
-    """The turns of complete lines `data` (read at byte `offset`); the first is `continued`
-    when the data does not begin with a prompt. Tool inputs and results join a turn's text"""
-    turns: list[_Turn] = []
-    pos = offset
-    for line in data.splitlines(keepends=True):
-        start, pos = pos, pos + len(line)
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        ts = _ts(obj)
-        kind = obj.get("type")
-        if kind == "user":
-            prompt = _prompt(obj)
-            if prompt is not None:
-                turns.append(_Turn(start, ts, prompt))
-                continue
-            if not turns:
-                turns.append(_Turn(start, ts, continued=True))
-            msg = obj.get("message")
-            content = msg.get("content") if isinstance(msg, dict) else None
-            turns[-1].texts.append(_text_of(content))
-            extra = obj.get("toolUseResult")
-            if isinstance(extra, dict | list):
-                turns[-1].texts.append(json.dumps(extra, sort_keys=True))
-            elif isinstance(extra, str):
-                turns[-1].texts.append(extra)
-        elif kind == "assistant":
-            if not turns:
-                turns.append(_Turn(start, ts, continued=True))
-            msg = obj.get("message")
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if isinstance(content, list):
-                for b in content:
-                    if isinstance(b, dict) and b.get("type") == "tool_use":
-                        turns[-1].texts.append(json.dumps(b.get("input"), sort_keys=True))
-            c = _call(obj)
-            if c is not None:
-                turns[-1].calls.append(c)
-        else:
-            continue
-        if ts is not None and turns:
-            turns[-1].last_ts = ts
-    return turns
+# -- what a turn names
+
+#: After an id or a PR number: not a word character, `-`, nor a `.` that goes on (so `o-1.5`
+#: is not `o-1`, while a sentence ending in `o-1.` still names it)
+_AFTER = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
+_REPO_PART = r"[A-Za-z0-9_.-]+"
+#: Repositories a text names: a GitHub URL, `--repo`/`-R owner/repo`, `owner/repo#n`
+_REPOS = (re.compile(rf"github\.com[/:]({_REPO_PART})/({_REPO_PART})", re.I),
+          re.compile(rf"(?:--repo|-R)[= ]+(?:https?://github\.com/)?({_REPO_PART})/"
+                     rf"({_REPO_PART})"),
+          re.compile(rf"(?<![\w/.-])({_REPO_PART})/({_REPO_PART})#\d"))
+MAX_REPOS = 20
 
 
-def aliases(data: dict[str, Any], project: str) -> list[tuple[re.Pattern[str], str]]:
-    """(pattern, order id) for every order of `project` the client knows: its id, its cluster
-    id and its PR to the default branch"""
-    out: list[tuple[re.Pattern[str], str]] = []
+def _repo(owner: str, name: str) -> str:
+    name = name.removesuffix(".git").rstrip(".")
+    return f"{owner}/{name}".lower()
+
+
+def repos_named(text: str) -> set[str]:
+    return {_repo(o, n) for pat in _REPOS for o, n in pat.findall(text)}
+
+
+class Alias:
+    """How a turn names one order: `strong` patterns (its id, its cluster id, the URL of its
+    PR in its own repo) and a `weak` one (`PR #<n>`, `gh pr <verb> <n>`), which counts only
+    when the turn names no other repository"""
+
+    def __init__(self, order_id: str, words: list[str], pr: int | None, repo: str | None):
+        self.order_id, self.repo = order_id, (repo or "").lower() or None
+        self.strong = [re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(w) + _AFTER)
+                       for w in words]
+        self.weak: re.Pattern[str] | None = None
+        if pr is not None:
+            if self.repo:
+                owner, _, name = self.repo.partition("/")
+                self.strong.append(re.compile(
+                    rf"github\.com/{re.escape(owner)}/{re.escape(name)}/pull/{pr}{_AFTER}",
+                    re.I))
+            self.weak = re.compile(rf"(?:(?<![\w-])PR\s*#?|(?<![\w-])gh\s+pr\s+[a-z-]+\s+#?)"
+                                   rf"{pr}{_AFTER}", re.I)
+
+
+def aliases(data: dict[str, Any], project: str) -> list[Alias]:
+    """How each order of `project` the client knows is named"""
+    out: list[Alias] = []
     known = dict(data.get("orders") or {})
     for oid, entry in ((data.get("lead_calls") or {}).get("orders") or {}).items():
         known.setdefault(oid, {"project": entry.get("project")})
-    for oid, o in known.items():
+    for oid, o in sorted(known.items()):
         if (o or {}).get("project") != project:
             continue
-        words = [oid] + ([o["cluster_id"]] if isinstance(o.get("cluster_id"), str)
-                         and o["cluster_id"] else [])
-        for w in words:
-            out.append((re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(w)
-                                   + r"(?![A-Za-z0-9_-])"), oid))
+        cid = o.get("cluster_id")
         pr = o.get("pr")
-        if isinstance(pr, int) and not isinstance(pr, bool):
-            out.append((re.compile(rf"(?:(?<![\w&])#{pr}|/pull/{pr})(?!\d)"), oid))
+        repo = o.get("repo")
+        out.append(Alias(oid, [oid] + ([cid] if isinstance(cid, str) and cid else []),
+                         pr if isinstance(pr, int) and not isinstance(pr, bool) else None,
+                         repo if isinstance(repo, str) and "/" in repo else None))
     return out
 
 
-def mentions(text: str, pats: list[tuple[re.Pattern[str], str]]) -> list[str]:
-    return sorted({oid for pat, oid in pats if pat.search(text)})
+def mentions(text: str, pats: list[Alias]) -> list[str]:
+    """The orders `text` alone names (a weak PR mention counts unless it names another repo)"""
+    turn = _new_turn(None, False, [])
+    _mention(turn, text, pats)
+    return _orders_of(turn, pats)
 
 
-def _split(n: int, k: int) -> list[int]:
-    base, rem = divmod(n, k)
-    return [base + (1 if i < rem else 0) for i in range(k)]
+def _mention(turn: dict[str, Any], text: str, pats: list[Alias]) -> None:
+    if not text:
+        return
+    strong, weak = set(turn["orders"]), set(turn["weak"])
+    for a in pats:
+        if a.order_id in strong:
+            continue
+        if any(p.search(text) for p in a.strong):
+            strong.add(a.order_id)
+        elif a.weak is not None and a.weak.search(text):
+            weak.add(a.order_id)
+    turn["orders"], turn["weak"] = sorted(strong), sorted(weak - strong)
+    repos = set(turn["repos"]) | repos_named(text)
+    turn["repos"] = sorted(repos)[:MAX_REPOS] if len(repos) <= MAX_REPOS else ["*"]
+    turn["agents"] = sorted(set(turn["agents"]) | set(_AGENT.findall(text)))
+
+
+def _orders_of(turn: dict[str, Any], pats: list[Alias]) -> list[str]:
+    repo = {a.order_id: a.repo for a in pats}
+    named = set(turn["repos"])
+    out = set(turn["orders"])
+    for oid in turn["weak"]:
+        own = repo.get(oid)
+        if not named or (own is not None and named <= {own}):
+            out.add(oid)
+    return sorted(out)
+
+
+# -- reading lines
+
+
+def _lines(f: Any, offset: int, budget: int, skipping: bool
+           ) -> tuple[list[tuple[int, bytes]], int, bool, int, bool]:
+    """Complete lines from `offset`: (lines with their start, the offset after them, still
+    skipping, lines skipped, stopped at the budget). A line longer than `MAX_LINE` is never
+    buffered whole: it is skipped to its newline (`skipped`) and the offset moves past it"""
+    f.seek(offset)
+    lines: list[tuple[int, bytes]] = []
+    buf = bytearray()
+    start = pos = offset
+    skipped = 0
+    while True:
+        block = f.read(BLOCK)
+        if not block:
+            return lines, (pos if skipping else start), skipping, skipped, False
+        i = 0
+        while i < len(block):
+            nl = block.find(b"\n", i)
+            end = len(block) if nl < 0 else nl + 1
+            if skipping:
+                pos += end - i
+                i = end
+                if nl >= 0:
+                    skipping, start = False, pos
+                elif pos - offset >= budget:
+                    return lines, pos, True, skipped, True
+                continue
+            buf += block[i:end]
+            i = end
+            if nl < 0:
+                if len(buf) > MAX_LINE:
+                    skipping, skipped, pos = True, skipped + 1, start + len(buf)
+                    buf.clear()
+                continue
+            lines.append((start, bytes(buf)))
+            start += len(buf)
+            buf.clear()
+            if start - offset >= budget:
+                return lines, start, False, skipped, True
+
+
+def _tail(f: Any, offset: int) -> str | None:
+    if offset <= 0:
+        return None
+    f.seek(max(0, offset - TAIL))
+    return hashlib.blake2b(f.read(min(TAIL, offset)), digest_size=8).hexdigest()
+
+
+def _advance(path: Path, cur: dict[str, Any], budget: int
+             ) -> tuple[list[tuple[int, bytes]], bool, float, int, bool] | None:
+    """The new complete lines of `path` past `cur["offset"]`, `cur` moved after them: (lines,
+    stopped at the budget, mtime, bytes read, replaced). A file that is not the one read
+    before (another inode, shorter than the offset, other bytes just before it) is read again
+    from its start: its calls already counted are skipped by id. None: missing"""
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            offset = int(cur.get("offset") or 0)
+            replaced = bool(offset) and (cur.get("ino") not in (None, st.st_ino)
+                                         or st.st_size < offset
+                                         or _tail(f, offset) != cur.get("tail"))
+            if replaced:
+                offset = 0
+                cur["resets"] = int(cur.get("resets") or 0) + 1
+                cur["skipping"] = False
+            lines, end, skipping, skipped, capped = _lines(f, offset, budget,
+                                                           bool(cur.get("skipping")))
+            capped = capped and end < st.st_size
+            cur.update(offset=end, ino=st.st_ino, tail=_tail(f, end), skipping=skipping,
+                       skipped_lines=int(cur.get("skipped_lines") or 0) + skipped,
+                       mtime=st.st_mtime, missing=False)
+    except OSError:
+        cur["missing"] = True
+        return None
+    return lines, capped, st.st_mtime, end - offset, replaced
+
+
+def _obj(line: bytes) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+# -- attributing
+
+
+class _Ctx:
+    def __init__(self, data: dict[str, Any], usage: dict[str, Any], seen: Seen, now: float):
+        self.data, self.usage, self.seen, self.now = data, usage, seen, now
+
+
+def _project_of(data: dict[str, Any], oid: str) -> str | None:
+    return (((data.get("orders") or {}).get(oid) or {}).get("project")
+            or (((data.get("lead_calls") or {}).get("orders") or {}).get(oid) or {}).get(
+                "project"))
 
 
 def _bucket(acc: dict[str, Any], model: str, counts: dict[str, int], i: int, k: int,
             sub: bool) -> None:
     """Share `i` of `k` of one call into `acc` (`by_model`, and `subagent_by_model` for a
-    subagent's call)"""
-    share = {name: _split(counts[name], k)[i] for name in KEYS}
+    subagent's call); `api_units`: 1 call = `API_UNIT` units"""
+    share = {name: _units(counts[name], k, i) for name in KEYS}
+    share["api_units"] = _units(API_UNIT, k, i)
     for key in ("by_model", *(("subagent_by_model",) if sub else ())):
         m = acc.setdefault(key, {}).setdefault(model, _zero())
-        for name in KEYS:
-            m[name] = int(m.get(name) or 0) + share[name]
-        m["api_calls"] = round(float(m.get("api_calls") or 0) + 1.0 / k, 4)
+        for name, n in share.items():
+            m[name] = int(m.get(name) or 0) + n
 
 
-def _add_call(usage: dict[str, Any], orders: list[str], projects: list[str], sid: str,
-              model: str, counts: dict[str, int], sub: bool, data: dict[str, Any]) -> None:
-    if orders:
-        targets = [usage.setdefault("orders", {}).setdefault(o, {}) for o in orders]
-        for o, t in zip(orders, targets, strict=True):
-            t.setdefault("project", ((data.get("orders") or {}).get(o) or {}).get("project")
-                         or (((data.get("lead_calls") or {}).get("orders") or {}).get(o)
-                             or {}).get("project"))
-    else:
-        targets = [usage.setdefault("unattributed", {}).setdefault(p, {}) for p in projects]
-    k = len(targets)
-    for i, t in enumerate(targets):
-        _bucket(t, model, counts, i, k, sub)
-        sessions = t.setdefault("sessions", [])
-        if sid not in sessions:
-            sessions.append(sid)
-
-
-def transcripts(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """{transcript path: {session_id, projects}} of every lead session seen"""
-    out: dict[str, dict[str, Any]] = {}
-    calls = data.get("lead_calls") or {}
-    orders = data.get("orders") or {}
-
-    def add(path: Any, sid: str, project: Any) -> None:
-        if not isinstance(path, str) or not path or not isinstance(project, str):
-            return
-        t = out.setdefault(path, {"session_id": sid, "projects": []})
-        if project not in t["projects"]:
-            t["projects"].append(project)
-
-    for oid, entry in (calls.get("orders") or {}).items():
-        project = (orders.get(oid) or {}).get("project") or entry.get("project")
-        for sid, s in (entry.get("sessions") or {}).items():
-            add(s.get("transcript"), sid, project)
-    for project, sessions in (calls.get("projects") or {}).items():
-        for sid, s in sessions.items():
-            add(s.get("transcript"), sid, project)
-    for t in out.values():
-        t["projects"].sort()
-    return out
-
-
-def _read_chunk(path: Path, offset: int) -> tuple[str, bytes, int, float]:
-    """(status, complete lines from offset, file size, mtime); status `ok`, `capped` (the
-    read stopped at `MAX_BYTES`), `missing` or `shrunk`"""
-    try:
-        with open(path, "rb") as f:
-            st = os.fstat(f.fileno())
-            if st.st_size < offset:
-                return "shrunk", b"", st.st_size, st.st_mtime
-            f.seek(offset)
-            data = f.read(MAX_BYTES)
-    except OSError:
-        return "missing", b"", 0, 0.0
-    end = data.rfind(b"\n")
-    return ("capped" if len(data) >= MAX_BYTES else "ok", data[:end + 1] if end >= 0 else b"",
-            st.st_size, st.st_mtime)
-
-
-def _new_ids(state: dict[str, Any], turn: _Turn) -> list[tuple[str, str, dict[str, int]]]:
-    recent = state.setdefault("recent_ids", [])
-    out = []
-    for mid, model, counts in turn.calls:
-        if mid in recent:
+def _emit(ctx: _Ctx, t: dict[str, Any], orders: list[str],
+          calls: Iterable[tuple[str, str, dict[str, int]]], sub: bool) -> None:
+    """Count each call not counted before (by id, across every transcript): split equally
+    between `orders`, each into the lead's bucket of its project (`orders`) or, from a
+    session that is not that project's lead, `other`; a call naming none goes to the
+    `unattributed` bucket of the projects this session leads, else nowhere (`ignored_calls`)"""
+    for mid, model, counts in calls:
+        taken = ctx.seen.take(mid)
+        if taken == "seen":
             continue
-        recent.append(mid)
-        out.append((mid, model, counts))
-    del recent[:-RECENT_IDS]
-    return out
+        if taken == "full":
+            t["uncounted_calls"] = int(t.get("uncounted_calls") or 0) + 1
+            continue
+        leads = t.get("leads") or []
+        if orders:
+            targets = []
+            for oid in orders:
+                project = _project_of(ctx.data, oid)
+                kind = "orders" if project in leads else "other"
+                rec = ctx.usage[kind].setdefault(oid, {"project": project})
+                targets.append(rec)
+        elif leads:
+            targets = [ctx.usage["unattributed"].setdefault(p, {}) for p in leads]
+        else:
+            t["ignored_calls"] = int(t.get("ignored_calls") or 0) + 1
+            continue
+        for i, rec in enumerate(targets):
+            _bucket(rec, model, counts, i, len(targets), sub)
+            rec["last"] = ctx.now
+            sessions = rec.setdefault("sessions", [])
+            if t["session_id"] not in sessions:
+                sessions.append(t["session_id"])
 
 
-def _read_main(path: str, t: dict[str, Any], projects: list[str], data: dict[str, Any],
-               usage: dict[str, Any], pats: list[tuple[re.Pattern[str], str]], now: float,
-               settle_s: float) -> None:
-    offset = int(t.get("offset") or 0)
-    status, chunk, size, mtime = _read_chunk(Path(path), offset)
-    t["missing"] = status == "missing"
-    if status == "missing":
+def _new_turn(ts: float | None, continued: bool, carry: list[str]) -> dict[str, Any]:
+    return {"start": ts, "last": ts, "continued": continued, "orders": sorted(carry),
+            "weak": [], "repos": [], "agents": [], "calls": []}
+
+
+def _open(t: dict[str, Any], ts: float | None, continued: bool) -> dict[str, Any]:
+    spans = t.setdefault("turns", [])
+    if spans and spans[-1][1] is None and ts is not None:
+        spans[-1][1] = ts  # the turn before ends where this one starts
+    turn = _new_turn(ts, continued, list(t.get("carry") or []) if continued else [])
+    t["open"] = turn
+    return turn
+
+
+def _close(ctx: _Ctx, t: dict[str, Any], end: float | None, pats: list[Alias]) -> None:
+    """Count the open turn: each new call split between the orders it named"""
+    turn = t.get("open")
+    if turn is None:
         return
-    if status == "shrunk":
-        t.update(offset=size, carry=None, resets=int(t.get("resets") or 0) + 1)
-        return
-    turns = parse(chunk, offset)
-    if not turns:
-        t["offset"] = offset + len(chunk)
-        return
-    capped = status == "capped"
-    idle = now - mtime >= settle_s and offset + len(chunk) == size
-    closed = turns if (idle or (capped and len(turns) == 1)) else turns[:-1]
-    for i, turn in enumerate(closed):
-        orders = mentions(turn.text, pats)
-        if turn.continued and t.get("carry") is not None:
-            orders = sorted(set(orders) | set(t["carry"]))
-        for _mid, model, counts in _new_ids(t, turn):
-            _add_call(usage, orders, projects, t["session_id"], model, counts, False, data)
-        # its span runs to the next prompt (a subagent writes while the main file is quiet);
-        # a turn counted while still the last stays open-ended until a prompt follows
-        spans = t.setdefault("turns", [])
-        if spans and spans[-1][1] is None and not turn.continued:
-            spans[-1][1] = turn.ts
-        nxt = turns[i + 1].ts if i + 1 < len(turns) else None
-        spans.append([turn.ts, nxt, orders, _agent_ids(turn.text)])
-        del spans[:-KEEP_TURNS]
-        t["carry"] = orders
-    if len(closed) == len(turns):
-        t["offset"] = offset + len(chunk)
-        t["open_since"] = None
+    t["open"] = None
+    orders = _orders_of(turn, pats)
+    _emit(ctx, t, orders, [tuple(c) for c in turn["calls"]], False)
+    spans = t.setdefault("turns", [])
+    spans.append([turn["start"], end, orders, turn["agents"]])
+    del spans[:-KEEP_TURNS]
+    t["carry"] = orders
+
+
+def _feed(ctx: _Ctx, t: dict[str, Any], obj: dict[str, Any], pats: list[Alias]) -> None:
+    kind, ts = obj.get("type"), _ts(obj)
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if kind == "user":
+        prompt = _prompt(obj)
+        if prompt is not None:
+            _close(ctx, t, ts, pats)
+            turn = _open(t, ts, False)
+            _mention(turn, prompt, pats)
+            return
+        turn = t.get("open") or _open(t, ts, True)
+        _mention(turn, _text_of(content), pats)
+        extra = obj.get("toolUseResult")
+        if isinstance(extra, dict | list):
+            _mention(turn, json.dumps(extra, sort_keys=True), pats)
+        elif isinstance(extra, str):
+            _mention(turn, extra, pats)
+    elif kind == "assistant":
+        turn = t.get("open") or _open(t, ts, True)
+        if isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    _mention(turn, json.dumps(b.get("input"), sort_keys=True), pats)
+        c = _call(obj)
+        if c is not None and all(c[0] != x[0] for x in turn["calls"]):
+            turn["calls"].append(list(c))
+            if len(turn["calls"]) >= MAX_PENDING:  # a bounded open turn: count it so far
+                _close(ctx, t, None, pats)
+                return
     else:
-        t["offset"] = turns[-1].start
-        t["open_since"] = turns[-1].ts
-        if closed:
-            t["carry"] = None
+        return
+    if ts is not None and t.get("open") is not None:
+        t["open"]["last"] = ts
+
+
+def _read_main(ctx: _Ctx, path: str, t: dict[str, Any], pats: list[Alias], settle_s: float,
+               budget: int) -> int:
+    got = _advance(Path(path), t, budget)
+    if got is None:
+        return 0
+    lines, capped, mtime, used, replaced = got
+    if replaced:  # another file now: its turns start afresh (ids already counted skip)
+        t.update(open=None, carry=None)
+    for _start, line in lines:
+        obj = _obj(line)
+        if obj is not None:
+            _feed(ctx, t, obj, pats)
+    if not capped and ctx.now - mtime >= settle_s:
+        _close(ctx, t, None, pats)  # idle: count the open turn; a continuation keeps its orders
+    return used
 
 
 _AGENT = re.compile(r"agent[-_ ]?[Ii]d[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_-]{6,64})")
-
-
-def _agent_ids(text: str) -> list[str]:
-    return sorted(set(_AGENT.findall(text)))
 
 
 def _first_ts(path: Path) -> float | None:
     try:
         with open(path, "rb") as f:
             for _ in range(50):
-                line = f.readline()
+                line = f.readline(BLOCK)
                 if not line:
                     return None
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and _ts(obj) is not None:
+                obj = _obj(line)
+                if obj is not None and _ts(obj) is not None:
                     return _ts(obj)
     except OSError:
         return None
@@ -571,7 +774,7 @@ def _first_ts(path: Path) -> float | None:
 
 
 def _spawned_by(sub: Path, t: dict[str, Any]) -> list[str] | bool:
-    """The orders of the finalized turn that spawned subagent file `sub`; [] for one older
+    """The orders of the counted turn that spawned subagent file `sub`; [] for one older
     than the turns kept; False while its turn is still open (read it later)"""
     agent = sub.stem.removeprefix("agent-")
     spans = t.get("turns") or []
@@ -581,57 +784,153 @@ def _spawned_by(sub: Path, t: dict[str, Any]) -> list[str] | bool:
     first = _first_ts(sub)
     if first is None:
         return False
-    open_since = t.get("open_since")
-    if open_since is not None and first >= open_since:
+    turn = t.get("open")
+    if turn is not None and turn.get("start") is not None and first >= turn["start"]:
         return False
     for start, end, orders, _ in spans:
         if start is not None and start <= first and (end is None or first < end):
             return list(orders)
-    return [] if spans else False
+    return [] if spans or t.get("pruned") else False
 
 
-def _read_subagents(path: str, t: dict[str, Any], projects: list[str],
-                    data: dict[str, Any], usage: dict[str, Any]) -> None:
+def _read_subagents(ctx: _Ctx, path: str, t: dict[str, Any], budget: int) -> int:
     directory = Path(path).with_suffix("") / "subagents"
     try:
         files = sorted(directory.glob("*.jsonl"))
     except OSError:
-        return
+        return 0
     subs = t.setdefault("subagents", {})
+    used = 0
     for sub in files:
-        s = subs.setdefault(sub.name, {"offset": 0, "orders": None, "recent_ids": []})
+        if used >= budget:
+            break
+        s = subs.setdefault(sub.name, {"offset": 0, "orders": None})
         if s["orders"] is None:
             spawned = _spawned_by(sub, t)
             if spawned is False:
                 continue
             s["orders"] = spawned
-        offset = int(s.get("offset") or 0)
-        status, chunk, size, _ = _read_chunk(sub, offset)
-        if status == "missing":
+        got = _advance(sub, s, budget - used)
+        if got is None:
             continue
-        if status == "shrunk":
-            s.update(offset=size, resets=int(s.get("resets") or 0) + 1)
-            continue
-        for turn in parse(chunk, offset):
-            for _mid, model, counts in _new_ids(s, turn):
-                _add_call(usage, list(s["orders"]), projects, t["session_id"], model, counts,
-                          True, data)
-        s["offset"] = offset + len(chunk)
+        lines, _capped, _mtime, n, _replaced = got
+        used += n
+        for _start, line in lines:
+            obj = _obj(line)
+            c = None if obj is None or obj.get("type") != "assistant" else _call(obj)
+            if c is not None:
+                _emit(ctx, t, list(s["orders"]), [c], True)
+    return used
 
 
-def read(data: dict[str, Any], now: float, settle_s: float = DEFAULT_SETTLE_S) -> None:
-    """Read every lead transcript seen into `data["lead_usage"]`, in place (the caller holds
-    the state's lock and writes it back)"""
+# -- which sessions, and pruning
+
+
+def is_lead(session: dict[str, Any], project: str, checkouts: Mapping[str, str]) -> bool:
+    """Whether a sighted session is `project`'s lead: its cwd inside the project's registered
+    checkout (`lead_checkouts`); for a project with none registered, its name is
+    `cluster-lead-<project>`"""
+    root = checkouts.get(project)
+    if root:
+        cwd = session.get("cwd")
+        if not isinstance(cwd, str) or not cwd:
+            return False
+        r = os.path.normpath(os.path.expanduser(root))
+        c = os.path.normpath(cwd)
+        return c == r or c.startswith(r.rstrip(os.sep) + os.sep)
+    return session.get("name") == f"cluster-lead-{project}"
+
+
+def transcripts(data: dict[str, Any], checkouts: Mapping[str, str] | None = None
+                ) -> dict[str, dict[str, Any]]:
+    """{transcript path: {session_id, projects, leads}} of every session seen calling verbs;
+    `leads`: the projects it is the lead of (`is_lead`)"""
+    checkouts = checkouts or {}
+    out: dict[str, dict[str, Any]] = {}
+    calls = data.get("lead_calls") or {}
+    orders = data.get("orders") or {}
+
+    def add(sid: str, s: dict[str, Any], project: Any) -> None:
+        path = s.get("transcript")
+        if not isinstance(path, str) or not path or not isinstance(project, str):
+            return
+        t = out.setdefault(path, {"session_id": sid, "projects": [], "leads": []})
+        if project not in t["projects"]:
+            t["projects"].append(project)
+        if project not in t["leads"] and is_lead(s, project, checkouts):
+            t["leads"].append(project)
+
+    for oid, entry in (calls.get("orders") or {}).items():
+        project = (orders.get(oid) or {}).get("project") or entry.get("project")
+        for sid, s in (entry.get("sessions") or {}).items():
+            add(sid, s, project)
+    for project, sessions in (calls.get("projects") or {}).items():
+        for sid, s in sessions.items():
+            add(sid, s, project)
+    for t in out.values():
+        t["projects"].sort()
+        t["leads"].sort()
+    return out
+
+
+def prune(data: dict[str, Any], now: float, keep_days: float) -> None:
+    """Orders in a final state whose last lead call is older than `keep_days` keep only their
+    totals (their sightings and session lists go); transcripts not modified for as long keep
+    their position and totals, not their turns"""
+    horizon = now - keep_days * 86400
+    usage = data.get("lead_usage") or {}
+    sightings = (data.get("lead_calls") or {}).get("orders") or {}
+    orders = data.get("orders") or {}
+    for kind in ("orders", "other"):
+        for oid, rec in (usage.get(kind) or {}).items():
+            state = (orders.get(oid) or {}).get("state")
+            if (not rec.get("pruned") and (oid not in orders or state in TERMINAL)
+                    and float(rec.get("last") or now) < horizon):
+                rec.pop("sessions", None)
+                rec["pruned"] = True
+                sightings.pop(oid, None)
+    for t in (usage.get("transcripts") or {}).values():
+        if (not t.get("pruned") and t.get("open") is None
+                and float(t.get("mtime") or now) < horizon):
+            t.update(turns=[], carry=None, pruned=True)
+
+
+def read(data: dict[str, Any], now: float, settle_s: float = DEFAULT_SETTLE_S,
+         seen: Seen | None = None, *, checkouts: Mapping[str, str] | None = None,
+         keep_days: float = DEFAULT_KEEP_DAYS, budget_bytes: int = TICK_BYTES,
+         budget_s: float = TICK_SECONDS,
+         clock: Callable[[], float] = time.monotonic) -> bool:
+    """Read the sighted sessions' transcripts into `data["lead_usage"]`, in place, within a
+    budget of bytes and seconds (the next read resumes where this one stopped). Run on a
+    snapshot, outside the state's lock: the loop writes `lead_usage` and `lead_calls` back.
+    Returns whether anything changed"""
+    seen = Seen() if seen is None else seen
     usage = data.setdefault("lead_usage", {})
-    usage.setdefault("orders", {})
-    usage.setdefault("unattributed", {})
-    states = usage.setdefault("transcripts", {})
-    for path, seen in sorted(transcripts(data).items()):
-        t = states.setdefault(path, {"session_id": seen["session_id"], "offset": 0,
-                                     "carry": None, "recent_ids": [], "turns": [],
-                                     "subagents": {}, "missing": False, "resets": 0})
-        t["projects"] = seen["projects"]
-        pats = [p for project in seen["projects"] for p in aliases(data, project)]
-        _read_main(path, t, seen["projects"], data, usage, pats, now, settle_s)
-        _read_subagents(path, t, seen["projects"], data, usage)
-    usage["read_at"] = now
+    before = json.dumps([usage, data.get("lead_calls")], sort_keys=True, default=str)
+    for key in ("orders", "other", "unattributed", "transcripts"):
+        usage.setdefault(key, {})
+    ctx = _Ctx(data, usage, seen, now)
+    paths = sorted(transcripts(data, checkouts).items())
+    resume = usage.get("resume_at")
+    if resume:
+        paths = [p for p in paths if p[0] >= resume] + [p for p in paths if p[0] < resume]
+    usage["resume_at"] = None
+    left, started = budget_bytes, clock()
+    for path, info in paths:
+        if left <= 0 or clock() - started >= budget_s:
+            usage["resume_at"] = path
+            break
+        t = usage["transcripts"].setdefault(path, {"offset": 0, "open": None, "carry": None,
+                                                   "turns": [], "subagents": {}})
+        t.update(session_id=info["session_id"], projects=info["projects"],
+                 leads=info["leads"])
+        pats = [a for project in info["projects"] for a in aliases(data, project)]
+        left -= _read_main(ctx, path, t, pats, settle_s, min(FILE_BUDGET, max(left, 0)))
+        left -= _read_subagents(ctx, path, t, min(FILE_BUDGET, max(left, 0)))
+    prune(data, now, keep_days)
+    changed = before != json.dumps([usage, data.get("lead_calls")], sort_keys=True,
+                                   default=str)
+    if changed or usage.get("read_at") is None:
+        usage["read_at"] = now
+        return True
+    return False
