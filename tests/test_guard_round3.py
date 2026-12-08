@@ -230,3 +230,35 @@ def test_a_conditional_still_checks_what_it_runs(w, command):
 
 def test_a_python_import_of_a_module_named_like_a_cli_is_allowed(w):
     assert w.bash('python3 -c "from cluster.vendors import codex; print(1)"') is None
+    assert w.bash('python3 -c "import codex as c, json"') is None
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex", "agy"])
+@pytest.mark.parametrize("form", [
+    "python3 -c \"import os; os.system('/usr/local/bin/{cli} -p hi')\"",
+    "python3 -c \"import os; os.system('./{cli} exec hi')\"",
+    "python3 -c \"import subprocess; subprocess.run('import {cli} -p'.split()[1:])\"",
+    "python3 -c \"import os; os.system('x; import {cli}; {cli} -p hi')\""])
+def test_a_cli_by_its_path_or_after_an_import_word_in_code_is_refused(w, cli, form):
+    assert w.bash(form.format(cli=cli)) is not None
+
+
+def test_a_package_named_like_a_cli_in_code_stays_allowed(w):
+    assert w.bash("npm install @openai/codex-sdk") is None
+    assert w.bash("python3 -c \"print('@openai/codex-sdk')\"") is None
+
+
+@pytest.mark.parametrize("command", [
+    "\"[[\" git push origin HEAD:main ]]", "'[[' x ]] ; git push origin HEAD:main",
+    "\\[\\[ git push origin HEAD:main ]]", "[[ a ]] git push origin HEAD:main",
+    "[[ a ]] x", "\"if\" git push origin HEAD:main", "'{' git push origin HEAD:main; }",
+    "[[ -n $(git push origin HEAD:main) ]]"])
+def test_a_quoted_keyword_is_a_program_and_a_conditional_is_one_whole(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "[[ -f README.md ]] && echo y", "if [[ $a == b ]]; then ls; fi", "{ ls; }",
+    "[[ $a =~ ^b ]] && echo y", "! [[ -d x ]] || echo n"])
+def test_everyday_conditionals_stay_allowed(w, command):
+    assert w.bash(command) is None, command

@@ -920,11 +920,19 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
 # -- mention scan: text the guard cannot parse as commands
 
 #: A coding CLI's name as a word anywhere in text the guard cannot parse (interpreter code,
-#: an unparsed line): text may run it from any position (`subprocess.run('env codex exec'
-#: .split())`, `os.system('nice claude -p')`), so prose naming one is refused too
-#: (`print('the agy tool')`): the safe side (D73). A package (`claude-sdk`) or a path segment
-#: (`@openai/codex-sdk`) or a Python import (`from x import codex`) is not the CLI's name
-_CLI_WORD = r"(?<![\w./-])(?<!import )"
+#: an unparsed line), a path's last segment included (`/usr/local/bin/claude`, `./codex`):
+#: text may run it from any position (`subprocess.run('env codex exec'.split())`), so prose
+#: naming one is refused too (`print('the agy tool')`): the safe side (D73). Not the CLI's
+#: name: a package (`claude-sdk`, `@openai/codex-sdk`), a dotted name (`.codex`, `codex.py`),
+#: a Python import statement (`from x import codex`, removed first: `_IMPORTS`)
+_CLI_WORD = r"(?<![\w.-])(?<!@openai/)"
+#: Python import statements, at a line's or a `;` statement's start, removed before the CLI
+#: names are looked for (`import codex` runs nothing; inside a shell string `import` is
+#: ImageMagick's program, not the CLI)
+_IMPORTS = re.compile(r"(?m)(?:^|(?<=;))[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import[ \t]+"
+                      r"[\w.]+(?:[ \t]+as[ \t]+\w+)?(?:[ \t]*,[ \t]*[\w.]+(?:[ \t]+as"
+                      r"[ \t]+\w+)?)*")
+_CLI_RULES = ("claude_child", "vendor_child")
 _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_settings", re.compile(r"\.claude[/\\]+settings", re.I)),
     ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)", re.I)),
@@ -1001,8 +1009,9 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     """A rule the text names, for text that is not checked as commands"""
     if len(text) > MAX_SCAN:
         raise OverBudget(f"more than {MAX_SCAN} characters to scan")
+    code = _IMPORTS.sub(" ", text) if "import" in text else text
     for rule, rx in _MENTIONS:
-        if rx.search(text):
+        if rx.search(code if rule in _CLI_RULES else text):
             return rule
     # the guarded places by their absolute paths, whatever they are called (folded)
     low, fctx = _fold(text), _folded(ctx)
@@ -1207,6 +1216,11 @@ MAX_DEPTH = 8
 _RESERVED = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while",
                        "until", "function", "coproc", "[[", "]]", "for", "select", "case", "in",
                        "esac"})
+
+
+def _keyword(w: Word) -> bool:
+    """A reserved word as the shell reads one: its plain, unquoted source"""
+    return not w.opaque and w.text in _RESERVED and w.raw.rstrip(" \t\n;&|") == w.text
 
 
 def _subcommand(words: list[Word], i: int, values: frozenset[str], flags: frozenset[str]
@@ -1568,13 +1582,18 @@ class _Checker:
         words = cmd.words
         # reserved words before the command they introduce: `{ git push; }`, `if`, `do`...
         listed: list[Word] = []  # `for x in <words>`: a word list, read as paths only
-        while words and words[0].text in _RESERVED and not words[0].opaque:
+        # (a reserved word only as its plain source: a quoted `"if"` or `\[\[` is a program)
+        while words and _keyword(words[0]):
             if words[0].text in ("for", "select", "case"):
                 listed, words = words[1:], []
                 break
             if words[0].text == "[[":  # a conditional: operands, never a program (D73);
                 # what a substitution in it runs is checked as its own command line
-                listed, words = [w for w in words[1:] if w.text != "]]" or w.opaque], []
+                ends = [k for k, w in enumerate(words) if k and _keyword(w) and w.text == "]]"]
+                if not ends or ends[0] != len(words) - 1:
+                    return Refusal("program_unreadable", "a [[ ... ]] the guard cannot"
+                                   " read as one conditional"), cwd
+                listed, words = words[1:-1], []
                 break
             words = words[2:] if words[0].text == "function" else words[1:]
         # every word, assignment value and redirection target, read as a path; a bare
@@ -1636,7 +1655,7 @@ class _Checker:
         i = 0
         while i < len(words):
             w = words[i]
-            if not w.opaque and w.text in _RESERVED and i < len(words) - 1:
+            if _keyword(w) and i < len(words) - 1:
                 i += 1
                 continue
             a = assignment(w.text)

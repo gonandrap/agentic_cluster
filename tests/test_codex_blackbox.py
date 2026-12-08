@@ -127,7 +127,9 @@ REFUSED = [
     ("bash-lc-wrapper-then-push", "shell", {"command": ["bash", "-lc", HEREDOC.format(
         patch=P("*** Add File: a\n+x")) + PUSH]}, "push_other_branch"),
     ("argv-extra-words", "shell", {"command": ["apply_patch", P("*** Add File: a\n+x"),
-                                               "; " + PUSH]}, "push_other_branch"),
+                                               "; " + PUSH]}, "program_unreadable"),
+    # (D73: the patch's `***` lines are glob program words on a line naming a push; that
+    # refusal now stands instead of being waived, so it is reported first)
     ("argv-bash-login-c", "shell", {"command": ["bash", "--login", "-c", PUSH]},
      "push_other_branch"),
     ("argv-env-bash", "shell", {"command": ["env", "bash", "-c", PUSH]}, "push_other_branch"),

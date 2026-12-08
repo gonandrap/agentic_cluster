@@ -758,3 +758,13 @@ form the waiver was for, `[[ $a =~ ^b ]]`, is handled by its caller instead: the
 still checked as its own command line); the everyday payload set is unchanged but for the
 prose line above. Turned down: applying `_ACTION_WORDS` to interpreter
 code only (the same false refusal, a second rule to keep in step).
+Follow-up (second review of D73): (c) a path's last segment is the CLI's name too
+(`os.system('/usr/local/bin/claude -p')`, `./codex exec`); only a dotted name, a package
+(`claude-sdk`) and `@openai/codex-sdk` are not. The Python-import exemption is no longer a
+lookbehind on the word `import ` (abusable: `'import codex -p'.split()[1:]`) but the removal
+of whole import statements at a line's or a `;` statement's start before the scan; what
+string games can still build a name (`'co'+'dex'`) the mention scan never claimed to stop.
+(d) A reserved word counts only as its plain source (`_keyword`: unquoted, unescaped): a
+quoted `"[["`, `'{'` or `"if"` is a program and gets the program checks. A `[[` conditional
+must end with its own plain `]]` as the command's last word, else the command is refused
+(`[[ a ]] git push` is a syntax error to bash, not a test).
