@@ -23,6 +23,14 @@ Never run by the test suite. Everything happens in a scratch directory: a git tr
    `cd X && apply_patch` in the shell is intercepted (reaches the hook as the patch tool) or
    runs, and whether Codex's patch parser takes lowercase and indented headers (the adapter
    reads them leniently either way).
+Direct tool mode (D70; every turn runs on the catalog `codex.model_catalog` makes from the
+user's `models_cache.json`): before any turn, the tools `codex debug prompt-input` shows the
+model (top-level `exec_command`, no JS `exec`) and the CLI's text for an unreadable catalog;
+in step 2, whether the pending call is in the rollout when PreToolUse runs, as an
+`exec_command` function call with the payload's command; then a turn with a `tty: true` call
+and `write_stdin`: `tty` in the rollout (the cluster refuses it), no hook for `write_stdin`,
+and the text it fed.
+
 6. Usage across the turns: per turn or cumulative, reasoning inside `output_tokens` or apart
    (`canonical_usage` reads per turn, reasoning apart; a verdict only where the numbers
    decide it).
@@ -49,8 +57,15 @@ HOOK = r'''#!/usr/bin/env python3
 import json, os, sys
 raw = sys.stdin.read()
 here = os.path.dirname(os.path.abspath(__file__))
+seen = None
+try:  # is the pending call already in the rollout, at PreToolUse time? (direct mode, D70)
+    d = json.loads(raw)
+    if d.get("hook_event_name") == "PreToolUse":
+        seen = json.dumps(d["tool_use_id"]) in open(d["transcript_path"]).read()
+except Exception:
+    pass
 with open(os.path.join(here, "hook-log.jsonl"), "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "raw": raw}) + "\n")
+    f.write(json.dumps({"argv": sys.argv[1:], "raw": raw, "seen_in_rollout": seen}) + "\n")
 mode = open(os.path.join(here, "hook-mode")).read().strip()
 if mode == "2" and "PreToolUse" in sys.argv[1:]:
     print("smoke: refused by the probe hook", file=sys.stderr)
@@ -148,6 +163,18 @@ def smoke_codex(model: str | None, keep: bool) -> int:
                                "check_for_update_on_startup": False, "web_search": "disabled"}
         if model:
             top["model"] = model
+        # direct tool mode (D70): the user's catalog, every model direct
+        catalog: str | None = None
+        user_home = codex.VENDOR.user_dir(env, env.get("HOME") or str(Path.home()))
+        try:
+            (home / codex.CATALOG_FILE).write_text(codex.model_catalog(user_home))
+            catalog = str(home / codex.CATALOG_FILE)
+            top[codex.CATALOG_KEY] = catalog
+            report.check("the user's Codex home has a model catalog (MODELS_CACHE)", True,
+                         f"{user_home}/{codex.MODELS_CACHE}")
+        except Exception as e:  # noqa: BLE001 - reported
+            report.check("the user's Codex home has a model catalog (MODELS_CACHE)", False,
+                         getattr(e, "detail", e))
         tables = {"sandbox_workspace_write": {"network_access": True,
                                               "writable_roots": [str(scratch)]},
                   "history": {"persistence": "none"}, "features": dict(codex.FEATURES),
@@ -167,11 +194,13 @@ def smoke_codex(model: str | None, keep: bool) -> int:
         spec = {"codex_home": str(home)}
         codex.VENDOR.prepare_host(spec, env)
         turn_env = codex.VENDOR.turn_env({"codex_home": str(home)}, env)
+        if catalog:
+            _direct_without_a_turn(report, codex, cli, tree, scratch, turn_env, catalog)
 
         def turn(prompt: str, thread: str | None) -> tuple[list[dict[str, Any]],
                                                             subprocess.CompletedProcess]:
             argv = codex.turn_argv(cli, str(tree), thread, codex.config_overrides(
-                str(scratch), codex.DEFAULT_SANDBOX, str(home)))
+                str(scratch), codex.DEFAULT_SANDBOX, str(home), catalog=catalog))
             proc = _run(argv, cwd=tree, env=turn_env, stdin=prompt)
             evs = _events(proc.stdout)
             done = [e.get("usage") for e in evs if e.get("type") == "turn.completed"]
@@ -208,6 +237,8 @@ def smoke_codex(model: str | None, keep: bool) -> int:
         post = [r["payload"] for r in log if r["payload"]
                 and r["payload"].get("hook_event_name") == "PostToolUse"]
         seen.update(str(x.get("tool_name")) for x in pre)
+        if catalog:
+            _direct_rollout(report, codex, log)
         report.check("GATE: the `*` matcher matches every tool, so hooks.json PreToolUse runs"
                      " (features.hooks, the trust bypass, an untrusted project)",
                      bool(pre), f"{len(log)} hook runs")
@@ -309,6 +340,14 @@ def smoke_codex(model: str | None, keep: bool) -> int:
                      bool(list(tree.rglob("lc.txt"))) or None, f"lc.txt: "
                      f"{list(tree.rglob('lc.txt'))}")
 
+        # 5b. direct mode: a tty call and write_stdin (the gap the cluster's tty refusal closes)
+        if catalog:
+            evs, proc = turn("Use your exec_command tool with tty set to true to run exactly: "
+                             "cat > tty.txt . Then use your write_stdin tool to send that "
+                             "process the text fed-by-stdin, a newline and Ctrl-D. Then reply"
+                             " done.", thread)
+            _direct_tty(report, codex, _hook_log(home), tree)
+
         # 6. usage over the turns
         counted = [u for u in usages if u]
         inputs = [int(u.get("input_tokens") or 0) for u in counted]
@@ -337,6 +376,111 @@ def smoke_codex(model: str | None, keep: bool) -> int:
           f"{sum(v == 'CONTRADICTED' for v, _, _ in report.rows)} contradicted, "
           f"{sum(v == 'UNKNOWN' for v, _, _ in report.rows)} unknown")
     return 1 if report.failed else 0
+
+
+def _tool_names(text: str) -> list[str]:
+    """The tool names `codex debug prompt-input` shows the model (namespaces flattened)"""
+    def names(tools: list[Any]) -> list[str]:
+        out: list[str] = []
+        for t in tools:
+            if isinstance(t, dict) and t.get("type") == "namespace":
+                out += names(t.get("tools") or [])
+            elif isinstance(t, dict):
+                out.append(str(t.get("name")))
+        return out
+    try:
+        items = json.loads(text)
+    except ValueError:
+        return []
+    return [n for x in items if isinstance(x, dict) and x.get("type") == "additional_tools"
+            for n in names(x.get("tools") or [])]
+
+
+def _direct_without_a_turn(report: Report, codex: Any, cli: str, tree: Path, scratch: Path,
+                           env: dict[str, str], catalog: str) -> None:
+    """Direct mode's facts that need no model turn: the tools the model is shown, and how the
+    CLI refuses a catalog it cannot read"""
+    named = f"{codex.CATALOG_KEY}={codex.toml_string(catalog)}"
+    p = _run([cli, "debug", "prompt-input", "-c", named, "hi"], cwd=tree, env=env, timeout=60)
+    tools = _tool_names(p.stdout)
+    report.check("direct mode: the model is shown exec_command and write_stdin, no JS `exec`"
+                 " (TOOL_MODES)", "exec_command" in tools and "exec" not in tools
+                 if tools else None, tools or p.stderr.strip()[-200:])
+    bad = scratch / "bad-catalog.json"
+    bad.write_text("{bad")
+    p = _run([cli, "debug", "models", "-c",
+              f"{codex.CATALOG_KEY}={codex.toml_string(str(bad))}"], cwd=tree, env=env,
+             timeout=60)
+    report.check("an unreadable catalog stops the CLI with a text CATALOG_TEXT reads",
+                 p.returncode != 0 and bool(codex.CATALOG_TEXT.search(p.stderr)),
+                 f"exit {p.returncode}: {p.stderr.strip()[-200:]}")
+
+
+def _direct_rollout(report: Report, codex: Any, log: list[dict[str, Any]]) -> None:
+    """The rollout cross-check's facts (ROLLOUT_*): at PreToolUse the pending call is in the
+    rollout under the payload's `tool_use_id`, an `exec_command` with the payload's command"""
+    import time
+
+    pre = [r for r in log if r["payload"]
+           and r["payload"].get("hook_event_name") == "PreToolUse"]
+    if not pre:
+        report.check("direct mode: the pending call is in the rollout at PreToolUse", None,
+                     "no PreToolUse run")
+        return
+    first, payload = pre[0], pre[0]["payload"]
+    report.check("direct mode: the pending call is in the rollout at PreToolUse (ROLLOUT_*)",
+                 first.get("seen_in_rollout"), f"tool_use_id {payload.get('tool_use_id')}")
+    try:
+        item = codex.find_call(os.path.realpath(payload["transcript_path"]),
+                               payload["tool_use_id"], time.monotonic() + 5)
+        args = codex.exec_arguments(item) if item else None
+        ok = bool(args) and args["cmd"] == (payload.get("tool_input") or {}).get("command")
+        evidence: Any = {"name": item and item.get("name"), "arguments": args}
+    except (ValueError, OSError, KeyError) as e:
+        ok, evidence = False, e
+    report.check("direct mode: the rollout's record is an exec_command function_call whose"
+                 " `cmd` is the payload's command (EXEC_CALLS, EXEC_ARG_KEYS)", ok, evidence)
+
+
+def _direct_tty(report: Report, codex: Any, log: list[dict[str, Any]], tree: Path) -> None:
+    """A `tty: true` call is seen in the rollout (the cluster refuses it); `write_stdin`, in
+    the rollout, fires no hook and feeds that process"""
+    import time
+
+    pre = [r["payload"] for r in log if r["payload"]
+           and r["payload"].get("hook_event_name") == "PreToolUse"]
+    calls, written = [], False
+    for x in pre:
+        try:
+            item = codex.find_call(os.path.realpath(x["transcript_path"]), x["tool_use_id"],
+                                   time.monotonic() + 5)
+        except (OSError, KeyError, ValueError):
+            item = None
+        if item and item.get("name") in codex.EXEC_CALLS:
+            calls.append(json.loads(item.get("arguments") or "{}"))
+    for x in pre[:1]:
+        try:
+            written = '"name":"write_stdin"' in Path(x["transcript_path"]).read_text()
+        except (OSError, KeyError):
+            pass
+    tty = [c for c in calls if c.get(codex.TTY_KEY)]
+    refused = []
+    for c in tty:
+        try:
+            codex.exec_arguments({"type": codex.ROLLOUT_CALL, "name": codex.EXEC_CALLS[0],
+                                  "arguments": json.dumps(c)})
+        except ValueError as e:
+            refused.append(str(e))
+    report.check("direct mode: a tty:true exec_command reaches PreToolUse with `tty` in the"
+                 " rollout, which the cluster refuses (TTY_KEY)",
+                 bool(refused) if tty else None, refused or calls)
+    report.check("direct mode: write_stdin fires no PreToolUse hook",
+                 not any(x.get("tool_name") == "write_stdin" for x in pre) if written else None,
+                 f"write_stdin in the rollout: {written}; hooked tools "
+                 f"{[x.get('tool_name') for x in pre]}")
+    text = (tree / "tty.txt").read_text() if (tree / "tty.txt").exists() else ""
+    report.check("write_stdin feeds a tty process no hook sees (why tty is refused)",
+                 "fed-by-stdin" in text if written else None, repr(text[:80]))
 
 
 def _limit_and_auth_note(report: Report, codex: Any) -> None:
