@@ -1150,6 +1150,7 @@ class Supervisor:
 
     def stage_queue(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         out: dict[str, Any] = {}
+        failed: Exception | None = None
         for o in self._rotated(_orders(conn, QUEUED)):
             oid = o["order_id"]
             if capply.hold(conn, oid) is not None:
@@ -1173,19 +1174,28 @@ class Supervisor:
                 if self._over(oid):
                     out[oid] = "deferred"
                     continue
-                with self._timed(oid):
-                    r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt, now),
-                                   home=self.rt.home, now=now, owner="supervisor",
-                                   live_clock=getattr(self, "_live_clock", False),
-                                   red_watch_s=self.config.red_watch_s,
-                                   reviewer_idle_s=self.config.reviewer_idle_s,
-                                   review_redrives=self.config.review_redrives,
-                                   ready_poll_s=self.config.ready_poll_s,
-                                   ready_poll_slow_s=self.config.ready_poll_slow_s,
-                                   ready_slow_after_s=self.config.ready_slow_after_s,
-                                   finish_poll_s=self.config.finish_poll_s)
+                try:
+                    with self._timed(oid):
+                        r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt, now),
+                                       home=self.rt.home, now=now, owner="supervisor",
+                                       live_clock=getattr(self, "_live_clock", False),
+                                       red_watch_s=self.config.red_watch_s,
+                                       reviewer_idle_s=self.config.reviewer_idle_s,
+                                       review_redrives=self.config.review_redrives,
+                                       ready_poll_s=self.config.ready_poll_s,
+                                       ready_poll_slow_s=self.config.ready_poll_slow_s,
+                                       ready_slow_after_s=self.config.ready_slow_after_s,
+                                       finish_poll_s=self.config.finish_poll_s)
+                except Exception as exc:  # this order's: the others still tick
+                    if conn.in_transaction:
+                        conn.rollback()
+                    out[oid] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+                    failed = failed or exc
+                    continue
                 out[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                             "waiting": r.waiting}
+        if failed is not None:
+            raise failed  # every order ticked; the stage still reports the failure
         return out
 
     def _queue_thread(self, oid: str) -> None:

@@ -89,7 +89,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
 | `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"), and `cost` (the order's cost object, 2.5 "Order cost"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. Additive, read-only: `--orders --since <iso\|duration> [--until <iso\|duration>] [--project p]` lists every order pushed in [since, until) as `{ok, since, until, project, prices, orders: [cost object], reconciliation}` (2.5 "Order cost"); without `--json` a table, one row per order. `--since`/`--until`/`--project` without `--orders`, `--orders` without `--since`, an unreadable time or `--until` before `--since` are `bad_args`. |
-| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
+| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), additive `gh_reads` (the supervisor's GitHub reads of the last hour by state and trigger) and `final_read_failing` (orders whose read of the PR to the default branch has failed in a row for an hour: `{order_id, pr, state, since, fails, error}`, a problem line each until a read answers; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
 | `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `review_stuck` (`pr, head_sha, redrives, minutes`) or `turn_error` (`redrives, error`) (3.10), a stalled session's row with `minutes` (silent that long, unpaused time only), `stalls` (as `doctor`'s), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` and `stall_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
@@ -158,6 +158,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`, `worker_idle`, additive `review_stuck`, `turn_error`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr`; `worker_idle` (3.11, once per idle turn of a running task's worker); `review_stuck` (3.10, once per PR head past its re-drives): also `pr, head_sha, redrives, why`; `turn_error` (3.10, once per session past its error re-drives): also `redrives, error`. `minutes` counts unpaused time only |
 | `review_redrive` | additive (3.10 "Review re-drive"): `task_id, pr, head_sha, session_id` (the reviewer that would not act), `action` (`woken`: mailed its assignment; `respawned`: ended, a fresh reviewer spawned), `reason` (`resumed`: idle since before the order's last resume; `api_error`; `usage_limit` (one whose reset passed); `idle`; `ended`, `lost`: gone without a verdict), `detail, redrives` (the count for this head, this one included) |
+| `final_read_failing` | additive (3.10 "Reading the PR to `main`"): `pr, state, since, fails, error`: the supervisor's read of the PR to the default branch has failed in a row for an hour (`queue.READ_FAIL_REPORT_S`); once per streak; `cluster doctor` lists the order under `final_read_failing` with a problem line until a read answers |
 | `order_wait` | `phase` (`started`, `ended`), `since, edges, on` (the holding edge ids and the orders they point at); `until, waited_s, paused_s, reason` on `ended` (`until`: when the last holding edge stopped holding, its drop or its target's merge, so a merge during a pause ends the wait then; `waited_s` unpaused time only) (`ready for main`, `left finishing for <state>`): an order held at `finishing` by other orders (2.5, 3.9), recorded by the merge queue once per wait |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
 
@@ -1115,31 +1116,54 @@ crash.
 **Reading the PR to `main`** (`queue._final_due`). The tick's own git work (fetch, the
 merge-tree conflict check, `main` moved) runs every tick; `gh pr view` of the PR to `main` does
 not. In `ready_for_main` it is read on the first tick after any of: the fetched `main` SHA
-changed since the last read (a merge always moves it, so the user's merge is seen on the next
-tick); the order entered the state (its latest `cluster_state` event); this supervisor process
-has not read it yet (after a restart: one read per waiting order, never "nothing changed"); a
-client `feedback` (any kind) or `sync` command for the order was recorded or applied since the
-last read. Otherwise once per `ready_poll_s` (default 60 s) during the order's first
+changed since the last read; the order entered the state from another one (its latest
+`cluster_state` event whose `to` differs from its `from`: a hold or resume in place does not
+restart the hour); this supervisor process has not read it yet (after a restart: one read per
+waiting order, never "nothing changed"); a client `feedback` (any kind) or `sync` command for
+the order was recorded or applied since the last read; the wall clock went back past the last
+read. Otherwise once per `ready_poll_s` (default 60 s) during the order's first
 `ready_slow_after_s` (default 1 hour) in the state, then once per `ready_poll_slow_s` (default
-5 minutes): a close without a merge is seen within that interval. In `finishing` there is one
-view per read (the read before the `main` sync is reused after it), and while the read found
-CI pending it is read again at most once per `finish_poll_s` (default 30 s), at once when
-`main` or the cluster branch head moved (the cluster pushed), on entering the state, after a
-restart and on a client command; any other `finishing` wait (the PR not caught up with the
-branch, a `ci_timeout` pause) reads every tick as before. The intervals are supervisor
-`Config` keys; each must be a positive number (0, a negative, a non-number: `bad_args`, never
-a per-tick poll). The record is meta `queue/<order_id>/final_read` (`run, state, entered,
-since, at, main, head, pending, detail, fails, retry_at`; no schema change). A failed read
-(`gh` error or timeout, after `ghcmd`'s own retries of a transient failure: 2, 4, 8, 16 s
-within its 600 s budget) is a `queue_error` as before and never counts as a read: the record
-keeps what the last answered read saw, so its trigger fires again, and the next try is the next
-tick, then 4, 8, 16 ... s apart, never longer than the state's interval; until a read answers,
-the order makes no move on what it may have missed (no re-sync of a moved `main`). Every read
-of the PR to `main` (these, the red watch's and the `feedback merged` check) is counted per
-minute in meta `supervisor/gh_reads` (`ghreads`): `cluster doctor --json` reports the last hour
-as `gh_reads: {window_s, total, failed, by: [{state, trigger, reads, failed}]}` (additive), the
-triggers being `entered`, `restart`, `default-branch-moved`, `head-moved`, `signal`,
-`interval`, `not-pending` and `feedback`.
+5 minutes): a close without a merge is seen within that interval.
+
+A merge always moves `main`, but GitHub may still answer OPEN for a while. So a read made for a
+`main` move that still finds the PR open is followed by a burst of reads at 5, 15, 30 and 60 s
+after the move (`queue.BURST_S`, fixed); a new move restarts the burst. Reads made for moves and
+bursts are at least `queue.MOVE_GAP_S` (5 s) apart, and the order does nothing about an unread
+move meanwhile (no re-sync). A merge is therefore seen on the next tick when GitHub already
+reports it, within 60 s of the move when GitHub lags up to that long, and otherwise at the next
+interval read. Worst case per order: 3600 / 5 = 720 move and burst reads an hour (`main` moving
+every tick) plus the interval's (at most 60); `main` moving every 20 s costs 3 reads per move,
+540 an hour (tested).
+
+In `finishing` there is one view per read (the read before the `main` sync is reused after it),
+and while the last read found CI pending or a `ci_timeout` pause, it is read again at most once
+per `finish_poll_s` (default 30 s), at once when `main` or the cluster branch head moved (the
+cluster pushed), on entering the state, after a restart and on a client command; any other
+`finishing` wait (the PR not caught up with the branch) reads every tick as before. The intervals
+are supervisor `Config` keys; each must be a positive number (0, a negative, a non-number:
+`bad_args`, never a per-tick poll).
+
+The record is meta `queue/<order_id>/final_read` (`run, state, entered, since, at, main, head,
+pending, detail, burst, moved_at, fails, retry_at, failing_since, error, reported`; no schema
+change), deleted when the order reaches a terminal state. Its times are the stored wall-clock
+`now` of the tick (the supervisor keeps no in-memory timer for these reads); a stored time in
+the future (the clock went back) causes a read, never a wait. A failed read (`gh` error or
+timeout, after `ghcmd`'s own retries of a transient failure: 2, 4, 8, 16 s within its 600 s
+budget, or any other exception in the read) is a `queue_error` as before, for that order only,
+and never counts as a read: the record keeps what the last answered read saw, so its trigger
+fires again. The next try is the next tick, then 4, 8, 16 ... s apart, never longer than the
+state's interval for any number of failures (the exponent and the stored count are capped);
+until a read answers, the order makes no move on what it may have missed (no re-sync of a
+moved `main`). After an hour of failed reads in a row (`queue.READ_FAIL_REPORT_S`) one
+`final_read_failing` event is recorded and `cluster doctor` lists the order under
+`final_read_failing` with a problem line until a read answers. In the supervisor's unthreaded
+queue an exception in one order's tick never stops the other orders' ticks (it is still
+reported as the stage's error). Every read of the PR to `main` (these, the red watch's and the
+`feedback merged` check) is counted per minute in meta `supervisor/gh_reads` (`ghreads`):
+`cluster doctor --json` reports the last hour as `gh_reads: {window_s, total, failed, by:
+[{state, trigger, reads, failed}]}` (additive), the triggers being `entered`, `restart`,
+`clock`, `default-branch-moved`, `burst`, `head-moved`, `signal`, `interval`, `not-pending` and
+`feedback`.
 
 ### 3.11 Resting workers and reopen
 

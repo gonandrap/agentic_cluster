@@ -8,12 +8,14 @@ here in one `meta` key, `supervisor/gh_reads`: per-minute buckets of `{"<state>/
 measured on a live cluster without sampling processes.
 
 Triggers: `entered` (the order entered the state, or no read was made in it yet), `restart`
-(the first read of a supervisor process for an order that was already waiting),
-`default-branch-moved` (the fetched default branch SHA changed since the last read),
+(the first read of a supervisor process for an order that was already waiting), `clock`
+(the wall clock went back past the last read), `default-branch-moved` (the fetched default
+branch SHA changed since the last read), `burst` (a follow-up read after a move whose read
+still found the PR open: GitHub may report a merge late),
 `head-moved` (the integration branch head the cluster pushed changed), `signal` (a client
 command for the order arrived: `feedback`, `sync`), `interval` (the state's read interval
-elapsed), `not-pending` (`finishing` waiting on something other than pending CI: read every
-tick, as before), `feedback` (the `feedback merged` command's own check).
+elapsed), `not-pending` (`finishing` waiting on something other than pending CI or a CI
+timeout pause: read every tick, as before), `feedback` (the `feedback merged` command's own check).
 """
 
 import json
