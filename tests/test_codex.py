@@ -460,8 +460,11 @@ PARITY = [
      "echo x > ~/.codex/config.toml", "vendor_home"),
     ("bash write", "echo x > ~/.claude/x.json", "claude_config",
      "echo x > ~/.gemini/settings.json", "vendor_home"),
-    ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.codex/config.toml", None),
-    ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.gemini/settings.json", None),
+    # reads: `~/.claude` allowed; the other CLIs' homes refused by default (F9, reverses D46)
+    ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.codex/config.toml",
+     "vendor_home"),
+    ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.gemini/settings.json",
+     "vendor_home"),
     ("bash read transcripts", "cat ~/.claude/projects/a.jsonl", "transcripts",
      "cat ~/.codex/sessions/a.jsonl", "transcripts"),
     ("bash recursive read above transcripts", "grep -r x ~/.claude", "transcripts",
@@ -487,9 +490,10 @@ def test_vendor_homes_through_the_tools_and_mcp(tmp_path):
     assert _tool(c, "Write", file_path=f"{h}/.claude/x.json") == "claude_config"
     assert _tool(c, "Write", file_path=f"{h}/.codex/config.toml") == "vendor_home"
     assert _tool(c, "Edit", file_path=f"{h}/.gemini/settings.json") == "vendor_home"
-    # read tools: allowed, but transcripts, a glob above them, and logins
+    # read tools: `~/.claude` allowed but transcripts, a glob above them, and logins; the
+    # other CLIs' homes refused
     assert _tool(c, "Read", file_path=f"{h}/.claude/settings.json") is None
-    assert _tool(c, "Read", file_path=f"{h}/.codex/config.toml") is None
+    assert _tool(c, "Read", file_path=f"{h}/.codex/config.toml") == "vendor_home"
     assert _tool(c, "Read", file_path=f"{h}/.claude/projects/a.jsonl") == "transcripts"
     assert _tool(c, "Read", file_path=f"{h}/.codex/sessions/a.jsonl") == "transcripts"
     assert _tool(c, "Grep", pattern="x", path=f"{h}/.claude") == "transcripts"
@@ -502,7 +506,7 @@ def test_vendor_homes_through_the_tools_and_mcp(tmp_path):
     assert _tool(c, "mcp__fs__write_file",
                  path=f"{c.own[0]}/.codex/config.toml") == "vendor_config"
     assert _tool(c, "mcp__fs__read_file", path=f"{h}/.codex/sessions/a") == "transcripts"
-    assert _tool(c, "mcp__fs__read_file", path=f"{h}/.codex/config.toml") is None
+    assert _tool(c, "mcp__fs__read_file", path=f"{h}/.codex/config.toml") == "vendor_home"
 
 
 def test_the_named_codex_home_and_its_login_are_guarded_through_links(tmp_path):
@@ -793,10 +797,12 @@ def test_a_recursive_read_above_vendor_transcripts_is_refused(tmp_path, parent):
     assert _bash(c, f"rg x {d}") == "transcripts"
 
 
-def test_other_files_of_the_vendor_homes_read_as_the_claude_home_does(tmp_path):
+def test_other_files_of_the_vendor_homes_are_refused_to_reads(tmp_path):
     c = _parity_ctx(tmp_path)
     h = f"{tmp_path}/h"
-    for path in (f"{h}/.claude/settings.json", f"{h}/.codex/config.toml",
-                 f"{h}/.gemini/settings.json", f"{h}/.gemini/antigravity-cli/settings.json"):
-        assert _tool(c, "Read", file_path=path) is None, path
-        assert _bash(c, f"cat {path}") is None, path
+    assert _tool(c, "Read", file_path=f"{h}/.claude/settings.json") is None
+    assert _bash(c, f"cat {h}/.claude/settings.json") is None
+    for path in (f"{h}/.codex/config.toml", f"{h}/.gemini/settings.json",
+                 f"{h}/.gemini/antigravity-cli/settings.json"):
+        assert _tool(c, "Read", file_path=path) == "vendor_home", path
+        assert _bash(c, f"cat {path}") == "vendor_home", path

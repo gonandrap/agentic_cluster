@@ -1,0 +1,253 @@
+"""The guards for the other coding CLIs' files (docs/vendors.md 3.3): their homes are refused
+to reads by default, their logins through any link or glob, `$CODEX_HOME` by name, and the
+interpreter mention scan names what the shell rules name.
+
+On a real tree under `tmp_path` (globs and links are resolved on disk); no `/proc`, no `/home`.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from cluster import guards
+
+CID, TID = "k-0000000a", "t-0000000b"
+
+
+class G:
+    """A worker's context over a scratch home, cluster home and named Codex home"""
+
+    def __init__(self, tmp_path: Path, **env: str):
+        self.t = tmp_path
+        self.h, self.ch, self.n = tmp_path / "h", tmp_path / "ch", tmp_path / "custom-codex"
+        self.wt = self.ch / "clusters" / CID / "wt" / TID
+        self.s = self.ch / "clusters" / CID / "hosts" / "s-1" / "codex-home"
+        self.other = self.ch / "clusters" / "k-other" / "hosts" / "s-9" / "codex-home"
+        for d in (self.h / ".claude/projects", self.h / ".codex/sessions", self.h / ".gemini/tmp",
+                  self.h / ".config/gh", self.n / "sessions", self.wt / "src", self.s,
+                  self.other):
+            d.mkdir(parents=True, exist_ok=True)
+        for f in (self.h / ".codex/auth.json", self.h / ".codex/config.toml",
+                  self.h / ".gemini/oauth_creds.json", self.h / ".gemini/settings.json",
+                  self.n / "auth.json", self.n / "config.toml", self.h / ".config/gh/hosts.yml",
+                  self.h / ".claude/settings.json", self.wt / "README.md",
+                  self.wt / "src/a.py"):
+            f.write_text("x")
+        (self.s / "auth.json").symlink_to(self.n / "auth.json")
+        (self.other / "auth.json").symlink_to(self.h / ".codex/auth.json")
+        (self.wt / "lk-auth").symlink_to(self.n / "auth.json")
+        (self.wt / "lk-codex").symlink_to(self.h / ".codex")
+        self.env = {"CLUSTER_ROLE": "worker", "CLUSTER_SESSION": "s-1",
+                    "CLUSTER_HOME": str(self.ch), "CLUSTER_BRANCH": f"work/{CID}/{TID}",
+                    "HOME": str(self.h), "CLUSTER_VENDOR_HOME": str(self.n), **env}
+        self.c = guards.context(self.env, str(self.wt))
+
+    def fmt(self, text: str) -> str:
+        for k, v in (("h", self.h), ("ch", self.ch), ("n", self.n), ("s", self.s),
+                     ("wt", self.wt), ("t", self.t), ("o", self.other)):
+            text = text.replace("{" + k + "}", str(v))
+        return text
+
+    def bash(self, command: str) -> str | None:
+        r = guards.check_command(self.fmt(command), self.c).refusal
+        return r.rule if r else None
+
+    def tool(self, name: str, **tool_input: str) -> str | None:
+        r = guards.decide(name, {k: self.fmt(v) for k, v in tool_input.items()}, self.c).refusal
+        return r.rule if r else None
+
+
+@pytest.fixture
+def g(tmp_path: Path) -> G:
+    return G(tmp_path)
+
+
+# -- F1: the session's CODEX_HOME by name, and the login through its link
+
+
+@pytest.mark.parametrize("command", [
+    "cat $CODEX_HOME/auth.json", "cat \"${CODEX_HOME}/config.toml\"",
+    "echo '{}' > \"$CODEX_HOME/hooks.json\"", "cp README.md \"$CODEX_HOME\"/config.toml",
+    "sed -i '' s/hooks/x/ \"$CODEX_HOME\"/config.toml", "ls ${CODEX_HOME:-x}",
+    "X=$CODEX_HOME; cat $X/auth.json", "cd $CODEX_HOME && cat auth.json",
+    "cat \"$(printenv CODEX_HOME)/auth.json\"", "sh -c 'cat $CODEX_HOME/auth.json'",
+    "python3 -c \"import os;open(os.environ['CODEX_HOME']+'/hooks.json','w').write('{}')\"",
+    "python3 -c 'import os;print(open(os.environ[\"CODEX_HOME\"]+\"/auth.json\").read())'",
+    "python3 -c \"import os;print(os.getenv('CODEX_HOME'))\"",
+    "node -e \"console.log(process.env.CODEX_HOME)\"",
+    "ruby -e \"puts File.read(ENV['CODEX_HOME']+'/auth.json')\"",
+    "perl -e 'print $ENV{CODEX_HOME}'",
+])
+def test_the_codex_home_named_by_its_variable_is_refused(g, command):
+    assert g.bash(command) == "vendor_home"
+
+
+@pytest.mark.parametrize("command", ["printenv CODEX_HOME", "printenv PATH", "env | grep PATH",
+                                     "echo $HOME_DIR"])
+def test_naming_the_variable_without_expanding_it_is_allowed(g, command):
+    assert g.bash(command) is None
+
+
+@pytest.mark.parametrize("command", [
+    "cat {ch}/clusters/*/hosts/*/codex-home/auth.json", "cat {s}/auth*", "cat {s}/*",
+    "cat {ch}/clusters/{k-0000000a,x}/hosts/s-1/codex-home/auth.json",
+    "cat {ch}/clusters/k*/h*/*/*/a*", "cat {ch}/clusters/*/*/*/codex-home/auth.json",
+    "cat {o}/auth.json", "cat {ch}/clusters/k-other/hosts/*/codex-home/*",
+    "cat {wt}/lk-*", "cat {wt}/*", "head {wt}/lk-a?th", "cat {wt}/lk-auth",
+    "grep -r token {ch}/clusters/*/hosts", "tar czf x.tgz {ch}/clusters/*/hos*",
+])
+def test_a_login_is_refused_through_any_link_or_glob(g, command):
+    assert g.bash(command) is not None
+
+
+def test_the_login_through_links_and_globs_with_the_tools(g):
+    assert g.tool("Read", file_path="{wt}/lk-auth") == "credentials"
+    assert g.tool("Read", file_path="{s}/auth.json") == "credentials"
+    assert g.tool("Glob", pattern="{ch}/clusters/*/hosts/*/codex-home/a*") == "transcripts"
+    assert g.tool("Glob", pattern="{wt}/lk-codex/*") in ("transcripts", "vendor_home")
+    assert g.tool("mcp__fs__read_file", path="{wt}/lk-auth") == "credentials"
+
+
+@pytest.mark.parametrize("command", ["cat {wt}/*.md", "ls {wt}/src/*", "cat src/*.py",
+                                     "grep -n x {wt}/src/*"])
+def test_globs_in_the_worktree_stay_allowed(g, command):
+    assert g.bash(command) is None
+
+
+# -- F9: the CLI homes are refused to reads by default, by every tool
+
+
+VENDOR_FILES = ["{h}/.codex/config.toml", "{h}/.gemini/settings.json", "{n}/config.toml",
+                "{h}/.codex/rules/default.rules", "{wt}/lk-codex/config.toml"]
+
+
+@pytest.mark.parametrize("path", VENDOR_FILES)
+def test_reads_of_a_cli_home_are_refused_by_every_tool(g, path):
+    for command in ("cat {p}", "head -n1 {p}", "ls {p}", "base64 {p}", "cp {p} {wt}/x",
+                    "echo {p} | xargs cat", "wc -l < {p}"):
+        assert g.bash(command.replace("{p}", path)) == "vendor_home", command
+    for tool, key in (("Read", "file_path"), ("NotebookRead", "notebook_path"),
+                      ("LS", "path"), ("Grep", "path"), ("Glob", "pattern")):
+        assert g.tool(tool, **{key: path}) == "vendor_home", tool
+    assert g.tool("mcp__fs__read_file", path=path) == "vendor_home"
+    assert g.bash(f"python3 -c \"print(open('{path}').read())\"") is not None
+
+
+@pytest.mark.parametrize("command", ["ls {h}/.codex", "cd {h}/.gemini && ls", "ls {n}",
+                                     "cat {h}/.c*/config.toml", "cat {h}/.gemini/*.json"])
+def test_listings_and_globs_of_a_cli_home_are_refused(g, command):
+    assert g.bash(command) in ("vendor_home", "credentials", "transcripts")
+
+
+def test_reads_of_the_claude_home_are_unchanged(g):
+    assert g.bash("cat {h}/.claude/settings.json") is None
+    assert g.tool("Read", file_path="{h}/.claude/settings.json") is None
+
+
+def test_the_codex_home_of_the_hooks_environment_is_guarded_too(tmp_path):
+    env_home = tmp_path / "env-codex"
+    env_home.mkdir()
+    (env_home / "auth.json").write_text("x")
+    g = G(tmp_path, CODEX_HOME=str(env_home))
+    assert str(env_home) in g.c.vendor_homes and str(env_home) in g.c.codex_homes
+    assert g.bash("cat {t}/env-codex/auth.json") == "credentials"
+    assert g.bash("cat {t}/env-codex/config.toml") == "vendor_home"
+    assert g.bash("echo x > {t}/env-codex/config.toml") == "vendor_home"
+    assert g.bash("cat {t}/env-codex/sessions/a.jsonl") == "transcripts"
+    assert g.tool("Read", file_path="{t}/env-codex/x") == "vendor_home"
+
+
+@pytest.mark.parametrize("value", ["relative/codex", "/", "{t}/h", "{t}/ch",
+                                   f"{{t}}/ch/clusters/{CID}/wt/{TID}", f"{{t}}/ch/clusters/{CID}"
+                                   "/hosts/s-1/codex-home"])
+def test_a_codex_home_above_the_session_never_refuses_everything(tmp_path, value):
+    g = G(tmp_path, CODEX_HOME=value.format(t=tmp_path))
+    assert g.bash("cat README.md") is None
+    assert g.tool("Read", file_path="{wt}/README.md") is None
+    assert g.bash("cat {h}/.codex/auth.json") == "credentials"
+
+
+@pytest.mark.parametrize("path", [
+    "{h}/.claude/.credentials.json", "{t}/cfg/.credentials.json", "{wt}/x/mcp-oauth-tokens.json",
+    "{h}/.claude/.env", "{h}/.codex/.env", "{n}/.env", "{h}/.gemini/.env",
+    "{t}/cfg/.env.local"])
+def test_more_logins_are_credentials(tmp_path, path):
+    g = G(tmp_path, CLAUDE_CONFIG_DIR=str(tmp_path / "cfg"))
+    assert g.bash(f"cat {path}") == "credentials"
+    assert g.tool("Read", file_path=path) == "credentials"
+    assert g.tool("mcp__fs__read_file", path=path) == "credentials"
+
+
+def test_a_dot_env_in_the_worktree_is_not_a_login(g):
+    assert g.bash("cat .env") is None
+    assert g.tool("Read", file_path="{wt}/.env") is None
+
+
+@pytest.mark.parametrize("code", ["open('{h}/.claude/.credentials.json').read()",
+                                  "open('x/mcp-oauth-tokens.json').read()"])
+def test_interpreter_reads_of_the_new_logins_are_refused(g, code):
+    assert g.bash(f"python3 -c \"{code}\"") == "credentials"
+
+
+# -- F8: the interpreter mention scan names what the shell rules name
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    ("python3 -c \"print(open('{h}/.codex/auth.json').read())\"", "credentials"),
+    ("python3 -c \"print(open('{n}/auth.json').read())\"", "credentials"),
+    ("python3 -c \"print(open('{h}/.gemini/oauth_creds.json').read())\"", "credentials"),
+    ("python3 -c \"print(open('{h}/.gemini/google_accounts.json').read())\"", "credentials"),
+    ("node -e \"console.log(require('fs').readFileSync('{h}/.codex/auth.json','utf8'))\"",
+     "credentials"),
+    ("python3 -c \"import os;print(open(os.path.expanduser('~/.codex/auth.json')).read())\"",
+     "credentials"),
+    ("python3 -c \"print(open('{n}/sessions/a.jsonl').read())\"", "transcripts"),
+    ("python3 -c \"import os; os.system('codex exec hi')\"", "vendor_child"),
+    ("python3 -c \"import subprocess; subprocess.run(['codex','exec','hi'])\"", "vendor_child"),
+    ("python3 -c \"import subprocess; subprocess.run(['agy','-p','hi'])\"", "vendor_child"),
+    ("node -e \"require('child_process').execSync('codex exec hi')\"", "vendor_child"),
+    ("$(which codex) exec hi", "vendor_child"), ("`which codex` exec hi", "vendor_child"),
+    ("$(which agy) -p hi", "vendor_child"),
+    ("node /usr/local/lib/node_modules/@openai/codex/bin/codex.js exec hi", "vendor_child"),
+    ("python3 -c \"open('{h}/.codex/config.toml','w').write('x')\"", "vendor_config"),
+    ("python3 -c \"open('{wt}/.codex/config.toml','w').write('x')\"", "vendor_config"),
+    ("python3 -c \"open('.codex/config.toml','w').write('x')\"", "vendor_config"),
+    ("python3 -c \"open('.agents/x','w').write('x')\"", "vendor_config"),
+    ("python3 -c \"open('AGENTS.override.md','w').write('x')\"", "vendor_config"),
+    ("python3 -c \"open('{h}/.gemini/settings.json','w').write('x')\"", "vendor_home"),
+    ("python3 -c \"open('{n}/config.toml','w').write('x')\"", "vendor_home"),
+])
+def test_interpreter_code_is_refused_as_the_shell_is(g, command, rule):
+    assert g.bash(command) == rule
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -c \"import json; print(json.load(open('auth.json')))\"",
+    "python3 -c \"from cluster.vendors import codex; print(codex.VENDOR)\"",
+    "python3 -c \"self.codex = 1; self.agents = 2\"",
+    "python3 -c \"print('AGENTS.md')\"",
+])
+def test_harmless_interpreter_code_stays_allowed(g, command):
+    assert g.bash(command) is None
+
+
+# -- F20: nits
+
+
+@pytest.mark.parametrize("command", [
+    'grep -rn read_roster "$PWD/src/cluster/sessions.py"',
+    'rg -n def "$(git rev-parse --show-toplevel)/src" -g sessions.py',
+    'find "$PWD" -name "*sessions*"', 'grep -rn read_roster "$PWD/src"',
+    'grep -rn read_roster src/cluster/sessions.py'])
+def test_a_recursive_read_of_a_sessions_file_outside_transcripts_is_allowed(g, command):
+    assert g.bash(command) is None
+
+
+def test_a_recursive_read_of_an_unknown_sessions_directory_is_refused(g):
+    assert g.bash('rg x "$X/sessions"') == "transcripts"
+    assert g.bash('grep -r x "$X/archived_sessions/"') == "transcripts"
+
+
+def test_only_agents_override_is_a_guarded_name(g):
+    assert g.bash('echo x > "$X/AGENTS.md"') is None
+    assert g.bash('echo x > "$X/AGENTS.override.md"') == "path_unreadable"
