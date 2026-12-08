@@ -379,8 +379,10 @@ them, apart from every session count, with one budget per tick for every order t
 `subagent_tick_bytes` (default 8 MiB, the cursor checks included) and `subagent_tick_s`
 (default 0.25 s), supervisor `Config`. What is left resumes at the next ticks. Orders take
 turns: live orders first, then ended orders with work left, each least recently served
-first; a file stopped before a whole line fit is served first at a later tick, with the whole
-budget. A session is read again whenever it was counted since (its `mark`: last turn end,
+first, and while an ended order waits a quarter of every tick's bytes and time is kept for
+ended orders (they always drain); a file stopped before a whole line fit is served first at a
+later tick, with the whole budget. A session's subagent directory is listed again only when
+it changed (its inode or mtime), each entry listed charged 256 bytes of the budget. A session is read again whenever it was counted since (its `mark`: last turn end,
 state, transcript offset and path) and for as long as one of its files has bytes left
 (`pending`), whatever its turns do: an ended session is read to its end. Each file is read
 incrementally from a cursor (offset, inode, a digest of the bytes before it; a file replaced,
@@ -398,6 +400,9 @@ tick, and nothing is silent:
 - a file past `subagent_file_cap` bytes (default 256 MiB) is read no further (`capped`, its
   bytes left reported);
 - an unopenable file is `missing`;
+- a file gone before it was read to its end (begun, and its size at the last sight past what
+  was read) is `lost`, its files and bytes known outstanding reported (`lost_files`,
+  `lost_bytes`); one gone after it was read to its end lost nothing;
 - any other error is kept on the order's state (`error`, cleared by the next read that goes
   through) and the stage goes on with the other orders.
 
@@ -409,8 +414,9 @@ Meta (additive) holds:
 - `subagents/<order_id>/seen/<v>`: the ids that write `v` counted, base64 of 8-byte digests. The
   counter keeps them in memory and loads only the versions it has not seen.
 
-Once the order is `merged` or `cancelled` and nothing is left to read, its id rows are deleted
-and the state keeps its totals and cursors (`done: true`); a done order is not read again. An
+Once the order has ended (`merged`, `cancelled` or `failed`, which no order leaves) and nothing
+is left to read, its id rows are deleted (a key range on the meta primary key) and the state
+keeps its totals and cursors (`done: true`); a done order is not read, nor looked at, again. An
 order that ended before this existed is never read (no backfill). The existing usage fields keep
 their meaning (each session's own transcript). `totals` adds:
 
@@ -422,7 +428,7 @@ their meaning (each session's own transcript). `totals` adds:
 
 `report`'s sessions add `subagents`: `{usage, by_model, estimated_usd, files, missing,
 skipped_lines, uncounted, capped_files, capped_bytes, pending, pending_files, pending_bytes,
-error}`, or null when never read.
+lost_files, lost_bytes, error}`, or null when never read.
 
 **Order cost** (additive; `src/cluster/ordercost.py`; `report --order`'s `cost` and one object
 per order of `report --orders`). One auditable list-price figure per order, built only by the
@@ -449,7 +455,7 @@ as gaps, never as backfilled numbers. Fields:
 | `tokens_by_class` | `{input, cache_read, cache_write, cache_write_5m, cache_write_1h, output, api_calls}` over every contributor (calls may be fractional: the client lead's) |
 | `models` | per model: its counts and `estimated_usd` |
 | `estimated` | true when any part is an estimate or split share (the client lead's turn attribution); the cluster sessions' own and subagent transcripts are measured |
-| `coverage` | `contributors` (each session `{kind: session}`, each counted session's `{kind: subagents}` (with `files, missing, skipped_lines, uncounted, capped_files, capped_bytes, pending_files, pending_bytes, error`), and `{kind: client_lead}`, each with `status`: `measured`, `partial` or `missing`, and its `gaps`), `sessions`, `sessions_with_usage`, `sessions_ratio`, `calls_read`, `calls_priced`, `calls_priced_ratio` |
+| `coverage` | `contributors` (each session `{kind: session}`, each counted session's `{kind: subagents}` (with `files, missing, skipped_lines, uncounted, capped_files, capped_bytes, pending_files, pending_bytes, lost_files, lost_bytes, error`), and `{kind: client_lead}`, each with `status`: `measured`, `partial` or `missing`, and its `gaps`), `sessions`, `sessions_with_usage`, `sessions_ratio`, `calls_read`, `calls_priced`, `calls_priced_ratio` |
 | `known_gaps` | sorted reasons, below |
 | `lead_spend` | the cluster lead's spend `waiting` (paused, held in place, waiting on other orders, at `ready_for_main`) versus `working` (`{api_calls, input, cache_read, cache_write, output, usd, usd_complete}` each), `unplaced` (`{api_calls, usd}`: lead calls with no time to place them, e.g. counted before `counted` existed), `estimated: true`, `method`. Each counted chunk of a lead transcript (a `session` event's `counted`) is spread evenly over `calls_first_at`..`calls_last_at` (else placed at the event's time), each lead subagent file over its first..last call; the share inside waiting time is `waiting`. A chunk's dollars: at its model's prices when the session ran one model, else its share by calls of the session's dollars |
 | `prices_as_of` | the price table's date |
@@ -458,7 +464,8 @@ as gaps, never as backfilled numbers. Fields:
 (counted before per-model counts: tokens kept, not priced), `model_unpriced`, `cache_write_unsplit`
 (cache writes without their 5m/1h split: not priced), `subagents_not_counted` (a session whose
 subagents were never read: its order ended before subagent counting existed), `subagents_pending`
-(bytes not read yet, read at the next ticks), `subagents_capped` (a file past `subagent_file_cap`: its rest
+(bytes not read yet, read at the next ticks), `subagents_lost` (a file gone before it was read to its end: its rest is lost),
+`subagents_capped` (a file past `subagent_file_cap`: its rest
 is never read), `subagents_unreadable` (a subagent file never read, or a read error),
 `subagents_uncounted` (past the per-order id bound), `skipped_lines` (a subagent file's or the project
 lead's), `client_not_measured` (no client state), `lead_not_sighted` (the client measured the lead

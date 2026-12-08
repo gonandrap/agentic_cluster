@@ -353,9 +353,11 @@ def test_a_restart_with_many_sessions_spreads_over_ticks_within_the_budget(conn,
             break
     assert len(ticks) > 4 and all(r["bytes"] <= budget for r in ticks)
     assert not ticks[-1]["left"]
-    # live orders first, in turn; the merged one once none of them is ahead of it
+    # live orders first, in turn; the merged one from the reserve of every tick, never starved
     firsts = list(dict.fromkeys(oid for s in served for oid in s))
-    assert firsts == ["o-0", "o-1", "o-2", "o-3"] and "o-3" not in served[0]
+    assert firsts[0] == "o-0" and set(firsts) == {"o-0", "o-1", "o-2", "o-3"}
+    assert served[0] == ["o-0", "o-3"]
+    assert [s for s in served[1:3]] == [["o-1", "o-3"], ["o-2", "o-3"]]
     for o in range(4):
         for k in range(5):
             assert _calls(_sub(conn, f"s-{o}-{k}", f"o-{o}")) == 6
@@ -403,6 +405,119 @@ def test_two_counters_never_both_count_a_call(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(subagents, "_chunk", real)
     _drain(conn, a)
     assert _calls(_sub(conn, "s-w")) == 3
+
+
+def _begun(conn, oid: str = "o-1") -> None:
+    """The order's subagents were being counted before it ended"""
+    with db.write(conn):
+        conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)",
+                     (f"subagents/{oid}", json.dumps({"v": 0})))
+
+
+def test_a_file_deleted_partway_through_reading_is_a_lost_gap(conn, tmp_path, cli):
+    f.order(conn, "o-1", state="running")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
+    f.subagent(t, "big", "".join(f.call(f"b{i}", 3 + i) for i in range(20)))
+    f.subagent(t, "done", f.call("d1", 3))
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    sessions.record_usage(conn, "s-w")
+    counter = subagents.Counter()
+    counter.tick(conn, time.time(), tick_bytes=1500)
+    assert 0 < _calls(_sub(conn, "s-w")) < 21
+    d = t.with_suffix("") / "subagents"
+    for p in d.iterdir():
+        p.unlink()
+    d.rmdir()
+    _drain(conn, counter)
+    view = _sub(conn, "s-w")
+    assert view is not None and view["lost_files"] == 1 and view["lost_bytes"] > 0
+    assert view["pending"] is False  # nothing left to read: the rest is gone, and named
+    c = _report(cli)["cost"]
+    assert "subagents_lost" in c["known_gaps"] and c["usd_complete"] is False
+    [contrib] = [x for x in c["coverage"]["contributors"] if x["kind"] == "subagents"]
+    assert contrib["status"] == "partial" and contrib["lost_files"] == 1
+
+
+def test_a_file_gone_after_it_was_read_to_its_end_lost_nothing(conn, tmp_path, cli):
+    f.order(conn, "o-1", state="running")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
+    sub = f.subagent(t, "a", f.call("s1", 3) + f.call("s2", 4))
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    sessions.record_usage(conn, "s-w")
+    _drain(conn)
+    sub.unlink()
+    _turn(conn, "s-w")
+    _drain(conn)
+    view = _sub(conn, "s-w")
+    assert view is not None and view["lost_files"] == 0 and _calls(view) == 2
+    assert not {"subagents_lost", "subagents_unreadable"} & set(_report(cli)["cost"]["known_gaps"])
+
+
+def test_a_failed_order_is_pruned_and_never_looked_at_again(conn, tmp_path):
+    f.order(conn, "o-1", state="failed")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1))
+    f.subagent(t, "a", f.call("s1", 3))
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    _begun(conn)
+    _drain(conn)
+    assert subagents.load(conn, "o-1")["done"] is True
+    assert _calls(_sub(conn, "s-w")) == 1
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        r = subagents.Counter().tick(conn, time.time())
+    finally:
+        conn.set_trace_callback(None)
+    assert r["orders"] == 0
+    assert not [s for s in statements if "FROM sessions" in s]
+
+
+def test_the_id_rows_are_found_by_a_key_range_never_a_scan(conn):
+    for sql, args in ((subagents.SEEN_SQL, ("a", "b")), (subagents.PRUNE_SQL, ("a", "b"))):
+        plan = " ".join(str(r[-1]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", args))
+        assert "SEARCH meta" in plan and "key>" in plan and "SCAN" not in plan, plan
+    assert subagents._seen_range("o-1") == ("subagents/o-1/seen/", "subagents/o-1/seen0")
+
+
+def test_a_directory_is_listed_again_only_when_it_changed(conn, tmp_path, monkeypatch):
+    f.order(conn, "o-1", state="running")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1))
+    f.subagent(t, "a", f.call("s1", 3))
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    listed: list[str] = []
+    real = os.scandir
+
+    def counting(path):
+        listed.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(subagents.os, "scandir", counting)
+    counter = subagents.Counter()
+    _drain(conn, counter)
+    _turn(conn, "s-w")
+    _drain(conn, counter)
+    assert len(listed) == 1  # unchanged: the cached listing
+    os.utime(t.with_suffix("") / "subagents", ns=(1, 1))  # a change (as a new file makes)
+    f.subagent(t, "b", f.call("s2", 4))
+    _turn(conn, "s-w")
+    _drain(conn, counter)
+    assert len(listed) == 2 and _calls(_sub(conn, "s-w")) == 2
+
+
+def test_ended_orders_get_a_share_of_every_tick_behind_live_ones(conn, tmp_path):
+    f.order(conn, "o-live", state="running")
+    live = f.transcript(tmp_path, "live", f.prompt("go", 1))
+    f.subagent(live, "a", "".join(f.call(f"l{i}", 3 + i) for i in range(200)))
+    f.session(conn, "s-l", "worker", 1, live, order_id="o-live", task="t-1")
+    f.order(conn, "o-end", state="merged", pushed=5.0)
+    _begun(conn, "o-end")
+    ended = f.transcript(tmp_path, "end", f.prompt("go", 1))
+    f.subagent(ended, "a", f.call("e1", 3) + f.call("e2", 4))
+    f.session(conn, "s-e", "worker", 1, ended, order_id="o-end", task="t-2")
+    r = subagents.Counter().tick(conn, time.time(), tick_bytes=4000)
+    assert r["bytes"] <= 4000
+    assert _calls(_sub(conn, "s-e", "o-end")) >= 1  # served in the first tick, from the reserve
+    assert 0 < _calls(_sub(conn, "s-l", "o-live")) < 200
 
 
 # -- 2. pricing gaps --------------------------------------------------------------------------

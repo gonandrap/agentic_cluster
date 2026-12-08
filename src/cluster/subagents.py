@@ -10,8 +10,11 @@ per tick:
 - **bounded per tick**: at most `tick_bytes` bytes read and `tick_s` seconds spent per tick for
   every order together (the supervisor's `Config`); what is left is resumed at the next ticks
   from each file's cursor. Orders take turns: live orders first, then ended orders with work
-  left, each group least recently served first; a file stopped in the middle of a line is served
-  first at a later tick, with the whole budget, so every line ends up read or skipped;
+  left, each group least recently served first, with `RESERVE` of every tick's bytes and time
+  kept for ended orders while any waits (so they always drain); a file stopped before a whole
+  line fit is served first at a later tick, with the whole budget, so every line ends up read
+  or skipped. A session's directory is listed again only when it changed (its mtime), each
+  entry listed charged `ENTRY_COST` bytes;
 - **scheduled until done**: a session is read again whenever it was counted since (its turn
   end, its state, its transcript offset or path changed: its `mark`) and for as long as one of
   its files has bytes left (`pending`), whatever its turns do; an ended session is read until
@@ -30,19 +33,22 @@ per tick:
   done again;
 - **never silent**: a line longer than `tick_bytes` is skipped (`skipped_lines`), a file past
   `file_cap` bytes is read no further (`capped`, its bytes left reported), a file that cannot
-  be opened is `missing`, any other error is kept (`error`); each is a gap of the order's cost,
-  and a session with bytes still to read is `pending`. None fails the tick.
+  be opened is `missing`, a file that disappeared before it was read to its end is `lost`
+  (its bytes known outstanding reported; one gone after it was read to its end lost nothing),
+  any other error is kept (`error`); each is a gap of the order's cost, and a session with
+  bytes still to read is `pending`. None fails the tick.
 
 What is kept (meta, additive):
 - `subagents/<order_id>`: `{v, since, done, error, sessions: {session_id: {mark, pending,
-  error}}, files: {path: {session, agent, offset, size, ino, tail, skipping, need, capped,
-  missing, resets, skipped_lines, uncounted, by_model, first_at, last_at}}}`. `first_at` /
+  error}}, files: {path: {session, agent, offset, end, size, ino, tail, skipping, need,
+  capped, missing, resets, skipped_lines, uncounted, by_model, first_at, last_at}}}`. `first_at` /
   `last_at` (the file's first and last call times) place a subagent's cost in the order's
   timeline (`ordercost`).
 - `subagents/<order_id>/seen/<v>`: the ids counted by the write that made version `v`, base64 of
   8-byte digests; the counter keeps them in memory and loads only versions it has not seen.
-- Once the order is merged or cancelled and nothing is left to read, the ids are deleted and the
-  state keeps its totals and cursors (`done`): a done order is not read again.
+- Once the order has ended (`merged`, `cancelled`, `failed`: none leaves those) and nothing is
+  left to read, the ids are deleted and the state keeps its totals and cursors (`done`): a done
+  order is not read, nor looked at, again.
 """
 
 import base64
@@ -65,10 +71,13 @@ TICK_S = 0.25
 FILE_CAP = 256 * 1024 * 1024
 #: Counted ids remembered per order; past it a new call is not counted (`uncounted`)
 MAX_SEEN = 100_000
-#: Orders whose subagent ids are pruned once nothing is left to read
-FINAL = ("merged", "cancelled")
-#: Orders not read unless already begun (no backfill of orders ended before this existed)
+#: Ended orders (no order leaves these states): not read unless already begun (no backfill of
+#: orders ended before this existed); their ids are pruned once nothing is left to read
 ENDED = ("merged", "cancelled", "failed")
+#: The share of every tick's bytes and time kept for ended orders while one waits
+RESERVE = 0.25
+#: Bytes a listed directory entry costs against the tick's budget
+ENTRY_COST = 256
 _DIGEST = 8
 
 
@@ -78,6 +87,18 @@ def key(order_id: str) -> str:
 
 def _seen_prefix(order_id: str) -> str:
     return key(order_id) + "/seen/"
+
+
+def _seen_range(order_id: str) -> tuple[str, str]:
+    """[lo, hi) of the order's id rows: a key range the meta primary key serves"""
+    prefix = _seen_prefix(order_id)
+    return prefix, prefix[:-1] + chr(ord("/") + 1)
+
+
+#: The id rows past one version up to another (a range on the primary key)
+SEEN_SQL = "SELECT value FROM meta WHERE key > ? AND key <= ?"
+#: Every id row of an order (a range on the primary key)
+PRUNE_SQL = "DELETE FROM meta WHERE key >= ? AND key < ?"
 
 
 def directory(transcript_path: str) -> Path:
@@ -126,6 +147,7 @@ def session_view(state: dict[str, Any], row: sqlite3.Row) -> dict[str, Any] | No
         transcript.add_by_model(models, c.get("by_model") or {})
     capped = [c for c in files if c.get("capped")]
     left = [c for c in files if _left(c)]
+    lost = [c for c in files if _lost(c)]
     pending = bool(entry.get("pending") or left) or (
         not state.get("done") and entry.get("mark") != mark(row))
     return {"by_model": models, "files": len(files),
@@ -138,6 +160,8 @@ def session_view(state: dict[str, Any], row: sqlite3.Row) -> dict[str, Any] | No
                                 for c in capped),
             "pending": pending, "pending_files": len(left),
             "pending_bytes": sum(int(c.get("size") or 0) - _end(c) for c in left),
+            "lost_files": len(lost),
+            "lost_bytes": sum(max(0, int(c.get("size") or 0) - _end(c)) for c in lost),
             "error": entry.get("error") or state.get("error")}
 
 
@@ -150,6 +174,13 @@ def _left(cur: dict[str, Any]) -> bool:
     """A file with bytes still to read (not past the cap, not missing)"""
     return (not cur.get("capped") and not cur.get("missing")
             and int(cur.get("size") or 0) > _end(cur))
+
+
+def _lost(cur: dict[str, Any]) -> bool:
+    """A file gone before it was read to its end: begun (a file never read is `missing`) and
+    its size at the last sight past what was read, or its end never reached"""
+    return (bool(cur.get("missing")) and int(cur.get("offset") or 0) > 0
+            and (int(cur.get("size") or 0) > _end(cur) or bool(cur.get("skipping"))))
 
 
 def counting(state: dict[str, Any]) -> bool:
@@ -165,9 +196,16 @@ class _Budget:
     bytes_left: int
     deadline: float
     full: int
+    #: Bytes and time kept back (for ended orders) while a live order reads
+    floor: int = 0
+    floor_s: float = 0.0
+
+    def avail(self) -> int:
+        return self.bytes_left - self.floor
 
     def spent(self) -> bool:
-        return self.bytes_left <= 2 * _tail_len() or time.monotonic() >= self.deadline
+        return (self.avail() <= 2 * _tail_len()
+                or time.monotonic() >= self.deadline - self.floor_s)
 
 
 def _tail_len() -> int:
@@ -201,7 +239,7 @@ def _chunk(path: Path, cur: dict[str, Any], budget: _Budget, cap: int
                 cur.update(capped=True, offset=offset)
                 budget.bytes_left -= used
                 return []
-            n = max(0, min(budget.bytes_left - used - tail, size - offset, cap - offset))
+            n = max(0, min(budget.avail() - used - tail, size - offset, cap - offset))
             f.seek(offset)
             data = f.read(n)
             used += len(data)
@@ -253,6 +291,8 @@ class Counter:
     seen: dict[str, tuple[int, set[int]]] = field(default_factory=dict)
     #: order id -> the tick it was last served at
     served: dict[str, int] = field(default_factory=dict)
+    #: subagent directory -> ((inode, mtime), its `*.jsonl` files): listed again on a change
+    listings: dict[str, tuple[tuple[int, int], set[str]]] = field(default_factory=dict)
     ticks: int = 0
 
     def tick(self, conn: sqlite3.Connection, now: float, *, tick_bytes: int = TICK_BYTES,
@@ -264,7 +304,12 @@ class Counter:
         out = {"bytes": 0, "orders": 0, "sessions": 0, "calls": 0, "left": 0, "lost": 0,
                "pruned": 0, "errors": 0}
         work = self._candidates(conn)
+        ended_waiting = any(ostate in ENDED for _, ostate, *_ in work)
         for oid, ostate, raw, rows, todo in work:
+            # while an ended order waits, a live one reads no further than the reserve
+            hold = ended_waiting and ostate not in ENDED
+            budget.floor = int(tick_bytes * RESERVE) if hold else 0
+            budget.floor_s = tick_s * RESERVE if hold else 0.0
             if budget.spent():
                 out["left"] += 1
                 continue
@@ -288,6 +333,7 @@ class Counter:
             out["calls"] += r["calls"]
             out["pruned"] += r["pruned"]
             out["left"] += r["left"]
+        budget.floor, budget.floor_s = 0, 0.0
         return out
 
     def _candidates(self, conn: sqlite3.Connection
@@ -306,13 +352,38 @@ class Counter:
             rows = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at,"
                                 " session_id", (o["order_id"],)).fetchall()
             todo = [r for r in rows if _needs(state, r)]
-            if not todo and not (o["state"] in FINAL and state and not state.get("done")):
+            if not todo and not (o["state"] in ENDED and state and not state.get("done")):
                 continue
             need = any(c.get("need") for c in (state.get("files") or {}).values())
             out.append((not need, o["state"] in ENDED, self.served.get(o["order_id"], 0),
                         o["created_at"], o["order_id"], o["state"], o["value"], rows, todo))
         out.sort(key=lambda t: t[:5])
         return [t[4:] for t in out]
+
+    def _listing(self, d: Path, budget: _Budget) -> set[str]:
+        """The `*.jsonl` files of a session's subagent directory, listed again only when the
+        directory changed (its mtime and inode); each entry listed costs `ENTRY_COST` bytes of
+        the tick's budget. A directory that does not exist (yet) lists nothing"""
+        try:
+            st = d.stat()
+        except FileNotFoundError:
+            self.listings.pop(str(d), None)
+            return set()
+        stamp = (st.st_ino, st.st_mtime_ns)
+        cached = self.listings.get(str(d))
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        names: set[str] = set()
+        n = 0
+        with os.scandir(d) as it:
+            for e in it:
+                n += 1
+                if e.name.endswith(".jsonl"):
+                    names.add(os.path.join(d, e.name))
+        # charged up to what the tick has left: a tick never reports more than its budget
+        budget.bytes_left -= min(n * ENTRY_COST, max(0, budget.bytes_left))
+        self.listings[str(d)] = (stamp, names)
+        return names
 
     def _ids(self, conn: sqlite3.Connection, oid: str, v: int) -> set[int]:
         """The order's counted ids at version `v`, loading only the versions not in memory"""
@@ -321,9 +392,7 @@ class Counter:
             have_v, ids = 0, set()
         prefix = _seen_prefix(oid)
         ids = set(ids)
-        for (value,) in conn.execute(
-                "SELECT value FROM meta WHERE substr(key, 1, ?) = ? AND key > ? AND key <= ?",
-                (len(prefix), prefix, f"{prefix}{have_v:08d}", f"{prefix}{v:08d}")):
+        for (value,) in conn.execute(SEEN_SQL, (f"{prefix}{have_v:08d}", f"{prefix}{v:08d}")):
             try:
                 raw = base64.b64decode(value or "")
             except ValueError:
@@ -357,18 +426,22 @@ class Counter:
             listed: set[str] = set()
             if row["transcript_path"]:
                 try:
-                    listed = {str(p) for p in directory(row["transcript_path"]).glob("*.jsonl")}
+                    listed = self._listing(directory(row["transcript_path"]), budget)
                 except OSError as exc:
                     entry["error"] = f"subagents directory: {exc.strerror}"[:200]
             for name in listed:
                 if name not in files:
                     files[name] = {"session": sid, "offset": 0,
                                    "agent": Path(name).stem.removeprefix("agent-")}
+            unread = False
             mine = sorted((n for n, c in files.items() if c.get("session") == sid),
                           key=lambda n: (not files[n].get("need"), n))
             for name in mine:
                 cur = files[name]
-                if cur.get("capped") or budget.spent():
+                if cur.get("capped"):
+                    continue
+                if budget.spent():
+                    unread = True  # not looked at this tick: its session stays pending
                     continue
                 lines = _chunk(Path(name), cur, budget, file_cap)
                 for line in lines or ():
@@ -393,13 +466,13 @@ class Counter:
                     if ts is not None:
                         cur["first_at"] = min(float(cur.get("first_at") or ts), ts)
                         cur["last_at"] = max(float(cur.get("last_at") or ts), ts)
-            left = any(_left(files[n]) for n in mine)
+            left = unread or any(_left(files[n]) for n in mine)
             entry["pending"] = left
             if not left:
                 entry["mark"] = mark(row)
             scanned += 1
         left_sessions = sum(1 for r in rows if _needs(state, r))
-        prune = ostate in FINAL and not left_sessions
+        prune = ostate in ENDED and not left_sessions
         if prune:
             state["done"] = True
             state["seen_pruned"] = len(seen)
@@ -423,9 +496,7 @@ class Counter:
                     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                                  (f"{_seen_prefix(oid)}{v + 1:08d}", _pack(new)))
                 if prune:
-                    prefix = _seen_prefix(oid)
-                    conn.execute("DELETE FROM meta WHERE substr(key, 1, ?) = ?",
-                                 (len(prefix), prefix))
+                    conn.execute(PRUNE_SQL, _seen_range(oid))
         except BaseException:
             self.seen.pop(oid, None)
             raise

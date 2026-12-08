@@ -48,6 +48,7 @@ GAPS = {
                              "before subagent counting existed)",
     "subagents_pending": "subagent files with bytes not read yet (read at the next ticks)",
     "subagents_capped": "a subagent file past the reader's size cap: its rest is never read",
+    "subagents_lost": "a subagent file gone before it was read to its end: its rest is lost",
     "subagents_unreadable": "a subagent file found but never read, or a read error",
     "subagents_uncounted": "subagent calls past the per-order id bound: not counted",
     "skipped_lines": "transcript lines longer than the reader's cap were skipped",
@@ -387,6 +388,8 @@ def _session_parts(s: sqlite3.Row, state: dict[str, Any], table: prices.Table
                 sgaps.append("subagents_pending")
             if sub["capped_files"]:
                 sgaps.append("subagents_capped")
+            if sub["lost_files"]:
+                sgaps.append("subagents_lost")
             if sub["missing"] or sub["error"]:
                 sgaps.append("subagents_unreadable")
             if sub["uncounted"]:
@@ -398,7 +401,8 @@ def _session_parts(s: sqlite3.Row, state: dict[str, Any], table: prices.Table
                  "status": sstatus,
                  **({} if sub is None else {k: sub[k] for k in (
                      "files", "missing", "skipped_lines", "uncounted", "capped_files",
-                     "capped_bytes", "pending_files", "pending_bytes", "error")}),
+                     "capped_bytes", "pending_files", "pending_bytes", "lost_files",
+                     "lost_bytes", "error")}),
                  "api_calls": None if sub is None else sub["usage"]["api_calls"],
                  "gaps": sgaps + _price_gaps(sub_priced)}
     return {"own": own, "own_by_model": bm, "own_priced": own_priced, "sub": sub,
