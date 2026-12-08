@@ -177,6 +177,21 @@ def running(directory: Path) -> bool:
         os.close(fd)
 
 
+#: `ps` runs in the C locale: `lstart` is then English, so it parses (`lstart_epoch`) and
+#: every recorded start time compares with a fresh one
+PS_ENV = {**{k: v for k, v in os.environ.items() if k in ("PATH",)}, "LC_ALL": "C"}
+
+
+def lstart_epoch(start: Any) -> float | None:
+    """A `ps -o lstart=` time (C locale, blanks squeezed) as epoch seconds; None if not one"""
+    if not isinstance(start, str):
+        return None
+    try:
+        return time.mktime(time.strptime(start, "%a %b %d %H:%M:%S %Y"))
+    except (ValueError, OverflowError):
+        return None
+
+
 def proc_start(pid: Any) -> str | None:
     """A process's start time as `ps -o lstart=` prints it (portable: no `/proc`); None when
     there is no such process"""
@@ -184,7 +199,7 @@ def proc_start(pid: Any) -> str | None:
         return None
     try:
         p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
-                           text=True, timeout=10)
+                           text=True, timeout=10, env=PS_ENV)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return " ".join(p.stdout.split()) or None if p.returncode == 0 else None
@@ -228,7 +243,7 @@ def proc_starts(pids: list[int]) -> dict[int, str]:
         return {}
     try:
         out = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))],
-                             capture_output=True, text=True, timeout=10).stdout
+                             capture_output=True, text=True, timeout=10, env=PS_ENV).stdout
     except (OSError, subprocess.TimeoutExpired):
         return {}
     found = {}
@@ -272,15 +287,50 @@ def tree_snapshot(pid: int) -> dict[int, str]:
     return last or {}
 
 
-def kill_tree(tree: dict[int, str], spared: tuple[int, ...] = ()) -> list[int]:
-    """SIGKILL each process of a snapshot that is still the same one (pid and start time);
-    never ours, our group's leader, or one in `spared`. The pids killed"""
-    me = {os.getpid(), os.getpgrp(), *spared}
+def protected() -> set[int]:
+    """Processes a recorded tree never names for a kill: this process, its group, and its
+    ancestors (the supervisor or the caller that runs it)"""
+    found = {os.getpid(), os.getpgrp()}
+    pid: int | None = os.getpid()
+    for _ in range(64):
+        pid = proc_parent(pid) if pid is not None else None
+        if pid is None or pid <= 1 or pid in found:
+            break
+        found.add(pid)
+    return found
+
+
+def kill_tree(tree: dict[int, str], *, cli_pid: int | None, cli_alive: bool,
+              turn_start: Any, spared: tuple[int, ...] = ()) -> list[int]:
+    """SIGKILL, pid by pid (never a group), each process of a recorded snapshot that passes
+    every check (F30): it is still the same process (pid and start time); it started no
+    earlier than the turn (`turn_start`, the CLI's recorded start); it is not this process,
+    its group, an ancestor, or one in `spared`; and either it is a live descendant of the
+    verified, live CLI (`cli_alive`), or the CLI is dead and it is a true orphan (its parent
+    is init, or a recorded process that is one). The pids killed"""
+    floor = lstart_epoch(turn_start)
+    if floor is None:
+        return []
+    me = protected() | set(spared)
     live = proc_starts([p for p in tree if p not in me])
-    killed = []
+    cands: set[int] = set()
     for pid, start in tree.items():
-        if pid in me or live.get(pid) != start:
-            continue
+        began = lstart_epoch(start)
+        if pid not in me and live.get(pid) == start and began is not None and began >= floor:
+            cands.add(pid)
+    if cli_alive:
+        allowed = cands & set(descendants(cli_pid)) if cli_pid is not None else set()
+    else:
+        parents = {p: proc_parent(p) for p in cands}
+
+        def orphan(p: int, seen: frozenset[int] = frozenset()) -> bool:
+            up = parents.get(p)
+            return up == 1 or (up in cands and up not in seen
+                               and orphan(up, seen | {p}))  # type: ignore[arg-type]
+
+        allowed = {p for p in cands if orphan(p)}
+    killed = []
+    for pid in sorted(allowed):
         try:
             os.kill(pid, signal.SIGKILL)
             killed.append(pid)
@@ -345,16 +395,18 @@ def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
     tree, outside the session's sandbox; still nothing in it is taken on trust).
 
     The recorded process tree (`child.tree`, the CLI's descendants with start times) is
-    killed process by process, each only while it is still the same process: once the CLI
-    is dead its orphans carry no marker, and only that record names them. The CLI itself is
+    killed process by process under `kill_tree`'s checks (F30): once the CLI is dead its
+    orphans carry no marker, and only that record names them; a CLI that runs on unverified
+    leaves the record untouched. The CLI itself is
     signalled only when every check passes, else nothing (logged): a pid > 1 that started
     when recorded; runs the vendor's `cli` (first two words); its whole command line carries
     every one of `markers`, the caller's own knowledge of this session
     (`Hosted.child_markers`: its host directory, its tree), so another session's CLI or the
     user's own is never named; its parent is init (an orphan) or this directory's verified
-    live host. Then its live descendants first, and its whole group only when the pid is in
-    the recorded group and that group is neither ours nor one in `spared` (the
-    supervisor's), else the pid alone. True when anything was killed. Only called with no
+    live host. Then its live descendants first, and its whole live group only when it leads
+    it and that group is neither ours nor one in `spared` (the supervisor's), else the pid
+    alone; a recorded group id is never signalled. True when anything was killed. Only
+    called with no
     host running for the directory"""
     say = note or (lambda _text: None)
     if not holding_lock and running(directory):
@@ -363,12 +415,15 @@ def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
     if not isinstance(child, dict):
         return False
     tree = _tree_of(child)
-    pid, pgid = _int(child.get("pid")), _int(child.get("pgid"))
-    cli_ok = _cli_verified(directory, cli, markers, pid, child.get("start"), say)
+    pid, start = _int(child.get("pid")), child.get("start")
+    cli_ok = _cli_verified(directory, cli, markers, pid, start, say)
     if cli_ok:
         assert pid is not None
         tree = {**tree, **tree_snapshot(pid)}
-    killed = kill_tree(tree, spared)
+    elif pid is None or same_process(pid, start):
+        # a record naming no CLI, or a CLI that runs on unverified: its tree is not touched
+        return False
+    killed = kill_tree(tree, cli_pid=pid, cli_alive=cli_ok, turn_start=start, spared=spared)
     if killed:
         say(f"killed what the recorded turn left running: {killed}")
     if not cli_ok:
@@ -378,13 +433,13 @@ def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
         group = os.getpgid(pid)
     except OSError:
         return bool(killed)
-    whole = pgid is not None and group == pgid and pgid not in (os.getpgrp(), *spared)
+    # the verified CLI leads its own session: its live group, never a recorded one
+    whole = group == pid and group not in (os.getpgrp(), *spared)
     if not whole:
-        say(f"recorded turn {pid}: its group is not the recorded one, or ours: the pid alone")
+        say(f"recorded turn {pid} does not lead its own group: the pid alone")
     try:
         if whole:
-            assert pgid is not None
-            os.killpg(pgid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
         else:
             os.kill(pid, signal.SIGKILL)
     except OSError:
@@ -455,6 +510,7 @@ class Host:
         self.st: dict[str, Any] = {}
         self.st_lock = threading.Lock()
         self.tree: dict[int, str] = {}  # the running turn's descendants (`tree_snapshot`)
+        self.child_start: str | None = None  # the running turn's CLI start (`proc_start`)
         self.interrupted = False
         self.lock_ino: int | None = None
         self.unreadable: set[str] = set()
@@ -630,12 +686,16 @@ class Host:
             pass
 
     def _kill_turn(self) -> None:
-        """SIGKILL every process of the turn's tree still the same (the last snapshot and
-        one taken now), the rest of the turn's group, then the CLI"""
+        """SIGKILL every process of the turn's tree that `kill_tree` allows (this host's
+        in-memory snapshot and one taken now, never the copy on disk), the CLI's own group,
+        then the CLI"""
         child = self.child
-        if child is not None and child.poll() is None:
+        alive = child is not None and child.poll() is None
+        if alive:
+            assert child is not None
             self.tree = {**self.tree, **tree_snapshot(child.pid)}
-        killed = kill_tree(self.tree)
+        killed = kill_tree(self.tree, cli_pid=child.pid if child else None, cli_alive=alive,
+                           turn_start=self.child_start)
         if killed:
             self.note(f"killed the turn's processes {killed}")
         if child is not None:
@@ -740,7 +800,8 @@ class Host:
                 pass
             else:
                 child = self.child
-                self.update(child={"pid": child.pid, "start": proc_start(child.pid),
+                self.child_start = proc_start(child.pid)
+                self.update(child={"pid": child.pid, "start": self.child_start,
                                    "pgid": os.getpgid(child.pid)})
                 self.last_output = time.monotonic()
                 done = threading.Event()

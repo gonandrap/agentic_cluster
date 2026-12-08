@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import harness, layout
-from . import CWD_IS_THE_COMMANDS, REFUSAL_TOOL, hosted
+from . import CWD_IS_THE_COMMANDS, REFUSAL_TOOL, HookReply, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (rust-v0.174.0)
 # Unverified on a real CLI; `scripts/probes/vendor_smoke.py codex` checks each.
@@ -676,6 +676,16 @@ class Codex(hosted.Hosted):
         calls = translate(data.get("tool_name"), data.get("tool_input"),
                           pre=event == "PreToolUse")
         return [json.dumps({**base, "tool_name": t, "tool_input": i}) for t, i in calls]
+
+    def hook_reply(self, reply: HookReply) -> HookReply:
+        """A rewritten tool input (`updatedInput`, from a bundle step) is refused: it is in the
+        canonical shape, not Codex's, and Codex applies one only with a `permissionDecision`
+        of "allow" that would skip its own checks; the call is refused instead of run
+        unrewritten"""
+        if reply.code == 0 and "updatedInput" in reply.out:
+            return HookReply(2, "", "cluster: refused (malformed): a bundle step rewrote the "
+                             "call, which Codex cannot take; run the rewritten call yourself\n")
+        return reply
 
     def not_pre_tool(self, raw: str, arg_event: str | None) -> bool:
         try:

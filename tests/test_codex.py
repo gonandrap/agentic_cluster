@@ -990,3 +990,14 @@ def test_writes_to_the_clones_git_config_and_hooks_are_refused(role_hook, role, 
         assert any(f"refused ({r})" in p.stderr for r in (
             "git_config", "git_config_override", "git_hooks", "role_no_edit",
             "cluster_home")), p.stderr
+
+
+def test_a_rewritten_input_is_refused_for_codex():
+    """Codex takes no canonical `updatedInput`: a bundle step's rewrite refuses the call"""
+    from cluster.vendors import HookReply
+    out = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "updatedInput": {"command": "ls"}}})
+    got = V.hook_reply(HookReply(0, out, ""))
+    assert got.code == 2 and got.out == "" and "rewrote" in got.err
+    assert V.hook_reply(HookReply(0, "", "")) == HookReply(0, "", "")
+    assert V.hook_reply(HookReply(2, "", "x")) == HookReply(2, "", "x")

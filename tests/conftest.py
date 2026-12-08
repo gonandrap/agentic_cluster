@@ -169,7 +169,10 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
         child = host.read_json(d / "state.json").get("child")  # the turn has its own group
         if isinstance(child, dict) and isinstance(child.get("pid"), int):
             tree = {int(p): t for p, t in child.get("tree") or []}
-            host.kill_tree({**tree, child["pid"]: str(child.get("start"))})
+            for pid, start in {**tree, child["pid"]: str(child.get("start"))}.items():
+                if host.same_process(pid, start):  # the test's own: no F30 checks
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, signal.SIGKILL)
 
 
 @pytest.fixture

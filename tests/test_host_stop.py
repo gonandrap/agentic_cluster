@@ -4,9 +4,11 @@ what is left of the tree. A tree a dead host left behind is killed from its reco
 orphans carry no marker). Also R3: the host directory is outside the cluster home. Portable:
 `ps` only, no `/proc`, no `/home`"""
 
+import contextlib
 import os
 import signal
 import subprocess
+import time
 import uuid
 
 from test_host import hdir, idle_after, made, state, wait_for  # noqa: F401
@@ -60,6 +62,8 @@ def test_a_stop_interrupts_the_cli_and_leaves_no_tool_command(conn, made,  # noq
     wait_for(lambda: all(host.proc_start(p) is None for p, _ in tree), timeout=15)
     log = (hdir(row) / "host.log").read_text()
     assert "stopped mid-turn" in log
+    # R13: a SIGINT stop ends with no terminal event: a stop, never a failure
+    assert "turn failed" not in log and not state(row).get("failure")
 
 
 def test_a_tree_a_dead_host_left_is_killed_from_its_record(conn, made,  # noqa: F811
@@ -94,3 +98,126 @@ def test_a_recorded_tree_entry_that_is_another_process_now_is_spared(tmp_path):
     finally:
         other.kill()
         other.wait()
+
+
+# -- F30: a recorded tree is killed pid by pid, only what passes every check
+
+
+def _lstart(epoch: float) -> str:
+    return " ".join(time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(epoch)).split())
+
+
+def _orphan(tmp_path) -> int:
+    """A process whose parent is init: started by a shell that exits at once"""
+    pidfile = tmp_path / "orphan.pid"
+    subprocess.run(["/bin/sh", "-c", f"sleep 30 >/dev/null 2>&1 & echo $! > {pidfile}"],
+                   check=True, timeout=10)
+    pid = int(pidfile.read_text())
+    wait_for(lambda: host.proc_parent(pid) == 1, timeout=5)
+    return pid
+
+
+def _gone(pid: int) -> bool:
+    return host.proc_start(pid) is None
+
+
+def test_lstart_parses_in_the_c_locale():
+    start = host.proc_start(os.getpid())
+    assert start is not None and host.lstart_epoch(start) is not None
+    assert abs(host.lstart_epoch(_lstart(1.8e9)) - 1.8e9) < 1  # type: ignore[operator]
+    assert host.lstart_epoch("x") is None and host.lstart_epoch(None) is None
+
+
+def test_a_dead_cli_s_orphan_is_killed_only_if_it_started_after_the_turn(tmp_path):
+    pid = _orphan(tmp_path)
+    try:
+        tree = {pid: host.proc_start(pid) or ""}
+        # a turn recorded as starting later than the process: not the turn's
+        assert host.kill_tree(tree, cli_pid=999999, cli_alive=False,
+                              turn_start=_lstart(time.time() + 3600)) == []
+        assert not _gone(pid)
+        # no readable turn start: nothing
+        assert host.kill_tree(tree, cli_pid=999999, cli_alive=False, turn_start="x") == []
+        assert host.kill_tree(tree, cli_pid=999999, cli_alive=False,
+                              turn_start=_lstart(time.time() - 3600)) == [pid]
+        wait_for(lambda: _gone(pid), timeout=5)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_dead_cli_s_entry_that_is_no_orphan_is_spared(tmp_path):
+    """A live process of the same user named in the record, whose parent is not init (here
+    the test's own child): never killed, whatever the record says"""
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        tree = {other.pid: host.proc_start(other.pid) or ""}
+        assert host.kill_tree(tree, cli_pid=999999, cli_alive=False,
+                              turn_start=_lstart(time.time() - 3600)) == []
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_live_cli_s_tree_is_killed_only_among_its_descendants(tmp_path):
+    cli = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & wait"], start_new_session=True)
+    stranger = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        wait_for(lambda: host.descendants(cli.pid), timeout=5)
+        [kid] = host.descendants(cli.pid)
+        tree = {p: host.proc_start(p) or "" for p in (kid, stranger.pid)}
+        killed = host.kill_tree(tree, cli_pid=cli.pid, cli_alive=True,
+                                turn_start=_lstart(time.time() - 3600))
+        assert killed == [kid]
+        assert stranger.poll() is None
+    finally:
+        for p in (cli, stranger):
+            p.kill()
+            p.wait()
+
+
+def test_the_caller_and_its_ancestors_are_never_killed():
+    me, parent = os.getpid(), os.getppid()
+    tree = {p: host.proc_start(p) or "" for p in (me, parent)}
+    for alive in (True, False):
+        assert host.kill_tree(tree, cli_pid=parent, cli_alive=alive,
+                              turn_start=_lstart(0)) == []
+    assert {me, parent} <= host.protected()
+
+
+def test_a_recorded_group_is_never_signalled(tmp_path):
+    """The record names a dead CLI and, as its group, a live group of the user's: nothing in
+    that group is signalled (single pids from the snapshot only)"""
+    d = tmp_path / "h"
+    d.mkdir()
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        host.write_json(d / "state.json", {"child": {
+            "pid": 999999, "start": _lstart(time.time() - 3600), "pgid": leader.pid,
+            "tree": []}})
+        assert not host.kill_child(d, "codex", ("m",), wait=1)
+        assert leader.poll() is None
+    finally:
+        leader.kill()
+        leader.wait()
+
+
+def test_a_record_whose_cli_runs_on_unverified_is_untouched(tmp_path):
+    """The recorded CLI pid is the same process but not this session's CLI (no marker): its
+    recorded tree is left alone, even an orphan in it"""
+    d = tmp_path / "h"
+    d.mkdir()
+    pid = _orphan(tmp_path)
+    cli = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        host.write_json(d / "state.json", {"child": {
+            "pid": cli.pid, "start": host.proc_start(cli.pid), "pgid": cli.pid,
+            "tree": [[pid, host.proc_start(pid)]]}})
+        assert not host.kill_child(d, "codex", ("m",), wait=1)
+        assert not _gone(pid) and cli.poll() is None
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        cli.kill()
+        cli.wait()
