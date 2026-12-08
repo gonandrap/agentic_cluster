@@ -236,9 +236,10 @@ def apply_answer(conn: sqlite3.Connection, question_id: str, text: str, by: str,
 #: The sender of the lead's notice of a client answer (no session: the cluster tells it, so it
 #: is not client feedback that `complete` must account for)
 NOTICE_SENDER = GRAPH_ASKER
-#: Order states whose lead gets that notice: it still works toward its completion summary.
-#: Later (`finishing`, `ready_for_main`, ended) no lead is woken for it; the event records it
-NOTICE_STATES = ("starting", "running", "paused")
+#: Order states whose lead gets that notice: it still works toward its completion summary
+#: (`finishing`: only while its lead session lives, as workers may still be repairing). Later
+#: (`ready_for_main`, ended) no lead is woken for it; the `answered` event records it
+NOTICE_STATES = ("starting", "running", "paused", "finishing")
 NOTICE_QUESTION = 600
 NOTICE_ANSWER = 3000
 
@@ -305,6 +306,8 @@ def notify_lead(conn: sqlite3.Connection, q: sqlite3.Row, headline: str, text: s
     o = conn.execute("SELECT state FROM orders WHERE order_id = ?",
                      (q["order_id"],)).fetchone()
     if o is None or o["state"] not in NOTICE_STATES:
+        return None
+    if o["state"] == "finishing" and current_lead(conn, q["order_id"]) is None:
         return None
     qid, body = q["question_id"], text.strip()
     clipped = len(body) > NOTICE_ANSWER
@@ -499,8 +502,9 @@ def answers(conn: sqlite3.Connection, order_id: str,
             sent_up: dict[str, list[str]] | None = None) -> list[dict[str, Any]]:
     """An order's latest answered questions, oldest first, for `status`: who asked, who sent it
     up, who answered, and when each party had the answer (`asker_delivered_at`; the lead's
-    notice of a client answer: `lead_notice`, null when none was sent). A question answered
-    before these records existed shows what its row and events hold (nulls for the rest)"""
+    latest notice of a client answer or follow-up: `lead_notice`, null when none was sent). A
+    question answered before these records existed shows what its row and events hold (nulls
+    for the rest)"""
     rows = conn.execute("SELECT * FROM questions WHERE order_id = ? AND state = 'answered'"
                         " ORDER BY answered_at DESC, rowid DESC LIMIT ?",
                         (order_id, limit)).fetchall()
@@ -516,7 +520,7 @@ def answers(conn: sqlite3.Connection, order_id: str,
             f" 'client_feedback') AND json_extract(payload, '$.question_id') IN ({marks})"
             f" ORDER BY id", (order_id, *ids_)):
         p = json.loads(ev["payload"])
-        if p.get("lead_message_id") is not None and p["question_id"] not in notice:
+        if p.get("lead_message_id") is not None:  # the latest (a follow-up's) wins
             notice[p["question_id"]] = int(p["lead_message_id"])
     out = []
     for q in reversed(rows):

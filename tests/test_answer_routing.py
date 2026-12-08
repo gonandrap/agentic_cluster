@@ -166,10 +166,10 @@ def test_a_lead_answer_says_it_came_from_the_lead(ready):
     assert (shown["answered_by_role"], shown["answered_by_phrase"]) == ("lead", "your lead")
 
 
-@pytest.mark.parametrize("lead_state", ["ended", "lost", "idle"])
+@pytest.mark.parametrize("lead_state", ["ended", "lost"])
 def test_the_lead_notice_waits_for_whoever_leads_next(ready, lead_state):
-    """The lead ended, was lost, or rests under a usage limit (nothing delivers then): the
-    notice is addressed to the order's lead, not a session, so the next lead gets it"""
+    """The lead ended or was lost: the notice is addressed to the order's lead, not a session,
+    so the next lead gets it (a usage limit: test_supervisor's limited-order test)"""
     conn = ready
     qid = ask(conn)
     escalate(conn, qid)
@@ -177,9 +177,6 @@ def test_the_lead_notice_waits_for_whoever_leads_next(ready, lead_state):
         conn.execute("UPDATE sessions SET state = ? WHERE session_id = ?", (lead_state, w.LEAD))
     answer(conn, qid, "client")
     [m] = notices(conn)
-    if lead_state == "idle":
-        assert [r["id"] for r in mailbox.pending_for(conn, who_row(conn, w.LEAD))] == [m["id"]]
-        return
     w.add_session(conn, "s-new0lead", "lead", created_at=2.0)
     assert [r["id"] for r in mailbox.pending_for(conn, who_row(conn, "s-new0lead"))] == [m["id"]]
     # and the worker proceeds now, whatever the lead's state
@@ -195,9 +192,8 @@ def test_a_paused_order_still_records_the_notice_for_later(ready):
     assert answer(conn, qid, "client")["lead_message_id"] is not None
 
 
-@pytest.mark.parametrize("order_state", ["finishing", "ready_for_main", "merged",
-                                         "cancelled", "failed"])
-def test_an_answer_after_the_order_is_finishing_or_ended_wakes_no_lead(ready, order_state):
+@pytest.mark.parametrize("order_state", ["ready_for_main", "merged", "cancelled", "failed"])
+def test_an_answer_after_ready_for_main_or_an_ended_order_wakes_no_lead(ready, order_state):
     conn = ready
     qid = ask(conn)
     escalate(conn, qid)
@@ -207,6 +203,72 @@ def test_an_answer_after_the_order_is_finishing_or_ended_wakes_no_lead(ready, or
     assert out["ok"] and out["lead_message_id"] is None and notices(conn) == []
     assert q(conn, qid)["state"] == "answered"
     assert w.events_of(conn, "answered")[-1]["lead_message_id"] is None
+
+
+def test_a_finishing_order_with_a_live_lead_gets_the_notice_and_nothing_else_moves(ready):
+    """Workers may still be repairing while the order is `finishing`: the lead hears of the
+    client's answer, and the notice reopens nothing, changes no state, is not client feedback
+    for `complete` and holds no idle or stall clock"""
+    from cluster import lead_verbs, reopen, stalls
+
+    conn = ready
+    qid = ask(conn)
+    escalate(conn, qid)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'finishing'")
+    order = conn.execute("SELECT * FROM orders").fetchone()
+
+    def checks():
+        return (lead_verbs._client_feedback_unread(conn, who(conn, w.LEAD)),
+                lead_verbs.feedback_this_round(conn, who(conn, w.LEAD)),
+                reopen._idle_s(conn, order, w.LEAD, [T0], T0 + 900),
+                stalls.order_stall(conn, order, T0 + 10_000, 60.0))
+
+    out = answer(conn, qid, "client")
+    [m] = notices(conn)
+    assert out["lead_message_id"] == m["id"] and m["to_session_id"] is None
+    with_notice = checks()
+    with db.write(conn):
+        mailbox.mark_delivered(conn, [m["id"]], "wait", T0 + 30)
+    delivered = checks()
+    with db.write(conn):
+        conn.execute("DELETE FROM messages WHERE id = ?", (m["id"],))
+    assert with_notice == delivered == checks()
+    assert with_notice[:2] == (False, []) and with_notice[2] is not None
+    assert conn.execute("SELECT state FROM orders").fetchone()[0] == "finishing"
+    assert w.events_of(conn, "reopen") == []
+
+
+def test_a_finishing_order_whose_lead_ended_gets_no_notice(ready):
+    conn = ready
+    qid = ask(conn)
+    escalate(conn, qid)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'finishing'")
+        conn.execute("UPDATE sessions SET state = 'ended' WHERE session_id = ?", (w.LEAD,))
+    assert answer(conn, qid, "client")["lead_message_id"] is None and notices(conn) == []
+
+
+def test_answer_records_never_wake_a_lead_by_themselves(ready):
+    """`answered` and `answer_delivered` print no line in any wait: after the lead read its
+    notice, the asker's delivery leaves nothing for the lead (no LEAD_ITEMS resume for it)"""
+    conn = ready
+    qid = ask(conn)
+    escalate(conn, qid)
+    waitverb.collect(conn, w.LEAD, T0 + 15)  # the lead saw its question move up
+    assert not waitverb.has_items(conn, w.LEAD)
+    answer(conn, qid, "client")
+    assert waitverb.has_items(conn, w.LEAD)  # the notice
+    d = waitverb.collect(conn, w.LEAD, T0 + 30)
+    assert [i["kind"] for i in d.items] == ["message"]
+    [m] = notices(conn)  # several lines: previewed, then read whole (`cluster inbox --id`)
+    with db.write(conn):
+        mailbox.mark_delivered(conn, [m["id"]], "inbox", T0 + 31)
+    assert not waitverb.has_items(conn, w.LEAD)
+    with db.write(conn):
+        assert questions.deliver_answer(conn, qid, T0 + 40, via="resume")
+    assert w.events_of(conn, "answer_delivered")
+    assert not waitverb.has_items(conn, w.LEAD)
 
 
 def test_answering_twice(ready):
@@ -228,7 +290,8 @@ def test_answering_twice(ready):
     assert "Client's answer: use orders" in second_n["body"]
     late = answer(conn, qid, w.LEAD, "use users")
     assert late["error"] == "answer_refused" and len(notices(conn)) == 2
-    assert the_answers(conn)[0]["lead_notice"]["message_id"] == first_n["id"]
+    # status shows the latest notice the lead was sent for it (the follow-up's)
+    assert the_answers(conn)[0]["lead_notice"]["message_id"] == second_n["id"]
 
 
 def test_a_long_answer_is_clipped_in_the_notice_with_the_read_verb(ready):

@@ -246,7 +246,8 @@ sessions, questions, prs, rounds, totals}], edges}}}`; a cluster's `sessions` ar
 lead). Additive (3.8 "Who hears an answer"): each open question carries `escalated_by`, and a cluster
 carries `answers`, its latest 20 answered questions oldest first: `{question_id, asker_session_id,
 asker_role, escalated_by, answered_by, answered_by_role, answered_at, asker_delivered_at, lead_notice:
-{message_id, delivered_at, via} | null}` (null: no notice was sent, or the question predates it). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
+{message_id, delivered_at, via} | null}` (the latest notice, a follow-up's included; null: none
+was sent, or the question predates it). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
 held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended order), a `held` one `held_why: {reason (cap |
 max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
 depends_on_unmet, detail, config_source}`, the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
@@ -820,7 +821,11 @@ client's answer (clipped at 3000 characters, with the read verb), how it reached
 that the decision is the client's, to record for the completion summary. It wakes the lead like
 any mail; nothing waits on it (the asker proceeds at once) and it is not client feedback that
 `complete` must account for. Not sent when the asker is a lead (one delivery) or the order is
-past `paused` (`finishing`, `ready_for_main`, ended: no lead is woken). The `answered` event and
+past `finishing` (`ready_for_main`, ended: no lead is woken), or `finishing` with no live lead
+session. It reopens nothing and holds no idle or stall clock (it is addressed to the lead role,
+not a session). An event no `wait` line prints for the session (`answered`, `answer_delivered`, the un-park's
+`session`/`task_state`) is not an item (`waitverb._events_pending`), so it never wakes an idle
+lead by itself: the lead is woken once per client answer, by the notice. The `answered` event and
 `status`'s `answers` record who asked, who escalated, who answered and when each party had it.
 `pause` shifts open deadlines by the paused time.
 
