@@ -385,7 +385,8 @@ later tick, with the whole budget. A session's subagent directory is listed agai
 it changed (its inode or mtime), each entry listed charged 256 bytes of the budget. A session is read again whenever it was counted since (its `mark`: last turn end,
 state, transcript offset and path) and for as long as one of its files has bytes left
 (`pending`), whatever its turns do: an ended session is read to its end. Each file is read
-incrementally from a cursor (offset, inode, a digest of the bytes before it; a file replaced,
+incrementally from a cursor (offset, inode, digests of the bytes before it and of its first
+256 bytes; a file replaced,
 shortened or rewritten is read again from its start), with the thin client's line parser and
 call digest (`leadcost.parse_call`, `message_key`). Each call counts once, by its 8-byte
 `message.id` digest, across every subagent file of every session of the order: a resumed or
@@ -400,9 +401,12 @@ tick, and nothing is silent:
 - a file past `subagent_file_cap` bytes (default 256 MiB) is read no further (`capped`, its
   bytes left reported);
 - an unopenable file is `missing`;
-- a file gone before it was read to its end (begun, and its size at the last sight past what
-  was read) is `lost`, its files and bytes known outstanding reported (`lost_files`,
-  `lost_bytes`); one gone after it was read to its end lost nothing;
+- the bytes of a file known at its last sight and never read are recorded lost whenever they
+  can no longer be read where they were: the file is gone, truncated below the cursor, or
+  replaced (another inode, other bytes before the cursor). Recorded loss (`lost_files`,
+  `lost_bytes`) only grows: a file that comes back is read again, its calls already counted
+  skipped by id, and the loss stays recorded. A file gone after it was read to its end lost
+  nothing;
 - any other error is kept on the order's state (`error`, cleared by the next read that goes
   through) and the stage goes on with the other orders.
 
@@ -410,7 +414,7 @@ Meta (additive) holds:
 
 - `subagents/<order_id>`: `{v, since, done, error, sessions: {session_id: {mark, pending,
   error}}, files: {path: {session, agent, offset, end, size, ino, tail, skipping, need, capped,
-  missing, resets, skipped_lines, uncounted, by_model, first_at, last_at}}}`.
+  missing, resets, head, lost, lost_bytes, skipped_lines, uncounted, by_model, first_at, last_at}}}`.
 - `subagents/<order_id>/seen/<v>`: the ids that write `v` counted, base64 of 8-byte digests. The
   counter keeps them in memory and loads only the versions it has not seen.
 
@@ -464,7 +468,7 @@ as gaps, never as backfilled numbers. Fields:
 (counted before per-model counts: tokens kept, not priced), `model_unpriced`, `cache_write_unsplit`
 (cache writes without their 5m/1h split: not priced), `subagents_not_counted` (a session whose
 subagents were never read: its order ended before subagent counting existed), `subagents_pending`
-(bytes not read yet, read at the next ticks), `subagents_lost` (a file gone before it was read to its end: its rest is lost),
+(bytes not read yet, read at the next ticks), `subagents_lost` (bytes of a file known and never read, gone, truncated or replaced),
 `subagents_capped` (a file past `subagent_file_cap`: its rest
 is never read), `subagents_unreadable` (a subagent file never read, or a read error),
 `subagents_uncounted` (past the per-order id bound), `skipped_lines` (a subagent file's or the project

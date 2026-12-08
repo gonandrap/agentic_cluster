@@ -48,7 +48,8 @@ GAPS = {
                              "before subagent counting existed)",
     "subagents_pending": "subagent files with bytes not read yet (read at the next ticks)",
     "subagents_capped": "a subagent file past the reader's size cap: its rest is never read",
-    "subagents_lost": "a subagent file gone before it was read to its end: its rest is lost",
+    "subagents_lost": "bytes of a subagent file known and never read, then gone, truncated"
+                      " or replaced: recorded, never cleared",
     "subagents_unreadable": "a subagent file found but never read, or a read error",
     "subagents_uncounted": "subagent calls past the per-order id bound: not counted",
     "skipped_lines": "transcript lines longer than the reader's cap were skipped",

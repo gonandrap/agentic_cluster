@@ -33,15 +33,19 @@ per tick:
   done again;
 - **never silent**: a line longer than `tick_bytes` is skipped (`skipped_lines`), a file past
   `file_cap` bytes is read no further (`capped`, its bytes left reported), a file that cannot
-  be opened is `missing`, a file that disappeared before it was read to its end is `lost`
-  (its bytes known outstanding reported; one gone after it was read to its end lost nothing),
+  be opened is `missing`; the bytes of a file known at its last sight and never read are
+  recorded `lost` whenever they can no longer be read where they were (the file is gone,
+  truncated below the cursor, or replaced: another inode or other bytes before the cursor),
+  a per-file count and byte total that only grows (`_lose`); one gone after it was read to its
+  end lost nothing;
   any other error is kept (`error`); each is a gap of the order's cost, and a session with
   bytes still to read is `pending`. None fails the tick.
 
 What is kept (meta, additive):
 - `subagents/<order_id>`: `{v, since, done, error, sessions: {session_id: {mark, pending,
   error}}, files: {path: {session, agent, offset, end, size, ino, tail, skipping, need,
-  capped, missing, resets, skipped_lines, uncounted, by_model, first_at, last_at}}}`. `first_at` /
+  capped, missing, resets, head, lost, lost_bytes, skipped_lines, uncounted, by_model, first_at,
+  last_at}}}`. `first_at` /
   `last_at` (the file's first and last call times) place a subagent's cost in the order's
   timeline (`ordercost`).
 - `subagents/<order_id>/seen/<v>`: the ids counted by the write that made version `v`, base64 of
@@ -52,6 +56,7 @@ What is kept (meta, additive):
 """
 
 import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -79,6 +84,9 @@ RESERVE = 0.25
 #: Bytes a listed directory entry costs against the tick's budget
 ENTRY_COST = 256
 _DIGEST = 8
+#: Bytes from a file's start whose digest the cursor keeps (`head`): with the inode, the size
+#: and the bytes just before the cursor (`tail`), what tells a file replaced
+HEAD = 256
 
 
 def key(order_id: str) -> str:
@@ -147,7 +155,7 @@ def session_view(state: dict[str, Any], row: sqlite3.Row) -> dict[str, Any] | No
         transcript.add_by_model(models, c.get("by_model") or {})
     capped = [c for c in files if c.get("capped")]
     left = [c for c in files if _left(c)]
-    lost = [c for c in files if _lost(c)]
+    lost = [c for c in files if int(c.get("lost") or 0)]
     pending = bool(entry.get("pending") or left) or (
         not state.get("done") and entry.get("mark") != mark(row))
     return {"by_model": models, "files": len(files),
@@ -161,7 +169,7 @@ def session_view(state: dict[str, Any], row: sqlite3.Row) -> dict[str, Any] | No
             "pending": pending, "pending_files": len(left),
             "pending_bytes": sum(int(c.get("size") or 0) - _end(c) for c in left),
             "lost_files": len(lost),
-            "lost_bytes": sum(max(0, int(c.get("size") or 0) - _end(c)) for c in lost),
+            "lost_bytes": sum(int(c.get("lost_bytes") or 0) for c in lost),
             "error": entry.get("error") or state.get("error")}
 
 
@@ -176,11 +184,17 @@ def _left(cur: dict[str, Any]) -> bool:
             and int(cur.get("size") or 0) > _end(cur))
 
 
-def _lost(cur: dict[str, Any]) -> bool:
-    """A file gone before it was read to its end: begun (a file never read is `missing`) and
-    its size at the last sight past what was read, or its end never reached"""
-    return (bool(cur.get("missing")) and int(cur.get("offset") or 0) > 0
-            and (int(cur.get("size") or 0) > _end(cur) or bool(cur.get("skipping"))))
+def _lose(cur: dict[str, Any]) -> None:
+    """Record as lost the bytes of a file known at its last sight and never read, when the
+    reader can no longer read them where they were: the file is gone, shorter than the
+    cursor, or another file (another inode, other bytes before the cursor). The one rule of
+    every reset path. Recorded loss only grows: a file that comes back is read again (its
+    calls already counted skipped by id), and what was recorded stays recorded"""
+    outstanding = max(0, int(cur.get("size") or 0) - int(cur.get("offset") or 0))
+    if outstanding:
+        cur["lost_bytes"] = int(cur.get("lost_bytes") or 0) + outstanding
+        cur["lost"] = int(cur.get("lost") or 0) + 1
+    cur["size"] = int(cur.get("offset") or 0)  # recorded once: nothing known left outstanding
 
 
 def counting(state: dict[str, Any]) -> bool:
@@ -204,13 +218,21 @@ class _Budget:
         return self.bytes_left - self.floor
 
     def spent(self) -> bool:
-        return (self.avail() <= 2 * _tail_len()
+        return (self.avail() <= 2 * (_tail_len() + HEAD)
                 or time.monotonic() >= self.deadline - self.floor_s)
 
 
 def _tail_len() -> int:
     from .thin_client import leadcost  # lazily: the client package imports the cluster's verbs
     return leadcost.TAIL
+
+
+def _head(f: Any, offset: int) -> str | None:
+    """The digest of the file's first bytes up to `offset` (at most `HEAD`)"""
+    if offset <= 0:
+        return None
+    f.seek(0)
+    return hashlib.blake2b(f.read(min(HEAD, offset)), digest_size=8).hexdigest()
 
 
 def _chunk(path: Path, cur: dict[str, Any], budget: _Budget, cap: int
@@ -228,18 +250,21 @@ def _chunk(path: Path, cur: dict[str, Any], budget: _Budget, cap: int
             used = 0
             if offset:
                 used += min(tail, offset)
+                used += min(HEAD, offset)
                 replaced = (cur.get("ino") not in (None, st.st_ino) or size < offset
-                            or leadcost.tail_digest(f, offset) != cur.get("tail"))
+                            or leadcost.tail_digest(f, offset) != cur.get("tail")
+                            or ("head" in cur and _head(f, offset) != cur.get("head")))
                 if replaced:
+                    _lose(cur)
                     offset = 0
-                    cur.update(resets=int(cur.get("resets") or 0) + 1, skipping=False,
+                    cur.update(end=0, resets=int(cur.get("resets") or 0) + 1, skipping=False,
                                capped=False)
             cur.update(size=size, ino=st.st_ino, missing=False)
             if offset >= cap:
                 cur.update(capped=True, offset=offset)
                 budget.bytes_left -= used
                 return []
-            n = max(0, min(budget.avail() - used - tail, size - offset, cap - offset))
+            n = max(0, min(budget.avail() - used - tail - HEAD, size - offset, cap - offset))
             f.seek(offset)
             data = f.read(n)
             used += len(data)
@@ -260,7 +285,7 @@ def _chunk(path: Path, cur: dict[str, Any], budget: _Budget, cap: int
             need = False
             if data and not skipping:
                 # the longest line a tick can hold: its budget less the cursor checks
-                if len(data) >= budget.full - 4 * tail:
+                if len(data) >= budget.full - 4 * tail - 2 * HEAD:
                     # a line longer than a whole tick's budget: skipped to its newline
                     skipping, pos = True, pos + len(data)
                     cur["skipped_lines"] = int(cur.get("skipped_lines") or 0) + 1
@@ -270,12 +295,15 @@ def _chunk(path: Path, cur: dict[str, Any], budget: _Budget, cap: int
                     need = True
             if pos + len(data) >= cap and size > cap:
                 cur["capped"] = True
-            used += min(tail, pos)
+            used += min(tail, pos) + min(HEAD, pos)
             # `end`: the bytes looked at (a line still being written at the file's end is not
             # left to read: it is read once it ends, at the session's next count)
             cur.update(offset=pos, end=pos if skipping else pos + len(data),
-                       tail=leadcost.tail_digest(f, pos), skipping=skipping, need=need)
+                       tail=leadcost.tail_digest(f, pos), head=_head(f, pos),
+                       skipping=skipping, need=need)
     except OSError:
+        if not cur.get("missing"):
+            _lose(cur)
         cur["missing"] = True
         return None
     budget.bytes_left -= used
@@ -477,7 +505,7 @@ class Counter:
             state["done"] = True
             state["seen_pruned"] = len(seen)
             for cur in files.values():
-                for k in ("ino", "tail", "skipping", "need"):
+                for k in ("ino", "tail", "head", "skipping", "need"):
                     cur.pop(k, None)
         state["v"] = v + 1
         try:

@@ -438,6 +438,71 @@ def test_a_file_deleted_partway_through_reading_is_a_lost_gap(conn, tmp_path, cl
     assert contrib["status"] == "partial" and contrib["lost_files"] == 1
 
 
+def _bigs(prefix: str, n: int) -> str:
+    return "".join(f.call(f"{prefix}{i}", 3 + i) for i in range(n))
+
+
+def _gone(p: Path, counter: subagents.Counter, conn) -> None:
+    p.unlink()
+    counter.tick(conn, time.time(), tick_bytes=1500)  # seen gone
+
+
+@pytest.mark.parametrize("change", ["deleted", "truncated", "replaced_shorter",
+                                    "replaced_longer", "back_whole", "back_shorter"])
+def test_bytes_never_read_are_recorded_lost_at_every_reset_and_never_cleared(
+        conn, tmp_path, cli, change):
+    """One rule for every way a file stops being readable where it was read: the bytes known at
+    its last sight and never read are recorded lost, and recorded loss never decreases; a file
+    that comes back is read again, nothing counted twice"""
+    f.order(conn, "o-1", state="running")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
+    big = f.subagent(t, "big", _bigs("b", 20))
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    sessions.record_usage(conn, "s-w")
+    counter = subagents.Counter()
+    counter.tick(conn, time.time(), tick_bytes=1500)
+    first = _calls(_sub(conn, "s-w"))
+    offset = subagents.load(conn, "o-1")["files"][str(big)]["offset"]
+    unread = big.stat().st_size - offset
+    assert 0 < first < 20 and unread > 0
+    expect = first
+    if change == "deleted":
+        big.unlink()
+    elif change == "truncated":  # the same file, shorter than what was read
+        with big.open("r+b") as fh:
+            fh.truncate(offset // 2)
+    elif change == "replaced_shorter":
+        big.unlink()
+        big.write_text(_bigs("b", 1))
+    elif change == "replaced_longer":
+        big.unlink()
+        big.write_text(_bigs("r", 30))
+        expect = first + 30
+    elif change == "back_whole":  # gone, then back with every call: read again, once each
+        _gone(big, counter, conn)
+        big.write_text(_bigs("b", 20))
+        expect = 20
+    else:  # gone, then back shorter under the same name
+        _gone(big, counter, conn)
+        big.write_text(_bigs("b", 2))
+    if change.startswith("back"):
+        _turn(conn, "s-w")  # the session's next count reads its files again
+    _drain(conn, counter)
+    view = _sub(conn, "s-w")
+    assert view is not None and _calls(view) == expect
+    assert view["lost_files"] == 1 and view["lost_bytes"] == unread
+    assert view["pending"] is False
+    c = _report(cli)["cost"]
+    assert "subagents_lost" in c["known_gaps"] and c["usd_complete"] is False
+    [contrib] = [x for x in c["coverage"]["contributors"] if x["kind"] == "subagents"]
+    assert contrib["status"] == "partial" and contrib["lost_bytes"] == unread
+    # nothing later clears it: another turn, another read, the file there or not
+    _turn(conn, "s-w")
+    _drain(conn, counter)
+    again = _sub(conn, "s-w")
+    assert again is not None and (again["lost_files"], again["lost_bytes"]) == (1, unread)
+
+
 def test_a_file_gone_after_it_was_read_to_its_end_lost_nothing(conn, tmp_path, cli):
     f.order(conn, "o-1", state="running")
     t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
