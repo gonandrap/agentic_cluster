@@ -121,8 +121,16 @@ def _lead_lines(r: dict[str, Any]) -> list[str]:
                      f" ~{_usd(proj['estimated_usd']['total'])}"
                      + (f"; {proj['skipped_lines']} line(s) skipped (too long)"
                         if proj.get("skipped_lines") else "")
-                     + (f"; {proj['uncounted_api_calls']} call(s) not counted (id store full)"
-                        if proj.get("uncounted_api_calls") else ""))
+                     + "".join(
+                         f"; {label} {_n(proj[key]['api_calls'])} calls"
+                         for key, label in (
+                             ("ignored", "other sessions naming no order (ignored)"),
+                             ("uncounted", "not counted (id store full)"))
+                         if (proj.get(key) or {}).get("api_calls")))
+    po = proj.get("other_sessions") if proj is not None else None
+    if po is not None:
+        lines.append(f"  other sessions (all orders, not the project lead): "
+                     f"{_n(po['usage']['api_calls'])} calls ~{_usd(po['estimated_usd'])}")
     other = lead.get("other_sessions")
     if other is not None:
         lines.append(f"  other sessions naming this order (not the project lead; not in the"

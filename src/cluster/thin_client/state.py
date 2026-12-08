@@ -31,8 +31,9 @@ writes and a crash leaves the old or the new file, never half of one.
                first, last, calls}}}}, projects: {project: {session_id: {...}}}}: the Claude
                sessions seen calling verbs (`leadcost`)
     lead_usage {orders: {order_id: {project, by_model, subagent_by_model, sessions, last,
-               pruned}}, other: {order_id: {...the same}}, unattributed: {project: {...}},
-               transcripts: {path: read position and open turn}, resume_at, read_at}: the
+               pruned}}, other: {order_id: {...the same}}, unattributed, ignored, uncounted:
+               {project: {...}}, transcripts: {path: read position, open turn, held counts},
+               seen_bytes (the id store's length these counts cover), resume_at, read_at}: the
                project leads' usage attributed to orders (`leadcost`); only the loop's
                `read_lead_usage` writes it. Counted message ids: `lead_seen.bin` beside it
 """

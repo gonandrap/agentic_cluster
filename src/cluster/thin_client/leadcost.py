@@ -27,7 +27,11 @@ inside P's registered checkout (`lead_checkouts` in `client.toml`), or, for a pr
 checkout registered, when its name is `cluster-lead-<P>`. A lead's whole transcript counts for
 P: its turns naming orders go to them, the rest to P's `unattributed`. Any other sighted
 session (one that merely ran a verb) adds only its turns that name an order, kept apart
-(`other`); the rest of its transcript is counted nowhere (`ignored_calls`).
+(`other`); the rest of its transcript is kept apart as `ignored`. Both are also kept on its
+transcript (`held`): once the session is recognised as the lead (a later sighting gives its name
+or cwd, or `lead_checkouts` changes), they move to the lead's buckets (`promote`), so a role
+decided late loses nothing. Every call read is in exactly one of `orders`, `unattributed`,
+`other`, `ignored` or `uncounted` (past the id store's bound): together, the whole.
 
 **Reading** (`read`, a step of the client loop, run outside the state's lock on a snapshot,
 within a budget of bytes and seconds per tick). Every sighted transcript is read once,
@@ -291,8 +295,16 @@ class Seen:
     """Message ids already counted, across every lead transcript and subagent file (a fork or
     a resumed session copies earlier messages with their ids into a new file): 8-byte digests
     in an append-only file (`client/lead_seen.bin`), at most `limit`. Past the bound a new call
-    is not counted (`uncounted_calls`): an under-count, never a double count. A digest
-    collision also skips a call (under-count). `path` None: in memory only"""
+    is not counted (the `uncounted` bucket): an under-count, never a double count. A digest
+    collision also skips a call (under-count). `path` None: in memory only.
+
+    The committed state is the single source of truth: it records how many bytes of the file
+    its counts cover (`lead_usage.seen_bytes`). `sync(committed)` cuts the file back to that
+    length before every read, so ids appended by a tick whose state was never written (a crash,
+    a failed write) or a torn tail are dropped, and the calls they stood for are read and
+    counted again from the committed offsets: a crash at any point loses nothing and counts
+    nothing twice. The loop appends ids (`flush`) and then writes the state with the new
+    length"""
 
     def __init__(self, path: Path | None = None, limit: int | None = None):
         self.path, self.limit = path, MAX_SEEN if limit is None else limit
@@ -305,23 +317,27 @@ class Seen:
         return int.from_bytes(hashlib.blake2b(mid.encode("utf-8", "replace"),
                                               digest_size=8).digest(), "big")
 
-    def load(self) -> None:
-        """Read what other runs appended since (a torn tail is cut off)"""
+    def sync(self, committed: int) -> None:
+        """Hold exactly the ids of the file's first `committed` bytes (the committed state's):
+        anything past them is cut, in the file and in memory"""
+        committed -= committed % 8
+        if self.new or self.loaded > committed:
+            self.ids, self.new, self.loaded = set(), [], 0
         if self.path is None:
             return
         try:
             with open(self.path, "rb+") as f:
                 size = os.fstat(f.fileno()).st_size
-                if size % 8:
-                    size -= size % 8
-                    f.truncate(size)
+                if size > committed:
+                    f.truncate(committed)
+                    size = committed
                 f.seek(self.loaded)
                 raw = f.read(size - self.loaded) if size > self.loaded else b""
         except FileNotFoundError:
             return
-        for i in range(0, len(raw), 8):
+        for i in range(0, len(raw) - len(raw) % 8, 8):
             self.ids.add(int.from_bytes(raw[i:i + 8], "big"))
-        self.loaded += len(raw)
+        self.loaded += len(raw) - len(raw) % 8
 
     def take(self, mid: str) -> str:
         """`new` (now counted), `seen` (counted before) or `full` (not counted: the bound)"""
@@ -334,12 +350,12 @@ class Seen:
         self.new.append(k)
         return "new"
 
-    def flush(self) -> None:
-        """Append the ids taken since the last flush; before the state that counts them is
-        written, so a crash in between under-counts"""
+    def flush(self) -> int:
+        """Append the ids taken since the last flush; returns the file's length, which the
+        state about to be written records as committed"""
         if self.path is None or not self.new:
             self.new = []
-            return
+            return self.loaded
         raw = b"".join(k.to_bytes(8, "big") for k in self.new)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -350,12 +366,7 @@ class Seen:
             os.close(fd)
         self.loaded += len(raw)
         self.new = []
-
-    def discard(self) -> None:
-        """Forget the ids taken since the last flush (their counts were not saved)"""
-        for k in self.new:
-            self.ids.discard(k)
-        self.new = []
+        return self.loaded
 
 
 def _units(n: int, k: int, i: int) -> int:
@@ -642,36 +653,93 @@ def _bucket(acc: dict[str, Any], model: str, counts: dict[str, int], i: int, k: 
 
 def _emit(ctx: _Ctx, t: dict[str, Any], orders: list[str],
           calls: Iterable[tuple[str, str, dict[str, int]]], sub: bool) -> None:
-    """Count each call not counted before (by id, across every transcript): split equally
-    between `orders`, each into the lead's bucket of its project (`orders`) or, from a
-    session that is not that project's lead, `other`; a call naming none goes to the
-    `unattributed` bucket of the projects this session leads, else nowhere (`ignored_calls`)"""
+    """Count each call not counted before (by id, across every transcript). Every call read
+    lands in exactly one class, so the classes rebuild the whole:
+    - split equally between `orders`, each into the lead's bucket of its project (`orders`)
+      or, from a session that is not (yet) that project's lead, `other`;
+    - naming none: the `unattributed` bucket of the projects this session leads, else
+      `ignored` (split between the projects it was seen for);
+    - past the id store's bound: `uncounted` (split likewise).
+    What a session adds while not a project's lead is also kept on its transcript (`held`),
+    so that it moves to the lead's buckets once the session is recognised as the lead"""
     for mid, model, counts in calls:
         taken = ctx.seen.take(mid)
         if taken == "seen":
             continue
-        if taken == "full":
-            t["uncounted_calls"] = int(t.get("uncounted_calls") or 0) + 1
-            continue
         leads = t.get("leads") or []
-        if orders:
-            targets = []
+        projects = t.get("projects") or []
+        held = t.setdefault("held", {})
+        targets: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        if taken == "full":
+            targets = [(ctx.usage["uncounted"].setdefault(p, {}), None) for p in projects]
+        elif orders:
             for oid in orders:
                 project = _project_of(ctx.data, oid)
-                kind = "orders" if project in leads else "other"
-                rec = ctx.usage[kind].setdefault(oid, {"project": project})
-                targets.append(rec)
+                if project in leads:
+                    targets.append((ctx.usage["orders"].setdefault(oid, {"project": project}),
+                                    None))
+                else:
+                    targets.append((ctx.usage["other"].setdefault(oid, {"project": project}),
+                                    held.setdefault("other", {}).setdefault(oid, {})))
         elif leads:
-            targets = [ctx.usage["unattributed"].setdefault(p, {}) for p in leads]
+            targets = [(ctx.usage["unattributed"].setdefault(p, {}), None) for p in leads]
         else:
-            t["ignored_calls"] = int(t.get("ignored_calls") or 0) + 1
-            continue
-        for i, rec in enumerate(targets):
+            targets = [(ctx.usage["ignored"].setdefault(p, {}),
+                        held.setdefault("ignored", {}).setdefault(p, {})) for p in projects]
+        for i, (rec, mirror) in enumerate(targets):
             _bucket(rec, model, counts, i, len(targets), sub)
+            if mirror is not None:
+                _bucket(mirror, model, counts, i, len(targets), sub)
             rec["last"] = ctx.now
             sessions = rec.setdefault("sessions", [])
             if t["session_id"] not in sessions:
                 sessions.append(t["session_id"])
+
+
+def _move(src: dict[str, Any] | None, dst: dict[str, Any], part: dict[str, Any], sid: str,
+          now: float) -> None:
+    """Move counts `part` out of bucket `src` into `dst`"""
+    for key in ("by_model", "subagent_by_model"):
+        for model, counts in (part.get(key) or {}).items():
+            into = dst.setdefault(key, {}).setdefault(model, _zero())
+            out = ((src or {}).get(key) or {}).get(model)
+            for name, n in counts.items():
+                into[name] = int(into.get(name) or 0) + int(n)
+                if out is not None:
+                    out[name] = int(out.get(name) or 0) - int(n)
+    dst["last"] = max(float(dst.get("last") or 0), float((src or {}).get("last") or now))
+    if sid not in dst.setdefault("sessions", []):
+        dst["sessions"].append(sid)
+    if src is not None and sid in (src.get("sessions") or []):
+        src["sessions"].remove(sid)
+
+
+def _empty(rec: dict[str, Any]) -> bool:
+    return not any(int(n) for key in ("by_model", "subagent_by_model")
+                   for counts in (rec.get(key) or {}).values() for n in counts.values())
+
+
+def promote(data: dict[str, Any], usage: dict[str, Any], t: dict[str, Any],
+            project: str, now: float) -> None:
+    """The session of transcript `t` is now `project`'s lead: what it added before, while it
+    was not, moves to the lead's buckets (its turns naming the project's orders from `other`
+    to `orders`, its turns naming none from `ignored` to `unattributed`)"""
+    held = t.get("held") or {}
+    sid = t.get("session_id") or ""
+    for oid, part in list((held.get("other") or {}).items()):
+        if _project_of(data, oid) != project:
+            continue
+        src = usage["other"].get(oid)
+        _move(src, usage["orders"].setdefault(oid, {"project": project}), part, sid, now)
+        del held["other"][oid]
+        if src is not None and _empty(src):
+            del usage["other"][oid]
+    part = (held.get("ignored") or {}).pop(project, None)
+    if part:
+        src = usage["ignored"].get(project)
+        _move(src, usage["unattributed"].setdefault(project, {}), part, sid, now)
+        if src is not None and _empty(src):
+            del usage["ignored"][project]
 
 
 def _new_turn(ts: float | None, continued: bool, carry: list[str]) -> dict[str, Any]:
@@ -828,16 +896,20 @@ def _read_subagents(ctx: _Ctx, path: str, t: dict[str, Any], budget: int) -> int
 
 def is_lead(session: dict[str, Any], project: str, checkouts: Mapping[str, str]) -> bool:
     """Whether a sighted session is `project`'s lead: its cwd inside the project's registered
-    checkout (`lead_checkouts`); for a project with none registered, its name is
+    checkout (`lead_checkouts`), the longest registered checkout holding it (nested checkouts:
+    the inner project's); for a project with none registered, its name is
     `cluster-lead-<project>`"""
     root = checkouts.get(project)
     if root:
         cwd = session.get("cwd")
         if not isinstance(cwd, str) or not cwd:
             return False
-        r = os.path.normpath(os.path.expanduser(root))
         c = os.path.normpath(cwd)
-        return c == r or c.startswith(r.rstrip(os.sep) + os.sep)
+        holding = [r for r in (os.path.normpath(os.path.expanduser(v))
+                               for v in checkouts.values())
+                   if c == r or c.startswith(r.rstrip(os.sep) + os.sep)]
+        own = os.path.normpath(os.path.expanduser(root))
+        return own in holding and len(own) == max(len(r) for r in holding)
     return session.get("name") == f"cluster-lead-{project}"
 
 
@@ -907,10 +979,19 @@ def read(data: dict[str, Any], now: float, settle_s: float = DEFAULT_SETTLE_S,
     seen = Seen() if seen is None else seen
     usage = data.setdefault("lead_usage", {})
     before = json.dumps([usage, data.get("lead_calls")], sort_keys=True, default=str)
-    for key in ("orders", "other", "unattributed", "transcripts"):
+    for key in ("orders", "other", "unattributed", "ignored", "uncounted", "transcripts"):
         usage.setdefault(key, {})
     ctx = _Ctx(data, usage, seen, now)
     paths = sorted(transcripts(data, checkouts).items())
+    for path, info in paths:  # a session recognised as a lead since: its earlier calls move
+        t = usage["transcripts"].get(path)
+        if t is None:
+            continue
+        for project in info["leads"]:
+            if project not in (t.get("leads") or []):
+                promote(data, usage, t, project, now)
+        t.update(session_id=info["session_id"], projects=info["projects"],
+                 leads=info["leads"])
     resume = usage.get("resume_at")
     if resume:
         paths = [p for p in paths if p[0] >= resume] + [p for p in paths if p[0] < resume]

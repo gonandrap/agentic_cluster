@@ -14,9 +14,12 @@ in sighted sessions that are not the project's lead (null when none): `{usage, e
 sessions}`, never in `usage` nor the order total with the client.
 
 `project_block(state, project)`: `{attributed, unattributed, total, estimated_usd: {attributed,
-unattributed, total}, sessions, missing_transcripts, skipped_lines, uncounted_api_calls,
-other_sessions, read_at}`, where attributed + unattributed = total = every call of the
-project's lead transcripts since the client started reading them, exactly, field by field.
+unattributed, total}, sessions, missing_transcripts, skipped_lines, other_sessions, ignored,
+uncounted, read_at}`, where attributed + unattributed = total = every counted call of the
+project's lead transcripts, exactly, field by field. `ignored` (turns naming no order in
+sighted sessions that are not a lead) and `uncounted` (calls past the client's bound on counted
+ids) are reported usages too: summed over the projects, attributed + unattributed +
+other_sessions + ignored + uncounted = every distinct call the client read.
 """
 
 import json
@@ -147,7 +150,10 @@ def project_block(state: dict[str, Any], project: str,
             "missing_transcripts": sorted(t.get("session_id") for t in mine
                                           if t.get("missing")),
             "skipped_lines": sum(int(t.get("skipped_lines") or 0) for t in mine),
-            "uncounted_api_calls": sum(int(t.get("uncounted_calls") or 0) for t in mine),
+            "ignored": usage_of(_merge([((lu.get("ignored") or {}).get(project) or {}).get(
+                "by_model")])),
+            "uncounted": usage_of(_merge([((lu.get("uncounted") or {}).get(project) or {}).get(
+                "by_model")])),
             "unpriced_models": prices.unpriced(whole, table),
             "other_sessions": _other([o for o in (lu.get("other") or {}).values()
                                       if o.get("project") == project], table),

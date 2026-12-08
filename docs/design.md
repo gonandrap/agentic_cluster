@@ -345,8 +345,11 @@ not measured) and `estimated_usd_total_with_client` (null when either part is). 
 unattributed, total` (reported usages: attributed + unattributed = total, field by field = every
 call of the project's lead transcripts since the client began reading them), `estimated_usd:
 {attributed, unattributed, total}, sessions` (the lead sessions), `missing_transcripts,
-skipped_lines` (transcript lines too long to read), `uncounted_api_calls` (calls past the
-client's bound on counted ids: an under-count), `unpriced_models, other_sessions, read_at}`.
+skipped_lines` (transcript lines too long to read), `unpriced_models, other_sessions`,
+`ignored` (a reported usage: turns naming no order in sighted sessions that are not a lead),
+`uncounted` (a reported usage: calls past the client's bound on counted ids, an under-count),
+`read_at}`. Summed over the projects, attributed + unattributed + other_sessions + ignored +
+uncounted = every distinct call the client read.
 Which sessions are a project's lead, and how turns name orders: docs/client.md "Lead cost". `report --json` also carries `prices` (the price
 table's `as_of`, `source`, `note`, `file`). The human-readable report prints one `client lead`
 line, the order total with it, and a `project lead` footer.

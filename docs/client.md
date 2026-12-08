@@ -141,10 +141,16 @@ model call (`src/cluster/thin_client/leadcost.py`):
   swallowed: a sighting never slows or fails a verb. A plain `cluster status` names no order and
   records nothing.
 - **Which sessions count.** A sighted session is project P's **lead** when its cwd is inside P's
-  registered checkout (`lead_checkouts`), or, for a project with none registered, when its name
-  is `cluster-lead-<P>`. A lead's whole transcript counts for P. Any other sighted session (one
-  that merely ran a verb) adds only its turns that name an order, shown apart as
-  `other_sessions` and never in the order total; the rest of its transcript is counted nowhere.
+  registered checkout (`lead_checkouts`; with nested checkouts, the longest one holding the cwd
+  wins), or, for a project with none registered, when its name is `cluster-lead-<P>`. A lead's
+  whole transcript counts for P. Any other sighted session (one that merely ran a verb) adds its
+  turns that name an order to `other_sessions` (never in the order total) and the rest to
+  `ignored`. Both are also kept on its transcript, so when the session is recognised as P's lead
+  later (a later sighting gives its name or cwd, or `lead_checkouts` changes), they move to P's
+  attributed and unattributed buckets: a role decided late loses nothing. A lead that stops being
+  one keeps what it added. Every call read is in exactly one class: attributed, unattributed,
+  `other_sessions`, `ignored` or `uncounted`; summed over the projects they are every distinct
+  call read.
 - **Folding.** The loop moves the spool aside and folds it into `state.json` `lead_calls`: per order
   (and per project), each session's `{transcript, name, cwd, first, last, calls}`. A lead
   restarted under a new session id is a second session of the same order; both are read.
@@ -172,8 +178,14 @@ model call (`src/cluster/thin_client/leadcost.py`):
   twice. Every call counts at most once across all transcripts and subagent files, by its
   message id: a forked or resumed session copies earlier messages, ids included, into a new file.
   The counted ids are 8-byte digests appended to `client/lead_seen.bin`, at most 1,000,000 (8 MB);
-  past that bound a new call is not counted (`uncounted_api_calls`), an under-count, never a
-  double count. The ids are saved before the state, so a crash in between under-counts too. A
+  past that bound a new call is not counted (`uncounted`), an under-count, never a double count.
+  The state is the single source of truth: `lead_usage.seen_bytes` records how much of that file
+  its counts cover. Each read first cuts the file back to that length, then appends its ids, then
+  writes the state with the new length. A crash after the append, a failed state write or a torn
+  tail leaves bytes past `seen_bytes`; they are cut at the next read, and the calls they stood for
+  are read again from the committed offsets and counted then: a crash at any point loses nothing
+  and counts nothing twice. Only one loop runs per home (`client.lock`, taken by `client run`
+  and `--once`), so one process owns the file. A
   file that is no longer the one read (another inode, shorter than the position, or other bytes
   just before it) is read again from its start (`resets`); its calls already counted are skipped
   by id. A line longer than 32 MiB is skipped unparsed, streamed past, never held whole
@@ -196,7 +208,7 @@ model call (`src/cluster/thin_client/leadcost.py`):
 `cluster status` and `cluster report --order` show it (design 2.5 "Client lead"): `client_lead`
 per order (with `other_sessions`), `usage_total_with_client` and
 `estimated_usd_total_with_client` in its totals, and per project the attributed, unattributed and
-total usage of the lead, `other_sessions`, `skipped_lines` and `uncounted_api_calls`.
+total usage of the lead, `other_sessions`, `ignored`, `uncounted` and `skipped_lines`.
 
 ## Configuration: `$CLUSTER_HOME/client.toml`
 
@@ -245,10 +257,11 @@ waited at the last tick (`held_why`), the orders waiting at `finishing` on anoth
 project leads' sessions and usage ("Lead cost"): `lead_calls` (`{orders: {order_id: {project,
 sessions: {session_id: {transcript, name, cwd, first, last, calls}}}}, projects: {project:
 {session_id: ...}}}`) and `lead_usage` (`{orders: {order_id: {project, by_model,
-subagent_by_model, sessions, last, pruned}}, other: {order_id: ...the same}, unattributed:
-{project: {by_model, subagent_by_model, sessions, last}}, transcripts: {path: {session_id,
-projects, leads, offset, ino, tail, skipping, skipped_lines, open, carry, turns, subagents,
-missing, resets, mtime, uncounted_calls, ignored_calls, pruned}}, resume_at, read_at}`;
+subagent_by_model, sessions, last, pruned}}, other: {order_id: ...the same}, unattributed,
+ignored, uncounted: {project: {by_model, subagent_by_model, sessions, last}}, transcripts:
+{path: {session_id, projects, leads, offset, ino, tail, skipping, skipped_lines, open, carry,
+turns, subagents, held: {other: {order_id: counts}, ignored: {project: counts}}, missing,
+resets, mtime, pruned}}, seen_bytes, resume_at, read_at}`;
 `by_model`: `{model: {input, output, cache_read, cache_write, cache_write_5m, cache_write_1h,
 cache_write_unsplit, api_units}}`, 720720 units per call). Sightings wait in `lead_calls.jsonl`
 (append only) until the loop folds them; the counted message ids are in `lead_seen.bin`. An order record also keeps its `cluster_id` (from its events). It is rewritten

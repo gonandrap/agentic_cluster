@@ -611,15 +611,20 @@ class Client:
         read outside the state's lock, on a snapshot, within a per-tick budget (`client push`,
         `answer` and `inbox` never wait on it); the lock is taken again only to write
         `lead_usage` and `lead_calls` back, and only when something changed. Only this step
-        writes those two keys. The counted message ids are saved first, so a crash before the
-        state is written under-counts, never counts twice. A failure is logged and the next
-        read starts where the last saved one stopped"""
+        writes those two keys. The state is the single source of truth: it records how much of
+        the id store (`leadcost.Seen`) its counts cover (`seen_bytes`). Each read first cuts
+        the store back to that length, then appends this tick's ids, then writes the state
+        with the new length. A crash or a failed write anywhere leaves ids the state does not
+        cover; they are cut at the next read and their calls read and counted again from the
+        committed offsets: nothing lost, nothing counted twice. A failure is logged and the
+        next read starts where the last saved one stopped"""
         if not self.cfg.lead_cost:
             return
         now = self.clock()
         if now < self.next_lead_read:
             return
         self.next_lead_read = now + self.cfg.poll_seconds
+        committed: int | None = None
         try:
             files = leadcost.take_spool(self.state.dir)
             if files:
@@ -627,17 +632,22 @@ class Client:
                     leadcost.fold(data, files)
                 leadcost.drop_spool(files)
             snap = self.state.peek()
-            self.lead_seen.load()
+            committed = int((snap.get("lead_usage") or {}).get("seen_bytes") or 0)
+            self.lead_seen.sync(committed)
             changed = leadcost.read(snap, now, self.cfg.lead_settle_minutes * 60,
                                     self.lead_seen, checkouts=self.cfg.lead_checkouts,
                                     keep_days=self.cfg.lead_keep_days)
             if changed:
-                self.lead_seen.flush()
+                snap["lead_usage"]["seen_bytes"] = self.lead_seen.flush()
                 with self.state.transaction() as data:
                     data["lead_usage"] = snap["lead_usage"]
                     data["lead_calls"] = snap["lead_calls"]
         except Exception as exc:  # noqa: BLE001 - lead usage is a report, never a stop
-            self.lead_seen.discard()
+            if committed is not None:
+                try:  # this tick's ids are not committed: cut them, so they count next read
+                    self.lead_seen.sync(committed)
+                except OSError:
+                    pass  # cut at the next read's sync
             self.log(f"lead usage not read: {exc!r}")
 
     # -- the loop
