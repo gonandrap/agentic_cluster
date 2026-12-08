@@ -68,6 +68,14 @@
         "reviewer": {"agent": "agents/reviewer-codex.md"},
         "integrator": {"agent": "agents/integrator-codex.md"}
       }
+    },
+    "agy": {
+      "roles": {
+        "lead": {"agent": "agents/lead-agy.md"},
+        "worker": {"agent": "agents/worker-agy.md"},
+        "reviewer": {"agent": "agents/reviewer-agy.md"},
+        "integrator": {"agent": "agents/integrator-agy.md"}
+      }
     }
   }
 }

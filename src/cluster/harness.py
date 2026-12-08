@@ -52,7 +52,7 @@ VENDOR_ROLE_KEYS = ("agent", "model", "effort")
 VENDOR_OPTIONS: dict[str, dict[str, Any]] = {
     "codex": {"sandbox": ("read-only", "workspace-write"), "tool_mode": ("direct", "code"),
               "turn_idle_timeout_min": int},
-    "agy": {"tool_permission": None, "turn_idle_timeout_min": int}}
+    "agy": {"turn_idle_timeout_min": int}}
 #: Efforts per vendor, for `vendors.<name>.roles.<role>.effort` (`vendors` itself imports
 #: this module; the adapters' sets are the same, checked in their tests)
 VENDOR_EFFORTS = {"codex": ("minimal", "low", "medium", "high", "xhigh"),

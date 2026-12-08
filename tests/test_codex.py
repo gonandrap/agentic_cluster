@@ -710,7 +710,7 @@ def _bundle_copy(tmp_path: Path, mutate=None) -> Path:
     ({"codex": {"color": "red"}}, "vendors.codex.color: unknown key"),
     ({"codex": {"sandbox": "danger-full-access"}}, "vendors.codex.sandbox: must be one of"),
     ({"codex": {"tool_permission": "x"}}, "vendors.codex.tool_permission: unknown key"),
-    ({"agy": {"tool_permission": ""}}, "vendors.agy.tool_permission: must be a non-empty"),
+    ({"agy": {"tool_permission": "x"}}, "vendors.agy.tool_permission: unknown key"),
     ({"codex": {"roles": []}}, "vendors.codex.roles: must be an object"),
     ({"codex": {"roles": {"boss": {}}}}, "vendors.codex.roles.boss: unknown role"),
     ({"codex": {"roles": {"lead": "x"}}}, "vendors.codex.roles.lead: must be an object"),
@@ -734,7 +734,7 @@ def test_the_default_bundle_ships_codex_variants_for_every_role():
         assert bundle.manifest["vendors"]["codex"]["roles"][role] == {
             "agent": f"agents/{role}-codex.md"}
         assert bundle.agent_for("codex", role).prompt != bundle.agents[role].prompt
-    assert harness.vendor_role(bundle, "agy", "lead") == {}
+    assert harness.vendor_role(bundle, "agy", "lead") == {"agent": "agents/lead-agy.md"}
 
 
 # -- capability branches
