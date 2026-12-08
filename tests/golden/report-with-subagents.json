@@ -1,0 +1,275 @@
+{
+ "client_lead": null,
+ "client_lead_project": null,
+ "contract": 1,
+ "main_pr": 20,
+ "ok": true,
+ "order_id": "o-1",
+ "order_waits": [],
+ "prices": {
+  "as_of": "2026-11-03",
+  "note": "list prices; an estimate (plan usage is not billed this way)",
+  "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+ },
+ "prs": [
+  {
+   "base": "cluster/k-o-1",
+   "ci_red_repairs": 0,
+   "ci_state": "green",
+   "first_review_at": 1796119250.0,
+   "first_review_started_at": 1796119240.0,
+   "first_verdict_at": 1796119250.0,
+   "main": false,
+   "merged_at": 1796119260.0,
+   "number": 11,
+   "opened_at": 1796119230.0,
+   "redrives": 0,
+   "repair_time_s": 0.0,
+   "review_rounds": 1,
+   "review_state": "pass",
+   "review_time_s": 10.0,
+   "reviews": [
+    {
+     "duration_s": 10.0,
+     "findings": 0,
+     "reviewer_session_id": "s-r1",
+     "reviewer_usage": {
+      "api_calls": 1,
+      "cache_hit_rate": 0.9901,
+      "cache_read": 1000,
+      "cache_write": 0,
+      "cache_write_1h": 0,
+      "cache_write_5m": 0,
+      "input": 10,
+      "output": 5
+     },
+     "round": 1,
+     "started_at": 1796119240.0,
+     "verdict": "pass",
+     "verdict_at": 1796119250.0
+    }
+   ],
+   "state": "merged",
+   "task_id": "t-1",
+   "wait_before_review_s": 10.0
+  }
+ ],
+ "rounds": [
+  {
+   "first_pass_prs": 1,
+   "first_pass_rate": 1.0,
+   "kind": "build",
+   "prs": [
+    11
+   ],
+   "ready_at": 1796119280.0,
+   "repair_time_s": 0.0,
+   "review_rounds": 1,
+   "review_time_s": 10.0,
+   "reviewed_prs": 1,
+   "round": 1,
+   "sessions": {
+    "lead": 1,
+    "reviewer": 1,
+    "worker": 2
+   },
+   "started_at": 1796119210.0,
+   "usage": {
+    "lead": {
+     "api_calls": 2,
+     "cache_hit_rate": 0.8475,
+     "cache_read": 2000,
+     "cache_write": 250,
+     "cache_write_1h": 50,
+     "cache_write_5m": 200,
+     "input": 110,
+     "output": 10
+    },
+    "reviewer": {
+     "api_calls": 1,
+     "cache_hit_rate": 0.9901,
+     "cache_read": 1000,
+     "cache_write": 0,
+     "cache_write_1h": 0,
+     "cache_write_5m": 0,
+     "input": 10,
+     "output": 5
+    },
+    "worker": {
+     "api_calls": 2,
+     "cache_hit_rate": 0.6231,
+     "cache_read": 2000,
+     "cache_write": 200,
+     "cache_write_1h": 0,
+     "cache_write_5m": 200,
+     "input": 1010,
+     "output": 905
+    }
+   },
+   "usage_total": {
+    "api_calls": 5,
+    "cache_hit_rate": 0.7599,
+    "cache_read": 5000,
+    "cache_write": 450,
+    "cache_write_1h": 50,
+    "cache_write_5m": 400,
+    "input": 1130,
+    "output": 920
+   },
+   "wait_before_review_s": 10.0
+  }
+ ],
+ "sessions": [
+  {
+   "cache_hit_rate": 0.8475,
+   "resume_cache_writes": [],
+   "resumes": 0,
+   "role": "lead",
+   "session_id": "s-lead",
+   "state": "ended",
+   "task_id": null,
+   "usage": {
+    "api_calls": 2,
+    "cache_hit_rate": 0.8475,
+    "cache_read": 2000,
+    "cache_write": 250,
+    "cache_write_1h": 50,
+    "cache_write_5m": 200,
+    "input": 110,
+    "output": 10
+   }
+  },
+  {
+   "cache_hit_rate": 0.6231,
+   "resume_cache_writes": [],
+   "resumes": 0,
+   "role": "worker",
+   "session_id": "s-w1",
+   "state": "ended",
+   "task_id": "t-1",
+   "usage": {
+    "api_calls": 2,
+    "cache_hit_rate": 0.6231,
+    "cache_read": 2000,
+    "cache_write": 200,
+    "cache_write_1h": 0,
+    "cache_write_5m": 200,
+    "input": 1010,
+    "output": 905
+   }
+  },
+  {
+   "cache_hit_rate": 0.9901,
+   "resume_cache_writes": [],
+   "resumes": 0,
+   "role": "reviewer",
+   "session_id": "s-r1",
+   "state": "ended",
+   "task_id": "t-1",
+   "usage": {
+    "api_calls": 1,
+    "cache_hit_rate": 0.9901,
+    "cache_read": 1000,
+    "cache_write": 0,
+    "cache_write_1h": 0,
+    "cache_write_5m": 0,
+    "input": 10,
+    "output": 5
+   }
+  },
+  {
+   "cache_hit_rate": null,
+   "resume_cache_writes": null,
+   "resumes": 0,
+   "role": "worker",
+   "session_id": "s-none",
+   "state": "ended",
+   "task_id": "t-2",
+   "usage": null
+  }
+ ],
+ "state": "merged",
+ "title": "t",
+ "totals": {
+  "ci_red_repairs": 0,
+  "estimated_usd": {
+   "lead": 0.0024,
+   "reviewer": 0.0002,
+   "worker": 0.0235
+  },
+  "estimated_usd_total": 0.0261,
+  "estimated_usd_total_with_client": null,
+  "first_pass_prs": 1,
+  "first_pass_rate": 1.0,
+  "prs": 1,
+  "redrives": 0,
+  "repair_time_s": 0.0,
+  "review_rounds": 1,
+  "review_time_s": 10.0,
+  "reviewed_prs": 1,
+  "rounds": 1,
+  "sessions": {
+   "lead": 1,
+   "reviewer": 1,
+   "worker": 2
+  },
+  "sessions_without_usage": {
+   "worker": 1
+  },
+  "usage": {
+   "lead": {
+    "api_calls": 2,
+    "cache_hit_rate": 0.8475,
+    "cache_read": 2000,
+    "cache_write": 250,
+    "cache_write_1h": 50,
+    "cache_write_5m": 200,
+    "input": 110,
+    "output": 10
+   },
+   "reviewer": {
+    "api_calls": 1,
+    "cache_hit_rate": 0.9901,
+    "cache_read": 1000,
+    "cache_write": 0,
+    "cache_write_1h": 0,
+    "cache_write_5m": 0,
+    "input": 10,
+    "output": 5
+   },
+   "worker": {
+    "api_calls": 2,
+    "cache_hit_rate": 0.6231,
+    "cache_read": 2000,
+    "cache_write": 200,
+    "cache_write_1h": 0,
+    "cache_write_5m": 200,
+    "input": 1010,
+    "output": 905
+   }
+  },
+  "usage_total": {
+   "api_calls": 5,
+   "cache_hit_rate": 0.7599,
+   "cache_read": 5000,
+   "cache_write": 450,
+   "cache_write_1h": 50,
+   "cache_write_5m": 400,
+   "input": 1130,
+   "output": 920
+  },
+  "usage_total_with_client": {
+   "api_calls": 5,
+   "cache_hit_rate": 0.7599,
+   "cache_read": 5000,
+   "cache_write": 450,
+   "cache_write_1h": 50,
+   "cache_write_5m": 400,
+   "input": 1130,
+   "output": 920
+  },
+  "wait_before_review_s": 10.0
+ },
+ "waited_on_orders_s": 0,
+ "waiting": null
+}

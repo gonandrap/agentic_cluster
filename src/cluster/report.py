@@ -24,13 +24,17 @@ is the wait under way at `finishing` (as `status`'s, null when none), `order_wai
 ones (`orderwait.history`: `{since, until, waited_s, paused_s, edges, on, reason}`; one that
 cleared but whose end the queue has not recorded yet is listed as ended when it cleared), and
 `waited_on_orders_s` their sum plus the one under way. Paused time is never waiting.
+
+`cost` (additive) is the order's cost object (`ordercost`: list-price dollars per role with the
+sessions' subagents, coverage, gaps, time context); `cluster report --orders` lists it per order
+in a date range (`ordercost.listing`, `render_orders`).
 """
 
 import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from . import CONTRACT, db, graph, leadview, orderwait, prices, telemetry
+from . import CONTRACT, db, graph, leadview, ordercost, orderwait, prices, telemetry
 from .errors import VerbError
 
 #: `cluster report --help`: what the times and durations are
@@ -69,10 +73,11 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
             # counted as ended at the time it cleared, so the total never leaves it out
             ended.append(orderwait.settle(conn, order_id, seen, now,
                                           "cleared (recorded at the queue's next tick)"))
+        client = leadview.client_state()
+        cost = ordercost.order_cost(conn, o, table, client, now)
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "state": p["state"], "ci_state": p["ci_state"], "review_state": p["review_state"],
             "main": p["number"] == o["main_pr"], **tel["prs"][p["number"]]} for p in rows]
-    client = leadview.client_state()
     lead = leadview.order_block(client, order_id, table)
     leadview.extend_totals(tel["totals"], lead)
     waited = sum(float(w.get("waited_s") or 0.0) for w in ended)
@@ -84,10 +89,11 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
             "waited_on_orders_s": round(waited, 1),
             "client_lead": lead,
             "client_lead_project": leadview.project_block(client, o["project"], table),
-            "prices": table.describe(),
+            "prices": table.describe(), "cost": cost,
             "sessions": [{"session_id": s["session_id"], "role": s["role"],
                           "task_id": s["task_id"], "state": s["state"],
                           "usage": telemetry.session_usage(s["usage"]),
+                          "subagents": tel["subagents"].get(s["session_id"]),
                           **tel["sessions"][s["session_id"]]} for s in srows]}
 
 
@@ -286,4 +292,78 @@ def render(r: dict[str, Any]) -> str:
              *_usage_cells(s["usage"])] for s in r["sessions"]]
     out += ["", "Sessions (resume writes: cache write of the first call after each resume)"]
     out += _table(["session", "role", "resumes", "resume writes", *USAGE_HEAD], sess)
+    if r.get("cost") is not None:
+        out += ["", *_cost_lines(r["cost"])]
+    return "\n".join(out)
+
+
+# -- the order cost (`ordercost`)
+
+#: `usd_by_role`'s columns
+ROLE_COLS = ("lead", "workers", "reviewers", "integrator", "client_lead")
+
+
+def _role_cell(v: dict[str, Any] | None) -> str:
+    if v is None:
+        return "-"
+    sub = v.get("subagents")
+    return _usd(v.get("usd")) + (f" (sub {_usd(sub)})" if sub else "")
+
+
+def _cost_lines(c: dict[str, Any]) -> list[str]:
+    cov = c["coverage"]
+    ls = c["lead_spend"]
+    return [
+        f"Cost (list prices as of {c['prices_as_of']}; an estimate"
+        + ("; includes estimated shares" if c["estimated"] else "") + ")",
+        f"  total ~{_usd(c['usd_total'])}"
+        + ("" if c["usd_complete"] else " (INCOMPLETE: a gap below may hide dollars)")
+        + "; " + ", ".join(f"{k} {_role_cell(c['usd_by_role'].get(k))}" for k in ROLE_COLS),
+        f"  coverage: sessions {cov['sessions_with_usage']}/{cov['sessions']}, calls priced"
+        f" {_n(cov['calls_priced'])}/{_n(cov['calls_read'])}",
+        "  gaps: " + (", ".join(c["known_gaps"]) or "none"),
+        f"  time: wall {_dur(c['wall_s'])}, held before release"
+        f" {_dur(c['held_before_release_s'])}, paused (usage limit)"
+        f" {_dur(c['paused_usage_limit_s'])}, paused (other) {_dur(c['paused_other_s'])},"
+        f" waiting on orders {_dur(c['waiting_on_orders_s'])}, ready for main"
+        f" {_dur(c['ready_for_main_s'])}, working {_dur(c['working_s'])}",
+        f"  cluster lead while waiting: {_n(ls['waiting']['api_calls'])} calls"
+        f" ~{_usd(ls['waiting']['usd'])}; while working: {_n(ls['working']['api_calls'])} calls"
+        f" ~{_usd(ls['working']['usd'])}; unplaced {_n(ls['unplaced']['api_calls'])} calls"
+        " (estimated)"]
+
+
+def render_orders(r: dict[str, Any]) -> str:
+    """`report --orders` without `--json`: one row per order, then the reconciliation"""
+    rows = [[c["order_id"], c["project"], c["state"], _t(c["pushed_at"]), _t(c["merged_at"]),
+             _usd(c["usd_total"]) + ("" if c["usd_complete"] else "*"),
+             *(_role_cell(c["usd_by_role"].get(k)) for k in ROLE_COLS),
+             "yes" if c["estimated"] else "no", str(len(c["known_gaps"]))]
+            for c in r["orders"]]
+    out = [f"orders pushed from {_t(r['since'])} to {_t(r['until'])} (UTC)"
+           + (f", project {r['project']}" if r["project"] else "")
+           + f"; list prices as of {r['prices']['as_of']} (estimates)", ""]
+    out += _table(["order", "project", "state", "pushed", "merged", "usd", *ROLE_COLS,
+                   "estimated", "gaps"], rows)
+    out.append("  usd*: incomplete (a gap may hide dollars: unpriced calls, subagents not"
+               " read yet or capped, client lead not measured, ...); gaps: `--json` names"
+               " them")
+    rc = r["reconciliation"]
+    cl = rc["cluster"]["overall"]
+    out += ["", f"cluster sessions: {_n(cl['store']['api_calls'])} calls in the store, "
+            f"{_n(cl['sum_over_orders']['api_calls'])} over the orders (sum of parts)"
+            + ("" if cl["balanced"] else " (NOT BALANCED)")]
+    lead = rc["client_lead"]
+    if lead is None:
+        out.append("client lead: not measured")
+    else:
+        o = lead["overall"]
+        out.append("client lead (all time): attributed"
+                   f" {_n(o['attributed_to_orders']['api_calls'])}"
+                   f" + unattributed {_n(o['unattributed']['api_calls'])} + other sessions"
+                   f" {_n(o['other_sessions']['api_calls'])} + ignored"
+                   f" {_n(o['ignored']['api_calls'])} + uncounted"
+                   f" {_n(o['uncounted']['api_calls'])} = {_n(o['sum']['api_calls'])} calls;"
+                   f" read {_n((o['read'] or {}).get('api_calls'))}"
+                   + {True: "", False: " (NOT BALANCED)", None: ""}[o["balanced"]])
     return "\n".join(out)

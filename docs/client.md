@@ -206,9 +206,16 @@ model call (`src/cluster/thin_client/leadcost.py`):
   never reads any of this; `cluster status` and `cluster report` only read `state.json`.
 
 `cluster status` and `cluster report --order` show it (design 2.5 "Client lead"): `client_lead`
-per order (with `other_sessions`), `usage_total_with_client` and
+per order (with `other_sessions`, and its subagents as their own line `subagents: {usage,
+by_model, estimated_usd}`), `usage_total_with_client` and
 `estimated_usd_total_with_client` in its totals, and per project the attributed, unattributed and
-total usage of the lead, `other_sessions`, `ignored`, `uncounted` and `skipped_lines`.
+total usage of the lead, `other_sessions`, `ignored`, `uncounted`, `skipped_lines` and
+`subagents` (the lead's subagents on the project's orders, and those attributable to none).
+
+**Reconciliation.** Besides the buckets, every distinct call read is counted once more, whatever
+bucket it lands in: `lead_usage.read` (`{by_model, since}`; on a state from before it, it starts
+from the buckets' sum at `since`). `cluster report --orders` (design 2.5 "Order cost") compares
+the two exactly: attributed + unattributed + other_sessions + ignored + uncounted = read.
 
 ## Configuration: `$CLUSTER_HOME/client.toml`
 

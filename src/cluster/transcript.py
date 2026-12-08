@@ -25,6 +25,7 @@ to it), so a shrink is handled as above whatever its cause.
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,8 @@ class Call:
     #: The cache write split by lifetime (`usage.cache_creation`); None when the entry has none
     cache_write_5m: int | None = None
     cache_write_1h: int | None = None
+    #: The entry's `timestamp` (Unix seconds), None when it has none or it does not parse
+    ts: float | None = None
 
     @property
     def reads(self) -> int:
@@ -130,6 +133,11 @@ class Usage:
         """The last turn with calls (the latest wake, or the first turn if it is the only)"""
         return next((t for t in reversed(self.turns) if t.calls), None)
 
+    def call_span(self) -> tuple[float | None, float | None]:
+        """The first and last timestamp of this read's calls (None when none had one)"""
+        times = [c.ts for c in self.calls if c.ts is not None]
+        return (min(times), max(times)) if times else (None, None)
+
     @property
     def context_now(self) -> int | None:
         """The context the next call starts from: the last call's reads plus its output"""
@@ -176,6 +184,16 @@ def add_by_model(into: dict[str, dict[str, Any]], more: dict[str, dict[str, Any]
 
 def _int(v: Any) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+def _timestamp(obj: dict[str, Any]) -> float | None:
+    raw = obj.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _prompt_kind(obj: dict[str, Any]) -> str | None:
@@ -254,5 +272,6 @@ def usage(path: Path | str, from_offset: int = 0, *, last_message_id: str | None
             mid, str(model or ""), _int(u.get("input_tokens")), _int(u.get("output_tokens")),
             _int(u.get("cache_read_input_tokens")), _int(u.get("cache_creation_input_tokens")),
             _int(split.get("ephemeral_5m_input_tokens")) if isinstance(split, dict) else None,
-            _int(split.get("ephemeral_1h_input_tokens")) if isinstance(split, dict) else None))
+            _int(split.get("ephemeral_1h_input_tokens")) if isinstance(split, dict) else None,
+            _timestamp(obj)))
     return Usage(offset, offset + end + 1, turns, last)

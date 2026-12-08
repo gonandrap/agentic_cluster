@@ -37,6 +37,9 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`), resting ones not.
 - `turns`: at each turn end, `record_usage` and `refresh_from_worktree` (`git diff`); a
   session that ended or was lost is counted once more (`record_usage`), turn end or not.
+- `subagents`: the sessions' subagent transcripts, counted within one byte and time budget per
+  tick for every order together (`subagents.Counter`; `subagent_tick_bytes`,
+  `subagent_tick_s`, `subagent_file_cap`), resumed across ticks until nothing is left.
 - `redrive`: a turn that ended on the usage limit pauses its order (`usage_limit`) until the
   reset; a lead's, worker's or integrator's turn that ended on another API error is mailed to
   continue, `review_redrives` times at most (`redrive.session_errors`).
@@ -111,6 +114,7 @@ from . import (
     reopen,
     roster,
     sessions,
+    subagents,
     units,
     waitverb,
     worktrees,
@@ -135,7 +139,8 @@ from .lead_verbs import task_overrides
 from .orders import order_row
 
 STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
-          "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "redrive",
+          "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "subagents",
+          "redrive",
           "stalled", "graph", "tasks", "queue", "cleanup")
 LOCK_NAME = "supervisor.lock"
 #: Order states whose sessions work
@@ -204,6 +209,12 @@ class Config:
     #: re-drives of a session's turns that ended on an API error
     reviewer_idle_s: float = redrive.REVIEWER_IDLE_S
     review_redrives: int = redrive.REDRIVES
+    #: The subagents stage's budget per tick, for every order together: bytes read, seconds
+    #: spent; what is left resumes at the next ticks. A subagent file is read no further than
+    #: `subagent_file_cap` bytes (a gap of its order's cost, never silent)
+    subagent_tick_bytes: int = subagents.TICK_BYTES
+    subagent_tick_s: float = subagents.TICK_S
+    subagent_file_cap: int = subagents.FILE_CAP
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
     #: Transient setup failures (git) before a `starting` order fails
@@ -272,6 +283,8 @@ class Supervisor:
         self.blocked_since: dict[str, float] = {}
         #: session id -> (last turn end, ended): what `stage_turns` last counted
         self.turns: dict[str, tuple[float | None, bool]] = {}
+        #: the subagents stage's memory (each order's counted ids, who was served last)
+        self.subagents = subagents.Counter()
         #: session id -> the turn end whose transcript `stage_redrive` already read
         self.error_turns: dict[str, float] = {}
         self.threads: dict[str, threading.Thread] = {}
@@ -1005,6 +1018,14 @@ class Supervisor:
                         done["paths_error"] = str(exc)[:200]
             out[sid] = done
         return out
+
+    def stage_subagents(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """Count the subagent transcripts of the orders' cluster sessions within one budget
+        per tick (`subagents.Counter`): a session is read again after each count of it, and
+        for as long as bytes are left in its files, whatever its turns do"""
+        return self.subagents.tick(conn, now, tick_bytes=self.config.subagent_tick_bytes,
+                                   tick_s=self.config.subagent_tick_s,
+                                   file_cap=self.config.subagent_file_cap)
 
     def stage_redrive(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """A session whose turn ended on the usage limit pauses its order until the reset; a

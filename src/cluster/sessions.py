@@ -1156,7 +1156,8 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
     file shorter than the offset, or a `transcript_path` other than the one counted, adds
     nothing: the offset moves to the file's end. Compare-and-set on the offset and `usage`,
     so two readers never count a stretch twice; None when nothing changed or another reader
-    won."""
+    won. The event carries the counted calls' first and last timestamp (`calls_first_at`,
+    `calls_last_at`). The session's subagent files are counted apart (`subagents`)."""
     row = session_row(conn, session_id)
     path = row["transcript_path"]
     if not path:
@@ -1225,6 +1226,7 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
         if cur.rowcount != 1:
             return None
         if wake is not None:
+            first_at, last_at = u.call_span()
             events.append_for_order(
                 conn, "session", row["order_id"], session_id=session_id, role=row["role"],
                 task_id=row["task_id"], parent_session_id=row["parent_session_id"],
@@ -1232,7 +1234,8 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
                 api_calls=wake.api_calls, first_call_reads=wake.first_call_reads,
                 last_call_reads=wake.last_call_reads, start_context=start,
                 start_context_target=target, usage=wake.totals(),
-                counted={**u.totals(), **split})
+                counted={**u.totals(), **split}, calls_first_at=first_at,
+                calls_last_at=last_at)
     return u
 
 
