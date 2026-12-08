@@ -12,6 +12,8 @@ pins those down so a change in them is noticed.
 """
 
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -871,11 +873,14 @@ def test_notebook_edit_uses_its_path_key():
     assert decide("NotebookEdit", {"notebook_path": "nb.ipynb"}) is None
 
 
-def test_write_through_a_symlink_is_judged_by_its_target(tmp_path):
-    link = tmp_path / "innocent.json"
-    (tmp_path / ".claude").mkdir()
-    link.symlink_to(tmp_path / ".claude" / "settings.json")
-    assert decide("Write", {"file_path": str(link), "content": "{}"}) == "claude_settings"
+def test_write_through_a_symlink_is_judged_by_its_target():
+    # the link in `/tmp` (by that name), a write area: allowed as named, refused by its target.
+    # Not the test's tmp directory, which lies outside the write area (conftest)
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        link = Path(d) / "innocent.json"
+        (Path(d) / ".claude").mkdir()
+        link.symlink_to(Path(d) / ".claude" / "settings.json")
+        assert decide("Write", {"file_path": str(link), "content": "{}"}) == "claude_settings"
 
 
 @pytest.mark.parametrize("role", ["lead", "reviewer"])
