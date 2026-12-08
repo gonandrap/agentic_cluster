@@ -187,8 +187,22 @@ def _pending(conn: sqlite3.Connection, s: sqlite3.Row) -> bool:
     if conn.execute("SELECT 1 FROM questions WHERE asker_session_id = ? AND state = 'answered'"
                     " AND answer_delivered_at IS NULL LIMIT 1", (session_id,)).fetchone():
         return True
-    return conn.execute("SELECT 1 FROM events WHERE order_id = ? AND id > ? LIMIT 1",
-                        (s["order_id"], floor_cursor(conn, s))).fetchone() is not None
+    return _events_pending(conn, s)
+
+
+def _events_pending(conn: sqlite3.Connection, s: sqlite3.Row) -> bool:
+    """An event past the cursor that this session's digest prints a line for. Events that print
+    nothing for it (an `answered`, the asker's `answer_delivered`, the un-park's `session` and
+    `task_state`, ...) are no item: they would wake an idle lead (the supervisor's LEAD_ITEMS
+    resume) for an empty digest. A full scan window counts as an item, so `collect` moves the
+    cursor past it"""
+    found = conn.execute("SELECT type, payload FROM events WHERE order_id = ? AND id > ?"
+                         " ORDER BY id LIMIT ?",
+                         (s["order_id"], floor_cursor(conn, s), SCAN_LIMIT)).fetchall()
+    if len(found) >= SCAN_LIMIT:
+        return True
+    return any(event_line(conn, s, {"type": r["type"], **json.loads(r["payload"])}) is not None
+               for r in found)
 
 
 def collect(conn: sqlite3.Connection, session_id: str, now: float,
@@ -210,12 +224,12 @@ def collect(conn: sqlite3.Connection, session_id: str, now: float,
         for q in conn.execute("SELECT * FROM questions WHERE asker_session_id = ? AND"
                               " state = 'answered' AND answer_delivered_at IS NULL"
                               " ORDER BY answered_at", (session_id,)).fetchall():
-            qid, by = q["question_id"], q["answered_by"]
+            qid, by = q["question_id"], questions.answered_by_phrase(conn, q)
             line = f"answer to {qid} from {by}: {q['answer']}"
             if _whole(line):
                 if not d.add("answer", qid, line):
                     break
-                questions.deliver_answer(conn, qid, now)
+                questions.deliver_answer(conn, qid, now, via="wait")
             elif not d.add("answer", qid, f"answer to {qid} from {by} ({len(q['answer'])} chars;"
                            f" read it whole: cluster question show {qid}):"
                            f" {_preview(q['answer'])}", whole=False):

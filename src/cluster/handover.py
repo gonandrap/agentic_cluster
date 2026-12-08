@@ -208,6 +208,6 @@ def transfer(conn: sqlite3.Connection, order_id: str, old_lead: str, new_lead: s
         "SELECT question_id FROM questions WHERE asker_session_id = ? AND state = 'answered'"
         " AND answer_delivered_at IS NULL", (old_lead,)).fetchall()]
     for qid in answered:
-        questions.deliver_answer(conn, qid, now)
+        questions.deliver_answer(conn, qid, now, via="handover")
     return {"questions": moved, "asked": asked, "parents": parents, "messages": mail,
             "answers": answered}

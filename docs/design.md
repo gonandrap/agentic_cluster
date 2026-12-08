@@ -111,7 +111,7 @@ A single simple command from a session's Bash tool; identity and role come from 
 | `cluster ask <text>` | lead, worker, integrator | S | To the caller's parent; caller ends its turn, parked. |
 | `cluster claim <qid>` / `answer <qid> <text>` / `escalate <qid>` | lead (`answer`: also the client, 2.1) | S | On questions it owns; another order's question is `unknown_question`, nothing written. |
 | `cluster withdraw <qid>` | lead (of the question's order), the client (`--command-id`) | S | Question `withdrawn`; the asker gets a notice and un-parks. |
-| `cluster question show <qid>` | lead, worker, integrator | read | The question and its whole answer (asker or lead of its order); the asker's read delivers the answer. |
+| `cluster question show <qid>` | lead, worker, integrator | read | The question and its whole answer (asker or lead of its order); the asker's read delivers the answer. Additive: `asker_session_id, escalated_by, answered_by_role, answered_by_phrase` (who decided, as the asker is told; 3.8). |
 | `cluster send <task_id\|session_id\|lead> <text>` | lead, worker, integrator | S | Lead to its own order's workers, worker to its lead; anything else `message_refused`. |
 | `cluster inbox [--id N]` | lead, worker, integrator | read | The caller's new messages (now delivered) and recent ones; `--id`: one of its messages whole, now delivered. |
 | `cluster delivered --pr <n>` | worker, integrator | S | PR base `cluster/<id>` and head the caller's branch, checked through `gh`; task `in_queue`. |
@@ -133,7 +133,8 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `question` | `question_id, asker_session_id, owner, level, text, deadline` |
 | `claimed` | `question_id, owner, lease_until` |
 | `escalated` | `question_id, from_owner, to_owner, level, cause` (`timeout`, `explicit`, `owner_lost`) |
-| `answered` | `question_id, by` |
+| `answered` | `question_id, by`; additive (3.8 "Who hears an answer"): `asker_session_id, answered_by_role` (`client`, `lead`, ...), `escalated_by` (the owners that sent it up with `cluster escalate`, oldest first; `[]` when it only climbed by timeout), `lead_message_id` (the lead's notice of a client answer; null when none was sent). Absent on events before it existed |
+| `answer_delivered` | additive (3.8): `question_id, session_id` (the asker), `to` (`asker`), `answered_by, via` (`resume`, `wait`, `show`, `handover`; null from an older caller): the asker had the whole answer, once per question |
 | `answer_refused` | `question_id, by, current_owner, state, text` (the refused answer, shown to the owner) |
 | `question_withdrawn` | `question_id, reason` (asker's task ended; `withdrawn_by_lead`, `withdrawn_by_client`; `order_ended`, `lead_lost`) |
 | `edge` | `edge_id, kind` (`declared`, `observed`), `from, to, paths` |
@@ -150,7 +151,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `ci_not_reported` | `pr, check, head_sha, question_id, task_id`: a required check has no run at all on the PR's head `ci_absent_minutes` (default 5) after the queue first saw it; once per PR, head and check, the lead told and the client asked (`wait` or `skip-check`) |
 | `ci_check_skipped` | `pr, head_sha, check, by`: the client's `skip-check` accepted for that check on that PR at that head |
 | `reviewed` | `task_id, pr, round` (1 for the PR's first verdict, then 2, ...), `verdict` (`pass`, `fail`), `findings` (null when not given), `reviewer_session_id, started_at` (the reviewer session's start); the event's `ts` is the verdict's time |
-| `client_feedback` | `kind` (`review`: `state`, the order's state when applied; `follow_up`: `question_id`), `command_id, text` (first 500 characters), `chars` |
+| `client_feedback` | `kind` (`review`: `state`, the order's state when applied; `follow_up`: `question_id`, additive `lead_message_id` as `answered`'s), `command_id, text` (first 500 characters), `chars` |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `guard_unknown` | additive (3.2): `count, since, detail`: the push guard could not read the clone's git config (its `git` killed or timed out) `count` ticks in a row, `Config.guard_unknown_after` (default 5); once per streak; nothing held, nothing let through |
@@ -242,7 +243,11 @@ inserted `failed`. **Edge:** `active` to `dropped` (`edge_dropped`).
 `{contract, as_of, projects: {<p>: {live_count, held: [order_id, oldest first], clusters: [{order_id,
 cluster_id, title, state, reason, main_pr, tasks: [{task_id, kind, state, pr, sessions}],
 sessions, questions, prs, rounds, totals}], edges}}}`; a cluster's `sessions` are those without a task (the
-lead). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
+lead). Additive (3.8 "Who hears an answer"): each open question carries `escalated_by`, and a cluster
+carries `answers`, its latest 20 answered questions oldest first: `{question_id, asker_session_id,
+asker_role, escalated_by, answered_by, answered_by_role, answered_at, asker_delivered_at, lead_notice:
+{message_id, delivered_at, via} | null}` (the latest notice, a follow-up's included; null: none
+was sent, or the question predates it). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
 held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended order), a `held` one `held_why: {reason (cap |
 max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
 depends_on_unmet, detail, config_source}`, the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
@@ -805,6 +810,23 @@ to the clone's `.git/hooks` (pre-push after the cluster's check).
 
 Owner chain: worker or integrator, lead, `client` (states in 2.4). A former owner's late answer gets
 `answer_refused`. The parked asker resumes with the answer (past its cache TTL, at full write cost).
+
+**Who hears an answer.** The asker, always, told who decided: `from the client (not your lead)`,
+`from the client` (a lead asker), `from your lead` (the supervisor's resume, the `wait` line and
+`question show`'s `answered_by_phrase` say the same). When the client answers (or follows up on)
+a question asked by a worker, integrator or reviewer, the order's lead also gets a mail notice
+(sender `supervisor`, addressed to whoever leads the order when it is delivered, so a lead that
+ended, was replaced or rests under a usage limit or pause gets it on resume): the question, the
+client's answer (clipped at 3000 characters, with the read verb), how it reached the client, and
+that the decision is the client's, to record for the completion summary. It wakes the lead like
+any mail; nothing waits on it (the asker proceeds at once) and it is not client feedback that
+`complete` must account for. Not sent when the asker is a lead (one delivery) or the order is
+past `finishing` (`ready_for_main`, ended: no lead is woken), or `finishing` with no live lead
+session. It reopens nothing and holds no idle or stall clock (it is addressed to the lead role,
+not a session). An event no `wait` line prints for the session (`answered`, `answer_delivered`, the un-park's
+`session`/`task_state`) is not an item (`waitverb._events_pending`), so it never wakes an idle
+lead by itself: the lead is woken once per client answer, by the notice. The `answered` event and
+`status`'s `answers` record who asked, who escalated, who answered and when each party had it.
 `pause` shifts open deadlines by the paused time.
 
 ### 3.9 Graph and overlap
