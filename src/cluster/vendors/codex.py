@@ -14,7 +14,6 @@ import re
 import shlex
 import signal
 import stat
-import subprocess
 import time
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -22,7 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .. import harness
+from .. import harness, layout
 from . import CWD_IS_THE_COMMANDS, REFUSAL_TOOL, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (rust-v0.174.0)
@@ -151,24 +150,57 @@ TRY_AGAIN = re.compile(
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
-def git_roots(cwd: str | None) -> list[str]:
-    """(probed) In `workspace-write` a writable root's top-level `.git` is read-only and a
-    worktree's gitdir lies outside it, so `git commit` fails unless they are roots too: the
-    tree's gitdir and common dir (`git rev-parse`, never guessed), the gitdir first; none when
-    `cwd` is no git tree"""
-    if not cwd:
-        return []
+def worktree_gitdir(clone: Path, tree: Path) -> Path:
+    """A task worktree's own gitdir, `<clone>/.git/worktrees/<name>`, from the cluster's
+    layout, never from git run in a tree the session controls: the worktree's `.git` must be a
+    plain file naming a directory directly under the clone's `.git/worktrees/` (real paths),
+    and that directory's `gitdir` must point back at the worktree (git's own pair). Anything
+    else is `WorktreeInvalid`: a rewritten `.git` or `gitdir` would otherwise name any
+    directory as a writable root (F28)"""
+    from .. import sessions
+    dot = tree / ".git"
     try:
-        p = subprocess.run(["git", "rev-parse", "--absolute-git-dir", "--git-common-dir"],
-                           cwd=cwd, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
+        if not stat.S_ISREG(os.lstat(dot).st_mode):
+            raise sessions.WorktreeInvalid(f"{dot} is not a plain file")
+        text = dot.read_text(errors="replace").strip()
+    except OSError as e:
+        raise sessions.WorktreeInvalid(f"{dot}: {e.strerror or e}") from None
+    if not text.startswith("gitdir:"):
+        raise sessions.WorktreeInvalid(f"{dot} names no gitdir")
+    gitdir = Path(os.path.realpath(os.path.join(tree, text[len("gitdir:"):].strip())))
+    worktrees = Path(os.path.realpath(clone)) / ".git" / "worktrees"
+    if gitdir.parent != worktrees or not gitdir.is_dir():
+        raise sessions.WorktreeInvalid(f"{dot} points at {gitdir}, not under {worktrees}")
+    try:
+        back = (gitdir / "gitdir").read_text(errors="replace").strip()
+    except OSError as e:
+        raise sessions.WorktreeInvalid(f"{gitdir}/gitdir: {e.strerror or e}") from None
+    if os.path.realpath(back) != os.path.realpath(dot):
+        raise sessions.WorktreeInvalid(f"{gitdir} belongs to {back}, not {dot}")
+    return gitdir
+
+
+def git_roots(ctx: harness.SessionContext) -> list[str]:
+    """(probed, R10/F29) The writable roots git needs beyond the cluster home: in
+    `workspace-write` a worktree's gitdir lies outside its tree and a root's own top-level
+    `.git` is read-only. The paths come from the cluster's layout and are checked by real path
+    (`worktree_gitdir`), never taken from `git rev-parse` in the session's tree (F28). A task
+    worktree gets its own gitdir only; the clone gets nothing: its sessions (lead, reviewer)
+    only read git, which works with `.git` read-only. None when the tree is neither, or does
+    not exist yet"""
+    if not ctx.cwd or not ctx.cluster_id:
         return []
-    lines = p.stdout.splitlines()
-    if p.returncode != 0 or len(lines) != 2:
+    home = Path(ctx.cluster_home)
+    clone = layout.clone_dir(ctx.cluster_id, home)
+    tree = Path(os.path.realpath(ctx.cwd))
+    if not tree.is_dir():
         return []
-    gitdir = lines[0]
-    common = os.path.normpath(os.path.join(cwd, lines[1]))
-    return list(dict.fromkeys([gitdir, common]))
+    real_clone = Path(os.path.realpath(clone))
+    if tree == real_clone:
+        return []
+    if tree.parent == Path(os.path.realpath(layout.worktrees_dir(ctx.cluster_id, home))):
+        return [str(worktree_gitdir(real_clone, tree))]
+    return []
 
 
 def config_overrides(cluster_home: str, sandbox: str, host_dir: str | None = None,
@@ -495,7 +527,7 @@ class Codex(hosted.Hosted):
         codex_home = d / "codex-home"
         model, effort = self.role_defaults(bundle, role)
         model, effort = ctx.model or model, ctx.effort or effort
-        roots = git_roots(ctx.cwd)
+        roots = git_roots(ctx)
         sandbox = harness.vendor_options(bundle, self.name).get("sandbox") or DEFAULT_SANDBOX
         prompt = bundle.agent_for(self.name, role).prompt
         spec = self.spec_of(bundle, role, ctx, codex_home=str(codex_home), model=model,

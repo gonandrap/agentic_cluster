@@ -814,35 +814,86 @@ def test_other_files_of_the_vendor_homes_are_refused_to_reads(tmp_path):
         assert _bash(c, f"cat {path}") == "vendor_home", path
 
 
-
 def _git(cwd, *args):
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd,
                    check=True, capture_output=True)
 
 
-def test_writable_roots_hold_the_trees_gitdirs(tmp_path):
-    """R10 (probed): `workspace-write` leaves a root's `.git` read-only and a worktree's gitdir
-    outside every root, so `git commit` fails; the worktree's gitdir and the clone's `.git`
-    (from `git rev-parse`) become roots, before the cluster home, in the file and overrides"""
-    clone, wt = tmp_path / "clone", tmp_path / "wt" / "t-1"
-    clone.mkdir()
+def _cluster_trees(tmp_path):
+    """A cluster home laid out as the cluster lays it out: the clone and one task worktree"""
+    ch = tmp_path / "ch"
+    clone = ch / "clusters" / CID / "clone"
+    wt = ch / "clusters" / CID / "wt" / TID
+    clone.mkdir(parents=True)
     _git(clone, "init", "-q")
     _git(clone, "commit", "-q", "--allow-empty", "-m", "x")
     _git(clone, "worktree", "add", "-q", "-b", "t", str(wt))
-    gitdir = os.path.realpath(clone / ".git" / "worktrees" / "t-1")
-    common = os.path.realpath(clone / ".git")
-    assert [os.path.realpath(r) for r in codex.git_roots(str(wt))] == [gitdir, common]
-    assert [os.path.realpath(r) for r in codex.git_roots(str(clone))] == [common]
-    assert codex.git_roots(str(tmp_path)) == [] and codex.git_roots(None) == []
-    out = V.compose(harness.load_default(), "worker", ctx("worker", cwd_override=str(wt)))
+    return ch, clone, wt
+
+
+def _roots_of(out: harness.Composed) -> list[str]:
     assert isinstance(out, hosted.HostedComposed)
     cfg = tomllib.loads(file_of(out, "config.toml"))
     roots = cfg["sandbox_workspace_write"]["writable_roots"]
-    assert [os.path.realpath(r) for r in roots[:2]] == [gitdir, common] and roots[2] == CH
     argv = V.turn_argv(out.settings, None)
     over = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-c")
-    parsed = tomllib.loads(f"v = {over['sandbox_workspace_write.writable_roots']}")["v"]
-    assert parsed == roots
+    assert tomllib.loads(f"v = {over['sandbox_workspace_write.writable_roots']}")["v"] == roots
+    return roots
+
+
+def test_writable_roots_are_the_worktrees_gitdir_and_the_cluster_home(tmp_path):
+    """R10/F29 (probed with the real CLI): a worktree session commits with its own gitdir
+    and the cluster home as roots; the clone's `.git` is not listed. A clone session (lead,
+    reviewer: git reads only) gets the cluster home alone"""
+    ch, clone, wt = _cluster_trees(tmp_path)
+    gitdir = os.path.realpath(clone / ".git" / "worktrees" / TID)
+    out = V.compose(harness.load_default(), "worker", ctx("worker", home=str(ch)))
+    assert _roots_of(out) == [gitdir, str(ch)]
+    out = V.compose(harness.load_default(), "lead", ctx("lead", home=str(ch)))
+    assert _roots_of(out) == [str(ch)]
+    # no tree yet, or one outside the layout: the cluster home alone
+    assert _roots_of(composed("worker")) == [CH]
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    assert _roots_of(composed("worker", cwd_override=str(other))) == [CH]
+
+
+def _invalid(ch):
+    with pytest.raises(sessions.WorktreeInvalid) as e:
+        V.compose(harness.load_default(), "worker", ctx("worker", home=str(ch)))
+    assert e.value.code == "worktree_invalid"
+    return str(e.value.detail)
+
+
+def test_a_rewritten_worktree_pointer_fails_the_start(tmp_path):
+    """F28: the roots come from the cluster's layout, never from git run in the session's
+    tree: a `.git` pointing anywhere but its own gitdir under the clone fails the start"""
+    ch, clone, wt = _cluster_trees(tmp_path)
+    dot = wt / ".git"
+    good = dot.read_text()
+    secret = tmp_path / "home" / ".ssh"
+    secret.mkdir(parents=True)
+    dot.write_text(f"gitdir: {secret}\n")
+    assert "not under" in _invalid(ch)
+    # the clone's `.git` itself, or another worktree's gitdir, are not this tree's
+    dot.write_text(f"gitdir: {clone / '.git'}\n")
+    assert "not under" in _invalid(ch)
+    other = clone / ".git" / "worktrees" / "other"
+    other.mkdir()
+    (other / "gitdir").write_text(f"{tmp_path}/x/.git\n")
+    dot.write_text(f"gitdir: {other}\n")
+    assert "belongs to" in _invalid(ch)
+    # a link, or no pointer at all
+    dot.unlink()
+    dot.symlink_to(clone / ".git")
+    assert "plain file" in _invalid(ch)
+    dot.unlink()
+    assert "plain file" in _invalid(ch) or "No such" in _invalid(ch)
+    dot.write_text(good)
+    # a rewritten `commondir` changes nothing: it is never read
+    (clone / ".git" / "worktrees" / TID / "commondir").write_text(f"{secret}\n")
+    out = V.compose(harness.load_default(), "worker", ctx("worker", home=str(ch)))
+    assert str(secret) not in " ".join(_roots_of(out))
 
 
 def test_a_codex_shell_call_run_outside_the_sessions_tree_is_refused(worker_hook, tmp_path):
@@ -889,3 +940,53 @@ def test_tools_refused_by_name(worker_hook, tool):
 def test_goal_and_clock_tools_are_harmless(worker_hook, tool):
     command, wt = worker_hook
     assert _hook_call(command, _codex_payload(wt, tool, {"x": 1}), wt).returncode == 0
+
+
+@pytest.fixture
+def role_hook(cluster_home, cluster_bin, tmp_path):
+    def make(role: str) -> tuple[str, Path]:
+        out = V.compose(harness.load_default(), role,
+                        ctx(role, home=str(cluster_home),
+                            user_home=str(tmp_path / "test-user-home"), cluster_bin=cluster_bin))
+        assert isinstance(out, hosted.HostedComposed)
+        hooks = json.loads(file_of(out, "hooks.json"))["hooks"]
+        clone = cluster_home / "clusters" / CID / "clone"
+        (clone / ".git" / "hooks").mkdir(parents=True, exist_ok=True)
+        return hooks["PreToolUse"][0]["hooks"][0]["command"], clone
+    return make
+
+
+@pytest.mark.parametrize("role", ["worker", "lead"])
+@pytest.mark.parametrize("where", ["clone", ".git", "own"])
+@pytest.mark.parametrize(("tool", "tool_input"), [
+    ("Bash", {"command": "echo '[core]' >> {git}/config"}),
+    ("Bash", {"command": "echo x > {git}/hooks/pre-push"}),
+    ("Bash", {"command": "git config core.hooksPath /tmp/h"}),
+    ("Bash", {"command": "git config --file {git}/config core.hooksPath /tmp/h"}),
+    ("Bash", {"command": "cp /tmp/evil {git}/hooks/pre-push"}),
+    ("Bash", {"command": "cp /tmp/evil hooks/pre-commit"}),
+    ("apply_patch", {"input": "*** Begin Patch\n*** Add File: {git}/hooks/pre-push\n+x\n"
+                              "*** End Patch"}),
+    ("apply_patch", {"input": "*** Begin Patch\n*** Update File: {git}/config\n@@\n+x\n"
+                              "*** End Patch"}),
+])
+def test_writes_to_the_clones_git_config_and_hooks_are_refused(role_hook, role, where, tool,
+                                                               tool_input):
+    """F29: the sandbox cannot keep the clone's `.git` read-only (the cluster home, the store,
+    is a root and holds it), as Claude sessions have no sandbox at all: the hook's git-config
+    and git-hooks rules are what refuse these writes, on every vendor, from the clone or from
+    `.git` itself, or from the session's own tree"""
+    command, clone = role_hook(role)
+    git = clone / ".git"
+    if where == "own" and role == "worker" and "{git}" not in json.dumps(tool_input):
+        pytest.skip("a relative path from the worker's tree names a file of the tree")
+    own = clone if role == "lead" else clone.parent / "wt" / TID
+    own.mkdir(parents=True, exist_ok=True)
+    cwd = {"clone": clone, ".git": git, "own": own}[where]
+    tool_input = json.loads(json.dumps(tool_input).replace("{git}", str(git)))
+    p = _hook_call(command, {**_codex_payload(cwd, tool, tool_input)}, cwd)
+    assert p.returncode == 2, (p.stdout, p.stderr)
+    if where == "own":  # from the session's own tree no cwd rule hides the write rules
+        assert any(f"refused ({r})" in p.stderr for r in (
+            "git_config", "git_config_override", "git_hooks", "role_no_edit",
+            "cluster_home")), p.stderr

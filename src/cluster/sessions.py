@@ -146,6 +146,13 @@ class AuthFailed(StartFailed):
     code = "auth_failed"
 
 
+class WorktreeInvalid(StartFailed):
+    """The session's tree is not the cluster's own: a worktree whose `.git` does not point at
+    its gitdir under the clone (a rewritten pointer would name another writable root)"""
+
+    code = "worktree_invalid"
+
+
 class ConfigInvalid(StartFailed):
     """The CLI's API refused the session's configuration (an effort or model it does not
     take): no retry fixes it until the order changes"""
@@ -467,7 +474,13 @@ def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
         effort=row["effort"] or order["effort"], cluster_id=order["cluster_id"],
         cwd=row["cwd"] or str(cwd), name=row["name"],
         vendor_home=vendors.of(row).user_dir(os.environ, str(Path.home())))
-    return vendors.of(row).compose(bundle, row["role"], ctx)
+    try:
+        return vendors.of(row).compose(bundle, row["role"], ctx)
+    except WorktreeInvalid as e:
+        # the session's tree is not the cluster's own (F28): nothing runs in it
+        _lose(conn, row["session_id"], e.code, home=home, detail=e.detail[:300])
+        e.fields.update(session_id=row["session_id"])
+        raise
 
 
 def recompose(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
