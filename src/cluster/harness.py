@@ -14,7 +14,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -44,6 +44,17 @@ MANIFEST_KEYS = (
     "roles",
 )
 ROLE_KEYS = ("agent", "model", "effort", "deny_tools", "settings")
+#: Optional manifest keys
+OPTIONAL_KEYS = ("vendors",)
+#: `vendors.<name>`: the vendors another CLI's options apply to, and what each may set
+VENDOR_NAMES = ("codex", "agy")
+VENDOR_ROLE_KEYS = ("agent", "model", "effort")
+VENDOR_OPTIONS = {"codex": {"sandbox": ("read-only", "workspace-write")},
+                  "agy": {"tool_permission": None}}
+#: Efforts per vendor, for `vendors.<name>.roles.<role>.effort` (`vendors` itself imports
+#: this module; the adapters' sets are the same, checked in their tests)
+VENDOR_EFFORTS = {"codex": ("minimal", "low", "medium", "high", "xhigh"),
+                  "agy": ("low", "medium", "high", "xhigh", "max")}
 
 #: Settings keys the cluster writes itself (first-class keys, 3.6), as dotted paths
 FIRST_CLASS_SETTINGS = {
@@ -351,7 +362,7 @@ def validate(manifest: Any, agents: Mapping[str, str | None] | None = None) -> l
     for key in MANIFEST_KEYS:
         if key not in manifest:
             errors.append(f"missing required key: {key}")
-    for key in sorted(set(manifest) - set(MANIFEST_KEYS)):
+    for key in sorted(set(manifest) - set(MANIFEST_KEYS) - set(OPTIONAL_KEYS)):
         errors.append(f"unknown key: {key}")
     m = manifest
     for key in ("name", "version"):
@@ -422,7 +433,81 @@ def validate(manifest: Any, agents: Mapping[str, str | None] | None = None) -> l
             if agents is not None and not [e for e in errors if e.startswith("roles")]:
                 for role, spec in resolve_roles(roles).items():
                     _check_agent(role, spec["agent"], agents.get(spec["agent"]), errors)
+    if "vendors" in m:
+        _check_vendors(m["vendors"], agents, errors)
     return errors
+
+
+def _check_vendors(table: Any, agents: Mapping[str, str | None] | None,
+                   errors: list[str]) -> None:
+    """`vendors.<name>.{roles.<role>.{agent, model, effort}, <option>}` (docs/vendors.md 3.4)"""
+    if not isinstance(table, dict):
+        errors.append("vendors: must be an object")
+        return
+    for name in sorted(table):
+        where = f"vendors.{name}"
+        entry = table[name]
+        if name not in VENDOR_NAMES:
+            errors.append(f"{where}: unknown vendor (one of {', '.join(VENDOR_NAMES)})")
+            continue
+        if not isinstance(entry, dict):
+            errors.append(f"{where}: must be an object")
+            continue
+        options = VENDOR_OPTIONS[name]
+        for key in sorted(set(entry) - {"roles"} - set(options)):
+            errors.append(f"{where}.{key}: unknown key")
+        for key, allowed in options.items():
+            if key not in entry:
+                continue
+            value = entry[key]
+            if allowed is None and not (isinstance(value, str) and value.strip()):
+                errors.append(f"{where}.{key}: must be a non-empty string")
+            elif allowed is not None and value not in allowed:
+                errors.append(f"{where}.{key}: must be one of {', '.join(allowed)}")
+        roles = entry.get("roles", {})
+        if not isinstance(roles, dict):
+            errors.append(f"{where}.roles: must be an object")
+            continue
+        for role in sorted(roles):
+            spec = roles[role]
+            rw = f"{where}.roles.{role}"
+            if role not in ROLES:
+                errors.append(f"{rw}: unknown role")
+                continue
+            if not isinstance(spec, dict):
+                errors.append(f"{rw}: must be an object")
+                continue
+            for key in sorted(set(spec) - set(VENDOR_ROLE_KEYS)):
+                errors.append(f"{rw}.{key}: unknown key")
+            if "model" in spec and not (isinstance(spec["model"], str) and spec["model"].strip()):
+                errors.append(f"{rw}.model: must be a non-empty string")
+            if "effort" in spec and spec["effort"] not in VENDOR_EFFORTS[name]:
+                errors.append(f"{rw}.effort: must be one of {', '.join(VENDOR_EFFORTS[name])}")
+            if "agent" in spec:
+                agent = spec["agent"]
+                parts = PurePosixPath(agent).parts if isinstance(agent, str) else ()
+                if (not parts or PurePosixPath(agent).is_absolute() or ".." in parts
+                        or parts[0] != "agents" or not agent.endswith(".md")):
+                    errors.append(f"{rw}.agent: must be a path agents/<file>.md inside the"
+                                  " bundle")
+                elif agents is not None:
+                    _check_agent(role, agent, agents.get(agent), errors)
+
+
+def vendor_role(bundle: "Bundle", vendor: str, role: str) -> dict[str, Any]:
+    """`vendors.<vendor>.roles.<role>`; the integrator's is the worker's model and effort
+    under its own keys (as its top-level `inherit`)"""
+    roles = vendor_options(bundle, vendor).get("roles") or {}
+    spec = dict(roles.get(role) or {})
+    if role == "integrator":
+        worker = roles.get("worker") or {}
+        spec = {**{k: v for k, v in worker.items() if k != "agent"}, **spec}
+    return spec
+
+
+def vendor_options(bundle: "Bundle", vendor: str) -> dict[str, Any]:
+    """`vendors.<vendor>` of the bundle's manifest (empty: none)"""
+    return dict((bundle.manifest.get("vendors") or {}).get(vendor) or {})
 
 
 # -- loading
@@ -457,10 +542,16 @@ class Bundle:
     manifest: dict[str, Any]
     roles: dict[str, dict[str, Any]]
     agents: dict[str, Agent]
+    #: `vendors.<name>.roles.<role>.agent` definitions, by vendor then role
+    vendor_agents: dict[str, dict[str, Agent]] = field(default_factory=dict)
 
     @property
     def ref(self) -> str:
         return f"{self.manifest['name']}@{self.manifest['version']}"
+
+    def agent_for(self, vendor: str, role: str) -> Agent:
+        """The role definition a session of `vendor` runs as: its variant, else the role's"""
+        return self.vendor_agents.get(vendor, {}).get(role) or self.agents[role]
 
 
 def _read_manifest(root: Path) -> tuple[Any, list[str]]:
@@ -477,14 +568,29 @@ def _agent_texts(root: Path, manifest: Any) -> dict[str, str | None]:
     roles = manifest.get("roles") if isinstance(manifest, dict) else None
     if not isinstance(roles, dict):
         return texts
-    for spec in roles.values():
-        path = spec.get("agent") if isinstance(spec, dict) else None
+    paths = [spec.get("agent") if isinstance(spec, dict) else None for spec in roles.values()]
+    paths += _vendor_agent_paths(manifest)
+    for path in paths:
         if isinstance(path, str) and path not in texts:
             try:
                 texts[path] = (root / path).read_text()
             except OSError:
                 texts[path] = None
     return texts
+
+
+def _vendor_agent_paths(manifest: Any) -> list[str]:
+    table = manifest.get("vendors") if isinstance(manifest, dict) else None
+    out: list[str] = []
+    if not isinstance(table, dict):
+        return out
+    for entry in table.values():
+        roles = entry.get("roles") if isinstance(entry, dict) else None
+        for spec in (roles or {}).values() if isinstance(roles, dict) else ():
+            agent = spec.get("agent") if isinstance(spec, dict) else None
+            if isinstance(agent, str) and agent:
+                out.append(agent)
+    return out
 
 
 def validate_dir(root: Path | str) -> list[str]:
@@ -510,7 +616,15 @@ def load(root: Path | str) -> Bundle:
         meta, body = parse_agent(texts[spec["agent"]] or "")
         meta = {**meta, "name": f"cluster-{role}"}
         agents[role] = Agent(meta["name"], meta["description"], body, meta)
-    return Bundle(root, manifest, roles, agents)
+    vendor_agents: dict[str, dict[str, Agent]] = {}
+    for vendor, entry in (manifest.get("vendors") or {}).items():
+        for role, spec in (entry.get("roles") or {}).items():
+            if spec.get("agent"):
+                meta, body = parse_agent(texts[spec["agent"]] or "")
+                meta = {**meta, "name": f"cluster-{role}"}
+                vendor_agents.setdefault(vendor, {})[role] = Agent(
+                    meta["name"], meta["description"], body, meta)
+    return Bundle(root, manifest, roles, agents, vendor_agents)
 
 
 def load_default() -> Bundle:
@@ -550,7 +664,8 @@ def add(src: Path | str, cluster_home: Path | str) -> Path:
     A version is immutable: the same content again is a no-op, different content is refused"""
     bundle = load(src)
     dest = Path(cluster_home) / "bundles" / bundle.manifest["name"] / bundle.manifest["version"]
-    files = ["manifest.json", *sorted({spec["agent"] for spec in bundle.roles.values()})]
+    files = ["manifest.json", *sorted({spec["agent"] for spec in bundle.roles.values()}
+                                      | set(_vendor_agent_paths(bundle.manifest)))]
     if dest.exists():
         same = all((dest / f).is_file() and (dest / f).read_bytes() == (bundle.root / f)
                    .read_bytes() for f in files)
@@ -615,6 +730,10 @@ class SessionContext:
     cluster_bin: str = "cluster"
     model: str | None = None   # the order's --model, over the role's
     effort: str | None = None  # the order's --effort, over the role's
+    #: For a hosted vendor (its host directory, its trust entry); Claude's compose ignores them
+    cluster_id: str | None = None
+    cwd: str | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True)

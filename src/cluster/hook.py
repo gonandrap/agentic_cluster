@@ -32,10 +32,15 @@ flags the settings file's `env` supplies it. Never by anything a tool call's com
   write no usage: the sessions step's `record_usage` is the only writer of those columns.
 
 **Vendors** (docs/vendors.md 3.3): `--vendor <name>` (default `claude`) names the session's
-CLI. Its adapter turns the CLI's stdin into the canonical (Claude-shaped) payload
-(`Vendor.hook_payload`; None refuses) and the canonical reply into the CLI's exit code and output
-(`Vendor.hook_reply`); both are identity for Claude, whose reply goes straight to the real
-streams. A vendor that is not enabled, or a payload the adapter cannot read, fails closed. For
+CLI. Its adapter turns the CLI's stdin into canonical (Claude-shaped) payloads
+(`Vendor.hook_payloads`: one, or one per path of a multi-file patch, each checked, the first
+refusal refusing the call; None or a ValueError refuses) and the canonical reply into the
+CLI's exit code and output (`Vendor.hook_reply`); both are identity for Claude, whose reply goes
+straight to the real streams. The role check takes the role the adapter names
+(`Vendor.agent_type`: a payload's `agent_type`, or the composed role for a CLI whose role prompt
+is in its configuration). A vendor without `mid_turn_mail` gets no mail from PostToolUse: it
+waits for the turn's end and goes by resume. A vendor that is not enabled, or a payload the
+adapter cannot read, fails closed. For
 a vendor other than Claude every failure before the hook's own logic is a refusal, sent in the
 vendor's protocol, unless the adapter positively says the event is not a pre-tool one
 (`Vendor.not_pre_tool`); anything that fails while replying exits 2.
@@ -138,22 +143,29 @@ def main(verb: str, argv: list[str]) -> int:
     try:
         argv, name = vendor_arg(argv)
         adapter = vendors.get(name)
-        payload = adapter.hook_payload(raw)
+        payloads = adapter.hook_payloads(raw)
     except Exception as e:  # noqa: BLE001 - an unknown vendor or an unreadable payload
         return _early(adapter, argv, raw, f"cluster: refused (vendor): {e}")
-    if payload is None:
+    if not payloads:
         return _early(adapter, argv, raw, f"cluster: refused (vendor): a {adapter.name} hook"
                       " payload it cannot read")
     try:
         rest, env = identity_env(argv, os.environ)
     except ValueError as e:
-        return _early(adapter, argv, payload, f"cluster: refused (identity): {e}")
+        return _early(adapter, argv, raw, f"cluster: refused (identity): {e}")
     try:
-        if adapter.canonical_hooks:  # the reply is the CLI's own: straight to the real streams
-            code = run(rest, payload, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+        if adapter.canonical_hooks and len(payloads) == 1:
+            # the reply is the CLI's own: straight to the real streams
+            code = run(rest, payloads[0], env, sys.stdout, sys.stderr, check_agent=_check_agent)
             return adapter.hook_reply(vendors.HookReply(code)).code
         out, err = io.StringIO(), io.StringIO()
-        code = run(rest, payload, env, out, err, check_agent=_check_agent)
+        check = _agent_check(adapter, env)
+        code = 0
+        for payload in payloads:  # one call standing for several: one refusal refuses it
+            code = run(rest, payload, env, out, err, check_agent=check,
+                       deliver_mail=adapter.mid_turn_mail)
+            if code != 0:
+                break
         reply = adapter.hook_reply(vendors.HookReply(code, out.getvalue(), err.getvalue()))
         sys.stdout.write(reply.out)
         sys.stderr.write(reply.err)
@@ -213,14 +225,26 @@ def _check_agent(conn: Any, session_id: str, agent_type: str | None, *,
     return sessions.check_agent(conn, session_id, agent_type, home=home)
 
 
+def _agent_check(adapter: Any, env: Mapping[str, str]) -> "AgentCheck":
+    """The role check with the role the adapter says the session runs as
+    (`Vendor.agent_type`): a payload's own `agent_type`, or the composed role"""
+    def check(conn: Any, session_id: str, agent_type: str | None, *,
+              home: Path | None = None) -> Any:
+        return _check_agent(conn, session_id, adapter.agent_type(agent_type, env), home=home)
+
+    return check
+
+
 #: `sessions.check_agent`: the role check fed with the session's first payload's
 #: `agent_type` (the CLI passes it; direct callers of `run` may leave it out)
 AgentCheck = Callable[..., Any]
 
 
 def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err: IO[str],
-        pre_steps: Sequence[guards.PreStep] = (), check_agent: AgentCheck | None = None
-        ) -> int:
+        pre_steps: Sequence[guards.PreStep] = (), check_agent: AgentCheck | None = None,
+        deliver_mail: bool = True) -> int:
+    """One canonical hook call. `deliver_mail` false: PostToolUse hands no mail (a CLI whose
+    PostToolUse output does not reach the model mid-turn gets it by resume at turn end)"""
     arg_event = argv[0] if argv else None
     try:
         payload = json.loads(raw)
@@ -247,7 +271,7 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
         err.write(f"cluster hook: unknown event {event!r} ignored\n")
         return 0
     try:
-        first = (post_tool_use(payload, env, out) if event == POST
+        first = (post_tool_use(payload, env, out, deliver_mail) if event == POST
                  else stop_event(payload, env))
         if first is not None and check_agent is not None and "agent_id" not in payload:
             # the session's first hook from its main thread: does it run as its role?
@@ -454,8 +478,8 @@ def clone_hooks_path(ctx: guards.Context) -> str | None:
     return value
 
 
-def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
-                  ) -> guards.Context | None:
+def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str],
+                  deliver_mail: bool = True) -> guards.Context | None:
     """Returns the context when this was the session's first hook (the role check's cue)"""
     from . import db, events, machines
 
@@ -490,7 +514,7 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
                 events.append_for_order(conn, "guard_refused", row["order_id"], ts=now,
                                         session_id=ctx.session, tool="Bash",
                                         rule="hooks_path_changed")
-            context = _deliver(conn, row, now)
+            context = _deliver(conn, row, now) if deliver_mail else None
             if context is not None:
                 # marked in this transaction, which commits only after the text is flushed:
                 # a failed write rolls the marks back; a failed commit redelivers, and the

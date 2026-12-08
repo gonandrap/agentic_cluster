@@ -13,6 +13,7 @@ pays only for the one it runs.
 """
 
 import importlib
+import json
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -37,6 +38,20 @@ class UnknownVendor(VerbError):
     def __init__(self, name: str | None) -> None:
         super().__init__("unknown_vendor", vendor=name,
                          detail=f"vendor must be one of {', '.join(names())}")
+
+
+@dataclass(frozen=True)
+class Ref:
+    """Which session a process method acts on. `home` is the cluster home (absolute): the
+    caller's environment has no `CLUSTER_*`, so an adapter cannot take it from there.
+    `session_id` is the cluster's session id, `cluster_id` its order's cluster, `name` the
+    session's unique name. Claude needs none of it (its daemon knows its sessions); a hosted
+    vendor finds the session's host directory by it"""
+
+    home: Path
+    session_id: str | None = None
+    cluster_id: str | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +85,12 @@ class Vendor(ABC):
     #: `cluster hook` reads and writes this CLI's hook protocol as is: the hook writes its
     #: reply straight to the real streams (`hook_reply` still sees the exit code)
     canonical_hooks: bool = True
+    #: The CLI restarts a killed session by itself (Claude, step 6): reconcile waits its
+    #: `restart_window` before resuming one it finds without a process
+    self_restarts: bool = True
+    #: A live process between turns is an idle host waiting for a message, not a running
+    #: turn: a resume of an idle session hands it the message without stopping it first
+    host_between_turns: bool = False
 
     # -- what an order may ask for
 
@@ -129,38 +150,41 @@ class Vendor(ABC):
     # -- the session's process
 
     @abstractmethod
-    def start(self, name: str, composed: harness.Composed, prompt: str, *, cwd: str,
+    def start(self, ref: Ref, composed: harness.Composed, prompt: str, *, cwd: str,
               env: Mapping[str, str]) -> str:
-        """Start a session named `name`; returns the short id it printed. Raises a
+        """Start the session `ref` (named `ref.name`); returns its short id. Raises a
         `sessions.StartFailed` (`classify`'s code) when it did not start. The caller finds
         the session in `roster` by that short id"""
 
     @abstractmethod
-    def resume(self, session_id: str, message: str, *, cwd: str, env: Mapping[str, str],
-               full: tuple[str, harness.Composed] | None = None) -> tuple[str | None, str]:
+    def resume(self, ref: Ref, session_id: str, message: str, *, cwd: str,
+               env: Mapping[str, str], full: harness.Composed | None = None
+               ) -> tuple[str | None, str]:
         """Deliver `message` to the session (`session_id`, the vendor's id). Bare by default;
-        `full` (`(name, composed)`): with the start's whole launch set, for a session the
+        `full` (the composed launch set): with the start's whole launch set, for a session the
         roster no longer has. Returns the short id printed (None: none) and the CLI's
         diagnostics (stderr), which a refused copy quotes. Raises `sessions.StartFailed`
         when the CLI refused"""
 
     @abstractmethod
-    def settings_carried(self, short_id: str, settings_path: str,
+    def settings_carried(self, ref: Ref, short_id: str, settings_path: str,
                          env: Mapping[str, str]) -> bool:
         """Whether a bare resume of the session runs with the cluster's settings file again
         (resume guard 2)"""
 
     @abstractmethod
-    def stop(self, short_id: str, env: Mapping[str, str], wait: float) -> bool:
-        """End the process; True once it is gone"""
+    def stop(self, ref: Ref, short_id: str, env: Mapping[str, str], wait: float) -> bool:
+        """End the process listed under `short_id`; True once it is gone"""
 
     @abstractmethod
-    def remove(self, short_id: str, env: Mapping[str, str]) -> bool:
-        """Forget the session; True once the roster no longer lists it"""
+    def remove(self, ref: Ref, short_id: str, env: Mapping[str, str]) -> bool:
+        """Forget the session listed under `short_id`; True once the roster no longer
+        lists it"""
 
     @abstractmethod
-    def roster(self, env: Mapping[str, str]) -> list[roster.Row]:
-        """Every session the CLI knows, as canonical rows (`roster.RosterError` on failure)"""
+    def roster(self, home: Path, env: Mapping[str, str]) -> list[roster.Row]:
+        """Every session the CLI knows (for the cluster home `home`), as canonical rows
+        (`roster.RosterError` on failure)"""
 
     @abstractmethod
     def classify(self, text: str, returncode: int | None = None) -> Exception:
@@ -182,6 +206,47 @@ class Vendor(ABC):
         and the hook command's event argument (`arg_event`) positively name an event that
         cannot gate a tool call; the default, False, refuses (fail closed)"""
         return False
+
+    def hook_payloads(self, raw: str) -> list[str] | None:
+        """The canonical payloads of one hook call: one for a CLI whose calls map one to one,
+        several when one call stands for several canonical ones (a patch over many files:
+        each is decided, and one refusal refuses the call). None refuses (fail closed)"""
+        found = self.hook_payload(raw)
+        return None if found is None else [found]
+
+    def agent_type(self, given: str | None, env: Mapping[str, str]) -> str | None:
+        """The role definition the session runs as, for the role check (`sessions.
+        check_agent`): the first payload's `agent_type` (Claude); a vendor whose role prompt
+        is in the composed configuration answers from the hook's identity"""
+        return given
+
+    # -- what the bundle gives a role on this vendor
+
+    def role_defaults(self, bundle: harness.Bundle, role: str) -> tuple[str | None, str | None]:
+        """The bundle's model and effort for `role` on this CLI (None: the CLI's own)"""
+        spec = bundle.roles[role]
+        return spec["model"], spec["effort"]
+
+    # -- the supervisor's hook self-test
+
+    def selftest(self, cluster_bin: str, cluster_home: str, session: str, branch: str,
+                 user_home: str, tree: str, default_branch: str
+                 ) -> tuple[str, dict[str, tuple[str, int]]]:
+        """The composed PreToolUse command of a worker, and per case the stdin this CLI would
+        send and the exit code that means allowed (0) or refused: a read in the worktree is
+        allowed, a push to the default branch refused"""
+        entries = harness.hook_entries(cluster_bin, cluster_home, session, role="worker",
+                                       branch=branch, user_home=user_home,
+                                       config_dir=f"{user_home.rstrip('/')}/.claude")
+        command = entries["PreToolUse"][0]["hooks"][0]["command"]
+        base = {"hook_event_name": "PreToolUse", "session_id": "selftest", "cwd": tree}
+        cases = {
+            "allow": ({**base, "tool_name": "Read",
+                       "tool_input": {"file_path": f"{tree}/README.md"}}, 0),
+            "push_default": ({**base, "tool_name": "Bash", "tool_input": {
+                "command": f"git push origin HEAD:refs/heads/{default_branch}"}}, 2),
+        }
+        return command, {k: (json.dumps(p), code) for k, (p, code) in cases.items()}
 
 
 def _load(name: str) -> Vendor | None:

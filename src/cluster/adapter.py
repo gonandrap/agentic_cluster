@@ -90,44 +90,45 @@ def resolve_cluster_bin(given: str | None = None, *, argv0: str | None = None,
 
 def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,
                   default_branch: str = "main") -> dict[str, Any]:
-    """Run the composed PreToolUse hook command (`harness.hook_entries`, as a worker) twice in
-    a throwaway cluster home with no store (nothing is recorded): reading a file in its own
-    worktree must exit 0, `git push` to `default_branch` must exit 2. VerbError
-    `hook_selftest_failed` otherwise"""
+    """Run each enabled vendor's composed PreToolUse hook command (as a worker;
+    `Vendor.selftest`) twice in a throwaway cluster home with no store (nothing is recorded):
+    reading a file in its own worktree must be allowed, `git push` to `default_branch`
+    refused, each in that vendor's protocol (Claude and Codex: exit 0 and 2). VerbError
+    `hook_selftest_failed` otherwise. Claude's result is the top level (as before); every
+    other vendor's is under `vendors.<name>`"""
+    from . import vendors
+
     with tempfile.TemporaryDirectory(prefix="cluster-selftest-") as tmp:
         home = Path(tmp) / "cluster-home"
         wt = home / "clusters" / SELFTEST_CLUSTER / "wt" / SELFTEST_TASK
         wt.mkdir(parents=True)
         (wt / "README.md").write_text("self-test\n")
         user_home = str(Path.home())
-        entries = harness.hook_entries(
-            cluster_bin, str(home), SELFTEST_SESSION, role="worker",
-            branch=f"work/{SELFTEST_CLUSTER}/{SELFTEST_TASK}", user_home=user_home,
-            config_dir=f"{user_home.rstrip('/')}/.claude")
-        command = entries["PreToolUse"][0]["hooks"][0]["command"]
         base = harness.scrub_env(dict(os.environ if env is None else env))
-        cases = {
-            "allow": ({"tool_name": "Read", "tool_input": {"file_path": str(wt / "README.md")}},
-                      0),
-            "push_default": ({"tool_name": "Bash", "tool_input": {
-                "command": f"git push origin HEAD:refs/heads/{default_branch}"}}, 2),
-        }
-        out: dict[str, Any] = {"command": command}
-        for name, (body, want) in cases.items():
-            payload = {"hook_event_name": "PreToolUse", "session_id": "selftest",
-                       "cwd": str(wt), **body}
-            try:
-                p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
-                                   capture_output=True, text=True, env=base, cwd=str(wt),
-                                   timeout=SELFTEST_TIMEOUT_S)
-                code, err = p.returncode, p.stderr.strip()[:300]
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                code, err = None, f"{type(exc).__name__}: {exc}"[:300]
-            out[name] = code
-            if code != want:
-                raise VerbError("hook_selftest_failed", case=name, expected=want, exit=code,
-                                stderr=err, detail=f"the session hook {name!r} exited {code},"
-                                f" not {want}: the supervisor will not start sessions")
+        out: dict[str, Any] = {}
+        for name in vendors.names():
+            command, cases = vendors.get(name).selftest(
+                cluster_bin, str(home), SELFTEST_SESSION,
+                f"work/{SELFTEST_CLUSTER}/{SELFTEST_TASK}", user_home, str(wt), default_branch)
+            got: dict[str, Any] = {"command": command}
+            for case, (stdin, want) in cases.items():
+                try:
+                    p = subprocess.run(["/bin/sh", "-c", command], input=stdin,
+                                       capture_output=True, text=True, env=base, cwd=str(wt),
+                                       timeout=SELFTEST_TIMEOUT_S)
+                    code, err = p.returncode, p.stderr.strip()[:300]
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    code, err = None, f"{type(exc).__name__}: {exc}"[:300]
+                got[case] = code
+                if code != want:
+                    raise VerbError("hook_selftest_failed", case=case, expected=want, exit=code,
+                                    stderr=err, vendor=name,
+                                    detail=f"the {name} session hook {case!r} exited {code},"
+                                    f" not {want}: the supervisor will not start sessions")
+            if name == vendors.DEFAULT:
+                out.update(got)
+            else:
+                out.setdefault("vendors", {})[name] = got
         return out
 
 

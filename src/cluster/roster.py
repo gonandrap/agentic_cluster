@@ -9,6 +9,18 @@ Facts the reading is built on (CLI 2.1.337):
 - Names are not unique: a resume with flags starts a copy that takes the original's `-n` name.
 
 Unknown fields are kept in `raw` and otherwise ignored.
+
+**The row contract** every vendor's roster keeps (`Vendor.roster`; hosted vendors build rows
+from their host directories, `vendors.hosted.host_row`):
+- `short_id`: the id the cluster stops, removes and resumes by (Claude's short id; a hosted
+  session's cluster session id). `session_id`: the CLI's own conversation id, recorded as
+  `claude_session_id`; a hosted row is listed only once that id is known.
+- `pid` only while the process is alive (a host: it also leads its own process group, so a
+  reused pid is not taken for it); `status` (`busy`/`idle`) only with a pid.
+- `state` is informational, except `blocked`: a hosted row says it while its turn's usage
+  limit has not reset, as Claude's classifier does for a session waiting on one.
+- `name` starts with `NAME_PREFIX` (the cluster's session name), `cwd` is the session's tree,
+  `kind` is `background`.
 """
 
 import json

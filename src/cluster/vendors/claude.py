@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .. import harness, roster
-from . import Vendor
+from . import Ref, Vendor
 
 if TYPE_CHECKING:  # the hook's allow path loads this module, never sqlite3
     import sqlite3
@@ -83,11 +83,12 @@ class Claude(Vendor):
 
         return trust.ensure_trusted(conn, order_id, config=config, home=home)
 
-    def start(self, name: str, composed: harness.Composed, prompt: str, *, cwd: str,
+    def start(self, ref: Ref, composed: harness.Composed, prompt: str, *, cwd: str,
               env: Mapping[str, str]) -> str:
         from .. import sessions
 
-        p = sessions._claude(sessions.spawn_argv(name, composed, prompt), cwd, env)
+        assert ref.name is not None
+        p = sessions._claude(sessions.spawn_argv(ref.name, composed, prompt), cwd, env)
         if p.returncode != 0:
             raise self.classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)
         short = sessions.short_id_of(p.stdout)
@@ -96,34 +97,37 @@ class Claude(Vendor):
                 f"claude --bg printed no session id: {p.stdout.strip()[:300]}")
         return short
 
-    def resume(self, session_id: str, message: str, *, cwd: str, env: Mapping[str, str],
-               full: tuple[str, harness.Composed] | None = None) -> tuple[str | None, str]:
+    def resume(self, ref: Ref, session_id: str, message: str, *, cwd: str,
+               env: Mapping[str, str], full: harness.Composed | None = None
+               ) -> tuple[str | None, str]:
         from .. import sessions
 
+        if full is not None:
+            assert ref.name is not None
         argv = (sessions.resume_argv(session_id, message) if full is None
-                else sessions.resume_full_argv(session_id, full[0], full[1], message))
+                else sessions.resume_full_argv(session_id, str(ref.name), full, message))
         p = sessions._claude(argv, cwd, env)
         if p.returncode != 0:
             raise self.classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)
         return sessions.short_id_of(p.stdout), p.stderr
 
-    def settings_carried(self, short_id: str, settings_path: str,
+    def settings_carried(self, ref: Ref, short_id: str, settings_path: str,
                          env: Mapping[str, str]) -> bool:
         from .. import sessions
 
         return sessions.carries_settings(sessions.saved_flags(short_id, env), settings_path)
 
-    def stop(self, short_id: str, env: Mapping[str, str], wait: float) -> bool:
+    def stop(self, ref: Ref, short_id: str, env: Mapping[str, str], wait: float) -> bool:
         from .. import sessions
 
         return sessions.stop_process(short_id, env, wait)
 
-    def remove(self, short_id: str, env: Mapping[str, str]) -> bool:
+    def remove(self, ref: Ref, short_id: str, env: Mapping[str, str]) -> bool:
         from .. import sessions
 
         return sessions.remove_process(short_id, env)
 
-    def roster(self, env: Mapping[str, str]) -> list[roster.Row]:
+    def roster(self, home: Path, env: Mapping[str, str]) -> list[roster.Row]:
         return roster.list_all(env)
 
     def classify(self, text: str, returncode: int | None = None) -> Exception:

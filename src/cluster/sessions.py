@@ -243,11 +243,11 @@ def carries_settings(flags: Sequence[str] | None, settings_path: str) -> bool:
                for a, b in zip(flags, flags[1:], strict=False))
 
 
-def _wait_appear(v: vendors.Vendor, short: str, env: Mapping[str, str],
+def _wait_appear(v: vendors.Vendor, ref: vendors.Ref, short: str, env: Mapping[str, str],
                  wait: float) -> roster.Row | None:
     deadline = time.monotonic() + wait
     while True:
-        row = roster.by_short(v.roster(env), short)
+        row = roster.by_short(v.roster(ref.home, env), short)
         if row is not None or time.monotonic() >= deadline:
             return row
         time.sleep(0.1)
@@ -291,6 +291,15 @@ def session_row(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row:
     return row
 
 
+def ref_of(conn: sqlite3.Connection, row: sqlite3.Row, home: Path | None = None
+           ) -> vendors.Ref:
+    """What a vendor's process methods address the session by (`vendors.Ref`)"""
+    order = conn.execute("SELECT cluster_id FROM orders WHERE order_id = ?",
+                         (row["order_id"],)).fetchone()
+    return vendors.Ref(layout.home_dir(home), row["session_id"],
+                       order["cluster_id"] if order else None, row["name"])
+
+
 def session_name(cluster_id: str, role: str, task_id: str | None, n: int) -> str:
     return f"{cluster_id}-{role}-{task_id or 'lead'}-{n}"
 
@@ -327,18 +336,19 @@ def _abandon(conn: sqlite3.Connection, session_id: str, reason: str, *,
     count_final_usage(conn, session_id, home=home)
 
 
-def _stop_remove(row: sqlite3.Row, shorts: Sequence[str] | None, env: Mapping[str, str],
-                 wait: float) -> bool:
+def _stop_remove(conn: sqlite3.Connection, row: sqlite3.Row, shorts: Sequence[str] | None,
+                 env: Mapping[str, str], wait: float, home: Path | None = None) -> bool:
     """`claude stop` and `claude rm` the given short ids (None: every roster session with the
     row's exact name); True once the roster lists none of them"""
     v = vendors.of(row)
+    ref = ref_of(conn, row, home)
     by_name = shorts is None
     if shorts is None:
-        shorts = [r.short_id for r in roster.by_name(v.roster(env), row["name"])]
+        shorts = [r.short_id for r in roster.by_name(v.roster(ref.home, env), row["name"])]
     for short in shorts:
-        v.stop(short, env, wait)
-        v.remove(short, env)
-    after = v.roster(env)
+        v.stop(ref, short, env, wait)
+        v.remove(ref, short, env)
+    after = v.roster(ref.home, env)
     if any(roster.by_short(after, short) is not None for short in shorts):
         return False
     return not (by_name and roster.by_name(after, row["name"]))
@@ -355,7 +365,7 @@ def _finish_off(conn: sqlite3.Connection, session_id: str, reason: str, *,
     if shorts is None and row["short_id"]:
         shorts = [row["short_id"]]
     try:
-        gone = _stop_remove(row, shorts, env, wait)
+        gone = _stop_remove(conn, row, shorts, env, wait, home)
     except (roster.RosterError, SessionError):
         gone = False
     if gone:
@@ -442,12 +452,13 @@ def default_prompt(conn: sqlite3.Connection, order: sqlite3.Row, task_id: str | 
 def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
              cluster_bin: str, home: Path | None) -> harness.Composed:
     bundle = _bundle(row["bundle"], home)
-    _, branch = _where(conn, order, row["role"], row["task_id"], home)
+    cwd, branch = _where(conn, order, row["role"], row["task_id"], home)
     ctx = harness.SessionContext(
         role=row["role"], session_id=row["session_id"], cluster_home=str(layout.home_dir(home)),
         home=str(Path.home()), branch=branch, settings_path=row["settings_path"],
         cluster_bin=cluster_bin, model=row["model"] or order["model"],
-        effort=row["effort"] or order["effort"])
+        effort=row["effort"] or order["effort"], cluster_id=order["cluster_id"],
+        cwd=row["cwd"] or str(cwd), name=row["name"])
     return vendors.of(row).compose(bundle, row["role"], ctx)
 
 
@@ -539,7 +550,8 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
         raise VerbError("no_worktree", task_id=task_id, path=str(cwd))
     text = prompt if prompt is not None else default_prompt(conn, order, task_id)
     bundle = _bundle(order["bundle"], home)
-    spec = bundle.roles[role]
+    # the role's model and effort on this vendor: a Claude default never reaches another CLI
+    role_model, role_effort = vendors.of(order).role_defaults(bundle, role)
     ts = db.now() if now is None else now
     for _ in range(3):  # a concurrent insert of the same name: read again
         with db.write(conn):
@@ -571,8 +583,8 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
-                     model or order["model"] or spec["model"],
-                     effort or order["effort"] or spec["effort"], order["vendor"], ts))
+                     model or order["model"] or role_model,
+                     effort or order["effort"] or role_effort, order["vendor"], ts))
             except sqlite3.IntegrityError:
                 continue
             row = session_row(conn, sid)
@@ -606,7 +618,8 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
     composed = _compose(conn, row, order, cluster_bin, home)
     composed.write()
     _guard(conn, row, order, config, home)
-    named = roster.by_name(v.roster(base), row["name"])
+    ref = ref_of(conn, row, home)
+    named = roster.by_name(v.roster(ref.home, base), row["name"])
     if len(named) > 1:
         shorts = [r.short_id for r in named]
         gone = _finish_off(conn, sid, DuplicateName.code, shorts=shorts, env=base, home=home)
@@ -616,9 +629,9 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
         return _record_ids(conn, sid, named[0])
     short: str | None = None
     try:
-        short = v.start(row["name"], composed, _prompt_arg(row, order["cluster_id"], home),
+        short = v.start(ref, composed, _prompt_arg(row, order["cluster_id"], home),
                         cwd=row["cwd"], env=base)
-        entry = _wait_appear(v, short, base, APPEAR_WAIT_S)
+        entry = _wait_appear(v, ref, short, base, APPEAR_WAIT_S)
         if entry is None:
             raise StartFailed(f"session {short} never appeared in the roster")
     except StartFailed as e:
@@ -688,7 +701,8 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
     v = _adapter_or_lose(conn, row, home)
     _guard(conn, row, order, config, home)
     base = _base_env(env)
-    entry = roster.by_id(v.roster(base), cid)
+    ref = ref_of(conn, row, home)
+    entry = roster.by_id(v.roster(ref.home, base), cid)
     # 1. not in the roster: once, with the full flag set; the roster must show the same id
     if entry is None:
         return _resume_full(conn, row, order, message, cluster_bin, base, home, stop_wait)
@@ -696,19 +710,21 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         raise SessionBusy(f"{row['state']} with a live process: not resumed",
                           session_id=session_id)
     # 2. the saved options must carry our settings file
-    if not v.settings_carried(entry.short_id, row["settings_path"], base):
+    if not v.settings_carried(ref, entry.short_id, row["settings_path"], base):
         _lose(conn, session_id, "settings_not_carried", home=home)
         raise ResumeRefused(f"saved options lack --settings {row['settings_path']}",
                             session_id=session_id, reason="settings_not_carried")
-    # 3. a process, or no process without our stop: stop it first and wait for the pid
-    if entry.alive or row["stopped_at"] is None:
-        if not v.stop(entry.short_id, base, stop_wait):
+    # 3. a process, or no process without our stop: stop it first and wait for the pid. A
+    # host idle between turns is not a turn: it takes the message as it is
+    idle_host = v.host_between_turns and entry.alive and entry.status == "idle"
+    if (entry.alive or row["stopped_at"] is None) and not idle_host:
+        if not v.stop(ref, entry.short_id, base, stop_wait):
             raise StopFailed(f"session {entry.short_id} would not stop", session_id=session_id)
         with db.write(conn):
             conn.execute("UPDATE sessions SET stopped_at = ? WHERE session_id = ?",
                          (db.now(), session_id))
     # 4. bare resume; a different short id is a copy
-    got, said = v.resume(cid, message, cwd=row["cwd"], env=base)
+    got, said = v.resume(ref, cid, message, cwd=row["cwd"], env=base)
     if got != entry.short_id:
         _drop_copy(conn, session_id, got, "forked", base, stop_wait, said, home)
     return _resumed(conn, session_id, entry.short_id)
@@ -723,8 +739,9 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     v = vendors.of(row)
     composed = _compose(conn, row, order, cluster_bin, home)
     composed.write()
-    got, said = v.resume(cid, message, cwd=row["cwd"], env=base, full=(row["name"], composed))
-    entry = _wait_appear(v, got, base, APPEAR_WAIT_S) if got else None
+    ref = ref_of(conn, row, home)
+    got, said = v.resume(ref, cid, message, cwd=row["cwd"], env=base, full=composed)
+    entry = _wait_appear(v, ref, got, base, APPEAR_WAIT_S) if got else None
     if entry is None or entry.session_id != cid:
         _drop_copy(conn, sid, got, "fork_on_resume", base, stop_wait, said, home)
     assert entry is not None
@@ -768,11 +785,11 @@ def stop(conn: sqlite3.Connection, session_id: str, *, end: bool = False,
     Idempotent."""
     row = session_row(conn, session_id)
     if row["short_id"]:
-        v, base = vendors.of(row), _base_env(env)
-        if not v.stop(row["short_id"], base, wait):
+        v, base, ref = vendors.of(row), _base_env(env), ref_of(conn, row, home)
+        if not v.stop(ref, row["short_id"], base, wait):
             raise StopFailed(f"session {row['short_id']} would not stop", session_id=session_id)
         if remove:
-            v.remove(row["short_id"], base)
+            v.remove(ref, row["short_id"], base)
     with db.write(conn):
         if row["short_id"]:
             conn.execute("UPDATE sessions SET stopped_at = ? WHERE session_id = ?"
@@ -826,8 +843,8 @@ def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "clust
 _WATCHED = LIVE_SESSION
 
 
-def read_roster(conn: sqlite3.Connection, env: Mapping[str, str] | None = None
-                ) -> list[roster.Row]:
+def read_roster(conn: sqlite3.Connection, env: Mapping[str, str] | None = None,
+                home: Path | None = None) -> list[roster.Row]:
     """One roster read per vendor that has a watched session in the store, merged and
     filtered to the cluster's rows (`roster.select`). No such session: no CLI is called"""
     marks = ",".join("?" * len(_WATCHED))
@@ -838,7 +855,7 @@ def read_roster(conn: sqlite3.Connection, env: Mapping[str, str] | None = None
     rows: list[roster.Row] = []
     for name in names:
         if vendors.enabled(name):  # one not enabled here: its sessions' reconcile reports it
-            rows += roster.select(vendors.get(name).roster(base))
+            rows += roster.select(vendors.get(name).roster(layout.home_dir(home), base))
     return rows
 
 
@@ -968,7 +985,7 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     if resting(conn, row):  # its PR merged: only a reopen wakes it, never "continue"
         pidless.pop(sid, None)
         return Decision(sid, "keep", row["state"], copies=copies)
-    if entry is not None:
+    if entry is not None and vendors.of(row).self_restarts:
         since = pidless.setdefault(sid, ts)
         if ts - since < restart_window:
             return Decision(sid, "wait", row["state"], "restart_window", copies)
@@ -986,7 +1003,7 @@ def _retry_stop(conn: sqlite3.Connection, row: sqlite3.Row, ts: float,
                 env: Mapping[str, str] | None, home: Path | None = None) -> Decision:
     """An abandoned row: stop and remove its recorded session and anything by its name"""
     base = _base_env(env)
-    listed = vendors.of(row).roster(base)
+    listed = vendors.of(row).roster(layout.home_dir(home), base)
     shorts = {r.short_id for r in roster.by_name(listed, row["name"])}
     if row["short_id"]:
         shorts.add(row["short_id"])
@@ -1249,15 +1266,16 @@ def stop_sessions(conn: sqlite3.Connection, order_id: str, *,
             mine: list[roster.Row] = []
         else:
             if v.name not in listed:
-                listed[v.name] = v.roster(base)
+                listed[v.name] = v.roster(layout.home_dir(home), base)
             mine = [r for r in listed[v.name] if r.name == row["name"]
                     or (row["claude_session_id"] and r.session_id == row["claude_session_id"])]
         for entry in mine:
             assert v is not None
-            if not v.stop(entry.short_id, base, wait):
+            ref = ref_of(conn, row, home)
+            if not v.stop(ref, entry.short_id, base, wait):
                 raise StopFailed(f"session {entry.short_id} would not stop",
                                  session_id=row["session_id"])
-            v.remove(entry.short_id, base)
+            v.remove(ref, entry.short_id, base)
         with db.write(conn):
             current = session_row(conn, row["session_id"])
             if mine and current["claude_session_id"]:

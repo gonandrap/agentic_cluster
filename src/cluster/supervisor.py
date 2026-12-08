@@ -567,7 +567,7 @@ class Supervisor:
     def _read_roster(self, conn: sqlite3.Connection) -> list[roster.Row]:
         """The rosters of the vendors with watched sessions, read once per tick"""
         if self._roster is None:
-            self._roster = sessions.read_roster(conn, env=self.rt.env)
+            self._roster = sessions.read_roster(conn, env=self.rt.env, home=self.rt.home)
         return self._roster
 
     def stage_reconcile(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
@@ -661,7 +661,7 @@ class Supervisor:
                                  (oid, o["lead_respawns"]))
                 qs.put(conn, _key(oid, "handover"), {"old": old, "at": now, "done": False})
                 o = order_row(conn, oid)
-        if last is not None and not self._gone(last):
+        if last is not None and not self._gone(conn, last):
             return {"waiting": "the lost lead is still running", "old": old}
         started = conn.execute("SELECT 1 FROM sessions WHERE order_id = ? AND role = 'lead'"
                                " AND claude_session_id IS NOT NULL LIMIT 1", (oid,)).fetchone()
@@ -684,7 +684,7 @@ class Supervisor:
         return {"replaced": old, "by": new["session_id"], "replacement": o["lead_respawns"],
                 **moved}
 
-    def _gone(self, row: sqlite3.Row) -> bool:
+    def _gone(self, conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
         """Stop and remove whatever the CLI still runs for a lost session row (its short id,
         its exact name, its Claude session id): a lead marked lost without a stop
         (`settings_not_carried`) may still run. True once the roster lists none of it alive"""
@@ -694,10 +694,11 @@ class Supervisor:
             return [e for e in entries if e.short_id == row["short_id"] or e.name == row["name"]
                     or (row["claude_session_id"] and e.session_id == row["claude_session_id"])]
 
-        for e in mine(v.roster(env)):
-            if v.stop(e.short_id, env, sessions.STOP_WAIT_S):
-                v.remove(e.short_id, env)
-        return not any(e.alive for e in mine(v.roster(env)))
+        ref = sessions.ref_of(conn, row, self.rt.home)
+        for e in mine(v.roster(ref.home, env)):
+            if v.stop(ref, e.short_id, env, sessions.STOP_WAIT_S):
+                v.remove(ref, e.short_id, env)
+        return not any(e.alive for e in mine(v.roster(ref.home, env)))
 
     def _respawns(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
         return qs.get(conn, _key(task_id, "respawns")) or {"count": 0, "handled": []}
@@ -894,7 +895,7 @@ class Supervisor:
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
-                                                or s["created_at"]) >= self.config.lead_unread_s
+                                                or s["created_at"]) >= self._unread_after(s)
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
@@ -907,6 +908,13 @@ class Supervisor:
                 if got:
                     out[s["session_id"]] = got
         return out
+
+    def _unread_after(self, s: sqlite3.Row) -> float:
+        """How long an idle lead's unread items wait before a resume brings them: the
+        fallback's `lead_unread_s`, or none for a vendor with no background wait, whose lead
+        ends its turn to be woken (docs/vendors.md 3.5)"""
+        v = vendors.registered(s["vendor"])
+        return self.config.lead_unread_s if v is None or v.background_wait else 0.0
 
     def stage_unpause(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Sessions a pause stopped mid-turn continue once their order runs again"""
@@ -1266,10 +1274,11 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
     remaining: list[dict[str, Any]] = []
     base = os.environ if env is None else env  # as given: each call scrubs it
     listed: dict[str, list[roster.Row]] = {}  # per vendor, read once
+    home = layout.home_dir()
 
     def listing(v: vendors.Vendor) -> list[roster.Row]:
         if v.name not in listed:
-            listed[v.name] = v.roster(base)
+            listed[v.name] = v.roster(home, base)
         return listed[v.name]
 
     for row in rows:
@@ -1280,7 +1289,8 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
                 sessions.stop(conn, sid, env=env)
             else:
                 for entry in roster.by_name(listing(v), row["name"]):
-                    if not v.stop(entry.short_id, base, sessions.STOP_WAIT_S):
+                    if not v.stop(sessions.ref_of(conn, row), entry.short_id, base,
+                                  sessions.STOP_WAIT_S):
                         raise sessions.StopFailed(f"session {entry.short_id} would not stop",
                                                   session_id=sid)
                 with db.write(conn):
@@ -1296,7 +1306,7 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
         if v is None or row["session_id"] not in stopped:
             continue
         if v.name not in after:
-            after[v.name] = v.roster(base)
+            after[v.name] = v.roster(home, base)
         if any(e.alive for e in roster.by_name(after[v.name], row["name"])):
             stopped.remove(row["session_id"])
             remaining.append({"session_id": row["session_id"], "order_id": row["order_id"],
