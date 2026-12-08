@@ -63,16 +63,16 @@ def codex(monkeypatch):
 # -- the registry
 
 
-def test_registry_has_claude_and_codex_enabled():
-    assert vendors.names() == ("claude", "codex")
+def test_registry_has_claude_codex_and_agy_enabled():
+    assert vendors.names() == ("claude", "codex", "agy")
     assert vendors.get(None) is vendors.get("claude") is vendors.get("") is claude.VENDOR
     assert vendors.get("codex").name == "codex"
-    for name in ("agy", "nope"):
+    for name in ("aider", "nope"):
         assert not vendors.enabled(name)
         with pytest.raises(vendors.UnknownVendor) as e:
             vendors.get(name)
         assert e.value.error == "unknown_vendor" and e.value.fields["vendor"] == name
-    assert vendors.registered("agy") is None and vendors.registered("hosted") is None
+    assert vendors.registered("aider") is None and vendors.registered("hosted") is None
 
 
 def test_a_registered_adapter_is_used_only_when_enabled(monkeypatch):
@@ -81,7 +81,7 @@ def test_a_registered_adapter_is_used_only_when_enabled(monkeypatch):
     with pytest.raises(vendors.UnknownVendor):
         vendors.get("codex")
     monkeypatch.setitem(vendors._CACHE, "codex", FakeCodex())  # noqa: SLF001
-    assert vendors.names() == ("claude", "codex") and vendors.get("codex").name == "codex"
+    assert vendors.names() == ("claude", "codex", "agy") and vendors.get("codex").name == "codex"
 
 
 def test_claude_adapter_is_todays_behaviour(tmp_path):
@@ -150,13 +150,13 @@ def test_push_records_the_vendor_default_claude(cli, conn):
 
 
 def test_push_refuses_an_unknown_vendor(cli, conn):
-    for name in ("agy", "nope"):
+    for name in ("aider", "nope"):
         code, out = push(cli, f"o-{name}", "--vendor", name)
         assert (code, out["error"]) == (1, "unknown_vendor"), out
         assert "claude" in out["detail"]
     assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
     assert [e["reason"] for e in events(conn, "rejected")] == ["unknown_vendor"] * 2
-    code, again = push(cli, "o-agy", "--vendor", "agy")  # stored: the retry replays it
+    code, again = push(cli, "o-aider", "--vendor", "aider")  # stored: the retry replays it
     assert (code, again["error"], again["duplicate"]) == (1, "unknown_vendor", True)
 
 
@@ -273,7 +273,7 @@ def test_a_session_of_a_vendor_not_enabled_is_an_error_not_a_crash(conn):
     rows.order(conn, "o-1", "running", cluster_id="k-0000000a")
     rows.session(conn, "s-1", "working", role="lead")
     with db.write(conn):
-        conn.execute("UPDATE sessions SET vendor = 'agy', claude_session_id = 'x'")
+        conn.execute("UPDATE sessions SET vendor = 'aider', claude_session_id = 'x'")
     assert sessions.read_roster(conn) == []  # no enabled vendor has a session: no CLI call
     d = sessions.reconcile_one(conn, "s-1", [], pidless_since={}, blocked_since={})
     # nothing here could run it: lost with the reason (phase 1 review fix)
@@ -334,12 +334,12 @@ def test_hook_vendor_flag_default_and_refusals(monkeypatch):
     code, _, err = _main(monkeypatch, [], PRE)
     assert code == 2 and "identity" in err
     assert _main(monkeypatch, ["--vendor", "claude"], PRE)[:1] == (2,)
-    code, _, err = _main(monkeypatch, ["--vendor", "agy"], PRE)
+    code, _, err = _main(monkeypatch, ["--vendor", "aider"], PRE)
     assert code == 2 and "refused (vendor)" in err
     code, _, err = _main(monkeypatch, ["--vendor"], PRE)
     assert code == 2 and "refused (vendor)" in err
     stop = {"hook_event_name": "Stop", "session_id": "x"}
-    assert _main(monkeypatch, ["--vendor", "agy"], stop)[0] == 0  # never blocks
+    assert _main(monkeypatch, ["--vendor", "aider"], stop)[0] == 0  # never blocks
 
 
 def test_hook_translates_through_a_non_canonical_adapter(monkeypatch, codex):

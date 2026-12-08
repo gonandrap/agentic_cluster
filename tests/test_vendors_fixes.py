@@ -171,17 +171,17 @@ def test_status_reads_a_version_1_store_without_migrating_it(cluster_home):
 def _agy(conn, state="cancelled"):
     rows.order(conn, "o-1", state, cluster_id="k-0000000a")
     with db.write(conn):
-        conn.execute("UPDATE orders SET vendor = 'agy'")
+        conn.execute("UPDATE orders SET vendor = 'aider'")
 
 
 def test_cleanup_skips_untrust_for_a_vendor_without_an_adapter(conn):
     _agy(conn)
     rows.session(conn, "s-1", "idle", role="lead")
     with db.write(conn):
-        conn.execute("UPDATE sessions SET vendor = 'agy'")
+        conn.execute("UPDATE sessions SET vendor = 'aider'")
     out = cleanup.cleanup(conn, "o-1", stop_sessions=sessions.stop_sessions_for(conn))
     assert out["removed"]["sessions"] == ["s-1"]
-    assert out["notes"] == ["trust: vendor 'agy' has no adapter here; skipped"]
+    assert out["notes"] == ["trust: vendor 'aider' has no adapter here; skipped"]
     assert sessions.session_row(conn, "s-1")["state"] == "ended"
     again = cleanup.cleanup(conn, "o-1", stop_sessions=sessions.stop_sessions_for(conn))
     assert again["removed"]["sessions"] == []
@@ -191,7 +191,7 @@ def test_a_claimed_start_of_a_vendor_without_an_adapter_is_lost(conn):
     _agy(conn, "running")
     rows.session(conn, "s-1", "spawning", role="lead")
     with db.write(conn):
-        conn.execute("UPDATE sessions SET vendor = 'agy'")
+        conn.execute("UPDATE sessions SET vendor = 'aider'")
     d = sessions.reconcile_one(conn, "s-1", [], pidless_since={}, blocked_since={}, now=1e9)
     assert (d.action, d.reason) == ("lost", "unknown_vendor")
     assert sessions.session_row(conn, "s-1")["state"] == "lost"
@@ -201,7 +201,7 @@ def test_a_resume_of_a_vendor_without_an_adapter_is_lost(conn):
     _agy(conn, "running")
     rows.session(conn, "s-1", "idle", role="lead")
     with db.write(conn):
-        conn.execute("UPDATE sessions SET vendor = 'agy', claude_session_id = 'x'")
+        conn.execute("UPDATE sessions SET vendor = 'aider', claude_session_id = 'x'")
     with pytest.raises(sessions.VendorMissing):
         sessions.resume(conn, "s-1", "hello")
     assert sessions.session_row(conn, "s-1")["state"] == "lost"
