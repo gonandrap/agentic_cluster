@@ -5,6 +5,7 @@ wait, docs/vendors.md 3.5), and mail for it goes by resume"""
 
 import sys
 import time
+from typing import Any
 
 import pytest
 from gitfix import make_remote
@@ -72,10 +73,13 @@ def test_a_codex_order_runs_its_lead_behind_a_host_and_wakes_it_at_once(conn, wo
     assert "o-1" in calls[0]["prompt"] and calls[0]["resume"] is None
     d = host.host_dir(home.cluster_home(), _cid(conn), lead["session_id"])
     assert host.read_json(d / "state.json")["vendor_session_id"] == lead["claude_session_id"]
-    # an event for the idle lead: resumed with LEAD_ITEMS at the next ticks, not after 600 s
+    # an event for the idle lead (one `cluster wait` prints for it): resumed with LEAD_ITEMS
+    # at the next ticks, not after 600 s
     seen = len(calls)
     with db.write(conn):
-        events.append_for_order(conn, "stalled", "o-1", task_id="t-00000001")
+        events.append_for_order(conn, "task_state", "o-1", task_id="t-00000001",
+                                reason="worker_lost", pr=None,
+                                **dict[str, Any]({"from": "running", "to": "failed"}))
     _tick_until(conn, sup, lambda: len(fake_codex.calls()) > seen, rounds=5)
     wake = fake_codex.calls()[seen]
     assert (wake["resume"], wake["prompt"]) == (lead["claude_session_id"], LEAD_ITEMS)

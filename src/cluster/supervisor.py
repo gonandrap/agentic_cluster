@@ -61,9 +61,10 @@ order, so the sessions stay stopped.
 
 Before anything is spawned the supervisor resolves the absolute path of `cluster` (the hook
 command every session runs names it) and runs the hook self-test (`adapter.hook_selftest`);
-either failing, it refuses to run. The `selftest` stage runs it again every
-`Config.selftest_every_s` (every tick while it fails): a failure pauses every live order with
-reason `guard_unavailable` (and a `guard_unavailable` event), a pass lifts those pauses.
+either failing for every vendor, it refuses to run. The `selftest` stage runs it again every
+`Config.selftest_every_s` (every tick while it fails): a vendor's failure pauses its live orders
+with reason `guard_unavailable` (and a `guard_unavailable` event naming the vendor), every
+vendor failing pauses every live order, a pass lifts those pauses.
 The safety fuse (`fuse` stage, `Config.max_sessions_per_order` and `Config.max_hours`) pauses
 an order with reason `ceiling` past either total; the spawn path itself refuses a new session
 past it (`adapter.fuse_blocks`), so no later stage of the same tick overshoots.
@@ -95,8 +96,11 @@ from . import (
     gitcmd,
     graph,
     handover,
+    hook,
+    host,
     layout,
     machines,
+    mailbox,
     overlap,
     prepush,
     questions,
@@ -144,6 +148,8 @@ NON_TERMINAL_ORDER = ("held", "starting", "running", "paused", "finishing", "rea
 WORKER_ROLES = ("worker",)
 #: The pause (and event) of a failed periodic hook self-test; lifted when it passes again
 GUARD_UNAVAILABLE = "guard_unavailable"
+#: `Supervisor._failed`'s key when every vendor's hook self-test failed
+ALL_VENDORS = "*"
 #: The pause `supervisor stop-all` records: only the client's `resume` lifts it
 CLIENT_STOP = "client_stop"
 #: VerbError codes of `setup_clone` that no retry fixes: the order fails with the code
@@ -211,6 +217,11 @@ class Config:
     red_watch_s: float = queue.RED_WATCH_S
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
+    #: A lead with no background wait (docs/vendors.md 3.5): the least seconds between two
+    #: wakes, and the wakes in a row that leave its read cursor still before it falls back to
+    #: `lead_unread_s` (design 3.4) until the cursor moves
+    lead_wake_floor_s: float = 20.0
+    lead_wake_tries: int = 3
     #: Transient setup failures (git) before a `starting` order fails
     setup_retries: int = 3
     #: The safety fuse (a runaway brake on totals, not a cap on parallel agents): sessions
@@ -219,7 +230,7 @@ class Config:
     max_sessions_per_order: int = 60
     max_hours: float = 24.0
     #: Seconds between the hook self-test's re-runs while it passes (it re-runs every tick
-    #: while it fails); a failure pauses every live order (`guard_unavailable`)
+    #: while it fails); a vendor's failure pauses its live orders (`guard_unavailable`)
     selftest_every_s: float = 300.0
     #: Run each order's merge queue in its own thread (tests run it inline)
     threaded_queue: bool = True
@@ -240,6 +251,34 @@ class TickResult:
 
 def _key(owner: str, what: str) -> str:
     return f"supervisor/{owner}/{what}"
+
+
+def _self_caused(s: sqlite3.Row, ev: dict[str, Any]) -> bool:
+    """An event the lead's own turn produced: never a reason to wake it"""
+    me, kind = s["session_id"], ev["type"]
+    return ((kind == "session" and ev.get("session_id") == me)
+            or (kind == "question" and ev.get("asker_session_id") == me)
+            or (kind == "escalated" and ev.get("cause") == "explicit"
+                and ev.get("from_owner") == me)
+            or (kind == "task_state" and ev.get("reason") == "lead_cancel")
+            or (kind == "cluster_state" and ev.get("reason") in ("lead_started", "complete")))
+
+
+def _wake_reason(conn: sqlite3.Connection, s: sqlite3.Row, cursor: int) -> bool:
+    """Something for the lead that it did not cause: mail, an answer not yet delivered, or an
+    event past its cursor that `cluster wait` would print for it (`waitverb.event_line`)"""
+    if mailbox.pending_for(conn, s) or conn.execute(
+            "SELECT 1 FROM questions WHERE asker_session_id = ? AND state = 'answered' AND"
+            " answer_delivered_at IS NULL LIMIT 1", (s["session_id"],)).fetchone():
+        return True
+    for row in conn.execute("SELECT type, payload FROM events WHERE order_id = ? AND id > ?"
+                            " AND NOT (type = 'session' AND json_extract(payload,"
+                            " '$.session_id') IS ?) ORDER BY id",
+                            (s["order_id"], cursor, s["session_id"])):
+        ev = {"type": row["type"], **json.loads(row["payload"])}
+        if not _self_caused(s, ev) and waitverb.event_line(conn, s, ev) is not None:
+            return True
+    return False
 
 
 #: Order states whose wall time the fuse counts
@@ -273,7 +312,10 @@ class Supervisor:
         self._roster: list[roster.Row] | None = None
         #: When the hook self-test last ran in this supervisor, and whether it passed
         self._selftest_at: float | None = None
-        self._guard_ok = True
+        #: The vendors whose hook self-test failed last (`ALL_VENDORS`: every one); empty: ok
+        self._failed: dict[str, dict[str, Any]] = {}
+        #: session id -> (turns, turn_ended_at) of a hosted session seen idle while `working`
+        self.idle_seen: dict[str, tuple[Any, Any]] = {}
 
     # -- the tick
 
@@ -401,50 +443,75 @@ class Supervisor:
     # -- the hook self-test, again and again
 
     def stage_selftest(self, conn: sqlite3.Connection, now: float) -> dict[str, Any] | None:
-        """The hook self-test again every `selftest_every_s` (every tick while it fails): the
-        `cluster` binary the hook command names can vanish mid-life (a reinstall, a venv
-        rebuild). A failure pauses every live order with reason `guard_unavailable` (one
-        `guard_unavailable` event each); a pass lifts exactly those pauses again"""
-        if self._selftest_at is None and self._guard_ok and _SELFTESTS.get(self.rt.cluster_bin):
+        """The hook self-test again every `selftest_every_s` (every tick while a vendor fails):
+        the `cluster` binary the hook command names can vanish mid-life (a reinstall, a venv
+        rebuild). A vendor's failure pauses its live orders with reason `guard_unavailable`
+        (one `guard_unavailable` event each, naming the vendor); every vendor failing pauses
+        every live order. A pass lifts exactly those pauses"""
+        cached = _SELFTESTS.get(self.rt.cluster_bin)
+        if (self._selftest_at is None and not self._failed and cached
+                and not cached.get("failed")):
             self._selftest_at = now  # passed at this process's start (`Loop.run`)
-        due = (self._selftest_at is None or not self._guard_ok
+        due = (self._selftest_at is None or bool(self._failed)
                or now - self._selftest_at >= self.config.selftest_every_s)
         if not due:
             return None
         self._selftest_at = now
         try:
-            hook_selftest(self.rt.cluster_bin, self.rt.env)
+            got = hook_selftest(self.rt.cluster_bin, self.rt.env)
         except VerbError as exc:
-            self._guard_ok = False
+            self._failed = {ALL_VENDORS: dict(exc.fields)}
             _SELFTESTS.pop(self.rt.cluster_bin, None)
             return {"failed": exc.fields.get("case"),
                     "paused": self._guard_pause(conn, now, exc.fields)}
-        self._guard_ok = True
-        _SELFTESTS.setdefault(self.rt.cluster_bin, {"passed": now})
+        failed: dict[str, dict[str, Any]] = dict(got.get("failed") or {})
+        self._failed = failed
+        if failed or (cached or {}).get("failed"):
+            _SELFTESTS[self.rt.cluster_bin] = got if failed else {"passed": now}
+        else:
+            _SELFTESTS.setdefault(self.rt.cluster_bin, {"passed": now})
         resumed = []
         for o in _orders(conn, NON_TERMINAL_ORDER):
-            if capply.pause_reason(conn, o) == GUARD_UNAVAILABLE:
+            if (capply.pause_reason(conn, o) == GUARD_UNAVAILABLE
+                    and not self._vendor_failed(o["vendor"])):
                 with db.write(conn):
                     capply.resume_order(conn, order_row(conn, o["order_id"]),
                                         "guard_available", now)
                 resumed.append(o["order_id"])
+        if failed:
+            paused: list[str] = []
+            for name, failure in failed.items():
+                paused += self._guard_pause(conn, now, failure, vendor=name)
+            out: dict[str, Any] = {"failed": {n: f.get("case") for n, f in failed.items()},
+                                   "paused": paused}
+            return {**out, "resumed": resumed} if resumed else out
         return {"passed": True, "resumed": resumed} if resumed else None
 
-    def _guard_pause(self, conn: sqlite3.Connection, now: float,
-                     failure: dict[str, Any]) -> list[str]:
-        """Every live order not already paused pauses (`guard_unavailable`), with an event"""
+    def _vendor_failed(self, vendor: str | None) -> bool:
+        """True when this vendor's hook self-test failed last (or every vendor's did)"""
+        return ALL_VENDORS in self._failed or (vendor or vendors.DEFAULT) in self._failed
+
+    def _guard_pause(self, conn: sqlite3.Connection, now: float, failure: dict[str, Any],
+                     vendor: str | None = None) -> list[str]:
+        """Every live order (of `vendor` only, when given) not already paused pauses
+        (`guard_unavailable`), with an event"""
         paused = []
         for o in _orders(conn, NON_TERMINAL_ORDER):
+            if vendor is not None and (o["vendor"] or vendors.DEFAULT) != vendor:
+                continue
+            extra: dict[str, Any] = {} if vendor is None else {
+                "vendor": vendor, "detail": failure.get("detail")}
             with db.write(conn):
                 row = order_row(conn, o["order_id"])
                 if capply.is_paused(conn, row):
                     continue
-                if capply.pause_order(conn, row, GUARD_UNAVAILABLE, now) is None:
+                if capply.pause_order(conn, row, GUARD_UNAVAILABLE, now,
+                                      fields={"vendor": vendor} if vendor else None) is None:
                     continue
                 events.append_for_order(conn, GUARD_UNAVAILABLE, o["order_id"], ts=now,
                                         cluster_bin=self.rt.cluster_bin,
                                         case=failure.get("case"), exit=failure.get("exit"),
-                                        stderr=failure.get("stderr"))
+                                        stderr=failure.get("stderr"), **extra)
             paused.append(o["order_id"])
         return paused
 
@@ -452,20 +519,25 @@ class Supervisor:
 
     def ensure_selftest(self) -> dict[str, Any]:
         """The hook self-test (`adapter.hook_selftest`), once per `cluster` path per process;
-        raises `hook_selftest_failed`: nothing is started"""
+        raises `hook_selftest_failed` when every vendor fails: nothing is started. A vendor
+        failing alone is named under `failed`: only its orders wait"""
         done = _SELFTESTS.get(self.rt.cluster_bin)
         if done is None:
             done = hook_selftest(self.rt.cluster_bin, self.rt.env)
             _SELFTESTS[self.rt.cluster_bin] = done
+            self._failed = dict(done.get("failed") or {})
         return done
 
     def stage_starting(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         rows = _orders(conn, ("starting",))
-        if rows and not self._guard_ok:
+        if rows and ALL_VENDORS in self._failed:
             return {}  # the periodic self-test failed: those orders are paused meanwhile
         if rows:
-            self.ensure_selftest()  # a failure leaves every order `starting`
-        return self._per_order(rows, lambda o: self._start(conn, o, now))
+            self.ensure_selftest()  # every vendor failing leaves every order `starting`
+        out: dict[str, Any] = {o["order_id"]: GUARD_UNAVAILABLE for o in rows
+                               if self._vendor_failed(o["vendor"])}
+        rows = [o for o in rows if o["order_id"] not in out]
+        return {**out, **self._per_order(rows, lambda o: self._start(conn, o, now))}
 
     def _start(self, conn: sqlite3.Connection, o: sqlite3.Row, now: float) -> Any:
         oid = o["order_id"]
@@ -586,6 +658,9 @@ class Supervisor:
                 continue
             if s["order_state"] == "paused" and not s["claude_session_id"]:
                 continue  # a start never recorded is not started again while paused
+            if self._missed_turn_end(conn, sid, rows):
+                out[sid] = {"action": "turn_ended", "reason": "missed_stop"}
+                continue
             try:
                 with self._timed(oid):
                     d = sessions.reconcile_one(
@@ -608,6 +683,46 @@ class Supervisor:
         with db.write(conn):
             qs.put(conn, "as_of", now)
         return out
+
+    def _missed_turn_end(self, conn: sqlite3.Connection, sid: str,
+                         rows: list[roster.Row]) -> bool:
+        """A hosted session (`Vendor.host_between_turns`) whose row says `working` while its
+        live host is idle with an empty inbox lost its turn end (the host's in-process Stop
+        met a locked store). Seen so on two ticks in a row with the same host turn (`turns`,
+        `turn_ended_at`), the hook's Stop store effects run (`hook.stop_event`, the identity
+        taken from the store, never from the host's directory): a turn that just started is
+        never ended, since posting it fills the inbox and taking it makes the host busy or
+        bumps `turns` before the next look"""
+        s = sessions.session_row(conn, sid)
+        v = vendors.registered(s["vendor"])
+        entry = (roster.by_id(rows, s["claude_session_id"])
+                 if s["claude_session_id"] and v is not None and v.host_between_turns else None)
+        if (entry is None or not entry.alive or entry.status != "idle" or s["state"] != "working"
+                or s["stopped_at"] is not None):
+            self.idle_seen.pop(sid, None)
+            return False
+        o = order_row(conn, s["order_id"])
+        d = host.host_dir(layout.home_dir(self.rt.home), o["cluster_id"], entry.short_id)
+        if host.pending(d):
+            self.idle_seen.pop(sid, None)
+            return False
+        turn = (entry.raw.get("turns"), entry.raw.get("turn_ended_at"))
+        if self.idle_seen.get(sid) != turn:
+            self.idle_seen[sid] = turn
+            return False
+        _cwd, branch = sessions._where(  # noqa: SLF001 - the branch its hook command names
+            conn, o, s["role"], s["task_id"], self.rt.home)
+        env = {"CLUSTER_HOME": str(layout.home_dir(self.rt.home)), "CLUSTER_SESSION": sid,
+               "CLUSTER_ROLE": s["role"], "CLUSTER_BRANCH": branch}
+        event = "StopFailure" if entry.raw.get("failure") else "Stop"
+        payload = {"hook_event_name": event, "session_id": s["claude_session_id"],
+                   "transcript_path": str(d / "transcript.jsonl"), "cwd": s["cwd"]}
+        try:
+            hook.stop_event(payload, env)  # identity from the store, never from the host dir
+        except Exception:  # noqa: BLE001 - the store is locked again: the next tick retries
+            return False
+        self.idle_seen.pop(sid, None)
+        return sessions.session_row(conn, sid)["state"] != "working"
 
     def _env_failure(self, conn: sqlite3.Connection, oid: str, exc: sessions.SessionError,
                      now: float) -> bool:
@@ -894,9 +1009,7 @@ class Supervisor:
                                             config=self.rt.claude_config, home=self.rt.home)
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
-                                and now - float(s["events_after_at"] or s["last_turn_at"]
-                                                or s["created_at"]) >= self._unread_after(s)
-                                and waitverb.has_items(conn, s["session_id"])):
+                                and self._wake_due(conn, s, now)):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
                                             config=self.rt.claude_config, home=self.rt.home)
@@ -909,12 +1022,35 @@ class Supervisor:
                     out[s["session_id"]] = got
         return out
 
-    def _unread_after(self, s: sqlite3.Row) -> float:
-        """How long an idle lead's unread items wait before a resume brings them: the
-        fallback's `lead_unread_s`, or none for a vendor with no background wait, whose lead
-        ends its turn to be woken (docs/vendors.md 3.5)"""
+    def _wake_due(self, conn: sqlite3.Connection, s: sqlite3.Row, now: float) -> bool:
+        """Whether an idle lead's unread items bring it a resume now. With a background wait:
+        the fallback, items unread `lead_unread_s` (design 3.4). With none (docs/vendors.md
+        3.5) the lead ends its turn to be woken: at once, for an item that concerns it and that
+        it did not cause itself (`_wake_reason`), at most every `lead_wake_floor_s`; after
+        `lead_wake_tries` wakes that left its read cursor where it was, only with the
+        fallback's delay again, until the cursor moves. Each such wake is recorded
+        (`supervisor/<sid>/wake`: cursor, count, at)"""
+        unread = now - float(s["events_after_at"] or s["last_turn_at"] or s["created_at"])
         v = vendors.registered(s["vendor"])
-        return self.config.lead_unread_s if v is None or v.background_wait else 0.0
+        if v is None or v.background_wait:
+            return (unread >= self.config.lead_unread_s
+                    and waitverb.has_items(conn, s["session_id"]))
+        key = _key(s["session_id"], "wake")
+        cursor = waitverb.floor_cursor(conn, s)
+        mark = qs.get(conn, key) or {}
+        last = mark.get("at")
+        count = int(mark.get("count") or 0) if mark.get("cursor") == cursor else 0
+        if last is not None and now - float(last) < self.config.lead_wake_floor_s:
+            return False
+        if count >= self.config.lead_wake_tries and (
+                unread < self.config.lead_unread_s
+                or (last is not None and now - float(last) < self.config.lead_unread_s)):
+            return False
+        if not _wake_reason(conn, s, cursor):
+            return False
+        with db.write(conn):
+            qs.put(conn, key, {"cursor": cursor, "count": count + 1, "at": now})
+        return True
 
     def stage_unpause(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Sessions a pause stopped mid-turn continue once their order runs again"""

@@ -16,7 +16,8 @@ names is an absolute path resolved when the supervisor starts (`resolve_cluster_
 running `cluster` from `sys.argv[0]`, else the one on `PATH`, checked executable); none: the
 supervisor refuses to run. Before anything is spawned, `hook_selftest` runs the composed
 PreToolUse hook command twice, in a throwaway cluster home: a harmless call must exit 0 and
-a push to the default branch must exit 2; otherwise the supervisor refuses to run.
+a push to the default branch must exit 2, for each enabled vendor; a vendor that fails has its
+orders paused, and when every vendor fails the supervisor refuses to run.
 """
 
 import json
@@ -93,9 +94,11 @@ def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,
     """Run each enabled vendor's composed PreToolUse hook command (as a worker;
     `Vendor.selftest`) twice in a throwaway cluster home with no store (nothing is recorded):
     reading a file in its own worktree must be allowed, `git push` to `default_branch`
-    refused, each in that vendor's protocol (Claude and Codex: exit 0 and 2). VerbError
-    `hook_selftest_failed` otherwise. Claude's result is the top level (as before); every
-    other vendor's is under `vendors.<name>`"""
+    refused, each in that vendor's protocol (Claude and Codex: exit 0 and 2). Claude's result
+    is the top level (as before); every other vendor's is under `vendors.<name>`. A vendor that
+    fails is named under `failed.<name>` (its `case`, `expected`, `exit`, `stderr`, `detail`):
+    only its orders wait (D39 as amended). VerbError `hook_selftest_failed` (the first
+    failure's fields) when every vendor fails: nothing can start"""
     from . import vendors
 
     with tempfile.TemporaryDirectory(prefix="cluster-selftest-") as tmp:
@@ -106,7 +109,9 @@ def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,
         user_home = str(Path.home())
         base = harness.scrub_env(dict(os.environ if env is None else env))
         out: dict[str, Any] = {}
-        for name in vendors.names():
+        failed: dict[str, dict[str, Any]] = {}
+        names = vendors.names()
+        for name in names:
             command, cases = vendors.get(name).selftest(
                 cluster_bin, str(home), SELFTEST_SESSION,
                 f"work/{SELFTEST_CLUSTER}/{SELFTEST_TASK}", user_home, str(wt), default_branch)
@@ -121,14 +126,19 @@ def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,
                     code, err = None, f"{type(exc).__name__}: {exc}"[:300]
                 got[case] = code
                 if code != want:
-                    raise VerbError("hook_selftest_failed", case=case, expected=want, exit=code,
-                                    stderr=err, vendor=name,
-                                    detail=f"the {name} session hook {case!r} exited {code},"
-                                    f" not {want}: the supervisor will not start sessions")
+                    failed[name] = {"case": case, "expected": want, "exit": code,
+                                    "stderr": err, "vendor": name,
+                                    "detail": f"the {name} session hook {case!r} exited {code},"
+                                    f" not {want}: the supervisor will not start sessions"}
+                    break
             if name == vendors.DEFAULT:
                 out.update(got)
             else:
                 out.setdefault("vendors", {})[name] = got
+        if failed and len(failed) == len(names):
+            raise VerbError("hook_selftest_failed", **next(iter(failed.values())))
+        if failed:
+            out["failed"] = failed
         return out
 
 
