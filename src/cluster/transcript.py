@@ -104,6 +104,12 @@ class Usage:
         return {"cache_write_5m": sum(c.cache_write_5m or 0 for c in calls),
                 "cache_write_1h": sum(c.cache_write_1h or 0 for c in calls)}
 
+    def by_model(self) -> dict[str, dict[str, int]]:
+        """The counts per model (`Call.model`), for a price estimate: `input, output,
+        cache_read, cache_write, cache_write_5m, cache_write_1h, api_calls` and
+        `cache_write_unsplit` (cache writes whose entry did not split them by lifetime)"""
+        return by_model(self.calls)
+
     def resume_cache_writes(self, *, session_start: bool) -> list[int]:
         """The cache-write tokens of the first call of each turn a new prompt started, but the
         session's first turn (`session_start`: this read began at the transcript's start): a
@@ -135,6 +141,37 @@ def _totals(calls: list[Call]) -> dict[str, int]:
     return {"input": sum(c.input for c in calls), "output": sum(c.output for c in calls),
             "cache_read": sum(c.cache_read for c in calls),
             "cache_write": sum(c.cache_write for c in calls)}
+
+
+#: The counts `by_model` keeps per model
+MODEL_KEYS = ("input", "output", "cache_read", "cache_write", "cache_write_5m",
+              "cache_write_1h", "cache_write_unsplit", "api_calls")
+
+
+def by_model(calls: list[Call]) -> dict[str, dict[str, int]]:
+    """`Usage.by_model` of any calls"""
+    out: dict[str, dict[str, int]] = {}
+    for c in calls:
+        m = out.setdefault(c.model or "unknown", dict.fromkeys(MODEL_KEYS, 0))
+        m["input"] += c.input
+        m["output"] += c.output
+        m["cache_read"] += c.cache_read
+        m["cache_write"] += c.cache_write
+        if c.cache_write_5m is None or c.cache_write_1h is None:
+            m["cache_write_unsplit"] += c.cache_write
+        else:
+            m["cache_write_5m"] += c.cache_write_5m
+            m["cache_write_1h"] += c.cache_write_1h
+        m["api_calls"] += 1
+    return out
+
+
+def add_by_model(into: dict[str, dict[str, Any]], more: dict[str, dict[str, Any]]) -> None:
+    """Add one `by_model` into another, in place"""
+    for model, counts in more.items():
+        acc = into.setdefault(model, dict.fromkeys(MODEL_KEYS, 0))
+        for k in MODEL_KEYS:
+            acc[k] = acc.get(k, 0) + counts.get(k, 0)
 
 
 def _int(v: Any) -> int:

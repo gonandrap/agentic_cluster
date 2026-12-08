@@ -1148,7 +1148,8 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
     (the latest turn with calls), and `usage` (running totals plus `api_calls`, `context_now`,
     `start_context_target`, the cache write split `cache_write_5m` / `cache_write_1h` and
     `resume_cache_writes` (the first call's cache write after each resume; these three null
-    for a session counted before they existed), and what the next read resumes from:
+    for a session counted before they existed), `by_model` (the counts per model, for
+    `prices`; null likewise), and what the next read resumes from:
     `last_message_id`, the last call counted, whose lines may continue past the offset, and
     `counted_path`), with a `session` event. The only writer of these columns (the hook
     records only `transcript_path`, at its first PostToolUse or Stop, and the turn's end). A
@@ -1196,6 +1197,14 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
         total["resume_cache_writes"] = writes[-MAX_RESUME_WRITES:]
     else:
         total["resume_cache_writes"] = None
+    # the counts per model (a price estimate's input): kept from the session's first count
+    # on; a session counted before it existed keeps it null rather than a partial one
+    if fresh or isinstance(total.get("by_model"), dict):
+        models = dict(total.get("by_model") or {})
+        transcript.add_by_model(models, u.by_model())
+        total["by_model"] = models
+    else:
+        total["by_model"] = None
     if u.context_now is not None:
         total["context_now"] = u.context_now
     total.update(start_context_target=target, last_message_id=u.last_message_id,

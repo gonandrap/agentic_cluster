@@ -81,6 +81,63 @@ before.
 | Is my order stuck with nothing paused? | `cluster doctor` (and `--json`): `stalls` lists every live order, not paused, with no progress for `stall_minutes` (default 30) of unpaused time, and what it waits on (`waiting_on`: a review assigned to a reviewer and its state since when, an idle lead, worker or integrator, an unanswered question, CI pending since when, another order), with one `stalled: ...` problem line each. `cluster inbox` lists the same under `stalls`, `cluster status` on the cluster as `stalled`. A review whose reviewer will not act is re-driven by the queue itself (design 3.10); one past its re-drives shows under `stalled` with `reason: review_stuck`. |
 | Is the client loop running? | Each tick records `last_tick` in `client/state.json`. Both inboxes carry `client_loop: {last_tick, age_s, loop, down, detail}` (`cluster inbox`: also `config`, as above). `loop` is `running`, `down` (the last tick is older than 30 ticks, at least 5 minutes: then `loop_down` gives the words and a `release_pending` order's `detail` says so too) or `never_run` (no tick ever recorded on this home: a neutral fact, no warning). |
 
+## Lead cost: the client-side project lead's usage per order
+
+Each project has one long-lived Claude Code session outside the cluster, the project lead (started
+by hand in the project's checkout, e.g. `cluster-lead-<project>`): it elicits the work, writes the
+order file, `cluster client push`es it, follows it with `cluster status/events/inbox/report`,
+answers (`cluster client answer`), relays (`cluster feedback`, `cluster send`), verifies the final
+PR (often through a `reviewer` subagent of its own) and merges or hands it over. It has no hook and
+no session row, so the cluster's own usage counts never include it. The client counts it, with no
+model call (`src/cluster/thin_client/leadcost.py`):
+
+- **Who is calling.** Every `cluster client push|answer|inbox` and every client verb of the cluster
+  that names an order or a project (`status --order|--project`, `report --order`, `events --order`,
+  `feedback`, `send`, `cancel`, `pause`, `resume`, `release`, `sync`, `push`) appends one line to
+  `client/lead_calls.jsonl` when it runs inside a Claude Code session: the session id from
+  `CLAUDE_CODE_SESSION_ID` (Claude Code sets it for its tool subprocesses; a subagent's Bash gets
+  its parent session's id), else from `<claude config>/sessions/<pid>.json` of `CLAUDE_PID` or of
+  the nearest ancestor process that has one (that file also gives the session's `name` and `cwd`);
+  its transcript `<claude config>/projects/<cwd, non-alphanumerics as ->/<id>.jsonl`, else the one
+  `projects/*/<id>.jsonl`. Nothing is recorded from a plain shell (no session found), from a
+  cluster session (`CLUSTER_SESSION`/`CLUSTER_ROLE`: the cluster counts those) or from the loop's
+  own `cluster` children (it sets `CLUSTER_CLIENT_LOOP`). The append takes no lock and every error
+  is swallowed: a sighting never slows or breaks a verb. A plain `cluster status` names no order
+  and records nothing.
+- **Folding.** The loop moves the spool aside and folds it into `state.json` `lead_calls`: per order
+  (and per project), each lead session's `{transcript, name, first, last, calls}`. A lead restarted
+  under a new session id is a second session of the same order; both transcripts are read.
+- **Attribution.** At most every `poll_seconds` the loop reads each lead transcript incrementally.
+  The unit is the **turn** (a user prompt to the next; tool results, Stop-hook feedback and
+  compaction summaries continue it), not the API call: the order is usually named once (the
+  prompt, a `--order` argument, a tool result) while the turn's other calls serve the same
+  request. A turn's orders are those of the transcript's projects whose order id, cluster id
+  (`k-...`) or PR to the default branch (`#<n>`, `/pull/<n>`) appear in its prompt, its tool
+  calls' inputs or its tool results (assistant prose is not read). Each API call of the turn (a
+  distinct `message.id`, not `<synthetic>`, not an API error) is split equally between them:
+  tokens by integer division with the remainder to the first orders by id, `api_calls` as a
+  fraction (a call shared by two orders counts 0.5 to each). A turn naming none goes to the
+  project's `unattributed` bucket (split equally when the transcript was seen for several
+  projects). Attributed plus unattributed is therefore every call of the lead's transcripts.
+  Subagent transcripts (`<session>/subagents/*.jsonl`) go wholly to the turn that spawned them:
+  the turn whose prompt, tool calls or results name the file's agent id, else the turn whose time
+  span holds the subagent's first entry; they are also kept apart (`subagent_usage`).
+- **Counting once.** A turn is counted once it is closed (the next prompt is in the file) or the
+  file has had no new line for `lead_settle_minutes`; an open turn is read again from its first
+  line next time, and a turn counted while idle that then goes on keeps its orders. Each
+  transcript keeps its offset and the last message ids counted, so re-reading never counts twice.
+  A file shorter than its offset (rewritten) counts nothing and restarts at its end (`resets`); a
+  missing one is marked `missing` and skipped; neither fails the loop or a report.
+- **Limits.** Turns before an order id exists (eliciting the order before it is pushed) name no
+  order: they land in `unattributed`. Aliases are those known when a turn is counted (the cluster
+  id from the order's first event, the PR from `ready_for_main`). A `cluster status` with no
+  `--order` lists every live order, so the turn it ran in is shared by all of them. The supervisor
+  never reads any of this; `cluster status` and `cluster report` only read `state.json`.
+
+`cluster status` and `cluster report --order` show it (design 2.5 "Client lead"): `client_lead`
+per order, `usage_total_with_client` and `estimated_usd_total_with_client` in its totals, and per
+project the attributed, unattributed and total usage of the lead.
+
 ## Configuration: `$CLUSTER_HOME/client.toml`
 
 Every key is optional; an unknown key or a bad value is refused (`bad_args`).
@@ -102,6 +159,8 @@ Every key is optional; an unknown key or a bad value is refused (`bad_args`).
 | `review_marker` | `"/cluster"` | the prefix that makes a comment review feedback |
 | `review_login` | the repo owner | whose marked comments count |
 | `backoff_max_seconds` | `300` | ceiling of the jittered exponential backoff (5 s, 10 s, ... times 0.5 to 1) on failing notices, learnings, answer deliveries and `gh` reads |
+| `lead_cost` | `true` | read the client-side project lead's transcripts into usage per order ("Lead cost"); `false`: sightings are still appended, nothing is read |
+| `lead_settle_minutes` | `10` | a lead turn with no new line in its transcript this long is counted although no next prompt has closed it |
 
 Templates are split like a shell line and each placeholder is replaced inside its own argument; no
 shell ever parses a learning's or a notice's text. A text can still start with a dash, so put `--`
@@ -120,7 +179,15 @@ learn_cmd = "jarvis learn add --project {project} -- {text}"
 `state.json` holds the event cursor, the orders and questions the client knows, an outbox of
 notices (with the channels each was delivered on), the learnings still to file, why each held order
 waited at the last tick (`held_why`), the orders waiting at `finishing` on another order for
-`wait_minutes` or longer at that tick (`waiting`) and that tick's time (`last_tick`). It is rewritten
+`wait_minutes` or longer at that tick (`waiting`) and that tick's time (`last_tick`), and the
+project lead's sessions and usage ("Lead cost"): `lead_calls` (`{orders: {order_id: {project,
+sessions: {session_id: {transcript, name, first, last, calls}}}}, projects: {project:
+{session_id: ...}}}`) and `lead_usage` (`{orders: {order_id: {project, by_model,
+subagent_by_model, sessions}}, unattributed: {project: {by_model, subagent_by_model, sessions}},
+transcripts: {path: {session_id, projects, offset, recent_ids, carry, turns, subagents, missing,
+resets}}, read_at}`; `by_model`: `{model: {input, output, cache_read, cache_write, cache_write_5m,
+cache_write_1h, cache_write_unsplit, api_calls}}`). Sightings wait in `lead_calls.jsonl` (append
+only) until the loop folds them. An order record also keeps its `cluster_id` (from its events). It is rewritten
 under `flock` on `state.lock` by temp file and rename. An event's reactions and the cursor past it
 are written together, so after a crash an event is handled again only if nothing of it was saved;
 every reaction is keyed (question id, order and head SHA, event id), so handling it twice queues

@@ -219,6 +219,9 @@ def send_verb(verb: str, argv: list[str], env: Mapping[str, str] | None = None) 
             if caller.is_client:
                 if not ns.command_id:
                     raise VerbError("bad_args", detail="the client's send needs --command-id")
+                from .thin_client import leadcost
+
+                leadcost.note("send", [ns.target], None, env=environ)
                 return client_send(conn, ns.target, ns.text, ns.command_id, now)
             return session_verbs.apply(conn, caller, "send", {"target": ns.target,
                                                               "text": ns.text},

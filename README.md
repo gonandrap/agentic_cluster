@@ -36,6 +36,9 @@ cluster client run                     # releases held orders, shows questions a
 cluster status --order <order_id>      # one order: tasks, PRs, sessions
 cluster report --order <order_id>      # review telemetry: per PR, per round (--json for data)
                                        # (--help defines wait, review time and repair)
+                                       # usage by role, the client-side project lead's
+                                       # (`client_lead`, docs/client.md "Lead cost") and
+                                       # estimated list-price dollars (src/cluster/prices.toml)
 cluster doctor                         # read-only: schema, indexes, version, loop tick ages
 cluster client inbox                   # questions for you, ready PRs, failures
 cluster ui                             # the local status page

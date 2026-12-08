@@ -27,7 +27,7 @@ from .. import boundary, home
 from ..client_verbs import ArgsError, Parser, read_text_arg
 from . import config as config_mod
 from . import judge as judge_mod
-from . import orderfile
+from . import leadcost, orderfile
 from . import state as state_mod
 from .client import (
     Backoff,
@@ -317,14 +317,18 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
             return {"ok": False, "error": "bad_args", "detail": str(exc)}
         if ns.check:
             return {"ok": True, "order_id": order.order_id, "kind": order.kind, "checked": True}
+        leadcost.note("client push", [order.order_id], order.project)
         return push(Path(ns.file), t, state)
     if ns.sub == "answer":
         text = read_text_arg(ns.text, ns.text_file)
         if text is None:
             return {"ok": False, "error": "bad_args",
                     "detail": "answer needs <text> or --text-file"}
+        q = state.read()["questions"].get(ns.question_id) or {}
+        leadcost.note("client answer", [q.get("order_id")], ns.project or q.get("project"))
         return answer(ns.question_id, text, t, state, cfg, project=ns.project)
     if ns.sub == "inbox":
+        leadcost.note("client inbox", [ns.order], ns.project)
         return inbox(state, cfg, project=ns.project, order_id=ns.order)
     return run_loop(cfg, ns.once, transport)
 

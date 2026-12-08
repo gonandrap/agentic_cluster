@@ -1,0 +1,108 @@
+# List prices per model, USD per million tokens, for the cluster's `estimated_usd` fields.
+#
+# These are Anthropic's first-party API LIST prices, so every `estimated_usd` is an ESTIMATE of
+# what the same tokens would cost at those prices. Usage under a Claude plan (Pro, Max, Team,
+# Enterprise seats) is not billed this way: there the number is a yardstick for comparing orders,
+# not a bill. Batch, fast mode, Priority Tier and partner platforms (Bedrock, Vertex) are priced
+# differently and are not modelled.
+#
+# as of 2026-11-03. Source: https://platform.claude.com/docs/en/about-claude/pricing (input and
+# output per model; cache reads per model where they differ from 0.1x input: 0.05x on Claude Opus
+# 5.5 and Claude Sonnet 5.5, 0.025x on Claude Fable 5.1 and 5.2, $1 on Claude Fable 5; cache
+# writes 1.25x input for the 5-minute lifetime and 2x for the 1-hour one).
+#
+# A model that is not listed here gets `estimated_usd: null`, never a guess. Left out on purpose:
+# Claude Haiku 5.5 (its price depends on the prompt's size, 100K tokens or fewer vs more, which
+# the transcript's counts do not settle per call), and every model older than those below.
+#
+# Override: put a file of the same shape at $CLUSTER_HOME/prices.toml; it replaces this table
+# as a whole (docs/design.md 2.5 "Estimated dollars").
+
+[meta]
+as_of = "2026-11-03"
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+note = "list prices; an estimate (plan usage is not billed this way)"
+
+[models.claude-fable-5-2]
+input = 8.0
+output = 40.0
+cache_read = 0.20
+cache_write_5m = 10.0
+cache_write_1h = 16.0
+
+[models.claude-fable-5-1]
+input = 10.0
+output = 50.0
+cache_read = 0.25
+cache_write_5m = 12.5
+cache_write_1h = 20.0
+
+[models.claude-fable-5]
+input = 10.0
+output = 50.0
+cache_read = 1.0
+cache_write_5m = 12.5
+cache_write_1h = 20.0
+
+[models.claude-opus-5-5]
+input = 4.0
+output = 20.0
+cache_read = 0.20
+cache_write_5m = 5.0
+cache_write_1h = 8.0
+
+[models.claude-opus-5]
+input = 5.0
+output = 25.0
+cache_read = 0.50
+cache_write_5m = 6.25
+cache_write_1h = 10.0
+
+[models.claude-opus-4-8]
+input = 5.0
+output = 25.0
+cache_read = 0.50
+cache_write_5m = 6.25
+cache_write_1h = 10.0
+
+[models.claude-opus-4-7]
+input = 5.0
+output = 25.0
+cache_read = 0.50
+cache_write_5m = 6.25
+cache_write_1h = 10.0
+
+[models.claude-opus-4-6]
+input = 5.0
+output = 25.0
+cache_read = 0.50
+cache_write_5m = 6.25
+cache_write_1h = 10.0
+
+[models.claude-sonnet-5-5]
+input = 2.0
+output = 10.0
+cache_read = 0.10
+cache_write_5m = 2.5
+cache_write_1h = 4.0
+
+[models.claude-sonnet-5]
+input = 2.0
+output = 10.0
+cache_read = 0.20
+cache_write_5m = 2.5
+cache_write_1h = 4.0
+
+[models.claude-sonnet-4-6]
+input = 3.0
+output = 15.0
+cache_read = 0.30
+cache_write_5m = 3.75
+cache_write_1h = 6.0
+
+[models.claude-haiku-4-5]
+input = 1.0
+output = 5.0
+cache_read = 0.10
+cache_write_5m = 1.25
+cache_write_1h = 2.0

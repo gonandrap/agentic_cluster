@@ -20,6 +20,8 @@ Each tick, in order:
    await the user's merge, release the oldest `held` order (FIFO). From the same `status`:
    orders held at `finishing` by another order for `wait_minutes` or longer are kept for
    `client inbox` (`waiting`) and noticed once per wait (`[waiting ...]`).
+9. At most every `poll_seconds`, read the client-side project lead's transcripts into usage
+   per order (`leadcost`; off with `lead_cost = false`).
 
 Every reply and event must carry this client's contract; a mismatch (or `schema_too_new`)
 raises `ContractMismatch`, which stops the loop with a notice and a mark in the inbox.
@@ -37,7 +39,7 @@ from urllib.parse import urlparse
 
 from .. import CONTRACT
 from . import config as config_mod
-from . import notify
+from . import leadcost, notify
 from .judge import Judge, Question
 from .state import StateFile, enqueue_learning, enqueue_notice
 from .transport import ContractMismatch, Gh, Options, Transport, check_contract
@@ -111,6 +113,8 @@ class Client:
         self.backoff = Backoff(cfg.backoff_max_seconds, rng)
         #: When this client took `cfg` (it is loaded once, as the loop starts)
         self.started_at = clock()
+        #: When `read_lead_usage` may read the lead's transcripts again
+        self.next_lead_read = 0.0
 
     def log(self, message: str) -> None:
         print(f"cluster client: {message}", file=self._log or sys.stderr, flush=True)
@@ -126,6 +130,7 @@ class Client:
         self.poll_prs()
         self.remind()
         self.release()
+        self.read_lead_usage()
 
     def halt(self, reason: str) -> None:
         """Stop on a contract mismatch: mark it for the inbox and tell the user"""
@@ -192,6 +197,8 @@ class Client:
             order["seq"] = event["id"]
         if order.get("project") is None:
             order["project"] = event.get("project")
+        if event.get("cluster_id") and not order.get("cluster_id"):
+            order["cluster_id"] = event["cluster_id"]  # an alias `leadcost` attributes by
         return order
 
     def _label(self, data: dict[str, Any], order_id: str | None) -> str:
@@ -585,6 +592,27 @@ class Client:
                                f" on {on}: {w.get('detail')}", oid, w["project"])
             data["last_tick"] = self.clock()
 
+    # -- 9. the client-side lead's usage
+
+    def read_lead_usage(self) -> None:
+        """Fold the lead sessions seen calling verbs into the state and read their transcripts
+        into per-order usage (`leadcost`), at most every `poll_seconds`; a failure is logged
+        and the next read starts where the last saved one stopped (nothing counted twice)"""
+        if not self.cfg.lead_cost:
+            return
+        now = self.clock()
+        if now < self.next_lead_read:
+            return
+        self.next_lead_read = now + self.cfg.poll_seconds
+        try:
+            files = leadcost.take_spool(self.state.dir)
+            with self.state.transaction() as data:
+                leadcost.fold(data, files)
+                leadcost.read(data, now, self.cfg.lead_settle_minutes * 60)
+            leadcost.drop_spool(files)
+        except Exception as exc:  # noqa: BLE001 - lead usage is a report, never a stop
+            self.log(f"lead usage not read: {exc!r}")
+
     # -- the loop
 
     def run(self, should_stop: Callable[[], bool],
@@ -619,7 +647,8 @@ def _item_key(item: dict[str, Any]) -> str:
 def new_order(project: str | None) -> dict[str, Any]:
     return {"project": project, "title": None, "seq": None, "state": None, "repo": None,
             "pr": None, "url": None, "head_sha": None, "next_poll": 0.0, "gh_attempts": 0,
-            "reviews_relayed": [], "feedback": {}, "reason": None, "stalled": None}
+            "reviews_relayed": [], "feedback": {}, "reason": None, "stalled": None,
+            "cluster_id": None}
 
 
 def new_question(order_id: str | None, project: str | None, text: str | None,

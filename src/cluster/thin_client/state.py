@@ -27,6 +27,12 @@ writes and a crash leaves the old or the new file, never half of one.
     config     {cap, max_ready, tick_seconds, wait_minutes, stall_minutes, loaded_at}: the
                settings the running loop loaded (at its start), published each tick;
                `cluster status` follows these
+    lead_calls {orders: {order_id: {project, sessions: {session_id: {transcript, name, first,
+               last, calls}}}}, projects: {project: {session_id: {...}}}}: the client-side
+               project lead's Claude sessions seen calling verbs (`leadcost`)
+    lead_usage {orders: {order_id: {project, by_model, subagent_by_model, sessions}},
+               unattributed: {project: {...the same}}, transcripts: {path: read position},
+               read_at}: that lead's usage attributed to orders (`leadcost`)
 """
 
 import contextlib
@@ -50,7 +56,7 @@ def empty() -> dict[str, Any]:
     return {"version": VERSION, "cursor": 0, "orders": {}, "questions": {}, "outbox": [],
             "learnings": [], "done": [], "rebuilding": False, "suppressed": [],
             "recovered": None, "halted": None, "holds": {}, "held_why": {}, "waiting": {},
-            "last_tick": None, "config": None}
+            "last_tick": None, "config": None, "lead_calls": {}, "lead_usage": {}}
 
 
 def _valid(data: Any) -> bool:

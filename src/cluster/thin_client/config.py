@@ -47,6 +47,10 @@ class Config:
     review_marker: str = "/cluster"
     review_login: str | None = None
     backoff_max_seconds: float = 300.0
+    #: Read the client-side project lead's transcripts into usage per order (`leadcost`)
+    lead_cost: bool = True
+    #: A lead turn with no new line this long is counted although no next prompt closed it
+    lead_settle_minutes: float = 10.0
 
     @property
     def files_learnings(self) -> bool:
@@ -100,7 +104,12 @@ def parse(raw: dict[str, Any]) -> Config:
     login = raw.get("review_login")
     if login is not None and (not isinstance(login, str) or not login.strip()):
         raise ConfigError("review_login must be a non-empty string")
-    return Config(cap=cap, max_ready=max_ready, review_marker=marker.strip(),
+    lead_cost = raw.get("lead_cost", True)
+    if not isinstance(lead_cost, bool):
+        raise ConfigError("lead_cost must be true or false")
+    return Config(cap=cap, max_ready=max_ready, lead_cost=lead_cost,
+                  lead_settle_minutes=_number(raw, "lead_settle_minutes", 10.0),
+                  review_marker=marker.strip(),
                   review_login=login,
                   backoff_max_seconds=_number(raw, "backoff_max_seconds", 300.0),
                   notify_cmd=_template(raw, "notify_cmd"),
