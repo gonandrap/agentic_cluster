@@ -52,7 +52,7 @@ cluster send <order_id> 'also cover the empty cart' --command-id note-1
 
 # pause, resume, cancel
 cluster pause <order_id> --command-id pause-1
-cluster resume <order_id> --command-id resume-1   # wakes the lead and idle workers
+cluster resume <order_id> --command-id resume-1   # wakes the lead and idle workers, re-drives idle reviewers
 cluster cancel <order_id> --command-id cancel-1
 
 # stop every live session now (the loop need not be running)

@@ -17,6 +17,11 @@ keys, one JSON value each:
     queue/<order_id>/resync_interval seconds between two such re-syncs (default 600)
     queue/<order_id>/closed/<pr>     a cancelled task's PR seen closed (or merged)
     queue/<task_id>/repair           {cause, pr, brief}: what a repairer is told (re-spawn)
+    queue/<order_id>/redrive/<pr>    {sha, n, at, since, session_id, why, escalated_at,
+                                     minutes, total}: re-drives of the assigned review at that
+                                     head (`redrive`)
+    queue/<order_id>/ci_poll/<pr>    when a queued PR's checks were last read while the taken
+                                     PR waited on its review (display `ci_state` only)
 
 An intent is committed before every external action and cleared once the action is verified
 against GitHub or git; each tick first re-reads both, so a crash anywhere is finished by the
@@ -125,6 +130,10 @@ class Ctx:
     resync_interval_s: float = 600.0
     #: Seconds between two reads of a red final PR's checks while the order is `running`
     red_watch_s: float = 60.0
+    #: Seconds an assigned reviewer may sit idle with no verdict before it is re-driven, and
+    #: how many re-drives one PR head gets before it is escalated (`redrive`)
+    reviewer_idle_s: float = 900.0
+    review_redrives: int = 3
     #: `now` is the tick's start: True when it came from the wall clock (not a caller's fixed
     #: time), so `stamp()` reads the clock again
     live_clock: bool = False
