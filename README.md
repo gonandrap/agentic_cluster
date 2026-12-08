@@ -117,6 +117,17 @@ active before are stopped and started. A `cluster ui` run by hand is not restart
 `cluster doctor` name it while it runs the old code. Exit 0 when done (or nothing to do), 1 with
 `upgrade_failed` and the failed step.
 
+Safe to interrupt. Once it has sent a unit SIGTERM it owns bringing it back: a unit slower than
+the stop timeout is stopped with `systemctl --user stop` and waited for, and its start waits for
+the old process to exit (`systemctl start` on a unit still stopping does nothing, and an exit 0
+is not restarted by `Restart=on-failure`). Ctrl-C, SIGTERM, a closed terminal or an unexpected
+error while the units are down runs the same recovery: the previous commit reinstalled when the
+new install was cut short or not yet verified, then both units started. A unit it could not
+bring back is listed under `down` and printed as `UNIT DOWN: <unit>` with the command to start it.
+One upgrade runs per cluster home: a second one exits with `upgrade_running` and the first one's
+pid (`$CLUSTER_HOME/upgrade.lock`; a lock left by a dead upgrade is taken over). With the target
+installed already, it restarts only the services `cluster doctor` reports on an older commit.
+
 By hand, the same: wait for a quiet moment, `systemctl --user kill --kill-whom=main
 --signal=SIGTERM cluster-client cluster-supervisor`, wait until neither `is-active`, `uv tool
 install --force git+https://github.com/gonandrap/agentic_cluster@<sha>`, `systemctl --user start

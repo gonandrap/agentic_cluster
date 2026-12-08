@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 
 from . import layout
+from .exe import resolve_cluster_bin
 
 #: Unit names `cluster upgrade` and the docs use
 SUPERVISOR = "cluster-supervisor"
@@ -59,8 +60,6 @@ KINDS = {
 def unit_text(name: str, home: Path | None = None, exe: str | None = None,
               path: str | None = None) -> str:
     """The user unit `name` (`SUPERVISOR`, `CLIENT` or `UI`) for this cluster home"""
-    from .adapter import resolve_cluster_bin
-
     description, command, kill_mode = KINDS[name]
     resolved = layout.home_dir(home)
     search = os.environ.get("PATH", "") if path is None else path

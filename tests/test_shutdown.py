@@ -258,7 +258,7 @@ def test_the_same_killed_git_without_a_stop_is_an_ordinary_retried_error(
 def test_the_loop_records_itself_and_stops_after_the_stage_in_flight(conn, monkeypatch,
                                                                      fake_claude):
     seen: list[list[dict]] = []
-    monkeypatch.setattr(procs, "alive", lambda pid: True)
+    monkeypatch.setattr(procs, "alive", lambda pid, _started=None: True)
     loop = sv.Loop(sv.Config(threaded_queue=False, interval=0.01))
     real = sv._checkpoint
 
@@ -323,3 +323,37 @@ def test_a_tick_begun_while_stopping_runs_nothing(w):
     interrupt.reset()
     w.tick()
     assert w.order()["state"] == "running" and w.events("queue_error") == []
+
+
+# -- a guard that keeps not looking is reported, still never a verdict
+
+
+def test_a_guard_that_cannot_look_n_ticks_in_a_row_is_reported_once(conn, cli, fake_claude,
+                                                                    fake_gh, tmp_path,
+                                                                    monkeypatch):
+    from cluster import doctor
+
+    w = make(conn, cli, fake_claude, fake_gh, tmp_path, guard_unknown_after=3)
+    _to_ready_for_main(w)
+    real = prepush.ensure_guard
+
+    def unknown(*_a, **_k):
+        raise prepush.GuardUnknown(["config", "--local", "--get-regexp"], -15, "killed")
+
+    monkeypatch.setattr(prepush, "ensure_guard", unknown)
+    for n in range(1, 6):
+        r = w.tick(errors_ok=True)
+        assert r.stages["guards"][ORDER] == {"guard": "unknown", "count": n,
+                                             "detail": r.stages["guards"][ORDER]["detail"]}
+        assert ca.hold(w.conn, ORDER) is None and w.order()["state"] == "ready_for_main"
+        assert len(w.events("guard_unknown")) == (1 if n >= 3 else 0)
+    ev = w.events("guard_unknown")[0]
+    assert ev["count"] == 3
+    found = doctor.doctor()
+    assert [g["order_id"] for g in found["guard_unknown"]] == [ORDER]
+    assert any(ORDER in p and "push guard" in p for p in found["problems"])
+    monkeypatch.setattr(prepush, "ensure_guard", real)
+    w.tick()  # it looks again: the streak is over
+    assert qs.get(w.conn, f"supervisor/{ORDER}/guard_unknown") is None
+    assert doctor.doctor()["guard_unknown"] == []
+    assert not [e for e in w.events("cluster_state") if e.get("reason") == "guard_unsafe"]

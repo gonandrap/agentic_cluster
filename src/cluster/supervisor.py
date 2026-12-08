@@ -216,6 +216,9 @@ class Config:
     #: Seconds between the hook self-test's re-runs while it passes (it re-runs every tick
     #: while it fails); a failure pauses every live order (`guard_unavailable`)
     selftest_every_s: float = 300.0
+    #: Consecutive ticks whose guard could not look (`GuardUnknown`) before the order is
+    #: reported: one `guard_unknown` event and a `cluster doctor` problem line
+    guard_unknown_after: int = prepush.UNKNOWN_REPORT_AFTER
     #: Run each order's merge queue in its own thread (tests run it inline)
     threaded_queue: bool = True
     queue_join_s: float = 10.0
@@ -547,10 +550,12 @@ class Supervisor:
             except prepush.GuardUnknown as exc:
                 # git did not finish (a signal, its time limit): nothing was found, nothing
                 # held; the guard runs again next tick, and the queue runs it before any step
-                return {"guard": "unknown", "detail": str(exc)[:200]}
+                return self._guard_unknown(conn, o["order_id"], str(exc), now)
             except prepush.GuardError as exc:
                 self._pause(conn, o["order_id"], "guard_unsafe", now)
                 return {"paused": "guard_unsafe", "detail": str(exc)[:200]}
+            if qs.get(conn, _key(o["order_id"], "guard_unknown")) is not None:
+                qs.store(conn, _key(o["order_id"], "guard_unknown"), None)  # it looked again
             if g.tampered:
                 with db.write(conn):
                     events.append_for_order(conn, "guard_refused", o["order_id"], ts=now,
@@ -558,6 +563,24 @@ class Supervisor:
                                             tampered=g.tampered)
             return self._tamper_check(conn, o["order_id"], now)
         return self._per_order(_orders(conn, WITH_CLONE), guard)
+
+    def _guard_unknown(self, conn: sqlite3.Connection, oid: str, detail: str,
+                       now: float) -> dict[str, Any]:
+        """Count a tick whose guard could not look; at `guard_unknown_after` in a row, one
+        `guard_unknown` event (meta `supervisor/<id>/guard_unknown` keeps the streak, which
+        `cluster doctor` reports). Never a hold, never a pass"""
+        k = _key(oid, "guard_unknown")
+        with db.write(conn):
+            rec = qs.get(conn, k) or {"count": 0, "since": now}
+            rec["count"] = int(rec["count"]) + 1
+            rec["at"], rec["detail"] = now, detail[:200]
+            if rec["count"] >= self.config.guard_unknown_after and not rec.get("reported"):
+                rec["reported"] = True
+                events.append_for_order(conn, "guard_unknown", oid, ts=now,
+                                        count=rec["count"], since=rec["since"],
+                                        detail=rec["detail"])
+            qs.put(conn, k, rec)
+        return {"guard": "unknown", "count": rec["count"], "detail": detail[:200]}
 
     def _tamper_check(self, conn: sqlite3.Connection, oid: str, now: float) -> Any:
         """Two repairs since the order last went `running` (or a hold was lifted) pause it
@@ -1163,7 +1186,8 @@ class Supervisor:
                                     stop_sessions=sessions.stop_sessions_for(
                                         conn, env=self.rt.env, home=self.rt.home),
                                     config=self.rt.claude_config, home=self.rt.home)
-                for k in ("purge", "limit", "handover", "setup", "lead_start"):
+                for k in ("purge", "limit", "handover", "setup", "lead_start",
+                          "guard_unknown"):
                     if k == "purge" or qs.get(conn, _key(oid, k)) is not None:
                         qs.store(conn, _key(oid, k), None)
                 out[oid] = r.get("removed")

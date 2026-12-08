@@ -45,23 +45,22 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 import json
 import re
 import sqlite3
-from importlib import metadata
 from typing import Any
 
 from . import (
     CONTRACT,
-    __version__,
     boundary,
     db,
     graph,
     home,
+    prepush,
     procs,
     schema,
     stalls,
     whyheld,
 )
+from .build import DIST, installed  # noqa: F401 - re-exported
 
-DIST = "agentic-cluster"
 _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
 
 
@@ -70,25 +69,6 @@ def expected_indexes() -> list[str]:
     names = [m.group(1) for sql in schema.MIGRATIONS[schema.SCHEMA_VERSION]
              if (m := _INDEX.match(sql.strip()))]
     return sorted({*names, *schema.ADDITIVE_INDEXES})
-
-
-def installed() -> tuple[str, str | None]:
-    """(version, commit or None) of the installed package; this code's version when the
-    package metadata is not there (a source checkout)"""
-    try:
-        dist = metadata.distribution(DIST)
-    except metadata.PackageNotFoundError:
-        return __version__, None
-    commit = None
-    try:
-        raw = dist.read_text("direct_url.json")
-        info = json.loads(raw) if raw else {}
-        vcs = info.get("vcs_info") if isinstance(info, dict) else None
-        if isinstance(vcs, dict) and isinstance(vcs.get("commit_id"), str):
-            commit = vcs["commit_id"]
-    except (OSError, ValueError):
-        commit = None
-    return dist.version or __version__, commit
 
 
 def _age(ts: float | None, now: float) -> float | None:
@@ -125,6 +105,9 @@ def doctor(now: float | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
     problems += _processes(out, version, commit)
+    out["guard_unknown"] = None
+    if out["db_exists"] and out["schema_version"]:
+        problems += _guard_unknown(out, path)
     out["order_waits"] = None
     out["stalls"] = None
     if out["db_exists"] and out["schema_version"]:
@@ -132,6 +115,40 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems += _stalls(out, path, loop, ts)
     out["problems"] = problems
     return out
+
+
+def _guard_unknown(out: dict[str, Any], path: Any) -> list[str]:
+    """`guard_unknown`: orders whose push guard could not look (its git killed or timed out)
+    `prepush.UNKNOWN_REPORT_AFTER` ticks or more in a row, a problem line each; never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"guard streaks unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key LIKE"
+                            " 'supervisor/%/guard_unknown' ORDER BY key").fetchall()
+    except sqlite3.Error as exc:
+        return [f"guard streaks unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    found, problems = [], []
+    for k, raw in rows:
+        try:
+            rec = json.loads(raw)
+            count = int(rec["count"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if count < prepush.UNKNOWN_REPORT_AFTER:
+            continue
+        oid = k.split("/")[1]
+        found.append({"order_id": oid, "count": count, "since": rec.get("since"),
+                      "detail": rec.get("detail")})
+        problems.append(f"order {oid}: the push guard could not read its clone's git config"
+                        f" for {count} ticks in a row (git killed or timed out: "
+                        f"{str(rec.get('detail'))[:120]}); nothing is held, the guard keeps"
+                        " retrying: check git on that clone")
+    out["guard_unknown"] = found
+    return problems
 
 
 def _processes(out: dict[str, Any], version: str, commit: str | None) -> list[str]:

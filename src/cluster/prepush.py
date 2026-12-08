@@ -207,6 +207,10 @@ class GuardUnknown(gitcmd.GitError):
 
 #: Seconds one of the guard's `git config` reads may take
 GUARD_TIMEOUT_S = 60.0
+#: Consecutive `GuardUnknown` ticks of one order before it is reported (one `guard_unknown`
+#: event, a `cluster doctor` problem line); the order is still neither held nor let through
+#: by the guards stage
+UNKNOWN_REPORT_AFTER = 5
 
 
 def _git(clone: Path, *args: str) -> subprocess.CompletedProcess[str]:

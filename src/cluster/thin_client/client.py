@@ -302,6 +302,12 @@ class Client:
                 line = (f"[stalled {oid}] {self._label(data, oid)}: session"
                         f" {e.get('session_id')} silent {e.get('minutes')} min")
             enqueue_notice(data, f"event:{e['id']}", "stalled", line, oid, project)
+        elif t == "guard_unknown" and oid:
+            enqueue_notice(data, f"event:{e['id']}", "guard_unknown",
+                           f"[guard_unknown {oid}] {self._label(data, oid)}: the push guard"
+                           f" could not check the clone {e.get('count')} ticks in a row (git"
+                           " killed or timed out); nothing is held, it keeps retrying",
+                           oid, project)
         elif t == "command_failed":
             enqueue_notice(data, f"event:{e['id']}", "command_failed",
                            f"[command_failed {oid}] {e.get('verb')} {e.get('command_id')}:"

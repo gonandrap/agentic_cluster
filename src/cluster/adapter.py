@@ -22,10 +22,8 @@ a push to the default branch must exit 2; otherwise the supervisor refuses to ru
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -37,6 +35,7 @@ from . import db, harness, machines, questions, reopen, sessions, worktrees
 from . import queuestate as qs
 from .commands_apply import hold, pause_order
 from .errors import VerbError
+from .exe import resolve_cluster_bin  # noqa: F401 - re-exported (supervisor, tests)
 from .orders import order_row
 
 #: Start failures caused by the environment: the order waits, no respawn is counted
@@ -60,32 +59,6 @@ SPAWN_KEY = "supervisor/{task_id}/{role}-spawns"
 #: The identity the hook self-test runs as (in a throwaway cluster home)
 SELFTEST_CLUSTER, SELFTEST_TASK, SELFTEST_SESSION = "k-5e1f7e57", "t-5e1f7e57", "s-5e1f7e57"
 SELFTEST_TIMEOUT_S = 30.0
-
-
-def resolve_cluster_bin(given: str | None = None, *, argv0: str | None = None,
-                        path: str | None = None) -> str:
-    """The absolute path of an executable `cluster`: `given` if absolute, else the running
-    one (`argv0` named `cluster`), else the one on `path`. VerbError `cluster_bin_missing`
-    when none is an executable file: the supervisor then refuses to run"""
-    tried: list[str] = []
-    candidates: list[str | None] = []
-    if given and os.path.isabs(given):
-        candidates.append(given)
-    else:
-        a0 = sys.argv[0] if argv0 is None else argv0
-        if a0 and os.path.basename(a0) == "cluster" and os.sep in a0:
-            candidates.append(os.path.abspath(a0))
-        candidates.append(shutil.which(given or "cluster",
-                                       path=os.environ.get("PATH") if path is None else path))
-    for c in candidates:
-        if not c:
-            continue
-        tried.append(c)
-        if os.path.isabs(c) and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    raise VerbError("cluster_bin_missing",
-                    detail="no executable `cluster` at an absolute path"
-                    + (f" (tried {', '.join(tried)})" if tried else ""))
 
 
 def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,

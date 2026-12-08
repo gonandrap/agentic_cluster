@@ -347,6 +347,17 @@ def test_restart_mid_way_sends_no_duplicate(h, sup, tmp_path):
                                           "session_id": "s-w", "minutes": 30}]
 
 
+def test_a_guard_that_cannot_look_becomes_one_notice(h, sup, tmp_path):
+    push_orders(h, tmp_path, "o-1")
+    h.client().tick()
+    sup.start("o-1")
+    sup.emit("guard_unknown", "o-1", count=5, since=1.0, detail="git killed")
+    h.client().tick()
+    h.client().tick()
+    lines = [line for line in h.lines() if line.startswith("[guard_unknown o-1]")]
+    assert len(lines) == 1 and "5 ticks in a row" in lines[0] and "nothing is held" in lines[0]
+
+
 def test_replayed_events_change_nothing(h, sup, tmp_path):
     push_orders(h, tmp_path, "o-1")
     c = h.client()
@@ -826,23 +837,74 @@ def test_inbox_verb_lists_what_waits_on_the_client(h, sup, tmp_path, cli, conn):
     assert code == 2 and out["error"] == "bad_args"
 
 
-def test_client_reads_the_cluster_only_through_verbs():
-    """The client stands in for an external one: no module of it touches the store"""
+#: Modules of `cluster` that never open the store nor load the supervisor's code
+STORE_FREE = {"__init__", "procs", "units", "build", "exe", "layout", "home", "errors", "ids"}
+
+
+def _cluster_imports(module: str) -> set[str]:
+    """Every `cluster` module `module` imports, anywhere in it (function-level included)"""
     import ast
 
-    allowed = {"boundary", "home", "client_verbs", "cli"}  # output, paths, argparse, verbs
-    allowed |= {"procs", "units"}  # its own process record, its unit's text: not the store
+    src = Path(__file__).parent.parent / "src" / "cluster"
+    path = src / f"{module}.py" if (src / f"{module}.py").exists() else src / module / "__init__.py"
+    if not path.exists():
+        return set()  # a name imported from the package (`CONTRACT`), not a module
+    out: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.ImportFrom) and node.level == 1:
+            if node.module:
+                out.add(node.module.split(".")[0])
+            else:
+                out |= {a.name for a in node.names if a.name != "CONTRACT"}
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("cluster."):
+            out.add((node.module or "").split(".")[1])
+    return {m for m in out if m != "__version__"}
+
+
+def _closure(start: set[str]) -> set[str]:
+    seen: set[str] = set()
+    todo = list(start)
+    while todo:
+        m = todo.pop()
+        if m in seen:
+            continue
+        seen.add(m)
+        todo += sorted(_cluster_imports(m) - seen)
+    return seen
+
+
+def test_client_reads_the_cluster_only_through_verbs():
+    """The client stands in for an external one: no module of it touches the store. Its
+    direct imports are the verb boundary (output, paths, argparse, verbs) and store-free
+    helpers (its process record, its unit's text), and those helpers stay store-free through
+    everything they import in turn"""
+    import ast
+
+    boundary = {"boundary", "home", "client_verbs", "cli", "CONTRACT"}
+    helpers = {"procs", "units"}
     root = Path(__file__).parent.parent / "src" / "cluster" / "thin_client"
-    allowed.add("CONTRACT")
+    used: set[str] = set()
     for path in root.glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
                 assert all(a.name.split(".")[0] != "sqlite3" for a in node.names), path.name
             elif isinstance(node, ast.ImportFrom) and node.level == 2:
                 names = [node.module] if node.module else [a.name for a in node.names]
-                assert set(names) <= allowed, (path.name, names)
+                assert set(names) <= boundary | helpers, (path.name, names)
+                used |= set(names) & helpers
             elif isinstance(node, ast.ImportFrom):
                 assert node.module != "sqlite3", path.name
+    assert used == helpers
+    reached = _closure(helpers)
+    assert reached <= STORE_FREE, sorted(reached - STORE_FREE)
+    for m in reached:
+        src = Path(__file__).parent.parent / "src" / "cluster" / f"{m}.py"
+        if src.exists():
+            assert "sqlite3" not in src.read_text(), m
+
+
+def test_the_transitive_check_catches_an_indirect_store_import():
+    assert "db" in _closure({"doctor"}) and "db" in _closure({"adapter"})
 
 
 # -- review fixes: replay on unreadable text, argv safety, final refusals

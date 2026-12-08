@@ -8,8 +8,12 @@ one whose version or commit differs from the installed package: after `uv tool i
 --force` a process that was not restarted keeps running the old code.
 
 A record whose process is gone (killed, crashed) is left behind and ignored; the next start of
-the same kind removes the dead records of its kind. A pid reused by another program is told
-apart by its command line, which must name `cluster`.
+the same kind removes the dead records of its kind. A process is identified exactly: its pid
+and its start time (`/proc/<pid>/stat`, field 22, recorded as `start_ticks`), so a pid the
+kernel gave to another program since is not taken for it. Without `/proc` only the pid is
+checked.
+
+Store-free on purpose: the thin client imports it (`build`, `layout`, `home` only).
 """
 
 import contextlib
@@ -20,7 +24,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from . import layout
+from . import build, layout
 
 KINDS = ("supervisor", "client", "ui")
 DIR = "run"
@@ -32,26 +36,37 @@ def run_dir(home: Path | None = None) -> Path:
 
 def installed() -> tuple[str, str | None]:
     """(version, commit) of the installed package, as `cluster doctor` reports it"""
-    from .doctor import installed as found
-
-    return found()
+    return build.installed()
 
 
-def alive(pid: int) -> bool:
-    """`pid` runs, and (where `/proc` says) its command line names `cluster`"""
+def start_ticks(pid: int) -> int | None:
+    """The process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), or
+    None when there is no such process or no `/proc`"""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    try:  # the command name (field 2) may hold spaces and parentheses: split after its end
+        return int(raw[raw.rindex(")") + 2:].split()[19])
+    except (ValueError, IndexError):
+        return None
+
+
+def alive(pid: int, started: int | None = None) -> bool:
+    """The recorded process still runs: `pid` exists and, where `/proc` tells, it started at
+    `started` (a reused pid did not)"""
+    if Path("/proc/self/stat").exists():
+        now = start_ticks(pid)
+        return now is not None and (started is None or now == started)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        pass
+        return True
     except OSError:
         return False
-    cmdline = Path(f"/proc/{pid}/cmdline")
-    try:
-        return b"cluster" in cmdline.read_bytes()
-    except OSError:
-        return True  # no /proc: the signal check is all there is
+    return True
 
 
 def _write(path: Path, record: dict[str, Any]) -> None:
@@ -74,7 +89,7 @@ def record(kind: str, home: Path | None = None, *, pid: int | None = None,
     ver, commit = installed() if version is None else version
     path = root / f"{kind}-{me}.json"
     _write(path, {"kind": kind, "pid": me, "version": ver, "commit": commit,
-                  "started_at": time.time()})
+                  "started_at": time.time(), "start_ticks": start_ticks(me)})
     return path
 
 
@@ -112,9 +127,11 @@ def listed(home: Path | None = None, *, live_only: bool = True) -> list[dict[str
             rec = json.loads(f.read_text())
             pid = int(rec["pid"])
             kind = str(rec["kind"])
+            ticks = rec.get("start_ticks")
+            ticks = None if ticks is None else int(ticks)
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        is_alive = alive(pid)
+        is_alive = alive(pid, ticks)
         if live_only and not is_alive:
             continue
         out.append({"kind": kind, "pid": pid, "version": rec.get("version"),
