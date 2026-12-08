@@ -5,6 +5,7 @@ import signal
 import subprocess
 import time
 
+import pytest
 from test_agy_verify import _bin, made  # noqa: F401
 from test_host import hdir, state, wait_for
 
@@ -22,8 +23,10 @@ def _mine(mark: str) -> str:
                      if mark in x or "fakes/agy" in x or "host run" in x)
 
 
-def test_zz_diag_agy_stop(conn, made, fake_agy, tmp_path):  # noqa: F811
-    mark = "3191"
+@pytest.mark.parametrize("n", range(4))
+def test_zz_diag_agy_stop(conn, made, fake_agy, tmp_path, n):  # noqa: F811
+    """As test_agy_verify's `_stop_leaves_none`: no pause before the stop"""
+    mark = f"319{n}"
     fake_agy.queue(tools=[{"name": "run_command",
                            "args": {"CommandLine": f"sleep {mark} & wait"}}])
     row = sessions.spawn(conn, "o-1", "lead", prompt="go",
@@ -31,16 +34,18 @@ def test_zz_diag_agy_stop(conn, made, fake_agy, tmp_path):  # noqa: F811
     log = []
     try:
         wait_for(lambda: f"sleep {mark}" in _ps())
+        log.append("FIRST SEEN\n" + _mine(mark))
         wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child"))
-        time.sleep(0.5)
         log.append("BEFORE STOP\n" + _mine(mark))
-        log.append(f"STATE {state(row)}")
         t = time.monotonic()
         sessions.stop(conn, row["session_id"], wait=20)
         log.append(f"STOP took {time.monotonic() - t:.2f}s")
         log.append("AFTER STOP\n" + _mine(mark))
-        time.sleep(2)
-        log.append("AFTER 2s\n" + _mine(mark))
+        deadline = time.monotonic() + 10
+        while f"sleep {mark}" in _ps() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        left = _mine(mark)
+        log.append("AFTER WAIT\n" + left)
         d = hdir(row)
         for name in ("host.log", "turn.err"):
             p = d / name
@@ -49,4 +54,4 @@ def test_zz_diag_agy_stop(conn, made, fake_agy, tmp_path):  # noqa: F811
         for line in _ps().splitlines():
             if f"sleep {mark}" in line and "ps -A" not in line:
                 os.kill(int(line.split()[0]), signal.SIGKILL)
-    raise AssertionError("DIAG\n" + "\n".join(log))
+    assert f"sleep {mark}" not in left, "DIAG\n" + "\n".join(log)
