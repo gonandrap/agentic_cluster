@@ -20,6 +20,7 @@ from . import CONTRACT, db
 TYPES = frozenset({
     "accepted", "rejected", "command_failed", "cluster_state", "task_state", "session",
     "question", "claimed", "escalated", "answered", "answer_refused", "question_withdrawn",
+    "answer_delivered",
     "edge", "edge_dropped", "pr_opened", "pr_state", "integrated", "needs_repair", "synced",
     "ready_for_main", "merged", "guard_refused", "learning", "stalled", "cleaned",
     "queue_error", "guard_unavailable", "ci_not_reported", "ci_check_skipped",

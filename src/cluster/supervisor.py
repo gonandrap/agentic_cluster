@@ -850,8 +850,9 @@ class Supervisor:
                     or limited(conn, o["order_id"], now)):
                 continue  # a working asker gets it once its turn ends
             with self._timed(o["order_id"]):
+                # who decided, named plainly: a client answer never reads as the lead's
                 text = (f"Answer to your question {q['question_id']} from "
-                        f"{q['answered_by']}:\n{q['answer']}")
+                        f"{questions.answered_by_phrase(conn, q)}:\n{q['answer']}")
                 try:
                     sessions.resume(conn, s["session_id"], text, cluster_bin=self.rt.cluster_bin,
                                     env=self.rt.env,
@@ -862,7 +863,7 @@ class Supervisor:
                     continue
                 _checkpoint("answers:resumed")
                 with db.write(conn):
-                    questions.deliver_answer(conn, q["question_id"], now)
+                    questions.deliver_answer(conn, q["question_id"], now, via="resume")
                 out[q["question_id"]] = s["session_id"]
         return out
 

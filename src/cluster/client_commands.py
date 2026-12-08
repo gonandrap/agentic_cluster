@@ -178,14 +178,19 @@ def follow_up(conn: sqlite3.Connection, question_id: str, text: str, command_id:
     asker = conn.execute(f"SELECT session_id FROM sessions WHERE session_id = ? AND state IN"
                          f" ({marks})", (q["asker_session_id"], *_LIVE_SESSION)).fetchone()
     mail = FOLLOW_UP.format(qid=question_id, text=body)
+    notice = None
     if asker is not None:
         mid = mailbox.client_to_session(conn, q["order_id"], asker["session_id"], mail, now)
+        # additive: the lead hears of it too, as of the first answer (`questions.notify_lead`)
+        notice = questions.notify_lead(conn, q, f"The client sent a follow-up to its answer"
+                                       f" to question {question_id}", body, now)
     else:
         mid = mailbox.client_to_lead(conn, q["order_id"], mail, now)
     events.append_for_order(conn, "client_feedback", q["order_id"], ts=now, kind="follow_up",
                             command_id=command_id, question_id=question_id,
-                            text=body[:500], chars=len(body))
-    return {**reply, "message_id": mid, "to": asker["session_id"] if asker else "lead"}
+                            text=body[:500], chars=len(body), lead_message_id=notice)
+    return {**reply, "message_id": mid, "to": asker["session_id"] if asker else "lead",
+            "lead_message_id": notice}
 
 
 def project_guard(conn: sqlite3.Connection, question_id: str, project: str | None) -> None:

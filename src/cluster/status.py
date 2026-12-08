@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any
 
 from . import CONTRACT, db, graph, leadview, machines, prices, stalls, telemetry, whyheld
+from . import questions as qmod
 from .errors import VerbError
 
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
@@ -49,6 +50,11 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
                  for q in conn.execute(
                      "SELECT * FROM questions WHERE order_id = ? AND state IN (?, ?)"
                      " ORDER BY created_at, rowid", (oid, *OPEN_QUESTIONS))]
+    # additive: who sent each open question up, and the order's answered questions
+    sent_up = qmod.escalations(conn, oid)
+    for item in questions:
+        item["escalated_by"] = sent_up.get(item["question_id"], [])
+    answered = qmod.answers(conn, oid, sent_up=sent_up)
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "head_sha": p["head_sha"], "ci_state": p["ci_state"],
             "review_state": p["review_state"], "state": p["state"],
@@ -57,7 +63,7 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
     out = {"order_id": oid, "cluster_id": o["cluster_id"], "title": o["title"],
            "state": o["state"], "reason": o["reason"], "main_pr": o["main_pr"],
            "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
-           "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"]}
+           "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"], "answers": answered}
     # additive: the client-side project lead's usage for this order (null: not measured) and
     # the order total including it (`usage_total` keeps its meaning)
     block = leadview.order_block(client, oid, table)

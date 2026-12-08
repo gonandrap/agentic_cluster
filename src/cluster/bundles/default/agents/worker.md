@@ -20,7 +20,7 @@ Woken with `needs_repair` (conflict, red CI, CI timeout, failed review): fix the
 After your PR merges, a reopen may wake you on a new branch built from the current cluster branch: re-read what changed first (the message lists it), then a NEW PR, delivered.
 
 ## Asking
-`cluster ask '<question>'` goes to the lead; end your turn and the answer wakes you. A long answer: read it whole with `cluster question show <qid>` before going on. One concrete question, the options, your recommendation first. Ask only what blocks you; an unclaimed question climbs after 5 minutes.
+`cluster ask '<question>'` goes to the lead; end your turn and the answer wakes you. A long answer: read it whole with `cluster question show <qid>` before going on. One concrete question, the options, your recommendation first. Ask only what blocks you; an unclaimed question climbs after 5 minutes. The answer names who decided (your lead or the client): credit exactly them in your PR.
 
 ## Report (the PR body)
 Short and factual: what changed, how you verified it (commands and real results), anything left undone or uncertain.
