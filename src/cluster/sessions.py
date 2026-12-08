@@ -458,7 +458,8 @@ def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
         home=str(Path.home()), branch=branch, settings_path=row["settings_path"],
         cluster_bin=cluster_bin, model=row["model"] or order["model"],
         effort=row["effort"] or order["effort"], cluster_id=order["cluster_id"],
-        cwd=row["cwd"] or str(cwd), name=row["name"])
+        cwd=row["cwd"] or str(cwd), name=row["name"],
+        vendor_home=vendors.of(row).user_dir(os.environ, str(Path.home())))
     return vendors.of(row).compose(bundle, row["role"], ctx)
 
 

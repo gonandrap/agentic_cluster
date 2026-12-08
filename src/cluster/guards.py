@@ -48,8 +48,10 @@ Refused, for every tool call of every cluster session (subagents included):
   home's Claude configuration (`~/.claude.json`, `~/.claude/**`) and git's global
   configuration (`~/.gitconfig`, `~/.config/git/**`, `$XDG_CONFIG_HOME/git/**`,
   `/etc/gitconfig`). The other coding CLIs' configuration, whatever the order's vendor:
-  `.codex`, `.agents` and `AGENTS.override.md` anywhere (written), `~/.codex` and `~/.gemini`
-  (read or written: logins and transcripts). Paths resolve against the working directory
+  `.codex`, `.agents` and `AGENTS.override.md` anywhere; the CLI homes `~/.codex`,
+  `~/.gemini` and the user's Codex home the hook command names (`--vendor-home`, the resolved
+  `$CODEX_HOME`), as `~/.claude` is guarded: written, never; read, allowed except their
+  transcripts and logins (below). Paths resolve against the working directory
   the line has reached by `cd` (options skipped; CDPATH, `-` or an expansion make it
   unknown), through symlinks on disk; an `ln` (or `cp -s|-l`) whose source is guarded is
   refused, since the link would be. A write whose target holds an unknown expansion, or a
@@ -63,10 +65,12 @@ Refused, for every tool call of every cluster session (subagents included):
   word fed by a substitution, runs only what literal printers produce (`echo`, `printf`, `cat`
   of a here-document), decoded (`\\x67`, octal, `\\u`) and checked as commands; anything
   else (`base64 -d | sh`, `rev`, `tr`, `"$(<file)"`) is refused.
-- Reads: the transcripts directory (`~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects`), with
-  any tool; a recursive reader (`grep -r`, `rg`, `find`, `tar`, `cp -r`, `zip`, `rsync`...)
-  aimed at it or any directory above it; credentials (`~/.config/gh`, `~/.git-credentials`,
-  `~/.config/git/credentials`, `~/.netrc`, `~/.ssh`); anything in `$CLUSTER_HOME` outside the
+- Reads: the transcripts directories (`~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects`;
+  each Codex home's `sessions` and `archived_sessions`; this cluster's session host
+  directories), with any tool; a recursive reader (`grep -r`, `rg`, `find`, `tar`, `cp -r`,
+  `zip`, `rsync`...) aimed at one or any directory above it; credentials (`~/.config/gh`,
+  `~/.git-credentials`, `~/.config/git/credentials`, `~/.netrc`, `~/.ssh`, each Codex home's
+  `auth.json`); anything in `$CLUSTER_HOME` outside the
   session's own area (a worker's or integrator's worktree, the lead's clone, the reviewer's
   clone and worktrees) and the pinned hooks. The project's `.claude/settings.json` and
   `.git/config` may be read.
@@ -111,6 +115,7 @@ the supervisor as sole merger and (where the plan allows) a ruleset on `main` ar
 layers.
 """
 
+import functools
 import os
 import posixpath
 import re
@@ -190,7 +195,7 @@ RULES: dict[str, str] = {
     "jarvis": "the cluster never calls jarvis",
     "claude_child": "an unharnessed claude session",
     "vendor_config": "a coding CLI's configuration (.codex, .agents, AGENTS.override.md)",
-    "vendor_home": "a coding CLI's login and transcripts (~/.codex, ~/.gemini)",
+    "vendor_home": "a coding CLI's home (~/.codex, ~/.gemini, $CODEX_HOME)",
     "vendor_child": "an unharnessed codex or agy session",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
@@ -254,6 +259,10 @@ class Context:
     claude_dirs: tuple[str, ...] = ()
     git_config_dirs: tuple[str, ...] = ()
     cdpath: bool = False
+    #: The other CLIs' homes (`~/.codex`, `~/.gemini`, the named Codex home), guarded as
+    #: `claude_dirs` are; `codex_homes` also hold a login (`auth.json`)
+    vendor_homes: tuple[str, ...] = ()
+    codex_homes: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -311,12 +320,25 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     if env.get("XDG_CONFIG_HOME", "").startswith("/"):
         git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
+    # the other CLIs' homes: under each home, and the Codex home the hook command names
+    # (`--vendor-home`: the user's `$CODEX_HOME` as compose resolved it), with its real path
+    codex_homes = [f"{h}/.codex" for h in homes]
+    if env.get("CLUSTER_VENDOR_HOME", "").startswith("/"):
+        named = _norm(env["CLUSTER_VENDOR_HOME"])
+        codex_homes += [named, _norm(os.path.realpath(named))]
+    codex_homes = list(dict.fromkeys(codex_homes))
+    vendor_homes = [*codex_homes, *(f"{h}/.gemini" for h in homes)]
+    transcripts = [d + "/projects" for d in claude_dirs]
+    transcripts += [f"{d}/{s}" for d in codex_homes for s in CODEX_TRANSCRIPTS]
+    transcripts += [f"{h}/.gemini/{s}" for h in homes for s in GEMINI_TRANSCRIPTS]
+    transcripts.append(f"{base}/hosts")  # every session host's transcript and CODEX_HOME
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
-        transcripts=tuple(dict.fromkeys(d + "/projects" for d in claude_dirs)),
+        transcripts=tuple(dict.fromkeys(transcripts)),
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
-        git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")))
+        git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
+        vendor_homes=tuple(dict.fromkeys(vendor_homes)), codex_homes=tuple(codex_homes))
 
 
 # -- paths
@@ -330,16 +352,44 @@ def _credentials(p: str, ctx: Context) -> bool:
     h = ctx.home
     return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
         f"{h}/.git-credentials", f"{h}/.netrc")
-        or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs))
+        or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs)
+        or any(p == d + "/auth.json" for d in ctx.codex_homes)
+        or any(_gemini_login(p, d) for d in ctx.vendor_homes if d.endswith("/.gemini")))
+
+
+def _gemini_login(p: str, gemini: str) -> bool:
+    if p in tuple(f"{gemini}/{n}" for n in GEMINI_LOGINS):
+        return True
+    agy = f"{gemini}/{GEMINI_AGY}"
+    return _under(p, agy) and p != agy and bool(_LOGIN_NAME.search(p.rsplit("/", 1)[-1]))
 
 
 #: Other coding CLIs' per-tree configuration (a directory: any component; a file: the last)
-#: and their per-user directories under the home (docs/vendors.md 3.3)
+#: (docs/vendors.md 3.3); their homes are `Context.vendor_homes`
 VENDOR_DIRS = frozenset({".codex", ".agents"})
 VENDOR_FILES = frozenset({"AGENTS.override.md"})
-VENDOR_HOMES = (".codex", ".gemini")
+#: A Codex home's transcripts and logs (guarded as `~/.claude/projects`)
+CODEX_TRANSCRIPTS = ("sessions", "archived_sessions", "history.jsonl", "log")
+#: Under `~/.gemini`: transcripts and logs; logins; and `agy`'s own directory, where a file
+#: whose name says credential or token is a login too
+GEMINI_TRANSCRIPTS = ("tmp", "antigravity-cli/conversations", "antigravity-cli/brain",
+                      "antigravity-cli/log")
+GEMINI_LOGINS = ("oauth_creds.json", "google_accounts.json")
+GEMINI_AGY = "antigravity-cli"
+_LOGIN_NAME = re.compile(r"cred|token|oauth|auth|account|secret|session_key|api_?key", re.I)
 #: Coding CLIs a session never runs as a child (`claude` has its own rule)
 VENDOR_CHILDREN = frozenset({"codex", "agy"})
+
+
+#: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
+READ_GUARDED = frozenset({"transcripts", "credentials"})
+
+
+@functools.lru_cache(maxsize=4096)
+def _read_realpath(p: str) -> str:
+    """A read's real path, once per path per process (a hook is one process per tool call;
+    every word read as a path is resolved, and a lookup can cost a network or automount)"""
+    return os.path.realpath(p)
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
@@ -349,9 +399,9 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
             return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
-    if any(_under(p, f"{ctx.home}/{d}") for d in VENDOR_HOMES):
-        return "vendor_home"
     if write:
+        if any(_under(p, d) for d in ctx.vendor_homes):
+            return "vendor_home"
         comps = p.split("/")
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
@@ -424,7 +474,11 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
-           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts]
+           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
+           *(d + "/config.toml" for d in ctx.vendor_homes),
+           *(d + "/auth.json" for d in ctx.codex_homes),
+           *(f"{d}/{n}" for d in ctx.vendor_homes if d.endswith("/.gemini")
+             for n in GEMINI_LOGINS)]
     for r in roots:
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
                 f"{r}/.claude", f"{r}/.claude/settings.json", f"{r}/.claude/settings.local.json",
@@ -459,10 +513,12 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
                     return rule
             continue
         rule = path_rule(p, ctx, write)
-        if rule is None and write and OPAQUE not in p:
-            real = os.path.realpath(p)
+        if rule is None and OPAQUE not in p and (write or not variant.startswith("-")):
+            real = os.path.realpath(p) if write else _read_realpath(p)
             if real != p:
                 rule = path_rule(real, ctx, write)
+                if not write and rule not in READ_GUARDED:
+                    rule = None  # a read through a link: only where reads are guarded
         if rule:
             return rule
     return None
@@ -474,7 +530,8 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_settings", re.compile(r"\.claude[/\\]+settings")),
     ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)")),
     ("git_hooks", re.compile(r"\.git[/\\]+hooks")),
-    ("transcripts", re.compile(r"\.claude[/\\]+projects")),
+    ("transcripts", re.compile(r"\.claude[/\\]+projects|\.codex[/\\]+(archived_)?sessions"
+                               r"|\.gemini[/\\]+(tmp|antigravity-cli)")),
     ("cluster_home", re.compile(r"CLUSTER_HOME|cluster\.db")),
     ("git_config_override", re.compile(r"hookspath|sshcommand|fsmonitor", re.I)),
     ("no_verify", re.compile(r"--no-verif|no_verify", re.I)),
@@ -1180,7 +1237,8 @@ class _Checker:
         for w in paths:
             p = _resolve(w.text, cwd)
             if OPAQUE in p:
-                if re.search(r"\.claude|projects|~|\bHOME\b", self.top_src):
+                if re.search(r"\.claude|projects|\.codex|sessions|\.gemini|~|\bHOME\b",
+                             self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
                 continue
             for t in self.ctx.transcripts:
@@ -1775,7 +1833,7 @@ def _mcp(tool_name: str, tool_input: dict[str, Any], ctx: Context) -> Decision:
             rule = mention_rule(s, ctx) if " " in s else _tool_path_rule(s, ctx, write)
             if rule in ("claude_settings", "claude_config", "git_config", "git_hooks",
                         "git_dir", "git_global_config", "transcripts", "cluster_home",
-                        "pinned_hooks", "credentials"):
+                        "pinned_hooks", "credentials", "vendor_home", "vendor_config"):
                 return Decision(Refusal(rule, tool_name))
     return Decision()
 

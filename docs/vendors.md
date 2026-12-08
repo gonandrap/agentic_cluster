@@ -125,8 +125,11 @@ tools (`spawn_agent`, `invoke_subagent`), browser tools and web tools are refuse
 adapter cannot read (an `apply_patch` with no parseable path) is refused.
 
 `guards.py` additionally protects, for every order whatever its vendor: `.codex/`, `.agents/`,
-`AGENTS.override.md`, `~/.codex`, `~/.gemini`, the session's host directory and `CODEX_HOME`; and
-refuses `codex` and `agy` as child programs, as it refuses `claude`.
+`AGENTS.override.md` (written); `~/.codex`, `~/.gemini` and the user's resolved Codex home
+(named on the hook command, D45), guarded as `~/.claude` is: never written, read except their
+transcripts (`sessions`, `archived_sessions`) and the login (`auth.json`) (D46); the session
+host directories (no read, no write); and refuses `codex` and `agy` as child programs, as it
+refuses `claude`. A Codex shell call is a patch only when it is wholly one `apply_patch` (D44).
 
 ### 3.4 Per-vendor composition
 

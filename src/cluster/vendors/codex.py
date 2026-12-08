@@ -208,9 +208,10 @@ def _q(word: str) -> str:
 def hook_command(ctx: harness.SessionContext, event: str) -> str:
     """`cluster hook --vendor codex` with the session's identity and the event; a PreToolUse
     one fails closed when it cannot run (`harness.fail_closed`)"""
+    vendor_home = f" --vendor-home {_q(ctx.vendor_home)}" if ctx.vendor_home else ""
     command = (f"{_q(ctx.cluster_bin)} hook --vendor codex --home {_q(ctx.cluster_home)}"
                f" --session {_q(ctx.session_id)} --role {_q(ctx.role)}"
-               f" --branch {_q(ctx.branch)} --user-home {_q(ctx.home)} {event}")
+               f" --branch {_q(ctx.branch)} --user-home {_q(ctx.home)}{vendor_home} {event}")
     return harness.fail_closed(command) if event == "PreToolUse" else command
 
 
@@ -261,6 +262,12 @@ class Codex(hosted.Hosted):
     def guarded_paths(self, home: str) -> tuple[str, ...]:
         return (f"{home.rstrip('/')}/.codex",)
 
+    def user_dir(self, env: Mapping[str, str], home: str) -> str | None:
+        """`$CODEX_HOME`, else `~/.codex`, through its symlinks"""
+        given = env.get("CODEX_HOME") or ""
+        path = given if given.startswith("/") else f"{home.rstrip('/')}/.codex"
+        return os.path.realpath(path)
+
     def role_defaults(self, bundle: harness.Bundle, role: str) -> tuple[str | None, str | None]:
         spec = harness.vendor_role(bundle, self.name, role)
         return spec.get("model"), spec.get("effort")
@@ -278,7 +285,7 @@ class Codex(hosted.Hosted):
         sandbox = harness.vendor_options(bundle, self.name).get("sandbox") or DEFAULT_SANDBOX
         prompt = bundle.agent_for(self.name, role).prompt
         spec = self.spec_of(bundle, role, ctx, codex_home=str(codex_home), model=model,
-                            effort=effort, sandbox=sandbox)
+                            effort=effort, sandbox=sandbox, user_codex_home=ctx.vendor_home)
         files = {str(codex_home / "config.toml"): config_toml(
                      ctx, prompt=prompt, model=model, effort=effort, sandbox=sandbox),
                  str(codex_home / "hooks.json"): hooks_json(ctx)}
@@ -301,8 +308,9 @@ class Codex(hosted.Hosted):
             if link.is_symlink():
                 link.unlink()
             return
-        user = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or "~").expanduser() / ".codex")
-        target = user / "auth.json"
+        user = spec.get("user_codex_home") or self.user_dir(
+            env, env.get("HOME") or str(Path("~").expanduser()))
+        target = Path(str(user)) / "auth.json"  # the home the hook command guards
         if link.is_symlink() and Path(link.readlink()) == target:
             return
         if link.exists() and not link.is_symlink():
@@ -412,26 +420,10 @@ def translate(tool: Any, tool_input: Any, *, pre: bool) -> list[tuple[str, dict[
         raise ValueError("a tool call without a name")
     data = tool_input if isinstance(tool_input, dict) else {}
     if tool in SHELL_TOOLS:
-        command = data.get("command", data.get("cmd"))
-        if isinstance(command, list) and all(isinstance(w, str) for w in command):
-            if command[:1] == ["apply_patch"] or (command and PATCH_BEGIN in command[-1]):
-                return _patch(tool, data)
-            if (len(command) == 3 and os.path.basename(command[0]) in SHELLS
-                    and command[1] in ("-c", "-lc")):
-                command = command[2]  # `["bash", "-lc", "<script>"]`: the script is the call
-            else:
-                command = shlex.join(command)
-        if not isinstance(command, str):
-            raise ValueError(f"{tool} without a readable command")
-        if PATCH_BEGIN in command:
-            return _patch(tool, data)
-        workdir = data.get("workdir")
-        if isinstance(workdir, str) and workdir:
-            command = f"cd {shlex.quote(workdir)} && {command}"
-        return [("Bash", {"command": command})]
+        return _shell(tool, data)
+    if tool in ("Edit", "Write") and isinstance(data.get("file_path"), str):
+        return [(tool, data)]  # its target is `file_path`; patch text in it is only content
     if tool in PATCH_TOOLS:
-        if patch_paths(data) is None and isinstance(data.get("file_path"), str):
-            return [(tool if tool in ("Edit", "Write") else "Edit", data)]
         return _patch(tool, data)
     if tool.startswith("mcp__"):
         return [(tool, data)]
@@ -445,11 +437,55 @@ def translate(tool: Any, tool_input: Any, *, pre: bool) -> list[tuple[str, dict[
     raise ValueError(f"the codex tool {tool!r} is not one the cluster knows: refused")
 
 
+#: A shell script that is one `apply_patch` heredoc and nothing else
+APPLY_PATCH_HEREDOC = re.compile(
+    r"apply_patch[ \t]*<<[ \t]*(?P<q>['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)(?P=q)[ \t]*\n"
+    r"(?P<body>.*?)\n(?P=tag)[ \t]*\n?", re.DOTALL)
+
+
+def _shell(tool: str, data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """A shell call is a patch only when the whole invocation is one `apply_patch`: the argv
+    `["apply_patch", <patch>]`, or a script that is exactly an `apply_patch` heredoc (no line of
+    its body ending it early; an unquoted tag only with no expansion in the body). Anything
+    else is checked as the Bash command it is, plus the paths of any patch headers in it"""
+    workdir = data.get("workdir")
+    workdir = workdir if isinstance(workdir, str) and workdir else None
+    command = data.get("command", data.get("cmd"))
+    if isinstance(command, list) and command and all(isinstance(w, str) for w in command):
+        if command[0] == "apply_patch" and len(command) == 2:
+            return _patch_paths(tool, command[1], workdir)
+        if (len(command) == 3 and os.path.basename(command[0]) in SHELLS
+                and command[1] in ("-c", "-lc")):
+            command = command[2]  # `["bash", "-lc", "<script>"]`: the script is the call
+        else:
+            command = shlex.join(command)
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError(f"{tool} without a readable command")
+    m = APPLY_PATCH_HEREDOC.fullmatch(command)
+    if m and m.group("tag") not in m.group("body").split("\n") and (
+            m.group("q") or not re.search(r"[$`\\]", m.group("body"))):
+        return _patch_paths(tool, m.group("body"), workdir)
+    bash = f"cd {shlex.quote(workdir)} && {command}" if workdir else command
+    out: list[tuple[str, dict[str, Any]]] = [("Bash", {"command": bash})]
+    if PATCH_BEGIN in command:
+        out += _patch_paths(tool, command, workdir, required=False)
+    return out
+
+
 def _patch(tool: str, data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    found = patch_paths(data)
-    if not found:
+    return _patch_paths(tool, data, None)
+
+
+def _patch_paths(tool: str, source: Any, workdir: str | None, *, required: bool = True
+                 ) -> list[tuple[str, dict[str, Any]]]:
+    """One canonical Write (`Add File`) or Edit per patch header path (relative paths taken
+    from `workdir` when the call names one)"""
+    found = patch_paths(source) or []
+    if not found and required:
         raise ValueError(f"{tool}: a patch with no path the cluster can read: refused")
-    return [("Write" if kind == "Add File" else "Edit", {"file_path": path})
+    return [("Write" if kind == "Add File" else "Edit",
+             {"file_path": path if workdir is None or path.startswith("/")
+              else f"{workdir.rstrip('/')}/{path}"})
             for kind, path in found]
 
 

@@ -124,6 +124,12 @@ class Vendor(ABC):
     def tree_excludes(self) -> tuple[str, ...]:
         """`.git/info/exclude` lines that keep `prepare_tree`'s files out of every commit"""
 
+    def user_dir(self, env: Mapping[str, str], home: str) -> str | None:
+        """The user's own configuration home of this CLI, resolved (symlinks too): named on
+        the hook command so the guards protect it wherever it is. None: only the fixed
+        paths under the home (`guarded_paths`)"""
+        return None
+
     @abstractmethod
     def guarded_paths(self, home: str) -> tuple[str, ...]:
         """The CLI's config and transcript paths under the user's `home`, which sessions may

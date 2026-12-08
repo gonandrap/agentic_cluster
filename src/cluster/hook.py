@@ -76,7 +76,8 @@ MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 #: `cluster hook --<flag> <value>`: the identity `harness.hook_entries` registers
 IDENTITY_FLAGS = {"--home": "CLUSTER_HOME", "--session": "CLUSTER_SESSION",
                   "--role": "CLUSTER_ROLE", "--branch": "CLUSTER_BRANCH",
-                  "--user-home": "CLUSTER_USER_HOME", "--config-dir": "CLUSTER_CONFIG_DIR"}
+                  "--user-home": "CLUSTER_USER_HOME", "--config-dir": "CLUSTER_CONFIG_DIR",
+                  "--vendor-home": "CLUSTER_VENDOR_HOME"}
 
 
 def identity_env(argv: Sequence[str], environ: Mapping[str, str]

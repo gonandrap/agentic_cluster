@@ -734,6 +734,8 @@ class SessionContext:
     cluster_id: str | None = None
     cwd: str | None = None
     name: str | None = None
+    #: The user's own home of the session's CLI, resolved (`Vendor.user_dir`): guarded
+    vendor_home: str | None = None
 
 
 @dataclass(frozen=True)

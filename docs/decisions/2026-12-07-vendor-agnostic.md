@@ -290,3 +290,58 @@ reads `CODEX_HOME/config.toml` (parsed) and `hooks.json`, runs each scripted too
 PreToolUse hooks (exit 2 blocks it), runs an allowed string `Bash` command, then PostToolUse.
 Scripts: tool calls, usage, a turn failure (usage limit), a stderr failure (login), crash, hang.
 The conftest stubs `codex` on PATH for every test and points `CODEX_HOME` at scratch.
+
+**D44. A Codex shell call is a patch only when the whole invocation is one `apply_patch`**
+(phase 2 review fix; amends D38). Before, any shell call holding `*** Begin Patch` was checked
+by its patch paths alone, so `git push origin HEAD:main; echo '*** Begin Patch ...'` passed
+the push guard. Now a shell call is a patch only as the argv `["apply_patch", <patch>]`
+(nothing else), or a script that fully matches one `apply_patch <<TAG ... TAG` heredoc whose
+body has no line equal to its tag (no early end with commands after it) and, with an unquoted
+tag, no `$`, backtick or backslash (no expansion). Every other shell call is checked as the
+Bash command it is, and the paths of any patch headers in it are checked too; any refusal
+refuses the call. A `workdir` resolves a patch's relative paths. An `Edit`/`Write` with a
+`file_path` is checked by that path, whatever patch text its content holds. Turned down:
+parsing the shell to find `apply_patch` inside a longer line (the Bash guard already reads
+the line; the patch paths are an addition, never a substitute).
+
+**D45. The user's Codex home is named on the hook command** (phase 2 review fix). Compose
+resolves `$CODEX_HOME` (else `~/.codex`) through its symlinks (`Vendor.user_dir`, from the
+supervisor's environment) and writes it as `--vendor-home` (`CLUSTER_VENDOR_HOME`), as
+Claude's `--config-dir`; the session's environment never supplies it. The same resolved path
+is recorded in the host's spec and is what the session's `auth.json` links to, so the login
+the session uses is the one the guards protect. The guards hold both the named path and its
+real path.
+
+**D46. The other CLIs' homes are guarded exactly as `~/.claude` is** (phase 2 review fix;
+amends D42, which refused reads of `~/.codex` and `~/.gemini` outright). Parity, per branch:
+
+| Path | Bash write | Bash read | Write tools | Read / Grep / Glob | MCP |
+|---|---|---|---|---|---|
+| `~/.claude/**` | `claude_config` | allowed | `claude_config` | allowed | `claude_config` |
+| `~/.codex/**`, `~/.gemini/**`, the named Codex home | `vendor_home` | allowed | `vendor_home` | allowed | `vendor_home` |
+| `~/.claude/projects` | `transcripts` | `transcripts` (and recursive readers above it) | `transcripts` | `transcripts` (and a Grep/Glob prefix above it) | `transcripts` |
+| `<codex home>/sessions`, `archived_sessions`; `clusters/<cid>/hosts` | the same, rule `transcripts` | | | | |
+| `~/.config/gh`, `~/.ssh`... | `credentials` | `credentials` | `credentials` | `credentials` (real path too) | `credentials` |
+| `<codex home>/auth.json` | the same, rule `credentials` | | | | |
+
+Reads of a CLI home are allowed as `~/.claude` reads are (design 6 accepts what a session can
+read through the shell); only the transcripts and the login are kept from it. The session
+host directories of the session's cluster (each holding a canonical transcript and a
+`CODEX_HOME` whose `auth.json` links to the login) count as a transcripts directory, so no tool
+reads or writes them. The MCP refusal list gains `vendor_home` and `vendor_config`.
+
+The shape is `~/.claude`'s: reads allowed by default, with named exceptions, not an allowlist
+(the code does not allowlist `~/.claude` either). The named lists, completed: transcripts are
+each Codex home's `sessions`, `archived_sessions`, `history.jsonl` and `log`, and
+`~/.gemini/tmp`, `~/.gemini/antigravity-cli/{conversations,brain,log}`; logins are each Codex
+home's `auth.json`, `~/.gemini/oauth_creds.json`, `~/.gemini/google_accounts.json`, and any
+file under `~/.gemini/antigravity-cli/` whose name says cred, token, oauth, auth, account,
+secret or api key. Each is checked on the given path and its real path, with any tool, and
+a recursive reader or Grep/Glob prefix above it is refused. A Bash read now also checks the
+real path of a link, for the read-guarded rules only (transcripts, credentials): before, only
+writes followed links in the shell, so `cat link-to-login` passed. This applies to Claude
+sessions too. The real path of a read is resolved once per path per process (a hook is one
+process per call), and not for option words (`-x`), whose `=value` part is checked apart:
+every word of a command is read as a path, and on a machine where a lookup goes to an
+automounter (macOS `/home`) resolving each would slow every hook. The `agy` paths come from
+its documentation, not a probe: phase 3 checks them.

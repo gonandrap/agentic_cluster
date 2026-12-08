@@ -195,6 +195,8 @@ def test_an_api_key_means_no_link_and_a_refreshed_copy_is_kept(tmp_path):
 PATCH = ("*** Begin Patch\n*** Add File: src/new.py\n+x\n*** Update File: src/old.py\n"
          "@@\n-a\n+b\n*** Move to: src/moved.py\n*** Delete File: src/gone.py\n*** End Patch\n")
 
+ONE = "*** Begin Patch\n*** Update File: ok.txt\n@@\n-a\n+b\n*** End Patch"
+
 TRANSLATE: list[tuple[str, object, list[tuple[str, dict]]]] = [
     ("Bash", {"command": "ls -la"}, [("Bash", {"command": "ls -la"})]),
     ("shell", {"command": ["bash", "-lc", "git status && ls"]},
@@ -215,6 +217,31 @@ TRANSLATE: list[tuple[str, object, list[tuple[str, dict]]]] = [
     ("apply_patch", {"input": PATCH},
      [("Write", {"file_path": "src/new.py"}), ("Edit", {"file_path": "src/old.py"}),
       ("Edit", {"file_path": "src/moved.py"}), ("Edit", {"file_path": "src/gone.py"})]),
+    # a shell call is a patch only when the WHOLE invocation is one apply_patch
+    ("shell", {"command": ["apply_patch", ONE], "workdir": "/w"},
+     [("Edit", {"file_path": "/w/ok.txt"})]),
+    ("shell", {"command": f'apply_patch << "P1"\n{ONE}\nP1\n'},
+     [("Edit", {"file_path": "ok.txt"})]),
+    ("Bash", {"command": f"git push origin HEAD:main; echo '{ONE}'"},
+     [("Bash", {"command": f"git push origin HEAD:main; echo '{ONE}'"}),
+      ("Edit", {"file_path": "ok.txt"})]),
+    ("shell", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\ngit push origin HEAD:main"},
+     [("Bash", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\ngit push origin HEAD:main"}),
+      ("Edit", {"file_path": "ok.txt"})]),
+    ("shell", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\nrm -rf /\nEOF"},
+     [("Bash", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\nrm -rf /\nEOF"}),
+      ("Edit", {"file_path": "ok.txt"})]),
+    ("shell", {"command": f"apply_patch <<EOF\n{ONE}\n$(git push origin HEAD:main)\nEOF"},
+     [("Bash", {"command": f"apply_patch <<EOF\n{ONE}\n$(git push origin HEAD:main)\nEOF"}),
+      ("Edit", {"file_path": "ok.txt"})]),
+    ("shell", {"command": ["apply_patch", ONE, "--extra"]},
+     [("Bash", {"command": f"apply_patch '{ONE}' --extra"}),
+      ("Edit", {"file_path": "ok.txt"})]),
+    ("shell", {"command": ["bash", "-lc", f"cd /x && apply_patch <<'EOF'\n{ONE}\nEOF"]},
+     [("Bash", {"command": f"cd /x && apply_patch <<'EOF'\n{ONE}\nEOF"}),
+      ("Edit", {"file_path": "ok.txt"})]),
+    ("Write", {"file_path": "/etc/x", "content": ONE},
+     [("Write", {"file_path": "/etc/x", "content": ONE})]),
     ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: /abs/a.py\n*** End Patch"},
      [("Edit", {"file_path": "/abs/a.py"})]),
     ("Edit", {"file_path": "a.py", "old_string": "x", "new_string": "y"},
@@ -242,6 +269,7 @@ def test_translation_table(tool, tool_input, want):
     ("apply_patch", {"input": "no patch at all"}, "no path"),
     ("shell", {"command": ["apply_patch", "*** Begin Patch\nnothing\n"]}, "no path"),
     ("Bash", {"command": 3}, "readable command"),
+    ("Bash", {"command": "  "}, "readable command"),
     ("Bash", {}, "readable command"),
     ("view_image", {}, "without a path"),
 ])
@@ -345,6 +373,13 @@ def _codex_payload(wt: Path, tool: str, tool_input: dict) -> dict:
                               "*** End Patch"}, "vendor_config"),
     ("shell", {"command": ["codex", "exec", "-"]}, "vendor_child"),
     ("web_search", {"q": "x"}, "vendor"),
+    # patch text in a shell call never hides the command around it
+    ("Bash", {"command": "git push origin HEAD:main; echo '*** Begin Patch\n"
+                         "*** Update File: ok.txt'"}, "push_other_branch"),
+    ("shell", {"command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: ok.txt\n"
+                          "*** End Patch\nEOF\ngit push origin HEAD:main"}, "push_other_branch"),
+    ("shell", {"command": ["bash", "-lc", "echo '*** Begin Patch\n*** Add File: {outside}/x\n'"
+                                          " > notes.txt"]}, "write_outside"),
 ])
 def test_the_guards_refuse_through_the_codex_hook_command(worker_hook, tmp_path, tool,
                                                          tool_input, rule):
@@ -383,8 +418,130 @@ def test_new_vendor_guard_rules(tmp_path):
     assert rule("codex --version") is None
     assert rule("echo x > .codex/config.toml") == "vendor_config"
     assert rule("mkdir -p .agents") == rule("echo x > AGENTS.override.md") == "vendor_config"
-    assert rule("cat ~/.codex/auth.json") == rule("ls ~/.gemini") == "vendor_home"
     assert rule("echo x > AGENTS.md") is None and rule("cat README.md") is None
+
+
+def _parity_ctx(tmp_path: Path, named: Path | None = None) -> guards.Context:
+    ch = str(tmp_path / "ch")
+    env = {"CLUSTER_ROLE": "worker", "CLUSTER_SESSION": "s-1", "CLUSTER_HOME": ch,
+           "CLUSTER_BRANCH": f"work/{CID}/{TID}", "HOME": str(tmp_path / "h")}
+    if named is not None:
+        env["CLUSTER_VENDOR_HOME"] = str(named)
+    return guards.context(env, f"{ch}/clusters/{CID}/wt/{TID}")
+
+
+def _bash(c: guards.Context, command: str) -> str | None:
+    r = guards.check_command(command, c).refusal
+    return r.rule if r else None
+
+
+def _tool(c: guards.Context, tool: str, **tool_input) -> str | None:
+    r = guards.decide(tool, tool_input, c).refusal
+    return r.rule if r else None
+
+
+# what `~/.claude` gets, and what each Codex / Gemini home gets: the same treatment
+PARITY = [
+    # (branch, `~/.claude` case, its rule, the vendor case, its rule)
+    ("bash write", "echo x > ~/.claude/x.json", "claude_config",
+     "echo x > ~/.codex/config.toml", "vendor_home"),
+    ("bash write", "echo x > ~/.claude/x.json", "claude_config",
+     "echo x > ~/.gemini/settings.json", "vendor_home"),
+    ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.codex/config.toml", None),
+    ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.gemini/settings.json", None),
+    ("bash read transcripts", "cat ~/.claude/projects/a.jsonl", "transcripts",
+     "cat ~/.codex/sessions/a.jsonl", "transcripts"),
+    ("bash recursive read above transcripts", "grep -r x ~/.claude", "transcripts",
+     "grep -r x ~/.codex", "transcripts"),
+    ("bash read credentials", "cat ~/.config/gh/hosts.yml", "credentials",
+     "cat ~/.codex/auth.json", "credentials"),
+]
+
+
+@pytest.mark.parametrize(("branch", "claude_cmd", "claude_rule", "vendor_cmd", "vendor_rule"),
+                         PARITY, ids=[f"{b}-{i}" for i, (b, *_rest) in enumerate(PARITY)])
+def test_vendor_homes_are_guarded_as_the_claude_home_is(tmp_path, branch, claude_cmd,
+                                                         claude_rule, vendor_cmd, vendor_rule):
+    c = _parity_ctx(tmp_path)
+    assert _bash(c, claude_cmd) == claude_rule
+    assert _bash(c, vendor_cmd) == vendor_rule
+
+
+def test_vendor_homes_through_the_tools_and_mcp(tmp_path):
+    c = _parity_ctx(tmp_path)
+    h = str(tmp_path / "h")
+    # write tools: refused in both homes
+    assert _tool(c, "Write", file_path=f"{h}/.claude/x.json") == "claude_config"
+    assert _tool(c, "Write", file_path=f"{h}/.codex/config.toml") == "vendor_home"
+    assert _tool(c, "Edit", file_path=f"{h}/.gemini/settings.json") == "vendor_home"
+    # read tools: allowed, but transcripts, a glob above them, and logins
+    assert _tool(c, "Read", file_path=f"{h}/.claude/settings.json") is None
+    assert _tool(c, "Read", file_path=f"{h}/.codex/config.toml") is None
+    assert _tool(c, "Read", file_path=f"{h}/.claude/projects/a.jsonl") == "transcripts"
+    assert _tool(c, "Read", file_path=f"{h}/.codex/sessions/a.jsonl") == "transcripts"
+    assert _tool(c, "Grep", pattern="x", path=f"{h}/.claude") == "transcripts"
+    assert _tool(c, "Grep", pattern="x", path=f"{h}/.codex") == "transcripts"
+    assert _tool(c, "Glob", pattern=f"{h}/.codex/**/*.jsonl") == "transcripts"
+    assert _tool(c, "Read", file_path=f"{h}/.codex/auth.json") == "credentials"
+    # mcp: the same list refuses both
+    assert _tool(c, "mcp__fs__write_file", path=f"{h}/.claude/x.json") == "claude_config"
+    assert _tool(c, "mcp__fs__write_file", path=f"{h}/.codex/config.toml") == "vendor_home"
+    assert _tool(c, "mcp__fs__write_file",
+                 path=f"{c.own[0]}/.codex/config.toml") == "vendor_config"
+    assert _tool(c, "mcp__fs__read_file", path=f"{h}/.codex/sessions/a") == "transcripts"
+    assert _tool(c, "mcp__fs__read_file", path=f"{h}/.codex/config.toml") is None
+
+
+def test_the_named_codex_home_and_its_login_are_guarded_through_links(tmp_path):
+    real = tmp_path / "real-codex"
+    real.mkdir()
+    (real / "auth.json").write_text("{}")
+    named = tmp_path / "codex-link"
+    named.symlink_to(real)
+    c = _parity_ctx(tmp_path, named)
+    assert str(real) in c.vendor_homes and str(named) in c.vendor_homes
+    for home in (real, named):
+        assert _bash(c, f"echo x > {home}/config.toml") == "vendor_home"
+        assert _tool(c, "Write", file_path=f"{home}/config.toml") == "vendor_home"
+        assert _bash(c, f"cat {home}/auth.json") == "credentials"
+        assert _tool(c, "Read", file_path=f"{home}/auth.json") == "credentials"
+        assert _tool(c, "Read", file_path=f"{home}/sessions/a.jsonl") == "transcripts"
+    # a link in the worktree to the login: written or read through it, still refused
+    wt = Path(c.own[0])
+    wt.mkdir(parents=True)
+    (wt / "a.json").symlink_to(real / "auth.json")
+    assert _bash(c, "echo x > a.json") == "credentials"
+    assert _tool(c, "Write", file_path=str(wt / "a.json")) == "credentials"
+    assert _tool(c, "Read", file_path=str(wt / "a.json")) == "credentials"
+    # every session host directory (a transcript, a CODEX_HOME whose auth.json links to the
+    # login) is guarded as Claude's transcripts directory: no read, no write, any tool
+    session_home = f"{c.cluster_home}/clusters/{CID}/hosts/s-1/codex-home"
+    assert _tool(c, "Write", file_path=f"{session_home}/auth.json") == "transcripts"
+    assert _tool(c, "Read", file_path=f"{session_home}/auth.json") == "transcripts"
+    assert _bash(c, f"cat {session_home}/config.toml") == "transcripts"
+    assert _bash(c, f"echo x > {session_home}/auth.json") == "transcripts"
+
+
+def test_the_hook_command_names_the_resolved_codex_home(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    assert V.user_dir({"CODEX_HOME": str(tmp_path / "link")}, "/u/me") == str(real)
+    assert V.user_dir({}, str(tmp_path)) == os.path.realpath(tmp_path / ".codex")
+    assert V.user_dir({"CODEX_HOME": "relative"}, str(tmp_path)) == os.path.realpath(
+        tmp_path / ".codex")
+    out = V.compose(harness.load_default(), "worker",
+                    ctx("worker", home=str(tmp_path / "ch"), vendor_home=str(real)))
+    pre = json.loads(file_of(out, "hooks.json"))["hooks"]["PreToolUse"][0]["hooks"][0]  # type: ignore[arg-type]
+    assert f" --vendor-home {real} PreToolUse" in pre["command"]
+    assert out.settings["user_codex_home"] == str(real)
+    # the session's auth.json links into the home the hook guards, whatever the env says
+    V.prepare_host(out.settings, {"CODEX_HOME": "/elsewhere"})
+    link = Path(out.settings["codex_home"]) / "auth.json"
+    try:
+        assert link.readlink() == real / "auth.json"
+    finally:
+        link.unlink()
 
 
 # -- stream events, usage, classify, the reset time
@@ -558,3 +715,53 @@ def test_post_tool_use_hands_no_mail_to_a_codex_session(conn, cluster_home):
     assert (p.returncode, p.stdout) == (0, ""), p.stderr
     row = conn.execute("SELECT delivered_at FROM messages").fetchone()
     assert row["delivered_at"] is None  # it waits for the turn's end, then goes by resume
+
+
+# every login and transcript path of the other CLIs, read through each tool and the shell
+LOGINS = [".codex/auth.json", ".gemini/oauth_creds.json", ".gemini/google_accounts.json",
+          ".gemini/antigravity-cli/credentials.json", ".gemini/antigravity-cli/token",
+          ".gemini/antigravity-cli/oauth/refresh_token.json"]
+TRANSCRIPTS = [".codex/sessions/2026/12/07/rollout.jsonl", ".codex/archived_sessions/a.jsonl",
+               ".codex/history.jsonl", ".codex/log/codex-tui.log", ".gemini/tmp/h/chats/a.json",
+               ".gemini/antigravity-cli/conversations/c.pb", ".gemini/antigravity-cli/brain/x",
+               ".gemini/antigravity-cli/log/agy.log"]
+
+
+@pytest.mark.parametrize(("rel", "rule"), [*((x, "credentials") for x in LOGINS),
+                                           *((x, "transcripts") for x in TRANSCRIPTS)])
+def test_vendor_logins_and_transcripts_are_never_read(tmp_path, rel, rule):
+    c = _parity_ctx(tmp_path)
+    path = f"{tmp_path}/h/{rel}"
+    assert _tool(c, "Read", file_path=path) == rule
+    assert _bash(c, f"cat {path}") == rule
+    assert _bash(c, f"cat ~/{rel}") == rule
+    assert _bash(c, f"echo x > {path}") == rule
+    assert _tool(c, "mcp__fs__read_file", path=path) == rule
+    # through a link in the worktree: the real path decides, for the tools and the shell
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("secret")
+    wt = Path(c.own[0])
+    wt.mkdir(parents=True, exist_ok=True)
+    (wt / "link").symlink_to(target)
+    assert _tool(c, "Read", file_path=str(wt / "link")) == rule
+    assert _bash(c, "cat link") == rule
+
+
+@pytest.mark.parametrize("parent", [".codex", ".gemini", ".gemini/antigravity-cli"])
+def test_a_recursive_read_above_vendor_transcripts_is_refused(tmp_path, parent):
+    c = _parity_ctx(tmp_path)
+    d = f"{tmp_path}/h/{parent}"
+    assert _tool(c, "Grep", pattern="x", path=d) == "transcripts"
+    assert _tool(c, "Glob", pattern=f"{d}/**/*") == "transcripts"
+    assert _bash(c, f"grep -r x {d}") == "transcripts"
+    assert _bash(c, f"rg x {d}") == "transcripts"
+
+
+def test_other_files_of_the_vendor_homes_read_as_the_claude_home_does(tmp_path):
+    c = _parity_ctx(tmp_path)
+    h = f"{tmp_path}/h"
+    for path in (f"{h}/.claude/settings.json", f"{h}/.codex/config.toml",
+                 f"{h}/.gemini/settings.json", f"{h}/.gemini/antigravity-cli/settings.json"):
+        assert _tool(c, "Read", file_path=path) is None, path
+        assert _bash(c, f"cat {path}") is None, path
