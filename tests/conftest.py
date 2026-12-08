@@ -65,6 +65,10 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("GH_CONFIG_DIR", str(root / "gh-config"))
     for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO"):
         monkeypatch.delenv(var, raising=False)
+    # a suite run from a Claude Code session must not record that session as a project
+    # lead (`thin_client.leadcost`): the ids it would find are the running session's
+    for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDECODE"):
+        monkeypatch.delenv(var, raising=False)
 
 
 @pytest.fixture(autouse=True)

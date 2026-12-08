@@ -88,7 +88,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
-| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. |
+| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. |
 | `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
 | `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `review_stuck` (`pr, head_sha, redrives, minutes`) or `turn_error` (`redrives, error`) (3.10), a stalled session's row with `minutes` (silent that long, unpaused time only), `stalls` (as `doctor`'s), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` and `stall_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
@@ -305,7 +305,10 @@ first_pass_prs, first_pass_rate}` (of its PRs reviewed at least once, those whos
 `pass`; null with none). `totals`: `{rounds, prs` (internal), `review_rounds, reviewed_prs,
 first_pass_prs, first_pass_rate, ci_red_repairs, redrives` (additive), `sessions, usage` (by role, from the sessions'
 running totals), `usage_total` (all roles), `sessions_without_usage}` (by role: sessions no usage
-was ever counted for). A round also has `usage_total` (null when a role's is). A round and
+was ever counted for). Additive: `estimated_usd` (by role) and `estimated_usd_total` ("Estimated
+dollars" below), and `usage_total_with_client` / `estimated_usd_total_with_client` ("Client
+lead" below); `usage_total` keeps its meaning (the cluster's own sessions only). A round also has
+`usage_total` (null when a role's is). A round and
 `totals` also carry `review_time_s, wait_before_review_s, repair_time_s`: those of their PRs
 reviewed at least once, summed (null when one's is null, or none was reviewed).
 
@@ -314,6 +317,52 @@ A **reported usage** (everywhere above, and in `cluster report`): `{input` (unca
 (null when unknown), `output, api_calls, cache_hit_rate}` with `cache_hit_rate` = cache_read /
 (cache_read + cache_write + input), null when that is 0.
 
+**What an order's usage counts** (`totals.usage` and `usage_total`): every session row of the
+order, whatever its role (`lead`, `worker`, `reviewer`, `integrator`), from its running total.
+Each is counted from its main transcript at every turn end and once more when it is stopped,
+ends or is lost (`sessions.record_usage`), so a lead's turns spent waiting (`cluster wait` wakes,
+resumes) are counted like any other: every API call in the file, cache reads included. Not
+counted: `<synthetic>` and API-error entries (not calls); the sessions' own subagent transcripts
+(`<session>/subagents/*.jsonl`, never read); a session whose transcript path was never recorded
+(no hook fired: `sessions_without_usage` counts those by role); usage past a transcript switch
+(`counted_path`); and, until this change, the client-side project lead, which runs outside the
+cluster.
+
+**Client lead** (additive; read from the thin client's `client/state.json`, never written by
+the cluster; docs/client.md "Lead cost"). A cluster in `status`, and `cluster report --order`,
+carry `client_lead`: null when the client has not measured the lead (no loop has read a lead
+transcript), else `{usage` (a reported usage; `api_calls` may be fractional: a call split between
+n orders counts 1/n, kept exactly by the client and rounded to 4 places here), `subagent_usage`
+(the part the lead's subagents spent), `by_model` (`{model: {input, output, cache_read,
+cache_write, cache_write_5m, cache_write_1h, cache_write_unsplit, api_calls}}`), `sessions`
+(`[{session_id, name, first, last, calls, lead}]`: the sessions seen for the order, and those
+whose turns were attributed to it; `lead` whether it is the project's lead), `estimated_usd`,
+`unpriced_models`, `other_sessions` (null, or `{usage, estimated_usd, sessions}`: the turns
+naming the order in sighted sessions that are not the project's lead; in no total), `read_at}`.
+Its `totals` add `usage_total_with_client` (`usage_total` plus the lead's usage; equal to it when
+not measured) and `estimated_usd_total_with_client` (null when either part is). Per project,
+`status`'s `projects.<p>.client_lead` and `report`'s `client_lead_project`: `{attributed,
+unattributed, total` (reported usages: attributed + unattributed = total, field by field = every
+call of the project's lead transcripts since the client began reading them), `estimated_usd:
+{attributed, unattributed, total}, sessions` (the lead sessions), `missing_transcripts,
+skipped_lines` (transcript lines too long to read), `unpriced_models, other_sessions`,
+`ignored` (a reported usage: turns naming no order in sighted sessions that are not a lead),
+`uncounted` (a reported usage: calls past the client's bound on counted ids, an under-count),
+`read_at}`. Summed over the projects, attributed + unattributed + other_sessions + ignored +
+uncounted = every distinct call the client read.
+Which sessions are a project's lead, and how turns name orders: docs/client.md "Lead cost". `report --json` also carries `prices` (the price
+table's `as_of`, `source`, `note`, `file`). The human-readable report prints one `client lead`
+line, the order total with it, and a `project lead` footer.
+
+**Estimated dollars** (additive). `estimated_usd` everywhere is the tokens at list prices per
+model and token class (input, output, cache read, cache write 5m and 1h) from
+`src/cluster/prices.toml` (dated, with its source), replaced as a whole by
+`$CLUSTER_HOME/prices.toml` when present. It is an estimate: usage under a Claude plan is not
+billed this way. It is null, never a guess, for a model the table does not list, for cache writes
+counted without their 5m/1h split, and for a session counted before it kept counts per model:
+a session's stored `usage` now also keeps `by_model` (the same per-model counts; null for a
+session counted before it existed).
+
 ## 3. Internals
 
 ### 3.1 Files and store
@@ -321,6 +370,8 @@ A **reported usage** (everywhere above, and in `cluster report`): `{input` (unca
 ```
 $CLUSTER_HOME/
   cluster.db  supervisor.lock  supervisor.log  client.lock  client.toml
+  prices.toml       # optional: replaces the shipped list-price table (2.5 "Estimated dollars")
+  client/state.json client/lead_calls.jsonl   # the thin client's own state (docs/client.md)
   bundles/<name>/<version>/{manifest.json, agents/*.md}
   hooks/session/pre-push   hooks/supervisor/pre-push
   clusters/<cluster_id>/
