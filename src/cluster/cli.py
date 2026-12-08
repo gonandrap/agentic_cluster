@@ -49,6 +49,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "hook": "the sessions' hook entry point",
         "client": "the thin client: run | push",
         "ui": "the local status page",
+        "host": "internal: the session host of a CLI with no daemon (run <dir>)",
     },
 }
 
@@ -96,6 +97,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "client": ("cluster.thin_client:main", 13),
     "ui": ("cluster.ui:main", 14),
     "doctor": ("cluster.doctor:main", 9),
+    "host": ("cluster.host:main", 9),
 }
 
 Handler = Callable[[str, list[str]], int]
