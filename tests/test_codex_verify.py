@@ -598,11 +598,6 @@ def _old_orphan(tmp_path: Path) -> int:
     return pid
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BLOCKER (D69 residual understated): `kill_child` takes the turn's start floor from the "
-    "same forged `child.start` it distrusts for the pid; a record with a dead `child.pid`, "
-    "`start` 1970 and `tree` naming any parent-1 process of the user (on macOS every "
-    "launchd-started app) makes stop/resume/host start SIGKILL it"))
 def test_a_forged_record_cannot_name_an_orphan_older_than_any_turn(tmp_path):
     victim = _old_orphan(tmp_path)
     try:
@@ -648,6 +643,29 @@ def test_a_forged_record_never_names_a_live_non_orphan(tmp_path):
     finally:
         other.kill()
         other.wait()
+
+
+def test_a_forged_record_with_a_live_unrelated_cli_pid_kills_nothing(tmp_path):
+    """D71: `child.pid` a live process of the user's that is not this session's CLI (no
+    marker), its true start time, and its own descendant in `tree`: nothing is signalled"""
+    cli = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & wait"], start_new_session=True)
+    try:
+        deadline = time.monotonic() + 5
+        while not host.descendants(cli.pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        [kid] = host.descendants(cli.pid)
+        d = tmp_path / "hosts" / "s-1"
+        d.mkdir(parents=True)
+        host.write_json(d / "state.json", {"child": {
+            "pid": cli.pid, "start": host.proc_start(cli.pid), "pgid": cli.pid,
+            "tree": [[kid, host.proc_start(kid)]]}})
+        assert not host.kill_child(d, "codex", V.child_markers(d, "/wt"), wait=1)
+        time.sleep(0.2)
+        assert cli.poll() is None and not _gone(kid)
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(cli.pid, signal.SIGKILL)
+        cli.wait()
 
 
 def test_a_stale_lock_and_a_live_pid_one_or_reused_pid_name_no_host(tmp_path):

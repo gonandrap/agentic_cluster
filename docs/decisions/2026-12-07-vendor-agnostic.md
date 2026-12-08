@@ -669,3 +669,23 @@ session of the order, with the same snapshot cost and a second place to keep in 
 cross-checking `apply_patch` the same way (its payload already carries the whole patch, which
 the guard reads; the rollout's `custom_tool_call` adds nothing). Reverse: set
 `vendors.codex.tool_mode = "code"` in the bundle; nothing else changes.
+
+**D71. Nothing is killed from the record on disk unless the recorded CLI is verified alive**
+(second verification, G1; reverses the part of D69 that killed a dead CLI's orphans from the
+recorded tree, and removes `child.tree` from `state.json`). D69 took the "not earlier than the
+turn" floor from the same `child.start` it distrusted for the pid: a record with a dead
+`child.pid`, a 1970 start and a `tree` naming any parent-1 process of the user (on macOS every
+app launchd started) made a stop, a resume or a host start SIGKILL it. Chosen: `kill_child`
+signals only a recorded CLI that passes every check (lock, pid and start time, the CLI's name,
+the session's markers on its command line, parent init or the verified host), and then only
+the processes that are its descendants now, by parent chain, in a snapshot taken at that
+moment (`kill_tree`'s other checks still apply), then its own live group. A CLI that is gone
+leaves its tool commands running; the host log says so. The running host still kills its own
+turn's tree from its in-memory snapshot, which no session can write. Why: the record is a file
+a session without a sandbox can write; nothing in it may choose a victim. Cost: a host that
+dies (SIGKILL, a crash) and whose CLI also dies leaves the turn's tool commands running until
+they end by themselves (vendors.md 4). A tool started less than a second before the host died
+was never in any snapshot anyway; with no snapshot read from disk that gap no longer matters.
+Turned down: keeping the floor but taking it from the host's own `pid_start` (as forgeable);
+killing the dead CLI's process group (any group of the user could be named); a signed record
+(the key would live where the session can read it).

@@ -1,8 +1,8 @@
 """R6: stopping a Codex turn as the real CLI needs it. SIGTERM to `codex exec` orphans its tool
 command; the host snapshots the CLI's process tree, interrupts it with SIGINT, then SIGKILLs
-what is left of the tree. A tree a dead host left behind is killed from its record (the
-orphans carry no marker). Also R3: the host directory is outside the cluster home. Portable:
-`ps` only, no `/proc`, no `/home`"""
+what is left of the tree (from its memory). A dead host's tree is left running and logged:
+no record on disk names a process to kill (D71). Also R3: the host directory is outside the
+cluster home. Portable: `ps` only, no `/proc`, no `/home`"""
 
 import contextlib
 import os
@@ -33,7 +33,7 @@ def _sleeper(fake_codex):
 def _running(conn, fake_codex, mark):
     row = sessions.spawn(conn, "o-1", "lead", prompt="sleep")
     try:
-        wait_for(lambda: _marked(mark) and (state(row).get("child") or {}).get("tree"))
+        wait_for(lambda: _marked(mark) and (state(row).get("child") or {}).get("pid"))
     except AssertionError:
         raise AssertionError(f"{_marked(mark)} {state(row)} "
                              f"{(hdir(row) / 'host.log').read_text()[-1500:]}") from None
@@ -55,34 +55,40 @@ def test_a_stop_interrupts_the_cli_and_leaves_no_tool_command(conn, made,  # noq
                                                               fake_codex):
     mark = _sleeper(fake_codex)
     row = _running(conn, fake_codex, mark)
-    tree = state(row)["child"]["tree"]
-    assert any(pid in _marked(mark) for pid, _ in tree)
+    marked = _marked(mark)
+    assert "tree" not in state(row)["child"]  # D71: the snapshot stays in the host's memory
     sessions.stop(conn, row["session_id"])
     wait_for(lambda: not _marked(mark), timeout=15)
-    wait_for(lambda: all(host.proc_start(p) is None for p, _ in tree), timeout=15)
+    wait_for(lambda: all(host.proc_start(p) is None for p in marked), timeout=15)
     log = (hdir(row) / "host.log").read_text()
     assert "stopped mid-turn" in log
     # R13: a SIGINT stop ends with no terminal event: a stop, never a failure
     assert "turn failed" not in log and not state(row).get("failure")
 
 
-def test_a_tree_a_dead_host_left_is_killed_from_its_record(conn, made,  # noqa: F811
-                                                           fake_codex):
+def test_a_tree_a_dead_host_left_is_left_running_and_logged(conn, made,  # noqa: F811
+                                                             fake_codex):
     """The host is SIGKILLed, then the CLI is SIGTERMed: its tool command runs on as an
-    orphan with no marker; the next resume kills it from the recorded tree"""
+    orphan with no marker. The next resume does not kill it (no record names it, D71) and
+    the host's log says so"""
     mark = _sleeper(fake_codex)
     row = _running(conn, fake_codex, mark)
     st = state(row)
-    tree = st["child"]["tree"]
     os.kill(st["pid"], signal.SIGKILL)
     os.kill(st["child"]["pid"], signal.SIGTERM)
     wait_for(lambda: not host.running(hdir(row)) and host.proc_start(st["child"]["pid"]) is None)
-    assert _marked(mark)  # the orphan runs on
-    fake_codex.queue(text="back")
-    sessions.resume(conn, row["session_id"], "again")
-    wait_for(lambda: not _marked(mark), timeout=15)
-    wait_for(lambda: all(host.proc_start(p) is None for p, _ in tree), timeout=15)
-    idle_after(conn, row, 2)
+    orphans = _marked(mark)
+    assert orphans  # the orphan runs on
+    try:
+        fake_codex.queue(text="back")
+        sessions.resume(conn, row["session_id"], "again")
+        idle_after(conn, row, 2)
+        assert _marked(mark) == orphans
+        assert "is left running" in (hdir(row) / "host.log").read_text()
+    finally:
+        for pid in orphans:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_a_recorded_tree_entry_that_is_another_process_now_is_spared(tmp_path):

@@ -84,7 +84,7 @@ the supervisor, survives the supervisor like the Claude daemon does).
 - State: `<cluster home>.hosts/clusters/<cid>/<session_id>/` (a sibling of the cluster home,
   outside every sandbox writable root, D61) holds `state.json` (pid and its start time, status
   `busy|idle`, vendor session id, name, cwd, started_at, the running turn's `child` pid, start
-  time, group and descendant snapshot `tree`; replaced atomically), `usage-totals.json` (the
+  time and group; replaced atomically), `usage-totals.json` (the
   thread's last cumulative usage, D63), `inbox/` (one file per message,
   taken in name order; one that cannot be read as text goes to `inbox/bad/`, an empty one is
   skipped), `transcript.jsonl` (canonical format, written by the host), `stream.jsonl` (the
@@ -103,7 +103,7 @@ the supervisor, survives the supervisor like the Claude daemon does).
   again) spawns a host that resumes the vendor session id from the store. `stop`: SIGTERM the
   host's process group, SIGKILL after a grace period; then the turn a dead host left running.
   The host stops its turn itself (D62): the CLI runs in its own session; the host snapshots
-  the CLI's descendants (every second while the turn runs, kept in memory and in `child.tree`),
+  the CLI's descendants (every second while the turn runs, in its memory only, D71),
   sends the adapter's stop signal (Codex: SIGINT, so it kills its tool command and records the
   turn; SIGTERM would orphan it), waits `CHILD_GRACE_S`, then SIGKILLs, pid by pid, what is left
   of the tree, then the CLI's own group. A SIGINT stop has no terminal event: it is recorded as
@@ -119,13 +119,13 @@ the supervisor, survives the supervisor like the Claude daemon does).
   turn a dead host left running is killed (SIGKILL) only after the same checks plus: it runs
   the CLI, its command line carries the session's own markers (the host directory, in the
   `-c shell_environment_policy.set.CLUSTER_HOST_DIR=...` override, and its `-C <cwd>`), and
-  its parent is init or this directory's verified host (D49). A process of the recorded tree is
-  killed only by its pid, and only when it is the same process (pid and start time), started no
-  earlier than the turn, is not the caller, its group or an ancestor, and is either a live
-  descendant of the verified CLI or, the CLI dead, a true orphan (parent init, or a recorded
-  orphan); a CLI that runs on unverified leaves the record untouched; a recorded group id is
-  never signalled (D69). A host stopping its own turn uses its in-memory snapshot, never the
-  copy on disk. `remove` keeps
+  its parent is init or this directory's verified host (D49). Then only the processes that
+  are its descendants at that moment, by parent chain (a snapshot taken then, never a record),
+  each by its pid, and only when it is the same process, started no earlier than the turn and
+  is not the caller, its group or an ancestor; then the CLI's own live group. A CLI that is
+  gone, or runs on unverified, means nothing is killed: its tool commands are left running and
+  the log says so (D71). A recorded group id is never signalled. A host stopping its own turn
+  uses its in-memory snapshot. `remove` keeps
   `transcript.jsonl` and leaves a `REMOVED` marker (D37).
 - Timeouts: a turn with no output on stdout or stderr for `turn_idle_timeout_min` minutes (the
   bundle's `vendors.<name>.turn_idle_timeout_min`, else `CLUSTER_TURN_IDLE_TIMEOUT_MIN`, else 30)
@@ -334,10 +334,10 @@ named under "Never").
   anyway; the aim is only that the cluster is never the tool for it (D49). Where an init
   subreaper (not pid 1) adopts orphans (some Linux sessions), such a turn is not killed: it
   runs on until its own end.
-- The recorded descendant snapshot is outside the Codex sandbox, but an unsandboxed session
-  (`agy`) that defeats the guard could rewrite it. The kill checks (D69) keep it to the user's
-  orphans that started after the turn began: such a session could still name another orphan
-  of the same user started since then. It could signal that process itself anyway.
+- A host that dies (SIGKILL, a crash) while its CLI also dies leaves the turn's tool commands
+  running: nothing on disk may name a process to kill (D71), so they run until they end by
+  themselves; the next host's log says the recorded turn is gone. A host that is stopped
+  normally kills its turn's whole tree from its own memory.
 
 ## 5. Verification state
 

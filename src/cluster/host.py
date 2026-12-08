@@ -84,9 +84,9 @@ TURN_IDLE_ENV = "CLUSTER_TURN_IDLE_TIMEOUT_MIN"
 TURN_IDLE_DEFAULT_MIN = 30.0
 #: How often the turn's watchdog looks (idle output, a stop past its grace)
 WATCH_S = 0.2
-#: How often the turn's process tree is snapshotted (kept in memory and in `state.json`'s
-#: `child.tree`): the CLI's descendants by parent pid, with start times, so they can be
-#: killed even once the CLI is gone and they are orphans that carry no marker
+#: How often the running host snapshots its turn's process tree (in memory only, D71): the
+#: CLI's descendants by parent pid, with start times, so the host can kill them even once
+#: the CLI is gone and they are orphans that carry no marker
 TREE_EVERY_S = 1.0
 #: Snapshots of the tree are repeated until two agree, at most this many
 TREE_TRIES = 5
@@ -340,16 +340,6 @@ def kill_tree(tree: dict[int, str], *, cli_pid: int | None, cli_alive: bool,
     return killed
 
 
-def _tree_of(child: Any) -> dict[int, str]:
-    """A recorded `child.tree` (`[[pid, start], ...]`), read as a snapshot"""
-    out: dict[int, str] = {}
-    for item in (child.get("tree") or []) if isinstance(child, dict) else []:
-        if isinstance(item, list) and len(item) == 2 and _int(item[0]) is not None \
-                and isinstance(item[1], str):
-            out[item[0]] = item[1]
-    return out
-
-
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 1 \
         else None
@@ -395,41 +385,35 @@ def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
     """Kill the turn a dead host left running, as recorded in `state.json` (in the hosts
     tree, outside the session's sandbox; still nothing in it is taken on trust).
 
-    The recorded process tree (`child.tree`, the CLI's descendants with start times) is
-    killed process by process under `kill_tree`'s checks (F30): once the CLI is dead its
-    orphans carry no marker, and only that record names them; a CLI that runs on unverified
-    leaves the record untouched. The CLI itself is
-    signalled only when every check passes, else nothing (logged): a pid > 1 that started
-    when recorded; runs the vendor's `cli` (first two words); its whole command line carries
-    every one of `markers`, the caller's own knowledge of this session
-    (`Hosted.child_markers`: its host directory, its tree), so another session's CLI or the
-    user's own is never named; its parent is init (an orphan) or this directory's verified
-    live host. Then its live descendants first, and its whole live group only when it leads
-    it and that group is neither ours nor one in `spared` (the supervisor's), else the pid
-    alone; a recorded group id is never signalled. True when anything was killed. Only
-    called with no
-    host running for the directory"""
+    Only a recorded CLI that passes every check is signalled, else nothing at all (logged):
+    a pid > 1 that started when recorded; runs the vendor's `cli` (first two words); its
+    whole command line carries every one of `markers`, the caller's own knowledge of this
+    session (`Hosted.child_markers`: its host directory, its tree), so another session's
+    CLI or the user's own is never named; its parent is init (an orphan) or this
+    directory's verified live host. Then the processes that are its descendants now, by
+    parent pid (a snapshot taken here, never a record: D71), under `kill_tree`'s checks;
+    then its whole live group when it leads it and that group is neither ours nor one in
+    `spared` (the supervisor's), else the pid alone; a recorded group id is never signalled.
+    A CLI that is gone leaves its tool commands running: they are orphans no record may
+    name (D71 reverses that part of D69), and are logged. True when anything was killed.
+    Only called with no host running for the directory"""
     say = note or (lambda _text: None)
     if not holding_lock and running(directory):
         return False
     child = read_json(directory / "state.json").get("child")
     if not isinstance(child, dict):
         return False
-    tree = _tree_of(child)
     pid, start = _int(child.get("pid")), child.get("start")
-    cli_ok = _cli_verified(directory, cli, markers, pid, start, say)
-    if cli_ok:
-        assert pid is not None
-        tree = {**tree, **tree_snapshot(pid)}
-    elif pid is None or same_process(pid, start):
-        # a record naming no CLI, or a CLI that runs on unverified: its tree is not touched
+    if not _cli_verified(directory, cli, markers, pid, start, say):
+        if pid is not None and not same_process(pid, start):
+            say(f"the recorded turn {pid} is gone: what it left running, if anything, is "
+                "left running (no record names a process to kill)")
         return False
-    killed = kill_tree(tree, cli_pid=pid, cli_alive=cli_ok, turn_start=start, spared=spared)
+    assert pid is not None
+    killed = kill_tree(tree_snapshot(pid), cli_pid=pid, cli_alive=True, turn_start=start,
+                       spared=spared)
     if killed:
         say(f"killed what the recorded turn left running: {killed}")
-    if not cli_ok:
-        return bool(killed)
-    assert pid is not None
     try:
         group = os.getpgid(pid)
     except OSError:
@@ -666,15 +650,11 @@ class Host:
             self.stop_at = time.monotonic()
 
     def _record_tree(self, child: subprocess.Popen[bytes]) -> None:
-        """Snapshot the turn's descendants; kept in memory and written to `child.tree`"""
+        """Snapshot the turn's descendants, in memory only: a record on disk could be forged,
+        and only this host, from its own memory, kills by a snapshot (D71)"""
         found = tree_snapshot(child.pid)
         live = {p: t for p, t in self.tree.items() if p in found}
-        merged = {**live, **found}
-        if merged != self.tree:
-            self.tree = merged
-            record = dict(self.st.get("child") or {})
-            record["tree"] = [[p, t] for p, t in sorted(merged.items())]
-            self.update(child=record)
+        self.tree = {**live, **found}
 
     def _interrupt(self, child: subprocess.Popen[bytes]) -> None:
         """Snapshot the tree, then the adapter's stop signal to the CLI (Codex: SIGINT, so it
