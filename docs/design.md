@@ -402,9 +402,11 @@ tick, and nothing is silent:
   bytes left reported);
 - an unopenable file is `missing`;
 - the bytes of a file known at its last sight and never read are recorded lost whenever they
-  can no longer be read where they were: the file is gone, truncated below the cursor, or
-  replaced (another inode, other bytes before the cursor). Recorded loss (`lost_files`,
-  `lost_bytes`) only grows: a file that comes back is read again, its calls already counted
+  can no longer be read where they were: the file is gone, shorter than at its last sight
+  (what it shed down to the cursor), or replaced (another inode, other bytes before the
+  cursor, or back after it was seen gone). Every byte ever seen is counted, still to read or
+  recorded lost. Recorded loss (`lost_files`,
+  `lost_bytes`) only grows: a file that comes back is read again whole, its calls already counted
   skipped by id, and the loss stays recorded. A file gone after it was read to its end lost
   nothing;
 - any other error is kept on the order's state (`error`, cleared by the next read that goes

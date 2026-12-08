@@ -4,6 +4,7 @@ reconciliation (`ordercost`). Hand-written fixtures only (`costfix`)"""
 
 import json
 import os
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -516,6 +517,67 @@ def test_a_file_gone_after_it_was_read_to_its_end_lost_nothing(conn, tmp_path, c
     view = _sub(conn, "s-w")
     assert view is not None and view["lost_files"] == 0 and _calls(view) == 2
     assert not {"subagents_lost", "subagents_unreadable"} & set(_report(cli)["cost"]["known_gaps"])
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_no_call_vanishes_unrecorded_whatever_happens_to_a_file(conn, tmp_path, seed):
+    """The reader's invariant as a property: over any sequence of grow / shrink / delete /
+    replace / return steps on one file, read at arbitrary points with a small budget, the
+    calls counted plus the calls in recorded-lost bytes cover every call ever written, and
+    recorded loss never decreases"""
+    rng = random.Random(seed)
+    width = len(f.call("c00000", 3))  # every call line the same size
+    f.order(conn, "o-1", state="running")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1))
+    path = f.subagent(t, "x", "")
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    sessions.record_usage(conn, "s-w")
+    counter = subagents.Counter()
+    ids: list[str] = []  # what the file held when it was last deleted
+    held: list[str] | None = ids  # what it holds now (None: gone)
+    written: set[str] = set()
+    fresh = iter(f"c{n:05d}" for n in range(100_000))
+
+    def put(new: list[str]) -> None:
+        nonlocal held
+        held = new
+        written.update(new)
+        path.write_text("".join(f.call(i, 3) for i in new))
+
+    lost = 0
+    for _ in range(14):
+        step = rng.choice(["grow", "grow", "shrink", "delete", "replace", "return"])
+        if step == "grow" and held is not None:
+            add = [next(fresh) for _ in range(rng.randint(1, 8))]
+            with path.open("a") as fh:
+                fh.write("".join(f.call(i, 3) for i in add))
+            held = held + add
+            written.update(add)
+        elif step == "shrink" and held:
+            keep = rng.randint(0, len(held) - 1)
+            with path.open("r+b") as fh:
+                fh.truncate(keep * width)
+            held = held[:keep]
+        elif step == "delete" and held is not None:
+            path.unlink()
+            ids, held = held, None
+        elif step == "replace":
+            if held is not None:
+                path.unlink()
+            put([next(fresh) for _ in range(rng.randint(0, 12))])
+        elif step == "return" and held is None:  # back under its name, some of it or more
+            put(ids[:rng.randint(0, len(ids))] + [next(fresh) for _ in range(rng.randint(0, 3))])
+        _turn(conn, "s-w")
+        for _ in range(rng.randint(1, 3)):  # each step seen (a call never seen is unknowable)
+            counter.tick(conn, time.time(), tick_bytes=1500)
+            now = int(_sub(conn, "s-w")["lost_bytes"])  # type: ignore[index]
+            assert now >= lost, (seed, step)
+            lost = now
+    _turn(conn, "s-w")
+    _drain(conn, counter)
+    view = _sub(conn, "s-w")
+    assert view is not None and int(view["lost_bytes"]) >= lost
+    assert _calls(view) + view["lost_bytes"] / width >= len(written), (seed, view)
 
 
 def test_a_failed_order_is_pruned_and_never_looked_at_again(conn, tmp_path):

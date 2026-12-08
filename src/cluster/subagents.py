@@ -35,7 +35,8 @@ per tick:
   `file_cap` bytes is read no further (`capped`, its bytes left reported), a file that cannot
   be opened is `missing`; the bytes of a file known at its last sight and never read are
   recorded `lost` whenever they can no longer be read where they were (the file is gone,
-  truncated below the cursor, or replaced: another inode or other bytes before the cursor),
+  shorter than at its last sight, or replaced: another inode, other bytes before the cursor,
+  or back after it was seen gone),
   a per-file count and byte total that only grows (`_lose`); one gone after it was read to its
   end lost nothing;
   any other error is kept (`error`); each is a gap of the order's cost, and a session with
@@ -184,17 +185,20 @@ def _left(cur: dict[str, Any]) -> bool:
             and int(cur.get("size") or 0) > _end(cur))
 
 
-def _lose(cur: dict[str, Any]) -> None:
+def _lose(cur: dict[str, Any], size: int | None = None) -> None:
     """Record as lost the bytes of a file known at its last sight and never read, when the
-    reader can no longer read them where they were: the file is gone, shorter than the
-    cursor, or another file (another inode, other bytes before the cursor). The one rule of
-    every reset path. Recorded loss only grows: a file that comes back is read again (its
-    calls already counted skipped by id), and what was recorded stays recorded"""
-    outstanding = max(0, int(cur.get("size") or 0) - int(cur.get("offset") or 0))
+    reader can no longer read them where they were: the file is gone, shorter than at its
+    last sight (`size`: what is left; the bytes past it are gone), or another file (another
+    inode, other bytes before the cursor). The one rule of every reset path. Recorded loss
+    only grows: a file that comes back is read again (its calls already counted skipped by
+    id), and what was recorded stays recorded"""
+    offset = int(cur.get("offset") or 0)
+    keep = offset if size is None else max(size, offset)
+    outstanding = max(0, int(cur.get("size") or 0) - keep)
     if outstanding:
         cur["lost_bytes"] = int(cur.get("lost_bytes") or 0) + outstanding
         cur["lost"] = int(cur.get("lost") or 0) + 1
-    cur["size"] = int(cur.get("offset") or 0)  # recorded once: nothing known left outstanding
+    cur["size"] = keep  # recorded once: what is past `keep` is no longer outstanding
 
 
 def counting(state: dict[str, Any]) -> bool:
@@ -248,10 +252,19 @@ def _chunk(path: Path, cur: dict[str, Any], budget: _Budget, cap: int
             size = st.st_size
             offset = int(cur.get("offset") or 0)
             used = 0
+            # Invariant: every byte of the file ever seen is counted (before the cursor), still
+            # outstanding (cursor to its last recorded size) or recorded lost, and recorded loss
+            # never decreases. So a file shorter than at its last sight lost the bytes it shed
+            # down to the cursor, here; anything it shed below the cursor is a reset (below)
+            if size < int(cur.get("size") or 0):
+                _lose(cur, size)
             if offset:
                 used += min(tail, offset)
                 used += min(HEAD, offset)
-                replaced = (cur.get("ino") not in (None, st.st_ino) or size < offset
+                # a file back after it was seen gone is read again whole (its inode and its
+                # sampled bytes may well match: counted calls are skipped by id)
+                replaced = (cur.get("missing") or cur.get("ino") not in (None, st.st_ino)
+                            or size < offset
                             or leadcost.tail_digest(f, offset) != cur.get("tail")
                             or ("head" in cur and _head(f, offset) != cur.get("head")))
                 if replaced:
