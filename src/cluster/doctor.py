@@ -2,10 +2,11 @@
 
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
-age_s, loop, down, detail}, order_waits, problems}`. The store's content is never written: it
-is opened read-only (`mode=ro`), never created or migrated (a missing store is reported).
-Reading a WAL store as any SQLite reader does may create its `-wal` / `-shm` companion files
-when absent; the database itself is unchanged. The thin client's `client/state.json` is only read.
+age_s, loop, down, detail}, order_waits, stalls, problems}`. The store's content is never
+written: it is opened read-only (`mode=ro`), never created or migrated (a missing store is
+reported). Reading a WAL store as any SQLite reader does may create its `-wal` / `-shm`
+companion files when absent; the database itself is unchanged. The thin client's
+`client/state.json` is only read.
 
 A doctor never crashes on what it inspects: a corrupt or locked store, a non-numeric
 `meta.as_of`, a missing home or unreadable client state become `problems` lines (the value
@@ -23,9 +24,15 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 - `order_waits`: orders held at `finishing` by another order for the client's `wait_minutes`
   (default 15) or longer, as `cluster inbox`'s `waiting` (`{order_id, project, title, since,
   waited_s, minutes, on, edges, detail}`); null without a readable store.
+- `stalls`: live orders (`running`, `finishing`), not paused nor held in place, with no
+  progress for the client's `stall_minutes` (default 30) of unpaused time, as `cluster
+  inbox`'s `stalls` (`{order_id, project, title, state, since, minutes, waiting_on, detail}`;
+  `waiting_on` names each review assigned to an idle or gone reviewer and since when, idle
+  sessions, unanswered questions, CI pending, another order); null without a readable store.
 - `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
   newer schema, missing indexes, no or unreadable tick, an order waiting on another order
-  past `wait_minutes`: which order, its PR, and that the PR's merge clears it); empty when
+  past `wait_minutes`: which order, its PR, and that the PR's merge clears it; a stall and
+  what it waits on); empty when
   nothing does. The exit
   code stays 0: it is a report, not a check.
 """
@@ -36,7 +43,7 @@ import sqlite3
 from importlib import metadata
 from typing import Any
 
-from . import CONTRACT, __version__, boundary, db, graph, home, schema, whyheld
+from . import CONTRACT, __version__, boundary, db, graph, home, schema, stalls, whyheld
 
 DIST = "agentic-cluster"
 _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
@@ -102,8 +109,10 @@ def doctor(now: float | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
     out["order_waits"] = None
+    out["stalls"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _waits(out, path, loop, ts)
+        problems += _stalls(out, path, loop, ts)
     out["problems"] = problems
     return out
 
@@ -165,6 +174,25 @@ def _waits(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> l
                                              "waited_s", "minutes", "on", "edges", "detail")}
                           for w in waits]
     return [w["detail"] for w in waits]
+
+
+def _stalls(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> list[str]:
+    """`stalls`: live orders, not paused, with no progress for `stall_minutes` of unpaused
+    time, each with what it waits on (`stalls.stalls`, read-only), one problem line each;
+    never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"stalls unreadable: {type(exc).__name__}: {exc}"]
+    conn.row_factory = sqlite3.Row
+    try:
+        found = stalls.stalls(conn, stalls.threshold_s(loop), now=ts)
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        return [f"stalls unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    out["stalls"] = found
+    return [f"stalled: {s['detail']}" for s in found]
 
 
 def _when(age: float | None) -> str:

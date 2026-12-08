@@ -26,6 +26,9 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   followed by another review of the next review's started_at - the failed verdict_at (0 when
   none failed; null with no review).
 - **CI-red repairs**: `task_state` moves to `repair` with reason `ci_red` for that PR.
+- **Re-drives** (`redrives`): `review_redrive` events for that PR, each a reviewer that would
+  not act woken or replaced by code (`redrive`); never a review round, which only a verdict
+  makes. The order's `totals` sum them over its PRs.
 - **Rounds**: round 1 (`build`) starts when the order is released (`cluster_state` `held` to
   `starting`); each later round (`feedback`) at a `cluster_state` with reason
   `feedback_review`: client review feedback accepted on the PR to the default branch (the same
@@ -107,7 +110,7 @@ def _rate(passed: int, reviewed: int) -> float | None:
 
 def _events(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
     types = ("cluster_state", "task_state", "integrated", "merged", "pr_state",
-             "ready_for_main", "session", "reviewed")
+             "ready_for_main", "session", "reviewed", "review_redrive")
     return [{"id": r["id"], "ts": r["ts"], "type": r["type"], **json.loads(r["payload"])}
             for r in conn.execute(
                 f"SELECT id, ts, type, payload FROM events WHERE order_id = ? AND type IN"
@@ -222,8 +225,10 @@ def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
     number = p["number"]
     ci_red = sum(1 for e in evs if e["type"] == "task_state" and e.get("to") == "repair"
                  and e.get("reason") == "ci_red" and e.get("pr") == number)
+    redrives = sum(1 for e in evs if e["type"] == "review_redrive" and e.get("pr") == number)
     first = reviews[0] if reviews else None
     return {"review_rounds": len(reviews), "reviews": reviews, "ci_red_repairs": ci_red,
+            "redrives": redrives,
             "opened_at": p["created_at"],
             # kept for compatibility: the first verdict, as it always was
             "first_review_at": None if first is None else first["verdict_at"],
@@ -341,6 +346,7 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
               "first_pass_rate": _rate(passed_all, len(reviewed_all)),
               **_sum_durations(prs[n] for n in internal),
               "ci_red_repairs": sum(prs[n]["ci_red_repairs"] for n in internal),
+              "redrives": sum(prs[n]["redrives"] for n in internal),
               "sessions": sessions_by_role, "usage": usage_by_role,
               "usage_total": total(usage_by_role.values()),
               "sessions_without_usage": without}

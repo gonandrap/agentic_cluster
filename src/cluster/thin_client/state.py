@@ -24,8 +24,9 @@ writes and a crash leaves the old or the new file, never half of one.
                held at `finishing` by another order for `wait_minutes` or longer at the last
                tick (from `status`'s `waiting`)
     last_tick  when the loop last ticked (Unix time); `cluster inbox` reads it too
-    config     {cap, max_ready, tick_seconds, wait_minutes, loaded_at}: the settings the running
-               loop loaded (at its start), published each tick; `cluster status` follows these
+    config     {cap, max_ready, tick_seconds, wait_minutes, stall_minutes, loaded_at}: the
+               settings the running loop loaded (at its start), published each tick;
+               `cluster status` follows these
 """
 
 import contextlib

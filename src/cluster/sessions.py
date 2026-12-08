@@ -65,7 +65,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import db, events, harness, ids, layout, machines, prepush, roster, transcript, trust
+from . import (
+    db,
+    events,
+    harness,
+    ids,
+    layout,
+    machines,
+    orderwait,
+    prepush,
+    roster,
+    transcript,
+    trust,
+)
 from .errors import Busy, StateChanged, VerbError
 from .orders import order_row
 
@@ -856,6 +868,42 @@ def turn_usage_limit(path: str | None) -> str | None:
     return None
 
 
+#: What `turn_error` names the error a turn ended on
+TURN_USAGE_LIMIT, TURN_API_ERROR = "usage_limit", "api_error"
+
+
+def turn_error(path: str | None) -> tuple[str, str] | None:
+    """The error the transcript's last assistant entry is, when the turn ended on one:
+    (`usage_limit`, the text `turn_usage_limit` gives) or (`api_error`, the entry's text, such
+    as "API Error: 529"). None when the last assistant entry is a model reply, or the file
+    cannot be read. A turn that ended so did nothing after the error: no verdict, no verb"""
+    hit = turn_usage_limit(path)
+    if hit is not None:
+        return TURN_USAGE_LIMIT, hit
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - LIMIT_TAIL_BYTES))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "assistant":
+            continue
+        if not entry.get("isApiErrorMessage") and not entry.get("apiError"):
+            return None
+        content = (entry.get("message") or {}).get("content") or []
+        text = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+        return TURN_API_ERROR, (text.strip() or str(entry.get("apiError") or "API error"))[:300]
+    return None
+
+
 def reconcile_one(conn: sqlite3.Connection, session_id: str, rows: Sequence[roster.Row], *,
                   pidless_since: MutableMapping[str, float],
                   blocked_since: MutableMapping[str, float],
@@ -1020,7 +1068,11 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     waiting = row["role"] == "lead" and row["waiting_since"] is not None
     if reason is None and row["state"] == "working" and not waiting \
             and ts - activity >= stall_after:
-        reason, minutes = "stalled", int((ts - activity) // 60)
+        # paused time is no one's silence: only the order's unpaused time counts
+        quiet = (orderwait.unpaused(conn, row["order_id"], float(activity), ts)
+                 if row["order_id"] else ts - activity)
+        if quiet >= stall_after:
+            reason, minutes = "stalled", int(quiet // 60)
     flagged = row["stalled_at"] is not None and row["stalled_at"] >= activity
     if reason is None:
         if row["stalled_at"] is not None and not flagged:
