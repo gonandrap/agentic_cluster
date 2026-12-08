@@ -1,6 +1,6 @@
 """The guards for the other coding CLIs' files (docs/vendors.md 3.3): their homes are refused
-to reads by default, their logins through any link or glob, `$CODEX_HOME` by name, and the
-interpreter mention scan names what the shell rules name.
+to reads by default, their logins through any link or glob, `$CODEX_HOME` by name, `apply_patch`
+as a program, and the interpreter mention scan names what the shell rules name.
 
 On a real tree under `tmp_path` (globs and links are resolved on disk); no `/proc`, no `/home`.
 """
@@ -187,6 +187,33 @@ def test_a_dot_env_in_the_worktree_is_not_a_login(g):
                                   "open('x/mcp-oauth-tokens.json').read()"])
 def test_interpreter_reads_of_the_new_logins_are_refused(g, code):
     assert g.bash(f"python3 -c \"{code}\"") == "credentials"
+
+
+# -- F2: apply_patch is a tool, never a program
+
+
+@pytest.mark.parametrize("command", [
+    "apply_patch x", "applypatch x", "/usr/local/bin/apply_patch x", "xargs apply_patch < p",
+    "env apply_patch x", "cat p | apply_patch", "apply_patch < p", "apply_patch \"$(cat p)\"",
+    "sh -c 'apply_patch x'", "foo apply_patch x", "$(which apply_patch) x",
+    "`which applypatch` x", "exec apply_patch x", "timeout 5 apply_patch x",
+    "python3 -c \"import os; os.system('apply_patch x')\"",
+    "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a\n+x\n*** End Patch\nEOF\n",
+    "cd src && apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a\n+x\n*** End Patch\nEOF\n",
+])
+def test_apply_patch_through_a_shell_is_refused(g, command):
+    assert g.bash(command) == "apply_patch_shell"
+
+
+def test_a_more_precise_refusal_on_the_line_is_named_first(g):
+    assert g.bash("apply_patch x; git push origin HEAD:main") == "push_other_branch"
+    assert g.bash("apply_patch x '; git push origin HEAD:main'") == "push_other_branch"
+
+
+@pytest.mark.parametrize("command", ["which apply_patch", "grep -rn apply_patch src",
+                                     "echo apply_patch", "rg applypatch"])
+def test_naming_apply_patch_is_allowed(g, command):
+    assert g.bash(command) is None
 
 
 # -- F8: the interpreter mention scan names what the shell rules name

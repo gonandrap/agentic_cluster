@@ -85,6 +85,10 @@ Refused, for every tool call of every cluster session (subagents included):
   root (transcripts, any cluster's host directories, a login, a CLI home), from its literal
   prefix or that prefix's real path, or when one of its first matches on disk is guarded or
   links to a login, a CLI home or the transcripts.
+- `apply_patch` / `applypatch` run as a program in any position (`xargs apply_patch`, `sh -c
+  'apply_patch ...'`, `$(which apply_patch)`, interpreter code), for every vendor: the Codex
+  adapter turns the plain tool call into Write/Edit before the guard. Reported last, so a
+  more precise refusal on the line is named first.
 - `jarvis` and `claude` (anything but `--version`/`--help`; also a binary under
   `claude/versions/`, `@anthropic-ai/claude-code`), `codex` and `agy` likewise (also
   `@openai/codex`), `python -m jarvis|cluster`. Interpreter code naming `claude`, `codex` or
@@ -217,6 +221,8 @@ RULES: dict[str, str] = {
     "vendor_home": "a coding CLI's home (~/.codex, ~/.gemini, $CODEX_HOME): never read or "
                    "written",
     "vendor_child": "an unharnessed codex or agy session",
+    "apply_patch_shell": "apply_patch through a shell: call the apply_patch tool plainly, as "
+                         "`apply_patch` with the patch as its only argument",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -430,6 +436,9 @@ _LOGIN_NAME = re.compile(r"cred|token|oauth|auth|account|secret|session_key|api_
 VENDOR_CHILDREN = frozenset({"codex", "agy"})
 #: A login wherever it lies (Claude's MCP OAuth tokens)
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
+#: Codex's patch tool: a tool call, never a program a shell runs (the Codex adapter turns
+#: the plain call into Write/Edit before the guard)
+APPLY_PATCH = frozenset({"apply_patch", "applypatch"})
 
 
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
@@ -665,6 +674,7 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_child", re.compile(r"(?<![\w./-])claude(?![\w.-])|claude-code|claude/versions")),
     ("vendor_child", re.compile(r"(?<![\w./-])(?<!import )(codex|agy)(?![\w.-])"
                                 r"|@openai/codex")),
+    ("apply_patch_shell", re.compile(r"(?<![\w.])apply_?patch(?![\w.])")),
 )
 #: A shell word expanding the session's CODEX_HOME (`$CODEX_HOME`, `${CODEX_HOME:-x}`,
 #: `$(printenv CODEX_HOME)`)
@@ -680,7 +690,7 @@ _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|filter-branch)\b", re.I)
+                           r"jarvis|claude|apply_?patch|filter-branch)\b", re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
@@ -842,7 +852,7 @@ def _guarded_program(text: str) -> bool:
     if OPAQUE in text:
         return False
     b = posixpath.basename(text)
-    return (b in _GUARDED_PROGRAMS or b.startswith("git-")
+    return (b in _GUARDED_PROGRAMS or b in APPLY_PATCH or b.startswith("git-")
             or "claude/versions/" in text or "@anthropic-ai/claude-code" in text
             or "@openai/codex" in text)
 
@@ -963,6 +973,7 @@ class _Checker:
         self.cluster_calls: list[tuple[int, Command, bool]] = []  # depth, command, wrapped
         self.cdpath = ctx.cdpath or "CDPATH" in top_src
         self.line: list[Command] = []  # the commands of the line being checked
+        self.apply_patch = False  # the line runs `apply_patch` as a program
 
     # entry
 
@@ -1249,6 +1260,10 @@ class _Checker:
             return Refusal("push_plumbing"), cwd
         if prog == "gh":
             return self.gh(args), cwd
+        if prog in APPLY_PATCH:
+            # refused once the line holds no more precise refusal (`apply_patch x; git push`)
+            self.apply_patch = True
+            return self.later_words(args, cmd, cwd, depth), cwd
         if prog in _DATA:
             return None, cwd
         return self.later_words(args, cmd, cwd, depth), cwd
@@ -2048,6 +2063,8 @@ def check_command(command: str, ctx: Context, bash: bool = True) -> Decision:
     refusal = checker.shell(command, ctx.cwd, 0)
     if refusal:
         return Decision(refusal)
+    if checker.apply_patch:
+        return Decision(Refusal("apply_patch_shell"))
     if not checker.cluster_calls:
         return Decision()
     if not bash:
