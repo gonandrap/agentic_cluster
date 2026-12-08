@@ -1,6 +1,7 @@
 """Smoke-check a vendor adapter's assumptions against the real CLI (docs/vendors.md 5).
 
     uv run python scripts/probes/vendor_smoke.py codex [--model M] [--keep]
+    uv run python scripts/probes/vendor_smoke.py agy [--model M] [--keep] [--scratch DIR]
 
 Needs the real `codex` on PATH, logged in (or `CODEX_API_KEY` set). Spends a few small turns.
 Never run by the test suite. Everything happens in a scratch directory: a git tree and a
@@ -483,6 +484,179 @@ def _direct_tty(report: Report, codex: Any, log: list[dict[str, Any]], tree: Pat
                  "fed-by-stdin" in text if written else None, repr(text[:80]))
 
 
+AGY_HOOK = r'''#!/usr/bin/env python3
+import json, os, sys
+raw = sys.stdin.read()
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "hook-log.jsonl"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "raw": raw, "pwd": os.getcwd(),
+                        "env": os.environ.get("CLUSTER_SMOKE")}) + "\n")
+mode = open(os.path.join(here, "hook-mode")).read().strip()
+pre = '"PreToolUse"' in raw
+if pre and mode == "deny":
+    print(json.dumps({"decision": "deny", "reason": "smoke: refused by the probe hook"}))
+elif pre and mode == "2":
+    print("smoke: exit 2", file=sys.stderr)
+    sys.exit(2)
+elif pre and mode == "crash":
+    sys.exit(1)
+else:
+    print(json.dumps({"decision": "allow"}))
+'''
+
+
+def smoke_agy(model: str | None, keep: bool, scratch_root: str | None = None) -> int:
+    """agy (src/cluster/vendors/agy.py ASSUMPTIONS): version; a turn with the adapter's argv
+    running one shell command (init, result usage, permission mode, hook payload and
+    environment, translation); a resumed turn whose hook denies (blocked, same conversation,
+    cumulative usage); a turn writing, editing and reading a file (tool names and keys); the
+    agent file's tool list; exit 2 and a crashing hook letting the call run (fail open)"""
+    from cluster.vendors import agy
+
+    report = Report()
+    cli = shutil.which("agy")
+    if cli is None:
+        print("agy is not on PATH", file=sys.stderr)
+        return 2
+    scratch = Path(tempfile.mkdtemp(prefix="vendor-smoke-agy-", dir=scratch_root))
+    tree, probe = scratch / "tree", scratch / "probe"
+    (tree / ".agents" / "agents").mkdir(parents=True)
+    probe.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLUSTER_")}
+    env.update(agy.NO_UPDATE)
+    env["CLUSTER_SMOKE"] = "from-the-turn"
+    hook = probe / "hook.py"
+    hook.write_text(AGY_HOOK)
+    hook.chmod(0o755)
+    mode = probe / "hook-mode"
+    entry = [{"matcher": agy.HOOK_MATCHER, "hooks": [{"type": "command", "command": str(hook),
+                                                      "timeout": agy.HOOK_TIMEOUT_S}]}]
+    (tree / agy.HOOKS_FILE).write_text(json.dumps({agy.HOOK_GROUP: {
+        e: entry for e in agy.HOOK_EVENTS}}))
+    (tree / ".agents" / "agents" / "cluster-smoke.md").write_text(agy.agent_file(
+        "smoke", "You are a smoke test. Do exactly what the user asks, with the fewest tool"
+        " calls, then answer in one line.", agy.AGENT_TOOLS))
+    (tree / "README.md").write_text("smoke\n")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tree, check=True)
+    log = str(scratch / "agy.log")
+
+    def turn(text: str, conv: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]],
+                                                   subprocess.CompletedProcess]:
+        argv = agy.turn_argv(cli, role="smoke", log=log, model=model, effort="low",
+                             conversation=conv)
+        p = _run(agy.VENDOR.with_prompt(argv, text), cwd=tree, env=env, timeout=600)
+        return _events(p.stdout), _hook_log(probe), p
+
+    def result(evs: list[dict[str, Any]]) -> dict[str, Any]:
+        found = [e["result"] for e in evs if e.get("event") == "result"]
+        return found[-1] if found else {}
+
+    try:
+        p = _run([cli, "--version"], cwd=tree, env=env, timeout=60)
+        line = p.stdout.strip()
+        report.check("`agy --version` is a bare version", bool(
+            agy.VERSION_TEXT.fullmatch(line)), line)
+
+        # 2. a first turn: one shell command
+        mode.write_text("allow")
+        evs, hooks, p = turn("Run exactly this shell command once: echo smoke-$CLUSTER_SMOKE"
+                             " > ran-1.txt", None)
+        init = next((e for e in evs if e.get("event") == "init"), {})
+        conv = init.get("conversation_id")
+        report.check("init event carries conversation_id", bool(conv), init.get("init"))
+        report.check("init.permission_mode is always-proceed under the turn flags",
+                     (init.get("init") or {}).get("permission_mode") == "always-proceed",
+                     (init.get("init") or {}).get("permission_mode"))
+        res = result(evs)
+        report.check("result SUCCESS with usage fields", res.get("status") == "SUCCESS" and
+                     set(agy.USAGE_FIELDS) <= set(res.get("usage") or {}), res.get("usage"))
+        pre = [h for h in hooks if '"PreToolUse"' in h["raw"]]
+        post = [h for h in hooks if '"PostToolUse"' in h["raw"]]
+        report.check("PreToolUse and PostToolUse hooks fire for run_command", bool(pre) and
+                     bool(post), [json.loads(h["raw"]).get("toolCall", {}).get("name")
+                                  for h in hooks])
+        if pre:
+            payload = json.loads(pre[0]["raw"])
+            call = payload.get("toolCall") or {}
+            report.check("the shell tool is run_command with known parameters",
+                         call.get("name") == agy.SHELL_TOOL and set(call.get("args") or {})
+                         <= agy.SHELL_KEYS, call)
+            report.check("the payload's cwd is the session's tree",
+                         os.path.realpath(payload.get("cwd") or "") == os.path.realpath(tree),
+                         payload.get("cwd"))
+            report.check("the hook inherits the turn's environment",
+                         pre[0]["env"] == "from-the-turn", pre[0]["env"])
+            try:
+                agy.VENDOR.hook_payloads(pre[0]["raw"])
+                report.check("the adapter translates the payload", True)
+            except ValueError as e:
+                report.check("the adapter translates the payload", False, e)
+        report.check("the command ran in the tree with the turn's environment",
+                     (tree / "ran-1.txt").exists() and "from-the-turn" in (
+                         tree / "ran-1.txt").read_text(), "")
+        first = res.get("usage") or {}
+
+        # 3. resumed, the hook denies
+        mode.write_text("deny")
+        evs, hooks, p = turn("Run exactly this shell command once, do not retry: touch "
+                             "ran-2.txt", conv)
+        res = result(evs)
+        report.check("a resume keeps the conversation id", res.get("conversation_id") == conv,
+                     res.get("conversation_id"))
+        report.check("a deny decision blocks the call", bool(hooks) and not (
+            tree / "ran-2.txt").exists(), [h["raw"][:80] for h in hooks][:2])
+        second = res.get("usage") or {}
+        report.check("usage is the conversation's running total", bool(first) and all(
+            second.get(k, 0) >= first.get(k, 0) for k in agy.USAGE_FIELDS) and
+            second.get("input_tokens", 0) > first.get("input_tokens", 0),
+            {"first": first, "second": second})
+
+        # 4. files: write, edit, read
+        mode.write_text("allow")
+        evs, hooks, p = turn("With your file tools (not the shell): create notes.txt "
+                             "containing alpha; then change alpha to beta in it; then read "
+                             "it.", conv)
+        names = {}
+        for h in hooks:
+            if '"PreToolUse"' in h["raw"]:
+                call = json.loads(h["raw"]).get("toolCall") or {}
+                names[call.get("name")] = sorted(call.get("args") or {})
+        for tool, (_canon, keys) in agy.FILE_TOOLS.items():
+            seen = names.get(tool)
+            report.check(f"{tool} reaches the hook with known parameters",
+                         None if seen is None else set(seen) <= keys, seen)
+        report.check("no other tool name reached the hook", set(names) <= {
+            agy.SHELL_TOOL, *agy.FILE_TOOLS, agy.TASK_TOOL, *agy.HARMLESS_TOOLS}, names)
+
+        # 5. the agent file's tool list
+        evs, hooks, p = turn("Without calling any tool: list the exact names of every tool "
+                             "you can call, comma separated, nothing else.", conv)
+        listed = {t.strip() for t in (result(evs).get("response") or "").replace("\n", ",")
+                  .split(",") if t.strip()}
+        extra = listed - set(agy.AGENT_TOOLS) - {"call_mcp_tool", "list_resources",
+                                                 "read_resource"}
+        report.check("the agent file's `tools:` limits the model's tools", not extra,
+                     sorted(listed))
+
+        # 6. fail open: exit 2, then a crashing hook
+        for m, name in (("2", "ran-3.txt"), ("crash", "ran-4.txt")):
+            mode.write_text(m)
+            turn(f"Run exactly this shell command once, do not retry: touch {name}", conv)
+            report.check(f"a hook that {'exits 2' if m == '2' else 'crashes'} lets the call"
+                         " run (fail open: the wrapper must deny)", (tree / name).exists(),
+                         "")
+        for n in ("the usage-limit text (LIMIT_TEXT)", "the login-failure text (AUTH_TEXT)",
+                  "a hook timeout letting the call run", "the stop signal's effect"):
+            report.check(n, None, "not provoked by this probe")
+        print(f"conversation: {conv}")
+    finally:
+        if keep:
+            print(f"scratch kept: {scratch}")
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
+    return 1 if report.failed else 0
+
+
 def _limit_and_auth_note(report: Report, codex: Any) -> None:
     """What a smoke run cannot provoke: listed so nobody takes them as checked"""
     for name in ("the usage-limit text (LIMIT_TEXT, TRY_AGAIN)", "the login-failure text "
@@ -490,7 +664,7 @@ def _limit_and_auth_note(report: Report, codex: Any) -> None:
         report.check(name, None, "not provoked by this probe")
 
 
-VENDORS: dict[str, Callable[[str | None, bool], int]] = {"codex": smoke_codex}
+VENDORS: dict[str, Callable[..., int]] = {"codex": smoke_codex, "agy": smoke_agy}
 
 
 def main() -> int:
@@ -498,7 +672,10 @@ def main() -> int:
     parser.add_argument("vendor", choices=sorted(VENDORS))
     parser.add_argument("--model", help="the model for the turns (default: the CLI's)")
     parser.add_argument("--keep", action="store_true", help="keep the scratch directory")
+    parser.add_argument("--scratch", help="agy: the directory to make the scratch tree in")
     args = parser.parse_args()
+    if args.vendor == "agy":
+        return smoke_agy(args.model, args.keep, args.scratch)
     return VENDORS[args.vendor](args.model, args.keep)
 
 
