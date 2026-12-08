@@ -47,10 +47,27 @@ HELP = """per PR, times (UTC) and durations (null / '-' when the store lacks a t
   merged          when its merge was recorded (merged_at); a pass verdict is never later
   wait            opened -> first review start (wait_before_review_s)
   review time     sum over its reviews of verdict_at - started_at (review_time_s)
-  repair          sum over its failed reviews of verdict_at -> the next review's
-                  started_at (repair_time_s; 0 when no review failed)
-per round (the PRs opened in it) and per order: the same three summed over the reviewed PRs,
-and the first-pass rate (reviewed PRs whose first verdict was pass)."""
+  repair          the REVIEW repair: sum over its failed reviews of verdict_at -> the
+                  next review's started_at (repair_time_s; 0 when no review failed)
+  review net,     review time and review repair with the time the order was paused taken
+  repair net      out (review_time_net_s, repair_time_net_s; the paused part:
+                  review_time_paused_s, repair_time_paused_s). wait, review time and
+                  repair stay gross (paused time included), as they always were
+per round (the PRs opened in it) and per order: the same summed over the reviewed PRs, and
+the first-pass rate (reviewed PRs whose first verdict was pass).
+phases (cost.phases): the order's life, push -> end (now while it runs), each second in one
+phase, every figure net of paused time with the paused part apart:
+  held            push -> release
+  work            running, none of the below
+  review          a review under way on any of its PRs (reviewer spawn -> verdict)
+  review repair   a failed review -> that PR's next review starting
+  CI repair       the PR to the default branch turned red (finishing -> running, ci_red)
+                  -> the order back at finishing (the repaired head in CI again) or its end
+  finishing       the PR to the default branch: sync, create, CI on its head
+  waiting on orders   held at finishing by other orders
+  waiting for merge   ready_for_main, the human merge
+  net phases + paused + unplaced = wall (reconciliation); a phase the store cannot place
+  (events from before they existed) is null with a reason, its time unplaced, never 0."""
 
 
 def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
@@ -59,12 +76,12 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
         if o is None:
             raise VerbError("unknown_order", order_id=order_id)
         table = prices.load()
-        tel = telemetry.order_telemetry(conn, o, table)
+        now = db.now()
+        tel = telemetry.order_telemetry(conn, o, table, now)
         srows = conn.execute("SELECT session_id, role, task_id, state, usage FROM sessions"
                              " WHERE order_id = ? ORDER BY created_at", (order_id,)).fetchall()
         rows = conn.execute("SELECT number, task_id, base, state, ci_state, review_state FROM"
                             " prs WHERE order_id = ? ORDER BY number", (order_id,)).fetchall()
-        now = db.now()
         waiting = graph.order_wait(conn, o, now)
         ended = orderwait.history(conn, order_id)
         seen = orderwait.current(conn, order_id)
@@ -191,15 +208,17 @@ def _usage_cells(u: dict[str, Any] | None) -> list[str]:
 
 
 #: The review durations' columns (`telemetry.DURATIONS`) and what they mean
-DUR_HEAD = ["wait", "review time", "repair"]
+DUR_HEAD = ["wait", "review time", "repair", "review net", "repair net"]
 DUR_NOTE = ("  wait: opened -> first review started; review time: sum over its reviews of"
             " verdict - review start; repair: sum over its failed reviews of verdict -> next"
-            " review start")
+            " review start (review repair); review net, repair net: the same with paused time"
+            " taken out")
 
 
 def _dur_cells(x: dict[str, Any]) -> list[str]:
     return [_dur(x["wait_before_review_s"]), _dur(x["review_time_s"]),
-            _dur(x["repair_time_s"])]
+            _dur(x["repair_time_s"]), _dur(x.get("review_time_net_s")),
+            _dur(x.get("repair_time_net_s"))]
 
 
 def _rate(r: float | None, passed: int, reviewed: int) -> str:
@@ -268,11 +287,16 @@ def render(r: dict[str, Any]) -> str:
     out += _table(["round", "role", *USAGE_HEAD], usage_rows)
     out += ["", f"Totals: {t['rounds']} rounds, {t['prs']} PRs, {t['review_rounds']} reviews,"
             f" first pass {_rate(t['first_pass_rate'], t['first_pass_prs'], t['reviewed_prs'])},"
-            f" {t['ci_red_repairs']} CI-red repairs"
+            f" {t['ci_red_repairs']} CI-red repairs of task PRs (the PR to the default"
+            " branch's: Phases, CI repair)"
             + (f", {t['redrives']} review re-drives" if t.get("redrives") else ""),
             f"  wait {_dur(t['wait_before_review_s'])}, review time"
             f" {_dur(t['review_time_s'])}, repair {_dur(t['repair_time_s'])}"
             " (summed over the reviewed PRs)",
+            f"  net of pauses: review time {_dur(t.get('review_time_net_s'))} (paused"
+            f" {_dur(t.get('review_time_paused_s'))}), review repair"
+            f" {_dur(t.get('repair_time_net_s'))} (paused"
+            f" {_dur(t.get('repair_time_paused_s'))})",
             f"  sessions: {_by_role(t['sessions'])}",
             f"  waited on other orders: {_dur(r['waited_on_orders_s'])}"
             f" ({len(r['order_waits'])} ended wait{'' if len(r['order_waits']) == 1 else 's'}"
@@ -330,7 +354,40 @@ def _cost_lines(c: dict[str, Any]) -> list[str]:
         f"  cluster lead while waiting: {_n(ls['waiting']['api_calls'])} calls"
         f" ~{_usd(ls['waiting']['usd'])}; while working: {_n(ls['working']['api_calls'])} calls"
         f" ~{_usd(ls['working']['usd'])}; unplaced {_n(ls['unplaced']['api_calls'])} calls"
-        " (estimated)"]
+        " (estimated)", *_phase_lines(c.get("phases"))]
+
+
+#: How the report names each phase
+PHASE_LABELS = {"held": "held", "work": "work", "review": "review",
+                "review_repair": "review repair", "ci_repair": "CI repair",
+                "finishing": "finishing", "waiting_on_orders": "waiting on orders",
+                "waiting_for_merge": "waiting for merge"}
+
+
+def _phase_lines(ph: dict[str, Any] | None) -> list[str]:
+    """The order's phases (net of pauses, the paused part apart) and their reconciliation"""
+    if ph is None:
+        return []
+    rows = []
+    for k, label in PHASE_LABELS.items():
+        v = ph[k]
+        rows.append([label, _dur(v["net_s"]), _dur(v["paused_s"]), v.get("reason") or ""])
+    rows.append(["paused (all)", "", _dur(ph["paused_s"]), ""])
+    rc = ph["reconciliation"]
+    if rc["unplaced_s"]:
+        rows.append(["unplaced", _dur(rc["unplaced_s"]), "", "a phase above is null"])
+    out = ["Phases (net of pauses; each second of push -> "
+           + ("now" if ph["open"] else "end") + " in one phase)"]
+    out += ["  " + ln for ln in _table(["phase", "net", "paused", "null because"], rows)]
+    reps = ph["ci_repair_spans"]
+    out.append(f"  CI repairs (PR to the default branch red): {ph['ci_repairs']}"
+               f" ({ph['ci_repairs_completed']} back to finishing)"
+               + "".join(f"; {_t(x['since'])} {x['outcome']} net {_dur(x['net_s'])}"
+                         f" paused {_dur(x['paused_s'])}" for x in reps)
+               + f"; review repairs: {ph['review_repairs']}")
+    out.append(f"  reconciliation: net + paused + unplaced = {_dur(rc['sum_s'])}, wall"
+               f" {_dur(ph['wall_s'])}" + ("" if rc["balanced"] else " (NOT BALANCED)"))
+    return out
 
 
 def render_orders(r: dict[str, Any]) -> str:
@@ -366,4 +423,20 @@ def render_orders(r: dict[str, Any]) -> str:
                    f" {_n(o['uncounted']['api_calls'])} = {_n(o['sum']['api_calls'])} calls;"
                    f" read {_n((o['read'] or {}).get('api_calls'))}"
                    + {True: "", False: " (NOT BALANCED)", None: ""}[o["balanced"]])
+    out += _aggregate_lines(r.get("phase_aggregates"))
     return "\n".join(out)
+
+
+def _aggregate_lines(ag: dict[str, Any] | None) -> list[str]:
+    """`report --orders`' phase aggregates: net of pauses, null figures left out and counted"""
+    if ag is None:
+        return []
+    rows = []
+    for scope, block in [("all", ag["overall"]), *sorted(ag["projects"].items())]:
+        for k, label in [*PHASE_LABELS.items(), ("paused", "paused")]:
+            v = block[k]
+            rows.append([scope, label, str(v["orders"]), _dur(v["median_s"]),
+                         _dur(v["mean_s"]), _dur(v["total_s"]), str(v["excluded_null"])])
+    return ["", "Phases over the orders (NET of paused time; an order with a null figure is"
+            " excluded from it and counted)",
+            *_table(["scope", "phase", "orders", "median", "mean", "total", "excluded"], rows)]

@@ -92,12 +92,12 @@ def note(conn: sqlite3.Connection, order_id: str, edge_ids: Sequence[str],
     return True
 
 
-def pauses(conn: sqlite3.Connection, order_id: str, now: float) -> list[tuple[float, float]]:
-    """The order's pauses as `(start, end)`, from its `cluster_state` events: a move to
-    `paused` or a hold in place (`held: true`) starts one; the move out of `paused`, the hold
-    lifted (`held: false`) or the order's end closes it. One still on ends at `now`"""
-    out: list[tuple[float, float]] = []
-    start: float | None = None
+def state_events(conn: sqlite3.Connection, order_id: str) -> list[tuple[float, dict[str, Any]]]:
+    """The order's `cluster_state` events as `(ts, payload)`, in commit order (ids). A `ts`
+    earlier than an event committed before it (clock skew) is raised to that one's: a later
+    commit never happened earlier, and no duration built on these can come out negative"""
+    out: list[tuple[float, dict[str, Any]]] = []
+    last: float | None = None
     for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND"
                           " type = 'cluster_state' ORDER BY id", (order_id,)):
         try:
@@ -106,15 +106,49 @@ def pauses(conn: sqlite3.Connection, order_id: str, now: float) -> list[tuple[fl
             continue
         if not isinstance(p, dict):
             continue
-        ts = float(r[0])
+        ts = float(r[0]) if last is None else max(last, float(r[0]))
+        last = ts
+        out.append((ts, p))
+    return out
+
+
+def pause_spans(evs: list[tuple[float, dict[str, Any]]], now: float
+                ) -> list[tuple[float, float, str]]:
+    """The order's pauses as `(start, end, reason)`, from its `cluster_state` events
+    (`state_events`): a move to `paused` or a hold in place (`held: true`) starts one; the
+    move out of `paused`, the hold lifted (`held: false`) or the order's end closes it; one
+    still on ends at `now`. Split where a pause changes its reason (a usage-limit pause the
+    client takes over: `from` = `to`). The one derivation of paused time: `pauses`,
+    `unpaused`, the order cost and the report's phases all read it"""
+    out: list[tuple[float, float, str]] = []
+    start: float | None = None
+    reason = ""
+    for ts, p in evs:
         if p.get("to") == "paused" or p.get("held") is True:
-            start = ts if start is None else start
+            new = str(p.get("reason") or "")
+            if start is None:
+                start, reason = ts, new
+            elif new != reason:
+                out.append((start, ts, reason))
+                start, reason = ts, new
         elif start is not None and (p.get("held") is False or p.get("from") == "paused"
                                     or p.get("to") in TERMINAL):
-            out.append((start, ts))
+            out.append((start, ts, reason))
             start = None
     if start is not None:
-        out.append((start, max(start, now)))
+        out.append((start, max(start, now), reason))
+    return out
+
+
+def pauses(conn: sqlite3.Connection, order_id: str, now: float) -> list[tuple[float, float]]:
+    """The order's pauses as `(start, end)`: `pause_spans` with the splits by reason joined
+    again (one pause, however many reasons it had)"""
+    out: list[tuple[float, float]] = []
+    for a, b, _ in pause_spans(state_events(conn, order_id), now):
+        if out and out[-1][1] == a:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
     return out
 
 

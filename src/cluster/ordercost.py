@@ -27,7 +27,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
-from . import CONTRACT, db, graph, leadview, orderwait, prices, subagents, telemetry
+from . import CONTRACT, db, graph, leadview, orderwait, phases, prices, subagents, telemetry
 from .errors import VerbError
 
 #: Cluster roles as the listing names them
@@ -123,43 +123,10 @@ def _usage_add(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, 
 # -- times
 
 
-def _cluster_events(conn: sqlite3.Connection, oid: str) -> list[tuple[float, dict[str, Any]]]:
-    out = []
-    for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND"
-                          " type = 'cluster_state' ORDER BY id", (oid,)):
-        try:
-            p = json.loads(r[1])
-        except ValueError:
-            continue
-        if isinstance(p, dict):
-            out.append((float(r[0]), p))
-    return out
-
-
-def pause_spans(evs: list[tuple[float, dict[str, Any]]], now: float
-                ) -> list[tuple[float, float, str]]:
-    """The order's pauses as `(start, end, reason)`: as `orderwait.pauses` (a move to `paused`
-    or a hold in place starts one; the move out of `paused`, the hold lifted or the order's
-    end closes it), split where a pause changes its reason (a usage-limit pause the client
-    takes over: `from` = `to`)"""
-    out: list[tuple[float, float, str]] = []
-    start: float | None = None
-    reason = ""
-    for ts, p in evs:
-        if p.get("to") == "paused" or p.get("held") is True:
-            new = str(p.get("reason") or "")
-            if start is None:
-                start, reason = ts, new
-            elif new != reason:
-                out.append((start, ts, reason))
-                start, reason = ts, new
-        elif start is not None and (p.get("held") is False or p.get("from") == "paused"
-                                    or p.get("to") in TERMINAL):
-            out.append((start, ts, reason))
-            start = None
-    if start is not None:
-        out.append((start, max(start, now), reason))
-    return out
+#: The order's `cluster_state` events, clock skew evened out, and its pauses by reason: the one
+#: derivation `orderwait` keeps (its `pauses` and `unpaused` read the same), never a second one
+_cluster_events = orderwait.state_events
+pause_spans = orderwait.pause_spans
 
 
 def _state_spans(evs: list[tuple[float, dict[str, Any]]], state: str, now: float
@@ -250,6 +217,7 @@ def _times(conn: sqlite3.Connection, o: sqlite3.Row, sessions: list[sqlite3.Row]
         "waiting_on_orders_s": waited, "ready_for_main_s": round(ready_s, 1),
         "working_s": round(max(0.0, wall - sum(b - a for a, b in idle)), 1),
         "_waiting": _union([*paused, *ready, *wait_spans]),
+        "_wait_spans": wait_spans,
     }
 
 
@@ -454,6 +422,13 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
     evs = _cluster_events(conn, oid)
     times = _times(conn, o, rows, evs, now)
     waiting = times.pop("_waiting")
+    wait_spans = times.pop("_wait_spans")
+    phase_obj = phases.partition(
+        pushed=times["pushed_at"],
+        end=times["ended_at"] if times["ended_at"] is not None else now,
+        released=times["released_at"], open_=times["ended_at"] is None, evs=evs,
+        pauses=pause_spans(evs, now), waits=wait_spans,
+        reviews=telemetry.reviews_of(conn, oid))
     sub_state = subagents.load(conn, oid)
 
     roles: dict[str, dict[str, Any]] = {}
@@ -561,6 +536,7 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
                                   0.0 if lead is None else float(lead["usage"]["api_calls"]),
                                   None if lead is None else lead["usd"], table),
         "prices_as_of": table.describe()["as_of"],
+        "phases": phase_obj,
     }
 
 
@@ -635,7 +611,8 @@ def listing(conn: sqlite3.Connection, since: str, until: str | None = None,
     client_r = leadview.reconcile(client, table, projects, [c["order_id"] for c in costs])
     return {"ok": True, "contract": CONTRACT, "since": lo, "until": hi, "project": project,
             "prices": table.describe(), "orders": costs,
-            "reconciliation": {"cluster": cluster, "client_lead": client_r}}
+            "reconciliation": {"cluster": cluster, "client_lead": client_r},
+            "phase_aggregates": phases.aggregate(costs)}
 
 
 def _calls_tokens(u: dict[str, Any]) -> dict[str, Any]:
