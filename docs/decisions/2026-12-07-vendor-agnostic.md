@@ -768,3 +768,72 @@ string games can still build a name (`'co'+'dex'`) the mention scan never claime
 quoted `"[["`, `'{'` or `"if"` is a program and gets the program checks. A `[[` conditional
 must end with its own plain `]]` as the command's last word, else the command is refused
 (`[[ a ]] git push` is a syntax error to bash, not a test).
+
+**D74. agy runs as a hosted vendor, one `agy` process per turn, the message as `-p=<text>`**
+(decisions A, H, I; probed on agy 1.5.25/1.5.26, 2026-12-08, the user's login, scratch
+trees). agy has no long-lived headless mode: `-p` runs one turn and exits; `--conversation
+<id>` resumes it (same id, same context, probed). So it reuses `vendors/hosted.py` and `cluster
+host run` as Codex does: per-turn processes, the host between turns, mail at turn end
+(`mid_turn_mail` false, `background_wait` false, `self_restarts` false, `canonical_hooks`
+false). The prompt is the argument `-p=<text>` (a bare `-p` reading stdin fails: "flag needs an
+argument"), so the hosted base gained `prompt_on_stdin` and `with_prompt`; a message over
+120 KiB is refused rather than cut. Session id: the `init` event's `conversation_id`. Usage:
+`result.usage` is the conversation's running total across processes (probed: 9732 then 14218
+input), turned into per-turn deltas; `cache_read_tokens` is outside `input_tokens`;
+`thinking_tokens` counts as output. Efforts: one list in harness.VENDOR_EFFORTS; a model is
+passed as `--model`, none means the CLI's default. A stop sends agy SIGTERM: it exits at
+once and leaves its running tool command (`zsh -c ...`, its own session) behind, reparented to
+init (seen in the real run); so the host now also kills, after any interrupted turn, what the
+CLI left behind, under `kill_tree`'s checks (D71), not only when the CLI outlives its grace.
+Turned down: a long-lived interactive process driven through a pty (no stable protocol; the
+stream-json mode exists only with `-p`); SIGINT as agy's stop signal (its effect not probed).
+
+**D75. No `--sandbox`; the PreToolUse hook is agy's only boundary** (decision B). Probed
+with `--sandbox`: it refused `ls ~/.ssh`, but a command wrote a file outside the tree, read
+`~/.gemini/settings.json` and reached the network; hooks still fired and a commit in a
+worktree worked. It confines nothing the cluster relies on, and an unknown partial sandbox
+would make refusals harder to reason about. Turned down: `--sandbox` (no write confinement,
+no protection of `~/.gemini`), a cluster-made sandbox-exec profile (macOS-only, untested).
+Stated as a weaker point in vendors.md §4.
+
+**D76. Permissions off, every tool through the hook, tools narrowed by the agent file; the
+session's files rewritten each turn and compared after it** (decisions C, D, G).
+`--dangerously-skip-permissions` (permission mode `always-proceed`): no prompt can stall a
+headless turn, and a hook deny still blocks (probed). The tools the hook sees are not the
+init event's names: `run_command` {CommandLine, IsDaemon, ...} maps to Bash (no cwd
+parameter: the shell starts in the session's tree; IsDaemon and unknown keys refused),
+`read_file`/`write_file`/`edit_file` to Read/Write/Edit, `manage_task` list/status/kill and
+`update_steps` are harmless; every other name (search_web, invoke_subagent, define_subagent,
+swarm, call_mcp_tool, ...) is refused by name. `.agents/agents/cluster-<role>.md` carries a
+`tools:` list that leaves the model those six (probed: plus the three MCP tools, which cannot
+be removed and are refused). `inheritCustomizations: false` is never used: it also dropped
+the workspace hooks (probed: a deny hook never ran). The files (`.agents/hooks.json`, the
+agent file) live in the tree, so: the guard refuses any write to `.agents/`; both are in
+`.git/info/exclude` and a tree tracking the hooks file is refused; the host rewrites them
+before every turn (never through a `.agents` that resolves outside the tree) and hashes them
+after it; a change is `vendor_files_changed`, a StopFailure that pauses the order. Turned
+down: `~/.gemini/config/hooks.json` (the user's global file, shared by every agy use);
+trusting the files between turns without a check.
+
+**D77. The hook learns who it serves from the turn's environment** (decision E). agy runs a
+hook with its own environment (probed), with cwd `<tree>/.agents` and the payload's `cwd` as
+the tree. The host sets `CLUSTER_HOME`, `CLUSTER_SESSION`, `CLUSTER_ROLE`, `CLUSTER_BRANCH`
+and the homes from the launch for each turn (stripping inherited `CLUSTER_*`), so
+`hooks.json` names no one and the lead and a reviewer sharing the clone share it safely.
+Turned down: identity in the hooks file (two sessions in one tree would overwrite each
+other's), a lookup by conversation id (unknown before the first init event).
+
+**D78. A hook that fails is a deny** (decision F). agy fails OPEN on a hook that exits 2,
+crashes or prints nothing (probed: both exit 2 and a crash let the call run). The composed
+command is a `/bin/sh` wrapper: it prints the hook's output only when the hook exited 0 with
+output, otherwise a deny JSON, and always exits 0. The hook's own deadline (8 s) is inside
+agy's timeout (30 s). An agy-side timeout (a wrapper that hangs) still lets the call run: not
+fixable from inside the hook, stated in vendors.md §4.
+
+**D79. First run: no trust step, no update** (decision J). A fresh tree showed no trust
+prompt and loaded `.agents/hooks.json` headless with no flag. Every turn sets
+`AGY_CLI_DISABLE_AUTO_UPDATE=1`; it did not stop the CLI's update check (`update_status.json`
+written during a turn), and the binary changed from 1.5.25 to 1.5.26 during the build by an
+unknown hand. The adapter's ASSUMPTIONS block records the probed version; the smoke script
+(`scripts/probes/vendor_smoke.py agy`) re-checks each fact and is the step to run after an
+update.

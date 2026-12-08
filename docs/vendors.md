@@ -145,12 +145,12 @@ the stdin payload to the canonical one, runs today's logic, and translates the r
 
 | | Claude | Codex | agy |
 |---|---|---|---|
-| Registered in | `--settings` file | `hooks.json` in the session's `CODEX_HOME` | `<tree>/.agents/hooks.json` |
+| Registered in | `--settings` file | `hooks.json` in the session's `CODEX_HOME` | `<tree>/.agents/hooks.json` (group `cluster`) |
 | Events | PreToolUse, PostToolUse, Stop, StopFailure | PreToolUse, PostToolUse (turn end comes from the host) | PreToolUse, PostToolUse (turn end comes from the host) |
 | Refusal | exit 2 | exit 2 | exit 0 and `{"decision":"deny","reason":...}` |
-| On hook crash or timeout | wrapper turns it into exit 2 | wrapper turns a crash into exit 2; **a timeout lets the call run** | wrapper prints a deny; **a timeout lets the call run** |
-| Identity | flags in the command | flags in the command | the host's environment (`CLUSTER_SESSION`...), else the conversation id looked up in the store, else refused |
-| Tool names | canonical | shell tools (`shell`, `exec_command`, ...) to `Bash`; `apply_patch` to one `Write` (`Add File`) or `Edit` per patch header path (D38); `view_image` to `Read`; `mcp__*` | `run_command` to `Bash`; `view_file` to `Read`; `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `sed_file`, `notebook_edit` to `Write`/`Edit`; `call_mcp_tool` to `mcp__*` |
+| On hook crash or timeout | wrapper turns it into exit 2 | wrapper turns a crash into exit 2; **a timeout lets the call run** | the CLI fails OPEN on any hook error, exit 2 included: the wrapper prints a deny unless the hook exited 0 with output; **a timeout lets the call run** |
+| Identity | flags in the command | flags in the command | the turn's environment (`CLUSTER_*`, set by the host from the launch; agy hands it to the hook): the tree's `hooks.json` is shared by the sessions in it and names no one |
+| Tool names | canonical | shell tools (`shell`, `exec_command`, ...) to `Bash`; `apply_patch` to one `Write` (`Add File`) or `Edit` per patch header path (D38); `view_image` to `Read`; `mcp__*` | as the hook sees them (not the init event's list): `run_command` to `Bash`; `read_file` to `Read`; `write_file` to `Write`; `edit_file` to `Edit`; `manage_task` `list`/`status`/`kill` and `update_steps` harmless; every other tool refused, MCP included |
 
 **Unmapped tools are refused** for Codex and `agy`, except a short per-vendor list of tools that
 neither write nor run anything (plan and todo tools, read-only search inside the tree). Sub-agent
@@ -261,17 +261,27 @@ never from git run in the session's tree; a worktree whose `.git` points elsewhe
 start (`worktree_invalid`). The bundle can set the sandbox. A configuration the API refuses
 (an effort or model it does not take) is `config_invalid`: the order pauses (D64).
 
-**agy.** No home relocation exists, so it runs on the user's `~/.gemini` login. The tree gets
-`.agents/agents/cluster-<role>.md` (the role prompt) and `.agents/hooks.json`, both excluded from
-commits. Turns: `agy -p <message> --agent cluster-<role> --output-format stream-json --model <m>
---effort <e> --settings <json>` in the tree, then the same with `--conversation <id>`. The
-settings JSON sets `toolPermission: "always-proceed"`, `trustedWorkspaces` and `permissions.deny`.
-`AGY_CLI_DISABLE_AUTO_UPDATE=1` always. Session id: the `init` event's `conversation_id`. Usage:
-the `result` event's cumulative `usage`, turned into per-turn deltas.
+**agy.** No home relocation exists, so it runs on the user's `~/.gemini` login and state.
+The tree gets `.agents/hooks.json` (the cluster's PreToolUse and PostToolUse command, no
+identity in it) and `.agents/agents/cluster-<role>.md` (the role prompt and a `tools:` list:
+`run_command, read_file, write_file, edit_file, manage_task, update_steps`, less the file tools
+a role's `deny_tools` takes away), both in `.git/info/exclude`; a tree that tracks
+`.agents/hooks.json` is refused at setup. The host writes both before every turn (refusing a
+`.agents` that resolves outside the tree) and compares them after it: a change is
+`vendor_files_changed`, which pauses the order (D76). Never `inheritCustomizations: false`: it
+drops the workspace hooks too (probed). Turns (one process each, D74): `agy --output-format
+stream-json --dangerously-skip-permissions --agent cluster-<role> --log-file <host dir>/agy.log
+[--model m] [--effort e] [--conversation <id>] -p=<message>` in the tree; the message is the
+argument (agy takes no prompt on stdin), at most 120 KiB. Environment: the host's,
+`AGY_CLI_DISABLE_AUTO_UPDATE=1`, and the session's `CLUSTER_*`. No `--sandbox` (D75). Session
+id: the `init` event's `conversation_id`. Usage: the `result` event's `usage`, the
+conversation's running total, turned into per-turn deltas; `cache_read_tokens` is outside
+`input_tokens`, `thinking_tokens` is added to the output. Efforts: `low`, `medium`, `high`,
+`xhigh`, `max` (one list with the manifest check). No model: the CLI's default.
 
 **Bundle.** The manifest gains an optional `vendors` table: `vendors.<name>.roles.<role>.{model,
 effort, agent}` and vendor options (`vendors.codex.sandbox`, `vendors.codex.tool_mode`: `"direct"`, the
-default, or `"code"`, `vendors.agy.tool_permission`). The tool mode is in the session's
+default, or `"code"`; `vendors.<name>.turn_idle_timeout_min`). The tool mode is in the session's
 `spec.json` (`tool_mode`, for show); `status` and `doctor` do not show it yet.
 Top-level keys keep their Claude meaning. `agent` names a role prompt for that vendor; the default
 bundle ships variants only where the text must differ (the lead's wait instruction, the paths
@@ -295,8 +305,35 @@ named under "Never").
 
 - A hook that times out lets the tool call run on both. The wrapper removes every other
   fail-open path. The pre-push hooks and the supervisor as sole merger hold as before.
-- `agy` loads the user's global rules, hooks and memory (`~/.gemini`): `user_memory: exclude` is
-  not enforced for it. Sessions in one tree share `.agents/hooks.json`.
+- `agy` has NO sandbox the cluster uses: the PreToolUse hook is the only thing between a
+  session and the user's files, network and credentials (D75). `--sandbox` was probed: it
+  blocks reading `~/.ssh` but lets a command write outside the tree, read `~/.gemini` and reach
+  the network, so it is not a boundary; it is left off.
+- agy FAILS OPEN on a hook that errors, crashes, prints nothing, exits 2 or times out (probed:
+  exit 2 and a crash both let the call run). The composed command is wrapped so that anything
+  but exit 0 with output prints a deny; a hook that hangs past the CLI's timeout (30 s; the
+  hook's own deadline is 8 s) still lets the call run.
+- Tools that fire no hook are not seen at all. Probed: `run_command`, `write_file`,
+  `read_file`, `edit_file`, `search_web`, `invoke_subagent` and `manage_task` fire it. The
+  role's `tools:` list leaves the model those six plus the user's MCP tools
+  (`call_mcp_tool`, `list_resources`, `read_resource`), which the hook refuses by name;
+  whether every tool of a future CLI version fires the hook is not known.
+- The shell is the user's login shell (`/bin/zsh -c` on macOS): the guard refuses zsh-only
+  syntax (D72); each call is a fresh shell in the session's tree (`cd` does not carry over).
+- `agy` loads the user's global rules, `~/.gemini/AGENTS.md`, plugins and global hooks
+  (`~/.gemini/config/hooks.json`): `user_memory: exclude` is not enforced for it. The guard
+  refuses every read or write of `~/.gemini`.
+- The session's own hooks file is in its writable tree. The guard refuses any write to
+  `.agents/` (any case, real path); the host rewrites the files before every turn and pauses
+  the order when a turn changed them. A change made and undone within one turn is not seen,
+  and agy may read the file again mid-turn (unknown).
+- The pause for a changed hooks file is the environment-failure pause, which retries after
+  its backoff; the files are rewritten before that retry's turn.
+- Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`.
+- The CLI updates itself: `AGY_CLI_DISABLE_AUTO_UPDATE=1` is set on every turn, yet the CLI
+  still ran its update check during the build (`updater/update_status.json` written) and the
+  binary went from 1.5.25 to 1.5.26 the same day; who replaced it was not established.
+- No mail mid-turn (`mid_turn_mail` false): mail waits for the turn's end.
 - Codex: a login kept in `auth.json` is shared through a symlink; a token refresh may replace the
   link with a file, after which that session's login can go stale (`auth_failed` pauses the order).
   `CODEX_API_KEY` avoids it.
@@ -346,9 +383,16 @@ named under "Never").
 ## 5. Verification state
 
 - Claude: unchanged behaviour, covered by the existing suite.
-- `agy` 1.5.25: start, resume, stream events, hook payloads and the deny reply were probed on the
-  real CLI (2026-12-07). Not probed: the stop signal's result, the sandbox, trust for a directory
-  outside `trustedWorkspaces`.
+- `agy` 1.5.25/1.5.26 (2026-12-08, the user's login, scratch trees): the facts in agy.py's
+  ASSUMPTIONS block were probed one by one (evidence files named there), and
+  `scripts/probes/vendor_smoke.py agy` checks them again (all CONFIRMED on 1.5.26: see the
+  decision log D74-D79). The adapter was driven through the real session host (a worker in a
+  task worktree): an edit and a commit, a stop mid-turn (which left the tool command running:
+  fixed, D74), a resume of the same conversation; in an earlier run the hook refused the
+  model's `git push origin HEAD:trunk` (`push_other_branch`) and a write outside the tree
+  (that run's scratch was under the Claude config dir, so the rule was `claude_config`); in the
+  later run the model declined both by itself, so the hook was not reached. Not probed: the usage-limit and login-failure
+  texts as a turn prints them, a hook timeout, whether agy re-reads `hooks.json` mid-turn.
 - Codex: codex-cli 0.174.0 probed on the build machine (2026-12-08, scratch `CODEX_HOME`,
   tiny turns). Verified: payload shapes (shell calls as `Bash {command}`, `apply_patch
   {command}`, `tool_response` a string), a shell call's `cwd` being the command's, cumulative
