@@ -397,7 +397,7 @@ REFUSED: list[tuple[str, str]] = [
     ("${GIT} push origin main", "push_other_branch"),
     ("$(echo git) push origin main", "push_other_branch"),
     ("g=git; $g push origin main", "push_other_branch"),
-    ("x=push; git $x origin main", "push_other_branch"),
+    ("x=push; git $x origin main", "git_unreadable"),
     ("$GH pr merge 3", "gh_pr_merge"),
     ("echo \"git push origin main", "push_unreadable"),  # does not parse
     ("echo 'unclosed gh pr merge 3", "gh_unreadable"),
@@ -820,7 +820,10 @@ def test_respelled_refusals_stay_refused(base):
 
 @pytest.mark.parametrize("base", RESPELL_ALLOWED)
 def test_respelled_allowed_stay_allowed(base):
-    refused = [(v, rule(v)) for v in _respell(base) if rule(v) is not None]
+    # a wrapper before a subshell (`command (cd src; ls)`) is no bash syntax: refusing it
+    # (as zsh_syntax) is no false refusal
+    refused = [(v, rule(v)) for v in _respell(base) if rule(v) is not None
+               and not (base.startswith("(") and not v.startswith("("))]
     assert refused == []
 
 

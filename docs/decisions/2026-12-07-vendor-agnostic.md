@@ -689,3 +689,53 @@ was never in any snapshot anyway; with no snapshot read from disk that gap no lo
 Turned down: keeping the floor but taking it from the host's own `pid_start` (as forgeable);
 killing the dead CLI's process group (any group of the user could be named); a signed record
 (the key would live where the session can read it).
+
+**D72. The guard reads commands as the shells that run them, names as the volume compares
+them, and places by their real paths** (second verification, G2-G5, G7, G12; every vendor,
+Claude included). (a) zsh: Codex runs every shell call as `zsh -lc` on macOS and Claude
+Code's Bash tool uses the user's shell, while the guard models POSIX/bash. Chosen: one rule,
+`zsh_syntax`, refuses the zsh-only constructs that run code or name a program: parameter
+flags and forms (`${(e)...}`, `${~x}`, `${=x}`, `$~x`, nested `${${x}}`), `$[...]`, `=prog`
+at a word's start, a `(` that continues a word or opens one inside a command's words (glob
+qualifiers `*(e:...:)`, `*(+f)`, `ls *(N)`, `=(...)`; function definitions, `[[ ( ) ]]` and
+`case` patterns excepted), `>!`, the builtins `repeat`, `foreach`, `zmodload`, `autoload`,
+`setopt`, `unsetopt`, `emulate`, `sched`, `zpty`..., `print -z|-s`, `set -o` with a name bash
+does not know, and assignments to zsh's special hashes (`aliases[x]=`, `options[...]=`,
+`functions`, `commands`, `mapfile`...); in a here-document that expands too. `noglob`,
+`nocorrect` and `-` are read as wrappers. Why: these are rare in agent-written commands (the
+everyday set loses nothing but `printf ... =x`), and modelling zsh's expansions is a second
+parser. Turned down: parsing zsh (two dialects to keep right); relying on Codex's shell
+choice (not verified this round: G2(b) is open, so (a) is the only protection for now).
+(b) A bash array assignment `x=(...)` makes `x` unknown, and git's subcommand (and gh's
+command group) must be a plain literal word: no expansion, substitution, glob, brace or `~`;
+git's global options may hold no expansion (G3). The session pre-push hook also takes the
+task from the pushing worktree's own git dir: a task's worktree pushes only
+`work/<cluster>/<task>` or `<task>-r<n>`. (c) Names are folded (NFC, then case-folded) on
+every platform before they are compared: program names (`GIT`, `Gh`, `CLAUDE`), git and gh
+subcommands, guarded path components and guarded places (`.Claude/settings.json`,
+`.GIT/config`, `~/.CODEX`). Chosen over a volume probe: a probe costs a stat at hook start
+and can differ between the tree and the homes; on a case-sensitive volume folding only
+refuses more (a `.GIT` directory is guarded too). (d) "Inside the own tree" is decided on
+real paths: the payload's cwd, `cd` targets (logical `..` then links resolved; `cd -P` and a
+path's own `..` physically) and `git -C` are resolved, and a write's or read's real path is
+taken from the unnormalised path, so `d/..` after a link is the link target's parent. A real
+path is read back in the rules' names only through the cluster home's own pair and the write
+areas outside it whose real path is at, under or above no guarded place; the guarded rules
+are checked on the bare real path as well, so a renaming never stands alone (security
+review). TMPDIR is a write area when it is a directory, not a link, the user's and writable
+by no one else; its parent may be the user's (macOS `/var/folders/<x>/<y>`), and a link put
+in its place is caught by the real-path check. (e) A recursive reader that follows links
+(`grep -R`, `rg -L`, `find -L|-follow`, `ls -RL`, `du -L`, `tar -h`, `cp -RL`, `rsync -L|-k`,
+`zip` without `-y`, `scp -r`) has its roots walked within the entry budget (`.git` aside)
+and every link's real path checked (a link to a directory is walked in turn; over budget
+refuses); `ls -R` is a recursive reader, and one rooted above a guarded home reads it.
+Turned down: refusing every follow flag (`grep -R` in a clean tree is ordinary). (f) A
+coding CLI is a child only when run: its name in interpreter code counts after a quote, `/`
+or a shell separator, not inside prose; `make|just|task|rake|ninja` targets and a package
+manager's install/remove/show subcommand at its real position (known options skipped with
+their values; an unknown option voids it; never `run`, `exec`, `x`, `dlx`) name packages,
+not runs; `cmake -E`, `bazel run`, `npx`, `uvx`, `pipx run`, `npm exec`, `env`, `xargs`
+stay refused (security review). A make target's recipe may run the CLI: the recipe is not
+seen by the hook anyway (module docstring). A program word whose own name comes from a
+substitution or a glob (`$(which codex)`, `.../cod?x`) is refused. Reverse: each part is
+one function in guards.py / hook_shell.py.

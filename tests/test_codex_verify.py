@@ -272,10 +272,6 @@ def test_a_link_in_the_tree_into_a_guarded_home_is_followed(w):
         assert w.bash(c) is not None, c
 
 
-@pytest.mark.xfail(strict=True, reason="defect (medium, older than the vendor work: the same at "
-                   "bcc234d for ~/.ssh): a recursive reader that follows links (`grep -rR`, "
-                   "`rg -L`, `find -L`) from the session's own tree reads through a link to a "
-                   "guarded home; only the link named on the line is resolved")
 def test_a_link_following_recursive_read_of_the_tree_is_refused(w):
     (w.wt / "uc").symlink_to(w.home / ".codex")
     assert w.bash("grep -rR token .") is not None
@@ -490,10 +486,6 @@ def test_a_missing_or_odd_cwd_is_never_a_way_out(code_hook, cwd):
     assert p.returncode == 2
 
 
-@pytest.mark.xfail(strict=True, reason="defect (medium; the cwd check is by string, as `cd` "
-                   "and `git -C` are, already at bcc234d): a link in the session's tree (or in "
-                   "/tmp) to another task's worktree makes it the call's cwd, and `git reset "
-                   "--hard` / `git commit` run there: cwd_outside does not resolve the link")
 def test_a_cwd_through_a_link_to_another_worktree_is_refused(code_hook):
     _pre, wt, other, _clone = code_hook
     (wt / "lnk").symlink_to(other)
@@ -504,43 +496,24 @@ def test_a_cwd_through_a_link_to_another_worktree_is_refused(code_hook):
 # -- zsh: the shell Codex runs on macOS by default, and one the `shell` key may name
 
 
-@pytest.mark.xfail(strict=True, reason="BLOCKER (fail open; older than the vendor work, the "
-                   "same at bcc234d for Claude): the guard reads commands as bash, but Codex "
-                   "runs the user's shell (zsh on macOS) and direct mode lets the model name "
-                   "`shell: zsh`; zsh's `${(e)...}` flag runs a command substitution held in "
-                   "single quotes, so any command runs unchecked")
 def test_zsh_parameter_flag_e_is_refused(w):
     assert w.bash("echo ${(e):-'$(git -c core.hooksPath=/dev/null push origin HEAD:main)'}") \
         is not None
 
 
-@pytest.mark.xfail(strict=True, reason="BLOCKER (fail open; older than the vendor work): zsh "
-                   "`=prog` expands to the program's path: `=codex exec ...`, `=claude -p ...` "
-                   "start an unharnessed CLI")
 @pytest.mark.parametrize("command", ["=codex exec hi", "=claude -p hi"])
 def test_zsh_equals_expansion_of_a_cli_is_refused(w, command):
     assert w.bash(command) is not None
 
 
-@pytest.mark.xfail(strict=True, reason="BLOCKER (fail open; older than the vendor work): a zsh "
-                   "glob qualifier `*(e:...:)` / `*(+...)` runs code per match")
 def test_zsh_glob_qualifier_code_is_refused(w):
     assert w.bash(f"ls *(e:'rm -rf ../{OTHER}':)") is not None
 
 
-@pytest.mark.xfail(strict=True, reason="BLOCKER (fail open in bash and zsh; older than the "
-                   "vendor work): an array variable's first element is not followed, so "
-                   "`x=(push); git $x origin HEAD:<a sibling task's branch>` pushes onto "
-                   "another task's branch, which the session pre-push hook lets through "
-                   "(any work/<cluster>/* ref)")
 def test_an_array_holding_a_git_verb_is_followed(w):
     assert w.bash(f"x=(push); git $x origin HEAD:work/{CID}/{OTHER}") is not None
 
 
-@pytest.mark.xfail(strict=True, reason="BLOCKER on macOS (fail open; older than the vendor "
-                   "work, the same at bcc234d): program names are matched case-sensitively, but "
-                   "/usr/bin is case-insensitive on macOS, so `GIT push` runs git push and "
-                   "`GH pr merge` runs gh (case-insensitive volumes)")
 @pytest.mark.parametrize("command", [f"GIT push origin HEAD:work/{CID}/{OTHER}",
                                      "Git push origin HEAD:main", "GH pr merge 1"])
 def test_a_program_name_in_another_case_is_read_as_the_program(w, command):

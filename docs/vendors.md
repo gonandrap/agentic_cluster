@@ -164,7 +164,11 @@ given and its real path: never read and never written, by any tool (`vendor_home
 reverses D46); a shell word expanding `$CODEX_HOME` is refused as the home is; the session
 host directories (no read, no write); and refuses `codex` and `agy` as child programs, as it
 refuses `claude`, and `apply_patch`/`applypatch` as a program anywhere on a line
-(`apply_patch_shell`).
+(`apply_patch_shell`). Whatever the vendor, the guard also refuses the zsh-only constructs that
+run code or name a program (`zsh_syntax`: parameter flags, `=prog`, glob qualifiers, `>!`,
+`setopt`, `zmodload`...; agents write plain POSIX sh), a git or gh verb that is not a plain
+word, and compares names folded (case and Unicode form, as macOS volumes do) and places by
+their real paths (D72).
 
 Codex payloads, as the real CLI sends them (D67): every shell call is `Bash {command}`,
 `apply_patch` is `apply_patch {command}`, PostToolUse `tool_response` is a string, and a shell

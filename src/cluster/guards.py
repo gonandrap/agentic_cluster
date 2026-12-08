@@ -142,12 +142,14 @@ the supervisor as sole merger and (where the plan allows) a ruleset on `main` ar
 layers.
 """
 
+import dataclasses
 import functools
 import os
 import posixpath
 import re
 import sys
 import time
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -157,9 +159,11 @@ from .ghcmd import CI_SKIP
 from .hook_shell import (
     OPAQUE,
     WRITE_REDIRECTS,
+    ZSH_DOLLAR,
     Command,
     ParseError,
     Word,
+    ZshSyntax,
     assignment,
     parse,
     substitutions,
@@ -242,6 +246,9 @@ RULES: dict[str, str] = {
     "too_deep": "nested too deeply to check",
     "over_budget": "a call the guard cannot check within its time and size budgets",
     "cwd_outside": "a shell command run outside the session's own tree",
+    "zsh_syntax": "a construct zsh reads differently from POSIX sh (a parameter flag such as "
+                  "${(e)...}, =prog, a glob qualifier, >!, setopt, zmodload...): write plain "
+                  "POSIX sh",
     # recorded by PostToolUse, never a refusal
     "hooks_path_changed": "the clone's core.hooksPath no longer names the pinned hooks",
 }
@@ -300,6 +307,9 @@ class Context:
     #: Every Gemini home, unfiltered: its logins are refused even when `vendor_homes` leaves
     #: the home out (as `codex_homes` keep theirs)
     gemini_homes: tuple[str, ...] = ()
+    #: (real path, path as named) of the session's places whose real path differs (`/tmp` is
+    #: `/private/tmp` on macOS): a real path is read back in the names the rules use
+    real_roots: tuple[tuple[str, str], ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -311,6 +321,28 @@ class Context:
 def _norm(path: str) -> str:
     p = posixpath.normpath(path)
     return "/" + p.lstrip("/") if p.startswith("//") else p
+
+
+def _fold(text: str) -> str:
+    """A name as a case-insensitive, normalising volume compares it (macOS: APFS and HFS+
+    take `.Claude`, `.GIT` and an NFD spelling for `.claude`, `.git` and the NFC one). Folded
+    on every platform: on a case-sensitive one this only refuses more (D72)"""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+@functools.lru_cache(maxsize=64)
+def _folded(ctx: "Context") -> "Context":
+    """`ctx` with every path folded (`_fold`)"""
+    def f(v: Any) -> Any:
+        if isinstance(v, str):
+            return _fold(v)
+        if isinstance(v, tuple):
+            return tuple(_fold(x) if isinstance(x, str) else x for x in v)
+        return v
+    return dataclasses.replace(ctx, **{k.name: f(getattr(ctx, k.name))
+                                      for k in dataclasses.fields(ctx)
+                                      if k.name not in ("role", "session", "branch",
+                                                        "cluster_id", "task_id")})
 
 
 def context(env: Mapping[str, str], cwd: Any = None) -> Context:
@@ -356,6 +388,17 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     git_dirs = [f"{h}/.config/git" for h in homes]
     if env.get("XDG_CONFIG_HOME", "").startswith("/"):
         git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
+    # TMPDIR (macOS: /var/folders/.../T) is a write area as /tmp is, when it is the user's
+    # own private directory (not a link, owned by the user, writable by no one else) and
+    # lies neither at nor above the session's places nor in the cluster home
+    tmp_roots: list[str] = list(TMP_ROOTS)
+    tmpdir = env.get("TMPDIR", "")
+    if tmpdir.startswith("/") and _norm(tmpdir) != "/":
+        t = _norm(tmpdir)
+        if not any(_under(a, t) for a in (user_home, ch, *own)) and not _under(t, ch) and (
+                _private_dir(t)):
+            tmp_roots.append(t)
+    write_area = (*write_area[:len(write_area) - len(TMP_ROOTS)], *tmp_roots)
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
     # the other CLIs' homes: under each home, and the Codex home the hook command names
     # (`--vendor-home`: the user's `$CODEX_HOME` as compose resolved it), with its real path
@@ -385,6 +428,13 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     transcripts += [f"{h}/.gemini/{s}" for h in homes for s in GEMINI_TRANSCRIPTS]
     # every session host's directory (transcript, state, CODEX_HOME), of every cluster
     transcripts.append(f"{ch}.hosts")
+    guarded = [*transcripts, *codex_homes, *gemini_homes, *claude_dirs, *git_dirs,
+               *(f"{h}/{n}" for h in homes for n in (".ssh", ".config/gh", ".git-credentials",
+                                                      ".netrc"))]
+    real_roots = _real_roots(ch, [*own, *write_area], guarded)
+    # the directory the command really runs in (a link in the tree to another task's
+    # worktree is that worktree, G5), named as the rules name it
+    here = _mapped(_place_realpath(here), real_roots)
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -392,13 +442,95 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
         git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
         vendor_homes=tuple(dict.fromkeys(vendor_homes)), codex_homes=tuple(codex_homes),
-        gemini_homes=tuple(gemini_homes))
+        gemini_homes=tuple(gemini_homes), real_roots=real_roots)
+
+
+@functools.lru_cache(maxsize=1024)
+def _place_realpath(p: str) -> str:
+    """The real path of one of the session's places or guarded places, once per process (a
+    hook is one process per tool call)"""
+    return os.path.realpath(p)
+
+
+def _private_dir(path: str) -> bool:
+    """A directory that is no link, is the user's, and only the user may write"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    import stat
+
+    return (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+            and not st.st_mode & 0o022)
+
+
+def _real_roots(ch: str, places: Iterable[str], guarded: Iterable[str]
+                ) -> tuple[tuple[str, str], ...]:
+    """(real path, name) of the cluster home and of the write areas outside it whose real
+    path differs. Never a place inside the cluster home (the cluster home's own pair names
+    those consistently: a task's tree made a link to another's maps to the other's name),
+    and never one whose real path is at, under or above a guarded place: a real path is only
+    renamed, never laundered into an allowed name (G5)"""
+    marks = set()
+    auto = automount_roots()
+    for g in guarded:
+        marks.add(_norm(g))
+        if not any(_under(g, a) for a in auto):  # no lookup that can wake an automounter
+            marks.add(_place_realpath(g))
+    out = []
+    for t in dict.fromkeys([ch, f"{ch}.hosts", *places]):
+        if t != ch and t != f"{ch}.hosts" and _under(t, ch):
+            continue
+        r = _place_realpath(t)
+        if r == t or any(_under(r, m) or _under(m, r) for m in marks):
+            continue
+        out.append((r, t))
+    return tuple(sorted(out, key=lambda x: -len(x[0])))
+
+
+def _mapped(real: str, real_roots: tuple[tuple[str, str], ...]) -> str:
+    """A real path under one of the session's places, named as the place is named"""
+    for r, t in real_roots:
+        if _under(real, r):
+            return t + real[len(r):]
+    return real
+
+
+def _physical(raw: str, ctx: "Context") -> str:
+    """Where `raw` really is: its real path with `..` applied physically (after a link, `..`
+    is the link target's parent, as the kernel takes it), named in the rules' names (G5)"""
+    return _mapped(_realpath(raw), ctx.real_roots)
+
+
+def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
+    """The rule `raw`'s real path breaks, read both as named (`_mapped`) and as it is: the
+    renamed form never stands alone in the decision (only "outside the write area" is left
+    to the renamed form, which is what the renaming is for)"""
+    real = _realpath(raw)
+    named = _mapped(real, ctx.real_roots)
+    rule = path_rule(named, ctx, write)
+    if rule is None and named != real:
+        rule = path_rule(real, ctx, write)
+        if rule in ("write_outside", "role_no_edit"):
+            rule = None
+    return rule
+
+
+@functools.lru_cache(maxsize=4096)
+def _read_physical_rule(raw: str, ctx: "Context") -> str | None:
+    """`_physical_rule` for a read, once per path per process (a lookup can cost a mount)"""
+    return _physical_rule(raw, ctx, write=False)
 
 
 # -- paths
 
 
 def _under(p: str, root: str) -> bool:
+    if p == root or p.startswith(root.rstrip("/") + "/"):
+        return True
+    if p.isascii() and root.isascii() and p == p.lower() and root == root.lower():
+        return False  # already folded: nothing more to compare
+    p, root = _fold(p), _fold(root)
     return p == root or p.startswith(root.rstrip("/") + "/")
 
 
@@ -411,6 +543,7 @@ def command_cwd_refusal(ctx: Context) -> "Refusal | None":
 
 
 def _credentials(p: str, ctx: Context) -> bool:
+    p, ctx = _fold(p), _folded(ctx)
     h = ctx.home
     name = p.rsplit("/", 1)[-1]
     return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
@@ -445,7 +578,7 @@ def _gemini_login(p: str, gemini: str) -> bool:
 #: Other coding CLIs' per-tree configuration (a directory: any component; a file: the last)
 #: (docs/vendors.md 3.3); their homes are `Context.vendor_homes`
 VENDOR_DIRS = frozenset({".codex", ".agents"})
-VENDOR_FILES = frozenset({"AGENTS.override.md"})
+VENDOR_FILES = frozenset({"AGENTS.override.md", "agents.override.md"})
 #: A Codex home's transcripts and logs (guarded as `~/.claude/projects`)
 CODEX_TRANSCRIPTS = ("sessions", "archived_sessions", "history.jsonl", "log")
 #: Under `~/.gemini`: transcripts and logs; logins; and `agy`'s own directory, where a file
@@ -501,7 +634,15 @@ def _automount_roots() -> tuple[str, ...]:
     return tuple(roots)
 
 
-AUTOMOUNT_ROOTS = _automount_roots()
+#: Computed on first use, inside the hook's armed deadline (`automount_roots`); a test may set it
+AUTOMOUNT_ROOTS: tuple[str, ...] | None = None
+
+
+def automount_roots() -> tuple[str, ...]:
+    global AUTOMOUNT_ROOTS
+    if AUTOMOUNT_ROOTS is None:
+        AUTOMOUNT_ROOTS = _automount_roots()
+    return AUTOMOUNT_ROOTS
 
 
 class OverBudget(Exception):
@@ -544,7 +685,9 @@ def _read_realpath(p: str) -> str:
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
-    """The rule an absolute (or opaque-prefixed) path breaks, if any"""
+    """The rule an absolute (or opaque-prefixed) path breaks, if any (compared folded:
+    `_fold`)"""
+    p, ctx = _fold(p), _folded(ctx)
     for t in ctx.transcripts:
         if _under(p, t):
             return "transcripts"
@@ -615,7 +758,7 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
                 part += re.escape(c)
             i += 1
         out.append(part)
-    return re.compile("/".join(out))
+    return re.compile("/".join(out), re.IGNORECASE)
 
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
@@ -668,7 +811,7 @@ def _expand(p: str, ctx: Context) -> list[str]:
             d = b or "/"
             # the session's own tree is listed wherever it lives (a tree under an autofs
             # home is already mounted: the session runs in it)
-            if any(d == r or d.startswith(r + "/") for r in AUTOMOUNT_ROOTS) and not any(
+            if any(d == r or d.startswith(r + "/") for r in automount_roots()) and not any(
                     _under(d, a) for a in (*ctx.own, *ctx.write_area)):
                 raise OverBudget(f"a glob listing {d}")
             try:
@@ -765,11 +908,10 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
             continue
         rule = path_rule(p, ctx, write)
         if rule is None and OPAQUE not in p and (write or not variant.startswith("-")):
-            real = _realpath(p) if write else _read_realpath(p)
-            if real != p:
-                rule = path_rule(real, ctx, write)
-                if not write and rule not in READ_GUARDED:
-                    rule = None  # a read through a link: only where reads are guarded
+            raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
+            rule = _physical_rule(raw, ctx, write) if write else _read_physical_rule(raw, ctx)
+            if not write and rule not in READ_GUARDED:
+                rule = None  # a read through a link: only where reads are guarded
         if rule:
             return rule
     return None
@@ -777,53 +919,80 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
 
 # -- mention scan: text the guard cannot parse as commands
 
+#: A coding CLI's name where text would run it: at the start, after a quote, a `/` or a
+#: shell separator (`os.system('codex exec')`, `['claude', '-p']`, `x && agy`), not as a word
+#: of prose (`print('the agy tool')`) nor an import (`import codex`)
+_RUN_AT = r"(?:^|(?<=['\"`/;&|(\n])|(?<=['\"`/;&|(\n][ \t])|(?<=['\"`/;&|(\n][ \t]{2}))"
 _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("claude_settings", re.compile(r"\.claude[/\\]+settings")),
-    ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)")),
-    ("git_hooks", re.compile(r"\.git[/\\]+hooks")),
+    ("claude_settings", re.compile(r"\.claude[/\\]+settings", re.I)),
+    ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)", re.I)),
+    ("git_hooks", re.compile(r"\.git[/\\]+hooks", re.I)),
     ("transcripts", re.compile(r"\.claude[/\\]+projects|\.codex[/\\]+(archived_)?sessions"
-                               r"|\.gemini[/\\]+(tmp|antigravity-cli)")),
+                               r"|\.gemini[/\\]+(tmp|antigravity-cli)", re.I)),
     ("cluster_home", re.compile(r"CLUSTER_HOME|cluster\.db")),
     ("git_config_override", re.compile(r"hookspath|sshcommand|fsmonitor", re.I)),
     ("no_verify", re.compile(r"--no-verif|no_verify", re.I)),
     ("git_env", re.compile(r"GIT_CONFIG_|GIT_DIR|GIT_WORK_TREE|GIT_SSH|GIT_EXEC_PATH")),
     ("push_plumbing", re.compile(r"send-pack|http-push|receive-pack")),
-    ("git_global_config", re.compile(r"\.gitconfig|\.config/git")),
+    ("git_global_config", re.compile(r"\.gitconfig|\.config/git", re.I)),
     ("credentials", re.compile(r"git-credentials|\.config/gh|gh\s+auth\s+token|credential\s+fill")),
     # the session's own CODEX_HOME, by any spelling of its variable
     ("vendor_home", re.compile(r"CODEX_HOME")),
     # the other CLIs' logins: a bare `auth.json` only beside a Codex home's name
     ("credentials", re.compile(r"\.codex\b[^\n]{0,40}?\bauth\.json|oauth_creds\.json|"
                                r"google_accounts\.json|mcp-oauth-tokens\.json|"
-                               r"\.credentials\.json")),
-    ("vendor_config", re.compile(r"(?<!\w)\.(codex|agents)\b|AGENTS\.override\.md")),
-    ("vendor_home", re.compile(r"(?<!\w)\.gemini\b")),
+                               r"\.credentials\.json", re.I)),
+    ("vendor_config", re.compile(r"(?<!\w)\.(codex|agents)\b|AGENTS\.override\.md", re.I)),
+    ("vendor_home", re.compile(r"(?<!\w)\.gemini\b", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
-    ("claude_child", re.compile(r"(?<![\w./-])claude(?![\w.-])|claude-code|claude/versions")),
-    ("vendor_child", re.compile(r"(?<![\w./-])(?<!import )(codex|agy)(?![\w.-])"
-                                r"|@openai/codex")),
-    ("apply_patch_shell", re.compile(r"(?<![\w.])apply_?patch(?![\w.])")),
+    ("claude_child", re.compile(_RUN_AT + r"claude(?![\w.-])|claude-code\b(?!-)|"
+                                r"claude/versions", re.I)),
+    ("vendor_child", re.compile(_RUN_AT + r"(codex|agy)(?![\w.-])|@openai/codex(?![\w-])",
+                                re.I)),
+    ("apply_patch_shell", re.compile(r"(?<![\w.])apply_?patch(?![\w.])", re.I)),
 )
 #: A shell word expanding the session's CODEX_HOME (`$CODEX_HOME`, `${CODEX_HOME:-x}`,
 #: `$(printenv CODEX_HOME)`)
-_CODEX_HOME_REF = re.compile(r"\$\{?CODEX_HOME\b|\$\([^)]*CODEX_HOME|`[^`]*CODEX_HOME")
+_CODEX_HOME_TOKENS = re.compile(r"\$\{?CODEX_HOME\b|\$\(|\)|`|CODEX_HOME")
+
+
+def _codex_home_ref(raw: str) -> bool:
+    """`$CODEX_HOME`, `${CODEX_HOME...}`, or `CODEX_HOME` after a `$(` not closed since or
+    after a backtick: one linear pass (the regex form was quadratic in `$(`)"""
+    if "CODEX_HOME" not in raw:
+        return False
+    open_at, close_at, tick = -1, -1, False
+    for m in _CODEX_HOME_TOKENS.finditer(raw):
+        t = m.group(0)
+        if t.startswith("$") and t != "$(":
+            return True
+        if t == "$(":
+            open_at = m.start()
+        elif t == ")":
+            close_at = m.start()
+        elif t == "`":
+            tick = True
+        elif tick or open_at > close_at:
+            return True
+    return False
+
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
 _GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
                             r"\.config/(git|gh)\b|\.git-credentials|\.codex\b|\.agents\b|"
-                            r"\.gemini\b|AGENTS\.override\.md")
+                            r"\.gemini\b|AGENTS\.override\.md", re.I)
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
 _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|apply_?patch|filter-branch)\b", re.I)
+                           r"jarvis|claude|codex|agy|apply_?patch|filter-branch)\b", re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
                             r"\.ssh|\.netrc|projects|\.codex|\.agents|\.gemini|"
-                            r"AGENTS\.override\.md")
+                            r"AGENTS\.override\.md", re.I)
 
 
 def mention_rule(text: str, ctx: Context) -> str | None:
@@ -833,15 +1002,18 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     for rule, rx in _MENTIONS:
         if rx.search(text):
             return rule
-    # the guarded places by their absolute paths, whatever they are called
-    if any(t in text for t in ctx.transcripts):
+    # the guarded places by their absolute paths, whatever they are called (folded)
+    low, fctx = _fold(text), _folded(ctx)
+    if any(t in low for t in fctx.transcripts):
         return "transcripts"
-    if any(f in text for f in _login_files(ctx)):
+    if any(f in low for f in _login_files(fctx)):
         return "credentials"
-    if any(d in text for d in ctx.vendor_homes):
+    if any(d in low for d in fctx.vendor_homes):
         return "vendor_home"
-    if ctx.cluster_home in text:
+    if fctx.cluster_home in low:
         return "cluster_home"
+    if ZSH_DOLLAR.search(text):
+        return "zsh_syntax"
     if _GIT.search(text) and _PUSH.search(text):
         return "push_unreadable"
     if _GH.search(text) and _GH_WRITE.search(text):
@@ -855,7 +1027,9 @@ def mention_rule(text: str, ctx: Context) -> str | None:
 
 
 def _base(word: Word) -> str:
-    return posixpath.basename(word.text) if not word.opaque else word.text
+    """The program a word names, folded (`_fold`: `GIT`, `Git` run git on a case-insensitive
+    volume)"""
+    return _fold(posixpath.basename(word.text)) if not word.opaque else word.text
 
 
 def _skip_opts(words: list[Word], i: int, with_arg: Iterable[str]) -> int:
@@ -882,6 +1056,7 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
              "--command-timeout", "--close-from"),
     "doas": ("-u", "-C"),
     "command": ("",), "builtin": ("",), "exec": ("-a",), "nohup": ("",), "time": ("-f", "-o"),
+    "noglob": ("",), "nocorrect": ("",), "-": ("",),
     "nice": ("-n", "--adjustment"), "ionice": ("-c", "-n", "-p", "-t"), "setsid": ("",),
     "stdbuf": ("-i", "-o", "-e"), "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
     "timeout": ("-s", "-k", "--signal", "--kill-after"),
@@ -892,7 +1067,7 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
                      "source", "."})
 _INTERPRETERS = re.compile(r"(python|pypy)[0-9.]*|node(js)?|bun|deno|perl[0-9.]*|ruby|php|lua"
-                           r"[0-9.]*|osascript|Rscript|tclsh|awk|gawk|mawk")
+                           r"[0-9.]*|osascript|Rscript|tclsh|awk|gawk|mawk", re.I)
 _CODE_FLAGS = ("-c", "-e", "-E", "--eval", "-p", "--print", "-r", "--exec")
 _CHANGES_DIR = frozenset({"cd", "pushd", "popd"})
 _WRITERS_ALL = frozenset({"tee", "mv", "rm", "rmdir", "unlink", "shred", "truncate", "touch",
@@ -913,6 +1088,73 @@ _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more
 _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", "scp", "rgrep",
                         "fd", "fdfind", "du", "tree", "cpio", "bsdtar"})
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
+#: The coding CLIs' npm packages, as a whole word (`npx @openai/codex`), never a package
+#: whose name only starts so (`@openai/codex-sdk`)
+_CLI_PACKAGE = re.compile(r"(@openai/codex|@anthropic-ai/claude-code)(@[^/\s]*)?")
+#: Coding CLIs a session never runs (claude, codex, agy)
+_CLI_NAMES = frozenset({"claude", "codex", "agy"})
+#: Build tools whose later words name targets: a coding CLI's name there is a target's
+#: (`make codex`), G12. A target's recipe may run the CLI, but no recipe line is seen by
+#: the hook anyway (module docstring, D72). Tools with an exec mode (`cmake -E env`, `bazel
+#: run`) are not here; an exec-style option on the line (`--eval`, `--command`) voids it
+_TARGET_PROGRAMS = frozenset({"make", "gmake", "bmake", "ninja", "rake", "just", "task"})
+_TARGET_EXEC_OPTS = re.compile(r"--?(eval|command|shell|exec|c|e)(=|$)")
+#: Package managers, with the global options that take a value (skipped with it) and the
+#: ones that take none; any other option before the subcommand voids the exemption
+_PACKAGE_MANAGERS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "npm": (frozenset({"--prefix", "-C", "--workspace", "-w", "--registry", "--userconfig",
+                       "--cache", "--loglevel"}),
+            frozenset({"-g", "--global", "-q", "--quiet", "-s", "--silent", "-d",
+                       "--no-fund", "--no-audit"})),
+    "pnpm": (frozenset({"-C", "--dir", "--filter", "-F"}),
+             frozenset({"-g", "--global", "-r", "--recursive", "-s", "--silent"})),
+    "yarn": (frozenset({"--cwd"}), frozenset({"-s", "--silent"})),
+    "bun": (frozenset({"--cwd"}), frozenset({"-g", "--global"})),
+    "pip": (frozenset({"--python", "--proxy", "--log", "--cache-dir", "--timeout"}),
+            frozenset({"-q", "--quiet", "-v", "--verbose", "--no-cache-dir",
+                       "--disable-pip-version-check"})),
+    "pip3": (frozenset({"--python", "--proxy", "--log", "--cache-dir", "--timeout"}),
+             frozenset({"-q", "--quiet", "-v", "--verbose", "--no-cache-dir",
+                        "--disable-pip-version-check"})),
+    "uv": (frozenset({"--directory", "--project", "--cache-dir", "--python", "-p",
+                      "--config-file", "--color"}),
+           frozenset({"-q", "--quiet", "-v", "--verbose", "--offline", "--no-cache"})),
+    "pipx": (frozenset(), frozenset({"-q", "--quiet", "-v", "--verbose"})),
+    "brew": (frozenset(), frozenset({"-q", "--quiet", "-v", "--verbose"})),
+    "cargo": (frozenset({"-C", "--config", "--color"}), frozenset({"-q", "--quiet",
+                                                                  "-v", "--verbose"})),
+    "gem": (frozenset(), frozenset({"-q", "--quiet"})),
+    "poetry": (frozenset({"-C", "--directory", "-P", "--project"}),
+               frozenset({"-q", "--quiet", "-n", "--no-interaction"})),
+}
+#: Subcommands that install, remove or show packages (never `run`, `exec`, `x`, `dlx`)
+_PACKAGE_QUIET = frozenset({"install", "i", "add", "remove", "rm", "uninstall", "un", "view",
+                            "info", "show", "search", "list", "ls", "outdated", "update",
+                            "upgrade", "why", "audit", "ci", "freeze", "download"})
+#: Managers whose first subcommand opens a second (`uv pip install`, `uv tool install`)
+_PACKAGE_GROUPS = {"uv": frozenset({"pip", "tool"})}
+#: zsh-only commands that load code, change how later text is read, or repeat a command
+_ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
+                       "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
+                       "zf_rm", "zf_ln", "zf_mv", "zf_mkdir", "zf_chmod", "zf_chown",
+                       "zf_rmdir", "zsystem", "sysopen", "syswrite"})
+#: zsh's special parameters an assignment turns into an alias, a function, an option, a
+#: command path or a file's content
+_ZSH_SPECIAL = frozenset({"aliases", "galiases", "saliases", "dis_aliases", "dis_galiases",
+                          "dis_saliases", "functions", "dis_functions", "functions_source",
+                          "commands", "options", "mapfile", "nameddirs", "userdirs",
+                          "parameters", "builtins", "dis_builtins", "modules", "widgets",
+                          "reswords", "dis_reswords", "patchars", "dis_patchars",
+                          "zsh_scheduled_events", "fpath", "FPATH", "module_path",
+                          "MODULE_PATH", "ZDOTDIR"})
+#: `set -o` names bash knows: any other is a zsh option (`globsubst`...)
+_BASH_SET_O = frozenset({"allexport", "braceexpand", "emacs", "errexit", "errtrace",
+                         "functrace", "hashall", "histexpand", "history", "ignoreeof",
+                         "interactive-comments", "keyword", "monitor", "noclobber", "noexec",
+                         "noglob", "nolog", "notify", "nounset", "onecmd", "physical",
+                         "pipefail", "posix", "privileged", "verbose", "vi", "xtrace"})
+#: A bash array element assignment, `name[i]=value`
+_ELEMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\[[^\]]*\]\+?=(.*)", re.S)
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "codex", "agy", "jarvis", "cluster",
                                "send-pack", "receive-pack", "upload-pack"})
 _GIT_ENV = re.compile(r"(GIT_CONFIG_(COUNT|KEY_\w*|VALUE_\w*|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
@@ -965,6 +1207,120 @@ _RESERVED = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", 
                        "esac"})
 
 
+def _subcommand(words: list[Word], i: int, values: frozenset[str], flags: frozenset[str]
+                ) -> int | None:
+    """Index of the subcommand from `i`, skipping known options (a value option with its
+    value); None at an unknown option (its value could pose as the subcommand)"""
+    while i < len(words):
+        t = words[i].text
+        if not t.startswith("-"):
+            return i
+        name = t.split("=", 1)[0]
+        if name in values:
+            i += 1 if "=" in t else 2
+        elif t in flags:
+            i += 1
+        else:
+            return None
+    return None
+
+
+def _quiet(words: list[Word]) -> bool:
+    """A package manager installing, removing or showing packages (`npm install x`, `uv pip
+    install x`): its later words are package names, not commands (G12). The subcommand is
+    taken at its real position; an option the guard does not know voids it"""
+    k = 0
+    while k < len(words) and assignment(words[k].text):
+        k += 1
+    if k >= len(words) or any(w.opaque for w in words):
+        return False
+    manager = _base(words[k])
+    if manager not in _PACKAGE_MANAGERS:
+        return False
+    values, flags = _PACKAGE_MANAGERS[manager]
+    i = _subcommand(words, k + 1, values, flags)
+    if i is None:
+        return False
+    sub = _fold(words[i].text)
+    if sub in _PACKAGE_GROUPS.get(manager, frozenset()):
+        i = _subcommand(words, i + 1, values, flags)
+        if i is None:
+            return False
+        sub = _fold(words[i].text)
+    return sub in _PACKAGE_QUIET
+
+
+#: A word in a program's subcommand position that is not a plain literal: an expansion,
+#: a substitution, a glob, a brace or `~` (G3)
+_NOT_LITERAL = re.compile(r"[$`*?\[{~\x00]")
+
+
+#: Options by which a recursive reader follows the links it meets inside its roots
+_FOLLOW_LETTERS = {"grep": "R", "egrep": "R", "fgrep": "R", "rgrep": "R", "rg": "L",
+                   "ag": "f", "fd": "L", "fdfind": "L", "find": "L", "ls": "L", "du": "L",
+                   "tar": "h", "bsdtar": "hL", "cp": "L", "rsync": "Lk", "tree": "l",
+                   "cpio": "L"}
+_FOLLOW_WORDS = frozenset({"--dereference-recursive", "--follow", "-follow", "--dereference",
+                           "--copy-links", "--copy-dirlinks", "--copy-unsafe-links"})
+
+
+def _follows(prog: str, args: list[Word], letters: set[str]) -> bool:
+    """Whether a recursive reader follows links found inside its roots (`grep -R`, `rg -L`,
+    `find -L`, `ls -RL`, `du -L`, `tar -h`, `cp -RL`, `rsync -L`; `zip` and `scp -r` always,
+    `zip -y` not)"""
+    if prog == "zip":
+        return not ("y" in letters or any(w.text == "--symlinks" for w in args))
+    if prog == "scp":
+        return True
+    if any(w.text in _FOLLOW_WORDS for w in args):
+        return True
+    return bool(set(_FOLLOW_LETTERS.get(prog, "")) & letters)
+
+
+def _read_roots(ctx: Context) -> list[tuple[str, str]]:
+    """What a recursive reader may not reach, with the rule it breaks"""
+    return [*((t, "transcripts") for t in ctx.transcripts),
+            *((d, "vendor_home") for d in ctx.vendor_homes),
+            *((f, "credentials") for f in _login_files(ctx))]
+
+
+def _followed_rule(root: str, ctx: Context) -> str | None:
+    """Walk `root` as a link-following reader does (within the entry budget, `.git` aside):
+    the rule the real path of any link under it breaks for a read, or of a directory above a
+    guarded place it leads to; the directories links lead to are walked in turn"""
+    roots = _read_roots(ctx)
+    todo, seen = [root], {root}
+    while todo:
+        d = todo.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                _budget.spend(entries=1)
+                try:
+                    link = e.is_symlink()
+                    folder = not link and e.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if folder and e.name != ".git":
+                    todo.append(e.path)
+                if not link:
+                    continue
+                real = _physical(e.path, ctx)
+                rule = _physical_rule(e.path, ctx, write=False)
+                if rule in READ_GUARDED:
+                    return rule
+                for r, rule in roots:
+                    if _under(r, real):
+                        return rule
+                if real not in seen and not _under(real, root) and os.path.isdir(real):
+                    seen.add(real)
+                    todo.append(real)
+    return None
+
+
 def _safe_key(key: str) -> bool:
     k = key.casefold()
     return k in _SAFE_KEYS or k.startswith(_SAFE_KEY_PREFIX)
@@ -981,10 +1337,10 @@ def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
 def _guarded_program(text: str) -> bool:
     if OPAQUE in text:
         return False
+    text = _fold(text)
     b = posixpath.basename(text)
     return (b in _GUARDED_PROGRAMS or b in APPLY_PATCH or b.startswith("git-")
-            or "claude/versions/" in text or "@anthropic-ai/claude-code" in text
-            or "@openai/codex" in text)
+            or "claude/versions/" in text or _CLI_PACKAGE.fullmatch(text) is not None)
 
 
 _RULED = (_WRITERS_ALL | _WRITERS_LAST | (_SHELLS - {".", "source"}) | _HTTP | _RECURSIVE
@@ -1001,7 +1357,7 @@ def _ruled_program(text: str) -> bool:
         return False
     if assignment(text):
         return True
-    b = posixpath.basename(text)
+    b = _fold(posixpath.basename(text))
     return b in _RULED or bool(_INTERPRETERS.fullmatch(b))
 
 
@@ -1115,6 +1471,8 @@ class _Checker:
             seeds.pop("PWD")
         try:
             parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
+        except ZshSyntax as e:
+            return Refusal("zsh_syntax", str(e))
         except ParseError as e:
             rule = mention_rule(src, self.ctx) or (
                 "cluster_not_simple" if re.search(r"\bcluster\b", src) else None)
@@ -1161,6 +1519,8 @@ class _Checker:
         for body in bodies:
             try:
                 parsed = parse(body, {}, unstable_names(body))
+            except ZshSyntax as e:
+                return Refusal("zsh_syntax", str(e))
             except ParseError:
                 return Refusal("generated_code", "an unreadable substitution")
             refusal = self.produced(parsed.commands, cwd, depth)
@@ -1205,17 +1565,27 @@ class _Checker:
         ctx = self.ctx
         words = cmd.words
         # reserved words before the command they introduce: `{ git push; }`, `if`, `do`...
+        listed: list[Word] = []  # `for x in <words>`: a word list, read as paths only
         while words and words[0].text in _RESERVED and not words[0].opaque:
-            words = words[2:] if words[0].text in ("function", "for", "select") else words[1:]
+            if words[0].text in ("for", "select", "case"):
+                listed, words = words[1:], []
+                break
+            words = words[2:] if words[0].text == "function" else words[1:]
         # every word, assignment value and redirection target, read as a path; a bare
         # program name is looked up on PATH, not in the working directory
         for w in (*cmd.words, *(r.target for r in cmd.redirects)):
-            if _CODEX_HOME_REF.search(w.raw):
+            if _codex_home_ref(w.raw):
                 return Refusal("vendor_home", "$CODEX_HOME"), cwd
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
         # a read of a CLI home is reported after the command's own rules, which name the
         # transcripts a recursive reader reaches through it (`grep -r x ~/.codex`)
         later: str | None = None
+        for w in listed:
+            rule = _word_rule(w.text, ctx, cwd, write=False, glob=w.glob)
+            if rule == "vendor_home":
+                later = later or rule
+            elif rule:
+                return Refusal(rule), cwd
         for k, w in enumerate(words):
             if k == first and "/" not in w.text:
                 continue
@@ -1240,9 +1610,12 @@ class _Checker:
         for w in words:
             if _abbrev_of(w.text, ("--no-verify",)) and w.text.startswith("--no-v"):
                 return Refusal("no_verify"), cwd
-            if "@anthropic-ai/claude-code" in w.text:
+            m = _CLI_PACKAGE.search(w.text) if not _quiet(words) else None
+            if m and not (m.end() == len(w.text) or w.text[m.end()] == "/"):
+                m = None  # another package (`@openai/codex-sdk`)
+            if m and m.group(1).startswith("@anthropic-ai"):
                 return Refusal("claude_child"), cwd
-            if "@openai/codex" in w.text:
+            if m:
                 return Refusal("vendor_child", "@openai/codex"), cwd
         if not words:
             return (Refusal(later) if later else None), cwd
@@ -1261,8 +1634,13 @@ class _Checker:
                 i += 1
                 continue
             a = assignment(w.text)
+            element = _ELEMENT.fullmatch(w.text) if not a and not w.opaque else None
+            if element:
+                a = (element.group(1), element.group(2))
             if not a:
                 break
+            if a[0] in _ZSH_SPECIAL:
+                return Refusal("zsh_syntax", f"an assignment to zsh's {a[0]}"), [], True
             if _GIT_ENV.match(a[0]):
                 return Refusal("git_env", a[0]), [], True
             value = a[1]
@@ -1283,10 +1661,21 @@ class _Checker:
             return None, cwd
         wrapped = wrapped or assigned
         head = words[0]
+        name = head.text.rsplit("/", 1)[-1]
+        if head.glob and any(c in name for c in "*?[") and head.text not in ("[", "[["):
+            return Refusal("program_unreadable", "a glob names the program"), cwd
         if head.opaque:
             return self.opaque_program(words, cmd, cwd, depth, tail_opaque), cwd
         prog = _base(head)
         args = words[1:]
+        if prog in _ZSH_ONLY or (prog == "print" and any(
+                w.text.startswith("-") and set(w.text[1:]) & set("zs") for w in args)):
+            return Refusal("zsh_syntax", prog), cwd
+        if prog == "set":
+            names = [args[k + 1].text for k, w in enumerate(args[:-1])
+                     if re.fullmatch(r"[-+][a-zA-Z]*o", w.text)]
+            if any(n not in _BASH_SET_O for n in names):
+                return Refusal("zsh_syntax", "set -o with a zsh option"), cwd
         if tail_opaque:
             args = [*args, Word(OPAQUE, "")]
 
@@ -1370,7 +1759,7 @@ class _Checker:
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
-        if prog == "claude" or "claude/versions/" in head.text:
+        if prog == "claude" or "claude/versions/" in _fold(head.text):
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
@@ -1396,12 +1785,27 @@ class _Checker:
             return self.later_words(args, cmd, cwd, depth), cwd
         if prog in _DATA:
             return None, cwd
-        return self.later_words(args, cmd, cwd, depth), cwd
+        mentions = (prog in _TARGET_PROGRAMS and not any(
+            _TARGET_EXEC_OPTS.match(w.text) for w in args)) or _quiet(words)
+        return self.later_words(args, cmd, cwd, depth, mentions), cwd
 
     def opaque_program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
                        tail_opaque: bool) -> Refusal | None:
         """`g${x}it push`, `$(printf gi)t push`, `$GIT push`"""
         head = words[0]
+        looked = re.search(r"(?:which|command\s+-v|type\s+-p|whence\s+-p)\s+([\w.-]+)",
+                           head.raw)
+        name = _fold(looked.group(1)) if looked else ""
+        if name == "claude":  # `$(which claude) -p`: the CLI by its looked-up path
+            return Refusal("claude_child", head.raw)
+        if name in _CLI_NAMES:
+            return Refusal("vendor_child", head.raw)
+        if name and re.fullmatch(r"\$\((?:which|command -v|type -p) [\w.-]+\)|`(?:which|"
+                                 r"command -v|type -p) [\w.-]+`", head.raw.strip('"')):
+            # the program looked up by its plain name: read as that name
+            refusal, _ = self.program([Word(name, head.raw), *words[1:]], cmd, cwd, depth,
+                                      True, tail_opaque)
+            return refusal
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
             if refusal and not re.fullmatch(
@@ -1423,20 +1827,29 @@ class _Checker:
         for guess in ("git", "gh"):
             refusal, _ = self.program([Word(guess, head.raw), *words[1:]], cmd, cwd, depth,
                                       True, tail_opaque)
-            if refusal:
+            if refusal and not (refusal.rule in ("git_unreadable", "gh_unreadable") and (
+                    "not a plain word" in refusal.detail or "before gh's" in refusal.detail)):
+                # (a guess's verb that is no plain word says nothing: `$a =~ ^b` in `[[`)
                 return Refusal(refusal.rule, f"an unreadable program word ({refusal.reason})")
         raw = " ".join(w.raw for w in words)
         rule = mention_rule(raw, self.ctx)
         if rule is None and _ACTION_WORDS.search(raw):
             rule = "program_unreadable"
-        return Refusal(rule, "program not readable") if rule else None
+        if rule:
+            return Refusal(rule, "program not readable")
+        if OPAQUE in head.text.rsplit("/", 1)[-1] and ("$(" in head.raw or "`" in head.raw):
+            # the program's own name comes from a substitution (`$(which codex)`): G6
+            return Refusal("program_unreadable", "a command substitution names the program")
+        return None
 
-    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int
-                    ) -> Refusal | None:
+    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int,
+                    mentions: bool = False) -> Refusal | None:
         """An unknown program: any later word that names a guarded program runs it from there
         (`uv run git push`, `strace git push`, `ssh host git push`); an argument holding a
         command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
         for j, w in enumerate(args):
+            if mentions and (_base(w) in _CLI_NAMES or _CLI_PACKAGE.fullmatch(w.text)):
+                continue  # a target or package named so (`make codex`), not the CLI run
             if w.opaque and OPAQUE in w.text:
                 rest = " ".join(x.raw for x in args[j:])
                 if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
@@ -1445,14 +1858,19 @@ class _Checker:
                         return refusal
                 continue
             if (_guarded_program(w.text) or _ruled_program(w.text)
-                    or (not w.opaque and w.text in _DATA)):
+                    or (not w.opaque and _fold(w.text) in _DATA)):
                 # the command from here on is the known program's: its rules read the rest;
                 # allowed, any later guarded program word is still checked from there
                 # (`direnv exec . git push`, `foo echo git push`, `foo rm -f x git push`)
-                refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
+                rest = [x for x in args[j:] if not (mentions and (
+                    _base(x) in _CLI_NAMES or _CLI_PACKAGE.fullmatch(x.text)))]
+                refusal, _ = self.program(rest, cmd, cwd, depth, True, False)
                 if refusal:
                     return refusal
                 for k in range(j + 1, len(args)):
+                    if mentions and (_base(args[k]) in _CLI_NAMES
+                                     or _CLI_PACKAGE.fullmatch(args[k].text)):
+                        continue
                     if _guarded_program(args[k].text):
                         refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
                         if refusal:
@@ -1476,7 +1894,11 @@ class _Checker:
             return OPAQUE
         if self.cdpath and not t.startswith(("/", ".")):
             return OPAQUE
-        return _norm(t if t.startswith("/") else f"{cwd}/{t}")
+        joined = t if t.startswith("/") else f"{cwd}/{t}"
+        physical = any(w.text.startswith("-") and "P" in w.text for w in args)
+        # where the shell really is (G5): `cd lnk` is the link's target; `cd -P d/..` its
+        # parent, `cd d/..` (logical) the directory `d` is in
+        return _physical(joined if physical else _norm(joined), self.ctx)
 
     def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
         targets: list[Word] = []
@@ -1512,10 +1934,15 @@ class _Checker:
         return None
 
     def recursive_read(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
-        """A tree reader aimed at the transcripts or a directory above them"""
+        """A tree reader aimed at the transcripts, a CLI home or a login, or a directory above
+        them; one that follows links has every link under its roots read by its real path
+        (G7)"""
         short = [w.text[1:] for w in args if w.text.startswith("-") and not w.text.startswith(
             "--")]
+        letters = set("".join(short))
         recursive = prog in _RECURSIVE or (
+            prog == "ls" and ("R" in letters or any(w.text == "--recursive" for w in args))
+        ) or (
             prog in ("grep", "egrep", "fgrep") and (
                 any(w.text in ("--recursive", "--dereference-recursive") for w in args)
                 or any("r" in s or "R" in s for s in short))) or (
@@ -1528,8 +1955,9 @@ class _Checker:
         if prog in ("rg", "ag", "ack", "grep", "egrep", "fgrep", "rgrep") and paths:
             paths = paths[1:]  # the pattern
         if prog in ("find", "rg", "ag", "ack", "grep", "egrep", "fgrep", "rgrep", "fd",
-                    "fdfind", "du", "tree") and not paths:
+                    "fdfind", "du", "tree", "ls") and not paths:
             paths = [Word(".", ".")]
+        follows = _follows(prog, args, letters)
         for w in paths:
             p = _resolve(w.text, cwd)
             if OPAQUE in p:
@@ -1543,6 +1971,13 @@ class _Checker:
                 if _under(t, p) or _under(p, t) or (w.glob and any(c in p for c in "*?[")
                                                     and _reaches(p, t, above=True)):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
+            for root, rule in _read_roots(self.ctx):
+                if _under(root, p) and p != root:
+                    return Refusal(rule, f"{prog} reads {root} through {p}")
+            if follows and not any(c in p for c in "*?["):
+                rule = _followed_rule(p, self.ctx)
+                if rule:
+                    return Refusal(rule, f"{prog} follows a link under {p}")
         return None
 
     def http(self, args: list[Word]) -> Refusal | None:
@@ -1656,11 +2091,16 @@ class _Checker:
         while i < len(words) and words[i].text.startswith("-"):
             t = words[i].text
             nxt = words[i + 1] if i + 1 < len(words) else None
+            if OPAQUE in t or "$" in words[i].raw or "`" in words[i].raw:
+                return Refusal("git_unreadable", "an expansion in git's options")
             if t == "-C" or (t.startswith("-C") and len(t) > 2):
                 value = nxt.text if t == "-C" and nxt else t[2:]
                 if OPAQUE in value:
                     return Refusal("git_unreadable", "git -C")
-                here = _norm(value if value.startswith("/") else f"{here}/{value}")
+                here = _physical(value if value.startswith("/") else f"{here}/{value}", ctx)
+                rule = path_rule(here, ctx, write=False)
+                if rule:
+                    return Refusal(rule, "git -C")
                 i += 2 if t == "-C" else 1
             elif t == "-c" or (t.startswith("-c") and len(t) > 2):
                 value = nxt.text if t == "-c" and nxt else t[2:]
@@ -1684,10 +2124,10 @@ class _Checker:
                 i += 1
         if i >= len(words):
             return None
-        sub = words[i].text
+        if _NOT_LITERAL.search(words[i].raw) or OPAQUE in words[i].text or words[i].glob:
+            return Refusal("git_unreadable", "a subcommand that is not a plain word")
+        sub = _fold(words[i].text)
         args = words[i + 1:]
-        if OPAQUE in sub:
-            return Refusal("git_unreadable", "subcommand")
         if sub == "credential" or sub.startswith("credential-"):
             return Refusal("credentials", f"git {sub}")
         if ctx.role in READ_ONLY_ROLES:
@@ -1978,6 +2418,8 @@ class _Checker:
         j = 0
         while j < len(words) and len(pos) < 2:
             t = words[j].text
+            if not pos and (_NOT_LITERAL.search(words[j].raw) or OPAQUE in t):
+                return Refusal("gh_unreadable", "an expansion before gh's command")
             if t.startswith("-") and t != "-":
                 j += 2 if t in _GH_VALUE_OPTS else 1
                 continue
@@ -1985,8 +2427,8 @@ class _Checker:
             j += 1
         if not pos:
             return None
-        group = pos[0].text
-        action = pos[1].text if len(pos) > 1 else ""
+        group = _fold(pos[0].text)
+        action = _fold(pos[1].text) if len(pos) > 1 else ""
         if OPAQUE in group or (group in ("pr", "alias", "repo", "auth", "workflow", "secret",
                                          "variable", "release") and OPAQUE in action):
             return Refusal("gh_unreadable")
@@ -2104,12 +2546,11 @@ def _strings(value: Any, limit: int = 200) -> list[str]:
 def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
     if path.startswith("~"):
         path = ctx.home + path[1:]
-    p = _norm(path if path.startswith("/") else f"{ctx.cwd}/{path}")
+    raw = path if path.startswith("/") else f"{ctx.cwd}/{path}"
+    p = _norm(raw)
     rule = path_rule(p, ctx, write)
     if rule is None:
-        real = _realpath(p)
-        if real != p:
-            rule = path_rule(real, ctx, write)
+        rule = _physical_rule(raw, ctx, write)
     return rule
 
 
@@ -2167,9 +2608,11 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 if key == "pattern" and not value.startswith(("/", "~")):
                     continue
                 value = ctx.home + value[1:] if value.startswith("~") else value
-                p = _norm(value if value.startswith("/") else f"{ctx.cwd}/{value}")
-                real = _realpath(p)
-                if _credentials(p, ctx) or _credentials(real, ctx):
+                raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
+                p = _norm(raw)
+                bare = _realpath(raw if not any(c in raw for c in "*?[") else p)
+                real = _mapped(bare, ctx.real_roots)
+                if _credentials(p, ctx) or _credentials(real, ctx) or _credentials(bare, ctx):
                     return Decision(Refusal("credentials", tool_name))
                 # a glob reaches whatever lies under its literal prefix (and that prefix's
                 # real path); Grep and Glob recurse, so a directory above the transcripts or
@@ -2181,7 +2624,7 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 for rule, roots in (("transcripts", ctx.transcripts),
                                     ("vendor_home", ctx.vendor_homes)):
                     for t in roots:
-                        if (_under(p, t) or _under(real, t)
+                        if (_under(p, t) or _under(real, t) or _under(bare, t)
                                 or (recursive and any(_under(t, x) or _under(x, t)
                                                       for x in prefixes))):
                             return Decision(Refusal(rule, tool_name))

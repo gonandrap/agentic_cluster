@@ -89,14 +89,16 @@ def test_the_hard_deadline_is_one_budget_above_the_cooperative_one():
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="Linux: /home is a plain directory")
 def test_home_is_listed_on_linux():
-    assert not any(r == "/home" or "/home".startswith(r + "/") for r in guards.AUTOMOUNT_ROOTS)
+    assert not any(r == "/home" or "/home".startswith(r + "/")
+                   for r in guards.automount_roots())
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS automount points")
 def test_macos_automount_roots_match_by_prefix(tmp_path):
-    assert "/net" in guards.AUTOMOUNT_ROOTS
-    assert "/System/Volumes/Data/home" in guards.AUTOMOUNT_ROOTS
-    assert "/Volumes" not in guards.AUTOMOUNT_ROOTS
+    roots = guards.automount_roots()
+    assert "/net" in roots
+    assert "/System/Volumes/Data/home" in roots
+    assert "/Volumes" not in roots
 
 
 def test_a_glob_in_the_sessions_own_tree_under_an_automount_root_is_listed(tmp_path,
