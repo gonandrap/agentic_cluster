@@ -13,7 +13,7 @@ cluster only through the public verbs (`cluster <verb> --json`) and to GitHub on
 | Questions | Client-owned questions (from `question` events, or `escalated` to `client`, text read through `status --order`) are recorded, shown once, reminded after `remind_minutes`, and answered with `cluster client answer`. A question whose text cannot be read now is not recorded: its event is handled again next tick. The answer is recorded first, then delivered with `cluster answer`; a delivery that fails for now is retried with backoff, one the cluster refuses (exit 1 or 2) is final and shows in the inbox as `failed` with the reason. A question you already answered (an interim `wait`) takes another `cluster client answer`: on a `ci_not_reported` question it replaces your answer and the queue applies it (`skip-check` under the usual rules); otherwise the cluster mails it to the asker as a follow-up and the question stays answered. |
 | PR ready | `ready_for_main` is shown once per head SHA. The loop polls the PR with `gh pr view <n> --repo <owner/name> --json state,url,reviews,comments` every `poll_seconds` (backing off while `gh` fails) and sends `cluster feedback --kind merged`, `closed`, or `review --text`. Only these send the cluster back to work, each once: a CHANGES_REQUESTED review, or a COMMENTED review or a PR comment by `review_login` (default: the repo's owner) starting with `review_marker` (default `/cluster`; the marker is stripped). Bots (`[bot]` logins), approvals and other comments are ignored. While the round that feedback started runs (`running`, `paused`, `finishing`), the PR is still polled and new review feedback is relayed the same way: the cluster mails it to the lead without changing the order's state. Merged and closed are relayed only from `ready`. |
 | Learnings | Each `learning` event is filed once through `learn_cmd` (default: appended to `$CLUSTER_HOME/client/learnings.md`). A learning that fails is retried with backoff and listed under `failing_learnings`; it never blocks the others. |
-| Problems | `failed`, `stalled`, `command_failed`, `rejected`, `merged`, `cancelled` become notices. A `stalled` event with `reason: reopen_idle` (design 3.11: a reopened worker idle with no new commit) is worded as such and listed under `stalled` with its `reason` and `task_id`; so is one with `reason: worker_idle` (a running task's worker idle with nothing delivered, asked or mailed: the lead was told), `reason: review_stuck` (design 3.10: a PR's reviewer re-driven `review_redrives` times with no verdict; also `pr`; `cluster pause` then `cluster resume` tries the review again) and `reason: turn_error` (a session whose turns keep ending on an API error, past its re-drives). Every `minutes` on a `stalled` event counts unpaused time only. An order held at `finishing` by another order for `wait_minutes` or longer becomes one `[waiting <order>]` notice per wait (not per tick), naming the blocking order and its PR to the default branch, whose merge clears it. |
+| Problems | `failed`, `stalled`, `command_failed`, `rejected`, `merged`, `cancelled` become notices. A `stalled` event with `reason: reopen_idle` (design 3.11: a reopened worker idle with no new commit) is worded as such and listed under `stalled` with its `reason` and `task_id`; so is one with `reason: worker_idle` (a running task's worker idle with nothing delivered, asked or mailed: the lead was told), `reason: review_stuck` (design 3.10: a PR's reviewer re-driven `review_redrives` times with no verdict; also `pr`; `cluster pause` then `cluster resume` tries the review again) and `reason: turn_error` (a session whose turns keep ending on an API error, past its re-drives). Every `minutes` on a `stalled` event counts unpaused time only. A `guard_unknown` event (design 3.2: the push guard could not read the clone's git config for `guard_unknown_after` ticks in a row, its `git` killed or timed out) becomes one `[guard_unknown <order>]` notice per streak; nothing is held, the guard keeps retrying, and `cluster doctor` names the order until it looks again. An order held at `finishing` by another order for `wait_minutes` or longer becomes one `[waiting <order>]` notice per wait (not per tick), naming the blocking order and its PR to the default branch, whose merge clears it. |
 | Contract | Every reply and every event must carry `contract: 1`. Another contract, or `schema_too_new`, stops `client run` with a `[halted]` notice and `halted` in `client inbox`; nothing of that reply is taken in. |
 
 The contract has no budget or usage-limit event (design 1: usage is reported only), so there is
@@ -22,7 +22,8 @@ nothing of that kind to surface yet.
 ## Commands
 
 ```bash
-cluster client run                        # the loop; Ctrl-C or SIGTERM ends it after the tick
+cluster client run                        # the loop; Ctrl-C or SIGTERM ends it after the step in flight
+cluster client unit                       # a systemd user unit for it (below)
 cluster client run --once                 # one tick (for cron or a test)
 cluster client push examples/orders/feature.toml
 cluster client push --check my-order.toml # validate only
@@ -43,6 +44,40 @@ cluster answer q-1a2b3c4d "Use SQLite" --project app --command-id c-1   # the ve
 Only one `client run` at a time (`flock` on `$CLUSTER_HOME/client.lock`); a second one exits with
 `client_running`. Every command prints one JSON object (`--json`: on one line); `run` also prints
 its notices, one line each, before that object.
+
+## Running the loop as a service
+
+`cluster client unit` prints a systemd user unit for `client run`, as `cluster supervisor unit`
+does for the supervisor: the absolute `cluster`, `CLUSTER_HOME` and the `PATH` captured when it
+is printed, `Restart=on-failure`, `After=cluster-supervisor.service`, and `KillMode=mixed` with
+`TimeoutStopSec=90`. A stop sends SIGTERM to the loop only: the step in flight (a `cluster` or
+`gh pr view` child included) runs to its end, no later step of the tick starts, and the loop
+exits 0. Each step is resumable from `client/state.json`, so the next start continues.
+
+```bash
+cluster client unit > ~/.config/systemd/user/cluster-client.service
+systemctl --user daemon-reload
+systemctl --user enable --now cluster-client
+```
+
+**Moving off the transient unit.** A loop started with `systemd-run --user --unit=cluster-client
+... client run` runs in a transient unit: it has no file, is gone once stopped, and its
+`KillMode` is the default (every child signalled). One-time migration, at a quiet moment (no
+session `working` or `spawning`):
+
+```bash
+cluster client unit > ~/.config/systemd/user/cluster-client.service   # with CLUSTER_HOME set
+systemctl --user kill --kill-whom=main --signal=SIGTERM cluster-client  # the loop only
+while systemctl --user is-active --quiet cluster-client; do sleep 1; done
+systemctl --user reset-failed cluster-client 2>/dev/null || true       # forget the transient unit
+systemctl --user daemon-reload
+systemctl --user enable --now cluster-client
+systemctl --user cat cluster-client | grep -E 'KillMode|ExecStart'     # the file, not a transient
+```
+
+The supervisor's unit file is replaced the same way (`cluster supervisor unit >
+~/.config/systemd/user/cluster-supervisor.service`, `daemon-reload`): the new one adds
+`KillMode=mixed` and `TimeoutStopSec=180`; it takes effect at the unit's next start.
 
 ## The body of the PR to the default branch
 

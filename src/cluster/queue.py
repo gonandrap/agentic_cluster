@@ -73,6 +73,7 @@ from . import (
     ghcmd,
     gitcmd,
     graph,
+    interrupt,
     layout,
     machines,
     mainsync,
@@ -282,7 +283,12 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
             result.busy = True
         except (ghcmd.GhError, gitcmd.GitError) as exc:
             result.error = str(exc)
-            qs.record_error(ctx, "gh" if isinstance(exc, ghcmd.GhError) else "git", str(exc))
+            if exc.interrupted and interrupt.stopping():
+                # killed while the supervisor stops: not a failure, the next run retries it
+                result.error = f"interrupted: {exc}"
+            else:
+                qs.record_error(ctx, "gh" if isinstance(exc, ghcmd.GhError) else "git",
+                                str(exc))
         except VerbError as exc:  # a backstop: a refusal is recorded and told, never raised
             if isinstance(exc, (db.Busy, StateChanged)):
                 raise  # a race: the caller's retry handles it, as before
@@ -295,16 +301,25 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
 
 
 def _run(ctx: Ctx) -> None:
+    """The order's queue steps in order; while the process stops (`interrupt.stopping`) the
+    step in flight finishes and no later one starts (each is crash-safe: the next run picks
+    up where this one stopped)"""
     state = ctx.order()["state"]
     prepush.ensure_guard(ctx.clone, ctx.home)
     qs.fetch(ctx)
     _tidy(ctx)
     _close_cancelled(ctx)
     _ci_answers(ctx)
+    if interrupt.stopping():
+        return
     if state == "running":
         mainsync.sync_main(ctx, force=False)
+    if interrupt.stopping():
+        return
     if state in QUEUE_STATES:
         _queue_step(ctx)
+    if interrupt.stopping():
+        return
     state = ctx.order()["state"]
     if state == "running":
         _red_watch(ctx)
@@ -514,7 +529,9 @@ def _queue_synced(ctx: Ctx, reviewed: str, head: str) -> bool:
             if qs.clean_merge_tree(ctx, ps[0], ps[1]) != qs.tree(ctx, sha):
                 return False
             sha = ps[0]
-    except gitcmd.GitError:
+    except gitcmd.GitError as exc:
+        if exc.interrupted:
+            raise  # git did not answer: nothing is decided about the review
         return False
     return False
 
@@ -641,6 +658,8 @@ def _sync(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, base_sh
     try:
         ghcmd.run(["pr", "update-branch", str(number)], repo=ctx.repo)
     except ghcmd.GhError as exc:
+        if exc.interrupted:
+            raise  # no answer from gh: the intent stays, the next tick looks again
         files = _conflicts(ctx, base_sha, head_ref)
         if files:
             listed = "\n".join(f"- {f}" for f in files)
@@ -1019,6 +1038,8 @@ def _merge(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, verifi
             ghcmd.merge_pr(ctx.repo, number, method=method, match_head=verified,
                            base=ctx.branch, default_branch=ctx.default_branch)
         except ghcmd.GhError as exc:
+            if exc.interrupted:
+                raise  # the merge may have landed: the intent stays, as after a crash
             cur["intent"] = None
             _save_current(ctx, cur)
             if HEAD_MOVED.lower() in exc.stderr.lower():
