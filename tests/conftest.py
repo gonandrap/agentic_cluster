@@ -11,7 +11,7 @@ from typing import Any
 import homeguard
 import pytest
 from fakes.fake_claude import FakeClaude
-from fakes.fake_codex import FakeCodex
+from fakes.fake_codex import FAKE_MODELS_CACHE, FakeCodex
 from fakes.fake_gh import FakeGh
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
 
@@ -68,6 +68,9 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-config"))
     monkeypatch.setenv("GH_CONFIG_DIR", str(root / "gh-config"))
     monkeypatch.setenv("CODEX_HOME", str(root / "codex-home"))
+    # the model catalog a real `codex` keeps there, which direct tool mode copies (D70)
+    (root / "codex-home").mkdir()
+    (root / "codex-home" / "models_cache.json").write_text(json.dumps(FAKE_MODELS_CACHE))
     for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO", "CODEX_API_KEY"):
         monkeypatch.delenv(var, raising=False)
 

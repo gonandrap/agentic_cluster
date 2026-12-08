@@ -164,6 +164,14 @@ class CliMissing(StartFailed):
     code = "cli_missing"
 
 
+class CatalogMissing(StartFailed):
+    """A Codex session in direct tool mode needs the model catalog the CLI keeps in the
+    user's Codex home (`models_cache.json`); without one nothing can start until the user runs
+    `codex` once (decision D70)"""
+
+    code = "codex_catalog_missing"
+
+
 class VendorMissing(StartFailed):
     """The session's vendor has no enabled adapter here: nothing could run it"""
 
@@ -636,7 +644,13 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
     if not v.available(base):
         _lose(conn, sid, CliMissing.code, home=home)
         raise CliMissing(f"{v.cli} is not on PATH", session_id=sid)
-    composed = _compose(conn, row, order, cluster_bin, home)
+    try:
+        composed = _compose(conn, row, order, cluster_bin, home)
+    except CatalogMissing as e:
+        # the environment, as a missing CLI: the row is lost, the order pauses (D70)
+        _lose(conn, sid, e.code, home=home, detail=e.detail[:300])
+        e.fields.update(session_id=sid)
+        raise
     composed.write()
     _guard(conn, row, order, config, home)
     ref = ref_of(conn, row, home)

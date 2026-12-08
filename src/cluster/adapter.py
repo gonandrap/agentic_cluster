@@ -2,14 +2,14 @@
 merge queue's session seam (`SessionsAdapter`, `queuestate.Sessions`), and what a start that
 failed for a reason outside the session means for its order (`note_start_failure`).
 
-**Start failures that are the environment's, not the session's** (`usage_limit`,
-`auth_failed`, `cli_missing`) never burn a respawn: the order is paused with the reason (a
-`running` order moves to `paused`, any other live state is held in place:
-`commands_apply.pause_order`), and nothing of the order is started again
-before `until`: the reset time the CLI printed when it can be read ("resets 3pm", or a
-`|<unix seconds>` suffix), else a doubling backoff from `BACKOFF_FIRST_S` to `BACKOFF_MAX_S`.
-A usage-limit pause is lifted by the supervisor at `until`; the others need the user's
-`resume` (an expired login, a missing CLI).
+**Start failures that are the environment's, not the session's** (`usage_limit`, `auth_failed`,
+`cli_missing`, `config_invalid`, `codex_catalog_missing`) never burn a respawn: the order is
+paused with the reason (a `running` order moves to `paused`, any other live state is held in
+place: `commands_apply.pause_order`), and nothing of the order is started again before `until`:
+the reset time the CLI printed when it can be read ("resets 3pm", or a `|<unix seconds>`
+suffix), else a doubling backoff from `BACKOFF_FIRST_S` to `BACKOFF_MAX_S`. A usage-limit pause
+is lifted by the supervisor at `until`; the others need the user's `resume` (an expired login, a
+missing CLI or Codex model catalog).
 
 **The hook path never fails open.** The `cluster` executable every session's hook command
 names is an absolute path resolved when the supervisor starts (`resolve_cluster_bin`: the
@@ -41,7 +41,8 @@ from .errors import VerbError
 from .orders import order_row
 
 #: Start failures caused by the environment: the order waits, no respawn is counted
-ENV_FAILURES = ("usage_limit", "auth_failed", "cli_missing", "config_invalid")
+ENV_FAILURES = ("usage_limit", "auth_failed", "cli_missing", "config_invalid",
+                "codex_catalog_missing")
 LIMIT_KEY = "supervisor/{order_id}/limit"
 BACKOFF_FIRST_S = 300.0
 BACKOFF_MAX_S = 3600.0

@@ -67,12 +67,24 @@ def test_compose_golden_and_parsed_back(role):
     host_dir = f"{CH}.hosts/clusters/{CID}/s-{ROLES.index(role) + 1:08x}"
     assert out.host_dir == host_dir and out.env == {"CODEX_HOME": f"{host_dir}/codex-home"}
     assert set(out.files) == {f"{host_dir}/codex-home/config.toml",
-                              f"{host_dir}/codex-home/hooks.json"}
+                              f"{host_dir}/codex-home/hooks.json",
+                              f"{host_dir}/codex-home/model_catalog.json"}
     config_text, hooks_text = file_of(out, "config.toml"), file_of(out, "hooks.json")
     _golden(f"codex-config-{role}.toml", config_text)
     _golden(f"codex-hooks-{role}.json", hooks_text)
     config = tomllib.loads(config_text)
     assert "model" not in config and "model_reasoning_effort" not in config
+    # direct tool mode (D70): the user's catalog with every model direct, named twice
+    assert config["model_catalog_json"] == f"{host_dir}/codex-home/model_catalog.json"
+    assert out.settings["tool_mode"] == "direct"
+    assert out.settings["model_catalog"] == config["model_catalog_json"]
+    assert [m["tool_mode"] for m in json.loads(file_of(out, "model_catalog.json"))[
+        "models"]] == ["direct", "direct"]
+    pre_command = json.loads(hooks_text)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert (f" --tool-mode direct --codex-home {host_dir}/codex-home --codex-cwd "
+            f"{ctx(role).cwd} PreToolUse") in pre_command
+    assert "--tool-mode" not in json.loads(hooks_text)["hooks"]["PostToolUse"][0]["hooks"][0][
+        "command"]
     assert (config["approval_policy"], config["sandbox_mode"]) == ("never", "workspace-write")
     assert config["developer_instructions"] == bundle.agent_for("codex", role).prompt
     assert config["web_search"] == "disabled" and config["check_for_update_on_startup"] is False
@@ -357,7 +369,7 @@ def _hook_call(command: str, payload: dict, cwd: Path) -> subprocess.CompletedPr
 @pytest.fixture
 def worker_hook(cluster_home, cluster_bin, tmp_path):
     home = str(cluster_home)
-    out = V.compose(harness.load_default(), "worker",
+    out = V.compose(code_mode(tmp_path), "worker",
                     ctx("worker", home=home, user_home=str(tmp_path / "test-user-home"),
                         cluster_bin=cluster_bin))
     pre = json.loads(file_of(out, "hooks.json"))["hooks"]["PreToolUse"][0]["hooks"][0]  # type: ignore[arg-type]
@@ -546,10 +558,11 @@ def test_the_hook_command_names_the_resolved_codex_home(tmp_path):
     assert V.user_dir({}, str(tmp_path)) == os.path.realpath(tmp_path / ".codex")
     assert V.user_dir({"CODEX_HOME": "relative"}, str(tmp_path)) == os.path.realpath(
         tmp_path / ".codex")
+    (real / "models_cache.json").write_text(json.dumps({"models": [{"slug": "m"}]}))
     out = V.compose(harness.load_default(), "worker",
                     ctx("worker", home=str(tmp_path / "ch"), vendor_home=str(real)))
     pre = json.loads(file_of(out, "hooks.json"))["hooks"]["PreToolUse"][0]["hooks"][0]  # type: ignore[arg-type]
-    assert f" --vendor-home {real} PreToolUse" in pre["command"]
+    assert f" --vendor-home {real} --tool-mode direct " in pre["command"]
     assert out.settings["user_codex_home"] == str(real)
     # the session's auth.json links into the home the hook guards, whatever the env says
     V.prepare_host(out.settings, {"CODEX_HOME": "/elsewhere"})
@@ -669,6 +682,13 @@ def test_the_security_settings_are_passed_as_overrides_too():
 
 
 # -- the bundle's `vendors` table
+
+
+def code_mode(tmp_path: Path) -> harness.Bundle:
+    """The default bundle in code tool mode (D70): for payloads made by hand, which no rollout
+    backs (direct mode refuses every such shell call)"""
+    return harness.load(_bundle_copy(tmp_path / "code-mode", lambda m: m["vendors"][
+        "codex"].update(tool_mode="code")))
 
 
 def _bundle_copy(tmp_path: Path, mutate=None) -> Path:
@@ -945,7 +965,7 @@ def test_goal_and_clock_tools_are_harmless(worker_hook, tool):
 @pytest.fixture
 def role_hook(cluster_home, cluster_bin, tmp_path):
     def make(role: str) -> tuple[str, Path]:
-        out = V.compose(harness.load_default(), role,
+        out = V.compose(code_mode(tmp_path / role), role,
                         ctx(role, home=str(cluster_home),
                             user_home=str(tmp_path / "test-user-home"), cluster_bin=cluster_bin))
         assert isinstance(out, hosted.HostedComposed)

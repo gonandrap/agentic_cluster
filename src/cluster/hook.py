@@ -46,7 +46,9 @@ vendor's protocol, unless the adapter positively says the event is not a pre-too
 (`Vendor.not_pre_tool`); anything that fails while replying exits 2. The adapter is given the
 hook command's event argument for a payload that names none. An adapter may end its list with
 a `REFUSAL_TOOL` payload: the call is refused by its rule once the others were checked. With
-several payloads, a session verb is recorded only once every payload is allowed.
+several payloads, a session verb is recorded only once every payload is allowed. An adapter's
+own flags on the hook command (`Vendor.hook_flags`: Codex's tool mode) are taken off first and
+handed to it with the session's identity (`HookContext`): never from the payload.
 
 PostToolUse, Stop and StopFailure never block: a failure is one line on stderr and exit 0.
 An event name the hook does not know exits 2 when the payload is shaped like a PreToolUse
@@ -135,6 +137,24 @@ def vendor_arg(argv: Sequence[str]) -> tuple[list[str], str | None]:
     return rest, name
 
 
+def flag_args(argv: Sequence[str], flags: Sequence[str]) -> tuple[list[str], dict[str, str]]:
+    """argv without the adapter's own flags (`Vendor.hook_flags`, each with a value), and
+    those flags. Without a value, or given twice, is malformed"""
+    rest: list[str] = []
+    given: dict[str, str] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] in flags:
+            if i + 1 >= len(argv) or argv[i] in given:
+                raise ValueError(f"hook argument {argv[i]}")
+            given[argv[i]] = argv[i + 1]
+            i += 2
+            continue
+        rest.append(argv[i])
+        i += 1
+    return rest, given
+
+
 def main(verb: str, argv: list[str]) -> int:
     """`cluster hook [--vendor --home --session --role --branch] [<event>]`: the payload on
     stdin"""
@@ -218,16 +238,21 @@ def _main(adapter: Any, argv: list[str], raw: str) -> int:
     try:
         argv, name = vendor_arg(argv)
         adapter = vendors.get(name)
-        payloads = adapter.hook_payloads(raw, _arg_event(argv))
-    except Exception as e:  # noqa: BLE001 - an unknown vendor or an unreadable payload
+        argv, options = flag_args(argv, adapter.hook_flags)
+    except Exception as e:  # noqa: BLE001 - an unknown vendor or a malformed vendor flag
         return _early(adapter, argv, raw, f"cluster: refused (vendor): {e}")
-    if not payloads:
-        return _early(adapter, argv, raw, f"cluster: refused (vendor): a {adapter.name} hook"
-                      " payload it cannot read")
     try:
         rest, env = identity_env(argv, os.environ)
     except ValueError as e:
         return _early(adapter, argv, raw, f"cluster: refused (identity): {e}")
+    try:
+        payloads = adapter.hook_payloads(raw, _arg_event(argv),
+                                         vendors.HookContext(options, env))
+    except Exception as e:  # noqa: BLE001 - an unreadable or refused payload
+        return _early(adapter, argv, raw, f"cluster: refused (vendor): {e}")
+    if not payloads:
+        return _early(adapter, argv, raw, f"cluster: refused (vendor): a {adapter.name} hook"
+                      " payload it cannot read")
     try:
         if adapter.canonical_hooks and len(payloads) == 1:
             # the reply is the CLI's own: straight to the real streams

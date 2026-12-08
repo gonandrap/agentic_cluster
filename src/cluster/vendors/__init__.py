@@ -16,7 +16,7 @@ import importlib
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -69,6 +69,16 @@ class HookReply:
     err: str = ""
 
 
+@dataclass(frozen=True)
+class HookContext:
+    """What a hook call knows beyond its stdin, all from the hook command the cluster
+    composed: the vendor's own flags (`Vendor.hook_flags`, flag to value) and the environment
+    the hook decides by (`hook.identity_env`: the session's `CLUSTER_*` identity)"""
+
+    options: Mapping[str, str] = field(default_factory=dict)
+    env: Mapping[str, str] = field(default_factory=dict)
+
+
 class Vendor(ABC):
     """One session CLI behind the core (docs/vendors.md 3.1). Class attributes describe it;
     methods do the CLI-specific work. Every method that runs the CLI takes the caller's
@@ -101,6 +111,9 @@ class Vendor(ABC):
     #: own project configuration, which could switch the guards off. Such an order or tree is
     #: refused at clone and worktree setup (`bad_tracked_settings`)
     tracked_refused: tuple[str, ...] = ()
+    #: Flags with a value this CLI's hook command carries for the adapter (`HookContext`):
+    #: `cluster hook` takes them off the command line before anything else reads it
+    hook_flags: tuple[str, ...] = ()
 
     # -- what an order may ask for
 
@@ -223,11 +236,13 @@ class Vendor(ABC):
         cannot gate a tool call; the default, False, refuses (fail closed)"""
         return False
 
-    def hook_payloads(self, raw: str, event: str | None = None) -> list[str] | None:
+    def hook_payloads(self, raw: str, event: str | None = None,
+                      context: HookContext | None = None) -> list[str] | None:
         """The canonical payloads of one hook call: one for a CLI whose calls map one to one,
         several when one call stands for several canonical ones (a patch over many files:
         each is decided, and one refusal refuses the call). `event`: the hook command's own
-        event argument, for a payload that names none. None refuses (fail closed)"""
+        event argument, for a payload that names none; `context`: what the hook command says
+        (its vendor flags, the session's identity). None refuses (fail closed)"""
         found = self.hook_payload(raw)
         return None if found is None else [found]
 

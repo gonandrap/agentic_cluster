@@ -16,13 +16,13 @@ import signal
 import stat
 import time
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .. import harness, layout
-from . import CWD_IS_THE_COMMANDS, REFUSAL_TOOL, HookReply, hosted
+from . import CWD_IS_THE_COMMANDS, REFUSAL_TOOL, HookContext, HookReply, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (rust-v0.174.0)
 # Unverified on a real CLI; `scripts/probes/vendor_smoke.py codex` checks each.
@@ -136,6 +136,48 @@ REFUSED_TOOLS = ("write_stdin", "request_user_input", "request_user_input_async"
 COMMAND_CWD = True
 #: Tools that read one file: checked as the canonical Read of that path
 READ_TOOLS = {"view_image": "path"}
+#: (probed, R5) The tool mode. `code`: the models' own `code_mode_only`; the model calls one
+#: JS tool `exec` whose nested `tools.exec_command` fires PreToolUse as `Bash {command}`, but
+#: whose `tools.write_stdin` fires no hook and feeds a `tty` process text no hook sees; the
+#: rollout holds only the JS source. `direct`: the catalog's `tool_mode: "direct"`; one
+#: top-level call per tool (`exec_command`, `write_stdin`, `apply_patch`, `view_image`, the
+#: goal and clock tools, `request_user_input*`), the same hook payloads, and the pending call
+#: in the rollout before PreToolUse runs (`ROLLOUT_*`), which the hook cross-checks (D70)
+TOOL_MODES = ("direct", "code")
+DEFAULT_TOOL_MODE = "direct"
+DIRECT = "direct"
+#: (probed) The catalog Codex fetched, in the user's Codex home: `{"models": [{"slug",
+#: "tool_mode", ...}, ...], "fetched_at", "etag", "client_version", "identity"}`. A copy with
+#: every model's `tool_mode` set to `direct` is named by `model_catalog_json` (accepted
+#: under `--strict-config`; the top-level keys besides `models` are ignored). The CLI exits 1
+#: on a missing file ("No such file or directory"), bad JSON ("failed to parse
+#: model_catalog_json path") or no model ("must contain at least one model")
+MODELS_CACHE = "models_cache.json"
+CATALOG_KEY = "model_catalog_json"
+CATALOG_FILE = "model_catalog.json"
+CATALOG_TEXT = re.compile(r"model_catalog_json", re.IGNORECASE)
+CATALOG_HOW = "run `codex` once so it writes its model catalog"
+#: (probed) At PreToolUse time in direct mode the rollout (`transcript_path`,
+#: `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`) already holds the pending call as one
+#: line: `{"timestamp", "ordinal", "type": "response_item", "payload": {"type":
+#: "function_call", "status", "id", "name": "exec_command", "arguments": "<JSON text>",
+#: "call_id": <the payload's tool_use_id>, ...}, "metadata"}`; the last line or close to it
+#: (a `token_usage_record` may follow)
+ROLLOUT_DIR = "sessions"
+ROLLOUT_ITEM = "response_item"
+ROLLOUT_CALL = "function_call"
+EXEC_CALLS = ("exec_command",)
+#: (probed schema, `additionalProperties: false`) `exec_command`'s arguments; any other key
+#: refuses the call
+EXEC_ARG_KEYS = frozenset({"cmd", "workdir", "yield_time_ms", "max_output_tokens",
+                           "sandbox_permissions", "justification", "prefix_rule", "shell",
+                           "login", "tty"})
+#: `sandbox_permissions`: `use_default` (the default) or `require_escalated` (unsandboxed):
+#: only the default is taken
+SANDBOX_PERMISSIONS = ("use_default",)
+#: (probed) Without `tty`, a started process has its stdin closed: `write_stdin` can feed
+#: only a `tty: true` process, and such a call is refused in direct mode
+TTY_KEY = "tty"
 #: Usage-limit, login and missing-CLI texts (`codex exec` stderr or a `turn.failed` message)
 LIMIT_TEXT = re.compile(r"hit your usage limit|quota exceeded", re.IGNORECASE)
 AUTH_TEXT = re.compile(r"not logged in|codex login|\b401\b|unauthori[sz]ed|invalid api key"
@@ -204,17 +246,19 @@ def git_roots(ctx: harness.SessionContext) -> list[str]:
 
 
 def config_overrides(cluster_home: str, sandbox: str, host_dir: str | None = None,
-                     roots: Iterable[str] = ()) -> list[str]:
+                     roots: Iterable[str] = (), catalog: str | None = None) -> list[str]:
     """The security-critical settings again as `-c key=value` (TOML values): they outrank every
-    config file, so a `config.toml` edited mid-session cannot switch them off. `host_dir`, the
-    session's host directory, goes last as the argv marker that names this session's turn
-    process (`MARKER_ENV`, `child_markers`)"""
+    config file, so a `config.toml` edited mid-session cannot switch them off. `catalog`: the
+    direct-mode model catalog's path. `host_dir`, the session's host directory, goes last as
+    the argv marker that names this session's turn process (`MARKER_ENV`, `child_markers`)"""
     values: dict[str, Any] = {
         "features.hooks": True, "sandbox_mode": sandbox, "approval_policy": "never",
         "sandbox_workspace_write.network_access": True,
         "sandbox_workspace_write.writable_roots": [*roots, cluster_home],
         "web_search": "disabled", "agents.enabled": False,
         "shell_environment_policy.exclude": list(SHELL_ENV_EXCLUDE)}
+    if catalog:
+        values[CATALOG_KEY] = catalog
     if host_dir:
         values[f"shell_environment_policy.set.{MARKER_ENV}"] = host_dir
     return [f"{k}={toml_value(v)}" for k, v in values.items()]
@@ -385,20 +429,62 @@ def _q(word: str) -> str:
     return word if re.fullmatch(r"[A-Za-z0-9_./-]+", word) else shlex.quote(word)
 
 
-def hook_command(ctx: harness.SessionContext, event: str) -> str:
+#: The hook command's own flags (`Vendor.hook_flags`): the tool mode, and in direct mode the
+#: session's Codex home and tree, which the rollout cross-check needs (never the payload's)
+MODE_FLAG, HOME_FLAG, CWD_FLAG = "--tool-mode", "--codex-home", "--codex-cwd"
+#: The user's catalog is read at most this big
+CATALOG_MAX_BYTES = 16 * 1024 * 1024
+
+
+def hook_command(ctx: harness.SessionContext, event: str, codex_home: str | None = None
+                 ) -> str:
     """`cluster hook --vendor codex` with the session's identity and the event; a PreToolUse
-    one fails closed when it cannot run (`harness.fail_closed`)"""
+    one fails closed when it cannot run (`harness.fail_closed`). `codex_home`: the session's
+    Codex home in direct tool mode: the PreToolUse command then names the mode, the home and
+    the tree, for the rollout cross-check (`direct_refusal`)"""
     vendor_home = f" --vendor-home {_q(ctx.vendor_home)}" if ctx.vendor_home else ""
+    direct = ""
+    if codex_home and event == "PreToolUse":
+        direct = f" {MODE_FLAG} {DIRECT} {HOME_FLAG} {_q(codex_home)}" + (
+            f" {CWD_FLAG} {_q(ctx.cwd)}" if ctx.cwd else "")
     command = (f"{_q(ctx.cluster_bin)} hook --vendor codex --home {_q(ctx.cluster_home)}"
                f" --session {_q(ctx.session_id)} --role {_q(ctx.role)}"
-               f" --branch {_q(ctx.branch)} --user-home {_q(ctx.home)}{vendor_home} {event}")
+               f" --branch {_q(ctx.branch)} --user-home {_q(ctx.home)}{vendor_home}{direct}"
+               f" {event}")
     return harness.fail_closed(command) if event == "PreToolUse" else command
 
 
-def hooks_json(ctx: harness.SessionContext) -> str:
+def hooks_json(ctx: harness.SessionContext, codex_home: str | None = None) -> str:
     return json.dumps({"hooks": {event: [{"matcher": HOOK_MATCHER, "hooks": [{
-        "type": "command", "command": hook_command(ctx, event), "timeout": HOOK_TIMEOUT_S}]}]
-        for event in HOOK_EVENTS}}, indent=2, sort_keys=True) + "\n"
+        "type": "command", "command": hook_command(ctx, event, codex_home),
+        "timeout": HOOK_TIMEOUT_S}]}] for event in HOOK_EVENTS}}, indent=2,
+        sort_keys=True) + "\n"
+
+
+def model_catalog(user_home: str | None) -> str:
+    """The catalog a direct-mode session runs on: the user's `models_cache.json` with every
+    model's `tool_mode` set to `direct`, everything else kept. `CatalogMissing` when there is
+    none to read, it is not JSON, or it names no model"""
+    from .. import sessions
+
+    if not user_home:
+        raise sessions.CatalogMissing(f"no Codex home to read {MODELS_CACHE} from: "
+                                      f"{CATALOG_HOW}")
+    path = Path(user_home) / MODELS_CACHE
+    try:
+        if path.stat().st_size > CATALOG_MAX_BYTES:
+            raise sessions.CatalogMissing(f"{path} is over {CATALOG_MAX_BYTES} bytes")
+        data = json.loads(path.read_text())
+    except OSError as e:
+        raise sessions.CatalogMissing(f"{path}: {e.strerror or e}: {CATALOG_HOW}") from None
+    except ValueError as e:
+        raise sessions.CatalogMissing(f"{path} is not JSON ({e}): {CATALOG_HOW}") from None
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list) or not models or \
+            not all(isinstance(m, dict) for m in models):
+        raise sessions.CatalogMissing(f"{path} names no model: {CATALOG_HOW}")
+    return json.dumps({**data, "models": [{**m, "tool_mode": DIRECT} for m in models]},
+                      ensure_ascii=False) + "\n"
 
 
 def _tree_root(cwd: Path) -> Path:
@@ -462,12 +548,15 @@ def developer_instructions(prompt: str, cwd: str | None) -> str:
 
 
 def config_toml(ctx: harness.SessionContext, *, prompt: str, model: str | None,
-                effort: str | None, sandbox: str, roots: Iterable[str] = ()) -> str:
+                effort: str | None, sandbox: str, roots: Iterable[str] = (),
+                catalog: str | None = None) -> str:
     top: dict[str, Any] = {}
     if model:
         top["model"] = model
     if effort:
         top["model_reasoning_effort"] = effort
+    if catalog:
+        top[CATALOG_KEY] = catalog
     top.update(approval_policy="never", sandbox_mode=sandbox,
                developer_instructions=developer_instructions(prompt, ctx.cwd),
                check_for_update_on_startup=False, web_search="disabled")
@@ -498,6 +587,7 @@ class Codex(hosted.Hosted):
     child_programs = ("codex",)
     tracked_refused = TRACKED_REFUSED
     stop_signal = STOP_SIGNAL
+    hook_flags = (MODE_FLAG, HOME_FLAG, CWD_FLAG)
 
     def check_model(self, model: str) -> bool:
         from .. import sessions
@@ -528,15 +618,27 @@ class Codex(hosted.Hosted):
         model, effort = self.role_defaults(bundle, role)
         model, effort = ctx.model or model, ctx.effort or effort
         roots = git_roots(ctx)
-        sandbox = harness.vendor_options(bundle, self.name).get("sandbox") or DEFAULT_SANDBOX
+        options = harness.vendor_options(bundle, self.name)
+        sandbox = options.get("sandbox") or DEFAULT_SANDBOX
+        mode = options.get("tool_mode") or DEFAULT_TOOL_MODE
+        if mode not in TOOL_MODES:
+            raise ValueError(f"tool_mode must be one of {', '.join(TOOL_MODES)}")
+        catalog = str(codex_home / CATALOG_FILE) if mode == DIRECT else None
+        # the catalog is read first: a session without one never gets a launch (D70)
+        catalog_text = model_catalog(ctx.vendor_home or self.user_dir(
+            os.environ, ctx.home)) if catalog else None
         prompt = bundle.agent_for(self.name, role).prompt
         spec = self.spec_of(bundle, role, ctx, codex_home=str(codex_home), model=model,
                             effort=effort, sandbox=sandbox, user_codex_home=ctx.vendor_home,
-                            developer_prompt=prompt, git_roots=roots)
+                            developer_prompt=prompt, git_roots=roots, tool_mode=mode,
+                            model_catalog=catalog)
         files = {str(codex_home / "config.toml"): config_toml(
                      ctx, prompt=prompt, model=model, effort=effort, sandbox=sandbox,
-                     roots=roots),
-                 str(codex_home / "hooks.json"): hooks_json(ctx)}
+                     roots=roots, catalog=catalog),
+                 str(codex_home / "hooks.json"): hooks_json(
+                     ctx, str(codex_home) if catalog else None)}
+        if catalog and catalog_text is not None:
+            files[catalog] = catalog_text
         return hosted.HostedComposed(spec, [], {"CODEX_HOME": str(codex_home)},
                                      ctx.settings_path, host_dir=str(d), files=files)
 
@@ -546,10 +648,12 @@ class Codex(hosted.Hosted):
         sandbox = str(spec.get("sandbox") or DEFAULT_SANDBOX)
         if sandbox not in SANDBOXES:
             raise ValueError(f"sandbox must be one of {', '.join(SANDBOXES)}")
+        catalog = spec.get("model_catalog")
         return turn_argv(self.cli, str(spec.get("cwd") or "."), vendor_session_id,
                          config_overrides(str(spec["cluster_home"]), sandbox,
                                           str(Path(str(spec["codex_home"])).parent),
-                                          [str(r) for r in spec.get("git_roots") or ()]))
+                                          [str(r) for r in spec.get("git_roots") or ()],
+                                          str(catalog) if catalog else None))
 
     def child_markers(self, d: Path, cwd: str | None = None) -> tuple[str, ...]:
         """The host directory as `turn_argv` writes it in the marker override, and
@@ -618,6 +722,8 @@ class Codex(hosted.Hosted):
                                        else text)
         if AUTH_TEXT.search(text or ""):
             return sessions.AuthFailed(text)
+        if CATALOG_TEXT.search(text or ""):
+            return sessions.CatalogMissing(text)
         if CONFIG_TEXT.search(text or ""):
             return sessions.ConfigInvalid(text)
         return sessions.StartFailed(text or f"codex exited {returncode}")
@@ -649,12 +755,14 @@ class Codex(hosted.Hosted):
             return None
         return found[0]
 
-    def hook_payloads(self, raw: str, event: str | None = None) -> list[str] | None:
+    def hook_payloads(self, raw: str, event: str | None = None,
+                      context: HookContext | None = None) -> list[str] | None:
         """The canonical payloads of one Codex hook call: one, or one per path of an
         `apply_patch`. The event is the payload's, else the hook command's own (`event`); a
         payload is never passed on untranslated. None: unreadable. Raises ValueError (refused,
-        the reason named) for no known event, a tool the cluster does not know, or a patch
-        with no path"""
+        the reason named) for no known event, a tool the cluster does not know, a patch with
+        no path, or, when the hook command says direct tool mode (`context`), a shell call
+        the rollout does not back exactly (`direct_refusal`)"""
         try:
             data = json.loads(raw)
         except ValueError:
@@ -673,6 +781,13 @@ class Codex(hosted.Hosted):
             base[CWD_IS_THE_COMMANDS] = True
         if event == "PreToolUse" and data.get("tool_name") in REFUSED_TOOLS:
             raise ValueError(f"{data.get('tool_name')} is refused")
+        options = context.options if context is not None else {}
+        mode = options.get(MODE_FLAG, "code")
+        if mode not in TOOL_MODES:
+            raise ValueError(f"the hook command names no tool mode the cluster knows ({mode!r})")
+        if event == "PreToolUse" and mode == DIRECT and data.get("tool_name") in SHELL_TOOLS:
+            assert context is not None
+            direct_refusal(data, options, context.env)
         calls = translate(data.get("tool_name"), data.get("tool_input"),
                           pre=event == "PreToolUse")
         return [json.dumps({**base, "tool_name": t, "tool_input": i}) for t, i in calls]
@@ -848,6 +963,175 @@ def _patch_paths(tool: str, source: Any, workdir: str | None, *, required: bool 
              {"file_path": path if workdir is None or path.startswith("/")
               else f"{workdir.rstrip('/')}/{path}"})
             for kind, path in found]
+
+
+# -- direct tool mode: the rollout cross-check (D70)
+
+#: The rollout is read from its end, at most this much (the pending call is its last line or
+#: close to it; a line holding encrypted reasoning runs to a few KiB)
+ROLLOUT_MAX_BYTES = 4 * 1024 * 1024
+#: Wall-clock budget of the cross-check, retries included: well inside the hook's hard
+#: deadline (`guards.HOOK_DEADLINE_S`) with the guard's own `CHECK_DEADLINE_S` after it
+ROLLOUT_DEADLINE_S = 2.0
+#: Pauses before reading the rollout again when the call is not in it yet (a write racing
+#: the hook; never seen on the real CLI)
+ROLLOUT_RETRY_S = (0.05, 0.1, 0.2, 0.4)
+ROLLOUT_CHUNK = 256 * 1024
+TOOL_USE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
+DIRECT_WHY = "direct tool mode"
+
+
+def _refuse(reason: str) -> ValueError:
+    return ValueError(f"{DIRECT_WHY}: {reason}: refused")
+
+
+def session_rollouts(options: Mapping[str, str], env: Mapping[str, str]) -> str:
+    """The real path of THIS session's rollout directory, `<codex home>/sessions`, from the
+    hook command alone: its `--codex-home` must be `<cluster home>.hosts/clusters/<cid>/
+    <session>/codex-home` for the session the command names (real paths)"""
+    given, home = options.get(HOME_FLAG) or "", env.get("CLUSTER_HOME") or ""
+    session = env.get("CLUSTER_SESSION") or ""
+    if not given.startswith("/") or not home.startswith("/") or not session:
+        raise _refuse("the hook command names no Codex home for this session")
+    real = Path(os.path.realpath(given))
+    hosts = Path(os.path.realpath(layout.hosts_root(Path(home)))) / "clusters"
+    if real.name != "codex-home" or real.parent.name != session or \
+            real.parent.parent.parent != hosts:
+        raise _refuse(f"{given} is not this session's Codex home")
+    return str(real / ROLLOUT_DIR)
+
+
+def _tail_lines(path: str, deadline: float) -> list[bytes]:
+    """The rollout's last `ROLLOUT_MAX_BYTES`, as whole lines (a regular file only)"""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _refuse("the transcript is not a regular file")
+        start = max(0, st.st_size - ROLLOUT_MAX_BYTES)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks: list[bytes] = []
+        left = st.st_size - start
+        while left > 0:
+            if time.monotonic() > deadline:
+                raise _refuse(f"reading the transcript took over {ROLLOUT_DEADLINE_S:g} s"
+                              " (over_budget)")
+            chunk = os.read(fd, min(ROLLOUT_CHUNK, left))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+    finally:
+        os.close(fd)
+    lines = b"".join(chunks).split(b"\n")
+    return lines[1:] if start > 0 else lines  # the first may be cut
+
+
+def find_call(path: str, call_id: str, deadline: float) -> dict[str, Any] | None:
+    """The latest rollout record whose payload is a function call with this `call_id` (its
+    payload), or None. Lines that are not JSON are skipped"""
+    needle = json.dumps(call_id).encode()
+    for line in reversed(_tail_lines(path, deadline)):
+        if needle not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        item = obj.get("payload") if isinstance(obj, dict) else None
+        if (isinstance(item, dict) and obj.get("type") == ROLLOUT_ITEM
+                and item.get("call_id") == call_id
+                and item.get("type") in (ROLLOUT_CALL, "custom_tool_call")):
+            return item
+    return None
+
+
+def exec_arguments(item: Mapping[str, Any]) -> dict[str, Any]:
+    """The arguments of a pending `exec_command` call, each of the type its schema gives;
+    anything else refuses"""
+    if item.get("type") != ROLLOUT_CALL or item.get("name") not in EXEC_CALLS:
+        raise _refuse(f"the call is {item.get('name')!r}, not a shell command")
+    try:
+        args = json.loads(item.get("arguments"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise _refuse("the call's arguments cannot be read") from None
+    if not isinstance(args, dict):
+        raise _refuse("the call's arguments cannot be read")
+    unknown = sorted(set(args) - EXEC_ARG_KEYS)
+    if unknown:
+        raise _refuse(f"an argument the cluster does not read ({unknown[0]!r})")
+
+    def number(v: Any) -> bool:
+        return isinstance(v, int | float) and not isinstance(v, bool)
+
+    checks: dict[str, Callable[[Any], bool]] = {
+        "cmd": lambda v: isinstance(v, str), "workdir": lambda v: isinstance(v, str),
+        "yield_time_ms": number, "max_output_tokens": number,
+        "justification": lambda v: isinstance(v, str),
+        "prefix_rule": lambda v: isinstance(v, list) and all(isinstance(w, str) for w in v),
+        "shell": lambda v: isinstance(v, str), "login": lambda v: isinstance(v, bool),
+        "sandbox_permissions": lambda v: isinstance(v, str),
+        TTY_KEY: lambda v: isinstance(v, bool)}
+    for key, value in args.items():
+        if key == TTY_KEY and value:
+            raise _refuse("a shell call with tty: true (its input could come by write_stdin,"
+                          " which no hook sees); run the command without tty")
+        if value is not None and not checks[key](value):
+            raise _refuse(f"the call's {key!r} is not what Codex takes")
+    if not isinstance(args.get("cmd"), str):
+        raise _refuse("the call has no command")
+    return args
+
+
+def direct_refusal(data: Mapping[str, Any], options: Mapping[str, str],
+                   env: Mapping[str, str]) -> None:
+    """A direct-mode shell call runs only as the rollout records it: the pending
+    `exec_command` call with the payload's `tool_use_id`, in this session's own rollout, its
+    `cmd` exactly the payload's command, no `tty`, the default sandbox, a system shell, its
+    `workdir` (from the session's tree) the payload's `cwd`. ValueError names what fails"""
+    deadline = time.monotonic() + ROLLOUT_DEADLINE_S
+    tool_input = data.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str):
+        raise _refuse("a shell call without a command string")
+    call_id = data.get("tool_use_id")
+    if not isinstance(call_id, str) or not TOOL_USE_ID.fullmatch(call_id):
+        raise _refuse("a shell call without a readable tool_use_id")
+    rollouts = session_rollouts(options, env)
+    given = data.get("transcript_path")
+    if not isinstance(given, str) or not given.startswith("/"):
+        raise _refuse("a shell call without a transcript path")
+    path = os.path.realpath(given)
+    if not path.startswith(rollouts + "/"):
+        raise _refuse(f"the transcript {given} is not in this session's Codex home")
+    item = None
+    for pause in (*ROLLOUT_RETRY_S, None):
+        try:
+            item = find_call(path, call_id, deadline)
+        except OSError as e:
+            raise _refuse(f"the transcript cannot be read ({e.strerror or e})") from None
+        if item is not None or pause is None or time.monotonic() + pause > deadline:
+            break
+        time.sleep(pause)
+    if item is None:
+        raise _refuse(f"no pending call {call_id} in the transcript")
+    args = exec_arguments(item)
+    if args["cmd"] != command:
+        raise _refuse("the command differs from the one the model sent")
+    permissions = args.get("sandbox_permissions")
+    if permissions is not None and permissions not in SANDBOX_PERMISSIONS:
+        raise _refuse(f"sandbox_permissions {permissions!r} asks for more than the default")
+    shell = args.get(SHELL_KEY)
+    if shell is not None and shell not in SHELL_PATHS | SHELL_NAMES:
+        raise _refuse(f"a shell that is not a system one ({str(shell)[:80]!r})")
+    tree = options.get(CWD_FLAG) or ""
+    cwd = data.get("cwd")
+    if not tree.startswith("/") or not isinstance(cwd, str) or not cwd.startswith("/"):
+        raise _refuse("the session's tree or the call's cwd is not known")
+    workdir = args.get("workdir") or ""
+    where = os.path.realpath(os.path.join(tree, workdir))
+    if where != os.path.realpath(cwd):
+        raise _refuse(f"the call's workdir ({workdir or '.'}) is not its cwd ({cwd})")
 
 
 VENDOR = Codex()

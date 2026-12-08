@@ -16,7 +16,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from test_codex import CID, TID, _codex_payload, ctx, file_of
+from test_codex import CID, TID, _codex_payload, code_mode, ctx, file_of
 from test_host import hdir, idle_after, state, transcript, wait_for
 
 from cluster import clones, db, guards, harness, host, layout, sessions
@@ -55,7 +55,7 @@ def hook(cluster_home, tmp_path):
     bin_.parent.mkdir()
     bin_.write_text(f"#!/bin/sh\nexec {sys.executable} -m cluster \"$@\"\n")
     bin_.chmod(0o755)
-    out = V.compose(harness.load_default(), "worker",
+    out = V.compose(code_mode(tmp_path), "worker",
                     ctx("worker", home=str(cluster_home),
                         user_home=str(tmp_path / "test-user-home"), cluster_bin=str(bin_)))
     hooks = json.loads(file_of(out, "hooks.json"))["hooks"]  # type: ignore[arg-type]

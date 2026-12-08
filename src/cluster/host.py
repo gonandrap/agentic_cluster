@@ -34,14 +34,15 @@ transcript (a turn stopped mid-way keeps what it reported); at the turn's end ru
 `Stop` (or `StopFailure`) store effects (`hook.stop_event`, retried with backoff while the store
 is locked); go idle; wait for the inbox.
 
-A failed turn is classified by the adapter (`Vendor.classify`). `auth_failed` and `cli_missing`
-pause the order through the one path every start failure takes (`adapter.note_start_failure`);
-a usage limit writes the transcript entry `sessions.turn_usage_limit` reads, which is how
-reconcile pauses the order (once: the host does not pause it too) and, with the bundle's
-`auto_continue`, the host sends itself "continue" once the printed reset has passed (as Claude's
-`autoContinueAtUsageLimit`). A turn with no output for the idle timeout
-(`CLUSTER_TURN_IDLE_TIMEOUT_MIN` in the host's environment, else the bundle's
-`vendors.<name>.turn_idle_timeout_min`, else 30 minutes) is killed and fails as `turn_timeout`.
+A failed turn is classified by the adapter (`Vendor.classify`). The failures in `PAUSES` (a
+login, the CLI, the configuration, Codex's model catalog) pause the order through the one path
+every start failure takes (`adapter.note_start_failure`); a usage limit writes the transcript
+entry `sessions.turn_usage_limit` reads, which is how reconcile pauses the order (once: the host
+does not pause it too) and, with the bundle's `auto_continue`, the host sends itself "continue"
+once the printed reset has passed (as Claude's `autoContinueAtUsageLimit`). A turn with no
+output for the idle timeout (`CLUSTER_TURN_IDLE_TIMEOUT_MIN` in the host's environment, else the
+bundle's `vendors.<name>.turn_idle_timeout_min`, else 30 minutes) is killed and fails as
+`turn_timeout`.
 
 SIGTERM (or SIGINT): the turn's process is told to stop (SIGTERM; after `CHILD_GRACE_S`,
 SIGKILL to it and every other process of the host's group) and the host exits with `status:
@@ -71,7 +72,7 @@ STDERR_TAIL = 4000
 RETRY_MARGIN_S = 60.0
 CONTINUE = "The usage limit has reset; continue."
 #: Failures the host pauses the order for (a usage limit: reconcile does, from the transcript)
-PAUSES = ("auth_failed", "cli_missing", "config_invalid")
+PAUSES = ("auth_failed", "cli_missing", "config_invalid", "codex_catalog_missing")
 LOCK = "host.lock"
 #: The thread's running usage totals after its last completed turn (a CLI reporting totals per
 #: thread, not per turn: `Hosted.turn_usage` takes the difference)

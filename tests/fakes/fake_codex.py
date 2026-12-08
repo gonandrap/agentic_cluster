@@ -19,20 +19,33 @@ regex), the prompt on stdin (`-`). An unknown config key is a warning item (`--s
 exit 1, "unknown configuration field"). Hooks run only with `features.hooks` AND
 `--dangerously-bypass-hook-trust` (without it nothing runs and nothing is said). Per scripted
 tool call it runs every matching PreToolUse hook with the real payload (`session_id` = the
-thread id, `transcript_path` under `$CODEX_HOME/sessions/`, `cwd` = the session's (a
-`workdir` is dropped), `hook_event_name`, `model`, `permission_mode`, `turn_id`, `tool_name`,
-`tool_use_id`, `tool_input`). A shell call always reaches the hook as `Bash {"command":
-<string>}`; `apply_patch` as `apply_patch {"command": <patch>}`. Exit 2 blocks the call (no
-item; exec still exits 0). An allowed Bash call runs for real in the session's cwd with
-`shell_environment_policy.set` added; then PostToolUse hooks run with `tool_response` the
-output string, and their `additionalContext` is recorded as reaching the model
-(`context.jsonl`). A hook that exits with any other code, or times out, lets the call run.
-Usage: `turn.completed.usage` is the thread's running total (scripted usage is per turn;
-`output_tokens` includes reasoning). An effort outside the API's set fails the turn (HTTP 400
-text, rc 1). SIGTERM: exits at once, leaving the running tool command orphaned in its own
-group; SIGINT: kills the tool command, exits 1.
+thread id, `transcript_path` the rollout under `$CODEX_HOME/sessions/YYYY/MM/DD/`, `cwd` =
+a shell call's `workdir` resolved from the session's, else the session's, `hook_event_name`,
+`model`, `permission_mode`, `turn_id`, `tool_name`, `tool_use_id`, `tool_input`).
 
-A turn (all keys optional): {"tools": [{"tool_name", "tool_input", "files": {path: text}}],
+Tool modes (D70): `model_catalog_json` names a catalog (missing, not JSON or without a model:
+exit 1 with the real texts, before `thread.started`); the configured model's entry (else the
+first) with `tool_mode: "direct"` runs the turn in direct mode, anything else (no catalog
+included) in code mode. Direct: a shell call's pending `function_call` (`exec_command`, its
+arguments `{cmd, workdir, tty, shell, ...}` as scripted, or `rollout_args` when given) is
+written to the rollout BEFORE PreToolUse, under the payload's `tool_use_id`. Code: the rollout
+gets only the JS source, under another id, and the payload's id is `exec-...`. A `tty: true`
+call keeps its process's stdin open (session ids from `TTY_FIRST`); any other has it closed.
+`write_stdin {session_id, chars}` fires no hook (probed) and feeds only a running `tty`
+process of the turn (`stdin.jsonl` records it).
+
+A shell call always reaches the hook as `Bash {"command": <string>}`; `apply_patch` as
+`apply_patch {"command": <patch>}`. Exit 2 blocks the call (no item; exec still exits 0). An
+allowed Bash call runs for real in its cwd with `shell_environment_policy.set` added; then
+PostToolUse hooks run with `tool_response` the output string, and their `additionalContext` is
+recorded as reaching the model (`context.jsonl`). A hook that exits with any other code, or
+times out, lets the call run. Usage: `turn.completed.usage` is the thread's running total
+(scripted usage is per turn; `output_tokens` includes reasoning). An effort outside the API's
+set fails the turn (HTTP 400 text, rc 1). SIGTERM: exits at once, leaving the running tool
+command orphaned in its own group; SIGINT: kills the tool command, exits 1.
+
+A turn (all keys optional): {"tools": [{"tool_name", "tool_input", "files": {path: text},
+"rollout_args": {...}, "raw": true}],
 "usage": {...turn.completed usage}, "text": "...", "fail": "<turn.failed message>",
 "stderr_fail": "<stderr text, exit 1 before thread.started>", "crash": true (SIGKILL itself
 after the tools), "hang": true (sleeps until killed), "error_event": "<a transient error>"}.
@@ -60,6 +73,18 @@ EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 BYPASS_WARNING = ("`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without "
                   "review for this invocation.")
 SHELL_NAMES = ("shell", "exec_command", "unified_exec", "Bash", "local_shell")
+#: The catalog a real `codex` keeps in its home (`models_cache.json`), in the real shape; the
+#: models' own mode is code mode, as the real catalog's
+FAKE_MODELS_CACHE = {
+    "fetched_at": "2026-12-08T14:36:51.318781Z", "etag": 'W/"fake"', "client_version": "0.174.0",
+    "identity": "fake", "models": [
+        {"slug": "gpt-fake", "display_name": "GPT Fake", "tool_mode": "code_mode_only",
+         "shell_type": "unified_exec", "visibility": "list", "priority": 1},
+        {"slug": "gpt-5.5", "display_name": "GPT-5.5", "tool_mode": "code_mode_only",
+         "shell_type": "unified_exec", "visibility": "list", "priority": 2}]}
+#: `exec_command` keys a scripted shell call may carry besides its command (the real schema)
+EXEC_KEYS = ("workdir", "yield_time_ms", "max_output_tokens", "sandbox_permissions",
+             "justification", "prefix_rule", "shell", "login", "tty")
 
 
 def _state() -> Path:
@@ -95,7 +120,7 @@ KNOWN_KEYS = ("model", "model_reasoning_effort", "approval_policy", "sandbox_mod
               "history.persistence", "features.hooks", "features.memories",
               "features.apps", "features.plugins", "agents.enabled",
               "shell_environment_policy.exclude", "shell_environment_policy.set.*",
-              "projects.*.trust_level")
+              "projects.*.trust_level", "model_catalog_json")
 
 
 def _leaves(table: dict, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
@@ -287,6 +312,69 @@ def _on_int(_sig, _frame) -> None:
 def _on_term(_sig, _frame) -> None:
     os._exit(143)  # the tool command, in its own group, runs on
 
+#: The first `write_stdin` session id the fake hands out
+TTY_FIRST = 1000
+
+
+def tool_mode(config: dict) -> tuple[str, str]:
+    """(mode, error) from `model_catalog_json`, as the real CLI reads it: no catalog is the
+    models' own code mode; a missing, unparseable or empty catalog exits 1 with the real
+    texts. The mode is the configured model's entry's, else the first model's"""
+    path = config.get("model_catalog_json")
+    if not path:
+        return "code", ""
+    try:
+        text = Path(str(path)).read_text()
+    except OSError:
+        return "", "Error: No such file or directory (os error 2)"
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        return "", f"Error: failed to parse model_catalog_json path `{path}` as JSON: {e}"
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list) or not models:
+        return "", f"Error: model_catalog_json path `{path}` must contain at least one model"
+    entry = next((m for m in models if isinstance(m, dict)
+                  and m.get("slug") == config.get("model")), models[0])
+    return ("direct" if isinstance(entry, dict) and entry.get("tool_mode") == "direct"
+            else "code"), ""
+
+
+def _rollout_path(home: str, thread: str) -> Path:
+    """`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl`, as the real one"""
+    now = time.gmtime()
+    return (Path(home) / "sessions" / time.strftime("%Y/%m/%d", now)
+            / f"rollout-{time.strftime('%Y-%m-%dT%H-%M-%S', now)}-{thread}.jsonl")
+
+
+def _record_call(rollout: Path, call_id: str, name: str, arguments: str, turn_id: str) -> None:
+    """The pending call, written to the rollout before PreToolUse runs (probed), then the
+    usage record the real CLI writes after it"""
+    _append(rollout, {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"), "type":
+                      "response_item", "payload": {
+                          "type": "function_call", "status": "completed",
+                          "id": f"fc_{uuid.uuid4().hex}", "name": name,
+                          "arguments": arguments, "call_id": call_id,
+                          "internal_chat_message_metadata_passthrough": {
+                              "turn_id": turn_id}}, "metadata": {"client_authored": False}})
+    _append(rollout, {"type": "token_usage_record", "payload": {"turn_id": turn_id}})
+
+
+def _write_stdin(state: Path, ttys: dict[int, subprocess.Popen], data: dict) -> str:
+    """`write_stdin {session_id, chars}`: feeds a running `tty` process of this turn and
+    ends its input; anything else has nothing to feed"""
+    sid = data.get("session_id")
+    p = ttys.pop(sid, None) if isinstance(sid, int) else None
+    fed = p is not None and p.poll() is None
+    _append(state / "stdin.jsonl", {"session_id": sid, "fed": fed})
+    if p is None or not fed:
+        return f"write_stdin failed: Unknown process id {sid}"
+    out = p.communicate(input=str(data.get("chars") or ""), timeout=60)[0]
+    with contextlib.suppress(ValueError):
+        _running.remove(p)
+    return out
+
+
 def exec_turn(argv: list[str]) -> int:
     state = _state()
     opts = parse_exec(argv[1:])
@@ -315,6 +403,10 @@ def exec_turn(argv: list[str]) -> int:
         print(f"Error loading config.toml: unknown configuration field `{unknown[0]}` in "
               "-c/--config override", file=sys.stderr)
         return 1
+    mode, why = tool_mode(config)
+    if why:
+        print(why, file=sys.stderr)
+        return 1
     hooks = (_read_json(Path(home) / "hooks.json", {})
              if (config.get("features") or {}).get("hooks") and opts["bypass"] else {})
     signal.signal(signal.SIGINT, _on_int)
@@ -324,7 +416,7 @@ def exec_turn(argv: list[str]) -> int:
                                     "prompt": prompt, "resume": opts["resume"],
                                     "api_key": bool(os.environ.get("CODEX_API_KEY")),
                                     "hooks_on": bool(hooks), "config": config,
-                                    "unknown_keys": unknown})
+                                    "unknown_keys": unknown, "tool_mode": mode})
     turn = _take_turn(state, _key(config))
     if turn.get("stderr_fail"):
         print(turn["stderr_fail"], file=sys.stderr)
@@ -368,15 +460,37 @@ def exec_turn(argv: list[str]) -> int:
     env_set = {k: str(v) for k, v in (policy.get("set") or {}).items()}
     shell_env = {k: v for k, v in os.environ.items()
                  if not any(fnmatch.fnmatchcase(k, p) for p in policy.get("exclude") or ())}
+    rollout = _rollout_path(home, thread)
+    ttys: dict[int, subprocess.Popen] = {}
     for n, call in enumerate(turn.get("tools") or []):
-        use_id = f"call_{uuid.uuid4().hex[:10]}"
+        if call["tool_name"] == "write_stdin":  # no hook fires for it (probed)
+            output = _write_stdin(state, ttys, call.get("tool_input") or {})
+            _emit({"type": "item.completed", "item": {
+                "id": f"item_{n_item + n + 1}", "type": "command_execution",
+                "status": "completed", "aggregated_output": output, "exit_code": 0}})
+            continue
         tool, tool_input = _shape(call["tool_name"], call.get("tool_input") or {})
         if call.get("raw"):  # a test sending a shape the real CLI does not
             tool, tool_input = call["tool_name"], call.get("tool_input") or {}
-        payload = {"session_id": thread,
-                   "transcript_path": f"{home}/sessions/rollout-{thread}.jsonl",
-                   "cwd": cwd, "hook_event_name": "PreToolUse", "model": model,
-                   "permission_mode": "bypassPermissions", "turn_id": turn_id,
+        given = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
+        extra = {k: given[k] for k in EXEC_KEYS if k in given}
+        run_cwd = os.path.normpath(os.path.join(cwd, extra["workdir"])) if isinstance(
+            extra.get("workdir"), str) and extra["workdir"] else cwd
+        shell = tool == "Bash" and call["tool_name"] in SHELL_NAMES
+        if mode == "direct" and shell:
+            use_id = f"call_{uuid.uuid4().hex[:24]}"
+            args = {"cmd": tool_input.get("command"), **extra}
+            _record_call(rollout, use_id, "exec_command", json.dumps(
+                call.get("rollout_args", args)), turn_id)
+        elif shell:  # code mode: the rollout holds the JS source, under another id
+            use_id = f"exec-{uuid.uuid4().hex[:24]}"
+            _record_call(rollout, f"call_{uuid.uuid4().hex[:24]}", "exec",
+                         f"await tools.exec_command({json.dumps(tool_input)})", turn_id)
+        else:
+            use_id = f"call_{uuid.uuid4().hex[:24]}"
+        payload = {"session_id": thread, "transcript_path": str(rollout),
+                   "cwd": run_cwd if shell else cwd, "hook_event_name": "PreToolUse",
+                   "model": model, "permission_mode": "bypassPermissions", "turn_id": turn_id,
                    "tool_name": tool, "tool_use_id": use_id, "tool_input": tool_input}
         pre = run_hooks(state, hooks, "PreToolUse", payload, cwd)
         blocked = next((r for r in pre if r["code"] == 2), None)
@@ -389,13 +503,19 @@ def exec_turn(argv: list[str]) -> int:
         output, code = "", 0
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
         if tool == "Bash" and isinstance(command, str):
-            p = subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True,
+            tty = bool(extra.get("tty"))
+            p = subprocess.Popen(["/bin/sh", "-c", command], cwd=run_cwd,
+                                 stdin=subprocess.PIPE if tty else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  env={**shell_env, **env_set}, start_new_session=True)
             _running.append(p)
-            output = p.communicate(timeout=300)[0]
-            code = p.returncode
-            _running.remove(p)
+            if tty:  # a session `write_stdin` can feed, as the real one's
+                ttys[TTY_FIRST + len(ttys)] = p
+                output = f"Process running with session ID {TTY_FIRST + len(ttys) - 1}"
+            else:
+                output = p.communicate(timeout=300)[0]
+                code = p.returncode
+                _running.remove(p)
         for path, text in (call.get("files") or {}).items():
             target = Path(path if path.startswith("/") else os.path.join(cwd, path))
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -408,8 +528,13 @@ def exec_turn(argv: list[str]) -> int:
                           "tool_response": output}, cwd)
         for r in post:  # `additionalContext` reaches the model (probed)
             with contextlib.suppress(ValueError, AttributeError, TypeError):
-                extra = json.loads(r["stdout"])["hookSpecificOutput"]["additionalContext"]
-                _append(state / "context.jsonl", {"thread": thread, "text": extra})
+                said = json.loads(r["stdout"])["hookSpecificOutput"]["additionalContext"]
+                _append(state / "context.jsonl", {"thread": thread, "text": said})
+    for p in ttys.values():  # the turn ends: what nobody fed gets an empty stdin
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError):
+            p.communicate(timeout=10)
+        with contextlib.suppress(ValueError):
+            _running.remove(p)
     if turn.get("hang"):
         while True:
             time.sleep(1)
@@ -467,6 +592,11 @@ class FakeCodex:
     def context(self) -> list[dict]:
         """What hooks told the model: PostToolUse `additionalContext`, a block's reason"""
         path = self.dir / "context.jsonl"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def stdin_writes(self) -> list[dict]:
+        """Every `write_stdin`: the session id it named and whether it fed a process"""
+        path = self.dir / "stdin.jsonl"
         return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
     def hook_runs(self) -> list[dict]:
