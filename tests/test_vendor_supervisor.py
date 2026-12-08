@@ -195,7 +195,10 @@ def test_reconcile_ends_a_hosted_turn_whose_stop_was_lost(conn, world, bare, fak
     r = _tick(conn, sup)  # seen again, the same host turn: its Stop path runs now
     assert r.stages["reconcile"][sid] == {"action": "turn_ended", "reason": "missed_stop"}
     row = _lead(conn)
-    assert row["state"] == "idle" and row["last_turn_at"] > lead["last_turn_at"]
+    # the turn ended; the mail stage of the same tick may already have resumed it with the
+    # message (a fast machine: the tick stayed within its time budget)
+    assert row["last_turn_at"] > lead["last_turn_at"]
+    assert row["state"] == "idle" or sid in r.stages["mail"], (row["state"], r.stages["mail"])
     _tick_until(conn, sup, lambda: len(fake_codex.calls()) > n0, rounds=5)
     assert "prioritise the API" in fake_codex.calls()[n0]["prompt"]
 
