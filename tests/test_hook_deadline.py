@@ -97,3 +97,23 @@ def test_macos_automount_roots_match_by_prefix(tmp_path):
     assert "/net" in guards.AUTOMOUNT_ROOTS
     assert "/System/Volumes/Data/home" in guards.AUTOMOUNT_ROOTS
     assert "/Volumes" not in guards.AUTOMOUNT_ROOTS
+
+
+def test_a_glob_in_the_sessions_own_tree_under_an_automount_root_is_listed(tmp_path,
+                                                                         monkeypatch):
+    """The automount refusal spares the session's own tree (it is mounted: the session runs
+    there); another directory under the root stays refused"""
+    root = tmp_path / "auto"
+    ch = root / "u" / ".cluster"
+    wt = ch / "clusters" / "k-0000000a" / "wt" / "t-0000000b"
+    wt.mkdir(parents=True)
+    (wt / "a.py").write_text("x")
+    (root / "other").mkdir()
+    monkeypatch.setattr(guards, "AUTOMOUNT_ROOTS", (str(root),))
+    env = {"CLUSTER_ROLE": "worker", "CLUSTER_SESSION": "s-00000001", "CLUSTER_HOME": str(ch),
+           "CLUSTER_BRANCH": "work/k-0000000a/t-0000000b", "HOME": str(root / "u")}
+    c = guards.context(env, str(wt))
+    assert guards.check_command("ls *", c).refusal is None
+    assert guards.check_command("cat *.py", c).refusal is None
+    refusal = guards.check_command(f"ls {root}/other/*", c).refusal
+    assert refusal is not None and refusal.rule == "over_budget"

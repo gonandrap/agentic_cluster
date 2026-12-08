@@ -666,7 +666,10 @@ def _expand(p: str, ctx: Context) -> list[str]:
         found: list[str] = []
         for b in paths:
             d = b or "/"
-            if any(d == r or d.startswith(r + "/") for r in AUTOMOUNT_ROOTS):
+            # the session's own tree is listed wherever it lives (a tree under an autofs
+            # home is already mounted: the session runs in it)
+            if any(d == r or d.startswith(r + "/") for r in AUTOMOUNT_ROOTS) and not any(
+                    _under(d, a) for a in (*ctx.own, *ctx.write_area)):
                 raise OverBudget(f"a glob listing {d}")
             try:
                 with os.scandir(d) as it:
