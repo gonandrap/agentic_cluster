@@ -228,9 +228,16 @@ def test_a_conditional_still_checks_what_it_runs(w, command):
     assert w.bash(command) is not None, command
 
 
-def test_a_python_import_of_a_module_named_like_a_cli_is_allowed(w):
-    assert w.bash('python3 -c "from cluster.vendors import codex; print(1)"') is None
-    assert w.bash('python3 -c "import codex as c, json"') is None
+@pytest.mark.parametrize("command", [
+    'python3 -c "from cluster.vendors import codex; print(1)"',
+    'python3 -c "import codex as c, json"',
+    "python3 -c \"print('the agy tool')\"",
+    "python3 -c \"import os; os.system('npx @openai/claude -p hi')\""])
+def test_a_cli_name_anywhere_in_code_is_refused_with_no_exemption(w, command):
+    # D80: no import exemption, no text removed before the scan, no `@openai/` lookbehind
+    refusal = w.bash(command)
+    assert refusal in ("claude_child", "vendor_child"), command
+    assert "put such code in a file" in guards.RULES[refusal]
 
 
 @pytest.mark.parametrize("cli", ["claude", "codex", "agy"])

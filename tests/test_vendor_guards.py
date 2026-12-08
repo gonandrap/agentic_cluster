@@ -251,7 +251,6 @@ def test_interpreter_code_is_refused_as_the_shell_is(g, command, rule):
 
 @pytest.mark.parametrize("command", [
     "python3 -c \"import json; print(json.load(open('auth.json')))\"",
-    "python3 -c \"from cluster.vendors import codex; print(codex.VENDOR)\"",
     "python3 -c \"self.codex = 1; self.agents = 2\"",
     "python3 -c \"print('AGENTS.md')\"",
 ])

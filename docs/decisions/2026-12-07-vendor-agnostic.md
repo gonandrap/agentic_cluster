@@ -837,3 +837,18 @@ written during a turn), and the binary changed from 1.5.25 to 1.5.26 during the 
 unknown hand. The adapter's ASSUMPTIONS block records the probed version; the smoke script
 (`scripts/probes/vendor_smoke.py agy`) re-checks each fact and is the step to run after an
 update.
+
+**D80. The mention scan has no exemptions: a CLI's name in text the guard cannot parse is
+refused** (orchestrator decision after a third review; reverses D72(f) and D73(c) in part).
+D73's refinements were themselves differentials: removing import statements before the scan
+hid the rest of the line from it (`import` can be a program or a shell function), and the
+`@openai/` lookbehind in the shared word pattern also exempted `@openai/claude`. In text the
+guard cannot parse (interpreter code, an opaque program, a substitution's output, an unparsed
+line) the scan is now the plain word match `(?<![\w.-])(claude|codex|agy)(?![\w.-])` plus the
+existing path and package forms, with nothing removed first and no lookbehind beyond it. False
+refusals there are accepted (`python3 -c "print('the agy tool')"`, `python3 -c "import
+codex"`); the refusal tells the model to put such code in a file. The allowances for a
+package or target named as a plain argument stay only where the shell line is fully parsed
+and the word is an argument of a known non-exec subcommand (`npm install @openai/codex-sdk`,
+`pip install claude-sdk`, `make codex`). Turned down: further exemptions in the scan (each one
+reviewed so far was a bypass).

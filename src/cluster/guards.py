@@ -183,6 +183,9 @@ SESSION_READS = frozenset({"status"})
 #: Verbs whose call PreToolUse records in `verb_calls` (the verb takes identity from it): all
 RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
 
+#: Said with a CLI-name refusal (D80)
+_CLI_HINT = (": in code the guard cannot read, the name counts wherever it stands; put such "
+             "code in a file")
 #: Every rule the guard refuses by, as `guard_refused.rule` carries it
 RULES: dict[str, str] = {
     "malformed": "the tool call is not what the hook expects",
@@ -226,11 +229,11 @@ RULES: dict[str, str] = {
                        "guarded path",
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
-    "claude_child": "an unharnessed claude session",
+    "claude_child": "an unharnessed claude session" + _CLI_HINT,
     "vendor_config": "a coding CLI's configuration (.codex, .agents, AGENTS.override.md)",
     "vendor_home": "a coding CLI's home (~/.codex, ~/.gemini, $CODEX_HOME): never read or "
                    "written",
-    "vendor_child": "an unharnessed codex or agy session",
+    "vendor_child": "an unharnessed codex or agy session" + _CLI_HINT,
     "apply_patch_shell": "apply_patch through a shell: call the apply_patch tool plainly, as "
                          "`apply_patch` with the patch as its only argument",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
@@ -919,20 +922,14 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
 
 # -- mention scan: text the guard cannot parse as commands
 
-#: A coding CLI's name as a word anywhere in text the guard cannot parse (interpreter code,
-#: an unparsed line), a path's last segment included (`/usr/local/bin/claude`, `./codex`):
-#: text may run it from any position (`subprocess.run('env codex exec'.split())`), so prose
-#: naming one is refused too (`print('the agy tool')`): the safe side (D73). Not the CLI's
-#: name: a package (`claude-sdk`, `@openai/codex-sdk`), a dotted name (`.codex`, `codex.py`),
-#: a Python import statement (`from x import codex`, removed first: `_IMPORTS`)
-_CLI_WORD = r"(?<![\w.-])(?<!@openai/)"
-#: Python import statements, at a line's or a `;` statement's start, removed before the CLI
-#: names are looked for (`import codex` runs nothing; inside a shell string `import` is
-#: ImageMagick's program, not the CLI)
-_IMPORTS = re.compile(r"(?m)(?:^|(?<=;))[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import[ \t]+"
-                      r"[\w.]+(?:[ \t]+as[ \t]+\w+)?(?:[ \t]*,[ \t]*[\w.]+(?:[ \t]+as"
-                      r"[ \t]+\w+)?)*")
-_CLI_RULES = ("claude_child", "vendor_child")
+#: A coding CLI's name as a plain word anywhere in text the guard cannot parse (interpreter
+#: code, an opaque program, a substitution's output, an unparsed line), a path's last segment
+#: included (`/usr/local/bin/claude`, `./codex`): text may run it from any position
+#: (`subprocess.run('env codex exec'.split())`). No exemption and nothing removed before the
+#: scan (D80): prose and imports naming one are refused too (`print('the agy tool')`,
+#: `import codex`). Only a hyphenated or dotted name is not the word (`claude-sdk`,
+#: `@openai/codex-sdk`, `codex.py`); plain arguments of parsed commands are not scanned here
+_CLI_WORD = r"(?<![\w.-])"
 _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_settings", re.compile(r"\.claude[/\\]+settings", re.I)),
     ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)", re.I)),
@@ -1009,9 +1006,8 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     """A rule the text names, for text that is not checked as commands"""
     if len(text) > MAX_SCAN:
         raise OverBudget(f"more than {MAX_SCAN} characters to scan")
-    code = _IMPORTS.sub(" ", text) if "import" in text else text
     for rule, rx in _MENTIONS:
-        if rx.search(code if rule in _CLI_RULES else text):
+        if rx.search(text):
             return rule
     # the guarded places by their absolute paths, whatever they are called (folded)
     low, fctx = _fold(text), _folded(ctx)
