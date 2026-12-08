@@ -70,7 +70,7 @@ def test_cli_push_stores_the_pre_vendor_hash_and_replays_with_or_without_the_fla
 # -- refusals at push
 
 
-@pytest.mark.parametrize("vendor", ["codex", "agy", "nope", "Claude", "cla ude", "x" * 5000,
+@pytest.mark.parametrize("vendor", ["agy", "nope", "Claude", "cla ude", "x" * 5000,
                                     "claude;rm -rf /", "../claude"])
 def test_a_vendor_not_enabled_is_unknown_vendor(cli, conn, vendor):
     code, out = push(cli, "o-v", "--vendor", vendor)
@@ -202,7 +202,7 @@ EVENTS = {
     "StopFailure": ('{"hook_event_name": "StopFailure", "session_id": "x"}', 0),
     "unreadable": ("not json", 2),
 }
-BAD_VENDOR_ARGS = [["--vendor", "nope"], ["--vendor", "codex"], ["--vendor", "agy"],
+BAD_VENDOR_ARGS = [["--vendor", "nope"], ["--vendor", "agy"],
                    ["--vendor", "Claude"], ["--vendor"], ["--vendor", "claude", "--vendor",
                                                           "claude"],
                    ["--vendor", ""], ["--vendor", " "]]

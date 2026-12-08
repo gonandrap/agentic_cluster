@@ -446,7 +446,8 @@ def test_bundle_dir_is_shipped_in_the_wheel_layout():
     pkg = Path(harness.__file__).parent
     assert harness.DEFAULT_BUNDLE_DIR == pkg / "bundles" / "default"
     assert sorted(p.name for p in (harness.DEFAULT_BUNDLE_DIR / "agents").iterdir()) == [
-        "integrator.md", "lead.md", "reviewer.md", "worker.md"]
+        "integrator-codex.md", "integrator.md", "lead-codex.md", "lead.md", "reviewer-codex.md",
+        "reviewer.md", "worker-codex.md", "worker.md"]
 
 
 # -- a fake-claude session under the composed settings and flags

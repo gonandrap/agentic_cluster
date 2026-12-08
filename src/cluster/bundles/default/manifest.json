@@ -59,5 +59,15 @@
       "settings": {}
     },
     "integrator": {"inherit": "worker", "agent": "agents/integrator.md"}
+  },
+  "vendors": {
+    "codex": {
+      "roles": {
+        "lead": {"agent": "agents/lead-codex.md"},
+        "worker": {"agent": "agents/worker-codex.md"},
+        "reviewer": {"agent": "agents/reviewer-codex.md"},
+        "integrator": {"agent": "agents/integrator-codex.md"}
+      }
+    }
   }
 }

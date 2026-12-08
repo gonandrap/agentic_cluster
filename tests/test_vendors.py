@@ -63,15 +63,16 @@ def codex(monkeypatch):
 # -- the registry
 
 
-def test_registry_has_claude_only_enabled():
-    assert vendors.names() == ("claude",)
+def test_registry_has_claude_and_codex_enabled():
+    assert vendors.names() == ("claude", "codex")
     assert vendors.get(None) is vendors.get("claude") is vendors.get("") is claude.VENDOR
-    for name in ("codex", "agy", "nope"):
+    assert vendors.get("codex").name == "codex"
+    for name in ("agy", "nope"):
         assert not vendors.enabled(name)
         with pytest.raises(vendors.UnknownVendor) as e:
             vendors.get(name)
         assert e.value.error == "unknown_vendor" and e.value.fields["vendor"] == name
-    assert vendors.registered("codex") is None and vendors.registered("hosted") is None
+    assert vendors.registered("agy") is None and vendors.registered("hosted") is None
 
 
 def test_a_registered_adapter_is_used_only_when_enabled(monkeypatch):
@@ -149,13 +150,13 @@ def test_push_records_the_vendor_default_claude(cli, conn):
 
 
 def test_push_refuses_an_unknown_vendor(cli, conn):
-    for name in ("codex", "agy", "nope"):
+    for name in ("agy", "nope"):
         code, out = push(cli, f"o-{name}", "--vendor", name)
         assert (code, out["error"]) == (1, "unknown_vendor"), out
         assert "claude" in out["detail"]
     assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
-    assert [e["reason"] for e in events(conn, "rejected")] == ["unknown_vendor"] * 3
-    code, again = push(cli, "o-codex", "--vendor", "codex")  # stored: the retry replays it
+    assert [e["reason"] for e in events(conn, "rejected")] == ["unknown_vendor"] * 2
+    code, again = push(cli, "o-agy", "--vendor", "agy")  # stored: the retry replays it
     assert (code, again["error"], again["duplicate"]) == (1, "unknown_vendor", True)
 
 
@@ -333,12 +334,12 @@ def test_hook_vendor_flag_default_and_refusals(monkeypatch):
     code, _, err = _main(monkeypatch, [], PRE)
     assert code == 2 and "identity" in err
     assert _main(monkeypatch, ["--vendor", "claude"], PRE)[:1] == (2,)
-    code, _, err = _main(monkeypatch, ["--vendor", "codex"], PRE)
+    code, _, err = _main(monkeypatch, ["--vendor", "agy"], PRE)
     assert code == 2 and "refused (vendor)" in err
     code, _, err = _main(monkeypatch, ["--vendor"], PRE)
     assert code == 2 and "refused (vendor)" in err
     stop = {"hook_event_name": "Stop", "session_id": "x"}
-    assert _main(monkeypatch, ["--vendor", "codex"], stop)[0] == 0  # never blocks
+    assert _main(monkeypatch, ["--vendor", "agy"], stop)[0] == 0  # never blocks
 
 
 def test_hook_translates_through_a_non_canonical_adapter(monkeypatch, codex):

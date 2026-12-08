@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "cluster hook --vendor codex --home /u/me/.cluster --session s-00000001 --role lead --branch cluster/k-0000000a --user-home /u/me PostToolUse",
+            "timeout": 600,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "cluster hook --vendor codex --home /u/me/.cluster --session s-00000001 --role lead --branch cluster/k-0000000a --user-home /u/me PreToolUse; c=$?; [ \"$c\" -eq 0 ] || [ \"$c\" -eq 2 ] || { echo \"cluster hook could not run (exit $c): tool call refused\" >&2; exit 2; }; exit \"$c\"",
+            "timeout": 600,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  }
+}

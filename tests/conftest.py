@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import signal
 import sqlite3
 import zlib
 from collections.abc import Callable, Iterator
@@ -9,6 +11,7 @@ from typing import Any
 import homeguard
 import pytest
 from fakes.fake_claude import FakeClaude
+from fakes.fake_codex import FakeCodex
 from fakes.fake_gh import FakeGh
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
 
@@ -16,7 +19,7 @@ from cluster import db
 from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
-BLOCKED = ("claude", "gh")
+BLOCKED = ("claude", "codex", "gh")
 SERIAL_RUN = "uv run pytest -n 0 -m serial"
 
 
@@ -50,8 +53,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(autouse=True)
 def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
-    """Every test: `claude` and `gh` on PATH are stubs that fail loudly, until a test asks for
-    a fake; the Claude and gh config directories point at empty scratch directories"""
+    """Every test: `claude`, `codex` and `gh` on PATH are stubs that fail loudly, until a test
+    asks for a fake; the Claude, Codex and gh config directories point at empty scratch
+    directories"""
     root = tmp_path_factory.mktemp("guard")
     bin_dir = root / "bin"
     bin_dir.mkdir()
@@ -63,7 +67,8 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-config"))
     monkeypatch.setenv("GH_CONFIG_DIR", str(root / "gh-config"))
-    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO"):
+    monkeypatch.setenv("CODEX_HOME", str(root / "codex-home"))
+    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO", "CODEX_API_KEY"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -144,6 +149,23 @@ def fake_claude(tmp_path, monkeypatch) -> Iterator[FakeClaude]:
     fake = FakeClaude(state, config)
     yield fake
     fake.kill_all()
+
+
+@pytest.fixture
+def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
+    """The fake `codex` first on PATH, with its own state (scripted turns per session). Every
+    session host left under the test's cluster home is killed afterwards"""
+    state = tmp_path / "fake-codex"
+    monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_CODEX_STATE", str(state))
+    yield FakeCodex(state)
+    from cluster import host
+
+    for d in cluster_home.glob("clusters/*/hosts/*"):
+        pid = host.live_pid(d)
+        if pid is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
 
 
 @pytest.fixture

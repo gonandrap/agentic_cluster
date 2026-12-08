@@ -47,11 +47,13 @@ Refused, for every tool call of every cluster session (subagents included):
   `.claude/settings*`, `.claude/agents/cluster-*` and `.mcp.json`. Named for the reader: the
   home's Claude configuration (`~/.claude.json`, `~/.claude/**`) and git's global
   configuration (`~/.gitconfig`, `~/.config/git/**`, `$XDG_CONFIG_HOME/git/**`,
-  `/etc/gitconfig`). Paths resolve against the working directory the line has reached by `cd`
-  (options skipped; CDPATH, `-` or an expansion make it unknown), through symlinks on disk;
-  an `ln` (or `cp -s|-l`) whose source is guarded is refused, since the link would be. A write
-  whose target holds an unknown expansion, or a relative one after an unknown `cd`, is refused
-  when the line names a guarded name.
+  `/etc/gitconfig`). The other coding CLIs' configuration, whatever the order's vendor:
+  `.codex`, `.agents` and `AGENTS.override.md` anywhere (written), `~/.codex` and `~/.gemini`
+  (read or written: logins and transcripts). Paths resolve against the working directory
+  the line has reached by `cd` (options skipped; CDPATH, `-` or an expansion make it
+  unknown), through symlinks on disk; an `ln` (or `cp -s|-l`) whose source is guarded is
+  refused, since the link would be. A write whose target holds an unknown expansion, or a
+  relative one after an unknown `cd`, is refused when the line names a guarded name.
 - Git as a writer: the pathspecs of `git mv`, `checkout`, `restore` and `rm` (not `--cached`)
   are write targets; `git apply` / `am` and `patch` on a line naming a guarded path are
   refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`, `--git-dir`
@@ -187,6 +189,9 @@ RULES: dict[str, str] = {
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
     "claude_child": "an unharnessed claude session",
+    "vendor_config": "a coding CLI's configuration (.codex, .agents, AGENTS.override.md)",
+    "vendor_home": "a coding CLI's login and transcripts (~/.codex, ~/.gemini)",
+    "vendor_child": "an unharnessed codex or agy session",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -328,6 +333,15 @@ def _credentials(p: str, ctx: Context) -> bool:
         or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs))
 
 
+#: Other coding CLIs' per-tree configuration (a directory: any component; a file: the last)
+#: and their per-user directories under the home (docs/vendors.md 3.3)
+VENDOR_DIRS = frozenset({".codex", ".agents"})
+VENDOR_FILES = frozenset({"AGENTS.override.md"})
+VENDOR_HOMES = (".codex", ".gemini")
+#: Coding CLIs a session never runs as a child (`claude` has its own rule)
+VENDOR_CHILDREN = frozenset({"codex", "agy"})
+
+
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
     """The rule an absolute (or opaque-prefixed) path breaks, if any"""
     for t in ctx.transcripts:
@@ -335,10 +349,14 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
             return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
+    if any(_under(p, f"{ctx.home}/{d}") for d in VENDOR_HOMES):
+        return "vendor_home"
     if write:
         comps = p.split("/")
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
+            if c in VENDOR_DIRS or (c in VENDOR_FILES and not rest):
+                return "vendor_config"
             if c == ".claude":
                 if not rest or rest[0].startswith("settings"):
                     return "claude_settings"
@@ -470,7 +488,8 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
 _GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
-                            r"\.config/(git|gh)\b|\.git-credentials")
+                            r"\.config/(git|gh)\b|\.git-credentials|\.codex\b|\.agents\b|"
+                            r"\.gemini\b|AGENTS\.override\.md")
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
 _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
@@ -481,7 +500,7 @@ _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|sym
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
-                            r"\.ssh|\.netrc|projects")
+                            r"\.ssh|\.netrc|projects|\.codex|\.agents|\.gemini|AGENTS")
 
 
 def mention_rule(text: str, ctx: Context) -> str | None:
@@ -562,8 +581,8 @@ _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more
 _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", "scp", "rgrep",
                         "fd", "fdfind", "du", "tree", "cpio", "bsdtar"})
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
-_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
-                               "receive-pack", "upload-pack"})
+_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "codex", "agy", "jarvis", "cluster",
+                               "send-pack", "receive-pack", "upload-pack"})
 _GIT_ENV = re.compile(r"(GIT_CONFIG_(COUNT|KEY_\w*|VALUE_\w*|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
                       r"|GIT_CONFIG|GIT_DIR|GIT_WORK_TREE|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH"
                       r"|GIT_TEMPLATE_DIR|GIT_COMMON_DIR)$")
@@ -1006,6 +1025,10 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
+        if prog in VENDOR_CHILDREN:
+            if args and all(w.text in ("--version", "-V", "--help", "-h") for w in args):
+                return None, cwd
+            return Refusal("vendor_child", prog), cwd
         if prog == "cluster":
             self.cluster_calls.append((depth, Command(words, cmd.redirects, cmd.heredocs),
                                        wrapped or tail_opaque))
