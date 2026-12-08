@@ -121,8 +121,11 @@ SETTLE_FIELDS = "number,state,url,mergeCommit,headRefOid"
 #: restarts it. Reads asked for by moves and bursts are at least `MOVE_GAP_S` apart and at most
 #: `BURST_BUDGET` per order in any rolling `BURST_WINDOW_S`; with the budget spent a move or a
 #: burst step reads nothing (counted as `skipped` in `ghreads`) and the order falls back to
-#: the interval. Worst case per order: BURST_BUDGET (60) + the interval's (60 in the first
-#: hour, 12 after) = 120 reads an hour, however often the default branch moves
+#: the interval. Worst case per order IN `ready_for_main`: BURST_BUDGET (60) + the interval's
+#: (60 in the first hour, 12 after) = 120 reads an hour, however often the default branch
+#: moves, plus one read per client `feedback` or `sync` command (outside the cap). The cap
+#: does not apply in `finishing`: there a move reads with no budget check and the re-sync push
+#: adds a `head-moved` read, so reads are the 30 s cadence plus one or two per move, uncapped
 MOVE_GAP_S = 5.0
 BURST_S = (5.0, 15.0, 30.0, 60.0)
 BURST_BUDGET = 60

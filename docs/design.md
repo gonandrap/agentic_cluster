@@ -1136,9 +1136,15 @@ unread move meanwhile (no re-sync). A merge is therefore seen on the next tick w
 already reports it, within 60 s of the move when GitHub lags up to that long (budget left),
 and otherwise at the next interval read: within `ready_poll_s` (60 s; `ready_poll_slow_s`,
 300 s, after the first hour), or at once on the client's `feedback merged`, whose command
-still triggers an immediate read. Worst case per order: 60 move and burst reads an hour plus
-the interval's (60 in the first hour, 12 after): 120 reads an hour, however often `main`
-moves (tested with `main` moving every 20 s for an hour).
+still triggers an immediate read. With the budget spent and GitHub still lagging at that
+interval read, the merge can wait one further interval. Worst case per order in
+`ready_for_main`: 60 move and burst reads an hour plus the interval's (60 in the first hour,
+12 after): 120 reads an hour, however often `main` moves (tested with `main` moving every
+20 s for an hour), plus one read per client `feedback` or `sync` command, which are outside
+the cap. The cap applies to `ready_for_main` only: in `finishing` a `main` move triggers a
+read with no budget check and the re-sync push adds a `head-moved` read, so reads there are
+bounded by the 30 s cadence plus one or two per `main` move, uncapped (with `main` moving
+every 6 s, about 1,200 reads an hour).
 
 In `finishing` there is one view per read (the read before the `main` sync is reused after it),
 and while the last read found CI pending or a `ci_timeout` pause, it is read again at most once
@@ -1154,8 +1160,9 @@ error, reported`; no schema change), deleted when the order reaches a terminal s
 `now` of the tick (the supervisor keeps no in-memory timer for these reads); a stored time in
 the future (the clock went back) causes a read, never a wait. A failed read (`gh` error or
 timeout, after `ghcmd`'s own retries of a transient failure: 2, 4, 8, 16 s within its 600 s
-budget, or any other exception in the read) is a `queue_error` as before, for that order only,
-and never counts as a read: the record keeps what the last answered read saw, so its trigger
+budget, or any other exception in the read) is a `queue_error` as before, for that order only
+(a non-`gh` error is recorded as one naming its exception type and message; no traceback is
+kept), and never counts as a read: the record keeps what the last answered read saw, so its trigger
 fires again. The next try is the next tick, then 4, 8, 16 ... s apart, never longer than the
 state's interval for any number of failures (the exponent and the stored count are capped);
 until a read answers, the order makes no move on what it may have missed (no re-sync of a
