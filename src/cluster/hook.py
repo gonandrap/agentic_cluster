@@ -43,7 +43,10 @@ waits for the turn's end and goes by resume. A vendor that is not enabled, or a 
 adapter cannot read, fails closed. For
 a vendor other than Claude every failure before the hook's own logic is a refusal, sent in the
 vendor's protocol, unless the adapter positively says the event is not a pre-tool one
-(`Vendor.not_pre_tool`); anything that fails while replying exits 2.
+(`Vendor.not_pre_tool`); anything that fails while replying exits 2. The adapter is given the
+hook command's event argument for a payload that names none. An adapter may end its list with
+a `REFUSAL_TOOL` payload: the call is refused by its rule once the others were checked. With
+several payloads, a session verb is recorded only once every payload is allowed.
 
 PostToolUse, Stop and StopFailure never block: a failure is one line on stderr and exit 0.
 An event name the hook does not know exits 2 when the payload is shaped like a PreToolUse
@@ -71,6 +74,8 @@ REFUSAL_BUSY_MS = 500
 STATUS_TIMEOUT_S = 2.0
 MAX_TOUCHED = 500
 MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
+#: A canonical tool an adapter emits to refuse a call (`vendors.REFUSAL_TOOL`)
+REFUSAL_TOOL = "cluster:refusal"
 
 
 #: `cluster hook --<flag> <value>`: the identity `harness.hook_entries` registers
@@ -144,7 +149,7 @@ def main(verb: str, argv: list[str]) -> int:
     try:
         argv, name = vendor_arg(argv)
         adapter = vendors.get(name)
-        payloads = adapter.hook_payloads(raw)
+        payloads = adapter.hook_payloads(raw, _arg_event(argv))
     except Exception as e:  # noqa: BLE001 - an unknown vendor or an unreadable payload
         return _early(adapter, argv, raw, f"cluster: refused (vendor): {e}")
     if not payloads:
@@ -162,11 +167,15 @@ def main(verb: str, argv: list[str]) -> int:
         out, err = io.StringIO(), io.StringIO()
         check = _agent_check(adapter, env)
         code = 0
+        verbs: list[Callable[[], None]] | None = [] if len(payloads) > 1 else None
         for payload in payloads:  # one call standing for several: one refusal refuses it
             code = run(rest, payload, env, out, err, check_agent=check,
-                       deliver_mail=adapter.mid_turn_mail)
+                       deliver_mail=adapter.mid_turn_mail, defer=verbs)
             if code != 0:
                 break
+        if code == 0:
+            for record in verbs or ():  # every payload allowed: now the verb records
+                record()
         reply = adapter.hook_reply(vendors.HookReply(code, out.getvalue(), err.getvalue()))
         sys.stdout.write(reply.out)
         sys.stderr.write(reply.err)
@@ -243,9 +252,11 @@ AgentCheck = Callable[..., Any]
 
 def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err: IO[str],
         pre_steps: Sequence[guards.PreStep] = (), check_agent: AgentCheck | None = None,
-        deliver_mail: bool = True) -> int:
+        deliver_mail: bool = True, defer: list[Callable[[], None]] | None = None) -> int:
     """One canonical hook call. `deliver_mail` false: PostToolUse hands no mail (a CLI whose
-    PostToolUse output does not reach the model mid-turn gets it by resume at turn end)"""
+    PostToolUse output does not reach the model mid-turn gets it by resume at turn end).
+    `defer`: an allowed session verb's record is appended there, for the caller to make once
+    every payload of the call is allowed"""
     arg_event = argv[0] if argv else None
     try:
         payload = json.loads(raw)
@@ -260,7 +271,7 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
         return 2 if PRE in (arg_event, named) else 0
     event = named or arg_event
     if event == PRE:
-        return pre_tool_use(payload, env, out, err, pre_steps)
+        return pre_tool_use(payload, env, out, err, pre_steps, defer)
     if event not in (POST, STOP, STOP_FAILURE):
         if event is None:
             err.write("cluster: refused (malformed): no hook event\n")
@@ -293,7 +304,8 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
 
 
 def pre_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str], err: IO[str],
-                 pre_steps: Sequence[guards.PreStep] = ()) -> int:
+                 pre_steps: Sequence[guards.PreStep] = (),
+                 defer: list[Callable[[], None]] | None = None) -> int:
     """The guard; 0 allows, 2 refuses. Nothing escapes: an exception refuses"""
     try:
         try:
@@ -316,6 +328,10 @@ def pre_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str], 
                 refusal = guards.Refusal("malformed", "a bundle step returned no tool input")
                 break
             tool_input = result
+        if refusal is None and tool == REFUSAL_TOOL:
+            given = tool_input if isinstance(tool_input, dict) else {}
+            refusal = guards.Refusal(str(given.get("rule") or "malformed"),
+                                     str(given.get("detail") or ""))
         decision = guards.Decision(refusal) if refusal else guards.decide(tool, tool_input, ctx)
         if decision.refusal is not None:
             err.write(f"cluster: refused ({decision.refusal.rule}): {decision.refusal.reason}\n")
@@ -324,7 +340,11 @@ def pre_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str], 
             return 2
         if decision.verb is not None:
             assert isinstance(tool_input, dict)
-            _record_verb(ctx, payload, tool_input["command"])
+            command = tool_input["command"]
+            if defer is not None:
+                defer.append(lambda: _record_verb(ctx, payload, command))
+            else:
+                _record_verb(ctx, payload, command)
         if tool_input != original:
             out.write(json.dumps({"hookSpecificOutput": {
                 "hookEventName": PRE, "updatedInput": tool_input}}) + "\n")

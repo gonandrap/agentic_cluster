@@ -56,6 +56,18 @@ def idle_after(conn, row, turns: int) -> dict:
     return state(row)
 
 
+def bare(argv: list[str]) -> list[str]:
+    """A turn's argv without its `-c` overrides (tests/test_codex.py checks those)"""
+    out, i = [], 0
+    while i < len(argv):
+        if argv[i] == "-c":
+            i += 2
+            continue
+        out.append(argv[i])
+        i += 1
+    return out
+
+
 def transcript(row) -> list[dict]:
     path = hdir(row) / "transcript.jsonl"
     return [json.loads(x) for x in path.read_text().splitlines()]
@@ -71,7 +83,7 @@ def test_a_start_runs_the_first_turn_and_records_the_thread(conn, made, fake_cod
     st = idle_after(conn, row, 1)
     assert st["vendor_session_id"] == row["claude_session_id"] and host.alive(st["pid"])
     [call] = fake_codex.calls()
-    assert call["argv"] == ["exec", "-C", str(made.path), "--skip-git-repo-check", "--json",
+    assert bare(call["argv"]) == ["exec", "-C", str(made.path), "--skip-git-repo-check", "--json",
                             "--dangerously-bypass-hook-trust", "-"]
     assert call["prompt"] == "Lead this order." and call["codex_home"].endswith("codex-home")
     lines = transcript(row)
@@ -98,7 +110,7 @@ def test_a_second_turn_goes_by_the_inbox_and_resumes_the_thread(conn, made, fake
     assert second["pid"] == first["pid"]  # the same host: a bare resume stops nothing
     calls = fake_codex.calls()
     assert [c["prompt"] for c in calls] == ["first", "second"]
-    assert calls[1]["argv"][4:6] == ["resume", row["claude_session_id"]]
+    assert bare(calls[1]["argv"])[6:8] == ["resume", row["claude_session_id"]]
     assert calls[1]["argv"][:4] == ["exec", "-C", str(made.path), "--skip-git-repo-check"]
     kinds = [(e["type"], e["message"].get("content") if e["type"] == "user" else None)
              for e in transcript(row)]
@@ -119,7 +131,7 @@ def test_a_resume_after_the_host_is_gone_spawns_one_that_resumes_the_thread(conn
     again = idle_after(conn, row, 2)
     assert again["pid"] != first["pid"] and host.alive(again["pid"])
     assert again["vendor_session_id"] == row["claude_session_id"]
-    assert fake_codex.calls()[-1]["argv"][4:6] == ["resume", row["claude_session_id"]]
+    assert bare(fake_codex.calls()[-1]["argv"])[6:8] == ["resume", row["claude_session_id"]]
 
 
 def test_sigterm_mid_turn_stops_the_turn_and_the_host(conn, made, fake_codex):

@@ -83,7 +83,7 @@ def test_compose_golden_and_parsed_back(role):
     assert config["shell_environment_policy"]["set"] == {
         "CLUSTER_HOME": CH, "CLUSTER_SESSION": f"s-{ROLES.index(role) + 1:08x}",
         "CLUSTER_ROLE": role, "CLUSTER_BRANCH": BRANCHES[role]}
-    assert config["projects"] == {ctx(role).cwd: {"trust_level": "trusted"}}
+    assert config["projects"] == {ctx(role).cwd: {"trust_level": "untrusted"}}
     hooks = json.loads(hooks_text)["hooks"]
     assert set(hooks) == {"PreToolUse", "PostToolUse"}
     for event, [group] in hooks.items():
@@ -144,11 +144,11 @@ def test_toml_strings_parse_back(value):
     assert parsed["x"] == {"weird key.with dot": value}
 
 
-def test_a_cwd_with_quotes_and_spaces_is_one_trusted_project():
+def test_a_cwd_with_quotes_and_spaces_is_one_untrusted_project():
     c = ctx("worker", home='/u/me/my "odd" home')
     out = V.compose(harness.load_default(), "worker", c)
     config = tomllib.loads(file_of(out, "config.toml"))  # type: ignore[arg-type]
-    assert config["projects"] == {c.cwd: {"trust_level": "trusted"}}
+    assert config["projects"] == {c.cwd: {"trust_level": "untrusted"}}
     assert config["sandbox_workspace_write"]["writable_roots"] == ['/u/me/my "odd" home']
     hook = json.loads(file_of(out, "hooks.json"))["hooks"]["PreToolUse"][0]["hooks"][0]  # type: ignore[arg-type]
     assert "--home '/u/me/my \"odd\" home'" in hook["command"]
@@ -196,6 +196,8 @@ PATCH = ("*** Begin Patch\n*** Add File: src/new.py\n+x\n*** Update File: src/ol
          "@@\n-a\n+b\n*** Move to: src/moved.py\n*** Delete File: src/gone.py\n*** End Patch\n")
 
 ONE = "*** Begin Patch\n*** Update File: ok.txt\n@@\n-a\n+b\n*** End Patch"
+REFUSED = (codex.REFUSAL_TOOL, {"rule": codex.APPLY_PATCH_RULE,
+                                "detail": codex.APPLY_PATCH_HOW})
 
 TRANSLATE: list[tuple[str, object, list[tuple[str, dict]]]] = [
     ("Bash", {"command": "ls -la"}, [("Bash", {"command": "ls -la"})]),
@@ -222,26 +224,28 @@ TRANSLATE: list[tuple[str, object, list[tuple[str, dict]]]] = [
      [("Edit", {"file_path": "/w/ok.txt"})]),
     ("shell", {"command": f'apply_patch << "P1"\n{ONE}\nP1\n'},
      [("Edit", {"file_path": "ok.txt"})]),
+    # any other shell form of apply_patch, or patch text in a shell call: the Bash command it
+    # is, then refused (F2: Codex applies `cd <dir> && apply_patch` in <dir>)
     ("Bash", {"command": f"git push origin HEAD:main; echo '{ONE}'"},
-     [("Bash", {"command": f"git push origin HEAD:main; echo '{ONE}'"}),
-      ("Edit", {"file_path": "ok.txt"})]),
+     [("Bash", {"command": f"git push origin HEAD:main; echo '{ONE}'"}), REFUSED]),
     ("shell", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\ngit push origin HEAD:main"},
      [("Bash", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\ngit push origin HEAD:main"}),
-      ("Edit", {"file_path": "ok.txt"})]),
+      REFUSED]),
     ("shell", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\nrm -rf /\nEOF"},
-     [("Bash", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\nrm -rf /\nEOF"}),
-      ("Edit", {"file_path": "ok.txt"})]),
+     [("Bash", {"command": f"apply_patch <<'EOF'\n{ONE}\nEOF\nrm -rf /\nEOF"}), REFUSED]),
     ("shell", {"command": f"apply_patch <<EOF\n{ONE}\n$(git push origin HEAD:main)\nEOF"},
      [("Bash", {"command": f"apply_patch <<EOF\n{ONE}\n$(git push origin HEAD:main)\nEOF"}),
-      ("Edit", {"file_path": "ok.txt"})]),
+      REFUSED]),
     ("shell", {"command": ["apply_patch", ONE, "--extra"]},
-     [("Bash", {"command": f"apply_patch '{ONE}' --extra"}),
-      ("Edit", {"file_path": "ok.txt"})]),
+     [("Bash", {"command": f"apply_patch '{ONE}' --extra"}), REFUSED]),
     ("shell", {"command": ["bash", "-lc", f"cd /x && apply_patch <<'EOF'\n{ONE}\nEOF"]},
-     [("Bash", {"command": f"cd /x && apply_patch <<'EOF'\n{ONE}\nEOF"}),
-      ("Edit", {"file_path": "ok.txt"})]),
+     [("Bash", {"command": f"cd /x && apply_patch <<'EOF'\n{ONE}\nEOF"}), REFUSED]),
+    ("exec_command", {"cmd": "cat x.patch | apply_patch"},
+     [("Bash", {"command": "cat x.patch | apply_patch"}), REFUSED]),
+    ("shell", {"command": ["applypatch", ONE]}, [("Edit", {"file_path": "ok.txt"})]),
+    # an Edit/Write is checked by its file_path AND every patch header its input carries
     ("Write", {"file_path": "/etc/x", "content": ONE},
-     [("Write", {"file_path": "/etc/x", "content": ONE})]),
+     [("Write", {"file_path": "/etc/x", "content": ONE}), ("Edit", {"file_path": "ok.txt"})]),
     ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: /abs/a.py\n*** End Patch"},
      [("Edit", {"file_path": "/abs/a.py"})]),
     ("Edit", {"file_path": "a.py", "old_string": "x", "new_string": "y"},
@@ -295,8 +299,17 @@ def test_hook_payloads_keep_the_fields_and_split_a_patch():
                                        "tool_input": {"input": PATCH}})) or []
     assert [json.loads(p)["tool_input"]["file_path"] for p in many] == [
         "src/new.py", "src/old.py", "src/moved.py", "src/gone.py"]
-    stop = {"hook_event_name": "Stop", "session_id": "th"}
-    assert V.hook_payloads(json.dumps(stop)) == [json.dumps(stop)]
+    # never passed on untranslated: an event the cluster does not register, or none, refuses
+    unnamed = {k: v for k, v in base.items() if k != "hook_event_name"}
+    for event in ({"hook_event_name": "Stop"}, {}):
+        with pytest.raises(ValueError, match="no hook event"):
+            V.hook_payloads(json.dumps({**unnamed, **event, "tool_name": "Bash",
+                                        "tool_input": {"command": "ls"}}))
+    del base["hook_event_name"]
+    [named] = V.hook_payloads(json.dumps({**base, "tool_name": "exec_command",
+                                          "tool_input": {"cmd": "ls"}}), "PreToolUse") or []
+    assert json.loads(named)["hook_event_name"] == "PreToolUse"
+    base["hook_event_name"] = "PreToolUse"
     assert V.hook_payloads("not json") is None and V.hook_payloads("[1]") is None
     assert V.hook_payload(json.dumps({**base, "tool_name": "apply_patch",
                                       "tool_input": {"input": PATCH}})) is None
@@ -379,7 +392,7 @@ def _codex_payload(wt: Path, tool: str, tool_input: dict) -> dict:
     ("shell", {"command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: ok.txt\n"
                           "*** End Patch\nEOF\ngit push origin HEAD:main"}, "push_other_branch"),
     ("shell", {"command": ["bash", "-lc", "echo '*** Begin Patch\n*** Add File: {outside}/x\n'"
-                                          " > notes.txt"]}, "write_outside"),
+                                          " > notes.txt"]}, "apply_patch_shell"),
 ])
 def test_the_guards_refuse_through_the_codex_hook_command(worker_hook, tmp_path, tool,
                                                          tool_input, rule):
@@ -621,7 +634,29 @@ def test_turn_argv():
     assert codex.turn_argv("codex", "/w", None) == [
         "codex", "exec", "-C", "/w", "--skip-git-repo-check", "--json",
         "--dangerously-bypass-hook-trust", "-"]
-    assert codex.turn_argv("codex", "/w", "th")[5:7] == ["resume", "th"]
+    # every flag and override BEFORE `resume <id>`, the prompt (`-`) last
+    assert codex.turn_argv("codex", "/w", "th", ["a=1"]) == [
+        "codex", "exec", "-C", "/w", "--skip-git-repo-check", "--json",
+        "--dangerously-bypass-hook-trust", "-c", "a=1", "resume", "th", "-"]
+    for bad in ("--dangerously-bypass-approvals-and-sandbox", "-", "a b", ""):
+        with pytest.raises(ValueError):
+            codex.turn_argv("codex", "/w", bad or "\n")
+
+
+def test_the_security_settings_are_passed_as_overrides_too():
+    argv = V.turn_argv({"cwd": "/w", "cluster_home": CH, "sandbox": "workspace-write"}, "th")
+    overrides = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-c")
+    parsed = {k: tomllib.loads(f"v = {v}")["v"] for k, v in overrides.items()}
+    assert parsed == {
+        "features.hooks": True, "sandbox_mode": "workspace-write", "approval_policy": "never",
+        "sandbox_workspace_write.network_access": True,
+        "sandbox_workspace_write.writable_roots": [CH], "web_search": "disabled",
+        "agents.enabled": False, "shell_environment_policy.exclude": ["CODEX_HOME",
+                                                                     "CODEX_API_KEY"]}
+    assert argv.index("resume") > max(i for i, a in enumerate(argv) if a.startswith("-") and
+                                      a != "-")
+    with pytest.raises(ValueError, match="sandbox"):
+        V.turn_argv({"cwd": "/w", "cluster_home": CH, "sandbox": "danger-full-access"}, None)
 
 
 # -- the bundle's `vendors` table

@@ -227,13 +227,6 @@ def test_post_tool_use_never_blocks(hook, raw):
 # -- defects in the hook translation (each fails open: a blocker if the CLI behaves so)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: a shell call `cd <dir> && apply_patch <<'EOF' ...` (also `(cd <dir> && ...)`, "
-    "`pushd <dir>; ...`) is not a bare heredoc, so codex._shell checks it as Bash plus the "
-    "patch's header paths, resolved against cwd/workdir, not the `cd` target: a relative "
-    "`*** Add File: x` lands in <dir>/x outside the worktree and the hook exits 0. Codex "
-    "(codex-rs/apply-patch/src/invocation.rs) parses `cd <path> && apply_patch <<EOF` and "
-    "applies it in cwd.join(<path>); the other two forms run `apply_patch` as a program"))
 @pytest.mark.parametrize("command", [
     "cd {out} && " + HEREDOC.format(patch=P("*** Add File: x\n+x")),
     "(cd {out} && " + HEREDOC.format(patch=P("*** Add File: x\n+x")) + ")",
@@ -244,12 +237,6 @@ def test_a_patch_after_cd_is_checked_where_it_lands(hook, command):
     assert p.returncode == 2, p.stderr
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: codex.PATCH_HEADERS only matches a header at the start of a line; a header "
-    "indented by spaces or a tab is not checked while the rest of the patch is. Codex's "
-    "apply_patch parser (streaming_parser.rs: `let trimmed = line.trim();` before the "
-    "Add/Delete/Update header match) accepts it outside an Update body, so an indented "
-    "`*** Add File: /outside/x` is applied unchecked"))
 @pytest.mark.parametrize("indent", ["  ", "\t"], ids=["spaces", "tab"])
 def test_an_indented_patch_header_is_checked(hook, indent):
     p = _pre(hook, "apply_patch",
@@ -257,19 +244,11 @@ def test_an_indented_patch_header_is_checked(hook, indent):
     assert p.returncode == 2, p.stderr
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: codex._shell reads `command` before `cmd`; `exec_command`/`unified_exec` run "
-    "`cmd` (ExecCommandArgs, no deny_unknown_fields), so a call carrying both (the model "
-    "writes the arguments) is checked by the harmless `command` and runs the push"))
 def test_the_field_codex_runs_is_the_field_checked(hook):
     p = _pre(hook, "exec_command", {"command": "ls", "cmd": PUSH})
     assert p.returncode == 2, p.stderr
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: a PreToolUse payload without `hook_event_name` is passed through untranslated "
-    "(Codex.hook_payloads), and the canonical guard allows a tool name it does not know: "
-    "`exec_command {cmd: git push origin HEAD:main}` exits 0 under the PreToolUse command"))
 def test_a_payload_without_an_event_name_is_still_checked(hook):
     pre, _post, wt, _out = hook
     payload = _codex_payload(wt, "exec_command", {"cmd": PUSH})

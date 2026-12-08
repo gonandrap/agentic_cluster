@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import harness
-from . import hosted
+from . import REFUSAL_TOOL, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (rust-v0.174.0)
 # Unverified on a real CLI; `scripts/probes/vendor_smoke.py codex` checks each.
@@ -28,33 +28,60 @@ from . import hosted
 VERSION_PREFIX = "codex-cli "
 #: Reasoning efforts `model_reasoning_effort` takes
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
-#: `codex exec` options before the prompt; `-C`/`--skip-git-repo-check` go BEFORE `resume`.
-#: The model is set in `config.toml`, never by `-m` (a role default of Claude's never leaks)
+#: `codex exec` options. Every flag goes BEFORE `resume` (valid whether or not the CLI takes
+#: them as global flags), then the `-c` overrides; the prompt is `-` (stdin). The model is set
+#: in `config.toml`, never by `-m` (a role default of Claude's never leaks)
 EXEC_HEAD = ("exec",)
-EXEC_TAIL = ("--json", "--dangerously-bypass-hook-trust", "-")
+EXEC_FLAGS = ("--skip-git-repo-check", "--json", "--dangerously-bypass-hook-trust")
 RESUME = "resume"
+#: A thread id as `thread.started` gives it (it goes on the argv: never an option)
+THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 #: The sandbox a session runs in unless the bundle says otherwise (`vendors.codex.sandbox`)
 DEFAULT_SANDBOX = "workspace-write"
 SANDBOXES = ("read-only", "workspace-write")
 #: `[features]` switches: hooks on; what could act outside the hook off
 FEATURES = {"hooks": True, "memories": False, "multi_agent": False, "apps": False,
             "plugins": False}
+#: Names kept out of every shell the session runs (`[shell_environment_policy] exclude`): its
+#: own home (config, hooks, the login link) and an API key
+SHELL_ENV_EXCLUDE = ("CODEX_HOME", "CODEX_API_KEY")
+#: The project's own `.codex/` is not loaded: Codex layers a project's `config.toml` above
+#: `$CODEX_HOME/config.toml` only for a trusted project (we pass `--skip-git-repo-check`)
+PROJECT_TRUST = "untrusted"
 #: Hook events the cluster registers (turn ends come from the host, not a Stop hook)
 HOOK_EVENTS = ("PreToolUse", "PostToolUse")
-#: `hooks.json`'s match-everything matcher
+#: `hooks.json`'s match-everything matcher. A GATE: if Codex does not match every tool with
+#: it, no hook runs at all (the smoke probe checks it first)
 HOOK_MATCHER = "*"
 #: Seconds Codex gives a hook command; past it the tool call RUNS (decision D10): generous
 HOOK_TIMEOUT_S = 600
-#: Shell tools and the field holding the command (a string, or an argv list)
-SHELL_TOOLS = ("Bash", "shell", "local_shell", "exec_command", "container.exec",
-               "unified_exec")
+#: Shell tools, and per tool the input keys that may carry its command: the FIRST is the one
+#: Codex runs (`exec_command`/`unified_exec`: `ExecCommandArgs.cmd`, no
+#: `deny_unknown_fields`; the others: `command`). Several present and different refuse
+SHELL_TOOLS: dict[str, tuple[str, ...]] = {
+    "Bash": ("command", "cmd"), "shell": ("command", "cmd"), "local_shell": ("command", "cmd"),
+    "container.exec": ("command", "cmd"), "exec_command": ("cmd", "command"),
+    "unified_exec": ("cmd", "command")}
+#: The other keys a shell call may carry. A string or a list under a key not named here
+#: refuses the call (a field the CLI might run or pass on, which the guard would not read)
+SHELL_HARMLESS_KEYS = frozenset({"workdir", "timeout", "timeout_ms", "yield_time_ms",
+                                 "max_output_tokens", "login", "tty", "justification",
+                                 "with_escalated_permissions"})
+#: `exec_command`'s `shell` (the program the command runs under): only one of `SHELLS`
+SHELL_KEY = "shell"
 #: An argv command `[<shell>, "-c" | "-lc", <script>]` is its script
 SHELLS = ("sh", "bash", "zsh", "dash")
-#: Tools whose input may hold an `apply_patch` text (`*** Begin Patch`), in any string field
+#: The names Codex takes as `apply_patch` in a shell call (codex-rs `invocation.rs`, which
+#: also applies `cd <dir> && apply_patch <<EOF` in <dir>: refused here, see `_shell`)
+APPLY_PATCH_NAMES = ("apply_patch", "applypatch")
+#: Tools whose input may hold an `apply_patch` text, in any string field
 PATCH_TOOLS = ("apply_patch", "Edit", "Write")
-PATCH_BEGIN = "*** Begin Patch"
-PATCH_HEADERS = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+?)\s*$",
-                           re.MULTILINE)
+#: Codex's patch parser trims each line before matching a marker (`streaming_parser.rs`):
+#: markers here are matched trimmed and in any case; a `***` line that is no marker refuses
+PATCH_BEGIN = re.compile(r"\*\*\*\s*begin\s+patch", re.IGNORECASE)
+PATCH_HEADER = re.compile(r"\*\*\*\s*(add file|update file|delete file|move to)\s*:\s*(.*?)\s*",
+                          re.IGNORECASE)
+PATCH_MARKERS = re.compile(r"\*\*\*\s*(begin patch|end patch|end of file)\s*", re.IGNORECASE)
 #: Tools that neither write nor run anything (decision D11's allowlist)
 HARMLESS_TOOLS = ("update_plan", "todo_write", "TodoWrite", "todo_list")
 #: Tools that read one file: checked as the canonical Read of that path
@@ -69,21 +96,39 @@ TRY_AGAIN = re.compile(
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
-def turn_argv(cli: str, cwd: str, vendor_session_id: str | None) -> list[str]:
-    """A first turn: `codex exec -C <cwd> --skip-git-repo-check --json
-    --dangerously-bypass-hook-trust -`; a resume: the same with `resume <thread id>` before
-    `--json`"""
-    head = [cli, *EXEC_HEAD, "-C", cwd, "--skip-git-repo-check"]
+def config_overrides(cluster_home: str, sandbox: str) -> list[str]:
+    """The security-critical settings again as `-c key=value` (TOML values): they outrank every
+    config file, so a `config.toml` edited mid-session cannot switch them off"""
+    values: dict[str, Any] = {
+        "features.hooks": True, "sandbox_mode": sandbox, "approval_policy": "never",
+        "sandbox_workspace_write.network_access": True,
+        "sandbox_workspace_write.writable_roots": [cluster_home],
+        "web_search": "disabled", "agents.enabled": False,
+        "shell_environment_policy.exclude": list(SHELL_ENV_EXCLUDE)}
+    return [f"{k}={toml_value(v)}" for k, v in values.items()]
+
+
+def turn_argv(cli: str, cwd: str, vendor_session_id: str | None,
+              overrides: Iterable[str] = ()) -> list[str]:
+    """`codex exec -C <cwd> --skip-git-repo-check --json --dangerously-bypass-hook-trust
+    [-c k=v ...] -`; a resume puts `resume <thread id>` right before the `-`"""
+    argv = [cli, *EXEC_HEAD, "-C", cwd, *EXEC_FLAGS]
+    for o in overrides:
+        argv += ["-c", o]
     if vendor_session_id:
-        head += [RESUME, vendor_session_id]
-    return [*head, *EXEC_TAIL]
+        if not THREAD_ID.fullmatch(vendor_session_id):
+            raise ValueError(f"not a codex thread id: {vendor_session_id[:80]!r}")
+        argv += [RESUME, vendor_session_id]
+    return [*argv, "-"]
 
 
 def canonical_usage(usage: Any) -> dict[str, int] | None:
-    """`turn.completed.usage` as the transcript's canonical usage. Codex's `input_tokens`
-    includes the cached part, and reasoning is counted apart from the output:
-    `input_tokens` = input - cached_input; `cache_read_input_tokens` = cached_input;
-    `cache_creation_input_tokens` = cache_write_input; `output_tokens` = output + reasoning"""
+    """`turn.completed.usage` as the transcript's canonical usage: the ONE place this mapping
+    lives. Read as per turn, with `input_tokens` including the cached part and reasoning counted
+    apart from the output: `input_tokens` = input - cached_input; `cache_read_input_tokens` =
+    cached_input; `cache_creation_input_tokens` = cache_write_input; `output_tokens` = output +
+    reasoning. Unverified (vendors.md 5): the usage may be cumulative per thread, and
+    reasoning may already be inside `output_tokens`; the smoke probe checks both"""
     if not isinstance(usage, dict):
         return None
 
@@ -238,10 +283,11 @@ def config_toml(ctx: harness.SessionContext, *, prompt: str, model: str | None,
         "history": {"persistence": "none"},
         "features": dict(FEATURES),
         "agents": {"enabled": False},
+        "shell_environment_policy": {"exclude": list(SHELL_ENV_EXCLUDE)},
         "shell_environment_policy.set": identity,
     }
     if ctx.cwd:
-        tables[f"projects.{toml_string(ctx.cwd)}"] = {"trust_level": "trusted"}
+        tables[f"projects.{toml_string(ctx.cwd)}"] = {"trust_level": PROJECT_TRUST}
     return toml_doc(top, tables)
 
 
@@ -295,7 +341,11 @@ class Codex(hosted.Hosted):
     # -- turns
 
     def turn_argv(self, spec: Mapping[str, Any], vendor_session_id: str | None) -> list[str]:
-        return turn_argv(self.cli, str(spec.get("cwd") or "."), vendor_session_id)
+        sandbox = str(spec.get("sandbox") or DEFAULT_SANDBOX)
+        if sandbox not in SANDBOXES:
+            raise ValueError(f"sandbox must be one of {', '.join(SANDBOXES)}")
+        return turn_argv(self.cli, str(spec.get("cwd") or "."), vendor_session_id,
+                         config_overrides(str(spec["cluster_home"]), sandbox))
 
     def turn_env(self, spec: Mapping[str, Any], base: Mapping[str, str]) -> dict[str, str]:
         return {**base, "CODEX_HOME": str(spec["codex_home"])}
@@ -358,28 +408,32 @@ class Codex(hosted.Hosted):
         return (hook_command(ctx, "PreToolUse"),
                 {k: (json.dumps(p), code) for k, (p, code) in cases.items()})
 
-    def hook_payload(self, raw: str) -> str | None:
-        found = self.hook_payloads(raw)
+    def hook_payload(self, raw: str, event: str | None = None) -> str | None:
+        found = self.hook_payloads(raw, event)
         if found is None or len(found) != 1:
             return None
         return found[0]
 
-    def hook_payloads(self, raw: str) -> list[str] | None:
+    def hook_payloads(self, raw: str, event: str | None = None) -> list[str] | None:
         """The canonical payloads of one Codex hook call: one, or one per path of an
-        `apply_patch`. None: unreadable. Raises ValueError (refused, the reason named) for a
-        tool the cluster does not know or a patch with no path"""
+        `apply_patch`. The event is the payload's, else the hook command's own (`event`); a
+        payload is never passed on untranslated. None: unreadable. Raises ValueError (refused,
+        the reason named) for no known event, a tool the cluster does not know, or a patch
+        with no path"""
         try:
             data = json.loads(raw)
         except ValueError:
             return None
         if not isinstance(data, dict):
             return None
-        event = data.get("hook_event_name")
+        named = data.get("hook_event_name")
+        event = named if named is not None else event
         if event not in HOOK_EVENTS:
-            return [json.dumps(data)]
-        base = {k: data[k] for k in ("hook_event_name", "session_id", "transcript_path",
-                                     "cwd", "permission_mode", "model", "turn_id",
-                                     "tool_use_id", "tool_response") if k in data}
+            raise ValueError(f"no hook event the cluster registers ({event!r}): refused")
+        base = {k: data[k] for k in ("session_id", "transcript_path", "cwd", "permission_mode",
+                                     "model", "turn_id", "tool_use_id", "tool_response")
+                if k in data}
+        base["hook_event_name"] = event
         calls = translate(data.get("tool_name"), data.get("tool_input"),
                           pre=event == "PreToolUse")
         return [json.dumps({**base, "tool_name": t, "tool_input": i}) for t, i in calls]
@@ -394,22 +448,41 @@ class Codex(hosted.Hosted):
         return bool(said) and said <= {"PostToolUse"}
 
 
-def patch_paths(tool_input: Any) -> list[tuple[str, str]] | None:
-    """(header kind, path) of every `*** ... File:` / `*** Move to:` header of the patch text
-    in any string field (or argv list) of the input; None when no field holds a patch"""
-    texts: list[str] = []
-    todo = [tool_input]
+def _strings(value: Any) -> list[str]:
+    """Every string of a tool input: the input itself, dict values, list items, at any depth"""
+    out: list[str] = []
+    todo = [value]
     while todo:
         v = todo.pop()
-        if isinstance(v, str) and PATCH_BEGIN in v:
-            texts.append(v)
+        if isinstance(v, str):
+            out.append(v)
         elif isinstance(v, dict):
             todo += list(v.values())
         elif isinstance(v, list):
             todo += v
+    return out
+
+
+def patch_paths(tool_input: Any) -> list[tuple[str, str]] | None:
+    """(header kind, path) of every `*** Add File:` / `Update File:` / `Delete File:` /
+    `Move to:` header of the patch text in any string of the input, read as Codex reads it
+    (each line trimmed, any case); the kind is lower case. None when no string holds a patch.
+    ValueError: a `***` line that is no marker the cluster knows, or a header with no path"""
+    texts = [t for t in _strings(tool_input) if PATCH_BEGIN.search(t)]
     if not texts:
         return None
-    return [(m.group(1), m.group(2)) for t in texts for m in PATCH_HEADERS.finditer(t)]
+    found: list[tuple[str, str]] = []
+    for text in texts:
+        for line in text.splitlines():
+            t = line.strip()
+            if not t.startswith("***"):
+                continue
+            m = PATCH_HEADER.fullmatch(t)
+            if m and m.group(2):
+                found.append((m.group(1).lower(), m.group(2)))
+            elif not PATCH_MARKERS.fullmatch(t):
+                raise ValueError(f"a patch line the cluster cannot read ({t[:80]!r}): refused")
+    return found
 
 
 def translate(tool: Any, tool_input: Any, *, pre: bool) -> list[tuple[str, dict[str, Any]]]:
@@ -422,9 +495,10 @@ def translate(tool: Any, tool_input: Any, *, pre: bool) -> list[tuple[str, dict[
     if tool in SHELL_TOOLS:
         return _shell(tool, data)
     if tool in ("Edit", "Write") and isinstance(data.get("file_path"), str):
-        return [(tool, data)]  # its target is `file_path`; patch text in it is only content
+        # its target is `file_path`; patch headers in its input are checked as well
+        return [(tool, data), *_patch_paths(tool, data, None, required=False)]
     if tool in PATCH_TOOLS:
-        return _patch(tool, data)
+        return _patch_paths(tool, tool_input, None)  # the input may be the patch text itself
     if tool.startswith("mcp__"):
         return [(tool, data)]
     if tool in READ_TOOLS:
@@ -439,20 +513,48 @@ def translate(tool: Any, tool_input: Any, *, pre: bool) -> list[tuple[str, dict[
 
 #: A shell script that is one `apply_patch` heredoc and nothing else
 APPLY_PATCH_HEREDOC = re.compile(
-    r"apply_patch[ \t]*<<[ \t]*(?P<q>['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)(?P=q)[ \t]*\n"
-    r"(?P<body>.*?)\n(?P=tag)[ \t]*\n?", re.DOTALL)
+    r"(?:apply_patch|applypatch)[ \t]*<<[ \t]*(?P<q>['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)"
+    r"(?P=q)[ \t]*\n(?P<body>.*?)\n(?P=tag)[ \t]*\n?", re.DOTALL)
+#: A shell command that runs `apply_patch` in any other way, or holds patch text
+SHELL_PATCH = re.compile(r"apply_?patch|\*\*\*\s*begin\s+patch", re.IGNORECASE)
+#: The rule a shell `apply_patch` that is not one of the two plain forms is refused by
+APPLY_PATCH_RULE = "apply_patch_shell"
+APPLY_PATCH_HOW = ("call apply_patch plainly: the apply_patch tool, or a shell call that is "
+                   "only `apply_patch <patch>` (no cd, no pipe, no other command)")
+
+
+def _command(tool: str, data: dict[str, Any]) -> Any:
+    """The command Codex runs for this shell call: every key that may carry it must agree,
+    and no other key may hold text the guard would not read"""
+    keys = SHELL_TOOLS[tool]
+    given = {k: data[k] for k in keys if k in data}
+    if len({json.dumps(v, sort_keys=True) for v in given.values()}) > 1:
+        raise ValueError(f"{tool}: {' and '.join(given)} differ: refused")
+    for k, v in data.items():
+        if k in keys or v is None or isinstance(v, bool | int | float):
+            continue
+        if k == "workdir" and isinstance(v, str):
+            continue
+        if k == SHELL_KEY and isinstance(v, str) and os.path.basename(v) in SHELLS:
+            continue
+        if k in SHELL_HARMLESS_KEYS and k != "workdir" and isinstance(v, str):
+            continue
+        raise ValueError(f"{tool}: an input key the cluster does not read ({k!r}): refused")
+    return given.get(keys[0], next(iter(given.values()), None))
 
 
 def _shell(tool: str, data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """A shell call is a patch only when the whole invocation is one `apply_patch`: the argv
-    `["apply_patch", <patch>]`, or a script that is exactly an `apply_patch` heredoc (no line of
-    its body ending it early; an unquoted tag only with no expansion in the body). Anything
-    else is checked as the Bash command it is, plus the paths of any patch headers in it"""
+    `["apply_patch", <patch>]`, or a script that is exactly an `apply_patch` heredoc (no `cd`,
+    no line of its body ending it early; an unquoted tag only with no expansion in the body).
+    Anything else is the Bash command it is; one that also runs `apply_patch` in any other way
+    or holds patch text is refused after it (Codex applies `cd <dir> && apply_patch` in <dir>,
+    and the other forms are opaque)"""
     workdir = data.get("workdir")
     workdir = workdir if isinstance(workdir, str) and workdir else None
-    command = data.get("command", data.get("cmd"))
+    command = _command(tool, data)
     if isinstance(command, list) and command and all(isinstance(w, str) for w in command):
-        if command[0] == "apply_patch" and len(command) == 2:
+        if command[0] in APPLY_PATCH_NAMES and len(command) == 2:
             return _patch_paths(tool, command[1], workdir)
         if (len(command) == 3 and os.path.basename(command[0]) in SHELLS
                 and command[1] in ("-c", "-lc")):
@@ -467,13 +569,9 @@ def _shell(tool: str, data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         return _patch_paths(tool, m.group("body"), workdir)
     bash = f"cd {shlex.quote(workdir)} && {command}" if workdir else command
     out: list[tuple[str, dict[str, Any]]] = [("Bash", {"command": bash})]
-    if PATCH_BEGIN in command:
-        out += _patch_paths(tool, command, workdir, required=False)
+    if SHELL_PATCH.search(command):
+        out.append((REFUSAL_TOOL, {"rule": APPLY_PATCH_RULE, "detail": APPLY_PATCH_HOW}))
     return out
-
-
-def _patch(tool: str, data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    return _patch_paths(tool, data, None)
 
 
 def _patch_paths(tool: str, source: Any, workdir: str | None, *, required: bool = True
@@ -483,7 +581,7 @@ def _patch_paths(tool: str, source: Any, workdir: str | None, *, required: bool 
     found = patch_paths(source) or []
     if not found and required:
         raise ValueError(f"{tool}: a patch with no path the cluster can read: refused")
-    return [("Write" if kind == "Add File" else "Edit",
+    return [("Write" if kind == "add file" else "Edit",
              {"file_path": path if workdir is None or path.startswith("/")
               else f"{workdir.rstrip('/')}/{path}"})
             for kind, path in found]

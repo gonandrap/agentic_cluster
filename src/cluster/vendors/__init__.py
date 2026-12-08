@@ -30,6 +30,9 @@ if TYPE_CHECKING:  # the hook's allow path imports this package, never sqlite3
 DEFAULT = "claude"
 #: Every vendor name the design knows (docs/vendors.md 1), in the order they are listed
 KNOWN = ("claude", "codex", "agy")
+#: A canonical tool name an adapter emits to refuse a call after the others were checked:
+#: its input is `{"rule", "detail"}` (`hook.REFUSAL_TOOL`, the same text)
+REFUSAL_TOOL = "cluster:refusal"
 
 
 class UnknownVendor(VerbError):
@@ -213,10 +216,11 @@ class Vendor(ABC):
         cannot gate a tool call; the default, False, refuses (fail closed)"""
         return False
 
-    def hook_payloads(self, raw: str) -> list[str] | None:
+    def hook_payloads(self, raw: str, event: str | None = None) -> list[str] | None:
         """The canonical payloads of one hook call: one for a CLI whose calls map one to one,
         several when one call stands for several canonical ones (a patch over many files:
-        each is decided, and one refusal refuses the call). None refuses (fail closed)"""
+        each is decided, and one refusal refuses the call). `event`: the hook command's own
+        event argument, for a payload that names none. None refuses (fail closed)"""
         found = self.hook_payload(raw)
         return None if found is None else [found]
 

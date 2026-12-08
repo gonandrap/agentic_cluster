@@ -21,6 +21,9 @@ plugins = false
 [agents]
 enabled = false
 
+[shell_environment_policy]
+exclude = ["CODEX_HOME", "CODEX_API_KEY"]
+
 [shell_environment_policy.set]
 CLUSTER_HOME = "/u/me/.cluster"
 CLUSTER_SESSION = "s-00000004"
@@ -28,4 +31,4 @@ CLUSTER_ROLE = "integrator"
 CLUSTER_BRANCH = "work/k-0000000a/t-0000000b"
 
 [projects."/u/me/.cluster/clusters/k-0000000a/wt/t-0000000b"]
-trust_level = "trusted"
+trust_level = "untrusted"
