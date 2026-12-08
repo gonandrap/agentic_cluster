@@ -116,6 +116,8 @@ HOLD_KEY = "supervisor/{order_id}/hold"
 #: running` (`ci_red`) move; it survives a pause and its resume (whatever their reason) and
 #: goes when the order leaves `running` for anything but `paused`, or ends
 RED_WATCH_KEY = "queue/{order_id}/ci_red_watch"
+#: The final PR's read throttle (`queue._final_due`); deleted when the order ends
+FINAL_READ_KEY = "queue/{order_id}/final_read"
 
 _IDENT = re.compile(r"^[a-z_]+$")
 _OPS = frozenset({"=", "!=", "<", "<=", ">", ">=", "IS", "IS NOT"})
@@ -176,8 +178,11 @@ def move_order(conn: sqlite3.Connection, order_id: str, frm: str, to: str, *,
     """The cluster machine's transition; emits `cluster_state` (plus the caller's `fields`)"""
     ts = db.now() if now is None else now
     row = _cas(conn, CLUSTER, order_id, frm, to, guards, {"reason": reason, **(sets or {})}, ts)
-    if to in CLUSTER.terminal:  # an ended order holds nothing: its pause hold goes with it
-        conn.execute("DELETE FROM meta WHERE key = ?", (HOLD_KEY.format(order_id=order_id),))
+    if to in CLUSTER.terminal:  # an ended order holds nothing: its pause hold goes with it,
+        # and so does its final PR's read throttle
+        conn.execute("DELETE FROM meta WHERE key IN (?, ?)",
+                     (HOLD_KEY.format(order_id=order_id),
+                      FINAL_READ_KEY.format(order_id=order_id)))
     if (frm in ("running", "paused")) != (to in ("running", "paused")) or (
             to in CLUSTER.terminal):
         # completed (`finishing`), cancelled, failed: the red PR watch ends with `running`;

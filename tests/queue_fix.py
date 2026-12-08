@@ -22,6 +22,8 @@ CID = "k-0000000a"
 OID = "o-1"
 BRANCH = f"cluster/{CID}"
 CI = ["ci"]
+#: The read intervals the merge-queue tests run with unless a test sets its own
+FAST_POLLS = {"finish_poll_s": 1.0}
 
 
 class FakeSessions:
@@ -79,10 +81,14 @@ class World:
     tmp: Path
     now: float = 1000.0
     results: list[queue.TickResult] = field(default_factory=list)
+    #: `queue.tick`'s read intervals of the final PR this world runs with: CI pending in
+    #: `finishing` is re-read at the next 1 s tick, as these tests were written for; the
+    #: cadence itself is tested with the real defaults (`test_final_pr_reads`, `polls = {}`)
+    polls: dict[str, Any] = field(default_factory=lambda: dict(FAST_POLLS))
 
     def tick(self, advance: float = 1.0, wait_tests: bool = True) -> queue.TickResult:
         self.now += advance
-        r = queue.tick(self.conn, OID, sessions=self.sessions, now=self.now)
+        r = queue.tick(self.conn, OID, sessions=self.sessions, now=self.now, **self.polls)
         self.results.append(r)
         if wait_tests:
             self.wait_tests()
@@ -142,8 +148,9 @@ class World:
         return [r["body"] for r in rows]
 
     def drive(self, until: Callable[[], bool], rounds: int = 25, green: bool = True,
-              approve: bool = True) -> None:
-        """Tick, turning every open PR's head green and every assigned review into a pass"""
+              approve: bool = True, advance: float = 1.0) -> None:
+        """Tick (`advance` seconds each), turning every open PR's head green and every
+        assigned review into a pass"""
         for _ in range(rounds):
             if until():
                 return
@@ -155,7 +162,7 @@ class World:
                 for (n,) in self.conn.execute("SELECT number FROM prs WHERE order_id = ? AND"
                                               " review_state = 'assigned'", (OID,)).fetchall():
                     self.approve(n)
-            self.tick()
+            self.tick(advance=advance)
         assert until(), self.results[-3:]
 
     def integrated(self, *tids: str) -> Callable[[], bool]:

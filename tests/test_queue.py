@@ -21,6 +21,7 @@ from queue_fix import (
     contains,
     default_branch_violations,
     parents,
+    pr_number,
     qs,
     world,
 )
@@ -879,7 +880,8 @@ def test_a_red_final_pr_gone_green_while_running_wakes_the_lead_once(w):
 
 
 def _final_views(w, number):
-    return len([c for c in w.gh.calls() if c["argv"][:3] == ["pr", "view", str(number)]])
+    return len([c for c in w.gh.calls() if c["argv"][:2] == ["pr", "view"]
+                and pr_number(c["argv"]) == number])
 
 
 def _red_final_pr(w):

@@ -2,11 +2,11 @@
 
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
-age_s, loop, down, detail}, processes, order_waits, stalls, problems}`. The store's content is never
-written: it is opened read-only (`mode=ro`), never created or migrated (a missing store is
-reported). Reading a WAL store as any SQLite reader does may create its `-wal` / `-shm`
-companion files when absent; the database itself is unchanged. The thin client's
-`client/state.json` is only read.
+age_s, loop, down, detail}, processes, order_waits, stalls, gh_reads, final_read_failing,
+problems}`. The store's content is never written: it is opened read-only (`mode=ro`), never
+created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
+does may create its `-wal` / `-shm` companion files when absent; the database itself is
+unchanged. The thin client's `client/state.json` is only read.
 
 A doctor never crashes on what it inspects: a corrupt or locked store, a non-numeric
 `meta.as_of`, a missing home or unreadable client state become `problems` lines (the value
@@ -34,6 +34,13 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   starts (`procs`): `{kind, pid, version, commit, started_at, stale}`; `stale` when it runs
   other code than the installed package (it was not restarted after an install), which is
   also a problem line naming it.
+- `gh_reads` (additive): the supervisor's `gh pr view` reads of PRs to the default branch in
+  the last hour (`{window_s, total, failed, by: [{state, trigger, reads, failed}]}`; triggers
+  in `ghreads`: `interval`, `default-branch-moved`, `entered`, `restart`, `signal`,
+  `head-moved`, `not-pending`, `feedback`); null without a readable store.
+- `final_read_failing` (additive): orders whose read of the PR to the default branch has
+  failed in a row for an hour or longer (`queue.READ_FAIL_REPORT_S`): `{order_id, pr, state,
+  since, fails, error}`, a problem line each until a read answers; null without a store.
 - `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
   newer schema, missing indexes, no or unreadable tick, an order waiting on another order
   past `wait_minutes`: which order, its PR, and that the PR's merge clears it; a stall and
@@ -51,6 +58,7 @@ from . import (
     CONTRACT,
     boundary,
     db,
+    ghreads,
     graph,
     home,
     prepush,
@@ -110,9 +118,13 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems += _guard_unknown(out, path)
     out["order_waits"] = None
     out["stalls"] = None
+    out["gh_reads"] = None
+    out["final_read_failing"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _waits(out, path, loop, ts)
         problems += _stalls(out, path, loop, ts)
+        problems += _gh_reads(out, path, ts)
+        problems += _read_failing(out, path)
     out["problems"] = problems
     return out
 
@@ -249,6 +261,58 @@ def _stalls(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> 
         conn.close()
     out["stalls"] = found
     return [f"stalled: {s['detail']}" for s in found]
+
+
+def _gh_reads(out: dict[str, Any], path: Any, ts: float) -> list[str]:
+    """`gh_reads`: the supervisor's reads of final PRs in the last hour by state and trigger
+    (`ghreads.summary`, read-only); never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"gh reads unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (ghreads.KEY,)).fetchone()
+    except sqlite3.Error as exc:
+        return [f"gh reads unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    out["gh_reads"] = ghreads.summary(None if row is None else row[0], ts)
+    return []
+
+
+def _read_failing(out: dict[str, Any], path: Any) -> list[str]:
+    """`final_read_failing`: orders whose final PR read has failed in a row for
+    `queue.READ_FAIL_REPORT_S` or longer (meta `queue/<id>/final_read`), a problem line each,
+    until a read answers; never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"final PR reads unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key LIKE 'queue/%/final_read'"
+                            " ORDER BY key").fetchall()
+    except sqlite3.Error as exc:
+        return [f"final PR reads unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    found, problems = [], []
+    for k, raw in rows:
+        try:
+            rec = json.loads(raw)
+            if not (rec.get("reported") and int(rec.get("fails") or 0)):
+                continue
+        except (TypeError, ValueError, AttributeError):
+            continue
+        oid = k.split("/")[1]
+        found.append({"order_id": oid, "pr": rec.get("pr"), "state": rec.get("state"),
+                      "since": rec.get("failing_since"), "fails": rec.get("fails"),
+                      "error": rec.get("error")})
+        problems.append(f"order {oid}: reading its PR #{rec.get('pr')} to the default branch"
+                        f" has failed {rec.get('fails')} times in a row since"
+                        f" {rec.get('failing_since')} ({str(rec.get('error'))[:120]}); a merge"
+                        " or close is not seen until it reads again: check gh access")
+    out["final_read_failing"] = found
+    return problems
 
 
 def _when(age: float | None) -> str:

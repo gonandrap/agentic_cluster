@@ -184,6 +184,7 @@ def make(conn: sqlite3.Connection, cli: Any, fake_claude: FakeClaude, fake_gh: F
          tmp_path: Path, **config: Any) -> SupWorld:
     bare = make_remote(tmp_path / "remote.git", DEFAULT)
     fake_gh.add_repo(REPO, bare)
+    config.setdefault("finish_poll_s", 1.0)  # CI pending re-read at the next 1 s tick
     cfg = Config(threaded_queue=config.pop("threaded_queue", False),
                  source=lambda _o: str(bare), rt=Runtime(), **config)
     return SupWorld(conn, cli, fake_claude, fake_gh, bare, tmp_path, Supervisor(cfg))
