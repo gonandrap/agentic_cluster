@@ -49,8 +49,9 @@ OPTIONAL_KEYS = ("vendors",)
 #: `vendors.<name>`: the vendors another CLI's options apply to, and what each may set
 VENDOR_NAMES = ("codex", "agy")
 VENDOR_ROLE_KEYS = ("agent", "model", "effort")
-VENDOR_OPTIONS = {"codex": {"sandbox": ("read-only", "workspace-write")},
-                  "agy": {"tool_permission": None}}
+VENDOR_OPTIONS: dict[str, dict[str, Any]] = {
+    "codex": {"sandbox": ("read-only", "workspace-write"), "turn_idle_timeout_min": int},
+    "agy": {"tool_permission": None, "turn_idle_timeout_min": int}}
 #: Efforts per vendor, for `vendors.<name>.roles.<role>.effort` (`vendors` itself imports
 #: this module; the adapters' sets are the same, checked in their tests)
 VENDOR_EFFORTS = {"codex": ("minimal", "low", "medium", "high", "xhigh"),
@@ -460,7 +461,10 @@ def _check_vendors(table: Any, agents: Mapping[str, str | None] | None,
             if key not in entry:
                 continue
             value = entry[key]
-            if allowed is None and not (isinstance(value, str) and value.strip()):
+            if allowed is int:
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    errors.append(f"{where}.{key}: must be a positive whole number")
+            elif allowed is None and not (isinstance(value, str) and value.strip()):
                 errors.append(f"{where}.{key}: must be a non-empty string")
             elif allowed is not None and value not in allowed:
                 errors.append(f"{where}.{key}: must be one of {', '.join(allowed)}")

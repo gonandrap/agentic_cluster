@@ -432,10 +432,6 @@ def test_the_cli_killed_mid_turn_is_a_failed_turn_and_the_host_stays(conn, made,
     assert st["failure"]["code"] == "start_failed" and host.alive(pid)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: a host killed with SIGKILL mid-turn leaves its turn's CLI running (re-parented "
-    "to init, still in the dead host's process group); `sessions.stop` sees no live host and "
-    "returns, and a resume starts a second CLI on the same thread beside the orphan"))
 def test_a_host_killed_mid_turn_leaves_no_cli_behind_after_stop(conn, made, fake_codex):
     fake_codex.queue(hang=True)
     row = sessions.spawn(conn, "o-1", "lead", prompt="hang")
@@ -489,10 +485,6 @@ def _stub_codex(tmp_path: Path, monkeypatch, stream: bytes) -> None:
     monkeypatch.setenv("PATH", f"{b}{os.pathsep}{os.environ['PATH']}")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: an inbox entry the host cannot read as UTF-8 text (bad bytes, no permission, a "
-    "directory named *.msg) raises out of Host.run and the host exits; a directory is never "
-    "removed, so every later host exits the same way and the session cannot be resumed"))
 @pytest.mark.parametrize("kind", ["non-utf8", "directory"])
 def test_an_unreadable_inbox_entry_does_not_kill_the_host(conn, made, fake_codex, kind):
     row = sessions.spawn(conn, "o-1", "lead", prompt="first")
@@ -506,11 +498,6 @@ def test_an_unreadable_inbox_entry_does_not_kill_the_host(conn, made, fake_codex
     assert host.alive(st["pid"])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: on SIGTERM the host signals its turn's CLI once and keeps reading its stdout; "
-    "a CLI that ignores SIGTERM is never killed by the host (CHILD_GRACE_S is only applied "
-    "after the read loop), so the host never exits; only `hosted.stop`'s group SIGKILL "
-    "after STOP_GRACE_S ends it"))
 def test_a_sigterm_host_exits_even_if_its_cli_ignores_sigterm(conn, made, fake_codex, tmp_path,
                                                               monkeypatch):
     b = tmp_path / "stub-bin"

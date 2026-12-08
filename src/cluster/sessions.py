@@ -704,8 +704,9 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
     base = _base_env(env)
     ref = ref_of(conn, row, home)
     entry = roster.by_id(v.roster(ref.home, base), cid)
-    # 1. not in the roster: once, with the full flag set; the roster must show the same id
-    if entry is None:
+    # 1. not in the roster: once, with the full flag set; the roster must show the same id. A
+    # hosted session whose host is gone too: its host starts only from the composed session
+    if entry is None or (v.host_between_turns and not entry.alive):
         return _resume_full(conn, row, order, message, cluster_bin, base, home, stop_wait)
     if row["state"] in ("working", "spawning") and entry.alive:
         raise SessionBusy(f"{row['state']} with a live process: not resumed",
@@ -725,10 +726,12 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
             conn.execute("UPDATE sessions SET stopped_at = ? WHERE session_id = ?",
                          (db.now(), session_id))
     # 4. bare resume; a different short id is a copy
+    since = time.time()
     got, said = v.resume(ref, cid, message, cwd=row["cwd"], env=base)
     if got != entry.short_id:
         _drop_copy(conn, session_id, got, "forked", base, stop_wait, said, home)
-    return _resumed(conn, session_id, entry.short_id)
+    resumed = _resumed(conn, session_id, entry.short_id)
+    return _ended_meanwhile(conn, resumed, v, ref, base, since)
 
 
 def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, message: str,
@@ -741,12 +744,36 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     composed = _compose(conn, row, order, cluster_bin, home)
     composed.write()
     ref = ref_of(conn, row, home)
+    since = time.time()
     got, said = v.resume(ref, cid, message, cwd=row["cwd"], env=base, full=composed)
     entry = _wait_appear(v, ref, got, base, APPEAR_WAIT_S) if got else None
     if entry is None or entry.session_id != cid:
         _drop_copy(conn, sid, got, "fork_on_resume", base, stop_wait, said, home)
     assert entry is not None
-    return _resumed(conn, sid, entry.short_id)
+    return _ended_meanwhile(conn, _resumed(conn, sid, entry.short_id), v, ref, base, since)
+
+
+def _ended_meanwhile(conn: sqlite3.Connection, row: sqlite3.Row, v: vendors.Vendor,
+                     ref: vendors.Ref, base: Mapping[str, str], since: float) -> sqlite3.Row:
+    """A hosted turn can start and end before the resume marks the row `working`: its turn
+    end then found the row idle and changed nothing. Seen from the host's state (a turn
+    started after `since` and ended), it is applied now, as the Stop hook would"""
+    if not v.host_between_turns or row["state"] != "working":
+        return row
+    entry = roster.by_short(v.roster(ref.home, base), row["short_id"] or "")
+    raw = entry.raw if entry is not None else {}
+    started, ended = raw.get("turn_started_at"), raw.get("turn_ended_at")
+    if not (entry is not None and entry.alive and entry.status == "idle"
+            and isinstance(started, int | float) and isinstance(ended, int | float)
+            and started >= since - 1 and ended >= started):
+        return row
+    with db.write(conn):
+        now = db.now()
+        conn.execute("UPDATE sessions SET last_turn_at = ?, last_hook_at = ? WHERE"
+                     " session_id = ?", (now, now, row["session_id"]))
+        if session_row(conn, row["session_id"])["state"] == "working":
+            return machines.move_session(conn, row["session_id"], "working", "idle", now=now)
+    return session_row(conn, row["session_id"])
 
 
 def _drop_copy(conn: sqlite3.Connection, session_id: str, copy: str | None, reason: str,

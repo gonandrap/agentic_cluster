@@ -158,13 +158,22 @@ def test_a_turn_that_crashes_ends_as_a_failure_and_the_host_stays(conn, made, fa
 
 
 def test_a_usage_limit_mid_session_pauses_the_order(conn, made, fake_codex):
+    """The host writes the limit entry; reconcile pauses the order from it, once (F19: the
+    host no longer pauses it as well, so `attempts` counts the failure once)"""
     row = sessions.spawn(conn, "o-1", "lead", prompt="first")
     idle_after(conn, row, 1)
     fake_codex.queue(fail=LIMIT)
     sessions.resume(conn, row["session_id"], "second")
     st = idle_after(conn, row, 2)
     assert st["failure"]["code"] == "usage_limit" and st["failure"]["resets_at"]
+    assert adapter.limit(conn, "o-1") is None  # not by the host
+    [r] = [r for r in sessions.read_roster(conn) if r.short_id == row["session_id"]]
+    d = sessions.reconcile_one(conn, row["session_id"], [r], pidless_since={},
+                               blocked_since={})
+    assert (d.action, d.reason) == ("error", "usage_limit")
+    adapter.note_start_failure(conn, "o-1", d.reason, d.detail or "", time.time())
     held = adapter.limit(conn, "o-1")
+    assert held is not None and held["attempts"] == 1
     assert held is not None and held["code"] == "usage_limit"
     assert abs(held["until"] - (st["failure"]["resets_at"] + adapter.RESET_MARGIN_S)) < 2
     order = conn.execute("SELECT state, reason FROM orders WHERE order_id = 'o-1'").fetchone()
@@ -193,8 +202,10 @@ def test_a_second_host_for_the_same_directory_exits(conn, made, fake_codex):
     row = sessions.spawn(conn, "o-1", "lead", prompt="first")
     first = idle_after(conn, row, 1)
     v = codex.VENDOR
-    v._spawn(hdir(row), dict(os.environ), str(made.path))  # noqa: SLF001
-    time.sleep(0.5)
+    composed = hosted.HostedComposed(host.read_json(hdir(row) / "spec.json"), [], {}, "",
+                                     files={"x": "y"})
+    v._spawn(hdir(row), dict(os.environ), str(made.path), composed, None)  # noqa: SLF001
+    time.sleep(host.LOCK_WAIT_S + 0.5)
     assert state(row)["pid"] == first["pid"] and host.alive(first["pid"])
 
 
@@ -226,19 +237,39 @@ def test_roster_rows_from_host_directories(tmp_path):
     assert roster.select(rows) == rows  # cluster names
 
 
+def _held(d: Path):
+    """Hold a host directory's lock, as a live host does"""
+    import fcntl
+
+    lock = open(d / host.LOCK, "a")  # noqa: SIM115
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return lock
+
+
 def test_a_usage_limit_row_is_blocked_only_until_its_reset(tmp_path):
-    p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    """A stand-in host per directory: a group leader whose command is `host run <dir>`"""
+    procs, locks = [], []
     try:
         future = {"code": "usage_limit", "resets_at": time.time() + 600}
         past = {"code": "usage_limit", "resets_at": time.time() - 1}
-        _host(tmp_path, "s-1", vendor_session_id="a", pid=p.pid, status="idle", failure=future)
-        _host(tmp_path, "s-2", vendor_session_id="b", pid=p.pid, status="idle", failure=past)
+        for sid, vsid, failure in (("s-1", "a", future), ("s-2", "b", past)):
+            d = host.host_dir(tmp_path, CID, sid)
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "host",
+                                  "run", str(d)], start_new_session=True)
+            procs.append(p)
+            wait_for(lambda p=p: host.proc_start(p.pid) is not None)
+            locks.append(_held(_host(tmp_path, sid, vendor_session_id=vsid, pid=p.pid,
+                                     pid_start=host.proc_start(p.pid), status="idle",
+                                     failure=failure)))
         by = {r.short_id: r for r in codex.VENDOR.roster(tmp_path, {})}
         assert by["s-1"].state == "blocked" and by["s-2"].state == ""
         assert by["s-1"].alive and by["s-1"].status == "idle"
     finally:
-        p.kill()
-        p.wait()
+        for lock in locks:
+            lock.close()
+        for p in procs:
+            p.kill()
+            p.wait()
 
 
 # -- tool calls through the composed hooks; mail to a working session

@@ -1,38 +1,51 @@
-"""`cluster host run <dir>`: the session host of a CLI with no daemon of its own (docs/vendors.md
-3.2, decision D9). Internal: started by the hosted adapter (`vendors.hosted`), never by a user.
+"""`cluster host run <dir> --stdin`: the session host of a CLI with no daemon of its own
+(docs/vendors.md 3.2, decision D9). Internal: started by the hosted adapter (`vendors.hosted`),
+never by a user.
 
 One host per session, detached (its own session and process group, re-parented to init so it
 outlives the supervisor that started it and leaves no zombie behind). Its directory,
 `$CLUSTER_HOME/clusters/<cid>/hosts/<session_id>/`, holds:
 
-- `spec.json`   what the adapter composed: vendor, role, identity, cwd (no secrets)
-- `state.json`  pid, `status` (`idle` | `busy` | `exited`), the vendor session id, name, cwd,
-                `started_at`, the last turn's `failure`; replaced atomically, written only here
-                (the adapter seeds the vendor session id before a host that resumes it starts)
-- `inbox/`      one file per message, taken in name order (names starting `.` are partial)
+- `spec.json`   what the adapter composed: vendor, role, identity, cwd (no secrets); for show:
+                the host never reads it
+- `state.json`  pid (and its start time), `status` (`idle` | `busy` | `exited`), the vendor
+                session id, name, cwd, `started_at`, the last turn's `failure`, the running
+                turn's `child` (pid, start time, group); replaced atomically, written only here
+- `inbox/`      one file per message, taken in name order (names starting `.` are partial);
+                an entry that cannot be read as text is moved to `inbox/bad/`
 - `transcript.jsonl`  the canonical transcript (`transcript.usage`, `sessions.turn_usage_limit`)
 - `stream.jsonl`      the CLI's raw event stream, for debugging
 - `host.log`, `turn.err`  the host's own log and the last turn's stderr
-- `host.lock`   held for the host's life: a second host for the directory exits at once
+- `host.lock`   held for the host's life: a second host for the directory exits, and a host is
+                live exactly while its lock is held (`running`)
+
+The directory lies inside the session's sandbox (D36), so nothing in it is trusted for anything
+that decides security: the spec, the CLI's own files (`config.toml`, `hooks.json`) and the
+vendor session id come on stdin from the adapter (`--stdin`, the "launch"), are kept in memory,
+and the CLI's files are rewritten from memory (atomically) before every turn.
 
 The loop: take the next message (deleted as it is taken: an interrupted turn is continued by
-reconcile's "You were interrupted", never replayed); run one CLI turn (the adapter's argv,
-the prompt on stdin); read its JSON event stream through the adapter (`Hosted.parse_event`);
-record the vendor session id from the first event that names it; append the user's prompt and
-one assistant entry per turn carrying the turn's usage to the transcript; at the turn's end run
-the canonical `Stop` (or `StopFailure`) hook path (`hook.run`, the same store effects as a
-Claude session's hook); go idle; wait for the inbox.
+reconcile's "You were interrupted", never replayed; an empty one is skipped); run one CLI turn
+(the adapter's argv, the prompt on stdin); read its JSON event stream through the adapter
+(`Hosted.parse_event`); record the vendor session id from the first event that names it;
+append the user's prompt and one assistant entry per turn carrying the turn's usage to the
+transcript (a turn stopped mid-way keeps what it reported); at the turn's end run the canonical
+`Stop` (or `StopFailure`) store effects (`hook.stop_event`, retried with backoff while the store
+is locked); go idle; wait for the inbox.
 
-A failed turn is classified by the adapter (`Vendor.classify`). An environment failure
-(`usage_limit`, `auth_failed`, `cli_missing`) pauses the order through the one path every
-start failure takes (`adapter.note_start_failure`); a usage limit also writes the transcript
-entry `sessions.turn_usage_limit` reads and, with the bundle's `auto_continue`, the host sends
-itself "continue" once the printed reset has passed (as Claude's `autoContinueAtUsageLimit`).
+A failed turn is classified by the adapter (`Vendor.classify`). `auth_failed` and `cli_missing`
+pause the order through the one path every start failure takes (`adapter.note_start_failure`);
+a usage limit writes the transcript entry `sessions.turn_usage_limit` reads, which is how
+reconcile pauses the order (once: the host does not pause it too) and, with the bundle's
+`auto_continue`, the host sends itself "continue" once the printed reset has passed (as Claude's
+`autoContinueAtUsageLimit`). A turn with no output for the idle timeout
+(`CLUSTER_TURN_IDLE_TIMEOUT_MIN` in the host's environment, else the bundle's
+`vendors.<name>.turn_idle_timeout_min`, else 30 minutes) is killed and fails as `turn_timeout`.
 
-SIGTERM (or SIGINT): the turn's process is told to stop (SIGTERM, SIGKILL after
-`CHILD_GRACE_S`) and the host exits with `status: exited` and no pid. A SIGKILL leaves the pid
-in `state.json`, which is why liveness is always read from the pid (`roster.pid_alive`), never
-from `status`.
+SIGTERM (or SIGINT): the turn's process is told to stop (SIGTERM; after `CHILD_GRACE_S`,
+SIGKILL to it and every other process of the host's group) and the host exits with `status:
+exited` and no pid. A SIGKILL leaves the turn's process running: its pid and start time are in
+`state.json`, and a new host, `stop` and `remove` kill it while it is still that process.
 """
 
 import fcntl
@@ -56,7 +69,20 @@ STDERR_TAIL = 4000
 #: A usage-limit retry waits this long past the printed reset
 RETRY_MARGIN_S = 60.0
 CONTINUE = "The usage limit has reset; continue."
-ENV_FAILURES = ("usage_limit", "auth_failed", "cli_missing")
+#: Failures the host pauses the order for (a usage limit: reconcile does, from the transcript)
+PAUSES = ("auth_failed", "cli_missing")
+LOCK = "host.lock"
+#: A starting host retries its lock this long (a liveness probe holds it for an instant)
+LOCK_WAIT_S = 2.0
+#: The turn's idle-output timeout: environment name, default
+TURN_IDLE_ENV = "CLUSTER_TURN_IDLE_TIMEOUT_MIN"
+TURN_IDLE_DEFAULT_MIN = 30.0
+#: How often the turn's watchdog looks (idle output, a stop past its grace)
+WATCH_S = 0.2
+#: Pauses between tries of the turn's end against a locked store (about a minute in all)
+STOP_RETRY_S = (0.2, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+#: `inbox/bad/`: entries that could not be read
+BAD = "bad"
 
 
 def host_dir(home: Path, cluster_id: str, session_id: str) -> Path:
@@ -75,6 +101,17 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
     """Replace `path` atomically"""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def write_text(path: Path, text: str) -> None:
+    """Replace `path` atomically (a link at `path` is replaced, never followed)"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
     os.replace(tmp, path)
 
 
@@ -98,8 +135,8 @@ def pending(directory: Path) -> list[Path]:
 
 
 def alive(pid: Any) -> bool:
-    """A live host: the process exists, is not a zombie, and leads its own process group (a
-    recycled pid almost never does)"""
+    """The process exists, is not a zombie, and leads its own process group. For show and for
+    tests: whether a directory's host is live is `running`"""
     from .roster import pid_alive
 
     if not pid_alive(pid):
@@ -110,9 +147,129 @@ def alive(pid: Any) -> bool:
         return False
 
 
+def running(directory: Path) -> bool:
+    """A host holds the directory's lock (a non-blocking probe of it: obtainable means none)"""
+    try:
+        fd = os.open(directory / LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def proc_start(pid: Any) -> str | None:
+    """A process's start time as `ps -o lstart=` prints it (portable: no `/proc`); None when
+    there is no such process"""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return " ".join(p.stdout.split()) or None if p.returncode == 0 else None
+
+
+def same_process(pid: Any, start: Any) -> bool:
+    """`pid` is still the process that started at `start` (a recorded start time)"""
+    return isinstance(start, str) and bool(start) and proc_start(pid) == start
+
+
+def proc_command(pid: int) -> list[str]:
+    """A process's command line as `ps -o command=` prints it, split on blanks"""
+    try:
+        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return p.stdout.split() if p.returncode == 0 else []
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 1 \
+        else None
+
+
 def live_pid(directory: Path) -> int | None:
-    pid = read_json(directory / "state.json").get("pid")
-    return pid if alive(pid) else None
+    """The live host's pid, one that may be signalled: its lock is held, and the pid
+    `state.json` names (which a session could write) is a group leader that started when
+    recorded and runs `host run <this directory>`"""
+    if not running(directory):
+        return None
+    state = read_json(directory / "state.json")
+    pid = _int(state.get("pid"))
+    if pid is None or pid == os.getpid() or pid == os.getpgrp():
+        return None
+    if not alive(pid) or not same_process(pid, state.get("pid_start")):
+        return None
+    words = proc_command(pid)
+    if "host" not in words or "run" not in words or str(directory) not in words:
+        return None
+    return pid
+
+
+def group_members(pgid: int) -> list[int]:
+    """Every process of the group (`ps -A -o pid=,pgid=`, portable)"""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit() \
+                and int(parts[1]) == pgid:
+            found.append(int(parts[0]))
+    return found
+
+
+def kill_child(directory: Path, cli: str, spared: tuple[int, ...] = (),
+               note: Any = None, wait: float = 5.0, holding_lock: bool = False) -> bool:
+    """Kill the turn's process a dead host recorded in `state.json` (which a session could
+    write, so nothing in it is taken on trust): only a pid > 1 that started when recorded and
+    runs the vendor's `cli`; its whole group only when the pid is in the recorded group and
+    that group is neither ours nor one in `spared` (the supervisor's), else the pid alone.
+    True when one was killed. Only called with no host running for the directory"""
+    say = note or (lambda _text: None)
+    if not holding_lock and running(directory):
+        return False
+    child = read_json(directory / "state.json").get("child")
+    if not isinstance(child, dict):
+        return False
+    pid, pgid = _int(child.get("pid")), _int(child.get("pgid"))
+    if pid is None or pid == os.getpid() or not same_process(pid, child.get("start")):
+        return False
+    words = proc_command(pid)
+    if not any(os.path.basename(w) == cli for w in words[:2]):
+        say(f"recorded turn {pid} does not run {cli}: not signalled")
+        return False
+    try:
+        group = os.getpgid(pid)
+    except OSError:
+        return False
+    whole = pgid is not None and group == pgid and pgid not in (os.getpgrp(), *spared)
+    if not whole:
+        say(f"recorded turn {pid}: its group is not the recorded one, or ours: the pid alone")
+    try:
+        if whole:
+            assert pgid is not None
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    deadline = time.monotonic() + wait
+    while proc_start(pid) is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return True
 
 
 def _now_iso() -> str:
@@ -120,27 +277,55 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t % 1 * 1000):03d}Z"
 
 
-class Host:
-    """One session's loop (see the module docstring)"""
+def idle_timeout_s(spec: dict[str, Any], env: dict[str, str] | os._Environ[str]) -> float:
+    """The turn's idle-output timeout: the environment's, else the bundle's, else the default"""
+    for value in (env.get(TURN_IDLE_ENV), spec.get("turn_idle_timeout_min")):
+        try:
+            minutes = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if minutes > 0:
+            return minutes * 60.0
+    return TURN_IDLE_DEFAULT_MIN * 60.0
 
-    def __init__(self, directory: Path) -> None:
+
+class Host:
+    """One session's loop (see the module docstring). `launch`: what the adapter sent on
+    stdin, `{"spec", "files", "vendor_session_id"}`"""
+
+    def __init__(self, directory: Path, launch: dict[str, Any] | None = None) -> None:
         self.dir = directory
+        launch = launch or {}
+        spec, files = launch.get("spec"), launch.get("files")
+        self._spec: dict[str, Any] = dict(spec) if isinstance(spec, dict) else {}
+        self.files: dict[str, str] = {str(k): v for k, v in (files or {}).items()
+                                      if isinstance(v, str)} if isinstance(files, dict) else {}
+        vsid = launch.get("vendor_session_id")
+        self.vsid: str | None = vsid if isinstance(vsid, str) and vsid else None
+        self.caller_pgid = launch.get("caller_pgid")  # never signalled: the supervisor's
         self.stopping = False
+        self.stop_at: float | None = None
         self.child: subprocess.Popen[bytes] | None = None
+        self.last_output = time.monotonic()
+        self.timed_out = False
+        self.idle_s = idle_timeout_s(self._spec, os.environ)
+        self.st: dict[str, Any] = {}
+        self.lock_ino: int | None = None
+        self.unreadable: set[str] = set()
         self.log: IO[str] = open(directory / "host.log", "a", buffering=1)  # noqa: SIM115
 
-    # -- state
+    # -- state: kept here, written out; never read back
 
     def spec(self) -> dict[str, Any]:
-        return read_json(self.dir / "spec.json")
+        return self._spec
 
     def state(self) -> dict[str, Any]:
-        return read_json(self.dir / "state.json")
+        return dict(self.st)
 
     def update(self, **fields: Any) -> dict[str, Any]:
-        state = {**self.state(), **fields}
-        write_json(self.dir / "state.json", state)
-        return state
+        self.st.update(fields)
+        write_json(self.dir / "state.json", self.st)
+        return dict(self.st)
 
     def note(self, text: str) -> None:
         self.log.write(f"{_now_iso()} {text}\n")
@@ -153,51 +338,153 @@ class Host:
             raise RuntimeError(f"no hosted adapter for vendor {spec.get('vendor')!r}")
         return found
 
+    def write_files(self) -> None:
+        """The CLI's own files, from memory, inside this directory only"""
+        root = os.path.realpath(self.dir)
+        for name, text in self.files.items():
+            target = Path(name)
+            parent = os.path.realpath(target.parent)
+            if not target.is_absolute() or not (parent + "/").startswith(root + "/"):
+                raise RuntimeError(f"a composed file outside the host directory: {name}")
+            write_text(target, text)
+
     # -- the loop
 
-    def run(self) -> int:
-        lock = open(self.dir / "host.lock", "a")  # noqa: SIM115 - held for the host's life
+    def _lock(self) -> IO[str] | None:
+        lock = open(self.dir / LOCK, "a")  # noqa: SIM115 - held for the host's life
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock
+            except OSError:
+                if time.monotonic() >= deadline:
+                    lock.close()
+                    return None
+                time.sleep(0.05)
+
+    def _lock_lost(self) -> bool:
+        """The lock file was replaced: another host could take the new one, so this one goes"""
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return os.stat(self.dir / LOCK, follow_symlinks=False).st_ino != self.lock_ino
         except OSError:
+            return True
+
+    def run(self) -> int:
+        lock = self._lock()
+        if lock is None:
             self.note("another host holds this directory: exiting")
             return 0
+        if not self._spec or not self.files:
+            self.note("no launch on stdin (spec and files): exiting")
+            return 2
+        self.lock_ino = os.fstat(lock.fileno()).st_ino
         signal.signal(signal.SIGTERM, self._on_signal)
         signal.signal(signal.SIGINT, self._on_signal)
-        spec = self.spec()
-        self.update(pid=os.getpid(), status="idle", name=spec.get("name"), cwd=spec.get("cwd"),
-                    started_at=time.time(), vendor=spec.get("vendor"))
+        spec = self._spec
+        spared = tuple(p for p in (_int(self.caller_pgid),) if p is not None)
+        if kill_child(self.dir, self.adapter(spec).cli, spared, self.note, holding_lock=True):
+            self.note("killed the turn a previous host left running")
+        prior = read_json(self.dir / "state.json").get("turns")
+        turns = prior if isinstance(prior, int) and not isinstance(prior, bool) else 0
+        self.update(pid=os.getpid(), pid_start=proc_start(os.getpid()), status="idle",
+                    name=spec.get("name"), cwd=spec.get("cwd"), started_at=time.time(),
+                    vendor=spec.get("vendor"), vendor_session_id=self.vsid, turns=turns,
+                    failure=None, child=None)
         self.note(f"host {os.getpid()} up")
         try:
             while not self.stopping:
-                msgs = pending(self.dir)
-                if not msgs:
+                if self._lock_lost():
+                    self.note("the lock file was replaced: exiting")
+                    break
+                text = self._next()
+                if text is None:
                     self._maybe_continue()
                     time.sleep(POLL_S)
                     continue
-                path = msgs[0]
-                try:
-                    text = path.read_text()
-                finally:
-                    path.unlink(missing_ok=True)
                 self.turn(text)
         except Exception as e:  # noqa: BLE001 - logged; the state below says the host is gone
             self.note(f"host failed: {type(e).__name__}: {e}")
             raise
         finally:
             self._stop_child()
-            self.update(pid=None, status="exited", exited_at=time.time())
+            self.update(pid=None, pid_start=None, status="exited", exited_at=time.time())
             self.note("host exited")
         return 0
 
+    def _next(self) -> str | None:
+        """The next readable, non-empty message; an entry that cannot be read as text goes to
+        `inbox/bad/` (or is skipped while it cannot be moved)"""
+        for path in pending(self.dir):
+            if path.name in self.unreadable:
+                continue
+            try:
+                if path.is_symlink() or not path.is_file():
+                    raise OSError("not a regular file")
+                text = path.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                self._quarantine(path, f"{type(e).__name__}: {e}")
+                continue
+            path.unlink(missing_ok=True)
+            if not text.strip():
+                self.note(f"empty message {path.name} skipped")
+                continue
+            return text
+        return None
+
+    def _quarantine(self, path: Path, why: str) -> None:
+        bad = self.dir / "inbox" / BAD
+        try:
+            bad.mkdir(exist_ok=True)
+            os.replace(path, bad / path.name)
+            self.note(f"unreadable message {path.name} moved to inbox/{BAD}: {why[:200]}")
+        except OSError as e:
+            self.unreadable.add(path.name)
+            self.note(f"unreadable message {path.name} skipped ({why[:200]}); not moved: {e}")
+
     def _on_signal(self, signum: int, _frame: Any) -> None:
         self.stopping = True
+        if self.stop_at is None:
+            self.stop_at = time.monotonic()
         child = self.child
         if child is not None and child.poll() is None:
             try:
                 child.send_signal(signal.SIGTERM)
             except OSError:
                 pass
+
+    def _kill_turn(self) -> None:
+        """SIGKILL the turn's process and every other process of this host's group"""
+        child = self.child
+        if child is not None and child.poll() is None:
+            try:
+                child.kill()
+            except OSError:
+                pass
+        me = os.getpid()
+        for pid in group_members(os.getpgrp()):
+            if pid != me:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def _watch(self, child: subprocess.Popen[bytes], done: threading.Event) -> None:
+        """While the turn runs: a stop past its grace, or no output for the idle timeout,
+        kills it"""
+        while not done.wait(WATCH_S):
+            if child.poll() is not None:
+                return
+            now = time.monotonic()
+            if self.stop_at is not None and now - self.stop_at >= CHILD_GRACE_S:
+                self.note("the turn outlived SIGTERM: killed")
+                self._kill_turn()
+                return
+            if now - self.last_output >= self.idle_s:
+                self.timed_out = True
+                self.note(f"no output for {self.idle_s:.0f} s: the turn is killed")
+                self._kill_turn()
+                return
 
     def _stop_child(self) -> None:
         child = self.child
@@ -207,14 +494,14 @@ class Host:
             child.send_signal(signal.SIGTERM)
             child.wait(CHILD_GRACE_S)
         except subprocess.TimeoutExpired:
-            child.kill()
+            self._kill_turn()
             child.wait()
         except OSError:
             pass
 
     def _maybe_continue(self) -> None:
         """A usage-limit turn with `auto_continue`: once its reset has passed, continue"""
-        failure = self.state().get("failure") or {}
+        failure = self.st.get("failure") or {}
         retry_at = failure.get("retry_at")
         if isinstance(retry_at, int | float) and time.time() >= retry_at:
             self.update(failure={**failure, "retry_at": None})
@@ -223,32 +510,49 @@ class Host:
     # -- one turn
 
     def turn(self, text: str) -> None:
-        spec = self.spec()
+        spec = self._spec
         adapter = self.adapter(spec)
+        self.write_files()  # whatever the session did to them since the last turn
         state = self.update(status="busy", failure=None, turn_started_at=time.time(),
-                            turns=int(self.state().get("turns") or 0) + 1)
+                            turns=int(self.st.get("turns") or 0) + 1)
         vsid = state.get("vendor_session_id")
         transcript = self.dir / "transcript.jsonl"
         self._append(transcript, {"type": "user", "timestamp": _now_iso(),
                                   "message": {"role": "user", "content": text}})
-        argv = adapter.turn_argv(spec, vsid)
         env = adapter.turn_env(spec, os.environ)
-        self.note(f"turn {state['turns']}: {argv[:3]} resume={bool(vsid)}")
         usage: dict[str, int] | None = None
         said, failure, ended = "", "", False
         rc: int | None = None
+        self.timed_out = False
+        try:
+            argv = adapter.turn_argv(spec, vsid)
+        except ValueError as e:
+            argv, failure, rc = [adapter.cli], f"no turn: {e}", None
+        self.note(f"turn {state['turns']}: {argv[:3]} resume={bool(vsid)}")
         with open(self.dir / "turn.err", "wb") as err, \
                 open(self.dir / "stream.jsonl", "ab") as stream:
             try:
+                if failure:
+                    raise RuntimeError(failure)
                 self.child = subprocess.Popen(argv, cwd=spec.get("cwd") or None, env=env,
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                               stderr=err)
             except OSError as e:
                 failure, rc = f"{argv[0]}: {e.strerror or e}", 127
+            except RuntimeError:
+                pass
             else:
-                self._feed(self.child, text)
-                assert self.child.stdout is not None
-                for line in self.child.stdout:
+                child = self.child
+                self.update(child={"pid": child.pid, "start": proc_start(child.pid),
+                                   "pgid": os.getpgid(child.pid)})
+                self.last_output = time.monotonic()
+                done = threading.Event()
+                watch = threading.Thread(target=self._watch, args=(child, done), daemon=True)
+                watch.start()
+                self._feed(child, text)
+                assert child.stdout is not None
+                for line in child.stdout:
+                    self.last_output = time.monotonic()
                     stream.write(line)
                     stream.flush()
                     for ev in self._parse(adapter, line):
@@ -264,28 +568,35 @@ class Host:
                             ended = True
                         elif kind == "failure" and isinstance(value, str):
                             failure = value
-                rc = self.child.wait()
+                rc = child.wait()
+                done.set()
+                watch.join(1.0)
         self.child = None
-        if self.stopping:
-            self.note("stopped mid-turn")
-            return
-        if usage is not None:
+        self.update(child=None)
+        if usage is not None:  # what the turn reported, even when it was stopped mid-way
             self._append(transcript, {"type": "assistant", "timestamp": _now_iso(),
                                       "message": {"id": f"turn_{uuid.uuid4().hex}",
                                                   "role": "assistant",
                                                   "model": spec.get("model") or adapter.name,
                                                   "content": [{"type": "text", "text": said}],
                                                   "usage": usage}})
-        if ended and not failure and rc == 0:
+        if self.stopping:
+            self.note("stopped mid-turn")
+            return
+        if ended and not failure and rc == 0 and not self.timed_out:
             self._stop_hook("Stop", spec, vsid)
             self.update(status="idle", turn_ended_at=time.time())
             return
         tail = (self.dir / "turn.err").read_bytes()[-STDERR_TAIL:].decode("utf-8", "replace")
-        detail = (failure or tail.strip() or f"{adapter.cli} exited {rc}").strip()
-        error = adapter.classify(detail, rc)
-        code = getattr(error, "code", "start_failed")
-        record: dict[str, Any] = {"code": code, "detail": str(getattr(error, "detail", detail))
-                                  [:500], "rc": rc, "at": time.time()}
+        if self.timed_out:
+            code, detail = "turn_timeout", f"no output for {self.idle_s:.0f} s: killed"
+        else:
+            detail = (failure or tail.strip() or f"{adapter.cli} exited {rc}").strip()
+            error = adapter.classify(detail, rc)
+            code = getattr(error, "code", "start_failed")
+            detail = str(getattr(error, "detail", detail))
+        record: dict[str, Any] = {"code": code, "detail": detail[:500], "rc": rc,
+                                  "at": time.time()}
         if code == "usage_limit":
             resets = adapter.reset_at(record["detail"], time.time())
             record["resets_at"] = resets
@@ -294,7 +605,7 @@ class Host:
             self._append(transcript, self._limit_entry(record["detail"], resets))
         self.note(f"turn failed: {code}: {record['detail'][:200]}")
         self._stop_hook("StopFailure", spec, vsid)
-        if code in ENV_FAILURES:
+        if code in PAUSES:
             self._pause_order(spec, code, record["detail"])
         self.update(status="idle", failure=record, turn_ended_at=time.time())
 
@@ -353,22 +664,42 @@ class Host:
         return env
 
     def _stop_hook(self, event: str, spec: dict[str, Any], vsid: str | None) -> None:
-        """The canonical turn end: `cluster hook`'s Stop / StopFailure path, in process"""
-        import io
-
-        from . import hook
+        """The canonical turn end: what `cluster hook` does on Stop / StopFailure, in process.
+        The store may be locked (the hook's own wait is short): retried with backoff, since
+        a lost turn end leaves the row `working` and its mail undelivered"""
+        from . import guards, hook
 
         payload = {"hook_event_name": event, "session_id": vsid,
                    "transcript_path": str(self.dir / "transcript.jsonl"),
                    "cwd": spec.get("cwd"), "agent_type": f"cluster-{spec.get('role')}"}
-        out, err = io.StringIO(), io.StringIO()
-        try:
-            hook.run([event], json.dumps(payload), self.identity(spec), out, err,
-                     check_agent=hook._check_agent)  # noqa: SLF001 - the hook's own check
-        except Exception as e:  # noqa: BLE001 - logged; reconcile still sees the host idle
-            self.note(f"{event}: {type(e).__name__}: {e}")
-        if err.getvalue().strip():
-            self.note(f"{event}: {err.getvalue().strip()[:500]}")
+        env = self.identity(spec)
+        first = None
+        for n, pause in enumerate((0.0, *STOP_RETRY_S)):
+            if n and self.stopping:
+                break
+            time.sleep(pause)
+            try:
+                first = hook.stop_event(payload, env)
+                break
+            except (guards.IdentityError, hook.StoreAbsent) as e:
+                self.note(f"{event}: {type(e).__name__}: {e}")
+                return
+            except Exception as e:  # noqa: BLE001 - a locked store: try again
+                self.note(f"{event} (try {n + 1}): {type(e).__name__}: {e}")
+        else:
+            self.note(f"{event}: not recorded after {len(STOP_RETRY_S) + 1} tries")
+            return
+        if first is None:
+            return
+        try:  # the session's first turn end: does it run as its role? (as the hook does)
+            conn = hook._connect(first.cluster_home, hook.HOOK_BUSY_MS)  # noqa: SLF001
+            try:
+                hook._check_agent(conn, first.session, payload["agent_type"],  # noqa: SLF001
+                                  home=Path(first.cluster_home))
+            finally:
+                conn.close()
+        except Exception as e:  # noqa: BLE001 - logged, as the hook does
+            self.note(f"{event}: role check: {type(e).__name__}: {e}")
 
     def _pause_order(self, spec: dict[str, Any], code: str, detail: str) -> None:
         """The order waits, as for a start that failed for the same reason"""
@@ -409,17 +740,29 @@ def daemonize(log: Path) -> None:
 
 
 def main(_verb: str, argv: list[str]) -> int:
-    """`cluster host run <dir> [--foreground]`"""
+    """`cluster host run <dir> [--stdin] [--foreground]`: `--stdin` reads the launch (JSON:
+    spec, files, vendor session id) before detaching; without it the host has nothing it
+    trusts and exits (after the lock check: a second host for a live directory exits 0)"""
     args = [a for a in argv if a != "--json"]
     foreground = "--foreground" in args
-    args = [a for a in args if a != "--foreground"]
+    from_stdin = "--stdin" in args
+    args = [a for a in args if a not in ("--foreground", "--stdin")]
     if len(args) != 2 or args[0] != "run" or not os.path.isabs(args[1]):
-        print("usage: cluster host run <absolute host dir> [--foreground]", file=sys.stderr)
+        print("usage: cluster host run <absolute host dir> [--stdin] [--foreground]",
+              file=sys.stderr)
         return 2
     directory = Path(args[1])
-    if not (directory / "spec.json").is_file():
-        print(f"cluster host: no spec.json in {directory}", file=sys.stderr)
+    if not directory.is_dir():
+        print(f"cluster host: no directory {directory}", file=sys.stderr)
         return 2
+    launch: dict[str, Any] = {}
+    if from_stdin:
+        try:
+            data = json.loads(sys.stdin.read())
+        except ValueError as e:
+            print(f"cluster host: unreadable launch on stdin: {e}", file=sys.stderr)
+            return 2
+        launch = data if isinstance(data, dict) else {}
     if not foreground:
         daemonize(directory / "host.log")
     else:
@@ -427,4 +770,4 @@ def main(_verb: str, argv: list[str]) -> int:
             os.setsid()
         except OSError:
             pass  # already a group leader
-    return Host(directory).run()
+    return Host(directory, launch).run()

@@ -28,6 +28,7 @@ after the tools), "hang": true (sleeps until killed), "error_event": "<a transie
 """
 
 import contextlib
+import fnmatch
 import json
 import os
 import re
@@ -71,14 +72,69 @@ def _emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+#: Config keys the fake knows (a dotted path; `*` is any one name). Anything else in
+#: `config.toml` or a `-c` exits 2, so an argv or config bug cannot hide behind the fake
+KNOWN_KEYS = ("model", "model_reasoning_effort", "approval_policy", "sandbox_mode",
+              "developer_instructions", "check_for_update_on_startup", "web_search",
+              "sandbox_workspace_write.network_access", "sandbox_workspace_write.writable_roots",
+              "history.persistence", "features.hooks", "features.memories",
+              "features.multi_agent", "features.apps", "features.plugins", "agents.enabled",
+              "shell_environment_policy.exclude", "shell_environment_policy.set.*",
+              "projects.*.trust_level")
+
+
+def _leaves(table: dict, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    out = []
+    for k, v in table.items():
+        key = (*prefix, k)
+        out += _leaves(v, key) if isinstance(v, dict) else [key]
+    return out
+
+
+def _known(key: str | tuple[str, ...]) -> bool:
+    parts = key.split(".") if isinstance(key, str) else list(key)
+    for pattern in KNOWN_KEYS:
+        want = pattern.split(".")
+        if len(want) == len(parts) and all(w in ("*", p) for w, p in zip(want, parts,
+                                                                          strict=True)):
+            return True
+    return False
+
+
+def _override(config: dict, item: str) -> None:
+    """`-c key=value`: the value is TOML, else a string (as the real CLI)"""
+    key, sep, raw = item.partition("=")
+    if not sep or not _known(key):
+        raise SystemExit(f"fake codex: unknown config override {item!r}")
+    try:
+        value = tomllib.loads(f"v = {raw}")["v"]
+    except tomllib.TOMLDecodeError:
+        value = raw
+    node = config
+    *path, last = key.split(".")
+    for p in path:
+        node = node.setdefault(p, {})
+    node[last] = value
+
+
+def _merge(base: dict, top: dict) -> dict:
+    out = dict(base)
+    for k, v in top.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
 def parse_exec(argv: list[str]) -> dict:
-    """`exec [-C dir] [--skip-git-repo-check] [-m model] [-c k=v] [--sandbox s]
-    [resume <id>] [--json] [--dangerously-bypass-hook-trust] -`"""
+    """`exec [-C dir] [--skip-git-repo-check] [-m model] [-c k=v] [--sandbox s] [--json]
+    [--dangerously-bypass-hook-trust] [resume <id>] -`: strict about position (nothing but
+    `-` after `resume <id>`) and about unknown flags"""
     opts: dict = {"cd": None, "resume": None, "json": False, "bypass": False, "model": None,
                   "stdin": False, "config": []}
     i = 0
     while i < len(argv):
         a = argv[i]
+        if opts["resume"] is not None and a != "-":
+            raise SystemExit(f"fake codex: {a!r} after `resume <id>`: flags go before it")
         if a in ("-C", "--cd"):
             opts["cd"] = argv[i + 1]
             i += 2
@@ -167,6 +223,23 @@ def run_hooks(state: Path, hooks: dict, event: str, payload: dict, cwd: str) -> 
     return runs
 
 
+def _usage(state: Path, thread: str, turn: dict) -> dict:
+    """The turn's usage in the shape `config.json` asks for (the real CLI's is unverified,
+    vendors.md 5): `usage_cumulative` sums every turn of the thread so far;
+    `reasoning_in_output` counts reasoning inside `output_tokens` as well"""
+    switches = _read_json(state / "config.json", {})
+    usage = dict(turn.get("usage") or DEFAULT_USAGE)
+    if switches.get("reasoning_in_output"):
+        usage["output_tokens"] = usage.get("output_tokens", 0) + usage.get(
+            "reasoning_output_tokens", 0)
+    if switches.get("usage_cumulative"):
+        path = state / "threads" / f"{thread}.usage.json"
+        total = _read_json(path, {})
+        usage = {k: total.get(k, 0) + v for k, v in usage.items()}
+        path.write_text(json.dumps(usage))
+    return usage
+
+
 def exec_turn(argv: list[str]) -> int:
     state = _state()
     opts = parse_exec(argv[1:])
@@ -182,12 +255,25 @@ def exec_turn(argv: list[str]) -> int:
     except (OSError, tomllib.TOMLDecodeError) as e:
         print(f"Error loading config.toml: {e}", file=sys.stderr)
         return 1
-    hooks = _read_json(Path(home) / "hooks.json", {})
-    prompt = sys.stdin.read()
+    unknown = [k for k in _leaves(config) if not _known(k)]
+    if unknown:
+        print(f"fake codex: unknown config keys {unknown}", file=sys.stderr)
+        return 2
     cwd = opts["cd"] or os.getcwd()
+    # layers: CODEX_HOME's config, a TRUSTED project's `.codex/config.toml`, then `-c`
+    trust = ((config.get("projects") or {}).get(cwd) or {}).get("trust_level")
+    project = Path(cwd) / ".codex" / "config.toml"
+    if trust == "trusted" and project.is_file():
+        config = _merge(config, tomllib.loads(project.read_text()))
+    for item in opts["config"]:
+        _override(config, item)
+    hooks = (_read_json(Path(home) / "hooks.json", {})
+             if (config.get("features") or {}).get("hooks") else {})
+    prompt = sys.stdin.read()
     _append(state / "calls.jsonl", {"argv": argv, "cwd": cwd, "codex_home": home,
                                     "prompt": prompt, "resume": opts["resume"],
-                                    "api_key": bool(os.environ.get("CODEX_API_KEY"))})
+                                    "api_key": bool(os.environ.get("CODEX_API_KEY")),
+                                    "hooks_on": bool(hooks), "config": config})
     turn = _take_turn(state, _key(config))
     if turn.get("stderr_fail"):
         print(turn["stderr_fail"], file=sys.stderr)
@@ -207,8 +293,10 @@ def exec_turn(argv: list[str]) -> int:
     if turn.get("error_event"):
         _emit({"type": "error", "message": turn["error_event"]})
     model = config.get("model") or "gpt-fake"
-    env_set = {k: str(v) for k, v in ((config.get("shell_environment_policy") or {})
-                                      .get("set") or {}).items()}
+    policy = config.get("shell_environment_policy") or {}
+    env_set = {k: str(v) for k, v in (policy.get("set") or {}).items()}
+    shell_env = {k: v for k, v in os.environ.items()
+                 if not any(fnmatch.fnmatchcase(k, p) for p in policy.get("exclude") or ())}
     for n, call in enumerate(turn.get("tools") or []):
         use_id = f"call_{uuid.uuid4().hex[:10]}"
         payload = {"session_id": thread, "transcript_path": f"{home}/sessions/{thread}.jsonl",
@@ -227,7 +315,7 @@ def exec_turn(argv: list[str]) -> int:
         command = (call.get("tool_input") or {}).get("command")
         if call["tool_name"] == "Bash" and isinstance(command, str):
             p = subprocess.run(["/bin/sh", "-c", command], cwd=cwd, capture_output=True,
-                               text=True, env={**os.environ, **env_set}, timeout=300)
+                               text=True, env={**shell_env, **env_set}, timeout=300)
             output, code = p.stdout + p.stderr, p.returncode
         for path, text in (call.get("files") or {}).items():
             target = Path(path if path.startswith("/") else os.path.join(cwd, path))
@@ -249,7 +337,10 @@ def exec_turn(argv: list[str]) -> int:
         return 1
     _emit({"type": "item.completed", "item": {"id": "item_msg", "type": "agent_message",
                                               "text": turn.get("text", "done")}})
-    _emit({"type": "turn.completed", "usage": turn.get("usage") or DEFAULT_USAGE})
+    _emit({"type": "turn.completed", "usage": _usage(state, thread, turn)})
+    if turn.get("linger"):  # a CLI that keeps running after its turn completed
+        while True:
+            time.sleep(1)
     return 0
 
 

@@ -115,8 +115,13 @@ class Hosted(Vendor):
         """When a usage limit the CLI reported in `text` resets (Unix seconds), if it says"""
 
     def host_env(self, spec: Mapping[str, Any], base: Mapping[str, str]) -> dict[str, str]:
-        """The host process's environment: the caller's, already scrubbed of `CLUSTER_*`"""
-        return dict(base)
+        """The host process's environment: the caller's, already scrubbed of `CLUSTER_*`, plus
+        the turn's idle timeout when this process has one (`host.TURN_IDLE_ENV`)"""
+        env = dict(base)
+        given = base.get(host.TURN_IDLE_ENV) or os.environ.get(host.TURN_IDLE_ENV)
+        if given:
+            env[host.TURN_IDLE_ENV] = given
+        return env
 
     def prepare_host(self, spec: Mapping[str, Any], env: Mapping[str, str]) -> None:
         """What a turn needs that depends on the caller's environment (a login link)"""
@@ -137,7 +142,9 @@ class Hosted(Vendor):
                 "branch": ctx.branch, "user_home": ctx.home, "cwd": ctx.cwd,
                 "name": ctx.name, "cluster_bin": ctx.cluster_bin,
                 "host_dir": str(self.host_dir_for(ctx)),
-                "auto_continue": bool(bundle.manifest.get("auto_continue")), **extra}
+                "auto_continue": bool(bundle.manifest.get("auto_continue")),
+                "turn_idle_timeout_min": harness.vendor_options(bundle, self.name).get(
+                    "turn_idle_timeout_min"), **extra}
 
     # -- the executable
 
@@ -192,12 +199,22 @@ class Hosted(Vendor):
         found = sorted(Path(ref.home).glob(f"clusters/*/hosts/{sid}"))
         return found[0] if found else None
 
-    def _spawn(self, d: Path, env: Mapping[str, str], cwd: str) -> None:
-        spec = host.read_json(d / "spec.json")
+    def _spawn(self, d: Path, env: Mapping[str, str], cwd: str, composed: harness.Composed,
+               vendor_session_id: str | None) -> None:
+        """Start a host for `d` with its launch on stdin: the composed spec and files (from
+        the caller, never from the directory, which the session can write) and the vendor
+        session id to resume (from the store)"""
+        spec = dict(composed.settings)
+        files = dict(getattr(composed, "files", None) or {})
+        if not spec or not files:
+            raise self._failed("a hosted session starts only with its composed configuration")
         self.prepare_host(spec, env)
-        p = subprocess.run([*self._host_argv(spec), "host", "run", str(d)], cwd=cwd or None,
-                           env=self.host_env(spec, env), stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=SPAWN_WAIT_S)
+        launch = {"spec": spec, "files": files, "vendor_session_id": vendor_session_id,
+                  "caller_pgid": os.getpgrp()}
+        p = subprocess.run([*self._host_argv(spec), "host", "run", str(d), "--stdin"],
+                           cwd=cwd or None, env=self.host_env(spec, env),
+                           input=json.dumps(launch), capture_output=True, text=True,
+                           timeout=SPAWN_WAIT_S)
         if p.returncode != 0:  # the parent of the detached host exits at once
             raise self._failed(f"cluster host run exited {p.returncode}: "
                                f"{(p.stderr or p.stdout).strip()[:300]}")
@@ -217,11 +234,12 @@ class Hosted(Vendor):
         return sessions.StartFailed(text)
 
     def _wait_started(self, d: Path, spawned_at: float, wait: float) -> dict[str, Any]:
-        """The state once the host has written its pid (after `spawned_at`)"""
+        """The state once the host holds its lock and has written its pid (after
+        `spawned_at`)"""
         deadline = time.monotonic() + wait
         while True:
             state = host.read_json(d / "state.json")
-            if host.alive(state.get("pid")) and float(state.get("started_at") or 0) >= \
+            if host.live_pid(d) is not None and float(state.get("started_at") or 0) >= \
                     spawned_at - 1:
                 return state
             if time.monotonic() >= deadline:
@@ -244,10 +262,10 @@ class Hosted(Vendor):
         assert d is not None and ref.session_id
         d.mkdir(parents=True, exist_ok=True)
         since = time.time()
-        if host.live_pid(d) is None:
-            if host.read_json(d / "state.json").get("vendor_session_id") is None:
-                host.post(d, prompt)
-            self._spawn(d, env, cwd)
+        if not host.running(d):
+            host.kill_child(d, self.cli)
+            host.post(d, prompt)
+            self._spawn(d, env, cwd, composed, None)
             self._wait_started(d, since, SPAWN_WAIT_S)
         deadline = time.monotonic() + START_WAIT_S
         while True:
@@ -259,7 +277,7 @@ class Hosted(Vendor):
                     and float(failure.get("at") or 0) >= since - 1):
                 self.stop(ref, ref.session_id, env, STOP_GRACE_S)
                 raise self.classify(str(failure.get("detail") or ""), failure.get("rc"))
-            if not host.alive(state.get("pid")):
+            if not host.running(d):
                 raise self._failed(f"the session host exited: {self._log_tail(d)}")
             if time.monotonic() >= deadline:
                 self.stop(ref, ref.session_id, env, STOP_GRACE_S)
@@ -270,20 +288,21 @@ class Hosted(Vendor):
                env: Mapping[str, str], full: harness.Composed | None = None
                ) -> tuple[str | None, str]:
         """A live host: the message goes to its inbox. None: a host is spawned that resumes
-        `session_id` with it. The short id is always the cluster session id"""
+        `session_id` (the store's) with it, from `full` (the session composed again): a host
+        never starts from files in its directory. The short id is always the cluster
+        session id"""
         d = self._dir(ref)
         assert d is not None and ref.session_id
         d.mkdir(parents=True, exist_ok=True)
-        if host.live_pid(d) is not None:
+        if host.running(d):
             host.post(d, message)
             return ref.session_id, ""
-        state = host.read_json(d / "state.json")
-        if state.get("vendor_session_id") != session_id:
-            host.write_json(d / "state.json", {**state, "vendor_session_id": session_id,
-                                               "name": ref.name, "cwd": cwd, "pid": None})
+        if full is None:
+            raise self._failed("the session host is gone: a full resume composes it again")
+        host.kill_child(d, self.cli)
         host.post(d, message)
         now = time.time()
-        self._spawn(d, env, cwd)
+        self._spawn(d, env, cwd, full, session_id)
         self._wait_started(d, now, SPAWN_WAIT_S)
         return ref.session_id, ""
 
@@ -292,20 +311,32 @@ class Hosted(Vendor):
         return True
 
     def stop(self, ref: Ref, short_id: str, env: Mapping[str, str], wait: float) -> bool:
+        """SIGTERM to the live host's group, SIGKILL after the grace; then the turn a dead
+        host left running, while it is still that process. Nothing is signalled that the lock
+        and the recorded start times do not say is ours"""
         d = self._dir(ref, short_id)
-        pid = host.live_pid(d) if d is not None else None
+        if d is None:
+            return True
+        pid = host.live_pid(d)
+        settle = time.monotonic() + 2.0
+        while pid is None and host.running(d) and time.monotonic() < settle:
+            time.sleep(0.05)  # a host just starting has not written its pid yet
+            pid = host.live_pid(d)
         if pid is None:
+            if host.running(d):
+                return False  # a lock held by a process we cannot name: not signalled
+            host.kill_child(d, self.cli)
             return True
         deadline = time.monotonic() + max(wait, 0.0)
         grace = time.monotonic() + min(STOP_GRACE_S, max(wait, 0.0))
         sent_kill = False
-        for sig in (signal.SIGTERM,):
-            try:
-                os.killpg(pid, sig)
-            except OSError:
-                pass
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
         while True:
             if not host.alive(pid):
+                host.kill_child(d, self.cli)
                 return True
             now = time.monotonic()
             if not sent_kill and now >= grace:
@@ -316,7 +347,10 @@ class Hosted(Vendor):
                 sent_kill = True
             if now >= deadline and sent_kill:
                 time.sleep(0.2)
-                return not host.alive(pid)
+                gone = not host.alive(pid)
+                if gone:
+                    host.kill_child(d, self.cli)
+                return gone
             time.sleep(0.05)
 
     def remove(self, ref: Ref, short_id: str, env: Mapping[str, str]) -> bool:
@@ -363,8 +397,7 @@ def host_row(d: Path, vendor: str) -> roster.Row | None:
         return None
     if (state.get("vendor") or host.read_json(d / "spec.json").get("vendor")) != vendor:
         return None
-    pid = state.get("pid")
-    live = pid if host.alive(pid) else None
+    live = host.live_pid(d)
     found = state.get("failure")
     failure: dict[str, Any] = found if isinstance(found, dict) else {}
     resets = failure.get("resets_at")

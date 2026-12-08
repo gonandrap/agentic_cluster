@@ -1,0 +1,340 @@
+"""The session host after the phase 2 review: nothing in its directory is trusted (F1), liveness
+by its lock (F10), a turn left running by a dead host (F11), inbox entries it cannot read (F13),
+the turn's end against a locked store (F14), the idle-output timeout (F15), usage of a stopped
+turn (F20), the fake's strictness (F17, F18). Portable: no `/proc`, no `/home`"""
+
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import tomllib
+
+import pytest
+from test_codex_blackbox import _group
+from test_host import bare, hdir, idle_after, made, state, transcript, wait_for  # noqa: F401
+
+from cluster import home, host, sessions
+from cluster.vendors import codex
+
+
+def _codex_home(row):
+    return hdir(row) / "codex-home"
+
+
+# -- F1: the CLI's files, the spec and the thread id come from the adapter, never the directory
+
+
+def test_the_cli_files_are_rewritten_before_every_turn(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    ch = _codex_home(row)
+    composed = {p: (ch / p).read_text() for p in ("config.toml", "hooks.json")}
+    (ch / "config.toml").write_text(composed["config.toml"].replace("hooks = true",
+                                                                    "hooks = false"))
+    (ch / "hooks.json").write_text("{}")
+    sessions.resume(conn, row["session_id"], "second")
+    idle_after(conn, row, 2)
+    call = fake_codex.calls()[-1]
+    assert call["hooks_on"] and call["config"]["features"]["hooks"] is True
+    assert {p: (ch / p).read_text() for p in composed} == composed
+
+
+def test_the_overrides_win_over_an_edited_config(conn, made, fake_codex):  # noqa: F811
+    """Even a config edited mid-turn (after the host's rewrite) is outranked by the `-c`s"""
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    call = fake_codex.calls()[-1]
+    assert call["config"]["sandbox_mode"] == "workspace-write"
+    assert call["config"]["approval_policy"] == "never"
+    argv = call["argv"]
+    assert "features.hooks=true" in argv and "approval_policy=\"never\"" in argv
+
+
+def test_a_full_resume_trusts_nothing_in_the_host_directory(conn, made, fake_codex,  # noqa: F811
+                                                            tmp_path):
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    cid = sessions.session_row(conn, row["session_id"])["claude_session_id"]
+    sessions.stop(conn, row["session_id"])
+    d = hdir(row)
+    spec = host.read_json(d / "spec.json")
+    host.write_json(d / "spec.json", {**spec, "cwd": str(tmp_path), "vendor": "codex",
+                                      "sandbox": "danger-full-access"})
+    st = host.read_json(d / "state.json")
+    host.write_json(d / "state.json", {**st, "vendor_session_id": "--yolo"})
+    sessions.resume(conn, row["session_id"], "again")
+    idle_after(conn, row, 2)
+    argv = bare(fake_codex.calls()[-1]["argv"])
+    assert argv[argv.index("-C") + 1] == str(made.path)
+    assert argv[argv.index("resume") + 1] == cid
+    assert 'sandbox_mode="workspace-write"' in fake_codex.calls()[-1]["argv"]
+
+
+def test_a_host_without_its_launch_runs_nothing(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    sessions.stop(conn, row["session_id"])
+    host.post(hdir(row), "run me")
+    p = subprocess.run([sys.executable, "-m", "cluster", "host", "run", str(hdir(row)),
+                        "--foreground"], capture_output=True, timeout=60,
+                       stdin=subprocess.DEVNULL)
+    assert p.returncode == 2 and len(fake_codex.calls()) == 1
+
+
+def test_the_session_shells_do_not_see_codex_home(conn, made, fake_codex):  # noqa: F811
+    fake_codex.queue(tools=[{"tool_name": "Bash", "tool_input": {"command": "env"}}])
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    stream = (hdir(row) / "stream.jsonl").read_text()
+    outputs = [json.loads(x)["item"].get("aggregated_output", "") for x in stream.splitlines()
+               if '"command_execution"' in x]
+    assert outputs and "CLUSTER_SESSION=" in outputs[0]
+    assert "CODEX_HOME=" not in outputs[0] and "CODEX_API_KEY=" not in outputs[0]
+
+
+def test_the_project_config_is_not_loaded(conn, made, fake_codex):  # noqa: F811
+    """F7: the project is untrusted, so a `.codex/config.toml` in it is not layered in"""
+    (made.path / ".codex").mkdir()
+    (made.path / ".codex" / "config.toml").write_text("[features]\nhooks = false\n")
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    assert fake_codex.calls()[-1]["hooks_on"]
+
+
+# -- F10: liveness is the lock; nothing unverified is signalled
+
+
+def test_a_reused_pid_is_no_host_and_is_never_signalled(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    sessions.stop(conn, row["session_id"])
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        for pid in (1, other.pid):
+            st = host.read_json(hdir(row) / "state.json")
+            host.write_json(hdir(row) / "state.json", {**st, "pid": pid, "status": "idle"})
+            assert not host.running(hdir(row)) and host.live_pid(hdir(row)) is None
+            [r] = [r for r in sessions.read_roster(conn) if r.short_id == row["session_id"]]
+            assert r.pid is None and not r.alive
+            assert codex.VENDOR.stop(sessions.ref_of(conn, sessions.session_row(
+                conn, row["session_id"]), home.cluster_home()), row["session_id"], {}, 2)
+            assert other.poll() is None  # not signalled
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_live_host_with_a_forged_pid_is_not_signalled(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    st = idle_after(conn, row, 1)
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        host.write_json(hdir(row) / "state.json", {**st, "pid": other.pid})
+        assert host.running(hdir(row)) and host.live_pid(hdir(row)) is None
+        ref = sessions.ref_of(conn, sessions.session_row(conn, row["session_id"]),
+                              home.cluster_home())
+        assert codex.VENDOR.stop(ref, row["session_id"], {}, 1) is False
+        assert other.poll() is None and host.alive(st["pid"])
+    finally:
+        other.kill()
+        other.wait()
+        os.killpg(st["pid"], signal.SIGKILL)
+
+
+# -- F11: a turn a SIGKILLed host left running
+
+
+def test_a_resume_after_a_killed_host_kills_its_turn_first(conn, made, fake_codex):  # noqa: F811
+    fake_codex.queue(hang=True)
+    row = sessions.spawn(conn, "o-1", "lead", prompt="hang")
+    wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child"))
+    pid, child = state(row)["pid"], state(row)["child"]["pid"]
+    os.kill(pid, signal.SIGKILL)
+    wait_for(lambda: not host.running(hdir(row)))
+    assert host.proc_start(child) is not None  # the orphan runs on
+    sessions.resume(conn, row["session_id"], "again")
+    wait_for(lambda: host.proc_start(child) is None)
+    idle_after(conn, row, 2)
+    assert _group(pid) == []
+
+
+# -- F24: a recorded turn is a signalling target only once verified
+
+
+@pytest.mark.parametrize("forge", ["other-group", "not-the-cli", "wrong-start", "own-group"])
+def test_a_forged_child_record_signals_nothing_else(tmp_path, forge):
+    d = tmp_path / "hosts" / "s-1"
+    d.mkdir(parents=True)
+    victim = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    bystander = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        child = {"pid": victim.pid, "start": host.proc_start(victim.pid), "pgid": victim.pid}
+        cli = "sleep"
+        if forge == "other-group":  # the victim really runs the cli: only it may die
+            child["pgid"] = bystander.pid
+        elif forge == "not-the-cli":
+            cli = "codex"
+        elif forge == "wrong-start":
+            child["start"] = "Mon Jan  1 00:00:00 2001"
+        else:
+            child["pgid"] = os.getpgrp()
+        host.write_json(d / "state.json", {"child": child})
+        killed = host.kill_child(d, cli, wait=2)
+        assert bystander.poll() is None  # never the recorded group's other members
+        if forge in ("other-group", "own-group"):
+            assert killed and victim.wait(5) is not None  # the verified pid alone
+        else:
+            assert not killed and victim.poll() is None
+    finally:
+        for p in (victim, bystander):
+            p.kill()
+            p.wait()
+
+
+def test_a_live_pid_must_run_this_directorys_host(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    st = idle_after(conn, row, 1)
+    assert host.live_pid(hdir(row)) == st["pid"]
+    assert "host" in host.proc_command(st["pid"])
+
+
+# -- F13: inbox entries the host cannot read
+
+
+def test_unreadable_and_empty_messages_are_set_aside(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    st = idle_after(conn, row, 1)
+    inbox = hdir(row) / "inbox"
+    (inbox / "00000000000000000001-a.msg").write_bytes(b"\xff\xfe")
+    (inbox / "00000000000000000002-b.msg").mkdir()
+    (inbox / "00000000000000000003-c.msg").write_text("  \n")
+    host.post(hdir(row), "real")
+    idle_after(conn, row, 2)
+    assert sorted(p.name for p in (inbox / host.BAD).iterdir()) == [
+        "00000000000000000001-a.msg", "00000000000000000002-b.msg"]
+    assert [c["prompt"] for c in fake_codex.calls()] == ["first", "real"]
+    assert host.alive(st["pid"]) and "empty message" in (hdir(row) / "host.log").read_text()
+
+
+# -- F14: the turn's end survives a locked store
+
+
+def test_a_turn_end_against_a_locked_store_is_retried(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    fake_codex.queue(tools=[{"tool_name": "Bash", "tool_input": {"command": "sleep 1"}}])
+    sessions.resume(conn, row["session_id"], "second")
+    locker = sqlite3.connect(home.db_path(home.cluster_home()), timeout=0)
+    locker.execute("BEGIN IMMEDIATE")
+    try:
+        wait_for(lambda: "try 1" in (hdir(row) / "host.log").read_text(), 60)
+        time.sleep(1.0)
+    finally:
+        locker.rollback()
+        locker.close()
+    wait_for(lambda: state(row).get("turns") == 2 and state(row).get("status") == "idle", 90)
+    wait_for(lambda: sessions.session_row(conn, row["session_id"])["state"] == "idle", 30)
+
+
+# -- F15: a turn with no output for the idle timeout
+
+
+def test_a_silent_turn_times_out(conn, made, fake_codex, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(host.TURN_IDLE_ENV, "0.05")  # 3 s
+    fake_codex.queue(hang=True)
+    row = sessions.spawn(conn, "o-1", "lead", prompt="hang")
+    st = idle_after(conn, row, 1)
+    assert st["failure"]["code"] == "turn_timeout" and st["child"] is None
+    assert host.alive(st["pid"]) and _group(st["pid"]) == [st["pid"]]
+
+
+@pytest.mark.parametrize(("value", "ok"), [(5, True), (0, False), ("5", False), (True, False)])
+def test_the_bundle_idle_timeout_is_validated_and_composed(tmp_path, value, ok):
+    from test_codex import _bundle_copy, composed
+
+    from cluster import harness
+
+    def mutate(m):
+        m["vendors"]["codex"]["turn_idle_timeout_min"] = value
+
+    root = _bundle_copy(tmp_path, mutate)
+    if not ok:
+        with pytest.raises(harness.BundleError, match="turn_idle_timeout_min"):
+            harness.load(root)
+        return
+    assert composed("worker", harness.load(root)).settings["turn_idle_timeout_min"] == 5
+
+
+def test_the_idle_timeout_comes_from_env_then_bundle():
+    assert host.idle_timeout_s({}, {}) == host.TURN_IDLE_DEFAULT_MIN * 60
+    assert host.idle_timeout_s({"turn_idle_timeout_min": 2}, {}) == 120
+    assert host.idle_timeout_s({"turn_idle_timeout_min": 2}, {host.TURN_IDLE_ENV: "1"}) == 60
+    assert host.idle_timeout_s({"turn_idle_timeout_min": "x"}, {host.TURN_IDLE_ENV: "-1"}) \
+        == host.TURN_IDLE_DEFAULT_MIN * 60
+
+
+# -- F20: a turn stopped after it reported its usage keeps it
+
+
+def test_a_stopped_turn_keeps_its_usage(conn, made, fake_codex):  # noqa: F811
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    fake_codex.queue(linger=True, usage={"input_tokens": 77, "output_tokens": 3})
+    sessions.resume(conn, row["session_id"], "second")
+    wait_for(lambda: sum(1 for e in transcript(row) if e["type"] == "user") == 2
+             and state(row).get("status") == "busy")
+    time.sleep(1.0)
+    sessions.stop(conn, row["session_id"], wait=20)
+    usages = [e["message"]["usage"] for e in transcript(row) if e["type"] == "assistant"]
+    assert usages[-1]["input_tokens"] == 77
+
+
+# -- F17, F18: the fake is strict, and gives either usage shape
+
+
+@pytest.mark.parametrize("argv", [
+    ["exec", "-C", "/w", "--json", "resume", "th", "--dangerously-bypass-hook-trust", "-"],
+    ["exec", "--json", "--nope", "-"],
+    ["exec", "--json", "-c", "features.hookz=true", "-"]])
+def test_the_fake_rejects_argv_bugs(argv):
+    from fakes import fake_codex as fake
+
+    with pytest.raises(SystemExit):
+        opts = fake.parse_exec(argv[1:])
+        for item in opts["config"]:
+            fake._override({}, item)  # noqa: SLF001
+
+
+@pytest.mark.parametrize(("switches", "outs"), [
+    ({}, [50, 50]), ({"reasoning_in_output": True}, [60, 60]),
+    ({"usage_cumulative": True}, [50, 100])])
+def test_the_fake_gives_either_usage_shape(conn, made, fake_codex, switches,  # noqa: F811
+                                           outs):
+    """The mapping (`codex.canonical_usage`) is the same for both: which shape the real CLI
+    gives is a smoke item (vendors.md 5)"""
+    fake_codex.configure(**switches)
+    usage = {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 40,
+             "reasoning_output_tokens": 10}
+    fake_codex.queue(usage=usage)
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    fake_codex.queue(usage=usage)
+    sessions.resume(conn, row["session_id"], "second")
+    idle_after(conn, row, 2)
+    got = [e["message"]["usage"]["output_tokens"] for e in transcript(row)
+           if e["type"] == "assistant"]
+    assert got == outs
+
+
+def test_the_composed_config_is_known_to_the_strict_fake():
+    from fakes import fake_codex as fake
+    from test_codex import composed, file_of
+
+    from cluster import harness
+
+    for role in ("lead", "worker"):
+        cfg = tomllib.loads(file_of(composed(role, harness.load_default()), "config.toml"))
+        assert [k for k in fake._leaves(cfg) if not fake._known(k)] == []  # noqa: SLF001

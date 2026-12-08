@@ -192,6 +192,13 @@ def test_crlf_patches_still_read():
     assert codex.patch_paths(text + "\r") == [("add file", "a.txt"), ("update file", "b")]
 
 
+def test_a_patch_over_the_path_budget_is_refused():
+    """F26 (the adapter's part): hook-time work is bounded; past the budget, refused"""
+    body = "\n".join(f"*** Add File: f{i}\n+x" for i in range(codex.MAX_PATCH_PATHS + 1))
+    with pytest.raises(ValueError, match="more than"):
+        codex.translate("apply_patch", {"input": P(body)}, pre=True)
+
+
 # -- F23: the program a shell call runs under is a system shell, never a written one
 
 
