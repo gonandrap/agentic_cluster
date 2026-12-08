@@ -323,7 +323,7 @@ Each is counted from its main transcript at every turn end and once more when it
 ends or is lost (`sessions.record_usage`), so a lead's turns spent waiting (`cluster wait` wakes,
 resumes) are counted like any other: every API call in the file, cache reads included. Not
 counted: `<synthetic>` and API-error entries (not calls); the sessions' own subagent transcripts
-(`<session>/subagents/*.jsonl`: counted apart since 2.5 "Order cost", in the additive
+(`<session>/subagents/*.jsonl`: counted apart, 2.5 "Subagents of cluster sessions", in the additive
 `..._with_subagents` totals, never in these); a session whose transcript path was never recorded
 (no hook fired: `sessions_without_usage` counts those by role); usage past a transcript switch
 (`counted_path`); and, until this change, the client-side project lead, which runs outside the
@@ -369,24 +369,55 @@ session counted before it existed).
 
 **Subagents of cluster sessions** (additive; `src/cluster/subagents.py`). A cluster session may
 start Claude Code subagents, each with its own transcript under `<the session's transcript
-without .jsonl>/subagents/*.jsonl`. Every count of the session (`record_usage`: a turn's end, a
-stop, its end) also reads those files, with the reader the thin client uses for the project
-lead's (`leadcost.advance`, `parse_call`, `message_key`): each file incrementally from a cursor
-(offset, inode, a digest of the bytes before it; a file replaced, shortened or rewritten is read
-again from its start), each call once by its `message.id` digest across every subagent file of
-every session of the order (a resumed or forked session copying a file, or one file reachable
-twice), at most 16 MiB per file and 64 MiB per count, a line over 32 MiB skipped, at most 100,000
-ids per session (past it: `uncounted`). It never fails the count: an unopenable file is
-`missing`, any other error is kept as `error`. The session's `usage` JSON gains `subagents:
-{by_model, files, missing, skipped_lines, uncounted, error}` (`missing`: files found but never
-read; one read and gone since, as after a cleanup, lost nothing); meta
-`supervisor/<session_id>/subagents` keeps the cursors, each file's `first_at`/`last_at`/`by_model`
-and the counted ids. A session counted before this has no `subagents`: its subagents are
-unknown, never 0. The existing usage fields keep their meaning (each session's own transcript):
-`totals` adds `subagent_usage` (by role), `usage_total_with_subagents`,
-`estimated_usd_subagents` (by role; null for a role with a counted session whose subagents were
-never counted) and `estimated_usd_total_with_subagents`; `report`'s sessions add `subagents`
-(`{usage, by_model, estimated_usd, files, missing, skipped_lines, uncounted, error}` or null).
+without .jsonl>/subagents/*.jsonl`. The supervisor's `subagents` stage (after `turns`) counts
+them, apart from every session count, with one budget per tick for every order together:
+`subagent_tick_bytes` (default 8 MiB, the cursor checks included) and `subagent_tick_s`
+(default 0.25 s), supervisor `Config`. What is left resumes at the next ticks. Orders take
+turns: live orders first, then ended orders with work left, each least recently served
+first; a file stopped before a whole line fit is served first at a later tick, with the whole
+budget. A session is read again whenever it was counted since (its `mark`: last turn end,
+state, transcript offset and path) and for as long as one of its files has bytes left
+(`pending`), whatever its turns do: an ended session is read to its end. Each file is read
+incrementally from a cursor (offset, inode, a digest of the bytes before it; a file replaced,
+shortened or rewritten is read again from its start), with the thin client's line parser and
+call digest (`leadcost.parse_call`, `message_key`). Each call counts once, by its 8-byte
+`message.id` digest, across every subagent file of every session of the order: a resumed or
+forked session copying a file counts nothing twice, and a path reachable from two sessions is
+counted under the first that found it. At most 100,000 ids per order: past it a call is
+`uncounted` (a gap). The ids and the cursors are read at one version of the order's state and
+written only if it is still at that version, in one write transaction (compare-and-set), so two
+counters never both count a call: the loser drops its read and reads again. Nothing fails the
+tick, and nothing is silent:
+
+- a line longer than the tick budget is skipped (`skipped_lines`);
+- a file past `subagent_file_cap` bytes (default 256 MiB) is read no further (`capped`, its
+  bytes left reported);
+- an unopenable file is `missing`;
+- any other error is kept on the order's state (`error`, cleared by the next read that goes
+  through) and the stage goes on with the other orders.
+
+Meta (additive) holds:
+
+- `subagents/<order_id>`: `{v, since, done, error, sessions: {session_id: {mark, pending,
+  error}}, files: {path: {session, agent, offset, end, size, ino, tail, skipping, need, capped,
+  missing, resets, skipped_lines, uncounted, by_model, first_at, last_at}}}`.
+- `subagents/<order_id>/seen/<v>`: the ids that write `v` counted, base64 of 8-byte digests. The
+  counter keeps them in memory and loads only the versions it has not seen.
+
+Once the order is `merged` or `cancelled` and nothing is left to read, its id rows are deleted
+and the state keeps its totals and cursors (`done: true`); a done order is not read again. An
+order that ended before this existed is never read (no backfill). The existing usage fields keep
+their meaning (each session's own transcript). `totals` adds:
+
+- `subagent_usage` (by role);
+- `usage_total_with_subagents`;
+- `estimated_usd_subagents` (by role; null for a role with a counted session whose subagents were
+  never read);
+- `estimated_usd_total_with_subagents`.
+
+`report`'s sessions add `subagents`: `{usage, by_model, estimated_usd, files, missing,
+skipped_lines, uncounted, capped_files, capped_bytes, pending, pending_files, pending_bytes,
+error}`, or null when never read.
 
 **Order cost** (additive; `src/cluster/ordercost.py`; `report --order`'s `cost` and one object
 per order of `report --orders`). One auditable list-price figure per order, built only by the
@@ -403,9 +434,9 @@ as gaps, never as backfilled numbers. Fields:
 | `paused_usage_limit_s`, `paused_other_s` | pauses and holds in place (`orderwait.pauses`' spans, split where a pause changes reason) whose reason is `usage_limit`, and all others |
 | `waiting_on_orders_s` | as `waited_on_orders_s` (unpaused time held at `finishing` by other orders) |
 | `ready_for_main_s` | unpaused time at `ready_for_main`, waiting for the human merge |
-| `working_s` | `wall_s` minus the five above |
+| `working_s` | `wall_s` minus the union of the spans above (held before release, paused, at `ready_for_main`, waiting on orders), each second counted once where they overlap |
 | `usd_total` | the priced parts summed; null, never 0, when no call could be priced |
-| `usd_complete` | every call read was priced (else `usd_total` is the priced part and `known_gaps` says why) |
+| `usd_complete` | every call read was priced and no gap can hide dollars: false whenever `known_gaps` holds any reason but `order_still_running` and `no_usage_measured` (else `usd_total` is the priced part and `known_gaps` says why; the text listing marks it `*`) |
 | `usd_cluster` | the cluster roles' part |
 | `usd_by_role` | `{lead, workers, reviewers, integrator, client_lead}` (and any other role by name): `{usd, subagents, sessions}`; `usd` includes its `subagents` part; 0.0 for no call, null for calls none of which is priced |
 | `roles` | per cluster role: `{sessions, usage, usd, own: {usage, by_model, usd}, subagents: {usage, by_model, usd}}` |
@@ -413,26 +444,30 @@ as gaps, never as backfilled numbers. Fields:
 | `tokens_by_class` | `{input, cache_read, cache_write, cache_write_5m, cache_write_1h, output, api_calls}` over every contributor (calls may be fractional: the client lead's) |
 | `models` | per model: its counts and `estimated_usd` |
 | `estimated` | true when any part is an estimate or split share (the client lead's turn attribution); the cluster sessions' own and subagent transcripts are measured |
-| `coverage` | `contributors` (each session `{kind: session}`, each counted session's `{kind: subagents}`, and `{kind: client_lead}`, each with `status`: `measured`, `partial` or `missing`, and its `gaps`), `sessions`, `sessions_with_usage`, `sessions_ratio`, `calls_read`, `calls_priced`, `calls_priced_ratio` |
+| `coverage` | `contributors` (each session `{kind: session}`, each counted session's `{kind: subagents}` (with `files, missing, skipped_lines, uncounted, capped_files, capped_bytes, pending_files, pending_bytes, error`), and `{kind: client_lead}`, each with `status`: `measured`, `partial` or `missing`, and its `gaps`), `sessions`, `sessions_with_usage`, `sessions_ratio`, `calls_read`, `calls_priced`, `calls_priced_ratio` |
 | `known_gaps` | sorted reasons, below |
 | `lead_spend` | the cluster lead's spend `waiting` (paused, held in place, waiting on other orders, at `ready_for_main`) versus `working` (`{api_calls, input, cache_read, cache_write, output, usd, usd_complete}` each), `unplaced` (`{api_calls, usd}`: lead calls with no time to place them, e.g. counted before `counted` existed), `estimated: true`, `method`. Each counted chunk of a lead transcript (a `session` event's `counted`) is spread evenly over `calls_first_at`..`calls_last_at` (else placed at the event's time), each lead subagent file over its first..last call; the share inside waiting time is `waiting`. A chunk's dollars: at its model's prices when the session ran one model, else its share by calls of the session's dollars |
 | `prices_as_of` | the price table's date |
 
 `known_gaps`: `session_without_transcript` (a session with no counted usage), `pre_feature_session`
 (counted before per-model counts: tokens kept, not priced), `model_unpriced`, `cache_write_unsplit`
-(cache writes without their 5m/1h split: not priced), `subagents_not_counted` (a session counted
-before subagent counting), `subagents_unreadable` (a subagent file never read, or a read error),
-`subagents_uncounted` (past the id bound), `skipped_lines` (a subagent file's or the project
+(cache writes without their 5m/1h split: not priced), `subagents_not_counted` (a session whose
+subagents were never read: its order ended before subagent counting existed), `subagents_pending`
+(bytes not read yet, read at the next ticks), `subagents_capped` (a file past `subagent_file_cap`: its rest
+is never read), `subagents_unreadable` (a subagent file never read, or a read error),
+`subagents_uncounted` (past the per-order id bound), `skipped_lines` (a subagent file's or the project
 lead's), `client_not_measured` (no client state), `lead_not_sighted` (the client measured the lead
 but nothing was attributed to the order), `lead_transcript_missing`,
 `lead_turns_unattributed_in_project` (the project lead has turns naming no order: some may be
 this order's), `lead_calls_uncounted` (past the client's id bound), `order_still_running`,
 `no_usage_measured`.
 
-`report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster`: per project and
-`overall`, `read` (every cluster-session call of the listed orders, own transcripts and
-subagents, summed straight from the session rows) against `sum_over_orders` (the cost objects'
-roles), `balanced` when equal. `client_lead` (null when not measured; `scope: all_time`, the
+`report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
+`overall`, `store` (every cluster-session call of the listed orders, own transcripts and
+subagents, summed straight from the store) against `sum_over_orders` (the cost objects'
+roles), `balanced` when equal. It checks the cost objects' arithmetic, not the counters: that the
+store holds every call of the transcripts is the counters' guarantee, which the tests check
+against an independent recount of hand-written transcripts. `client_lead` (null when not measured; `scope: all_time`, the
 client's buckets are not dated): per project the buckets `attributed_to_orders, unattributed,
 other_sessions, ignored, uncounted`, their `sum`, `attributed_to_listed_orders` and
 `estimated_usd`; `overall` the same over every project plus `read` (the client's independent count
@@ -468,7 +503,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5; additive, 3.10: a review's re-drives `queue/<order_id>/redrive/<pr>` `{sha, n, at, since, session_id, why, escalated_at, minutes, total}`, a queued PR's last CI read `queue/<order_id>/ci_poll/<pr>`, a session's error re-drives `supervisor/<session_id>/redrive` `{turn, n, at, error, told}`; additive, 2.5 "Subagents of cluster sessions": a session's subagent reader `supervisor/<session_id>/subagents` `{files, seen}`) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5; additive, 3.10: a review's re-drives `queue/<order_id>/redrive/<pr>` `{sha, n, at, since, session_id, why, escalated_at, minutes, total}`, a queued PR's last CI read `queue/<order_id>/ci_poll/<pr>`, a session's error re-drives `supervisor/<session_id>/redrive` `{turn, n, at, error, told}`; additive, 2.5 "Subagents of cluster sessions": an order's subagent counter `subagents/<order_id>` and its counted ids `subagents/<order_id>/seen/<v>`) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -690,8 +725,8 @@ transcript past what it already counted (one offset, compare-and-set: nothing is
 The transcript's path is recorded at the first PostToolUse or Stop. It reads the turn's transcript entries: API calls are distinct
 assistant `message.id`s; a call's reads are `input + cache_read + cache_write`; `start_context` is
 the first call's reads in the session's first turn. Entries with model `<synthetic>` (written for an
-interrupted tool call) are not API calls. The same count reads the session's subagent files,
-apart (2.5 "Subagents of cluster sessions").
+interrupted tool call) are not API calls. The session's subagent files are counted apart, by
+the `subagents` stage (2.5 "Subagents of cluster sessions").
 
 ### 3.5 Clean start, cheap wake
 

@@ -1056,10 +1056,10 @@ def message_key(mid: str) -> int:
     return Seen.key(mid)
 
 
-def advance(path: Path, cur: dict[str, Any], budget: int
-            ) -> tuple[list[tuple[int, bytes]], bool, float, int, bool] | None:
-    """`_advance`: the new complete lines of `path` past `cur`, `cur` moved after them"""
-    return _advance(path, cur, budget)
+def tail_digest(f: Any, offset: int) -> str | None:
+    """The digest of the `TAIL` bytes just before `offset` (a cursor's `tail`: the file is still
+    the one read)"""
+    return _tail(f, offset)
 
 
 def parse_line(line: bytes) -> dict[str, Any] | None:

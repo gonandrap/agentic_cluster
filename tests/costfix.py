@@ -76,10 +76,12 @@ def subagent(main: Path, agent: str, text: str) -> Path:
     return path
 
 
-def golden(conn: sqlite3.Connection, tmp: Path) -> None:
+def golden(conn: sqlite3.Connection, tmp: Path, *, with_subagents: bool = False) -> None:
     """A merged order counted the way the store counts it (transcripts read by
-    `record_usage`), with no subagent: the report's existing fields for it are frozen in
-    `golden/report-no-subagents.json` (captured from main before subagent counting existed)"""
+    `record_usage`): the report's existing fields for it are frozen in
+    `golden/report-no-subagents.json` and, with subagent transcripts next to the lead's and the
+    worker's, `golden/report-with-subagents.json` (both captured from main's code, before
+    subagent counting existed: main never read those files)"""
     order(conn, "o-1", state="merged", main_pr=20)
     ev(conn, "cluster_state", 10, **{"from": "held", "to": "starting", "reason": "release"})
     ev(conn, "cluster_state", 12, **{"from": "starting", "to": "running", "reason": "started"})
@@ -89,6 +91,9 @@ def golden(conn: sqlite3.Connection, tmp: Path) -> None:
                       + call("w2", 22, out=900))
     rev = transcript(tmp, "rev", prompt("review 11", 40) + call("r1", 41, w5=0, w1=0,
                                                                  model="claude-sonnet-5-5"))
+    if with_subagents:
+        subagent(lead, "g1", prompt("check", 14) + call("gs1", 15, inp=40) + call("gs2", 16))
+        subagent(work, "g2", prompt("look", 23) + call("gs3", 24, out=70))
     session(conn, "s-lead", "lead", 11, lead)
     session(conn, "s-w1", "worker", 20, work, task="t-1")
     session(conn, "s-r1", "reviewer", 40, rev, task="t-1")

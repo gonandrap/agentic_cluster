@@ -1,7 +1,7 @@
 """One auditable list-price dollar figure per order (design 2.5 "Order cost")
 
 `order_cost(conn, order, table, client)` builds an order's cost object from what the store keeps
-(each cluster session's counted usage, its subagents' `usage.subagents`, the order's events) and,
+(each cluster session's counted usage, its subagents' counts (`subagents`), the order's events) and,
 read-only, what the thin client keeps about the client-side project lead (`leadview`): the
 supervisor never calls this and never reads the client's state. `cluster report --order <id>`
 carries it as `cost`; `cluster report --orders` lists it per order (`listing`), with a
@@ -44,9 +44,12 @@ GAPS = {
                            "not priced",
     "model_unpriced": "a model the price table does not list: its calls are not priced",
     "cache_write_unsplit": "cache writes counted without their 5m/1h split: not priced",
-    "subagents_not_counted": "a session counted before subagent counting existed",
+    "subagents_not_counted": "a session whose subagents were never read (its order ended "
+                             "before subagent counting existed)",
+    "subagents_pending": "subagent files with bytes not read yet (read at the next ticks)",
+    "subagents_capped": "a subagent file past the reader's size cap: its rest is never read",
     "subagents_unreadable": "a subagent file found but never read, or a read error",
-    "subagents_uncounted": "subagent calls past the per-session id bound: not counted",
+    "subagents_uncounted": "subagent calls past the per-order id bound: not counted",
     "skipped_lines": "transcript lines longer than the reader's cap were skipped",
     "client_not_measured": "no client state: the client lead's share is unknown",
     "lead_not_sighted": "the client lead was never seen working on this order",
@@ -57,6 +60,8 @@ GAPS = {
     "order_still_running": "the order has not ended: its figures still grow",
     "no_usage_measured": "no call was measured for the order",
 }
+#: Gaps that do not hide dollars already spent: every other one makes `usd_complete` false
+NOT_HIDING = ("order_still_running", "no_usage_measured")
 
 
 # -- pricing
@@ -231,6 +236,9 @@ def _times(conn: sqlite3.Connection, o: sqlite3.Row, sessions: list[sqlite3.Row]
     held = max(0.0, min(released if released is not None else end, end) - pushed)
     ready_s = _minus(ready, paused)
     wall = max(0.0, end - pushed)
+    # working: the wall time outside every part above, each counted once where they overlap
+    idle = _union([(max(a, pushed), min(b, end)) for a, b in
+                   [(pushed, pushed + held), *paused, *ready, *wait_spans]])
     first = min((float(s["created_at"]) for s in sessions), default=None)
     return {
         "pushed_at": pushed, "released_at": released, "first_session_at": first,
@@ -238,7 +246,7 @@ def _times(conn: sqlite3.Connection, o: sqlite3.Row, sessions: list[sqlite3.Row]
         "wall_s": round(wall, 1), "held_before_release_s": round(held, 1),
         "paused_usage_limit_s": round(limit, 1), "paused_other_s": round(other, 1),
         "waiting_on_orders_s": waited, "ready_for_main_s": round(ready_s, 1),
-        "working_s": round(max(0.0, wall - held - limit - other - ready_s - waited), 1),
+        "working_s": round(max(0.0, wall - sum(b - a for a, b in idle)), 1),
         "_waiting": _union([*paused, *ready, *wait_spans]),
     }
 
@@ -314,8 +322,8 @@ def _lead_spend(conn: sqlite3.Connection, oid: str, leads: list[sqlite3.Row],
             if not (isinstance(a, int | float) and isinstance(b, int | float)):
                 a = b = float(r["ts"])
             place(float(a), float(b), counted, usd)
-        for sid in ids:
-            for cur in (subagents.load(conn, sid).get("files") or {}).values():
+        for cur in (subagents.load(conn, oid).get("files") or {}).values():
+            if cur.get("session") in ids:
                 bm = cur.get("by_model") or {}
                 a, b = cur.get("first_at"), cur.get("last_at")
                 if not bm or not isinstance(a, int | float) or not isinstance(b, int | float):
@@ -344,13 +352,15 @@ def _lead_spend(conn: sqlite3.Connection, oid: str, leads: list[sqlite3.Row],
 # -- one order
 
 
-def _session_parts(s: sqlite3.Row, table: prices.Table) -> dict[str, Any]:
-    """A cluster session's own and subagent parts, priced, and its coverage"""
+def _session_parts(s: sqlite3.Row, state: dict[str, Any], table: prices.Table
+                   ) -> dict[str, Any]:
+    """A cluster session's own and subagent parts, priced, and its coverage (`state`: the
+    order's subagent state)"""
     stored = json.loads(s["usage"]) if s["usage"] else None
     own = telemetry.session_usage(s["usage"])
     bm = stored.get("by_model") if isinstance(stored, dict) else None
     bm = bm if isinstance(bm, dict) else None
-    sub = telemetry.subagents_of(s["usage"], table)
+    sub = telemetry.subagents_of(subagents.session_view(state, s), table)
     gaps: list[str] = []
     if own is None:
         status, gaps = "missing", ["session_without_transcript"]
@@ -369,8 +379,14 @@ def _session_parts(s: sqlite3.Row, table: prices.Table) -> dict[str, Any]:
     if own is not None:
         sgaps = []
         if sub is None:
-            sstatus, sgaps = "missing", ["subagents_not_counted"]
+            sstatus = "missing"
+            sgaps = ["subagents_pending" if subagents.counting(state)
+                     else "subagents_not_counted"]
         else:
+            if sub["pending"]:
+                sgaps.append("subagents_pending")
+            if sub["capped_files"]:
+                sgaps.append("subagents_capped")
             if sub["missing"] or sub["error"]:
                 sgaps.append("subagents_unreadable")
             if sub["uncounted"]:
@@ -381,7 +397,8 @@ def _session_parts(s: sqlite3.Row, table: prices.Table) -> dict[str, Any]:
         sub_c = {"kind": "subagents", "session_id": s["session_id"], "role": s["role"],
                  "status": sstatus,
                  **({} if sub is None else {k: sub[k] for k in (
-                     "files", "missing", "skipped_lines", "uncounted", "error")}),
+                     "files", "missing", "skipped_lines", "uncounted", "capped_files",
+                     "capped_bytes", "pending_files", "pending_bytes", "error")}),
                  "api_calls": None if sub is None else sub["usage"]["api_calls"],
                  "gaps": sgaps + _price_gaps(sub_priced)}
     return {"own": own, "own_by_model": bm, "own_priced": own_priced, "sub": sub,
@@ -432,6 +449,7 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
     evs = _cluster_events(conn, oid)
     times = _times(conn, o, rows, evs, now)
     waiting = times.pop("_waiting")
+    sub_state = subagents.load(conn, oid)
 
     roles: dict[str, dict[str, Any]] = {}
     contributors: list[dict[str, Any]] = []
@@ -439,7 +457,7 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
     calls_read = calls_priced = 0.0
     with_usage = 0
     for s in rows:
-        part = _session_parts(s, table)
+        part = _session_parts(s, sub_state, table)
         contributors += part["contributors"]
         key = str(ROLE_KEYS.get(s["role"], s["role"]))
         r = roles.setdefault(key, {"sessions": 0, "own": {"usage": telemetry.total([]),
@@ -511,7 +529,8 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
         "order_id": oid, "project": o["project"], "title": o["title"], "state": o["state"],
         **times,
         "usd_total": usd_total,
-        "usd_complete": usd_total is not None and calls_priced == calls_read,
+        "usd_complete": (usd_total is not None and calls_priced == calls_read
+                         and not [g for g in gaps if g not in NOT_HIDING]),
         "usd_cluster": _sum_usd(r["usd"] for r in roles.values()),
         "usd_by_role": usd_by_role,
         "tokens_by_class": tokens,
@@ -620,32 +639,34 @@ def _calls_tokens(u: dict[str, Any]) -> dict[str, Any]:
 
 def _cluster_reconcile(conn: sqlite3.Connection, costs: list[dict[str, Any]]
                        ) -> dict[str, Any]:
-    """Every cluster-session call read (each listed order's sessions, own transcript and
-    subagents, summed straight from the store) against the sum over the listed orders'
-    cost objects, per project and overall"""
+    """A sum-of-parts check, not an independent recount: the listed orders' cluster-session
+    calls summed straight from the store (each session's own count and its counted subagents)
+    against the sum over the cost objects' roles, per project and overall. That the store
+    holds every call of the transcripts is the counters' guarantee, which the tests check by
+    recounting the transcripts on their own"""
     def side(oids: list[str]) -> dict[str, Any]:
         acc = telemetry.total([])
         for oid in oids:
-            for (raw,) in conn.execute("SELECT usage FROM sessions WHERE order_id = ?", (oid,)):
-                telemetry._add(acc, telemetry.session_usage(raw) or telemetry.total([]))
-                u = json.loads(raw) if raw else {}
-                sub = u.get("subagents") if isinstance(u, dict) else None
-                if isinstance(sub, dict):
-                    telemetry._add(acc, telemetry.models_usage(sub.get("by_model")))
+            state = subagents.load(conn, oid)
+            for row in conn.execute("SELECT * FROM sessions WHERE order_id = ?", (oid,)):
+                telemetry._add(acc, telemetry.session_usage(row["usage"]) or telemetry.total([]))
+                view = subagents.session_view(state, row)
+                if view is not None:
+                    telemetry._add(acc, telemetry.models_usage(view["by_model"]))
         return _calls_tokens(acc)
 
     def orders_side(cs: list[dict[str, Any]]) -> dict[str, Any]:
         return _calls_tokens(telemetry.total(r["usage"] for c in cs
                                              for r in c["roles"].values()))
 
-    out: dict[str, Any] = {"projects": {}}
+    out: dict[str, Any] = {"kind": "sum_of_parts", "projects": {}}
     for p in sorted({c["project"] for c in costs}):
         mine = [c for c in costs if c["project"] == p]
-        read, summed = side([c["order_id"] for c in mine]), orders_side(mine)
-        out["projects"][p] = {"read": read, "sum_over_orders": summed,
-                              "balanced": read == summed}
-    read, summed = side([c["order_id"] for c in costs]), orders_side(costs)
-    out["overall"] = {"read": read, "sum_over_orders": summed, "balanced": read == summed}
+        store, summed = side([c["order_id"] for c in mine]), orders_side(mine)
+        out["projects"][p] = {"store": store, "sum_over_orders": summed,
+                              "balanced": store == summed}
+    store, summed = side([c["order_id"] for c in costs]), orders_side(costs)
+    out["overall"] = {"store": store, "sum_over_orders": summed, "balanced": store == summed}
     return out
 
 

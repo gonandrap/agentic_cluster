@@ -1,59 +1,83 @@
-"""A cluster session's subagents, counted into its order (design 2.5 "Order cost")
+"""The subagents of an order's cluster sessions, counted into the order (design 2.5 "Subagents
+of cluster sessions")
 
 A cluster session (lead, worker, reviewer, integrator) may start Claude Code subagents; each
 writes its own transcript under `<the session's transcript without .jsonl>/subagents/*.jsonl`,
-which the session's own count (`sessions.record_usage`) never reads. `read` counts them at the
-same moments (every count of the session: a turn's end, a stop, the session's end), with the
-reader the thin client uses for the project lead's subagents (`thin_client.leadcost`: `advance`,
-`parse_call`, `message_key`), so there is one way of reading and de-duplicating, not two:
+which the session's own count (`sessions.record_usage`) never reads. The supervisor's
+`subagents` stage counts them (`Counter.tick`), apart from every session count, under one budget
+per tick:
 
-- **incrementally**: each file from its stored cursor (offset, inode, a digest of the bytes just
-  before the offset); a file replaced, shortened (truncated) or rewritten in place is read again
-  from its start, its calls already counted skipped by id;
-- **once**: a call counts by the digest of its `message.id`, across every subagent file of every
-  session of the order (a resumed or forked session whose files copy earlier messages, or one
-  file reachable from two sessions or two transcript paths, counts each call once). The
-  session's own transcript is never read here;
-- **bounded**: at most `FILE_BUDGET` bytes of a file and `READ_BUDGET` per count, the rest the
-  next time; a line longer than `leadcost.MAX_LINE` is skipped (`skipped_lines`), never held
-  whole; at most `MAX_SEEN` counted ids per session (past it a call is not counted:
-  `uncounted`, an under-count, never a double count);
-- **never failing**: a file that cannot be opened is `missing`; any other error is kept as
-  `error` and the session's own count goes on.
+- **bounded per tick**: at most `tick_bytes` bytes read and `tick_s` seconds spent per tick for
+  every order together (the supervisor's `Config`); what is left is resumed at the next ticks
+  from each file's cursor. Orders take turns: live orders first, then ended orders with work
+  left, each group least recently served first; a file stopped in the middle of a line is served
+  first at a later tick, with the whole budget, so every line ends up read or skipped;
+- **scheduled until done**: a session is read again whenever it was counted since (its turn
+  end, its state, its transcript offset or path changed: its `mark`) and for as long as one of
+  its files has bytes left (`pending`), whatever its turns do; an ended session is read until
+  nothing is left;
+- **incrementally**: each file from its cursor (offset, inode, a digest of the bytes just before
+  the offset); a file replaced, shortened (truncated) or rewritten in place is read again from
+  its start, its calls already counted skipped by id;
+- **once**: a call counts by the 8-byte digest of its `message.id` (`leadcost.message_key`),
+  across every subagent file of every session of the order: a resumed or forked session whose
+  files copy earlier messages, or one path reachable from two sessions (counted under the first
+  that found it), counts each call once. At most `MAX_SEEN` ids per order; past it a call is not
+  counted (`uncounted`: an under-count, a gap, never a double count);
+- **guarded**: the order's ids and cursors are read at one version of the order's state and
+  written only if the state is still at that version, in one write transaction
+  (compare-and-set): two counters can never both count a call; the loser's read is dropped and
+  done again;
+- **never silent**: a line longer than `tick_bytes` is skipped (`skipped_lines`), a file past
+  `file_cap` bytes is read no further (`capped`, its bytes left reported), a file that cannot
+  be opened is `missing`, any other error is kept (`error`); each is a gap of the order's cost,
+  and a session with bytes still to read is `pending`. None fails the tick.
 
-What is kept:
-- `usage.subagents` in the session's `usage` JSON (additive): `{by_model, files, missing,
-  skipped_lines, uncounted, error}`: counts per model (`transcript.MODEL_KEYS`, `api_calls`
-  included) of every subagent call counted, how many subagent files were found, how many of
-  them could not be read (`missing`), lines skipped, calls past the id bound, the last error
-  (null when none). A session counted before this existed has no `subagents` key: its
-  subagents were never counted (a gap, `subagents_not_counted`), never zero.
-- meta `supervisor/<session_id>/subagents` (additive): the reader's bookkeeping, `{files: {path:
-  cursor plus {agent, first_at, last_at, by_model}}, seen}` (`seen`: the counted ids' digests,
-  16 hex characters each, concatenated). `first_at` / `last_at` (the file's first and last call
-  times) place a subagent's cost in the order's timeline (`ordercost`).
+What is kept (meta, additive):
+- `subagents/<order_id>`: `{v, since, done, error, sessions: {session_id: {mark, pending,
+  error}}, files: {path: {session, agent, offset, size, ino, tail, skipping, need, capped,
+  missing, resets, skipped_lines, uncounted, by_model, first_at, last_at}}}`. `first_at` /
+  `last_at` (the file's first and last call times) place a subagent's cost in the order's
+  timeline (`ordercost`).
+- `subagents/<order_id>/seen/<v>`: the ids counted by the write that made version `v`, base64 of
+  8-byte digests; the counter keeps them in memory and loads only versions it has not seen.
+- Once the order is merged or cancelled and nothing is left to read, the ids are deleted and the
+  state keeps its totals and cursors (`done`): a done order is not read again.
 """
 
-import copy
+import base64
 import json
+import os
 import sqlite3
-from dataclasses import dataclass
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import transcript
+from . import db, transcript
 
-KEY = "supervisor/{session_id}/subagents"
-#: Bytes read per file and per count; the rest next time
-FILE_BUDGET = 16 * 1024 * 1024
-READ_BUDGET = 64 * 1024 * 1024
-#: Counted ids remembered per session; past it a new call is not counted (`uncounted`)
+KEY = "subagents/{order_id}"
+#: Defaults of the supervisor's `Config` (`subagent_tick_bytes`, `subagent_tick_s`,
+#: `subagent_file_cap`)
+TICK_BYTES = 8 * 1024 * 1024
+TICK_S = 0.25
+FILE_CAP = 256 * 1024 * 1024
+#: Counted ids remembered per order; past it a new call is not counted (`uncounted`)
 MAX_SEEN = 100_000
-_HEX = 16
+#: Orders whose subagent ids are pruned once nothing is left to read
+FINAL = ("merged", "cancelled")
+#: Orders not read unless already begun (no backfill of orders ended before this existed)
+ENDED = ("merged", "cancelled", "failed")
+_DIGEST = 8
 
 
-def key(session_id: str) -> str:
-    return KEY.format(session_id=session_id)
+def key(order_id: str) -> str:
+    return KEY.format(order_id=order_id)
+
+
+def _seen_prefix(order_id: str) -> str:
+    return key(order_id) + "/seen/"
 
 
 def directory(transcript_path: str) -> Path:
@@ -61,42 +85,25 @@ def directory(transcript_path: str) -> Path:
     return Path(transcript_path).with_suffix("") / "subagents"
 
 
-def load(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]:
-    """The reader's bookkeeping for a session ({} when none). Opens no transaction"""
-    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key(session_id),)).fetchone()
-    if row is None or not row[0]:
+def _parse(raw: str | None) -> dict[str, Any]:
+    if not raw:
         return {}
     try:
-        value = json.loads(row[0])
+        value = json.loads(raw)
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
 
 
-def save(conn: sqlite3.Connection, session_id: str, state: dict[str, Any]) -> None:
-    """Inside the caller's write"""
-    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                 (key(session_id), json.dumps(state, sort_keys=True)))
+def load(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
+    """The order's subagent state ({} when never read). Opens no transaction"""
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key(order_id),)).fetchone()
+    return _parse(None if row is None else row[0])
 
 
-def _digests(raw: Any) -> set[str]:
-    if not isinstance(raw, str):
-        return set()
-    return {raw[i:i + _HEX] for i in range(0, len(raw) - len(raw) % _HEX, _HEX)}
-
-
-def order_seen(conn: sqlite3.Connection, order_id: str, but: str) -> set[str]:
-    """The subagent calls already counted by the order's other sessions"""
-    out: set[str] = set()
-    for (value,) in conn.execute(
-            "SELECT m.value FROM meta m JOIN sessions s ON m.key = 'supervisor/' ||"
-            " s.session_id || '/subagents' WHERE s.order_id = ? AND s.session_id != ?",
-            (order_id, but)):
-        try:
-            out |= _digests((json.loads(value) or {}).get("seen"))
-        except (ValueError, AttributeError):
-            continue
-    return out
+def mark(row: sqlite3.Row) -> list[Any]:
+    """What a session's last read is compared with: it is read again when this changed"""
+    return [row["last_turn_at"], row["state"], row["transcript_offset"], row["transcript_path"]]
 
 
 def _add(into: dict[str, dict[str, int]], model: str, counts: dict[str, int]) -> None:
@@ -105,94 +112,359 @@ def _add(into: dict[str, dict[str, int]], model: str, counts: dict[str, int]) ->
         acc[k] = int(acc.get(k) or 0) + (1 if k == "api_calls" else int(counts.get(k) or 0))
 
 
-def summary(state: dict[str, Any], error: str | None = None) -> dict[str, Any]:
-    """`usage.subagents` from the reader's bookkeeping"""
-    files = state.get("files") or {}
+def session_view(state: dict[str, Any], row: sqlite3.Row) -> dict[str, Any] | None:
+    """One session's subagents as counted: `{by_model, files, missing, skipped_lines, uncounted,
+    capped_files, capped_bytes, pending, pending_files, pending_bytes, error}`; null when they
+    were never read (`ordercost` tells pending from never counted by the order's state)"""
+    sid = row["session_id"]
+    entry = (state.get("sessions") or {}).get(sid)
+    if not isinstance(entry, dict):
+        return None
+    files = [c for c in (state.get("files") or {}).values() if c.get("session") == sid]
     models: dict[str, dict[str, int]] = {}
-    for cur in files.values():
-        transcript.add_by_model(models, cur.get("by_model") or {})
+    for c in files:
+        transcript.add_by_model(models, c.get("by_model") or {})
+    capped = [c for c in files if c.get("capped")]
+    left = [c for c in files if _left(c)]
+    pending = bool(entry.get("pending") or left) or (
+        not state.get("done") and entry.get("mark") != mark(row))
     return {"by_model": models, "files": len(files),
             # never read: a file read before and gone since (a cleanup) lost nothing
-            "missing": sum(1 for c in files.values()
-                           if c.get("missing") and not int(c.get("offset") or 0)),
-            "skipped_lines": sum(int(c.get("skipped_lines") or 0) for c in files.values()),
-            "uncounted": sum(int(c.get("uncounted") or 0) for c in files.values()),
-            "error": error}
+            "missing": sum(1 for c in files if c.get("missing") and not int(c.get("offset") or 0)),
+            "skipped_lines": sum(int(c.get("skipped_lines") or 0) for c in files),
+            "uncounted": sum(int(c.get("uncounted") or 0) for c in files),
+            "capped_files": len(capped),
+            "capped_bytes": sum(max(0, int(c.get("size") or 0) - int(c.get("offset") or 0))
+                                for c in capped),
+            "pending": pending, "pending_files": len(left),
+            "pending_bytes": sum(int(c.get("size") or 0) - _end(c) for c in left),
+            "error": entry.get("error") or state.get("error")}
+
+
+def _end(cur: dict[str, Any]) -> int:
+    end = cur.get("end")
+    return int(end if end is not None else cur.get("offset") or 0)
+
+
+def _left(cur: dict[str, Any]) -> bool:
+    """A file with bytes still to read (not past the cap, not missing)"""
+    return (not cur.get("capped") and not cur.get("missing")
+            and int(cur.get("size") or 0) > _end(cur))
+
+
+def counting(state: dict[str, Any]) -> bool:
+    """The order's subagents are being counted (begun, not done)"""
+    return bool(state) and not state.get("done")
+
+
+# -- reading
 
 
 @dataclass
-class Read:
-    #: The new `usage.subagents`
-    summary: dict[str, Any]
-    #: The new bookkeeping to save, or None (an error: nothing read is kept)
-    state: dict[str, Any] | None
+class _Budget:
+    bytes_left: int
+    deadline: float
+    full: int
+
+    def spent(self) -> bool:
+        return self.bytes_left <= 2 * _tail_len() or time.monotonic() >= self.deadline
 
 
-def read(conn: sqlite3.Connection, row: sqlite3.Row,
-         stored: dict[str, Any] | None) -> Read | None:
-    """Count the session's subagent files past their cursors; None when nothing changed.
-    Never raises: an error is kept in the summary (`error`), nothing it read is counted"""
-    try:
-        return _read(conn, row, stored)
-    except Exception as exc:  # noqa: BLE001 - a subagent file never fails the session's count
-        base = dict(stored) if isinstance(stored, dict) else summary({})
-        base["error"] = f"{type(exc).__name__}: {exc}"[:200]
-        return None if base == stored else Read(base, None)
-
-
-def _read(conn: sqlite3.Connection, row: sqlite3.Row,
-          stored: dict[str, Any] | None) -> Read | None:
+def _tail_len() -> int:
     from .thin_client import leadcost  # lazily: the client package imports the cluster's verbs
+    return leadcost.TAIL
 
-    sid = row["session_id"]
-    before = load(conn, sid)
-    state = copy.deepcopy(before)
-    files: dict[str, dict[str, Any]] = state.setdefault("files", {})
-    seen_raw = str(state.get("seen") or "")
-    mine = _digests(seen_raw)
-    others = order_seen(conn, row["order_id"], sid)
-    listed: set[str] = set()
-    error = None
-    if row["transcript_path"]:
-        try:
-            listed = {str(p) for p in directory(row["transcript_path"]).glob("*.jsonl")}
-        except OSError as exc:
-            error = f"subagents directory: {exc.strerror}"[:200]
-    new: list[str] = []
-    budget = READ_BUDGET
-    for name in sorted(set(files) | listed):
-        if budget <= 0:
-            break
-        cur = files.setdefault(name, {"offset": 0,
-                                      "agent": Path(name).stem.removeprefix("agent-")})
-        got = leadcost.advance(Path(name), cur, min(FILE_BUDGET, budget))
-        if got is None:
-            continue
-        lines, _capped, _mtime, used, _replaced = got
-        budget -= used
-        for _start, line in lines:
-            obj = leadcost.parse_line(line)
-            if obj is None or obj.get("type") != "assistant":
-                continue
-            c = leadcost.parse_call(obj)
-            if c is None:
-                continue
-            mid, model, counts = c
-            k = format(leadcost.message_key(mid), f"0{_HEX}x")
-            if k in mine or k in others:
-                continue
-            if len(mine) >= MAX_SEEN:
-                cur["uncounted"] = int(cur.get("uncounted") or 0) + 1
-                continue
-            mine.add(k)
-            new.append(k)
-            _add(cur.setdefault("by_model", {}), model, counts)
-            ts = leadcost.timestamp(obj)
-            if ts is not None:
-                cur["first_at"] = min(float(cur.get("first_at") or ts), ts)
-                cur["last_at"] = max(float(cur.get("last_at") or ts), ts)
-    state["seen"] = seen_raw + "".join(new)
-    out = summary(state, error)
-    if state == before and out == stored:
+
+def _chunk(path: Path, cur: dict[str, Any], budget: _Budget, cap: int
+           ) -> list[bytes] | None:
+    """The new complete lines of `path` past `cur`, `cur` moved after them, at most the
+    budget's bytes read (the cursor checks included). None: missing"""
+    from .thin_client import leadcost
+
+    tail = leadcost.TAIL
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            size = st.st_size
+            offset = int(cur.get("offset") or 0)
+            used = 0
+            if offset:
+                used += min(tail, offset)
+                replaced = (cur.get("ino") not in (None, st.st_ino) or size < offset
+                            or leadcost.tail_digest(f, offset) != cur.get("tail"))
+                if replaced:
+                    offset = 0
+                    cur.update(resets=int(cur.get("resets") or 0) + 1, skipping=False,
+                               capped=False)
+            cur.update(size=size, ino=st.st_ino, missing=False)
+            if offset >= cap:
+                cur.update(capped=True, offset=offset)
+                budget.bytes_left -= used
+                return []
+            n = max(0, min(budget.bytes_left - used - tail, size - offset, cap - offset))
+            f.seek(offset)
+            data = f.read(n)
+            used += len(data)
+            pos = offset
+            lines: list[bytes] = []
+            skipping = bool(cur.get("skipping"))
+            if skipping:
+                nl = data.find(b"\n")
+                if nl < 0:
+                    pos, data = pos + len(data), b""
+                else:
+                    pos, data, skipping = pos + nl + 1, data[nl + 1:], False
+            last = data.rfind(b"\n")
+            if last >= 0:
+                lines = data[:last].split(b"\n")
+                pos += last + 1
+                data = data[last + 1:]
+            need = False
+            if data and not skipping:
+                # the longest line a tick can hold: its budget less the cursor checks
+                if len(data) >= budget.full - 4 * tail:
+                    # a line longer than a whole tick's budget: skipped to its newline
+                    skipping, pos = True, pos + len(data)
+                    cur["skipped_lines"] = int(cur.get("skipped_lines") or 0) + 1
+                elif not lines and pos + len(data) < min(size, cap):
+                    # no whole line fit in what was left of the tick: served first at a later
+                    # tick, with the whole budget (every line ends up read or skipped)
+                    need = True
+            if pos + len(data) >= cap and size > cap:
+                cur["capped"] = True
+            used += min(tail, pos)
+            # `end`: the bytes looked at (a line still being written at the file's end is not
+            # left to read: it is read once it ends, at the session's next count)
+            cur.update(offset=pos, end=pos if skipping else pos + len(data),
+                       tail=leadcost.tail_digest(f, pos), skipping=skipping, need=need)
+    except OSError:
+        cur["missing"] = True
         return None
-    return Read(out, state)
+    budget.bytes_left -= used
+    return lines
+
+
+@dataclass
+class Counter:
+    """The supervisor's subagent counter: its memory between ticks (the ids of each order it
+    read, the order it served last); everything durable is in meta"""
+
+    #: order id -> (state version, the ids counted up to it)
+    seen: dict[str, tuple[int, set[int]]] = field(default_factory=dict)
+    #: order id -> the tick it was last served at
+    served: dict[str, int] = field(default_factory=dict)
+    ticks: int = 0
+
+    def tick(self, conn: sqlite3.Connection, now: float, *, tick_bytes: int = TICK_BYTES,
+             tick_s: float = TICK_S, file_cap: int = FILE_CAP) -> dict[str, Any]:
+        """One budgeted pass: `{bytes, orders, sessions, calls, left, lost}` (`left`: orders
+        with work still to do; `lost`: writes that lost their compare-and-set)"""
+        self.ticks += 1
+        budget = _Budget(tick_bytes, time.monotonic() + tick_s, tick_bytes)
+        out = {"bytes": 0, "orders": 0, "sessions": 0, "calls": 0, "left": 0, "lost": 0,
+               "pruned": 0, "errors": 0}
+        work = self._candidates(conn)
+        for oid, ostate, raw, rows, todo in work:
+            if budget.spent():
+                out["left"] += 1
+                continue
+            before = budget.bytes_left
+            try:
+                r = self._order(conn, oid, ostate, raw, rows, todo, budget, file_cap, now)
+            except Exception as exc:  # noqa: BLE001 - one order never stops the others
+                out["bytes"] += before - budget.bytes_left
+                out["errors"] += 1
+                self.served[oid] = self.ticks
+                self.seen.pop(oid, None)
+                _record_error(conn, oid, raw, f"{type(exc).__name__}: {exc}"[:200], now)
+                continue
+            out["bytes"] += before - budget.bytes_left
+            if r is None:
+                out["lost"] += 1
+                continue
+            self.served[oid] = self.ticks
+            out["orders"] += 1
+            out["sessions"] += r["sessions"]
+            out["calls"] += r["calls"]
+            out["pruned"] += r["pruned"]
+            out["left"] += r["left"]
+        return out
+
+    def _candidates(self, conn: sqlite3.Connection
+                    ) -> list[tuple[str, str, str | None, list[sqlite3.Row], list[sqlite3.Row]]]:
+        """Orders with something to read, in serving order: a file stopped inside a line first,
+        then live orders, then ended ones; least recently served first"""
+        marks = ",".join("?" * len(ENDED))
+        orders = conn.execute(
+            "SELECT o.order_id, o.state, o.created_at, m.value FROM orders o LEFT JOIN meta m"
+            " ON m.key = 'subagents/' || o.order_id WHERE o.state NOT IN"
+            f" ({marks}) OR (m.value IS NOT NULL AND json_extract(m.value, '$.done') IS NULL)",
+            ENDED).fetchall()
+        out = []
+        for o in orders:
+            state = _parse(o["value"])
+            rows = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at,"
+                                " session_id", (o["order_id"],)).fetchall()
+            todo = [r for r in rows if _needs(state, r)]
+            if not todo and not (o["state"] in FINAL and state and not state.get("done")):
+                continue
+            need = any(c.get("need") for c in (state.get("files") or {}).values())
+            out.append((not need, o["state"] in ENDED, self.served.get(o["order_id"], 0),
+                        o["created_at"], o["order_id"], o["state"], o["value"], rows, todo))
+        out.sort(key=lambda t: t[:5])
+        return [t[4:] for t in out]
+
+    def _ids(self, conn: sqlite3.Connection, oid: str, v: int) -> set[int]:
+        """The order's counted ids at version `v`, loading only the versions not in memory"""
+        have_v, ids = self.seen.get(oid, (0, set()))
+        if have_v > v:
+            have_v, ids = 0, set()
+        prefix = _seen_prefix(oid)
+        ids = set(ids)
+        for (value,) in conn.execute(
+                "SELECT value FROM meta WHERE substr(key, 1, ?) = ? AND key > ? AND key <= ?",
+                (len(prefix), prefix, f"{prefix}{have_v:08d}", f"{prefix}{v:08d}")):
+            try:
+                raw = base64.b64decode(value or "")
+            except ValueError:
+                continue
+            ids.update(int.from_bytes(raw[i:i + _DIGEST], "big")
+                       for i in range(0, len(raw) - len(raw) % _DIGEST, _DIGEST))
+        self.seen[oid] = (v, ids)
+        return ids
+
+    def _order(self, conn: sqlite3.Connection, oid: str, ostate: str, raw: str | None,
+               rows: list[sqlite3.Row], todo: list[sqlite3.Row], budget: _Budget,
+               file_cap: int, now: float) -> dict[str, Any] | None:
+        from .thin_client import leadcost
+
+        state = _parse(raw) or {"v": 0, "since": now, "sessions": {}, "files": {}}
+        v = int(state.get("v") or 0)
+        before = json.dumps(state, sort_keys=True)
+        state.pop("error", None)  # a read that goes through clears the last one's error
+        seen = self._ids(conn, oid, v)
+        files: dict[str, dict[str, Any]] = state.setdefault("files", {})
+        sess: dict[str, dict[str, Any]] = state.setdefault("sessions", {})
+        new: list[int] = []
+        calls = 0
+        scanned = 0
+        for row in todo:
+            if budget.spent():
+                break
+            sid = row["session_id"]
+            entry = sess.setdefault(sid, {"mark": None, "pending": True})
+            entry.pop("error", None)
+            listed: set[str] = set()
+            if row["transcript_path"]:
+                try:
+                    listed = {str(p) for p in directory(row["transcript_path"]).glob("*.jsonl")}
+                except OSError as exc:
+                    entry["error"] = f"subagents directory: {exc.strerror}"[:200]
+            for name in listed:
+                if name not in files:
+                    files[name] = {"session": sid, "offset": 0,
+                                   "agent": Path(name).stem.removeprefix("agent-")}
+            mine = sorted((n for n, c in files.items() if c.get("session") == sid),
+                          key=lambda n: (not files[n].get("need"), n))
+            for name in mine:
+                cur = files[name]
+                if cur.get("capped") or budget.spent():
+                    continue
+                lines = _chunk(Path(name), cur, budget, file_cap)
+                for line in lines or ():
+                    obj = leadcost.parse_line(line)
+                    if obj is None or obj.get("type") != "assistant":
+                        continue
+                    c = leadcost.parse_call(obj)
+                    if c is None:
+                        continue
+                    mid, model, counts = c
+                    k = leadcost.message_key(mid)
+                    if k in seen:
+                        continue
+                    if len(seen) >= MAX_SEEN:
+                        cur["uncounted"] = int(cur.get("uncounted") or 0) + 1
+                        continue
+                    seen.add(k)
+                    new.append(k)
+                    calls += 1
+                    _add(cur.setdefault("by_model", {}), model, counts)
+                    ts = leadcost.timestamp(obj)
+                    if ts is not None:
+                        cur["first_at"] = min(float(cur.get("first_at") or ts), ts)
+                        cur["last_at"] = max(float(cur.get("last_at") or ts), ts)
+            left = any(_left(files[n]) for n in mine)
+            entry["pending"] = left
+            if not left:
+                entry["mark"] = mark(row)
+            scanned += 1
+        left_sessions = sum(1 for r in rows if _needs(state, r))
+        prune = ostate in FINAL and not left_sessions
+        if prune:
+            state["done"] = True
+            state["seen_pruned"] = len(seen)
+            for cur in files.values():
+                for k in ("ino", "tail", "skipping", "need"):
+                    cur.pop(k, None)
+        state["v"] = v + 1
+        try:
+            with db.write(conn):
+                now_raw = conn.execute("SELECT value FROM meta WHERE key = ?",
+                                       (key(oid),)).fetchone()
+                if (None if now_raw is None else now_raw[0]) != raw:
+                    self.seen.pop(oid, None)  # another writer: this read is dropped
+                    return None
+                if json.dumps({**state, "v": v}, sort_keys=True) == before:
+                    return {"sessions": scanned, "calls": 0, "pruned": 0,
+                            "left": int(bool(left_sessions))}
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                             (key(oid), json.dumps(state, sort_keys=True)))
+                if new:
+                    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                                 (f"{_seen_prefix(oid)}{v + 1:08d}", _pack(new)))
+                if prune:
+                    prefix = _seen_prefix(oid)
+                    conn.execute("DELETE FROM meta WHERE substr(key, 1, ?) = ?",
+                                 (len(prefix), prefix))
+        except BaseException:
+            self.seen.pop(oid, None)
+            raise
+        if prune:
+            self.seen.pop(oid, None)
+        else:
+            self.seen[oid] = (v + 1, seen)
+        return {"sessions": scanned, "calls": calls, "pruned": int(prune),
+                "left": int(bool(left_sessions))}
+
+
+def _record_error(conn: sqlite3.Connection, oid: str, raw: str | None, error: str,
+                  now: float) -> None:
+    """Keep a read's error on the order's state (a gap of its cost), nothing it read; the order
+    is read again at the next ticks"""
+    try:
+        with db.write(conn):
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key(oid),)).fetchone()
+            if (None if row is None else row[0]) != raw:
+                return
+            state = _parse(raw) or {"v": 0, "since": now, "sessions": {}, "files": {}}
+            state["error"] = error
+            state["v"] = int(state.get("v") or 0) + 1
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                         (key(oid), json.dumps(state, sort_keys=True)))
+    except Exception:  # noqa: BLE001, S110 - the error is the tick's own; nothing to add
+        pass
+
+
+def _pack(ids: Iterable[int]) -> str:
+    return base64.b64encode(b"".join(i.to_bytes(_DIGEST, "big") for i in ids)).decode()
+
+
+def _needs(state: dict[str, Any], row: sqlite3.Row) -> bool:
+    """A session has something to read: never read, read before it was last counted, or bytes
+    left in one of its files"""
+    if state.get("done"):
+        return False
+    entry = (state.get("sessions") or {}).get(row["session_id"])
+    if not isinstance(entry, dict):
+        return True
+    return bool(entry.get("pending")) or entry.get("mark") != mark(row)

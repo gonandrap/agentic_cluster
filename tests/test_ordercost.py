@@ -55,6 +55,34 @@ def _usage(conn, sid: str) -> dict[str, Any]:
     return json.loads(sessions.session_row(conn, sid)["usage"])
 
 
+def _drain(conn, counter: subagents.Counter | None = None, **budget: Any) -> list[dict[str, Any]]:
+    """Run the subagents stage until nothing is left (each tick's result)"""
+    counter = counter or subagents.Counter()
+    out = []
+    for _ in range(500):
+        r = counter.tick(conn, time.time(), **budget)
+        out.append(r)
+        if not r["left"]:
+            return out
+    raise AssertionError("the subagents stage never finished")
+
+
+def _sub(conn, sid: str, oid: str = "o-1") -> dict[str, Any] | None:
+    return subagents.session_view(subagents.load(conn, oid), sessions.session_row(conn, sid))
+
+
+def _calls(view: dict[str, Any] | None, model: str = OPUS) -> int:
+    assert view is not None
+    return int(view["by_model"].get(model, {}).get("api_calls", 0))
+
+
+def _turn(conn, sid: str) -> None:
+    """The session's turn ended (its count's mark moves)"""
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET last_turn_at = coalesce(last_turn_at, 0) + 1 WHERE"
+                     " session_id = ?", (sid,))
+
+
 @pytest.fixture
 def two_roles(conn, tmp_path):
     """A running order: a lead with one subagent (two calls), a worker with one (one call)"""
@@ -68,6 +96,7 @@ def two_roles(conn, tmp_path):
     f.session(conn, "s-w", "worker", 6, work, task="t-1", state="working")
     for sid in ("s-lead", "s-w"):
         assert sessions.record_usage(conn, sid) is not None
+    _drain(conn)
     return SimpleWorld(conn, lead, work)
 
 
@@ -97,6 +126,7 @@ def test_subagents_are_counted_under_their_session_role_apart_and_in_the_totals(
         lead_own + lead_sub + work_own + work_sub)
     lead = next(s for s in r["sessions"] if s["session_id"] == "s-lead")
     assert lead["subagents"]["usage"]["api_calls"] == 2 and lead["subagents"]["files"] == 1
+    assert lead["subagents"]["pending"] is False
     c = r["cost"]
     assert c["roles"]["lead"]["subagents"]["usage"]["api_calls"] == 2
     assert c["roles"]["lead"]["own"]["usage"]["api_calls"] == 1
@@ -106,25 +136,33 @@ def test_subagents_are_counted_under_their_session_role_apart_and_in_the_totals(
     assert c["usd_by_role"]["workers"]["subagents"] == work_sub
     assert c["usd_by_role"]["integrator"] == {"usd": 0.0, "subagents": 0.0, "sessions": 0}
     assert c["usd_total"] == pytest.approx(lead_own + lead_sub + work_own + work_sub)
+    # every call is priced, but the client lead was never measured: dollars may be hidden
+    assert c["usd_complete"] is False and "client_not_measured" in c["known_gaps"]
     assert c["tokens_by_class"]["api_calls"] == 5
     assert c["models"][OPUS]["api_calls"] == 3 and c["models"][SONNET]["api_calls"] == 2
     assert c["estimated"] is False  # no client lead part: everything measured
     assert c["coverage"]["calls_read"] == 5 and c["coverage"]["calls_priced"] == 5
+    statuses = {(x["kind"], x.get("session_id")): x["status"]
+                for x in c["coverage"]["contributors"]}
+    assert statuses[("subagents", "s-lead")] == "measured"
 
 
-def test_reading_again_counts_nothing_twice_and_only_what_was_appended(two_roles, cli):
+def test_reading_again_counts_nothing_twice_and_only_what_was_appended(two_roles):
     conn = two_roles.conn
-    before = _usage(conn, "s-lead")
-    assert sessions.record_usage(conn, "s-lead") is None  # nothing new anywhere
-    assert _usage(conn, "s-lead") == before
+    before = subagents.load(conn, "o-1")
+    r = subagents.Counter().tick(conn, time.time())  # a restart: nothing new anywhere
+    assert (r["calls"], r["bytes"]) == (0, 0) and subagents.load(conn, "o-1") == before
     sub = two_roles.lead.with_suffix("") / "subagents" / "agent-a1.jsonl"
     with sub.open("a") as fh:
         fh.write(f.call("sa2", 5, inp=20) + f.call("sa3", 6, inp=1))  # sa2 again: once
+    with two_roles.lead.open("a") as fh:
+        fh.write(f.prompt("more", 30) + f.call("l2", 31))
     assert sessions.record_usage(conn, "s-lead") is not None
-    u = _usage(conn, "s-lead")
-    assert u["api_calls"] == 1  # the session's own transcript did not move
-    assert u["subagents"]["by_model"][OPUS]["api_calls"] == 3
-    assert u["subagents"]["by_model"][OPUS]["input"] == 10 + 20 + 1
+    _drain(conn)
+    assert _usage(conn, "s-lead")["api_calls"] == 2  # the session's own count, unchanged
+    view = _sub(conn, "s-lead")
+    assert view is not None and _calls(view) == 3
+    assert view["by_model"][OPUS]["input"] == 10 + 20 + 1
 
 
 def test_a_subagent_file_reachable_twice_or_copied_by_a_resume_counts_once(conn, tmp_path, cli):
@@ -133,7 +171,8 @@ def test_a_subagent_file_reachable_twice_or_copied_by_a_resume_counts_once(conn,
     body = f.prompt("check", 3) + f.call("s1", 4) + f.call("s2", 5)
     f.subagent(first, "x1", body)
     f.session(conn, "s-a", "worker", 1, first, task="t-1", state="working")
-    assert sessions.record_usage(conn, "s-a") is not None
+    sessions.record_usage(conn, "s-a")
+    _drain(conn)
     # the same session resumed into a new transcript whose subagents copy the earlier file
     resumed = f.transcript(tmp_path, "resumed", f.prompt("go", 1) + f.call("m1", 2))
     f.subagent(resumed, "x1", body + f.call("s3", 6))
@@ -141,16 +180,19 @@ def test_a_subagent_file_reachable_twice_or_copied_by_a_resume_counts_once(conn,
         conn.execute("UPDATE sessions SET transcript_path = ? WHERE session_id = 's-a'",
                      (str(resumed),))
     sessions.record_usage(conn, "s-a")
-    # a second session of the order (a fork) reaching the same files again
+    # a second session of the order (a fork) reaching copies again, and a third reaching the
+    # very same files as the first (the same transcript path)
     fork = f.transcript(tmp_path, "fork", f.prompt("go", 1))
     f.subagent(fork, "x1", body + f.call("s3", 6))
     f.session(conn, "s-b", "worker", 7, fork, task="t-2", state="working")
-    sessions.record_usage(conn, "s-b")
-    sessions.record_usage(conn, "s-a")
+    f.session(conn, "s-c", "worker", 8, resumed, task="t-2", state="working")
+    _drain(conn)
     r = _report(cli)
     assert r["totals"]["subagent_usage"]["worker"]["api_calls"] == 3  # s1, s2, s3 once each
     b = next(s for s in r["sessions"] if s["session_id"] == "s-b")
     assert b["subagents"]["usage"]["api_calls"] == 0
+    c = next(s for s in r["sessions"] if s["session_id"] == "s-c")
+    assert c["subagents"]["files"] == 0  # the path is counted under the session that found it
     assert r["cost"]["roles"]["workers"]["subagents"]["usage"]["api_calls"] == 3
 
 
@@ -162,50 +204,205 @@ def test_a_missing_truncated_or_huge_subagent_file_never_fails_the_count(conn, t
     gone.parent.mkdir(parents=True)
     os.symlink(tmp_path / "nowhere.jsonl", gone)  # listed, never readable
     cut = f.subagent(main_t, "cut", f.prompt("a", 3) + f.call("c1", 4) + f.call("c2", 5))
-    monkeypatch.setattr(leadcost, "MAX_LINE", 2000)
-    monkeypatch.setattr(leadcost, "BLOCK", 1024)
+    # a line longer than a whole tick's budget: skipped, never held, the rest read
     f.subagent(main_t, "huge", f.prompt("a", 3) + json.dumps({"type": "user", "pad": "x" * 5000})
                + "\n" + f.call("h1", 6))
     f.session(conn, "s-w", "worker", 1, main_t, task="t-1", state="working")
     assert sessions.record_usage(conn, "s-w") is not None
-    u = _usage(conn, "s-w")
-    assert u["api_calls"] == 1  # the session's own count went on
-    sub = u["subagents"]
-    assert (sub["missing"], sub["skipped_lines"]) == (1, 1)
-    assert sub["by_model"][OPUS]["api_calls"] == 3  # c1, c2, h1
+    ticks = _drain(conn, tick_bytes=3000)
+    assert all(t["bytes"] <= 3000 for t in ticks)
+    assert _usage(conn, "s-w")["api_calls"] == 1  # the session's own count went on
+    view = _sub(conn, "s-w")
+    assert view is not None
+    assert (view["missing"], view["skipped_lines"]) == (1, 1)
+    assert _calls(view) == 3  # c1, c2, h1
     # truncated (shorter than what was read): read again from its start, c1 not counted again
     cut.write_text(f.prompt("a", 3) + f.call("c1", 4))
-    sessions.record_usage(conn, "s-w")
-    assert _usage(conn, "s-w")["subagents"]["by_model"][OPUS]["api_calls"] == 3
+    _turn(conn, "s-w")
+    _drain(conn, tick_bytes=3000)
+    assert _calls(_sub(conn, "s-w")) == 3
     with cut.open("a") as fh:
         fh.write(f.call("c9", 9))
-    sessions.record_usage(conn, "s-w")
-    assert _usage(conn, "s-w")["subagents"]["by_model"][OPUS]["api_calls"] == 4
-    # a read that raises is kept as an error; the session's own count still goes on
-    monkeypatch.setattr(leadcost, "advance", lambda *a: (_ for _ in ()).throw(OSError("boom")))
-    with main_t.open("a") as fh:
-        fh.write(f.prompt("more", 20) + f.call("m2", 21))
-    assert sessions.record_usage(conn, "s-w") is not None
-    u = _usage(conn, "s-w")
-    assert u["api_calls"] == 2 and "boom" in u["subagents"]["error"]
+    _turn(conn, "s-w")
+    _drain(conn, tick_bytes=3000)
+    assert _calls(_sub(conn, "s-w")) == 4
+    # a read that raises is kept as an error; the stage goes on with the other orders
+    f.order(conn, "o-2", state="running")
+    other = f.transcript(tmp_path, "o2", f.prompt("go", 1))
+    f.subagent(other, "z", f.call("z1", 2))
+    f.session(conn, "s-z", "worker", 1, other, order_id="o-2", task="t-9", state="working")
+    real = subagents._chunk
+
+    def boom(path, cur, budget, cap):
+        if "agent-cut" in str(path):
+            raise RuntimeError("boom")
+        return real(path, cur, budget, cap)
+
+    monkeypatch.setattr(subagents, "_chunk", boom)
+    _turn(conn, "s-w")
+    r = subagents.Counter().tick(conn, time.time())
+    assert r["errors"] == 1
+    assert _calls(_sub(conn, "s-z", "o-2")) == 1
+    view = _sub(conn, "s-w")
+    assert view is not None and "boom" in view["error"]
     c = _report(cli)["cost"]
     assert {"subagents_unreadable", "skipped_lines"} <= set(c["known_gaps"])
     [contrib] = [x for x in c["coverage"]["contributors"] if x["kind"] == "subagents"]
     assert contrib["status"] == "partial"
+    monkeypatch.setattr(subagents, "_chunk", real)
+    _drain(conn)
+    view = _sub(conn, "s-w")
+    assert view is not None and view["error"] is None  # cleared by the next good read
 
 
-def test_a_read_budget_spreads_a_large_file_over_counts(conn, tmp_path, monkeypatch):
+def test_an_ended_session_is_read_to_its_end_over_ticks_and_pending_is_a_gap(conn, tmp_path,
+                                                                             cli):
     f.order(conn, "o-1", state="running")
     main_t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
     f.subagent(main_t, "big", "".join(f.call(f"b{i}", 3 + i) for i in range(20)))
-    f.session(conn, "s-w", "worker", 1, main_t, task="t-1", state="working")
-    monkeypatch.setattr(subagents, "FILE_BUDGET", 1500)
-    counts = []
-    for _ in range(40):
-        sessions.record_usage(conn, "s-w")
-        counts.append(_usage(conn, "s-w")["subagents"]["by_model"].get(OPUS, {}).get(
-            "api_calls", 0))
-    assert counts[0] < 20 and counts[-1] == 20
+    f.session(conn, "s-w", "worker", 1, main_t, task="t-1")  # ended: counted for the last time
+    sessions.record_usage(conn, "s-w")
+    counter = subagents.Counter()
+    counter.tick(conn, time.time(), tick_bytes=1500)
+    view = _sub(conn, "s-w")
+    assert view is not None and 0 < _calls(view) < 20
+    assert view["pending"] is True and view["pending_files"] == 1 and view["pending_bytes"] > 0
+    c = _report(cli)["cost"]
+    assert "subagents_pending" in c["known_gaps"] and c["usd_complete"] is False
+    [contrib] = [x for x in c["coverage"]["contributors"] if x["kind"] == "subagents"]
+    assert contrib["status"] == "partial" and contrib["pending_bytes"] > 0
+    # no turn ends any more: the stage alone keeps it scheduled until nothing is left
+    ticks = _drain(conn, counter, tick_bytes=1500)
+    assert len(ticks) > 2 and all(t["bytes"] <= 1500 for t in ticks)
+    view = _sub(conn, "s-w")
+    assert view is not None and _calls(view) == 20 and view["pending"] is False
+    assert "subagents_pending" not in _report(cli)["cost"]["known_gaps"]
+
+
+def test_a_file_past_the_cap_is_a_permanent_gap_never_silent(conn, tmp_path, cli):
+    f.order(conn, "o-1", state="merged")
+    main_t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
+    big = f.subagent(main_t, "big", "".join(f.call(f"b{i}", 3 + i) for i in range(10)))
+    f.session(conn, "s-w", "worker", 1, main_t, task="t-1")
+    with db.write(conn):  # the order began counting before it merged
+        conn.execute("INSERT INTO meta (key, value) VALUES ('subagents/o-1', ?)",
+                     (json.dumps({"v": 0, "sessions": {}, "files": {}}),))
+    sessions.record_usage(conn, "s-w")
+    _drain(conn, file_cap=1000)
+    view = _sub(conn, "s-w")
+    offset = subagents.load(conn, "o-1")["files"][str(big)]["offset"]
+    assert view is not None and view["capped_files"] == 1
+    assert view["capped_bytes"] == big.stat().st_size - offset > big.stat().st_size - 1000
+    assert view["pending"] is False and 0 < _calls(view) < 10
+    c = _report(cli)["cost"]
+    assert "subagents_capped" in c["known_gaps"] and c["usd_complete"] is False
+    [contrib] = [x for x in c["coverage"]["contributors"] if x["kind"] == "subagents"]
+    assert contrib["status"] == "partial" and contrib["capped_bytes"] > 0
+    # merged and nothing left to read: the ids are pruned, the totals and the gap stay
+    state = subagents.load(conn, "o-1")
+    assert state["done"] is True
+    assert not conn.execute("SELECT count(*) FROM meta WHERE key LIKE 'subagents/o-1/seen/%'"
+                            ).fetchone()[0]
+    assert subagents.Counter().tick(conn, time.time(), file_cap=10**9)["orders"] == 0
+    assert _sub(conn, "s-w") == view
+
+
+def test_an_order_ended_before_subagent_counting_is_never_read(conn, tmp_path, cli):
+    f.order(conn, "o-1", state="merged")
+    main_t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
+    f.subagent(main_t, "a", f.call("s1", 3))
+    f.session(conn, "s-w", "worker", 1, main_t, task="t-1")
+    sessions.record_usage(conn, "s-w")
+    assert subagents.Counter().tick(conn, time.time())["orders"] == 0  # no backfill
+    c = _report(cli)["cost"]
+    assert "subagents_not_counted" in c["known_gaps"] and c["usd_complete"] is False
+
+
+def test_a_restart_with_many_sessions_spreads_over_ticks_within_the_budget(conn, tmp_path):
+    """After a restart every session of every live order needs a read: one budget per tick for
+    all of them, orders served in turn, live ones first, until nothing is left"""
+    for o in range(4):
+        oid = f"o-{o}"
+        f.order(conn, oid, state="merged" if o == 3 else "running", pushed=float(o))
+        if o == 3:  # an order that merged while its subagents were being counted
+            with db.write(conn):
+                conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)",
+                             (f"subagents/{oid}", json.dumps({"v": 0})))
+        for k in range(5):
+            sid = f"s-{o}-{k}"
+            t = f.transcript(tmp_path, sid, f.prompt("go", 1) + f.call(f"{sid}-m", 2))
+            f.subagent(t, "a", "".join(f.call(f"{sid}-{i}", 3 + i) for i in range(6)))
+            f.session(conn, sid, "worker", float(k), t, order_id=oid, task=f"t-{k}")
+            sessions.record_usage(conn, sid)
+    counter = subagents.Counter()
+    budget = 4000
+    served: list[list[str]] = []
+    real = counter._order
+
+    def spy(conn_, oid, *a, **kw):
+        served[-1].append(oid)
+        return real(conn_, oid, *a, **kw)
+
+    counter._order = spy  # type: ignore[method-assign]
+    ticks = []
+    for _ in range(200):
+        served.append([])
+        r = counter.tick(conn, time.time(), tick_bytes=budget)
+        ticks.append(r)
+        if not r["left"]:
+            break
+    assert len(ticks) > 4 and all(r["bytes"] <= budget for r in ticks)
+    assert not ticks[-1]["left"]
+    # live orders first, in turn; the merged one once none of them is ahead of it
+    firsts = list(dict.fromkeys(oid for s in served for oid in s))
+    assert firsts == ["o-0", "o-1", "o-2", "o-3"] and "o-3" not in served[0]
+    for o in range(4):
+        for k in range(5):
+            assert _calls(_sub(conn, f"s-{o}-{k}", f"o-{o}")) == 6
+    assert subagents.load(conn, "o-3")["done"] is True  # merged: pruned once complete
+
+
+def test_the_supervisor_stage_uses_its_config_budget(conn, tmp_path):
+    from types import SimpleNamespace
+
+    from cluster import supervisor as sv
+
+    assert sv.STAGES.index("subagents") == sv.STAGES.index("turns") + 1
+    f.order(conn, "o-1", state="running")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1))
+    f.subagent(t, "a", "".join(f.call(f"c{i}", 3 + i) for i in range(10)))
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    me = SimpleNamespace(config=sv.Config(subagent_tick_bytes=2000),
+                         subagents=subagents.Counter())
+    r = sv.Supervisor.stage_subagents(me, conn, time.time())  # type: ignore[arg-type]
+    assert 0 < r["bytes"] <= 2000 and r["left"] == 1
+
+
+def test_two_counters_never_both_count_a_call(conn, tmp_path, monkeypatch):
+    """The ids are checked and the counts written under one compare-and-set on the order's
+    state: a counter whose read raced another's write drops its read and reads again"""
+    f.order(conn, "o-1", state="running")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1))
+    f.subagent(t, "a", f.call("c1", 2) + f.call("c2", 3))
+    f.subagent(t, "b", f.call("c2", 3) + f.call("c3", 4))  # a copy of c2
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    a, b = subagents.Counter(), subagents.Counter()
+    real = subagents._chunk
+    raced: list[dict[str, Any]] = []
+    started: list[bool] = []
+
+    def racing(path, cur, budget, cap):
+        if not started:
+            started.append(True)
+            raced.append(b.tick(conn, time.time()))  # b counts everything meanwhile
+        return real(path, cur, budget, cap)
+
+    monkeypatch.setattr(subagents, "_chunk", racing)
+    r = a.tick(conn, time.time())
+    assert raced[0]["calls"] == 3 and r["lost"] == 1 and r["calls"] == 0
+    monkeypatch.setattr(subagents, "_chunk", real)
+    _drain(conn, a)
+    assert _calls(_sub(conn, "s-w")) == 3
 
 
 # -- 2. pricing gaps --------------------------------------------------------------------------
@@ -342,6 +539,10 @@ def test_time_fields_and_the_lead_waiting_versus_working_split(conn, tmp_path, c
     with lead.open("a") as fh:
         fh.write(f.prompt("ready", 405) + f.call("l3", 405) + f.call("l4", 410))
     sessions.record_usage(conn, "s-lead")
+    with db.write(conn):  # counted while the order ran
+        conn.execute("INSERT INTO meta (key, value) VALUES ('subagents/o-1', ?)",
+                     (json.dumps({"v": 0}),))
+    _drain(conn)
     c = _report(cli)["cost"]
     assert (c["pushed_at"], c["released_at"], c["merged_at"], c["ended_at"]) == (
         f.T0, f.T0 + 10, f.T0 + 600, f.T0 + 600)
@@ -356,6 +557,50 @@ def test_time_fields_and_the_lead_waiting_versus_working_split(conn, tmp_path, c
     assert ls["unplaced"]["api_calls"] == 0
     assert ls["waiting"]["usd"] + ls["working"]["usd"] == pytest.approx(
         c["usd_by_role"]["lead"]["usd"])
+
+
+def test_overlapping_idle_spans_are_subtracted_once_from_working(conn, cli):
+    """A pause before the release, and a wait on another order while paused: working time is
+    the wall time outside their union, never less"""
+    f.order(conn, "o-1", state="merged")  # pushed at 0, released at 10
+    for t, a, b, reason, held in ((2, "held", "held", "client_pause", True),
+                                  (8, "held", "held", "resume", False),
+                                  (10, "held", "starting", "release", None),
+                                  (12, "starting", "running", "started", None),
+                                  (100, "running", "paused", "client_pause", None),
+                                  (150, "paused", "running", "resume", None),
+                                  (300, "running", "merged", "merged", None)):
+        extra = {} if held is None else {"held": held}
+        f.ev(conn, "cluster_state", t, **{"from": a, "to": b, "reason": reason, **extra})
+    c = _report(cli)["cost"]
+    assert (c["wall_s"], c["held_before_release_s"], c["paused_other_s"]) == (300, 10, 56)
+    # idle: [0, 10) and [100, 150): the pause at 2..8 is inside the hold, counted once
+    assert c["working_s"] == 300 - 10 - 50
+
+
+def test_usd_complete_only_when_no_gap_can_hide_dollars(conn, tmp_path, cli, cluster_home,
+                                                        capsys):
+    f.order(conn, "o-1", state="merged")
+    t = f.transcript(tmp_path, "w", f.prompt("go", 1) + f.call("m1", 2))
+    f.subagent(t, "a", f.call("s1", 3))
+    f.session(conn, "s-w", "worker", 1, t, task="t-1")
+    with db.write(conn):
+        conn.execute("INSERT INTO meta (key, value) VALUES ('subagents/o-1', ?)",
+                     (json.dumps({"v": 0}),))
+    sessions.record_usage(conn, "s-w")
+    _drain(conn)
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == ["client_not_measured"] and c["usd_complete"] is False
+    capsys.readouterr()
+    assert main(["report", "--orders", "--since", f.iso(0)]) == 0
+    [row] = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("o-1 ")]
+    assert "*" in row  # marked incomplete
+    _client_state(cluster_home, {
+        "read_at": f.T0, "transcripts": {},
+        "orders": {"o-1": {"project": "p", "by_model": _bucket((OPUS, _c())),
+                           "sessions": ["lead-1"]}}})
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == [] and c["usd_complete"] is True
 
 
 def test_a_pause_taken_over_by_the_client_splits_by_reason(conn):
@@ -387,12 +632,35 @@ def test_lead_calls_without_a_timeline_are_unplaced(conn, cli):
 @pytest.fixture
 def three(conn, tmp_path):
     for i, (oid, project) in enumerate((("o-a", "p"), ("o-b", "p"), ("o-c", "q"))):
-        f.order(conn, oid, state="merged", project=project, pushed=3600.0 * i)
+        f.order(conn, oid, state="running", project=project, pushed=3600.0 * i)
         path = f.transcript(tmp_path, oid, f.prompt("go", 1) + f.call(f"{oid}-m", 2))
         f.subagent(path, "s", f.call(f"{oid}-s", 3))
+        f.subagent(path, "t", f.call(f"{oid}-s", 3) + f.call(f"{oid}-u", 4, inp=3))  # -s again
         f.session(conn, f"s-{oid}", "worker", 3600.0 * i + 1, path, order_id=oid, task="t")
         sessions.record_usage(conn, f"s-{oid}")
+    _drain(conn)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'merged'")
+    _drain(conn)
     return conn
+
+
+def _recount(root: Path) -> dict[str, int]:
+    """An independent recount of the fixture's transcripts: every distinct assistant
+    `message.id` with usage, once per order, read straight from the files"""
+    out = {"api_calls": 0, "input": 0}
+    for top in sorted((root / "sessions").glob("*.jsonl")):
+        ids: set[str] = set()
+        for path in [top, *sorted(top.with_suffix("").glob("subagents/*.jsonl"))]:
+            for line in path.read_text().splitlines():
+                obj = json.loads(line)
+                msg = obj.get("message") or {}
+                if obj.get("type") != "assistant" or msg.get("id") in ids:
+                    continue
+                ids.add(msg["id"])
+                out["api_calls"] += 1
+                out["input"] += msg["usage"]["input_tokens"]
+    return out
 
 
 def test_the_date_range_includes_since_and_excludes_until(three, cli):
@@ -432,18 +700,23 @@ def test_a_duration_counts_back_from_now():
         ordercost.parse_time("3y", 0.0)
 
 
-def test_the_cluster_reconciliation_is_exact(three, cli, capsys):
+def test_the_cluster_reconciliation_is_exact(three, tmp_path, cli, capsys):
     code, out = cli("report", "--orders", "--since", f.iso(0))
     rc = out["reconciliation"]["cluster"]
-    assert rc["overall"]["balanced"] is True
-    assert rc["overall"]["read"]["api_calls"] == 6  # three orders: one own call, one subagent
-    assert rc["projects"]["p"]["read"]["api_calls"] == 4 and rc["projects"]["q"]["balanced"]
-    assert sum(o["tokens_by_class"]["api_calls"] for o in out["orders"]) == 6
+    assert rc["kind"] == "sum_of_parts" and rc["overall"]["balanced"] is True
+    # the store against an independent recount of the transcripts (-m, -s once, -u per order)
+    recount = _recount(tmp_path)
+    store = rc["overall"]["store"]
+    assert recount == {"api_calls": 9, "input": 3 * (10 + 10 + 3)}
+    assert (store["api_calls"], store["input"]) == (recount["api_calls"], recount["input"])
+    assert rc["projects"]["p"]["store"]["api_calls"] == 6 and rc["projects"]["q"]["balanced"]
+    assert sum(o["tokens_by_class"]["api_calls"] for o in out["orders"]) == 9
     assert out["reconciliation"]["client_lead"] is None
     capsys.readouterr()
     assert main(["report", "--orders", "--since", f.iso(0)]) == 0
     text = capsys.readouterr().out
-    assert "o-a" in text and "cluster sessions: 6 calls read, 6 over the orders" in text
+    assert "o-a" in text
+    assert "cluster sessions: 9 calls in the store, 9 over the orders (sum of parts)" in text
     assert "client lead: not measured" in text
 
 
@@ -513,11 +786,23 @@ def test_the_client_lead_reconciliation_is_exact(three, tmp_path, cli, cluster_h
 # -- 6. the existing report, unchanged for an order with no subagents --------------------------
 
 
-def test_the_existing_report_fields_are_unchanged_golden(conn, tmp_path, cli):
-    f.golden(conn, tmp_path)
-    golden = json.loads((Path(__file__).parent / "golden" / "report-no-subagents.json")
-                        .read_text())
+@pytest.mark.parametrize("with_subagents", [False, True])
+def test_the_existing_report_fields_are_unchanged_golden(conn, tmp_path, cli, with_subagents):
+    """Every field main printed for the order, with its value, captured from main's code; with
+    subagent transcripts too (main never read them): counting them adds fields, changes none"""
+    f.golden(conn, tmp_path, with_subagents=with_subagents)
+    if with_subagents:
+        with db.write(conn):  # the order was being counted before it merged
+            conn.execute("INSERT INTO meta (key, value) VALUES ('subagents/o-1', ?)",
+                         (json.dumps({"v": 0}),))
+        _drain(conn)
+    name = "report-with-subagents.json" if with_subagents else "report-no-subagents.json"
+    golden = json.loads((Path(__file__).parent / "golden" / name).read_text())
     now = f.stable(_report(cli))
+    if with_subagents:  # they were counted, in the new fields only
+        assert now["totals"]["subagent_usage"]["lead"]["api_calls"] == 2
+        assert now["totals"]["subagent_usage"]["worker"]["output"] == 70
+        assert now["cost"]["roles"]["workers"]["subagents"]["usage"]["api_calls"] == 1
 
     def same(old: Any, new: Any, where: str) -> None:
         if isinstance(old, dict):

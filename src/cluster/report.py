@@ -317,7 +317,7 @@ def _cost_lines(c: dict[str, Any]) -> list[str]:
         f"Cost (list prices as of {c['prices_as_of']}; an estimate"
         + ("; includes estimated shares" if c["estimated"] else "") + ")",
         f"  total ~{_usd(c['usd_total'])}"
-        + ("" if c["usd_complete"] else " (partial: not every call is priced)")
+        + ("" if c["usd_complete"] else " (INCOMPLETE: a gap below may hide dollars)")
         + "; " + ", ".join(f"{k} {_role_cell(c['usd_by_role'].get(k))}" for k in ROLE_COLS),
         f"  coverage: sessions {cov['sessions_with_usage']}/{cov['sessions']}, calls priced"
         f" {_n(cov['calls_priced'])}/{_n(cov['calls_read'])}",
@@ -345,11 +345,13 @@ def render_orders(r: dict[str, Any]) -> str:
            + f"; list prices as of {r['prices']['as_of']} (estimates)", ""]
     out += _table(["order", "project", "state", "pushed", "merged", "usd", *ROLE_COLS,
                    "estimated", "gaps"], rows)
-    out.append("  usd*: partial (some calls not priced); gaps: `--json` names them")
+    out.append("  usd*: incomplete (a gap may hide dollars: unpriced calls, subagents not"
+               " read yet or capped, client lead not measured, ...); gaps: `--json` names"
+               " them")
     rc = r["reconciliation"]
     cl = rc["cluster"]["overall"]
-    out += ["", f"cluster sessions: {_n(cl['read']['api_calls'])} calls read, "
-            f"{_n(cl['sum_over_orders']['api_calls'])} over the orders"
+    out += ["", f"cluster sessions: {_n(cl['store']['api_calls'])} calls in the store, "
+            f"{_n(cl['sum_over_orders']['api_calls'])} over the orders (sum of parts)"
             + ("" if cl["balanced"] else " (NOT BALANCED)")]
     lead = rc["client_lead"]
     if lead is None:
