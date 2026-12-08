@@ -88,7 +88,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
-| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"), and `cost` (the order's cost object, 2.5 "Order cost"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. Additive, read-only: `--orders --since <iso\|duration> [--until <iso\|duration>] [--project p]` lists every order pushed in [since, until) as `{ok, since, until, project, prices, orders: [cost object], reconciliation}` (2.5 "Order cost"); without `--json` a table, one row per order. `--since`/`--until`/`--project` without `--orders`, `--orders` without `--since`, an unreadable time or `--until` before `--since` are `bad_args`. |
+| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"), and `cost` (the order's cost object, 2.5 "Order cost"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (the review repair: sum over its failed reviews of verdict -> next review start), all three gross (paused time included, their meaning unchanged), and, additive, the review time and review repair net of paused time with the paused part apart; per round and order those summed, and the first-pass rate; `cost.phases` splits the order's life into phases net of pauses, the CI repair of the PR to the default branch among them (2.5 "Order phases"); `--help` defines each. Additive, read-only: `--orders --since <iso\|duration> [--until <iso\|duration>] [--project p]` lists every order pushed in [since, until) as `{ok, since, until, project, prices, orders: [cost object], reconciliation}` (2.5 "Order cost"); without `--json` a table, one row per order. `--since`/`--until`/`--project` without `--orders`, `--orders` without `--since`, an unreadable time or `--until` before `--since` are `bad_args`. Additive: `phase_aggregates` (2.5 "Order phases"), printed after the table. |
 | `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), additive `gh_reads` (the supervisor's GitHub reads of the last hour by state and trigger) and `final_read_failing` (orders whose read of the PR to the default branch has failed in a row for an hour: `{order_id, pr, state, since, fails, error}`, a problem line each until a read answers; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
 | `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `review_stuck` (`pr, head_sha, redrives, minutes`) or `turn_error` (`redrives, error`) (3.10), a stalled session's row with `minutes` (silent that long, unpaused time only), `stalls` (as `doctor`'s), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` and `stall_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
@@ -297,6 +297,8 @@ never estimated. A PR object also carries:
 | `review_time_s` | the sum over its reviews of verdict_at - started_at |
 | `wait_before_review_s` | opened_at -> first_review_started_at |
 | `repair_time_s` | the sum over its failed reviews followed by another review of the next review's started_at - the failed verdict_at (0 when none failed) |
+| `review_time_net_s`, `review_time_paused_s` | additive: `review_time_s` split into the part the order was not paused (net) and the part it was (`orderwait.pauses`, as on main): net + paused = `review_time_s`; null when it is. A per-PR figure: PRs reviewed at once each count the same seconds, unlike `cost.phases` |
+| `repair_time_net_s`, `repair_time_paused_s` | additive: the same split of `repair_time_s` (the review repair). Rule against `cost.phases`: this PR's fail -> next review counts here whatever else the order did; in the phases, a second the order was also repairing a red PR to the default branch is `ci_repair` (CI repair wins), so the two can differ. The CI-red repair of the PR to the default branch is an order-level figure: `cost.phases.ci_repair` |
 
 The three durations are seconds, null when a time they need is null (all null with no review).
 
@@ -466,6 +468,7 @@ as gaps, never as backfilled numbers. Fields:
 | `known_gaps` | sorted reasons, below |
 | `lead_spend` | the cluster lead's spend `waiting` (paused, held in place, waiting on other orders, at `ready_for_main`) versus `working` (`{api_calls, input, cache_read, cache_write, output, usd, usd_complete}` each), `unplaced` (`{api_calls, usd}`: lead calls with no time to place them, e.g. counted before `counted` existed), `estimated: true`, `method`. Each counted chunk of a lead transcript (a `session` event's `counted`) is spread evenly over `calls_first_at`..`calls_last_at` (else placed at the event's time), each lead subagent file over its first..last call; the share inside waiting time is `waiting`. A chunk's dollars: at its model's prices when the session ran one model, else its share by calls of the session's dollars |
 | `prices_as_of` | the price table's date |
+| `phases` | additive: the order's life split into phases, net of pauses ("Order phases", below) |
 
 `known_gaps`: `session_without_transcript` (a session with no counted usage), `pre_feature_session`
 (counted before per-model counts: tokens kept, not priced), `model_unpriced`, `cache_write_unsplit`
@@ -480,6 +483,59 @@ but nothing was attributed to the order), `lead_transcript_missing`,
 `lead_turns_unattributed_in_project` (the project lead has turns naming no order: some may be
 this order's), `lead_calls_uncounted` (past the client's id bound), `order_still_running`,
 `no_usage_measured`.
+
+**Order phases** (additive; `src/cluster/phases.py`; `cost.phases`). Every second from the
+order's push to its end (now while it runs, `open: true`) is in exactly one phase, the first rule
+that matches winning: `held` (push -> release); `waiting_on_orders` (a wait on other orders,
+`orderwait`); then by state, `paused` counting as the state it paused: `waiting_for_merge`
+(`ready_for_main`), `finishing`, and inside `starting`/`running`: `ci_repair` (the PR to the default
+branch turned red, `finishing -> running` with reason `ci_red`, until the order's next move to
+`finishing`, i.e. the lead's `complete` putting the repaired head back in CI, or its end),
+`review` (a review under way on any of its PRs: reviewer spawn -> verdict), `review_repair` (a
+failed verdict -> that PR's next review start), `work` (the rest). CI repair wins over a review or
+a review repair under way at the same second, so a PR's `repair_time_net_s` can exceed the
+order's `review_repair`. Each phase is `{net_s, paused_s}`: its seconds the order was not paused
+and those it was (pauses and holds in place: `ordercost.pause_spans`, the derivation the order
+cost's `paused_*_s` use, run on the phases' event view below). Fields besides the phases:
+`basis`, `open`, `wall_s`, `paused_s` (every paused second, = the sum of the phases' `paused_s`
+plus any unplaced), `paused_usage_limit_s`, `paused_other_s`, `ci_repairs` (times the PR to the
+default branch turned red), `ci_repairs_completed` (those followed by a move back to
+`finishing`), `ci_repair_spans` (`[{since, until, net_s, paused_s, outcome}]`, outcome `repaired`,
+`open`, or the end state when the order ended first, e.g. `cancelled`; a span is clamped to the
+order's life, never reversed), `ci_unattributed_moves` (moves from `finishing` back to `running`
+naming no reason: not attributed to CI, their span `unplaced_s`), `review_repairs`, `complete`
+(no null phase and no unattributed move), and `reconciliation`.
+
+`reconciliation`: `{identity, sum_s, unplaced_s, difference_s, balanced}`: the phases' `net_s` +
+`paused_s` + `unplaced_s` = `wall_s` (within 1 s of rounding); and `vs_cost_fields` (each of
+`wall_s`, `held_before_release_s` (held net + paused), `paused_s` (against `paused_usage_limit_s` +
+`paused_other_s`), `waiting_on_orders_s`, `ready_for_main_s` (`waiting_for_merge` net) and
+`working_s` (`work` + `review` + `review_repair` + `ci_repair` + `finishing` net) as `{phases,
+cost, difference_s}`) with `agrees_with_cost_fields` (every difference within 1 s).
+
+Event times: the phases read the order's `cluster_state` events in commit order with each time
+raised to the one committed before it when it is earlier (the queue stamps a move with its
+tick's start; other writes use the clock), so no phase is negative. Only the phases read that
+view. The order cost's older fields, `orderwait.pauses` / `unpaused` / `last_unpaused` and
+everything the supervisor decides read the raw times exactly as before, so on skewed events the
+net phases and those gross fields can disagree slightly: `vs_cost_fields` reports each
+difference (for example `wall_s` 700 against 650 when the merge event was stamped 50 s before
+the move it follows) and `agrees_with_cost_fields` is false. Whether the legacy path should handle
+skew too is a separate change, not this one.
+
+What the store does not have is null with a reason, never 0, and its seconds are `unplaced_s`:
+`{net_s: null, paused_s: null, reason}` with reason `no_state_events` (no `cluster_state` event:
+every state-derived phase) or `review_start_unknown` (a review whose start is unknown: `work`,
+`review`, `review_repair`). Cost: one sort of the span boundaries, then one pass.
+
+Field names: `review_time_s`, `repair_time_s` and the order cost's time fields keep their meaning
+and values (gross: `status`, the golden report test and these docs read them); the net figures
+are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration of the contract.
+
+`report --orders` adds `phase_aggregates: {basis, overall, projects: {<project>}}`: per block
+`orders` and `open_orders` (open orders are included, measured to now), per phase (and `paused`)
+the NET seconds `{orders, total_s, mean_s, median_s, excluded_null}` (an order whose figure is
+null is left out of that phase and counted in `excluded_null`), and `ci_repairs`, their sum.
 
 `report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
 `overall`, `store` (every cluster-session call of the listed orders, own transcripts and

@@ -66,10 +66,10 @@ Missing data is null, never estimated (the dollar estimate above is the one, lab
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
-from . import prices, subagents
+from . import db, orderwait, prices, subagents
 
 #: The usage counts reported. `input` is the uncached input; `cache_read` the cache hits;
 #: `cache_write` the cache misses written, split by lifetime when the transcript said
@@ -175,6 +175,13 @@ def _reviews(conn: sqlite3.Connection, order_id: str, sessions: dict[str, sqlite
     return out
 
 
+def reviews_of(conn: sqlite3.Connection, order_id: str) -> dict[int, list[dict[str, Any]]]:
+    """Every PR's reviews of the order (`_reviews`), inside the caller's read"""
+    rows = conn.execute("SELECT * FROM sessions WHERE order_id = ?", (order_id,)).fetchall()
+    return _reviews(conn, order_id, {s["session_id"]: s for s in rows},
+                    _events(conn, order_id))
+
+
 def _first_pass(reviews: list[dict[str, Any]]) -> bool | None:
     return None if not reviews else reviews[0]["verdict"] == "pass"
 
@@ -194,21 +201,37 @@ def _merged_at(conn: sqlite3.Connection, order_id: str, number: int,
     return max(float(e["ts"]), float(e["ts"] if latest is None else latest))
 
 
-#: The per-PR review durations (seconds), summed per round and per order
-DURATIONS = ("review_time_s", "wait_before_review_s", "repair_time_s")
+#: The per-PR review durations (seconds), summed per round and per order. The first three are
+#: gross (wall time, paused time included: their meaning since they were added); the last four,
+#: additive, split the review and review-repair times into the part the order was not paused
+#: (`*_net_s`) and the part it was (`*_paused_s`): net + paused = gross. Per PR: unlike the
+#: order's phases (`phases`), where CI repair wins over a review repair at the same second
+DURATIONS = ("review_time_s", "wait_before_review_s", "repair_time_s",
+             "review_time_net_s", "review_time_paused_s", "repair_time_net_s",
+             "repair_time_paused_s")
+
+Span = tuple[float, float]
 
 
-def _durations(reviews: list[dict[str, Any]], opened_at: float | None
-               ) -> dict[str, float | None]:
+def _paused_in(a: float, b: float, paused: Sequence[Span]) -> float:
+    return sum(max(0.0, min(b, y) - max(a, x)) for x, y in paused)
+
+
+def _durations(reviews: list[dict[str, Any]], opened_at: float | None,
+               paused: Sequence[Span] = ()) -> dict[str, float | None]:
     """One PR's `review_time_s` (sum over its reviews of verdict_at - started_at),
     `wait_before_review_s` (opened -> first review's start) and `repair_time_s` (sum over its
     failed reviews followed by another of that one's start - the failed verdict); null when a
-    time they need is null or out of order, all null with no review"""
+    time they need is null or out of order, all null with no review. `paused`: the order's
+    pauses (`orderwait.pauses`): the review and repair times' paused part, and the rest"""
     if not reviews:
         return dict.fromkeys(DURATIONS)
     took = [r["duration_s"] for r in reviews]
+    rev_paused = (None if None in took else
+                  sum(_paused_in(r["started_at"], r["verdict_at"], paused) for r in reviews))
     first = reviews[0]["started_at"]
     repair: float | None = 0.0
+    rep_paused = 0.0
     for prev, nxt in zip(reviews, reviews[1:], strict=False):
         if prev["verdict"] != "fail":
             continue
@@ -216,10 +239,18 @@ def _durations(reviews: list[dict[str, Any]], opened_at: float | None
             repair = None
             break
         repair = (repair or 0.0) + nxt["started_at"] - prev["verdict_at"]
-    return {"review_time_s": None if None in took else round(sum(took), 3),
+        rep_paused += _paused_in(prev["verdict_at"], nxt["started_at"], paused)
+    review = None if None in took else sum(took)
+    return {"review_time_s": None if review is None else round(review, 3),
             "wait_before_review_s": (None if first is None or opened_at is None
                                      or first < opened_at else round(first - opened_at, 3)),
-            "repair_time_s": None if repair is None else round(repair, 3)}
+            "repair_time_s": None if repair is None else round(repair, 3),
+            "review_time_net_s": (None if review is None or rev_paused is None
+                                  else round(max(0.0, review - rev_paused), 3)),
+            "review_time_paused_s": None if rev_paused is None else round(rev_paused, 3),
+            "repair_time_net_s": (None if repair is None
+                                  else round(max(0.0, repair - rep_paused), 3)),
+            "repair_time_paused_s": None if repair is None else round(rep_paused, 3)}
 
 
 def _sum_durations(prs: Iterable[dict[str, Any]]) -> dict[str, float | None]:
@@ -234,7 +265,8 @@ def _sum_durations(prs: Iterable[dict[str, Any]]) -> dict[str, float | None]:
 
 
 def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
-        reviews: list[dict[str, Any]], evs: list[dict[str, Any]]) -> dict[str, Any]:
+        reviews: list[dict[str, Any]], evs: list[dict[str, Any]],
+        paused: Sequence[Span] = ()) -> dict[str, Any]:
     number = p["number"]
     ci_red = sum(1 for e in evs if e["type"] == "task_state" and e.get("to") == "repair"
                  and e.get("reason") == "ci_red" and e.get("pr") == number)
@@ -248,7 +280,7 @@ def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
             "first_review_started_at": None if first is None else first["started_at"],
             "first_verdict_at": None if first is None else first["verdict_at"],
             "merged_at": _merged_at(conn, order_id, number, evs),
-            **_durations(reviews, p["created_at"])}
+            **_durations(reviews, p["created_at"], paused)}
 
 
 def _round_starts(order: sqlite3.Row, evs: list[dict[str, Any]]
@@ -385,10 +417,13 @@ def _subagent_totals(conn: sqlite3.Connection, oid: str, session_rows: Iterable[
 
 
 def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
-                    table: prices.Table | None = None) -> dict[str, Any]:
+                    table: prices.Table | None = None, now: float | None = None
+                    ) -> dict[str, Any]:
     """`{prs: {number: fields}, rounds: [...], totals: {...}}` for one order (inside the
-    caller's read); `table`: the price table (default `prices.load()`)"""
+    caller's read); `table`: the price table (default `prices.load()`); `now`: where a pause
+    still on ends (default the clock)"""
     oid = order["order_id"]
+    paused = orderwait.pauses(conn, oid, db.now() if now is None else now)
     session_rows = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                                 (oid,)).fetchall()
     sessions = {s["session_id"]: s for s in session_rows}
@@ -396,7 +431,8 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
     reviews = _reviews(conn, oid, sessions, evs)
     pr_rows = conn.execute("SELECT * FROM prs WHERE order_id = ? ORDER BY number",
                            (oid,)).fetchall()
-    prs = {p["number"]: _pr(conn, oid, p, reviews.get(p["number"], []), evs) for p in pr_rows}
+    prs = {p["number"]: _pr(conn, oid, p, reviews.get(p["number"], []), evs, paused)
+           for p in pr_rows}
     internal = [p["number"] for p in pr_rows
                 if p["number"] != order["main_pr"] and p["base"] != order["default_branch"]]
 
