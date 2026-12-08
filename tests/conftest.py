@@ -10,6 +10,7 @@ from typing import Any
 
 import homeguard
 import pytest
+from fakes.fake_agy import FakeAgy
 from fakes.fake_claude import FakeClaude
 from fakes.fake_codex import FAKE_MODELS_CACHE, FakeCodex
 from fakes.fake_gh import FakeGh
@@ -19,7 +20,7 @@ from cluster import db
 from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
-BLOCKED = ("claude", "codex", "gh")
+BLOCKED = ("claude", "codex", "agy", "gh")
 SERIAL_RUN = "uv run pytest -n 0 -m serial"
 
 
@@ -176,6 +177,28 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
         child = host.read_json(d / "state.json").get("child")  # the turn has its own group
         if isinstance(child, dict) and isinstance(child.get("pid"), int):
             # the test's own turn: its group (the CLI leads it; its orphans stay in it)
+            for pid in host.group_members(child["pid"]):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+
+@pytest.fixture
+def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
+    """The fake `agy` first on PATH, with its own state (scripted turns per session). Every
+    session host left under the test's cluster home is killed afterwards"""
+    state = tmp_path / "fake-agy"
+    monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_AGY_STATE", str(state))
+    yield FakeAgy(state)
+    from cluster import host, layout
+
+    for d in layout.hosts_root(cluster_home).glob("clusters/*/*"):
+        pid = host.live_pid(d)
+        if pid is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+        child = host.read_json(d / "state.json").get("child")
+        if isinstance(child, dict) and isinstance(child.get("pid"), int):
             for pid in host.group_members(child["pid"]):
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGKILL)

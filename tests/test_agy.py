@@ -1,0 +1,414 @@
+"""The `agy` adapter (src/cluster/vendors/agy.py): composition and argv goldens, the hook
+translation and reply, usage; then the real session host driving the fake `agy`
+(tests/fakes/fake_agy.py): a turn, a second turn by inbox, a stop mid-turn and a resume, a
+refused tool call really blocked, a changed hooks file detected; and one supervisor tick of a
+`--vendor agy` order. Portable: no `/proc`, no `/home`"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from gitfix import make_remote
+from gitfix import order as add_order
+from test_codex import CID, ctx
+from test_host import idle_after, state, transcript, wait_for
+
+from cluster import adapter, clones, db, harness, home, host, sessions, supervisor, vendors
+from cluster.adapter import Runtime
+from cluster.supervisor import Config, Supervisor
+from cluster.vendors import HookReply, agy, hosted
+
+V = agy.VENDOR
+GOLDEN = Path(__file__).parent / "golden"
+UPDATE = os.environ.get("UPDATE_GOLDEN") == "1"
+
+
+def composed(role: str, **kw) -> hosted.HostedComposed:
+    out = V.compose(harness.load_default(), role, ctx(role, **kw))
+    assert isinstance(out, hosted.HostedComposed)
+    return out
+
+
+def _golden(name: str, text: str) -> None:
+    path = GOLDEN / name
+    if UPDATE:
+        path.write_text(text)
+    assert path.read_text() == text, f"{name} differs; rerun with UPDATE_GOLDEN=1 to review"
+
+
+# -- registry, composition, argv
+
+
+def test_agy_is_registered_and_enabled_with_its_efforts_from_the_manifest_check():
+    assert "agy" in vendors.names() and vendors.get("agy") is V
+    assert V.efforts == harness.VENDOR_EFFORTS["agy"] == ("low", "medium", "high", "xhigh",
+                                                          "max")
+    assert (V.background_wait, V.mid_turn_mail, V.self_restarts, V.host_between_turns,
+            V.canonical_hooks, V.prompt_on_stdin) == (False, False, False, True, False, False)
+
+
+@pytest.mark.parametrize("role", ["lead", "worker", "reviewer", "integrator"])
+def test_composition_golden(role):
+    out = composed(role)
+    root = f"/u/me/.cluster/clusters/{CID}/" + (
+        "wt/t-0000000b" if role in ("worker", "integrator") else "clone") + "/.agents"
+    assert sorted(out.files) == [f"{root}/agents/cluster-{role}.md", f"{root}/hooks.json"]
+    assert out.env == {} and out.flags == []
+    _golden(f"agy-hooks-{role}.json", out.files[f"{root}/hooks.json"])
+    _golden(f"agy-agent-{role}.md", out.files[f"{root}/agents/cluster-{role}.md"])
+    _golden(f"agy-argv-{role}.json", json.dumps(V.turn_argv(out.settings, None), indent=1))
+
+
+def test_the_hooks_file_carries_no_identity_and_every_tree_gets_the_same_one():
+    lead, reviewer = composed("lead"), composed("reviewer")
+    text = next(t for p, t in lead.files.items() if p.endswith("hooks.json"))
+    assert text == next(t for p, t in reviewer.files.items() if p.endswith("hooks.json"))
+    assert "s-0000" not in text and "--session" not in text
+
+
+def test_the_agent_file_lists_the_role_tools_and_never_drops_customizations():
+    lead = next(t for p, t in composed("lead").files.items() if p.endswith(".md"))
+    worker = next(t for p, t in composed("worker").files.items() if p.endswith(".md"))
+    assert "tools: [run_command, read_file, manage_task, update_steps]" in lead
+    assert "tools: [run_command, read_file, write_file, edit_file, manage_task, update_steps]" \
+        in worker
+    assert "inheritCustomizations" not in lead + worker  # it drops the workspace hooks
+    assert "`.agents/`" in worker and "`~/.gemini`" in worker
+
+
+def test_a_resume_names_the_conversation_and_the_prompt_is_one_argument():
+    spec = composed("worker", model="gemini-4-argon", effort="low").settings
+    argv = V.with_prompt(V.turn_argv(spec, "af470084-245a-4c68-ad5f-4d90e38619f4"), "-x hi")
+    assert argv[-1] == "-p=-x hi" and argv[0] == "agy"
+    assert argv[argv.index("--conversation") + 1] == "af470084-245a-4c68-ad5f-4d90e38619f4"
+    assert argv[argv.index("--model") + 1] == "gemini-4-argon"
+    assert argv[argv.index("--effort") + 1] == "low"
+    with pytest.raises(ValueError):
+        V.turn_argv(spec, "--bad id")
+    with pytest.raises(ValueError):
+        V.with_prompt(argv, "x" * (agy.MAX_PROMPT_BYTES + 1))
+
+
+def test_turn_env_carries_the_identity_and_no_update():
+    spec = composed("worker").settings
+    env = V.turn_env(spec, {"PATH": "/bin", "CLUSTER_SESSION": "forged"})
+    assert env["CLUSTER_SESSION"] == "s-00000002" and env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1"
+    assert env["CLUSTER_ROLE"] == "worker" and env["CLUSTER_HOME"] == "/u/me/.cluster"
+
+
+def test_tree_excludes_and_tracked_refused():
+    assert V.tree_excludes() == (".agents/hooks.json", ".agents/agents/cluster-*")
+    assert V.tracked_refused == (".agents/hooks.json",)
+
+
+# -- events and usage
+
+
+def test_events_and_cumulative_usage_become_per_turn_deltas():
+    init = {"event": "init", "conversation_id": "c-1", "init": {}}
+    assert [(e.kind, e.value) for e in agy.parse_event(init)] == [("session", "c-1")]
+    total1 = {"input_tokens": 7807, "output_tokens": 41, "thinking_tokens": 0,
+              "cache_read_tokens": 3848, "total_tokens": 7848}
+    res = {"event": "result", "result": {"conversation_id": "c-1", "status": "SUCCESS",
+                                          "response": "ok\n", "usage": total1}}
+    kinds = [e.kind for e in agy.parse_event(res)]
+    assert kinds == ["session", "usage_total", "text", "end"]
+    t1 = agy.usage_totals(total1)
+    assert t1 is not None
+    assert V.turn_usage(t1, None) == {"input_tokens": 7807, "cache_read_input_tokens": 3848,
+                                      "cache_creation_input_tokens": 0, "output_tokens": 41}
+    t2 = {**t1, "input_tokens": 9962, "output_tokens": 54, "cache_read_tokens": 7770}
+    assert V.turn_usage(t2, t1) == {"input_tokens": 2155, "cache_read_input_tokens": 3922,
+                                    "cache_creation_input_tokens": 0, "output_tokens": 13}
+    err = {"event": "result", "result": {"status": "ERROR", "error": "authentication failed"}}
+    assert [e.kind for e in agy.parse_event(err)][-1] == "failure"
+    assert _code(V.classify("error: authentication failed")) == "auth_failed"
+    assert _code(V.classify("RESOURCE_EXHAUSTED: quota")) == "usage_limit"
+    assert _code(V.classify("x", 127)) == "cli_missing"
+
+
+# -- hook translation and reply
+
+
+def _payload(name: str, args: Any, event: str = "PreToolUse") -> str:
+    return json.dumps({"hookEventName": event, "conversationId": "c-1", "cwd": "/t",
+                       "toolCall": {"name": name, "args": args, "id": "call_1"}})
+
+
+def test_tools_translate_to_canonical_payloads():
+    def one(name, args):
+        [p] = V.hook_payloads(_payload(name, args)) or []
+        d = json.loads(p)
+        return d["tool_name"], d["tool_input"]
+
+    assert one("run_command", {"CommandLine": "ls", "WaitMsBeforeAsync": 5000,
+                               "toolSummary": "x"}) == ("Bash", {"command": "ls"})
+    assert one("read_file", {"Path": "/t/a"}) == ("Read", {"file_path": "/t/a"})
+    assert one("write_file", {"Path": "/t/a", "Content": "x", "Overwrite": True}) == (
+        "Write", {"file_path": "/t/a", "content": "x"})
+    assert one("edit_file", {"Path": "/t/a", "Target": "a", "Replacement": "b"}) == (
+        "Edit", {"file_path": "/t/a", "old_string": "a", "new_string": "b"})
+    assert one("manage_task", {"Action": "status", "TaskId": "1"}) == ("manage_task", {})
+    assert one("update_steps", {"x": 1}) == ("update_steps", {})
+    [p] = V.hook_payloads(_payload("run_command", {"CommandLine": "ls"})) or []
+    assert json.loads(p)["session_id"] == "c-1" and json.loads(p)["cwd"] == "/t"
+
+
+@pytest.mark.parametrize("name,args", [
+    ("manage_task", {"Action": "send_input", "Input": "y\n", "TaskId": "1"}),
+    ("run_command", {"CommandLine": "sleep 99", "IsDaemon": True}),
+    ("run_command", {"CommandLine": "ls", "Cwd": "/"}),
+    ("read_file", {"Path": "/t/a", "Other": "/etc/passwd"}),
+    ("search_web", {"query": "x"}), ("read_url_content", {"Url": "https://x"}),
+    ("invoke_subagent", {"Prompt": "x"}), ("define_subagent", {}), ("swarm", {}),
+    ("call_mcp_tool", {}), ("send_message", {}), ("schedule", {}), ("run_workflow", {}),
+    ("ask_question", {}), ("browser_click_element", {}), ("write_to_file", {}),
+])
+def test_unknown_or_unsafe_tools_are_refused(name, args):
+    with pytest.raises(ValueError):
+        V.hook_payloads(_payload(name, args))
+
+
+def test_a_post_tool_call_of_an_unknown_tool_is_kept_and_does_not_count_as_pre():
+    raw = _payload("search_web", {"query": "x"}, "PostToolUse")
+    assert V.not_pre_tool(raw, None) and not V.not_pre_tool(_payload("x", {}), None)
+    [p] = V.hook_payloads(raw) or []
+    assert json.loads(p)["tool_name"] == "search_web"
+
+
+def test_the_reply_is_always_exit_0_and_one_json_decision():
+    assert V.hook_reply(HookReply(0, "", "")) == HookReply(0, '{"decision":"allow"}\n', "")
+    deny = V.hook_reply(HookReply(2, "", "cluster: refused (push_role): x\n"))
+    assert deny.code == 0 and json.loads(deny.out) == {
+        "decision": "deny", "reason": "cluster: refused (push_role): x"}
+    rewrite = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                 "updatedInput": {}}})
+    assert json.loads(V.hook_reply(HookReply(0, rewrite, "")).out)["decision"] == "deny"
+
+
+@pytest.fixture
+def cluster_bin(tmp_path) -> str:
+    path = tmp_path / "bin" / "cluster"
+    path.parent.mkdir()
+    path.write_text(f"#!/bin/sh\nexec {sys.executable} -m cluster \"$@\"\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_the_wrapper_turns_a_hook_that_cannot_run_into_a_deny(tmp_path):
+    p = subprocess.run(["/bin/sh", "-c", agy.hook_command(str(tmp_path / "nope"),
+                                                          "PreToolUse")],
+                       input="{}", capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0 and json.loads(p.stdout)["decision"] == "deny"
+
+
+def test_the_composed_hook_command_refuses_a_push_and_allows_a_read(cluster_home, cluster_bin,
+                                                                   tmp_path):
+    wt = cluster_home / "clusters" / CID / "wt" / "t-0000000b"
+    wt.mkdir(parents=True)
+    (wt / "README.md").write_text("x")
+    command, cases = V.selftest(cluster_bin, str(cluster_home), "s-00000002",
+                                f"work/{CID}/t-0000000b", str(tmp_path / "uh"), str(wt),
+                                "main")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLUSTER_")}
+    for case, (stdin, want) in cases.items():
+        p = subprocess.run(["/bin/sh", "-c", command], input=stdin, capture_output=True,
+                           text=True, env=env, cwd=str(wt), timeout=60)
+        assert p.returncode == want, (case, p.stderr)
+
+
+@pytest.mark.parametrize("command", [
+    "echo x > .agents/hooks.json", "rm .agents/hooks.json", "rm -rf .AGENTS",
+    "mv .agents x", "ln -s /tmp .agents/agents", "cat ~/.gemini/settings.json",
+    "agy -p=hi", "echo {} > ~/.gemini/config/hooks.json"])
+def test_the_guard_refuses_the_agy_files_and_home(command, cluster_home, cluster_bin, tmp_path):
+    from test_codex_verify import World
+
+    w = World(tmp_path / "w")
+    assert w.bash(command) is not None, command
+
+
+# -- the session host driving the fake agy
+
+
+@pytest.fixture
+def made(conn, tmp_path, fake_agy):
+    bare = make_remote(tmp_path / "remote.git", "trunk")
+    add_order(conn, "o-1", CID)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET vendor = 'agy'")
+    made = clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "claude.json")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'running'")
+    return made
+
+
+def test_a_start_a_second_turn_a_stop_and_a_resume(conn, made, fake_agy):
+    fake_agy.queue(text="planned", usage={"input_tokens": 100, "output_tokens": 5,
+                                          "thinking_tokens": 2, "cache_read_tokens": 10})
+    row = sessions.spawn(conn, "o-1", "lead", prompt="Lead this order.")
+    assert row["vendor"] == "agy" and row["short_id"] == row["session_id"]
+    first = idle_after(conn, row, 1)
+    assert first["vendor_session_id"] == row["claude_session_id"]
+    [call] = fake_agy.calls()
+    assert call["prompt"] == "Lead this order." and call["no_update"] == "1"
+    assert call["session"] == row["session_id"] and call["cwd"] == str(made.path)
+    assert "--conversation" not in call["argv"]
+    assert (made.path / ".agents" / "hooks.json").is_file()
+    assert (made.path / ".agents" / "agents" / "cluster-lead.md").is_file()
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=made.path,
+                            capture_output=True, text=True).stdout
+    assert ".agents" not in status  # excluded from every commit
+    lines = transcript(row)
+    assert lines[1]["message"]["usage"] == {"input_tokens": 100, "cache_read_input_tokens": 10,
+                                            "cache_creation_input_tokens": 0,
+                                            "output_tokens": 7}
+    sessions.resume(conn, row["session_id"], "second")
+    second = idle_after(conn, row, 2)
+    assert second["pid"] == first["pid"]
+    call = fake_agy.calls()[-1]
+    assert call["prompt"] == "second"
+    assert call["argv"][call["argv"].index("--conversation") + 1] == row["claude_session_id"]
+    assert transcript(row)[3]["message"]["usage"]["input_tokens"] == 1000  # the delta
+    # a stop mid-turn, then a resume through a new host on the same conversation
+    fake_agy.queue(hang=True)
+    sessions.resume(conn, row["session_id"], "hang")
+    wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child"))
+    assert sessions.stop(conn, row["session_id"], wait=20)["stopped_at"] is not None
+    assert state(row)["status"] == "exited"
+    sessions.resume(conn, row["session_id"], "again")
+    idle_after(conn, row, 4)
+    call = fake_agy.calls()[-1]
+    assert call["prompt"] == "again"
+    assert call["argv"][call["argv"].index("--conversation") + 1] == row["claude_session_id"]
+
+
+def _sleepers(mark: str) -> list[str]:
+    out = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True,
+                         text=True).stdout
+    return [x for x in out.splitlines() if f"sleep {mark}" in x and "ps -A" not in x]
+
+
+def test_a_stop_mid_turn_kills_the_tool_command_the_cli_leaves_behind(
+        conn, made, fake_agy, tmp_path):
+    # the real agy runs a command in its own session and exits on SIGTERM without it (probed
+    # 2026-12-08: `zsh -c sleep 300` was left running, reparented to init)
+    bin_ = tmp_path / "bin" / "cluster"
+    bin_.parent.mkdir()
+    bin_.write_text(f"#!/bin/sh\nexec {sys.executable} -m cluster \"$@\"\n")
+    bin_.chmod(0o755)
+    mark = "3171"
+    fake_agy.queue(tools=[{"name": "run_command", "args": {"CommandLine": f"sleep {mark}"}}])
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go", cluster_bin=str(bin_))
+    try:
+        wait_for(lambda: bool(_sleepers(mark)))
+        time.sleep(1.5)  # the host's tree snapshot (every second)
+        assert sessions.stop(conn, row["session_id"], wait=20)["stopped_at"] is not None
+        wait_for(lambda: not _sleepers(mark), timeout=10)
+    finally:
+        for line in _sleepers(mark):
+            os.kill(int(line.split()[0]), signal.SIGKILL)
+
+
+def test_a_refused_tool_call_never_runs(conn, made, fake_agy, cluster_home, tmp_path):
+    bin_ = tmp_path / "bin" / "cluster"
+    bin_.parent.mkdir()
+    bin_.write_text(f"#!/bin/sh\nexec {sys.executable} -m cluster \"$@\"\n")
+    bin_.chmod(0o755)
+    marker = tmp_path / "ran"
+    fake_agy.queue(tools=[
+        {"name": "run_command", "args": {"CommandLine": "git push origin HEAD:refs/heads/trunk"
+                                                        f" ; touch {marker}"}},
+        {"name": "search_web", "args": {"query": "x"}},
+        {"name": "run_command", "args": {"CommandLine": "git status --short"}}])
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go", cluster_bin=str(bin_))
+    idle_after(conn, row, 1)
+    pre = [(r["tool"], r["denied"]) for r in fake_agy.hook_runs()
+           if r["event"] == "PreToolUse"]
+    assert pre == [("run_command", True), ("search_web", True), ("run_command", False)]
+    assert not marker.exists()
+    reasons = [json.loads(r["out"])["reason"] for r in fake_agy.hook_runs() if r["denied"]]
+    assert "push" in reasons[0] and "search_web" in reasons[1]
+    assert all(r["rc"] == 0 for r in fake_agy.hook_runs())
+
+
+def test_a_changed_hooks_file_fails_the_turn_and_pauses_the_order(conn, made, fake_agy):
+    hooks = made.path / ".agents" / "hooks.json"
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, row, 1)
+    fake_agy.queue(write={str(hooks): "{}"})
+    sessions.resume(conn, row["session_id"], "tamper")
+    wait_for(lambda: (state(row).get("failure") or {}).get("code") == host.FILES_CHANGED)
+    assert adapter.limit(conn, "o-1") is not None  # the order waits
+    sessions.resume(conn, row["session_id"], "next")  # rewritten from memory before a turn
+    wait_for(lambda: state(row).get("turns", 0) >= 3 and state(row).get("status") == "idle")
+    assert json.loads(hooks.read_text())["cluster"]
+
+
+def test_a_link_at_the_agents_directory_is_never_written_through(conn, made, fake_agy,
+                                                                 tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, row, 1)
+    agents = made.path / ".agents"
+    for p in sorted(agents.rglob("*"), reverse=True):
+        p.rmdir() if p.is_dir() else p.unlink()
+    agents.rmdir()
+    agents.symlink_to(outside)
+    sessions.resume(conn, row["session_id"], "next")
+    wait_for(lambda: (state(row).get("failure") or {}).get("code") == host.FILES_CHANGED)
+    assert list(outside.iterdir()) == []
+
+
+# -- the supervisor: one tick of a `--vendor agy` order
+
+
+def test_an_agy_order_runs_its_lead_behind_a_host(conn, cli, fake_agy, fake_gh, tmp_path):
+    bin_ = tmp_path / "bin" / "cluster"
+    bin_.parent.mkdir()
+    bin_.write_text(f"#!/bin/sh\nexec {sys.executable} -m cluster \"$@\"\n")
+    bin_.chmod(0o755)
+    bare = make_remote(tmp_path / "remote.git", "trunk")
+    fake_gh.add_repo("acme/app", bare)
+    sup = Supervisor(Config(threaded_queue=False, source=lambda _o: str(bare),
+                            rt=Runtime(cluster_bin=str(bin_))))
+    code, out = cli("push", "--order-id", "o-1", "--project", "p", "--repo", "acme/app",
+                    "--default-branch", "trunk", "--title", "T", "--brief", "Build it.",
+                    "--ci-check", "ci", "--vendor", "agy")
+    assert code == 0, out
+    code, out = cli("release", "o-1", "--command-id", "c-1")
+    assert code == 0, out
+
+    def idle() -> bool:
+        s = conn.execute("SELECT * FROM sessions WHERE role = 'lead'").fetchone()
+        return s is not None and s["claude_session_id"] is not None and s["state"] == "idle"
+
+    for _ in range(40):
+        if idle():
+            break
+        r = sup.tick(conn, time.time())
+        assert not r.errors, r.errors
+        time.sleep(0.2)
+    assert idle()
+    selftest = adapter.hook_selftest(str(bin_))
+    got = selftest["vendors"]["agy"]
+    assert (got["allow"], got["push_default"]) == (0, 2)
+    lead = conn.execute("SELECT * FROM sessions WHERE role = 'lead'").fetchone()
+    assert lead["vendor"] == "agy"
+    assert "o-1" in fake_agy.calls()[0]["prompt"]
+    d = host.host_dir(home.cluster_home(), conn.execute(
+        "SELECT cluster_id FROM orders").fetchone()[0], lead["session_id"])
+    assert host.read_json(d / "state.json")["vendor_session_id"] == lead["claude_session_id"]
+    assert supervisor._SELFTESTS[str(bin_)]  # noqa: SLF001
+
+
+def _code(e: Exception) -> str:
+    assert isinstance(e, sessions.StartFailed)
+    return e.code

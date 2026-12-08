@@ -1,0 +1,10 @@
+[
+ "agy",
+ "--output-format",
+ "stream-json",
+ "--dangerously-skip-permissions",
+ "--agent",
+ "cluster-worker",
+ "--log-file",
+ "/u/me/.cluster.hosts/clusters/k-0000000a/s-00000002/agy.log"
+]

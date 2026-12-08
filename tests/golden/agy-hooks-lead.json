@@ -1,0 +1,28 @@
+{
+  "cluster": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "o=$(cluster hook --vendor agy PostToolUse); c=$?; if [ \"$c\" -eq 0 ] && [ -n \"$o\" ]; then printf \"%s\\n\" \"$o\"; else printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"cluster hook could not run: tool call refused\"}'; fi; exit 0",
+            "timeout": 30,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "o=$(cluster hook --vendor agy PreToolUse); c=$?; if [ \"$c\" -eq 0 ] && [ -n \"$o\" ]; then printf \"%s\\n\" \"$o\"; else printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"cluster hook could not run: tool call refused\"}'; fi; exit 0",
+            "timeout": 30,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  }
+}
