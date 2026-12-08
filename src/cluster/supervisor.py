@@ -37,6 +37,12 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`), resting ones not.
 - `turns`: at each turn end, `record_usage` and `refresh_from_worktree` (`git diff`); a
   session that ended or was lost is counted once more (`record_usage`), turn end or not.
+- `subagents`: the sessions' subagent transcripts, counted within one byte and time budget per
+  tick for every order together (`subagents.Counter`; `subagent_tick_bytes`,
+  `subagent_tick_s`, `subagent_file_cap`), resumed across ticks until nothing is left.
+- `redrive`: a turn that ended on the usage limit pauses its order (`usage_limit`) until the
+  reset; a lead's, worker's or integrator's turn that ended on another API error is mailed to
+  continue, `review_redrives` times at most (`redrive.session_errors`).
 - `stalled`: what reconcile flagged stalled or blocked gets one nudge, later a
   second event for the client.
 - `graph`: `graph.tick`.
@@ -98,16 +104,22 @@ from . import (
     handover,
     hook,
     host,
+    interrupt,
     layout,
     machines,
     mailbox,
+    orderwait,
     overlap,
     prepush,
+    procs,
     questions,
     queue,
+    redrive,
     reopen,
     roster,
     sessions,
+    subagents,
+    units,
     vendors,
     waitverb,
     worktrees,
@@ -132,8 +144,9 @@ from .lead_verbs import task_overrides
 from .orders import order_row
 
 STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
-          "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "stalled",
-          "graph", "tasks", "queue", "cleanup")
+          "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "subagents",
+          "redrive",
+          "stalled", "graph", "tasks", "queue", "cleanup")
 LOCK_NAME = "supervisor.lock"
 #: Order states whose sessions work
 ACTIVE = ("running", "finishing")
@@ -159,24 +172,6 @@ UNPAUSED = "The cluster was paused and is running again; continue where you were
 NUDGE = ("The supervisor has seen no activity from you for {minutes} minutes. If you are "
          "stuck, ask (`cluster ask`); if you are done, deliver or end your turn.")
 LEAD_ITEMS = "Items are waiting for you: run `cluster wait` and handle what it prints."
-UNIT = """\
-[Unit]
-Description=cluster supervisor ({home})
-After=network-online.target
-
-[Service]
-Type=simple
-Environment="CLUSTER_HOME={home}"
-Environment="PATH={path}"
-ExecStart={exe} supervisor run
-Restart=on-failure
-RestartSec=5
-KillSignal=SIGTERM
-TimeoutStopSec=60
-
-[Install]
-WantedBy=default.target
-"""
 
 
 #: Hook self-tests passed in this process, by `cluster` path
@@ -215,6 +210,18 @@ class Config:
     #: Seconds between two reads of a red final PR's checks while its order is back in
     #: `running` (`queue._red_watch`)
     red_watch_s: float = queue.RED_WATCH_S
+    #: An assigned reviewer idle this long with no verdict is re-driven (woken, or replaced
+    #: when it made no API call), and `review_redrives` re-drives per PR head before the
+    #: review is escalated to the lead and the client (`redrive`); the same bound caps the
+    #: re-drives of a session's turns that ended on an API error
+    reviewer_idle_s: float = redrive.REVIEWER_IDLE_S
+    review_redrives: int = redrive.REDRIVES
+    #: The subagents stage's budget per tick, for every order together: bytes read, seconds
+    #: spent; what is left resumes at the next ticks. A subagent file is read no further than
+    #: `subagent_file_cap` bytes (a gap of its order's cost, never silent)
+    subagent_tick_bytes: int = subagents.TICK_BYTES
+    subagent_tick_s: float = subagents.TICK_S
+    subagent_file_cap: int = subagents.FILE_CAP
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
     #: A lead with no background wait (docs/vendors.md 3.5): the least seconds between two
@@ -232,9 +239,15 @@ class Config:
     #: Seconds between the hook self-test's re-runs while it passes (it re-runs every tick
     #: while it fails); a vendor's failure pauses its live orders (`guard_unavailable`)
     selftest_every_s: float = 300.0
+    #: Consecutive ticks whose guard could not look (`GuardUnknown`) before the order is
+    #: reported: one `guard_unknown` event and a `cluster doctor` problem line
+    guard_unknown_after: int = prepush.UNKNOWN_REPORT_AFTER
     #: Run each order's merge queue in its own thread (tests run it inline)
     threaded_queue: bool = True
     queue_join_s: float = 10.0
+    #: On SIGTERM/SIGINT: seconds the queue threads in flight get to finish their step after
+    #: the tick in flight ends (each step is crash-safe, so one cut later is redone)
+    stop_grace_s: float = 20.0
     source: Callable[[sqlite3.Row], str] = default_source
     rt: Runtime = field(default_factory=Runtime)
 
@@ -244,9 +257,14 @@ class TickResult:
     now: float
     stages: dict[str, Any] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
+    #: Stages not run because the process is stopping (`interrupt.stopping`)
+    skipped: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"now": self.now, "stages": self.stages, "errors": self.errors}
+        out = {"now": self.now, "stages": self.stages, "errors": self.errors}
+        if self.skipped:
+            out["skipped"] = self.skipped  # additive: only on a tick cut short by a stop
+        return out
 
 
 def _key(owner: str, what: str) -> str:
@@ -305,6 +323,10 @@ class Supervisor:
         self.blocked_since: dict[str, float] = {}
         #: session id -> (last turn end, ended): what `stage_turns` last counted
         self.turns: dict[str, tuple[float | None, bool]] = {}
+        #: the subagents stage's memory (each order's counted ids, who was served last)
+        self.subagents = subagents.Counter()
+        #: session id -> the turn end whose transcript `stage_redrive` already read
+        self.error_turns: dict[str, float] = {}
         self.threads: dict[str, threading.Thread] = {}
         self.queue_results: dict[str, Any] = {}
         self.ticks = 0
@@ -328,6 +350,10 @@ class Supervisor:
         self._spent = {}
         self._roster = None
         for name in STAGES:
+            if interrupt.stopping():
+                # stopping: the stage in flight finished, nothing new starts
+                result.skipped.append(name)
+                continue
             try:
                 _checkpoint(name)
                 result.stages[name] = getattr(self, f"stage_{name}")(conn, ts)
@@ -363,7 +389,7 @@ class Supervisor:
         out: dict[str, Any] = {}
         for o in self._rotated(rows):
             oid = o["order_id"]
-            if self._over(oid):
+            if self._over(oid) or interrupt.stopping():
                 out[oid] = "deferred"
                 continue
             try:
@@ -555,6 +581,8 @@ class Supervisor:
                 return {"failed": exc.error}
             raise
         except gitcmd.GitError as exc:
+            if exc.interrupted and interrupt.stopping():
+                return {"interrupted": str(exc)[:300]}  # stopping: no attempt spent
             with db.write(conn):
                 n = int(qs.get(conn, attempts_key) or 0) + 1
                 qs.put(conn, attempts_key, n)
@@ -605,9 +633,15 @@ class Supervisor:
                 return None
             try:
                 g = prepush.ensure_guard(clone, self.rt.home)
+            except prepush.GuardUnknown as exc:
+                # git did not finish (a signal, its time limit): nothing was found, nothing
+                # held; the guard runs again next tick, and the queue runs it before any step
+                return self._guard_unknown(conn, o["order_id"], str(exc), now)
             except prepush.GuardError as exc:
                 self._pause(conn, o["order_id"], "guard_unsafe", now)
                 return {"paused": "guard_unsafe", "detail": str(exc)[:200]}
+            if qs.get(conn, _key(o["order_id"], "guard_unknown")) is not None:
+                qs.store(conn, _key(o["order_id"], "guard_unknown"), None)  # it looked again
             if g.tampered:
                 with db.write(conn):
                     events.append_for_order(conn, "guard_refused", o["order_id"], ts=now,
@@ -615,6 +649,24 @@ class Supervisor:
                                             tampered=g.tampered)
             return self._tamper_check(conn, o["order_id"], now)
         return self._per_order(_orders(conn, WITH_CLONE), guard)
+
+    def _guard_unknown(self, conn: sqlite3.Connection, oid: str, detail: str,
+                       now: float) -> dict[str, Any]:
+        """Count a tick whose guard could not look; at `guard_unknown_after` in a row, one
+        `guard_unknown` event (meta `supervisor/<id>/guard_unknown` keeps the streak, which
+        `cluster doctor` reports). Never a hold, never a pass"""
+        k = _key(oid, "guard_unknown")
+        with db.write(conn):
+            rec = qs.get(conn, k) or {"count": 0, "since": now}
+            rec["count"] = int(rec["count"]) + 1
+            rec["at"], rec["detail"] = now, detail[:200]
+            if rec["count"] >= self.config.guard_unknown_after and not rec.get("reported"):
+                rec["reported"] = True
+                events.append_for_order(conn, "guard_unknown", oid, ts=now,
+                                        count=rec["count"], since=rec["since"],
+                                        detail=rec["detail"])
+            qs.put(conn, k, rec)
+        return {"guard": "unknown", "count": rec["count"], "detail": detail[:200]}
 
     def _tamper_check(self, conn: sqlite3.Connection, oid: str, now: float) -> Any:
         """Two repairs since the order last went `running` (or a hold was lifted) pause it
@@ -916,8 +968,9 @@ class Supervisor:
                     or limited(conn, o["order_id"], now)):
                 continue  # a working asker gets it once its turn ends
             with self._timed(o["order_id"]):
+                # who decided, named plainly: a client answer never reads as the lead's
                 text = (f"Answer to your question {q['question_id']} from "
-                        f"{q['answered_by']}:\n{q['answer']}")
+                        f"{questions.answered_by_phrase(conn, q)}:\n{q['answer']}")
                 try:
                     sessions.resume(conn, s["session_id"], text, cluster_bin=self.rt.cluster_bin,
                                     env=self.rt.env,
@@ -928,7 +981,7 @@ class Supervisor:
                     continue
                 _checkpoint("answers:resumed")
                 with db.write(conn):
-                    questions.deliver_answer(conn, q["question_id"], now)
+                    questions.deliver_answer(conn, q["question_id"], now, via="resume")
                 out[q["question_id"]] = s["session_id"]
         return out
 
@@ -1112,6 +1165,21 @@ class Supervisor:
             out[sid] = done
         return out
 
+    def stage_subagents(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """Count the subagent transcripts of the orders' cluster sessions within one budget
+        per tick (`subagents.Counter`): a session is read again after each count of it, and
+        for as long as bytes are left in its files, whatever its turns do"""
+        return self.subagents.tick(conn, now, tick_bytes=self.config.subagent_tick_bytes,
+                                   tick_s=self.config.subagent_tick_s,
+                                   file_cap=self.config.subagent_file_cap)
+
+    def stage_redrive(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """A session whose turn ended on the usage limit pauses its order until the reset; a
+        lead, worker or integrator whose turn ended on another API error is mailed to continue,
+        bounded (`redrive.session_errors`). A reviewer's other errors: the queue's review step"""
+        return redrive.session_errors(conn, now, bound=self.config.review_redrives,
+                                      checked=self.error_turns)
+
     def stage_stalled(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Reconcile flags a stalled or blocked session (`stalled_at`, one `stalled` event);
         the supervisor sends it one nudge, and `stall_surface_s` later, still flagged, a
@@ -1130,21 +1198,23 @@ class Supervisor:
                 if mark.get("at") != s["stalled_at"]:
                     mark = {"at": s["stalled_at"]}
                 if not mark.get("nudged"):
-                    minutes = max(1, int((now - float(s["last_hook_at"] or s["created_at"]))
+                    minutes = max(1, int(orderwait.unpaused(
+                        conn, s["order_id"], float(s["last_hook_at"] or s["created_at"]), now)
                                          // 60))
                     qs.tell(conn, s["order_id"], NUDGE.format(minutes=minutes), now, to=sid)
                     mark["nudged"] = now
                     out[sid] = "nudged"
-                elif (not mark.get("surfaced")
-                      and now - float(s["stalled_at"]) >= self.config.stall_surface_s):
+                elif (not mark.get("surfaced") and orderwait.unpaused(
+                        conn, s["order_id"], float(s["stalled_at"]), now)
+                      >= self.config.stall_surface_s):
                     first = next((json.loads(r["payload"]) for r in conn.execute(
                         "SELECT payload FROM events WHERE type = 'stalled' AND order_id = ?"
                         " ORDER BY id DESC", (s["order_id"],))
                         if json.loads(r["payload"]).get("session_id") == sid), {})
+                    quiet = orderwait.unpaused(conn, s["order_id"], float(s["stalled_at"]), now)
                     events.append_for_order(
                         conn, "stalled", s["order_id"], ts=now, session_id=sid,
-                        minutes=int((now - float(s["stalled_at"])) // 60) + int(
-                            first.get("minutes") or 0),
+                        minutes=int(quiet // 60) + int(first.get("minutes") or 0),
                         reason=first.get("reason") or "stalled", role=s["role"],
                         task_id=s["task_id"], surfaced=True)
                     mark["surfaced"] = now
@@ -1210,6 +1280,9 @@ class Supervisor:
             oid = o["order_id"]
             if capply.hold(conn, oid) is not None:
                 continue  # paused in place: the queue waits for `resume`
+            if interrupt.stopping():
+                out[oid] = "deferred"
+                continue
             if self.config.threaded_queue:
                 t = self.threads.get(oid)
                 if t is not None and t.is_alive():
@@ -1230,7 +1303,9 @@ class Supervisor:
                     r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt, now),
                                    home=self.rt.home, now=now, owner="supervisor",
                                    live_clock=getattr(self, "_live_clock", False),
-                                   red_watch_s=self.config.red_watch_s)
+                                   red_watch_s=self.config.red_watch_s,
+                                   reviewer_idle_s=self.config.reviewer_idle_s,
+                                   review_redrives=self.config.review_redrives)
                 out[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                             "waiting": r.waiting}
         return out
@@ -1239,7 +1314,9 @@ class Supervisor:
         conn = db.connect()
         try:
             r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt), home=self.rt.home,
-                           owner="supervisor", red_watch_s=self.config.red_watch_s)
+                           owner="supervisor", red_watch_s=self.config.red_watch_s,
+                           reviewer_idle_s=self.config.reviewer_idle_s,
+                           review_redrives=self.config.review_redrives)
             self.queue_results[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                                        "waiting": r.waiting}
         except Exception as exc:
@@ -1277,7 +1354,8 @@ class Supervisor:
                                     stop_sessions=sessions.stop_sessions_for(
                                         conn, env=self.rt.env, home=self.rt.home),
                                     config=self.rt.claude_config, home=self.rt.home)
-                for k in ("purge", "limit", "handover", "setup", "lead_start"):
+                for k in ("purge", "limit", "handover", "setup", "lead_start",
+                          "guard_unknown"):
                     if k == "purge" or qs.get(conn, _key(oid, k)) is not None:
                         qs.store(conn, _key(oid, k), None)
                 out[oid] = r.get("removed")
@@ -1316,7 +1394,15 @@ def acquire_lock(home: Path | None = None) -> IO[str]:
 
 
 class Loop:
-    """`cluster supervisor run`: tick every `interval` until SIGTERM/SIGINT or `max_ticks`"""
+    """`cluster supervisor run`: tick every `interval` until SIGTERM/SIGINT or `max_ticks`.
+
+    A stop (SIGTERM, SIGINT) is graceful: the stage in flight finishes its step in flight
+    (its `git`, `gh` and `claude` children run to their end), the rest of the tick and every
+    later order are skipped (`interrupt.stopping`), the queue threads in flight get
+    `stop_grace_s` to finish their step and the process exits 0. A child that was killed
+    anyway (a stop under the default `KillMode=control-group`) is not reported as a failure
+    (`queue_error`) while stopping. The unit `cluster supervisor unit` prints sets
+    `KillMode=mixed`, so systemd signals this process only"""
 
     def __init__(self, config: Config | None = None) -> None:
         self.sup = Supervisor(config)
@@ -1325,35 +1411,38 @@ class Loop:
 
     def request_stop(self, *_args: Any) -> None:
         self.stop.set()
+        interrupt.request_stop()
 
     def run(self, *, once: bool = False, max_ticks: int | None = None) -> TickResult | None:
-        """Hold the lock, tick until stopped; the last tick's result. A tick is never cut
-        short: a stop request ends the loop after it, then the queue threads get
-        `queue_join_s` to finish"""
+        """Hold the lock, tick until stopped; the last tick's result. A stop request ends the
+        tick in flight after its stage in flight, then the queue threads get `queue_join_s`
+        (`stop_grace_s` on a stop) to finish"""
+        interrupt.reset()
         lock = acquire_lock(self.sup.rt.home)
-        try:
-            self.sup.ensure_selftest()
-        except BaseException:
-            lock.close()
-            raise
         installed: list[tuple[int, Any]] = []
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGINT):
                 installed.append((sig, signal.signal(sig, self.request_stop)))
-        conn = db.connect()
+        conn = None
         last = None
         try:
-            while not self.stop.is_set():
-                t0 = time.monotonic()
-                last = self.sup.tick(conn)
-                self.ticks += 1
-                if once or (max_ticks is not None and self.ticks >= max_ticks):
-                    break
-                self.stop.wait(max(0.0, self.sup.config.interval - (time.monotonic() - t0)))
-            self.sup.join(self.sup.config.queue_join_s)
+            self.sup.ensure_selftest()
+            conn = db.connect()
+            with procs.running("supervisor", self.sup.rt.home):
+                while not self.stop.is_set():
+                    t0 = time.monotonic()
+                    last = self.sup.tick(conn)
+                    self.ticks += 1
+                    if once or (max_ticks is not None and self.ticks >= max_ticks):
+                        break
+                    self.stop.wait(max(0.0,
+                                       self.sup.config.interval - (time.monotonic() - t0)))
+                self.sup.join(self.sup.config.stop_grace_s if self.stop.is_set()
+                              else self.sup.config.queue_join_s)
             return last
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
             for sig, prev in installed:
                 signal.signal(sig, prev)
             lock.close()
@@ -1368,12 +1457,11 @@ def tick(conn: sqlite3.Connection, now: float | None = None, *,
 
 def unit_text(home: Path | None = None, exe: str | None = None,
               path: str | None = None) -> str:
-    """The systemd user unit: the absolute `cluster` (as the supervisor resolves it) and the
-    `PATH` captured now (where `claude`, `git` and `gh` are found); nothing else of the
-    environment, so nothing secret"""
-    search = os.environ.get("PATH", "") if path is None else path
-    return UNIT.format(home=layout.home_dir(home), path=search,
-                       exe=exe or resolve_cluster_bin(None))
+    """The systemd user unit (`units.unit_text`): the absolute `cluster` (as the supervisor
+    resolves it) and the `PATH` captured now (where `claude`, `git` and `gh` are found);
+    nothing else of the environment, so nothing secret. `KillMode=mixed`: a stop signals
+    this process only, which finishes its step in flight and exits 0"""
+    return units.unit_text(units.SUPERVISOR, home, exe, path)
 
 
 class _Parser(argparse.ArgumentParser):

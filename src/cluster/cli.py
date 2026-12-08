@@ -47,9 +47,10 @@ GROUPS: dict[str, dict[str, str]] = {
         "supervisor": "run | tick | unit | stop-all",
         "harness": "add <dir>: install a harness bundle",
         "hook": "the sessions' hook entry point",
-        "client": "the thin client: run | push",
+        "client": "the thin client: run | push | unit",
         "ui": "the local status page",
         "host": "internal: the session host of a CLI with no daemon (run <dir>)",
+        "upgrade": "install another commit at a quiet moment; restart the services",
     },
 }
 
@@ -98,6 +99,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "ui": ("cluster.ui:main", 14),
     "doctor": ("cluster.doctor:main", 9),
     "host": ("cluster.host:main", 9),
+    "upgrade": ("cluster.upgrade:main", 9),
 }
 
 Handler = Callable[[str, list[str]], int]

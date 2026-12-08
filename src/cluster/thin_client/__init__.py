@@ -7,6 +7,11 @@
                                          `--project <p>`: refused unless it is p's question)
     cluster client inbox                 what needs you: questions, ready PRs (FIFO), failures,
                                          held orders and why (`--project`, `--order` narrow)
+    cluster client unit                  print a systemd user unit for the loop
+
+`client run` stops gracefully on SIGTERM/SIGINT: the step in flight (and its `cluster` or
+`gh` child) finishes, no later step starts, and it exits 0. Its unit (`client unit`) sets
+`KillMode=mixed` so systemd signals the loop only, not its children (`units`).
 
 It talks to the cluster only through public verbs (`cluster <verb> --json`) and to GitHub only
 through `gh pr view`; it never merges. Configuration: `$CLUSTER_HOME/client.toml`
@@ -23,11 +28,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .. import boundary, home
+from .. import boundary, home, procs, units
 from ..client_verbs import ArgsError, Parser, read_text_arg
 from . import config as config_mod
 from . import judge as judge_mod
-from . import orderfile
+from . import leadcost, orderfile
 from . import state as state_mod
 from .client import (
     Backoff,
@@ -259,7 +264,8 @@ def run_loop(cfg: config_mod.Config, once: bool, transport: Transport | None = N
 
         previous = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
-            halted = client.run(lambda: stop["now"])
+            with procs.running("client", base):
+                halted = client.run(lambda: stop["now"])
         finally:
             for s, h in previous.items():
                 signal.signal(s, h)
@@ -286,6 +292,7 @@ def _parser() -> Parser:
                        " orders and why, the loop's last tick")
     i.add_argument("--project", help="only this project's rows")
     i.add_argument("--order", help="only this order's rows")
+    sub.add_parser("unit", help="print a systemd user unit for the loop (`client run`)")
     for s in sub.choices.values():
         s.add_argument("--json", action="store_true", help="one JSON object on one line")
     return p
@@ -293,6 +300,9 @@ def _parser() -> Parser:
 
 def main(verb: str, argv: list[str]) -> int:
     as_json = "--json" in argv
+    if argv == ["unit"]:
+        print(units.unit_text(units.CLIENT), end="")
+        return 0
     try:
         ns = _parser().parse_args(argv)
     except ArgsError as exc:
@@ -304,6 +314,10 @@ def main(verb: str, argv: list[str]) -> int:
 
 
 def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict[str, Any]:
+    if ns.sub == "unit":
+        from .. import CONTRACT
+
+        return {"ok": True, "contract": CONTRACT, "unit": units.unit_text(units.CLIENT)}
     try:
         cfg = config_mod.load()
     except config_mod.ConfigError as exc:
@@ -317,14 +331,21 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
             return {"ok": False, "error": "bad_args", "detail": str(exc)}
         if ns.check:
             return {"ok": True, "order_id": order.order_id, "kind": order.kind, "checked": True}
+        leadcost.note("client push", [order.order_id], order.project)
         return push(Path(ns.file), t, state)
     if ns.sub == "answer":
         text = read_text_arg(ns.text, ns.text_file)
         if text is None:
             return {"ok": False, "error": "bad_args",
                     "detail": "answer needs <text> or --text-file"}
+        try:  # a read-only look (no write back); a sighting never fails the verb
+            q = state.peek()["questions"].get(ns.question_id) or {}
+        except Exception:  # noqa: BLE001
+            q = {}
+        leadcost.note("client answer", [q.get("order_id")], ns.project or q.get("project"))
         return answer(ns.question_id, text, t, state, cfg, project=ns.project)
     if ns.sub == "inbox":
+        leadcost.note("client inbox", [ns.order], ns.project)
         return inbox(state, cfg, project=ns.project, order_id=ns.order)
     return run_loop(cfg, ns.once, transport)
 

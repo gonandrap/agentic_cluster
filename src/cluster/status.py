@@ -7,7 +7,8 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, graph, machines, telemetry, whyheld
+from . import CONTRACT, db, graph, leadview, machines, prices, stalls, telemetry, whyheld
+from . import questions as qmod
 from .errors import VerbError
 
 #: `vendors.DEFAULT`, not imported: the status path loads no adapter
@@ -36,11 +37,14 @@ def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str,
 
 
 def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
-             held_why: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+             held_why: dict[str, dict[str, Any]] | None = None,
+             stall_s: float | None = None, now: float | None = None,
+             lead: tuple[dict[str, Any], prices.Table] | None = None) -> dict[str, Any]:
     oid = o["order_id"]
     sessions = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                             (oid,)).fetchall()
-    tel = telemetry.order_telemetry(conn, o)
+    client, table = lead or (leadview.client_state(), prices.load())
+    tel = telemetry.order_telemetry(conn, o, table)
     by_task: dict[str | None, list[dict[str, Any]]] = {}
     for s in sessions:
         by_task.setdefault(s["task_id"], []).append(
@@ -55,6 +59,11 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
                  for q in conn.execute(
                      "SELECT * FROM questions WHERE order_id = ? AND state IN (?, ?)"
                      " ORDER BY created_at, rowid", (oid, *OPEN_QUESTIONS))]
+    # additive: who sent each open question up, and the order's answered questions
+    sent_up = qmod.escalations(conn, oid)
+    for item in questions:
+        item["escalated_by"] = sent_up.get(item["question_id"], [])
+    answered = qmod.answers(conn, oid, sent_up=sent_up)
     prs = [{"number": p["number"], "task_id": p["task_id"], "base": p["base"],
             "head_sha": p["head_sha"], "ci_state": p["ci_state"],
             "review_state": p["review_state"], "state": p["state"],
@@ -64,7 +73,12 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
            "state": o["state"], "reason": o["reason"], "main_pr": o["main_pr"],
            "vendor": _vendor(o),
            "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
-           "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"]}
+           "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"], "answers": answered}
+    # additive: the client-side project lead's usage for this order (null: not measured) and
+    # the order total including it (`usage_total` keeps its meaning)
+    block = leadview.order_block(client, oid, table)
+    out["client_lead"] = block
+    leadview.extend_totals(out["totals"], block)
     # additive: only on a paused order (held in place or `paused`) and on a held one
     paused = whyheld.pause(conn, o)
     if paused is not None:
@@ -75,6 +89,12 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
     waiting = graph.order_wait(conn, o)
     if waiting is not None:
         out["waiting"] = waiting
+    # additive: only on a live order with no progress for `stall_minutes` (unpaused time)
+    if stall_s is not None:
+        stall = stalls.order_stall(conn, o, db.now() if now is None else now, stall_s)
+        if stall is not None:
+            out["stalled"] = {k: stall[k] for k in ("since", "minutes", "waiting_on",
+                                                    "detail")}
     return out
 
 
@@ -91,7 +111,8 @@ def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
 
 
 def _project(conn: sqlite3.Connection, project: str, order_id: str | None,
-             loop: dict[str, Any]) -> dict[str, Any]:
+             loop: dict[str, Any],
+             lead: tuple[dict[str, Any], prices.Table] | None = None) -> dict[str, Any]:
     marks = ", ".join("?" for _ in LIVE)
     live = conn.execute(f"SELECT COUNT(*) FROM orders WHERE project = ? AND state IN ({marks})",
                         (project, *LIVE)).fetchone()[0]
@@ -107,8 +128,14 @@ def _project(conn: sqlite3.Connection, project: str, order_id: str | None,
             f" ({', '.join('?' for _ in terminal)}) ORDER BY created_at, rowid",
             (project, *terminal)).fetchall()
     why = whyheld.project_held(conn, project, loop) if held else {}
+    lead = lead or (leadview.client_state(), prices.load())
     return {"live_count": live, "held": held,
-            "clusters": [_cluster(conn, o, why) for o in rows], "edges": _edges(conn, project)}
+            "clusters": [_cluster(conn, o, why, stalls.threshold_s(loop), lead=lead)
+                         for o in rows],
+            "edges": _edges(conn, project),
+            # additive: the client-side lead's usage for the project (attributed to orders,
+            # unattributed, total); null when the client has not measured it
+            "client_lead": leadview.project_block(lead[0], project, lead[1])}
 
 
 def status(conn: sqlite3.Connection, project: str | None = None,
@@ -136,6 +163,7 @@ def _status(conn: sqlite3.Connection, project: str | None,
             "SELECT DISTINCT project FROM orders ORDER BY project")]
     as_of = conn.execute("SELECT value FROM meta WHERE key = 'as_of'").fetchone()
     loop = whyheld.client_loop()
+    lead = (leadview.client_state(), prices.load())
     return {"ok": True, "contract": CONTRACT,
             "as_of": None if as_of is None else float(as_of[0]),
-            "projects": {p: _project(conn, p, order_id, loop) for p in projects}}
+            "projects": {p: _project(conn, p, order_id, loop, lead) for p in projects}}

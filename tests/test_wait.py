@@ -75,7 +75,7 @@ def test_wakes_on_an_answer_and_unparks_the_asker(ready):
             questions.apply_answer(c, qid, "squash", "client", 2.0)
 
     out = run_wait(w.LEAD, answered)
-    assert "answer to q-" in out["digest"] and "from client: squash" in out["digest"]
+    assert "answer to q-" in out["digest"] and "from the client: squash" in out["digest"]
     assert w.state(ready, "sessions", "session_id", w.LEAD) == "working"
     assert questions.undelivered_answers(ready) == []
 

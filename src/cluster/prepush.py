@@ -32,6 +32,7 @@ pin replaces that value (design 6).
 import os
 import shlex
 import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -217,9 +218,33 @@ class Guard:
     tampered: list[str]
 
 
+class GuardUnknown(gitcmd.GitError):
+    """A git the guard ran did not finish (killed by a signal, or past `GUARD_TIMEOUT_S`): the
+    guard knows nothing, so it neither passes nor finds anything. Not `guard_unsafe` and never
+    a hold: the caller's step fails as any git failure does and is retried on the next tick"""
+
+
+#: Seconds one of the guard's `git config` reads may take
+GUARD_TIMEOUT_S = 60.0
+#: Consecutive `GuardUnknown` ticks of one order before it is reported (one `guard_unknown`
+#: event, a `cluster doctor` problem line); the order is still neither held nor let through
+#: by the guards stage
+UNKNOWN_REPORT_AFTER = 5
+
+
+def _git(clone: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """One guard read; `GuardUnknown` when git did not finish"""
+    try:
+        return gitcmd.run(*args, cwd=clone, check=False, timeout=GUARD_TIMEOUT_S)
+    except gitcmd.GitError as exc:
+        if exc.interrupted:
+            raise GuardUnknown(exc.git_args, exc.code, exc.stderr) from exc
+        raise
+
+
 def _local(clone: Path, *args: str) -> list[str]:
-    p = gitcmd.run("config", "--local", *args, cwd=clone, check=False)
-    if p.returncode not in (0, 1):  # 1: no such key
+    p = _git(clone, "config", "--local", *args)
+    if p.returncode not in (0, 1):  # 1: no such key; a killed git raised above
         raise GuardError(clone, [f"git config failed: {p.stderr.strip()[:200]}"])
     return p.stdout.splitlines()
 
@@ -237,16 +262,19 @@ def ensure_guard(clone: Path, home: Path | None = None) -> Guard:
     The supervisor calls it before every spawn, every resume and every reconcile tick (steps 8
     and 9); `add_task_worktree` and `refresh_lead_checkout` call it too. A project script (a
     package manager's prepare step running `git config core.hooksPath ...`) changes the pin for
-    the whole clone, so a non-empty `tampered` is worth an event."""
+    the whole clone, so a non-empty `tampered` is worth an event.
+
+    A git it runs that is killed by a signal or past `GUARD_TIMEOUT_S` raises `GuardUnknown`
+    (a `GitError`), never `GuardError`: a guard that could not look found nothing."""
     pinned = str(layout.hooks_dir("session", home))
     problems = [f"{line.split()[0]} is set" for line in _local(
         clone, "--get-regexp", r"^(include\.|includeif\.|extensions\.worktreeconfig)")]
     common = Path(gitcmd.out("rev-parse", "--git-common-dir", cwd=clone))
     common = common if common.is_absolute() else clone / common
     for wt_config in [common / "config.worktree", *common.glob("worktrees/*/config.worktree")]:
-        if wt_config.exists() and gitcmd.run(
-                "config", "--file", str(wt_config), "--get-all", "core.hooksPath", cwd=clone,
-                check=False).stdout.strip():
+        if wt_config.exists() and _git(
+                clone, "config", "--file", str(wt_config), "--get-all",
+                "core.hooksPath").stdout.strip():
             problems.append(f"{wt_config} sets core.hooksPath")
     if problems:
         raise GuardError(clone, problems)
@@ -254,8 +282,7 @@ def ensure_guard(clone: Path, home: Path | None = None) -> Guard:
     if _local(clone, "--get-all", "core.hooksPath") != [pinned]:
         gitcmd.run("config", "--local", "--replace-all", "core.hooksPath", pinned, cwd=clone)
         tampered.append("core.hooksPath")
-    effective = gitcmd.run("config", "--get", "core.hooksPath", cwd=clone,
-                           check=False).stdout.strip()
+    effective = _git(clone, "config", "--get", "core.hooksPath").stdout.strip()
     if effective != pinned:
         raise GuardError(clone, [f"core.hooksPath resolves to {effective!r}, not the pin"])
     hooks = ensure_hooks(home)

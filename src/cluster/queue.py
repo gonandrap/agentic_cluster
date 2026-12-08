@@ -73,12 +73,14 @@ from . import (
     ghcmd,
     gitcmd,
     graph,
+    interrupt,
     layout,
     machines,
     mainsync,
     orderwait,
     prepush,
     questions,
+    redrive,
     reopen,
 )
 from . import queuestate as qs
@@ -239,11 +241,15 @@ def _ci_skip_marker(ctx: Ctx, sha: str) -> str | None:
 
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
          home: Any = None, now: float | None = None, owner: str | None = None,
-         live_clock: bool | None = None, red_watch_s: float = RED_WATCH_S) -> TickResult:
+         live_clock: bool | None = None, red_watch_s: float = RED_WATCH_S,
+         reviewer_idle_s: float = redrive.REVIEWER_IDLE_S,
+         review_redrives: int = redrive.REDRIVES) -> TickResult:
     """One step of the order's queue, sync and PR to the default branch. `live_clock`: `now`
     is the wall clock's (default: when no `now` is given), so a merge is stamped when it
     lands; False keeps a caller's fixed time. `red_watch_s`: the least time between two reads
-    of a red final PR's checks while the order is back in `running` (`_red_watch`)"""
+    of a red final PR's checks while the order is back in `running` (`_red_watch`).
+    `reviewer_idle_s`, `review_redrives`: when an assigned reviewer that will not act is
+    re-driven, and how often per PR head (`redrive`)"""
     live = now is None if live_clock is None else live_clock
     ts = db.now() if now is None else now
     owner = owner or uuid.uuid4().hex
@@ -268,7 +274,8 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
                   clone=clone, sessions=sessions, home=home, now=ts, owner=owner,
                   result=result, live_clock=live,
                   resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval),
-                  red_watch_s=red_watch_s)
+                  red_watch_s=red_watch_s, reviewer_idle_s=reviewer_idle_s,
+                  review_redrives=review_redrives)
         try:
             _run(ctx)
             qs.clear_error(ctx)
@@ -276,7 +283,12 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
             result.busy = True
         except (ghcmd.GhError, gitcmd.GitError) as exc:
             result.error = str(exc)
-            qs.record_error(ctx, "gh" if isinstance(exc, ghcmd.GhError) else "git", str(exc))
+            if exc.interrupted and interrupt.stopping():
+                # killed while the supervisor stops: not a failure, the next run retries it
+                result.error = f"interrupted: {exc}"
+            else:
+                qs.record_error(ctx, "gh" if isinstance(exc, ghcmd.GhError) else "git",
+                                str(exc))
         except VerbError as exc:  # a backstop: a refusal is recorded and told, never raised
             if isinstance(exc, (db.Busy, StateChanged)):
                 raise  # a race: the caller's retry handles it, as before
@@ -289,16 +301,25 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
 
 
 def _run(ctx: Ctx) -> None:
+    """The order's queue steps in order; while the process stops (`interrupt.stopping`) the
+    step in flight finishes and no later one starts (each is crash-safe: the next run picks
+    up where this one stopped)"""
     state = ctx.order()["state"]
     prepush.ensure_guard(ctx.clone, ctx.home)
     qs.fetch(ctx)
     _tidy(ctx)
     _close_cancelled(ctx)
     _ci_answers(ctx)
+    if interrupt.stopping():
+        return
     if state == "running":
         mainsync.sync_main(ctx, force=False)
+    if interrupt.stopping():
+        return
     if state in QUEUE_STATES:
         _queue_step(ctx)
+    if interrupt.stopping():
+        return
     state = ctx.order()["state"]
     if state == "running":
         _red_watch(ctx)
@@ -362,6 +383,7 @@ def _reset_review(ctx: Ctx, number: int) -> None:
                          " AND review_state IS NOT NULL AND review_state != 'none'",
                          (ctx.now, ctx.order_id, number))
         qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
+        redrive.forget(ctx.conn, ctx.order_id, number)
 
 
 def _drop_current(ctx: Ctx, cur: dict[str, Any]) -> None:
@@ -507,7 +529,9 @@ def _queue_synced(ctx: Ctx, reviewed: str, head: str) -> bool:
             if qs.clean_merge_tree(ctx, ps[0], ps[1]) != qs.tree(ctx, sha):
                 return False
             sha = ps[0]
-    except gitcmd.GitError:
+    except gitcmd.GitError as exc:
+        if exc.interrupted:
+            raise  # git did not answer: nothing is decided about the review
         return False
     return False
 
@@ -570,9 +594,54 @@ def _take(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any]) -> None:
         return
     # 3. the review verdict
     if not _review(ctx, task, number, head):
+        if (_pr_row(ctx, number) or {"review_state": None})["review_state"] == "assigned":
+            _poll_others(ctx, number)  # held up in review: the queued PRs' CI stays current
         return
     # 4. merge
     _merge(ctx, task, cur, number, head)
+
+
+#: Seconds between two reads of a queued PR's checks while the taken PR waits on its review,
+#: and the most PRs read in one tick
+OTHER_CI_POLL_S, OTHER_CI_MAX = 60.0, 5
+
+
+def _poll_others(ctx: Ctx, taken: int) -> None:
+    """While the taken PR waits on its review, the other queued PRs of the order have their
+    required checks read (at most `OTHER_CI_MAX` a tick, each once per `OTHER_CI_POLL_S`) and
+    only their display `ci_state` set, for the head recorded: never `verified_sha` or
+    `ci_deadline`, which only the take writes, so the merge order and every merge rule are
+    unchanged (no decision reads `ci_state`). A failed read is skipped"""
+    required = json.loads(ctx.order()["ci_checks"] or "[]")
+    if not required:
+        return
+    rows = ctx.conn.execute(
+        "SELECT p.number, p.ci_state, p.head_sha FROM prs p JOIN tasks t ON t.task_id ="
+        " p.task_id WHERE p.order_id = ? AND p.state = 'open' AND p.number != ? AND"
+        " t.state = 'in_queue' AND t.pr = p.number ORDER BY p.number",
+        (ctx.order_id, taken)).fetchall()
+    polled = 0
+    for r in rows:
+        if polled >= OTHER_CI_MAX:
+            return
+        k = qs.key(ctx.order_id, f"ci_poll/{r['number']}")
+        if ctx.now - float(qs.get(ctx.conn, k) or 0.0) < OTHER_CI_POLL_S:
+            continue
+        polled += 1
+        try:
+            view = ghcmd.view(ctx.repo, int(r["number"]))
+        except ghcmd.GhError:
+            continue
+        state, _failing, _waiting = ghcmd.required_checks(view.get("statusCheckRollup"),
+                                                           required)
+        with db.write(ctx.conn):
+            qs.put(ctx.conn, k, ctx.now)
+            if state != r["ci_state"] and view.get("headRefOid") == r["head_sha"]:
+                # the checks of the head recorded; a moved head waits for its take
+                ctx.conn.execute(
+                    "UPDATE prs SET ci_state = ?, updated_at = ? WHERE order_id = ? AND"
+                    " number = ? AND state = 'open' AND head_sha = ?",
+                    (state, ctx.now, ctx.order_id, r["number"], r["head_sha"]))
 
 
 def _sync(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, base_sha: str) -> bool:
@@ -589,6 +658,8 @@ def _sync(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, base_sh
     try:
         ghcmd.run(["pr", "update-branch", str(number)], repo=ctx.repo)
     except ghcmd.GhError as exc:
+        if exc.interrupted:
+            raise  # no answer from gh: the intent stays, the next tick looks again
         files = _conflicts(ctx, base_sha, head_ref)
         if files:
             listed = "\n".join(f"- {f}" for f in files)
@@ -849,30 +920,80 @@ def _review(ctx: Ctx, task: sqlite3.Row, number: int, head: str) -> bool:
     row = _pr_row(ctx, number)
     assert row is not None
     state = row["review_state"] or "none"
-    if state == "assigned" and not qs.session_live(ctx.conn, row["reviewer_session_id"]):
-        state = "none"  # the reviewer ended without a verdict, or its spawn never happened
-    if state == "none":
+    if state == "assigned" and row["reviewer_session_id"] is not None:
+        # a reviewer that will not act is re-driven by code, bounded per head (`redrive`)
+        d = redrive.check(ctx.conn, ctx.order(), row, head, ctx.now,
+                          idle_after=ctx.reviewer_idle_s, bound=ctx.review_redrives)
+        if d.action in ("act", "wait", "escalated"):
+            ctx.wait(task["task_id"], d.why if d.action != "escalated" else
+                     f"review stuck after {d.redrives} re-drives: the lead and client told")
+            return False
+        if d.action == "escalate":
+            if redrive.escalate(ctx.conn, ctx.order_id, row, head, d, ctx.now):
+                ctx.did(f"PR #{number}: review stuck after {d.redrives} re-drives (escalated)")
+            ctx.wait(task["task_id"], f"review stuck after {d.redrives} re-drives")
+            return False
+        if d.action == "wake":
+            with db.write(ctx.conn):
+                if not _still_assigned(ctx, number, d.session_id):
+                    return False  # a verdict landed meanwhile: the next take reads it
+                n = redrive.bump(ctx.conn, ctx.order_id, row, head, d, "woken", ctx.now)
+                qs.tell(ctx.conn, ctx.order_id, redrive.wake_text(number, head, d), ctx.now,
+                        to=d.session_id)
+            ctx.did(f"PR #{number}: reviewer {d.session_id} woken ({d.why}, re-drive {n})")
+            ctx.wait(task["task_id"], "waiting for the review verdict")
+            return False
+        # fresh: the reviewer is detached (only if no verdict landed), then a new one spawned
         with db.write(ctx.conn):
-            ctx.conn.execute("UPDATE prs SET review_state = 'assigned', reviewer_session_id ="
-                             " NULL, review_notes = NULL, updated_at = ? WHERE order_id = ? AND"
-                             " number = ?", (ctx.now, ctx.order_id, number))
-            qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), {"sha": head})
-        sid = ctx.sessions.spawn_reviewer(ctx.conn, ctx.order_id, number, head,
-                                          _review_brief(ctx, number, head))
-        if sid:
-            _set_pr(ctx, number, reviewer_session_id=sid)
-            ctx.did(f"PR #{number}: reviewer {sid}")
-        ctx.wait(task["task_id"], "waiting for the review verdict")
-        return False
-    if state == "assigned":
-        ctx.wait(task["task_id"], "waiting for the review verdict")
-        return False
+            if not _still_assigned(ctx, number, d.session_id):
+                return False
+            n = redrive.bump(ctx.conn, ctx.order_id, row, head, d, "respawned", ctx.now)
+            ctx.conn.execute("UPDATE prs SET reviewer_session_id = NULL, updated_at = ? WHERE"
+                             " order_id = ? AND number = ? AND review_state = 'assigned' AND"
+                             " reviewer_session_id = ?",
+                             (ctx.now, ctx.order_id, number, d.session_id))
+        ctx.did(f"PR #{number}: reviewer {d.session_id} replaced ({d.why}, re-drive {n})")
+        return _assign(ctx, task, number, head, from_state="assigned")
+    if state == "assigned" or state == "none":
+        return _assign(ctx, task, number, head, from_state=state,
+                       prior=row["reviewer_session_id"])
     if state == "fail":
         _repair(ctx, task, number, "review_fail",
                 f"PR #{number} failed review:\n{row['review_notes'] or '(no notes)'}\nFix it on "
                 f"your branch, push, then `cluster delivered --pr {number}`.")
         return False
     return state == "pass"
+
+
+def _still_assigned(ctx: Ctx, number: int, sid: str | None) -> bool:
+    """Inside a write: the PR still waits on that reviewer (no verdict landed since the read)"""
+    cur = ctx.conn.execute("SELECT review_state, reviewer_session_id FROM prs WHERE"
+                           " order_id = ? AND number = ?", (ctx.order_id, number)).fetchone()
+    return (cur is not None and cur["review_state"] == "assigned"
+            and cur["reviewer_session_id"] == sid)
+
+
+def _assign(ctx: Ctx, task: sqlite3.Row, number: int, head: str, *, from_state: str,
+            prior: str | None = None) -> bool:
+    """A reviewer spawned for `number` at `head`. The PR moves to `assigned` only from the
+    state read (`from_state`, and for `assigned` the reviewer read, `prior`): a verdict that
+    landed between the read and this write is never clobbered"""
+    with db.write(ctx.conn):
+        cur = ctx.conn.execute(
+            "UPDATE prs SET review_state = 'assigned', reviewer_session_id = NULL,"
+            " review_notes = NULL, updated_at = ? WHERE order_id = ? AND number = ? AND"
+            " COALESCE(review_state, 'none') = ? AND reviewer_session_id IS ?",
+            (ctx.now, ctx.order_id, number, from_state, prior))
+        if cur.rowcount == 0:
+            return False  # a verdict (or another take) moved it: the next take reads it
+        qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), {"sha": head})
+    sid = ctx.sessions.spawn_reviewer(ctx.conn, ctx.order_id, number, head,
+                                      _review_brief(ctx, number, head))
+    if sid:
+        _set_pr(ctx, number, reviewer_session_id=sid)
+        ctx.did(f"PR #{number}: reviewer {sid}")
+    ctx.wait(task["task_id"], "waiting for the review verdict")
+    return False
 
 
 def _resolve_method(ctx: Ctx, task: sqlite3.Row) -> str:
@@ -917,6 +1038,8 @@ def _merge(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int, verifi
             ghcmd.merge_pr(ctx.repo, number, method=method, match_head=verified,
                            base=ctx.branch, default_branch=ctx.default_branch)
         except ghcmd.GhError as exc:
+            if exc.interrupted:
+                raise  # the merge may have landed: the intent stays, as after a crash
             cur["intent"] = None
             _save_current(ctx, cur)
             if HEAD_MOVED.lower() in exc.stderr.lower():
@@ -997,6 +1120,7 @@ def _land(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], head: str, method: s
                 f"{qs.short(merge_sha)} ({method}).", at)
         qs.put(ctx.conn, qs.key(ctx.order_id, "current"), None)
         qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
+        redrive.forget(ctx.conn, ctx.order_id, number)
         qs.put(ctx.conn, qs.key(ctx.order_id, f"ci_timeout/{number}"), None)
     ctx.did(f"integrated {tid} PR #{number} ({method})")
     qs.checkpoint("queue.recorded")
@@ -1032,6 +1156,7 @@ def _repair(ctx: Ctx, task: sqlite3.Row, number: int | None, cause: str, brief: 
                 " updated_at = ? WHERE order_id = ? AND number = ? AND state = 'open'",
                 (ctx.now, ctx.order_id, number))
             qs.put(ctx.conn, qs.key(ctx.order_id, f"review/{number}"), None)
+            redrive.forget(ctx.conn, ctx.order_id, int(pr_row["number"]))
         qs.put(ctx.conn, qs.key(ctx.order_id, "current"), None)
         qs.put(ctx.conn, qs.key(tid, "repair"), {"cause": cause, "pr": number, "brief": brief,
                                                  "at": ctx.now})

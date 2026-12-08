@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import CONTRACT, boundary, client_commands, db, events, orders, report, status
+from . import CONTRACT, boundary, client_commands, db, events, ordercost, orders, report, status
 from .errors import VerbError
 
 Handler = Callable[[sqlite3.Connection, argparse.Namespace], dict[str, Any]]
@@ -198,12 +198,35 @@ def _report() -> tuple[Parser, Handler]:
     p = _parser("report", "review-efficiency telemetry of one order: per PR and per round")
     p.epilog = report.HELP
     p.formatter_class = argparse.RawDescriptionHelpFormatter
-    p.add_argument("--order", required=True)
-    return p, lambda conn, a: report.report(conn, a.order)
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--order", help="one order's telemetry (and its `cost`)")
+    which.add_argument("--orders", action="store_true",
+                       help="every order pushed in [--since, --until): its cost, and the"
+                       " reconciliation of every call read")
+    p.add_argument("--since", help="with --orders: an ISO date or time (UTC when no zone) or"
+                   " a duration back from now (30m, 12h, 7d, 2w)")
+    p.add_argument("--until", help="with --orders: as --since (excluded); default: now")
+    p.add_argument("--project", help="with --orders: only this project's orders")
+
+    def run(conn: sqlite3.Connection, a: argparse.Namespace) -> dict[str, Any]:
+        if a.orders:
+            if not a.since:
+                raise VerbError("bad_args", detail="--orders needs --since")
+            return ordercost.listing(conn, a.since, a.until, a.project)
+        if a.since or a.until or a.project:
+            raise VerbError("bad_args", detail="--since, --until and --project go with"
+                            " --orders")
+        return report.report(conn, a.order)
+
+    return p, run
+
+
+def _render_report(r: dict[str, Any]) -> str:
+    return report.render_orders(r) if "orders" in r else report.render(r)
 
 
 #: Verbs with a human-readable form when `--json` is not given
-TEXT: dict[str, Callable[[dict[str, Any]], str]] = {"report": report.render}
+TEXT: dict[str, Callable[[dict[str, Any]], str]] = {"report": _render_report}
 
 VERBS: dict[str, Callable[[], tuple[Parser, Handler]]] = {
     "push": lambda: (_push_parser(), _push),
@@ -239,4 +262,18 @@ def run(verb: str, argv: list[str]) -> int:
         finally:
             conn.close()
 
+    _note_lead(verb, ns)
     return boundary.guarded(body, ns.json, TEXT.get(verb))
+
+
+def _note_lead(verb: str, ns: argparse.Namespace) -> None:
+    """A client verb naming an order or a project, run by a Claude session outside the
+    cluster (the client-side project lead): a sighting for its usage (`leadcost.note`;
+    nothing from a plain shell, a cluster session or the client loop; never raises)"""
+    try:
+        from .thin_client import leadcost
+
+        order = getattr(ns, "order_id", None) or getattr(ns, "order", None)
+        leadcost.note(verb, [order], getattr(ns, "project", None))
+    except Exception:  # noqa: BLE001, S110 - a sighting never fails a verb
+        pass

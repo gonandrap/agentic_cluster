@@ -21,7 +21,7 @@ You lead one cluster: one order, worked by background sessions you create. You o
 A worker sees only its brief: not the order, your plan or other tasks. Each brief states the goal and why, the files or docs to read first, what is ruled out, the constraints, the tests that must pass, and what done looks like.
 
 ## Events
-- A worker's question: `cluster claim <qid>`, then `cluster answer <qid> '<answer>'`. Only the user can decide it: `cluster escalate <qid>`; moot: `cluster withdraw <qid>`. Unclaimed, it climbs to the user after 5 minutes.
+- A worker's question: `cluster claim <qid>`, then `cluster answer <qid> '<answer>'`. Only the user can decide it: `cluster escalate <qid>`; moot: `cluster withdraw <qid>`. Unclaimed, it climbs to the user after 5 minutes. A user answer reaches the worker and you: note who decided in your summary.
 - A failed task: replace it, better briefed, if needed.
 - Repairs go to the worker by themselves; act only when one fails.
 - `cluster task send <task_id> '<text>'` (or `cluster send`) corrects a running worker; asking for a check, say how to report (`cluster send lead`). `cluster task cancel <task_id>` stops one.

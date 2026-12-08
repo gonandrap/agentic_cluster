@@ -10,10 +10,10 @@ cluster only through the public verbs (`cluster <verb> --json`) and to GitHub on
 |---|---|
 | Push orders | `cluster client push <order file>`: validates the file, then `cluster push`. Every push lands `held`. |
 | Cap and FIFO | Each tick, per project, while `live_count < cap` it releases the oldest `held` order (`cluster release`). `ready_for_main` is not live (design 2.4), but while `max_ready` or more of a project's PRs to the default branch await the user's merge, releases in that project wait, and `client inbox` says why (`releases_held`, and per order `held`). |
-| Questions | Client-owned questions (from `question` events, or `escalated` to `client`, text read through `status --order`) are recorded, shown once, reminded after `remind_minutes`, and answered with `cluster client answer`. A question whose text cannot be read now is not recorded: its event is handled again next tick. The answer is recorded first, then delivered with `cluster answer`; a delivery that fails for now is retried with backoff, one the cluster refuses (exit 1 or 2) is final and shows in the inbox as `failed` with the reason. A question you already answered (an interim `wait`) takes another `cluster client answer`: on a `ci_not_reported` question it replaces your answer and the queue applies it (`skip-check` under the usual rules); otherwise the cluster mails it to the asker as a follow-up and the question stays answered. |
+| Questions | Client-owned questions (from `question` events, or `escalated` to `client`, text read through `status --order`) are recorded, shown once, reminded after `remind_minutes`, and answered with `cluster client answer`. A question whose text cannot be read now is not recorded: its event is handled again next tick. The answer is recorded first, then delivered with `cluster answer`; a delivery that fails for now is retried with backoff, one the cluster refuses (exit 1 or 2) is final and shows in the inbox as `failed` with the reason. A question you already answered (an interim `wait`) takes another `cluster client answer`: on a `ci_not_reported` question it replaces your answer and the queue applies it (`skip-check` under the usual rules); otherwise the cluster mails it to the asker as a follow-up and the question stays answered. Your answer to a question a worker, integrator or reviewer asked also reaches the order's lead as a notice naming you as the one who decided (docs/design.md 3.8 "Who hears an answer"); `status --order`'s `answers` shows who asked, escalated and answered and when each had it. |
 | PR ready | `ready_for_main` is shown once per head SHA. The loop polls the PR with `gh pr view <n> --repo <owner/name> --json state,url,reviews,comments` every `poll_seconds` (backing off while `gh` fails) and sends `cluster feedback --kind merged`, `closed`, or `review --text`. Only these send the cluster back to work, each once: a CHANGES_REQUESTED review, or a COMMENTED review or a PR comment by `review_login` (default: the repo's owner) starting with `review_marker` (default `/cluster`; the marker is stripped). Bots (`[bot]` logins), approvals and other comments are ignored. While the round that feedback started runs (`running`, `paused`, `finishing`), the PR is still polled and new review feedback is relayed the same way: the cluster mails it to the lead without changing the order's state. Merged and closed are relayed only from `ready`. |
 | Learnings | Each `learning` event is filed once through `learn_cmd` (default: appended to `$CLUSTER_HOME/client/learnings.md`). A learning that fails is retried with backoff and listed under `failing_learnings`; it never blocks the others. |
-| Problems | `failed`, `stalled`, `command_failed`, `rejected`, `merged`, `cancelled` become notices. A `stalled` event with `reason: reopen_idle` (design 3.11: a reopened worker idle with no new commit) is worded as such and listed under `stalled` with its `reason` and `task_id`; so is one with `reason: worker_idle` (a running task's worker idle with nothing delivered, asked or mailed: the lead was told). An order held at `finishing` by another order for `wait_minutes` or longer becomes one `[waiting <order>]` notice per wait (not per tick), naming the blocking order and its PR to the default branch, whose merge clears it. |
+| Problems | `failed`, `stalled`, `command_failed`, `rejected`, `merged`, `cancelled` become notices. A `stalled` event with `reason: reopen_idle` (design 3.11: a reopened worker idle with no new commit) is worded as such and listed under `stalled` with its `reason` and `task_id`; so is one with `reason: worker_idle` (a running task's worker idle with nothing delivered, asked or mailed: the lead was told), `reason: review_stuck` (design 3.10: a PR's reviewer re-driven `review_redrives` times with no verdict; also `pr`; `cluster pause` then `cluster resume` tries the review again) and `reason: turn_error` (a session whose turns keep ending on an API error, past its re-drives). Every `minutes` on a `stalled` event counts unpaused time only. A `guard_unknown` event (design 3.2: the push guard could not read the clone's git config for `guard_unknown_after` ticks in a row, its `git` killed or timed out) becomes one `[guard_unknown <order>]` notice per streak; nothing is held, the guard keeps retrying, and `cluster doctor` names the order until it looks again. An order held at `finishing` by another order for `wait_minutes` or longer becomes one `[waiting <order>]` notice per wait (not per tick), naming the blocking order and its PR to the default branch, whose merge clears it. |
 | Contract | Every reply and every event must carry `contract: 1`. Another contract, or `schema_too_new`, stops `client run` with a `[halted]` notice and `halted` in `client inbox`; nothing of that reply is taken in. |
 
 The contract has no budget or usage-limit event (design 1: usage is reported only), so there is
@@ -22,7 +22,8 @@ nothing of that kind to surface yet.
 ## Commands
 
 ```bash
-cluster client run                        # the loop; Ctrl-C or SIGTERM ends it after the tick
+cluster client run                        # the loop; Ctrl-C or SIGTERM ends it after the step in flight
+cluster client unit                       # a systemd user unit for it (below)
 cluster client run --once                 # one tick (for cron or a test)
 cluster client push examples/orders/feature.toml
 cluster client push --check my-order.toml # validate only
@@ -43,6 +44,40 @@ cluster answer q-1a2b3c4d "Use SQLite" --project app --command-id c-1   # the ve
 Only one `client run` at a time (`flock` on `$CLUSTER_HOME/client.lock`); a second one exits with
 `client_running`. Every command prints one JSON object (`--json`: on one line); `run` also prints
 its notices, one line each, before that object.
+
+## Running the loop as a service
+
+`cluster client unit` prints a systemd user unit for `client run`, as `cluster supervisor unit`
+does for the supervisor: the absolute `cluster`, `CLUSTER_HOME` and the `PATH` captured when it
+is printed, `Restart=on-failure`, `After=cluster-supervisor.service`, and `KillMode=mixed` with
+`TimeoutStopSec=90`. A stop sends SIGTERM to the loop only: the step in flight (a `cluster` or
+`gh pr view` child included) runs to its end, no later step of the tick starts, and the loop
+exits 0. Each step is resumable from `client/state.json`, so the next start continues.
+
+```bash
+cluster client unit > ~/.config/systemd/user/cluster-client.service
+systemctl --user daemon-reload
+systemctl --user enable --now cluster-client
+```
+
+**Moving off the transient unit.** A loop started with `systemd-run --user --unit=cluster-client
+... client run` runs in a transient unit: it has no file, is gone once stopped, and its
+`KillMode` is the default (every child signalled). One-time migration, at a quiet moment (no
+session `working` or `spawning`):
+
+```bash
+cluster client unit > ~/.config/systemd/user/cluster-client.service   # with CLUSTER_HOME set
+systemctl --user kill --kill-whom=main --signal=SIGTERM cluster-client  # the loop only
+while systemctl --user is-active --quiet cluster-client; do sleep 1; done
+systemctl --user reset-failed cluster-client 2>/dev/null || true       # forget the transient unit
+systemctl --user daemon-reload
+systemctl --user enable --now cluster-client
+systemctl --user cat cluster-client | grep -E 'KillMode|ExecStart'     # the file, not a transient
+```
+
+The supervisor's unit file is replaced the same way (`cluster supervisor unit >
+~/.config/systemd/user/cluster-supervisor.service`, `daemon-reload`): the new one adds
+`KillMode=mixed` and `TimeoutStopSec=180`; it takes effect at the unit's next start.
 
 ## The body of the PR to the default branch
 
@@ -76,9 +111,111 @@ before.
 | Start reading events near the end | `cluster events --tail N [--project p] [--order id]`: the last N matching events, oldest first (N at most 1000), and `next_after`, the newest event id; continue with `--after <next_after>` and the same filters. `--tail` and `--after` exclude each other, and so do `--tail` and `--limit` (`bad_args`: N is the count). |
 | Read one project's or order's events | `cluster events --after <id> --project <p>` / `--order <id>`. When fewer than `--limit` events matched, `next_after` is the newest event id looked at, so the next read does not scan the other projects' events again. |
 | Why is my order not moving? | `cluster status`: a paused order (`paused`, or a pause held in place: `held`, `starting`, `finishing`, `ready_for_main` keep their state) carries `pause: {reason, since, held_in_place, lifted_by, until, detail}`. `lifted_by` is `cluster` when the supervisor lifts it by itself (`usage_limit` at `until`, its reset; `guard_unavailable` once the hook self-test passes), else `resume`: only `cluster resume <order>` lifts it (`ceiling`, `client_pause`, `client_stop`, `guard_tampered`, `auth_failed`, `cli_missing`, `dependency_failed`, ...). `cluster inbox` lists the live ones under `paused`. An ended order (`merged`, `cancelled`, `failed`) never shows a pause. |
-| Why is my order still held? | `cluster status`: each held order carries `held_why: {reason, since, position, live_count, cap, ready_for_main, max_ready, depends_on_unmet, detail}`, `reason` one of `cap` (the project's live count, plus the held orders ahead of it, is at the cap), `max_ready` (that many PRs to the default branch await the owner's merge), `release_pending` (under the cap: the loop releases it at its next tick; with no loop ever run on this home the detail says to release it with `cluster release <order>`). `since` is when it was pushed. A `depends_on` not merged yet is listed too: it does not hold the release, it holds the order's PR to main. The cap and `max_ready` are those the client loop runs with: it loads `client.toml` once at start and publishes `config: {cap, max_ready, tick_seconds, loaded_at}` in `client/state.json` every tick (`config_source: client_loop`; restart the loop to apply an edited file). Without that, `client.toml` is read (`config_source: client.toml`), or the defaults when it does not parse (`defaults`), and `config_note` says why the numbers may differ from a running loop. `cluster inbox` lists them under `held`; `cluster client inbox` shows the same as of the loop's last tick. |
+| Why is my order still held? | `cluster status`: each held order carries `held_why: {reason, since, position, live_count, cap, ready_for_main, max_ready, depends_on_unmet, detail}`, `reason` one of `cap` (the project's live count, plus the held orders ahead of it, is at the cap), `max_ready` (that many PRs to the default branch await the owner's merge), `release_pending` (under the cap: the loop releases it at its next tick; with no loop ever run on this home the detail says to release it with `cluster release <order>`). `since` is when it was pushed. A `depends_on` not merged yet is listed too: it does not hold the release, it holds the order's PR to main. The cap and `max_ready` are those the client loop runs with: it loads `client.toml` once at start and publishes `config: {cap, max_ready, tick_seconds, wait_minutes, stall_minutes, loaded_at}` in `client/state.json` every tick (`config_source: client_loop`; restart the loop to apply an edited file). Without that, `client.toml` is read (`config_source: client.toml`), or the defaults when it does not parse (`defaults`), and `config_note` says why the numbers may differ from a running loop. `cluster inbox` lists them under `held`; `cluster client inbox` shows the same as of the loop's last tick. |
 | Why is my order stuck at `finishing`? | `cluster status`: a cluster whose PR to the default branch is held by another order carries `waiting: {reason: "orders", since, waited_s, on, edges, detail}` (design 2.5): `on` the blocking orders with their state and final PR (`main_pr`, `url`), `edges` the edges holding it (`edge_id`, `kind` observed or declared, `paths` that caused it), `detail` what clears it; each of the project's `edges` says whether it is `blocking`. `cluster report --order` shows the same and `waited_on_orders_s`, kept apart from review time. Once the wait passes `wait_minutes`, `cluster inbox`, `cluster client inbox` (as of the loop's last tick) and `cluster doctor` list it under `waiting` / `order_waits`. Nothing to do but merge (or close) the blocking order's PR. |
+| Is my order stuck with nothing paused? | `cluster doctor` (and `--json`): `stalls` lists every live order, not paused, with no progress for `stall_minutes` (default 30) of unpaused time, and what it waits on (`waiting_on`: a review assigned to a reviewer and its state since when, an idle lead, worker or integrator, an unanswered question, CI pending since when, another order), with one `stalled: ...` problem line each. `cluster inbox` lists the same under `stalls`, `cluster status` on the cluster as `stalled`. A review whose reviewer will not act is re-driven by the queue itself (design 3.10); one past its re-drives shows under `stalled` with `reason: review_stuck`. |
 | Is the client loop running? | Each tick records `last_tick` in `client/state.json`. Both inboxes carry `client_loop: {last_tick, age_s, loop, down, detail}` (`cluster inbox`: also `config`, as above). `loop` is `running`, `down` (the last tick is older than 30 ticks, at least 5 minutes: then `loop_down` gives the words and a `release_pending` order's `detail` says so too) or `never_run` (no tick ever recorded on this home: a neutral fact, no warning). |
+
+## Lead cost: the client-side project lead's usage per order
+
+Each project has one long-lived Claude Code session outside the cluster, the project lead (started
+by hand in the project's checkout, e.g. `cluster-lead-<project>`): it elicits the work, writes the
+order file, `cluster client push`es it, follows it with `cluster status/events/inbox/report`,
+answers (`cluster client answer`), relays (`cluster feedback`, `cluster send`), verifies the final
+PR (often through a `reviewer` subagent of its own) and merges or hands it over. It has no hook and
+no session row, so the cluster's own usage counts never include it. The client counts it, with no
+model call (`src/cluster/thin_client/leadcost.py`):
+
+- **Who is calling.** Every `cluster client push|answer|inbox` and every client verb of the cluster
+  that names an order or a project (`status --order|--project`, `report --order`, `events --order`,
+  `feedback`, `send`, `cancel`, `pause`, `resume`, `release`, `sync`, `push`) appends one line to
+  `client/lead_calls.jsonl` when it runs inside a Claude Code session: the session id from
+  `CLAUDE_CODE_SESSION_ID` (Claude Code sets it for its tool subprocesses; a subagent's Bash gets
+  its parent session's id), else from `<claude config>/sessions/<pid>.json` of `CLAUDE_PID` or of
+  the nearest ancestor process that has one (that file also gives the session's `name` and `cwd`);
+  its transcript `<claude config>/projects/<cwd, non-alphanumerics as ->/<id>.jsonl`, else the one
+  `projects/*/<id>.jsonl`. Nothing is recorded from a plain shell (no session found), from a
+  cluster session (`CLUSTER_SESSION`/`CLUSTER_ROLE`: the cluster counts those) or from the loop's
+  own `cluster` children (it sets `CLUSTER_CLIENT_LOOP`). The line is appended outside any store
+  transaction (`send` records it after the verb has run), takes no lock, and every error is
+  swallowed: a sighting never slows or fails a verb. A plain `cluster status` names no order and
+  records nothing.
+- **Which sessions count.** A sighted session is project P's **lead** when its cwd is inside P's
+  registered checkout (`lead_checkouts`; with nested checkouts, the longest one holding the cwd
+  wins), or, for a project with none registered, when its name is `cluster-lead-<P>`. A lead's
+  whole transcript counts for P. Any other sighted session (one that merely ran a verb) adds its
+  turns that name an order to `other_sessions` (never in the order total) and the rest to
+  `ignored`. Both are also kept on its transcript, so when the session is recognised as P's lead
+  later (a later sighting gives its name or cwd, or `lead_checkouts` changes), they move to P's
+  attributed and unattributed buckets: a role decided late loses nothing. A lead that stops being
+  one keeps what it added. Every call read is in exactly one class: attributed, unattributed,
+  `other_sessions`, `ignored` or `uncounted`; summed over the projects they are every distinct
+  call read.
+- **Folding.** The loop moves the spool aside and folds it into `state.json` `lead_calls`: per order
+  (and per project), each session's `{transcript, name, cwd, first, last, calls}`. A lead
+  restarted under a new session id is a second session of the same order; both are read.
+- **Attribution.** At most every `poll_seconds` the loop reads each sighted transcript
+  incrementally. The unit is the **turn** (a user prompt to the next; tool results, Stop-hook
+  feedback and compaction summaries continue it), not the API call: the order is usually named
+  once (the prompt, a `--order` argument, a tool result) while the turn's other calls serve the
+  same request. A turn's orders are those of the transcript's projects named in its prompt, its
+  tool calls' inputs or its tool results (assistant prose is not read): the order id or cluster
+  id (`k-...`), not followed by a letter, digit, `_`, `-` or a `.` that goes on (`o-1.5` is not
+  `o-1`; `o-1.` at a sentence's end is); the URL of the order's PR in the order's own repository
+  (`github.com/<owner>/<repo>/pull/<n>`); or `PR #<n>` / `gh pr <verb> <n>`, only in a turn that
+  names no other repository (a GitHub URL, `--repo`/`-R`, `owner/repo#n`). In doubt, a turn names
+  nothing. Each API call of the turn (a distinct `message.id`, not `<synthetic>`, not an API
+  error) is split equally between its orders by the largest remainder: tokens, and calls kept as
+  integer units (720720 per call), so every share sums back exactly; a call shared by three
+  orders shows 0.3333 calls each and the totals stay exact. A lead's turn naming none goes to its
+  project's `unattributed` bucket (split equally between the projects it leads). Attributed plus
+  unattributed is therefore every call of the lead's transcripts, field by field. Subagent
+  transcripts (`<session>/subagents/*.jsonl`) go wholly to the turn that spawned them: the turn
+  whose prompt, tool calls or results name the file's agent id, else the turn whose time span
+  holds the subagent's first entry; they are also kept apart (`subagent_usage`).
+- **Counting once.** A turn is counted once it is closed (the next prompt) or the file has had no
+  new line for `lead_settle_minutes`; the open turn is kept in the state, so no line is read
+  twice. Every call counts at most once across all transcripts and subagent files, by its
+  message id: a forked or resumed session copies earlier messages, ids included, into a new file.
+  The counted ids are 8-byte digests appended to `client/lead_seen.bin`, at most 1,000,000 (8 MB);
+  past that bound a new call is not counted (`uncounted`), an under-count, never a double count.
+  The state is the single source of truth: `lead_usage.seen_bytes` records how much of that file
+  its counts cover. Each read first cuts the file back to that length, then appends its ids, then
+  writes the state with the new length. A crash after the append, a failed state write or a torn
+  tail leaves bytes past `seen_bytes`; they are cut at the next read, and the calls they stood for
+  are read again from the committed offsets and counted then: a crash at any point loses nothing
+  and counts nothing twice. Only one loop runs per home (`client.lock`, taken by `client run`
+  and `--once`), so one process owns the file. A
+  file that is no longer the one read (another inode, shorter than the position, or other bytes
+  just before it) is read again from its start (`resets`); its calls already counted are skipped
+  by id. A line longer than 32 MiB is skipped unparsed, streamed past, never held whole
+  (`skipped_lines`); a missing file is marked `missing`. None of these fails the loop or a report.
+- **Lock and budget.** The transcripts are read outside the state's lock, on a snapshot, at most
+  64 MiB and 5 s per tick (16 MiB per file; the next tick resumes where this one stopped). The lock
+  is taken only to fold the spool and to write `lead_usage` and `lead_calls` back, and
+  `state.json` is written only when something changed, so `client push`, `answer` and `inbox`
+  never wait on a read. Only this loop step writes those two keys.
+- **Pruning.** An order in a final state (`merged`, `cancelled`, `failed`, or its merge or close
+  reported) whose last lead call is older than `lead_keep_days` keeps only its totals: its
+  sightings and session list go. A transcript not modified for as long keeps its position and
+  totals, not its turns (a subagent file appearing later lands in `unattributed`).
+- **Limits.** Turns before an order id exists (eliciting the order before it is pushed) name no
+  order: they land in `unattributed`. Aliases are those known when a line is read (the cluster
+  id from the order's first event, the PR from `ready_for_main`). A `cluster status` with no
+  `--order` lists every live order, so the turn it ran in is shared by all of them. The supervisor
+  never reads any of this; `cluster status` and `cluster report` only read `state.json`.
+
+`cluster status` and `cluster report --order` show it (design 2.5 "Client lead"): `client_lead`
+per order (with `other_sessions`, and its subagents as their own line `subagents: {usage,
+by_model, estimated_usd}`), `usage_total_with_client` and
+`estimated_usd_total_with_client` in its totals, and per project the attributed, unattributed and
+total usage of the lead, `other_sessions`, `ignored`, `uncounted`, `skipped_lines` and
+`subagents` (the lead's subagents on the project's orders, and those attributable to none).
+
+**Reconciliation.** Besides the buckets, every distinct call read is counted once more, whatever
+bucket it lands in: `lead_usage.read` (`{by_model, since}`; on a state from before it, it starts
+from the buckets' sum at `since`). `cluster report --orders` (design 2.5 "Order cost") compares
+the two exactly: attributed + unattributed + other_sessions + ignored + uncounted = read.
 
 ## Configuration: `$CLUSTER_HOME/client.toml`
 
@@ -94,12 +231,17 @@ Every key is optional; an unknown key or a bad value is refused (`bad_args`).
 | `poll_seconds` | `60` | how often a ready PR is read with `gh` |
 | `remind_minutes` | `30` | re-notify an unanswered question after this long |
 | `wait_minutes` | `15` | an order waiting at `finishing` on another order this long gets a `[waiting]` notice (once per wait) and is listed under `waiting` in both inboxes and in `cluster doctor`; published in the loop's `config` |
+| `stall_minutes` | `30` | an order `running` or `finishing`, not paused, with no progress this long (unpaused time) is a stall: listed under `stalls` in `cluster inbox` and `cluster doctor` (with a problem line naming what it waits on) and as `stalled` on its cluster in `cluster status`; published in the loop's `config` |
 | `judge` | `"user"` | who answers questions at the client; v0 has only the user (an answering model is v1, design 8) |
 | `gh` | `"gh"` | the `gh` executable |
 | `cluster_cmd` | unset | argv prefix for the verbs; unset: this Python's `-m cluster` |
 | `review_marker` | `"/cluster"` | the prefix that makes a comment review feedback |
 | `review_login` | the repo owner | whose marked comments count |
 | `backoff_max_seconds` | `300` | ceiling of the jittered exponential backoff (5 s, 10 s, ... times 0.5 to 1) on failing notices, learnings, answer deliveries and `gh` reads |
+| `lead_cost` | `true` | read the client-side project lead's transcripts into usage per order ("Lead cost"); `false`: sightings are still appended, nothing is read |
+| `lead_settle_minutes` | `10` | a lead turn with no new line in its transcript this long is counted although no next prompt has closed it |
+| `lead_checkouts` | `{}` | a table `project = "<path>"`: a session whose cwd is inside that path is the project's lead ("Lead cost"); a project not listed takes the session named `cluster-lead-<project>` |
+| `lead_keep_days` | `30` | after this many days a final order's lead usage keeps only its totals, and a transcript not modified keeps only its position and totals |
 
 Templates are split like a shell line and each placeholder is replaced inside its own argument; no
 shell ever parses a learning's or a notice's text. A text can still start with a dash, so put `--`
@@ -118,7 +260,18 @@ learn_cmd = "jarvis learn add --project {project} -- {text}"
 `state.json` holds the event cursor, the orders and questions the client knows, an outbox of
 notices (with the channels each was delivered on), the learnings still to file, why each held order
 waited at the last tick (`held_why`), the orders waiting at `finishing` on another order for
-`wait_minutes` or longer at that tick (`waiting`) and that tick's time (`last_tick`). It is rewritten
+`wait_minutes` or longer at that tick (`waiting`) and that tick's time (`last_tick`), and the
+project leads' sessions and usage ("Lead cost"): `lead_calls` (`{orders: {order_id: {project,
+sessions: {session_id: {transcript, name, cwd, first, last, calls}}}}, projects: {project:
+{session_id: ...}}}`) and `lead_usage` (`{orders: {order_id: {project, by_model,
+subagent_by_model, sessions, last, pruned}}, other: {order_id: ...the same}, unattributed,
+ignored, uncounted: {project: {by_model, subagent_by_model, sessions, last}}, transcripts:
+{path: {session_id, projects, leads, offset, ino, tail, skipping, skipped_lines, open, carry,
+turns, subagents, held: {other: {order_id: counts}, ignored: {project: counts}}, missing,
+resets, mtime, pruned}}, seen_bytes, resume_at, read_at}`;
+`by_model`: `{model: {input, output, cache_read, cache_write, cache_write_5m, cache_write_1h,
+cache_write_unsplit, api_units}}`, 720720 units per call). Sightings wait in `lead_calls.jsonl`
+(append only) until the loop folds them; the counted message ids are in `lead_seen.bin`. An order record also keeps its `cluster_id` (from its events). It is rewritten
 under `flock` on `state.lock` by temp file and rename. An event's reactions and the cursor past it
 are written together, so after a crash an event is handled again only if nothing of it was saved;
 every reaction is keyed (question id, order and head SHA, event id), so handling it twice queues

@@ -20,6 +20,8 @@ Each tick, in order:
    await the user's merge, release the oldest `held` order (FIFO). From the same `status`:
    orders held at `finishing` by another order for `wait_minutes` or longer are kept for
    `client inbox` (`waiting`) and noticed once per wait (`[waiting ...]`).
+9. At most every `poll_seconds`, read the client-side project lead's transcripts into usage
+   per order (`leadcost`; off with `lead_cost = false`).
 
 Every reply and event must carry this client's contract; a mismatch (or `schema_too_new`)
 raises `ContractMismatch`, which stops the loop with a notice and a mark in the inbox.
@@ -37,7 +39,7 @@ from urllib.parse import urlparse
 
 from .. import CONTRACT
 from . import config as config_mod
-from . import notify
+from . import leadcost, notify
 from .judge import Judge, Question
 from .state import StateFile, enqueue_learning, enqueue_notice
 from .transport import ContractMismatch, Gh, Options, Transport, check_contract
@@ -97,6 +99,11 @@ def checked(transport: Transport) -> Call:
     return call
 
 
+#: One tick's steps, in order (`Client.tick`)
+TICK_STEPS = ("drain_events", "judge_questions", "deliver_answers", "flush_outbox",
+              "file_learnings", "poll_prs", "remind", "release", "read_lead_usage")
+
+
 class Client:
     def __init__(self, cfg: config_mod.Config, transport: Transport, gh: Gh,
                  notifier: notify.Notifier, judge: Judge, state: StateFile,
@@ -111,21 +118,24 @@ class Client:
         self.backoff = Backoff(cfg.backoff_max_seconds, rng)
         #: When this client took `cfg` (it is loaded once, as the loop starts)
         self.started_at = clock()
+        #: When `read_lead_usage` may read the lead's transcripts again
+        self.next_lead_read = 0.0
+        self.lead_seen = leadcost.Seen(state.dir / leadcost.SEEN_FILE)
 
     def log(self, message: str) -> None:
         print(f"cluster client: {message}", file=self._log or sys.stderr, flush=True)
 
     # -- one tick
 
-    def tick(self) -> None:
-        self.drain_events()
-        self.judge_questions()
-        self.deliver_answers()
-        self.flush_outbox()
-        self.file_learnings()
-        self.poll_prs()
-        self.remind()
-        self.release()
+    def tick(self, should_stop: Callable[[], bool] = lambda: False) -> list[str]:
+        """The tick's steps in order; once `should_stop` says so (SIGTERM, SIGINT) the step
+        in flight finishes and no later one starts. Each step is resumable from the state
+        file, so the next run picks up where this one stopped. Returns the steps skipped"""
+        for i, name in enumerate(TICK_STEPS):
+            if should_stop():
+                return list(TICK_STEPS[i:])
+            getattr(self, name)()
+        return []
 
     def halt(self, reason: str) -> None:
         """Stop on a contract mismatch: mark it for the inbox and tell the user"""
@@ -192,6 +202,8 @@ class Client:
             order["seq"] = event["id"]
         if order.get("project") is None:
             order["project"] = event.get("project")
+        if event.get("cluster_id") and not order.get("cluster_id"):
+            order["cluster_id"] = event["cluster_id"]  # an alias `leadcost` attributes by
         return order
 
     def _label(self, data: dict[str, Any], order_id: str | None) -> str:
@@ -269,8 +281,12 @@ class Client:
                                                "minutes": e.get("minutes"),
                                                **({"reason": e["reason"], "task_id":
                                                    e.get("task_id")}
-                                                  if e.get("reason") in ("reopen_idle",
-                                                                         "worker_idle")
+                                                  if e.get("reason") in (
+                                                      "reopen_idle", "worker_idle",
+                                                      "review_stuck", "turn_error")
+                                                  else {}),
+                                               **({"pr": e.get("pr")}
+                                                  if e.get("reason") == "review_stuck"
                                                   else {})}
             if e.get("reason") == "reopen_idle":
                 line = (f"[stalled {oid}] {self._label(data, oid)}: reopen of task"
@@ -280,10 +296,25 @@ class Client:
                 line = (f"[stalled {oid}] {self._label(data, oid)}: task {e.get('task_id')}:"
                         f" its {e.get('role') or 'worker'} idle {e.get('minutes')} min with"
                         " nothing delivered or asked; the lead was told")
+            elif e.get("reason") == "review_stuck":
+                line = (f"[stalled {oid}] {self._label(data, oid)}: PR #{e.get('pr')} (task"
+                        f" {e.get('task_id')}) has no review verdict after {e.get('redrives')}"
+                        " re-drives of its reviewer; the lead was told (pause then resume the"
+                        " order to try the review again)")
+            elif e.get("reason") == "turn_error":
+                line = (f"[stalled {oid}] {self._label(data, oid)}: {e.get('role')}"
+                        f" {e.get('session_id')} keeps ending its turn on an API error"
+                        f" ({e.get('error')})")
             else:
                 line = (f"[stalled {oid}] {self._label(data, oid)}: session"
                         f" {e.get('session_id')} silent {e.get('minutes')} min")
             enqueue_notice(data, f"event:{e['id']}", "stalled", line, oid, project)
+        elif t == "guard_unknown" and oid:
+            enqueue_notice(data, f"event:{e['id']}", "guard_unknown",
+                           f"[guard_unknown {oid}] {self._label(data, oid)}: the push guard"
+                           f" could not check the clone {e.get('count')} ticks in a row (git"
+                           " killed or timed out); nothing is held, it keeps retrying",
+                           oid, project)
         elif t == "command_failed":
             enqueue_notice(data, f"event:{e['id']}", "command_failed",
                            f"[command_failed {oid}] {e.get('verb')} {e.get('command_id')}:"
@@ -495,6 +526,7 @@ class Client:
             data["config"] = {"cap": self.cfg.cap, "max_ready": self.cfg.max_ready,
                               "tick_seconds": self.cfg.tick_seconds,
                               "wait_minutes": self.cfg.wait_minutes,
+                              "stall_minutes": self.cfg.stall_minutes,
                               "loaded_at": self.started_at}
             for qid, q in data["questions"].items():
                 if q["state"] != "awaiting" or now - q["notified_at"] < every:
@@ -571,6 +603,53 @@ class Client:
                                f" on {on}: {w.get('detail')}", oid, w["project"])
             data["last_tick"] = self.clock()
 
+    # -- 9. the client-side lead's usage
+
+    def read_lead_usage(self) -> None:
+        """Fold the lead sessions seen calling verbs into the state and read their transcripts
+        into per-order usage (`leadcost`), at most every `poll_seconds`. The transcripts are
+        read outside the state's lock, on a snapshot, within a per-tick budget (`client push`,
+        `answer` and `inbox` never wait on it); the lock is taken again only to write
+        `lead_usage` and `lead_calls` back, and only when something changed. Only this step
+        writes those two keys. The state is the single source of truth: it records how much of
+        the id store (`leadcost.Seen`) its counts cover (`seen_bytes`). Each read first cuts
+        the store back to that length, then appends this tick's ids, then writes the state
+        with the new length. A crash or a failed write anywhere leaves ids the state does not
+        cover; they are cut at the next read and their calls read and counted again from the
+        committed offsets: nothing lost, nothing counted twice. A failure is logged and the
+        next read starts where the last saved one stopped"""
+        if not self.cfg.lead_cost:
+            return
+        now = self.clock()
+        if now < self.next_lead_read:
+            return
+        self.next_lead_read = now + self.cfg.poll_seconds
+        committed: int | None = None
+        try:
+            files = leadcost.take_spool(self.state.dir)
+            if files:
+                with self.state.transaction() as data:
+                    leadcost.fold(data, files)
+                leadcost.drop_spool(files)
+            snap = self.state.peek()
+            committed = int((snap.get("lead_usage") or {}).get("seen_bytes") or 0)
+            self.lead_seen.sync(committed)
+            changed = leadcost.read(snap, now, self.cfg.lead_settle_minutes * 60,
+                                    self.lead_seen, checkouts=self.cfg.lead_checkouts,
+                                    keep_days=self.cfg.lead_keep_days)
+            if changed:
+                snap["lead_usage"]["seen_bytes"] = self.lead_seen.flush()
+                with self.state.transaction() as data:
+                    data["lead_usage"] = snap["lead_usage"]
+                    data["lead_calls"] = snap["lead_calls"]
+        except Exception as exc:  # noqa: BLE001 - lead usage is a report, never a stop
+            if committed is not None:
+                try:  # this tick's ids are not committed: cut them, so they count next read
+                    self.lead_seen.sync(committed)
+                except OSError:
+                    pass  # cut at the next read's sync
+            self.log(f"lead usage not read: {exc!r}")
+
     # -- the loop
 
     def run(self, should_stop: Callable[[], bool],
@@ -580,7 +659,7 @@ class Client:
             data["halted"] = None
         while not should_stop():
             try:
-                self.tick()
+                self.tick(should_stop)
             except ContractMismatch as exc:
                 self.halt(str(exc))
                 return str(exc)
@@ -605,7 +684,8 @@ def _item_key(item: dict[str, Any]) -> str:
 def new_order(project: str | None) -> dict[str, Any]:
     return {"project": project, "title": None, "seq": None, "state": None, "repo": None,
             "pr": None, "url": None, "head_sha": None, "next_poll": 0.0, "gh_attempts": 0,
-            "reviews_relayed": [], "feedback": {}, "reason": None, "stalled": None}
+            "reviews_relayed": [], "feedback": {}, "reason": None, "stalled": None,
+            "cluster_id": None}
 
 
 def new_question(order_id: str | None, project: str | None, text: str | None,

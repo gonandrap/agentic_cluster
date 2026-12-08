@@ -26,6 +26,9 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   followed by another review of the next review's started_at - the failed verdict_at (0 when
   none failed; null with no review).
 - **CI-red repairs**: `task_state` moves to `repair` with reason `ci_red` for that PR.
+- **Re-drives** (`redrives`): `review_redrive` events for that PR, each a reviewer that would
+  not act woken or replaced by code (`redrive`); never a review round, which only a verdict
+  makes. The order's `totals` sum them over its PRs.
 - **Rounds**: round 1 (`build`) starts when the order is released (`cluster_state` `held` to
   `starting`); each later round (`feedback`) at a `cluster_state` with reason
   `feedback_review`: client review feedback accepted on the PR to the default branch (the same
@@ -47,13 +50,26 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   cache write after each new prompt in the transcript, i.e. each resume's cold cost; null for
   a session counted before it existed).
 
-Missing data is null, never estimated.
+- **Estimated dollars** (`totals.estimated_usd` by role, `estimated_usd_total`): each
+  session's counts per model (`by_model` in its stored usage) at the list prices of
+  `prices.py`; null for a role when one of its counted sessions predates `by_model`, ran a
+  model the table does not price, or wrote cache without the 5m/1h split. An estimate at list
+  prices, never a bill (plan usage is not billed this way).
+
+- **Subagents** (additive): each session's counted subagents (`subagents`, kept per order in
+  meta) stay out of the fields above; `totals` adds `subagent_usage` by role,
+  `usage_total_with_subagents`, `estimated_usd_subagents` by role and
+  `estimated_usd_total_with_subagents`, and the result's `subagents` gives them per session.
+
+Missing data is null, never estimated (the dollar estimate above is the one, labelled, exception).
 """
 
 import json
 import sqlite3
 from collections.abc import Iterable
 from typing import Any
+
+from . import prices, subagents
 
 #: The usage counts reported. `input` is the uncached input; `cache_read` the cache hits;
 #: `cache_write` the cache misses written, split by lifetime when the transcript said
@@ -107,7 +123,7 @@ def _rate(passed: int, reviewed: int) -> float | None:
 
 def _events(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
     types = ("cluster_state", "task_state", "integrated", "merged", "pr_state",
-             "ready_for_main", "session", "reviewed")
+             "ready_for_main", "session", "reviewed", "review_redrive")
     return [{"id": r["id"], "ts": r["ts"], "type": r["type"], **json.loads(r["payload"])}
             for r in conn.execute(
                 f"SELECT id, ts, type, payload FROM events WHERE order_id = ? AND type IN"
@@ -222,8 +238,10 @@ def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
     number = p["number"]
     ci_red = sum(1 for e in evs if e["type"] == "task_state" and e.get("to") == "repair"
                  and e.get("reason") == "ci_red" and e.get("pr") == number)
+    redrives = sum(1 for e in evs if e["type"] == "review_redrive" and e.get("pr") == number)
     first = reviews[0] if reviews else None
     return {"review_rounds": len(reviews), "reviews": reviews, "ci_red_repairs": ci_red,
+            "redrives": redrives,
             "opened_at": p["created_at"],
             # kept for compatibility: the first verdict, as it always was
             "first_review_at": None if first is None else first["verdict_at"],
@@ -282,9 +300,94 @@ def _round_usage(evs: Iterable[dict[str, Any]]) -> dict[str, Usage | None]:
     return out
 
 
-def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any]:
+def _by_model(raw: str | None) -> tuple[bool, dict[str, Any] | None]:
+    """(counted at all, its `by_model` or None when it predates that field)"""
+    if not raw:
+        return False, None
+    u = json.loads(raw)
+    if not isinstance(u, dict):
+        return False, None
+    bm = u.get("by_model")
+    return True, bm if isinstance(bm, dict) else None
+
+
+def role_usd(session_rows: Iterable[sqlite3.Row], table: prices.Table
+             ) -> dict[str, float | None]:
+    """Estimated dollars by role (`prices.estimate` of each counted session's `by_model`)"""
+    out: dict[str, float | None] = {}
+    for s in session_rows:
+        counted, bm = _by_model(s["usage"])
+        role = s["role"]
+        out.setdefault(role, 0.0)
+        if not counted:
+            continue
+        out[role] = prices.add(out[role], prices.estimate(bm, table))
+    return out
+
+
+def models_usage(by_model: dict[str, Any] | None) -> Usage:
+    """A reported usage of counts per model (`transcript.MODEL_KEYS`); the 5m/1h split null
+    when a cache write was counted without it"""
+    out = _zero()
+    unsplit = 0
+    for c in (by_model or {}).values():
+        for k in BASE_KEYS:
+            out[k] += int(c.get(k) or 0)
+        for k in SPLIT_KEYS:
+            out[k] += int(c.get(k) or 0)
+        unsplit += int(c.get("cache_write_unsplit") or 0)
+    if unsplit:
+        out["cache_write_5m"] = out["cache_write_1h"] = None
+    out["cache_hit_rate"] = hit_rate(out)
+    return out
+
+
+def subagents_of(view: dict[str, Any] | None, table: prices.Table) -> dict[str, Any] | None:
+    """A session's counted subagents (`subagents.session_view`) as reported: `{usage, by_model,
+    estimated_usd, files, missing, skipped_lines, uncounted, capped_files, capped_bytes,
+    pending, pending_files, pending_bytes, error}`; null when they were never read"""
+    if view is None:
+        return None
+    bm = view["by_model"]
+    return {"usage": models_usage(bm), "by_model": bm, "estimated_usd": prices.estimate(bm, table),
+            **{k: v for k, v in view.items() if k != "by_model"}}
+
+
+def _subagent_totals(conn: sqlite3.Connection, oid: str, session_rows: Iterable[sqlite3.Row],
+                     table: prices.Table, totals: dict[str, Any]
+                     ) -> dict[str, dict[str, Any] | None]:
+    """Additive order totals with the sessions' subagents (`subagents`): `subagent_usage` by
+    role, `usage_total_with_subagents` (`usage_total` plus them), `estimated_usd_subagents` by
+    role and `estimated_usd_total_with_subagents` (null when a counted session's subagents were
+    never read, or are not priced). The existing fields keep their meaning: the sessions'
+    own transcripts only. Returns each session's subagents as reported"""
+    state = subagents.load(conn, oid)
+    per: dict[str, dict[str, Any] | None] = {}
+    usage: dict[str, Usage] = {}
+    usd: dict[str, float | None] = {}
+    for s in session_rows:
+        role = s["role"]
+        sub = subagents_of(subagents.session_view(state, s), table)
+        per[s["session_id"]] = sub
+        acc = usage.setdefault(role, _zero())
+        usd.setdefault(role, 0.0)
+        if sub is not None:
+            _add(acc, sub["usage"])
+            usd[role] = prices.add(usd[role], sub["estimated_usd"])
+        elif s["usage"]:  # counted, its subagents never: unknown, not 0
+            usd[role] = None
+    totals["subagent_usage"] = usage
+    totals["usage_total_with_subagents"] = total([totals["usage_total"], *usage.values()])
+    totals["estimated_usd_subagents"] = usd
+    totals["estimated_usd_total_with_subagents"] = prices.add(
+        totals["estimated_usd_total"], _usd_sum(usd.values()))
+    return per
+
+
+def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
+                    table: prices.Table | None = None) -> dict[str, Any]:
     """`{prs: {number: fields}, rounds: [...], totals: {...}}` for one order (inside the
-    caller's read)"""
+    caller's read); `table`: the price table (default `prices.load()`)"""
     oid = order["order_id"]
     session_rows = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                                 (oid,)).fetchall()
@@ -341,9 +444,15 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
               "first_pass_rate": _rate(passed_all, len(reviewed_all)),
               **_sum_durations(prs[n] for n in internal),
               "ci_red_repairs": sum(prs[n]["ci_red_repairs"] for n in internal),
+              "redrives": sum(prs[n]["redrives"] for n in internal),
               "sessions": sessions_by_role, "usage": usage_by_role,
               "usage_total": total(usage_by_role.values()),
               "sessions_without_usage": without}
+    table = table or prices.load()
+    usd = role_usd(session_rows, table)
+    totals["estimated_usd"] = usd
+    totals["estimated_usd_total"] = _usd_sum(usd.values())
+    subs = _subagent_totals(conn, oid, session_rows, table, totals)
     resumes: dict[str, int] = {}
     for e in evs:
         if e["type"] == "session" and e.get("reason") == "resumed":
@@ -361,7 +470,9 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, A
     for r in rounds:
         r["usage_total"] = (None if any(v is None for v in r["usage"].values())
                             else total(r["usage"].values()))
-    return {"prs": prs, "rounds": rounds, "totals": totals, "sessions": per_session}
+    # `subagents`: each session's counted subagents (`report` shows them per session)
+    return {"prs": prs, "rounds": rounds, "totals": totals, "sessions": per_session,
+            "subagents": subs}
 
 
 def session_usage(raw: str | None) -> Usage | None:
@@ -375,4 +486,11 @@ def total(usages: Iterable[Usage | None]) -> Usage:
     for u in usages:
         if u is not None:
             _add(acc, u)
+    return acc
+
+
+def _usd_sum(values: Iterable[float | None]) -> float | None:
+    acc: float | None = 0.0
+    for v in values:
+        acc = prices.add(acc, v)
     return acc

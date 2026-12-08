@@ -10,7 +10,8 @@ argument, so a learning's text is one argument and is never parsed by a shell.
 
 import shlex
 import tomllib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ FILE = "client.toml"
 JUDGES = ("user",)
 DEFAULT_CAP = 3
 DEFAULT_WAIT_MINUTES = 15.0
+DEFAULT_STALL_MINUTES = 30.0
 
 
 class ConfigError(Exception):
@@ -36,6 +38,9 @@ class Config:
     remind_minutes: float = 30.0
     #: An order waiting at `finishing` on another order this long is surfaced (inbox, notice)
     wait_minutes: float = DEFAULT_WAIT_MINUTES
+    #: An order (not paused) with no progress this long, in unpaused time, is a stall
+    #: (`cluster doctor`'s `stalls`, the inboxes' `stalls`, `status`'s `stalled`)
+    stall_minutes: float = DEFAULT_STALL_MINUTES
     judge: str = "user"
     gh: str = "gh"
     cluster_cmd: str | None = None
@@ -43,6 +48,14 @@ class Config:
     review_marker: str = "/cluster"
     review_login: str | None = None
     backoff_max_seconds: float = 300.0
+    #: Read the client-side project lead's transcripts into usage per order (`leadcost`)
+    lead_cost: bool = True
+    #: A lead turn with no new line this long is counted although no next prompt closed it
+    lead_settle_minutes: float = 10.0
+    #: {project: path}: a session whose cwd is inside it is that project's lead
+    lead_checkouts: Mapping[str, str] = field(default_factory=dict)
+    #: Final orders and idle transcripts keep only their totals after this many days
+    lead_keep_days: float = 30.0
 
     @property
     def files_learnings(self) -> bool:
@@ -96,7 +109,19 @@ def parse(raw: dict[str, Any]) -> Config:
     login = raw.get("review_login")
     if login is not None and (not isinstance(login, str) or not login.strip()):
         raise ConfigError("review_login must be a non-empty string")
-    return Config(cap=cap, max_ready=max_ready, review_marker=marker.strip(),
+    lead_cost = raw.get("lead_cost", True)
+    if not isinstance(lead_cost, bool):
+        raise ConfigError("lead_cost must be true or false")
+    checkouts = raw.get("lead_checkouts", {})
+    if not isinstance(checkouts, dict) or not all(
+            isinstance(k, str) and k and isinstance(v, str) and v.strip()
+            for k, v in checkouts.items()):
+        raise ConfigError("lead_checkouts must be a table of project = \"<path>\"")
+    return Config(cap=cap, max_ready=max_ready, lead_cost=lead_cost,
+                  lead_settle_minutes=_number(raw, "lead_settle_minutes", 10.0),
+                  lead_checkouts={k: v.strip() for k, v in checkouts.items()},
+                  lead_keep_days=_number(raw, "lead_keep_days", 30.0),
+                  review_marker=marker.strip(),
                   review_login=login,
                   backoff_max_seconds=_number(raw, "backoff_max_seconds", 300.0),
                   notify_cmd=_template(raw, "notify_cmd"),
@@ -105,6 +130,7 @@ def parse(raw: dict[str, Any]) -> Config:
                   poll_seconds=_number(raw, "poll_seconds", 60.0),
                   remind_minutes=_number(raw, "remind_minutes", 30.0),
                   wait_minutes=_number(raw, "wait_minutes", DEFAULT_WAIT_MINUTES),
+                  stall_minutes=_number(raw, "stall_minutes", DEFAULT_STALL_MINUTES),
                   judge=judge, gh=gh, cluster_cmd=_template(raw, "cluster_cmd"))
 
 

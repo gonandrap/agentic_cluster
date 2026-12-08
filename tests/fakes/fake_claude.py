@@ -767,6 +767,29 @@ class FakeClaude:
         self.set_state(key, roster_state, status="idle")
         return runs
 
+    def limit_turn(self, key: str, resets_at: int | None = None,
+                   roster_state: str = "failed") -> list[HookRun]:
+        """The turn's API call is refused on the account's usage limit: the synthetic
+        assistant line the real transcript writes (2.1.337: `apiError: usage_limit_reached`,
+        the reset in `apiErrorParams.rate_limit_info.resetsAt`), no tokens, then StopFailure
+        hooks. A session started just as the limit hit ends its first turn so, with 0 calls"""
+        row = self.row(key)
+        line = "You've hit your 5-hour limit · resets 7:10pm"
+        info = {"status": "rejected", **({"resetsAt": resets_at} if resets_at else {})}
+        _append(Path(row["_transcript"]), row["sessionId"], row["cwd"], [{
+            "type": "assistant", "isApiErrorMessage": True, "apiError": "usage_limit_reached",
+            "error": "rate_limit",
+            "apiErrorParams": {"rate_limit_info": info, "plan_limit_line": line},
+            "message": {"id": f"msg_{uuid.uuid4().hex[:12]}", "model": "<synthetic>",
+                        "role": "assistant", "content": [{"type": "text", "text": line}],
+                        "stop_reason": "stop_sequence",
+                        "usage": {"input_tokens": 0, "output_tokens": 0,
+                                  "cache_read_input_tokens": 0,
+                                  "cache_creation_input_tokens": 0}}}])
+        runs = self._hooks(row, "StopFailure", {"error": "rate_limit"})
+        self.set_state(key, roster_state, status="idle")
+        return runs
+
     def finish_background(self, key: str, timeout: float = 60) -> str:
         """The background command finishes (run now, in the session's cwd and env) and wakes
         the session with a task notification; the wake turn is then the test's to script"""

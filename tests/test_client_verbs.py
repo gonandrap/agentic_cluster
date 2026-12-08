@@ -384,11 +384,19 @@ def test_a_second_client_answer_is_a_follow_up_mailed_to_the_asker(cli, conn, as
     assert out["to"] == ("s-asker" if asker_live else "lead")
     q = conn.execute("SELECT state, answer FROM questions").fetchone()
     assert tuple(q) == ("answered", "wait")
-    [m] = conn.execute("SELECT to_session_id, sender, body FROM messages").fetchall()
+    [m] = conn.execute("SELECT to_session_id, sender, body FROM messages WHERE sender ="
+                       " 'client'").fetchall()
     assert m["to_session_id"] == ("s-asker" if asker_live else None) and m["sender"] == "client"
     assert m["body"] == "Follow-up to your question q-1 from the client:\nuse postgres 16"
+    # the lead's notices (sender `supervisor`, never client feedback): of the first answer, and
+    # of the follow-up when the asker got it (an ended asker's follow-up is the lead's own mail)
+    notices = [r["body"] for r in conn.execute("SELECT body FROM messages WHERE sender ="
+                                               " 'supervisor' ORDER BY id")]
+    assert len(notices) == (2 if asker_live else 1)
+    assert notices[0].startswith("The client answered question q-1, asked by the worker")
+    assert out["lead_message_id"] == (3 if asker_live else None)
     assert cli("answer", "q-1", "use postgres 16", "--command-id", "c-2")[1]["duplicate"]
-    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1 + len(notices)
     ev = [e for e in all_events(cli) if e["type"] == "client_feedback"]
     assert [(e["kind"], e["question_id"]) for e in ev] == [("follow_up", "q-1")]
 

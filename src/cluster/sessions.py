@@ -69,7 +69,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import db, events, harness, ids, layout, machines, prepush, roster, transcript, vendors
+from . import (
+    db,
+    events,
+    harness,
+    ids,
+    layout,
+    machines,
+    orderwait,
+    prepush,
+    roster,
+    transcript,
+    vendors,
+)
 from .errors import Busy, StateChanged, VerbError
 from .handover import LIVE_SESSION
 from .orders import order_row
@@ -975,6 +987,42 @@ def turn_usage_limit(path: str | None) -> str | None:
     return None
 
 
+#: What `turn_error` names the error a turn ended on
+TURN_USAGE_LIMIT, TURN_API_ERROR = "usage_limit", "api_error"
+
+
+def turn_error(path: str | None) -> tuple[str, str] | None:
+    """The error the transcript's last assistant entry is, when the turn ended on one:
+    (`usage_limit`, the text `turn_usage_limit` gives) or (`api_error`, the entry's text, such
+    as "API Error: 529"). None when the last assistant entry is a model reply, or the file
+    cannot be read. A turn that ended so did nothing after the error: no verdict, no verb"""
+    hit = turn_usage_limit(path)
+    if hit is not None:
+        return TURN_USAGE_LIMIT, hit
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - LIMIT_TAIL_BYTES))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "assistant":
+            continue
+        if not entry.get("isApiErrorMessage") and not entry.get("apiError"):
+            return None
+        content = (entry.get("message") or {}).get("content") or []
+        text = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+        return TURN_API_ERROR, (text.strip() or str(entry.get("apiError") or "API error"))[:300]
+    return None
+
+
 def reconcile_one(conn: sqlite3.Connection, session_id: str, rows: Sequence[roster.Row], *,
                   pidless_since: MutableMapping[str, float],
                   blocked_since: MutableMapping[str, float],
@@ -1139,7 +1187,11 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     waiting = row["role"] == "lead" and row["waiting_since"] is not None
     if reason is None and row["state"] == "working" and not waiting \
             and ts - activity >= stall_after:
-        reason, minutes = "stalled", int((ts - activity) // 60)
+        # paused time is no one's silence: only the order's unpaused time counts
+        quiet = (orderwait.unpaused(conn, row["order_id"], float(activity), ts)
+                 if row["order_id"] else ts - activity)
+        if quiet >= stall_after:
+            reason, minutes = "stalled", int(quiet // 60)
     flagged = row["stalled_at"] is not None and row["stalled_at"] >= activity
     if reason is None:
         if row["stalled_at"] is not None and not flagged:
@@ -1215,14 +1267,16 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
     (the latest turn with calls), and `usage` (running totals plus `api_calls`, `context_now`,
     `start_context_target`, the cache write split `cache_write_5m` / `cache_write_1h` and
     `resume_cache_writes` (the first call's cache write after each resume; these three null
-    for a session counted before they existed), and what the next read resumes from:
+    for a session counted before they existed), `by_model` (the counts per model, for
+    `prices`; null likewise), and what the next read resumes from:
     `last_message_id`, the last call counted, whose lines may continue past the offset, and
     `counted_path`), with a `session` event. The only writer of these columns (the hook
     records only `transcript_path`, at its first PostToolUse or Stop, and the turn's end). A
     file shorter than the offset, or a `transcript_path` other than the one counted, adds
     nothing: the offset moves to the file's end. Compare-and-set on the offset and `usage`,
     so two readers never count a stretch twice; None when nothing changed or another reader
-    won."""
+    won. The event carries the counted calls' first and last timestamp (`calls_first_at`,
+    `calls_last_at`). The session's subagent files are counted apart (`subagents`)."""
     row = session_row(conn, session_id)
     path = row["transcript_path"]
     if not path:
@@ -1263,6 +1317,14 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
         total["resume_cache_writes"] = writes[-MAX_RESUME_WRITES:]
     else:
         total["resume_cache_writes"] = None
+    # the counts per model (a price estimate's input): kept from the session's first count
+    # on; a session counted before it existed keeps it null rather than a partial one
+    if fresh or isinstance(total.get("by_model"), dict):
+        models = dict(total.get("by_model") or {})
+        transcript.add_by_model(models, u.by_model())
+        total["by_model"] = models
+    else:
+        total["by_model"] = None
     if u.context_now is not None:
         total["context_now"] = u.context_now
     total.update(start_context_target=target, last_message_id=u.last_message_id,
@@ -1283,6 +1345,7 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
         if cur.rowcount != 1:
             return None
         if wake is not None:
+            first_at, last_at = u.call_span()
             events.append_for_order(
                 conn, "session", row["order_id"], session_id=session_id, role=row["role"],
                 task_id=row["task_id"], parent_session_id=row["parent_session_id"],
@@ -1290,7 +1353,8 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
                 api_calls=wake.api_calls, first_call_reads=wake.first_call_reads,
                 last_call_reads=wake.last_call_reads, start_context=start,
                 start_context_target=target, usage=wake.totals(),
-                counted={**u.totals(), **split})
+                counted={**u.totals(), **split}, calls_first_at=first_at,
+                calls_last_at=last_at)
     return u
 
 
