@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import harness
-from . import REFUSAL_TOOL, hosted
+from . import CWD_IS_THE_COMMANDS, REFUSAL_TOOL, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (rust-v0.174.0)
 # Unverified on a real CLI; `scripts/probes/vendor_smoke.py codex` checks each.
@@ -123,7 +123,18 @@ PATCH_PATH_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 #: decision; a hook that runs past Codex's timeout lets the call run, D10)
 MAX_PATCH_PATHS = 5000
 #: Tools that neither write nor run anything (decision D11's allowlist)
-HARMLESS_TOOLS = ("update_plan", "todo_write", "TodoWrite", "todo_list")
+HARMLESS_TOOLS = ("update_plan", "todo_write", "TodoWrite", "todo_list",
+                  # (probed) the goal and clock tools: they neither write nor run anything
+                  "get_goal", "create_goal", "update_goal", "clockcurr_time", "clock.sleep",
+                  "clocksleep")
+#: Tools refused by name whatever their input: `write_stdin` feeds a running process input no
+#: hook sees (probed: it fires no hook today; refused should it ever reach one), and
+#: `request_user_input*` waits for a person nobody is there to be
+REFUSED_TOOLS = ("write_stdin", "request_user_input", "request_user_input_async")
+#: (probed) A shell call's PreToolUse `cwd` is the directory the command runs in (its
+#: `workdir` resolved), not the session's: the canonical payload is marked so the guard
+#: refuses a command run outside the session's own tree (`hook.CWD_IS_THE_COMMANDS`)
+COMMAND_CWD = True
 #: Tools that read one file: checked as the canonical Read of that path
 READ_TOOLS = {"view_image": "path"}
 #: Usage-limit, login and missing-CLI texts (`codex exec` stderr or a `turn.failed` message)
@@ -626,6 +637,10 @@ class Codex(hosted.Hosted):
                                      "model", "turn_id", "tool_use_id", "tool_response")
                 if k in data}
         base["hook_event_name"] = event
+        if COMMAND_CWD:
+            base[CWD_IS_THE_COMMANDS] = True
+        if event == "PreToolUse" and data.get("tool_name") in REFUSED_TOOLS:
+            raise ValueError(f"{data.get('tool_name')} is refused")
         calls = translate(data.get("tool_name"), data.get("tool_input"),
                           pre=event == "PreToolUse")
         return [json.dumps({**base, "tool_name": t, "tool_input": i}) for t, i in calls]

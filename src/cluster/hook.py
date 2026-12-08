@@ -77,6 +77,8 @@ MAX_TOUCHED = 500
 MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 #: A canonical tool an adapter emits to refuse a call (`vendors.REFUSAL_TOOL`)
 REFUSAL_TOOL = "cluster:refusal"
+#: `vendors.CWD_IS_THE_COMMANDS`
+CWD_IS_THE_COMMANDS = "cluster:cwd_is_the_commands"
 
 
 #: `cluster hook --<flag> <value>`: the identity `harness.hook_entries` registers
@@ -395,6 +397,8 @@ def pre_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str], 
                 refusal = guards.Refusal("malformed", "a bundle step returned no tool input")
                 break
             tool_input = result
+        if refusal is None and payload.get(CWD_IS_THE_COMMANDS) is True and tool == "Bash":
+            refusal = guards.command_cwd_refusal(ctx)
         if refusal is None and tool == REFUSAL_TOOL:
             given = tool_input if isinstance(tool_input, dict) else {}
             refusal = guards.Refusal(str(given.get("rule") or "malformed"),

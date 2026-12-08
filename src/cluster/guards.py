@@ -241,6 +241,7 @@ RULES: dict[str, str] = {
     "git_unreadable": "a git command the guard cannot read",
     "too_deep": "nested too deeply to check",
     "over_budget": "a call the guard cannot check within its time and size budgets",
+    "cwd_outside": "a shell command run outside the session's own tree",
     # recorded by PostToolUse, never a refusal
     "hooks_path_changed": "the clone's core.hooksPath no longer names the pinned hooks",
 }
@@ -399,6 +400,14 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
 
 def _under(p: str, root: str) -> bool:
     return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def command_cwd_refusal(ctx: Context) -> "Refusal | None":
+    """A shell command whose own working directory (`ctx.cwd`, as a CLI that reports it per
+    call gives it) lies outside the session's own places and its write area: refused"""
+    if any(_under(ctx.cwd, a) for a in (*ctx.own, *ctx.write_area)):
+        return None
+    return Refusal("cwd_outside", ctx.cwd)
 
 
 def _credentials(p: str, ctx: Context) -> bool:

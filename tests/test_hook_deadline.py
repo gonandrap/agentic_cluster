@@ -42,7 +42,8 @@ sys.exit(hook.main("hook", sys.argv[2:]))
 
 
 def _payload(tmp_path, tool_name, tool_input):
-    return {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": str(tmp_path),
+    wt = tmp_path / "ch" / "clusters" / "k-0000000a" / "wt" / "t-0000000a"  # its own tree
+    return {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": str(wt),
             "tool_name": tool_name, "tool_input": tool_input, "tool_use_id": "t1"}
 
 

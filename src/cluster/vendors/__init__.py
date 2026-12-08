@@ -33,6 +33,9 @@ KNOWN = ("claude", "codex", "agy")
 #: A canonical tool name an adapter emits to refuse a call after the others were checked:
 #: its input is `{"rule", "detail"}` (`hook.REFUSAL_TOOL`, the same text)
 REFUSAL_TOOL = "cluster:refusal"
+#: A canonical payload key an adapter sets when the payload's `cwd` is the directory the
+#: command runs in (Codex): a shell command run outside the session's own places is refused
+CWD_IS_THE_COMMANDS = "cluster:cwd_is_the_commands"
 
 
 class UnknownVendor(VerbError):

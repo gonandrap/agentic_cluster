@@ -293,8 +293,8 @@ def test_hook_payloads_keep_the_fields_and_split_a_patch():
                                         "tool_input": {"command": "ls"}})) or []
     got = json.loads(one)
     assert got == {**{k: v for k, v in base.items() if k != "extra"}, "tool_name": "Bash",
-                   "tool_input": {"command": "ls"}}
-    many = V.hook_payloads(json.dumps({**base, "tool_name": "apply_patch",
+                   "tool_input": {"command": "ls"}, "cluster:cwd_is_the_commands": True}
+    many =V.hook_payloads(json.dumps({**base, "tool_name": "apply_patch",
                                        "tool_input": {"input": PATCH}})) or []
     assert [json.loads(p)["tool_input"]["file_path"] for p in many] == [
         "src/new.py", "src/old.py", "src/moved.py", "src/gone.py"]
@@ -843,3 +843,49 @@ def test_writable_roots_hold_the_trees_gitdirs(tmp_path):
     over = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-c")
     parsed = tomllib.loads(f"v = {over['sandbox_workspace_write.writable_roots']}")["v"]
     assert parsed == roots
+
+
+def test_a_codex_shell_call_run_outside_the_sessions_tree_is_refused(worker_hook, tmp_path):
+    """R2 (probed): a Codex shell call's PreToolUse `cwd` is the directory the command runs
+    in; one outside the session's own tree and write area is refused (`cwd_outside`)"""
+    command, wt = worker_hook
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    payload = {**_codex_payload(wt, "Bash", {"command": "cat README.md"}),
+               "cwd": str(elsewhere)}
+    p = _hook_call(command, payload, wt)
+    assert p.returncode == 2 and "refused (cwd_outside)" in p.stderr, (p.stdout, p.stderr)
+    sub = wt / "src"
+    sub.mkdir()
+    payload["cwd"] = str(sub)
+    p = _hook_call(command, payload, wt)
+    assert p.returncode == 0, p.stderr
+    # a non-shell call's cwd is not a command's: its paths are checked as always
+    payload = {**_codex_payload(wt, "update_plan", {"plan": []}), "cwd": str(elsewhere)}
+    assert _hook_call(command, payload, wt).returncode == 0
+
+
+def test_the_cwd_key_is_one_constant():
+    from cluster import hook, vendors
+    assert hook.CWD_IS_THE_COMMANDS == vendors.CWD_IS_THE_COMMANDS
+    payloads = V.hook_payloads(json.dumps(
+        {"hook_event_name": "PreToolUse", "cwd": "/w", "tool_name": "Bash",
+         "tool_input": {"command": "ls"}}))
+    assert payloads is not None
+    assert json.loads(payloads[0])[vendors.CWD_IS_THE_COMMANDS] is True
+
+
+@pytest.mark.parametrize("tool", ["write_stdin", "request_user_input",
+                                  "request_user_input_async"])
+def test_tools_refused_by_name(worker_hook, tool):
+    """R14: `write_stdin` feeds a running process input no hook sees; nobody answers
+    `request_user_input*`"""
+    command, wt = worker_hook
+    p = _hook_call(command, _codex_payload(wt, tool, {"session_id": 1, "chars": "y\n"}), wt)
+    assert p.returncode == 2, (p.stdout, p.stderr)
+
+
+@pytest.mark.parametrize("tool", ["get_goal", "create_goal", "update_goal", "clockcurr_time"])
+def test_goal_and_clock_tools_are_harmless(worker_hook, tool):
+    command, wt = worker_hook
+    assert _hook_call(command, _codex_payload(wt, tool, {"x": 1}), wt).returncode == 0
