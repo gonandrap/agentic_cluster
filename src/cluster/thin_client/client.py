@@ -97,6 +97,11 @@ def checked(transport: Transport) -> Call:
     return call
 
 
+#: One tick's steps, in order (`Client.tick`)
+TICK_STEPS = ("drain_events", "judge_questions", "deliver_answers", "flush_outbox",
+              "file_learnings", "poll_prs", "remind", "release")
+
+
 class Client:
     def __init__(self, cfg: config_mod.Config, transport: Transport, gh: Gh,
                  notifier: notify.Notifier, judge: Judge, state: StateFile,
@@ -117,15 +122,15 @@ class Client:
 
     # -- one tick
 
-    def tick(self) -> None:
-        self.drain_events()
-        self.judge_questions()
-        self.deliver_answers()
-        self.flush_outbox()
-        self.file_learnings()
-        self.poll_prs()
-        self.remind()
-        self.release()
+    def tick(self, should_stop: Callable[[], bool] = lambda: False) -> list[str]:
+        """The tick's steps in order; once `should_stop` says so (SIGTERM, SIGINT) the step
+        in flight finishes and no later one starts. Each step is resumable from the state
+        file, so the next run picks up where this one stopped. Returns the steps skipped"""
+        for i, name in enumerate(TICK_STEPS):
+            if should_stop():
+                return list(TICK_STEPS[i:])
+            getattr(self, name)()
+        return []
 
     def halt(self, reason: str) -> None:
         """Stop on a contract mismatch: mark it for the inbox and tell the user"""
@@ -297,6 +302,12 @@ class Client:
                 line = (f"[stalled {oid}] {self._label(data, oid)}: session"
                         f" {e.get('session_id')} silent {e.get('minutes')} min")
             enqueue_notice(data, f"event:{e['id']}", "stalled", line, oid, project)
+        elif t == "guard_unknown" and oid:
+            enqueue_notice(data, f"event:{e['id']}", "guard_unknown",
+                           f"[guard_unknown {oid}] {self._label(data, oid)}: the push guard"
+                           f" could not check the clone {e.get('count')} ticks in a row (git"
+                           " killed or timed out); nothing is held, it keeps retrying",
+                           oid, project)
         elif t == "command_failed":
             enqueue_notice(data, f"event:{e['id']}", "command_failed",
                            f"[command_failed {oid}] {e.get('verb')} {e.get('command_id')}:"
@@ -594,7 +605,7 @@ class Client:
             data["halted"] = None
         while not should_stop():
             try:
-                self.tick()
+                self.tick(should_stop)
             except ContractMismatch as exc:
                 self.halt(str(exc))
                 return str(exc)

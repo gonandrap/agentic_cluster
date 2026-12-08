@@ -10,6 +10,7 @@ read-only per request.
 import argparse
 import ipaddress
 import json
+import signal
 import sqlite3
 import sys
 import threading
@@ -19,7 +20,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .. import CONTRACT, home, schema
+from .. import CONTRACT, home, procs, schema, units
 from . import snapshot, store
 
 DEFAULT_PORT = 8790
@@ -170,7 +171,11 @@ def _port(value: str) -> int:
 
 
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster ui [--port N] [--host 127.0.0.1] [--json]`: serve until interrupted"""
+    """`cluster ui [--port N] [--host 127.0.0.1] [--json]`: serve until interrupted
+    (Ctrl-C, SIGTERM); `cluster ui unit` prints a systemd user unit for it"""
+    if argv == ["unit"]:
+        print(units.unit_text(units.UI), end="")
+        return 0
     p = _Args(prog="cluster ui", description="the local, read-only status page")
     p.add_argument("--port", type=_port, default=DEFAULT_PORT, help="0: any free port")
     p.add_argument("--host", default=DEFAULT_HOST, help="a loopback address only")
@@ -199,13 +204,24 @@ def main(verb: str, argv: list[str]) -> int:
                           "contract": CONTRACT}), flush=True)
     else:
         print(f"cluster ui: {url} (read-only; Ctrl-C stops it)", flush=True)
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, _interrupted)
     try:
-        server.serve_forever()
+        with procs.running("ui"):
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
     return 0
+
+
+def _interrupted(*_args: Any) -> None:
+    """SIGTERM ends `serve_forever` as Ctrl-C does, so the process record is removed"""
+    raise KeyboardInterrupt
 
 
 def serve_in_thread(server: ThreadingHTTPServer) -> threading.Thread:

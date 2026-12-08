@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from . import harness
+from . import harness, interrupt
 
 #: (group, command) pairs this wrapper runs
 ALLOWED = frozenset({("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "create"),
@@ -56,6 +56,12 @@ class GhError(RuntimeError):
     def __init__(self, argv: Sequence[str], code: int, stdout: str, stderr: str) -> None:
         super().__init__(f"gh {' '.join(argv[:3])} exited {code}: {stderr.strip()[:500]}")
         self.argv, self.code, self.stdout, self.stderr = list(argv), code, stdout, stderr
+
+    @property
+    def interrupted(self) -> bool:
+        """gh did not finish (killed by a signal or after its time limit): its exit says
+        nothing about the PR, so no caller reads it as a refusal; retry"""
+        return interrupt.unknown(self.code)
 
 
 def env() -> dict[str, str]:
@@ -131,13 +137,17 @@ def run(argv: Sequence[str], *, repo: str, ok_codes: Sequence[int] = (0,),
     while True:
         limit = min(TIMEOUT_S, deadline - CLOCK())
         if limit <= 0:
-            raise GhError(full[1:], 124, "", f"{KILLED}: the call's {int(TOTAL_S)} s budget")
+            raise GhError(full[1:], interrupt.TIMED_OUT, "",
+                          f"{KILLED}: the call's {int(TOTAL_S)} s budget")
         try:
             p = subprocess.run(full, capture_output=True, text=True, env=env(), timeout=limit)
         except subprocess.TimeoutExpired:
-            raise GhError(full[1:], 124, "", f"{KILLED} ({int(limit)} s)") from None
+            raise GhError(full[1:], interrupt.TIMED_OUT, "",
+                          f"{KILLED} ({int(limit)} s)") from None
         if p.returncode in ok_codes:
             return p
+        if interrupt.signalled(p.returncode):  # killed: never retried blindly, never a verdict
+            raise GhError(full[1:], p.returncode, p.stdout, p.stderr)
         # a merge or a close is never retried blindly: the caller re-reads the PR first
         backoff = BACKOFF_S * (2 ** attempt)
         if (attempt < RETRIES and _transient(p) and argv[:2] not in (["pr", "merge"],
