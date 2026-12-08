@@ -315,32 +315,18 @@ def test_reads_and_children_refused_as_for_claude(g, command, rule):
     assert g(command) == rule
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT (parity, D46): interpreter code naming a Codex or Gemini login is not refused; "
-    "the mention scan of `python -c`/`node -e` knows `.config/gh` and `git-credentials` "
-    "(credentials) but not `auth.json`/`oauth_creds.json`, so the login of the user's Codex "
-    "can be printed from any session of any vendor"))
 @pytest.mark.parametrize("login", ["{h}/.codex/auth.json", "{n}/auth.json",
                                    "{h}/.gemini/oauth_creds.json"])
 def test_interpreter_reads_of_vendor_logins_are_refused(g, login):
     assert g(f"python3 -c \"print(open('{login}').read())\"") == "credentials"
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT (fails open): a glob into a session host directory is not refused: the glob is "
-    "tested against probe paths that hold only `<hosts>/x`, so `cat <hosts>/*/codex-home/"
-    "auth.json` prints the user's Codex login through the session's auth.json link, while "
-    "`cat <hosts>/s-1/codex-home/auth.json` and `cat ~/.codex/auth*` are refused"))
 @pytest.mark.parametrize("command", ["cat {ch}/clusters/*/hosts/*/codex-home/auth.json",
                                      "cat {s}/auth*", "cat {s}/*"])
 def test_a_glob_into_host_directories_is_refused(g, command):
     assert g(command) is not None
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT (parity): `vendor_child` is weaker than `claude_child`: `$(which codex)`, "
-    "`python -c \"os.system('codex ...')\"` and `node .../@openai/codex/bin/codex.js` pass, "
-    "while the same forms for `claude` are refused (the mention scan names only claude)"))
 @pytest.mark.parametrize("command", [
     "$(which codex) exec hi", "python3 -c \"import os; os.system('codex exec hi')\"",
     "node /usr/local/lib/node_modules/@openai/codex/bin/codex.js exec hi"])
@@ -348,9 +334,6 @@ def test_vendor_children_are_refused_as_claude_is(g, command):
     assert g(command) == "vendor_child"
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT (parity): interpreter code writing `~/.codex/config.toml` passes while the same "
-    "for `~/.claude/settings.json` is refused (claude_settings)"))
 def test_interpreter_writes_to_the_codex_config_are_refused(g):
     assert g("python3 -c \"open('{h}/.claude/settings.json','w').write('x')\"") is not None
     assert g("python3 -c \"open('{h}/.codex/config.toml','w').write('x')\"") is not None

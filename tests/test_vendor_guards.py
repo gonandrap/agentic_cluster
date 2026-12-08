@@ -278,3 +278,78 @@ def test_a_recursive_read_of_an_unknown_sessions_directory_is_refused(g):
 def test_only_agents_override_is_a_guarded_name(g):
     assert g.bash('echo x > "$X/AGENTS.md"') is None
     assert g.bash('echo x > "$X/AGENTS.override.md"') == "path_unreadable"
+
+
+# -- F25: only trusted places leave a CLI home out of the guarded list
+
+
+@pytest.mark.parametrize("cwd", ["{h}/.gemini", "{h}/.gemini/tmp", "{h}/.codex", "{n}",
+                                 "{n}/sessions"])
+def test_a_reported_cwd_inside_a_cli_home_keeps_it_guarded(g, cwd):
+    c = guards.context(g.env, g.fmt(cwd))
+    assert f"{g.h}/.gemini" in c.vendor_homes and f"{g.h}/.codex" in c.vendor_homes
+    assert str(g.n) in c.vendor_homes
+    for command in ("cat {h}/.gemini/settings.json", "cat {h}/.codex/config.toml",
+                    "cat {n}/config.toml"):
+        r = guards.check_command(g.fmt(command), c).refusal
+        assert r is not None and r.rule in ("vendor_home", "transcripts"), command
+
+
+def test_a_home_left_out_of_the_guarded_list_keeps_its_logins(tmp_path):
+    g = G(tmp_path, CLUSTER_VENDOR_HOME=str(tmp_path / "h"))
+    assert str(g.h) not in g.c.vendor_homes and str(g.h) in g.c.codex_homes
+    assert g.bash("cat {h}/auth.json") == "credentials"
+    c = guards.Context(**{**g.c.__dict__, "vendor_homes": ()})
+    for path in ("{h}/.gemini/oauth_creds.json", "{h}/.gemini/google_accounts.json",
+                 "{h}/.gemini/.env", "{h}/.codex/auth.json"):
+        r = guards.check_command(g.fmt(f"cat {path}"), c).refusal
+        assert r is not None and r.rule == "credentials", path
+
+
+# -- F26: hook-time work is bounded, and over a budget the call is refused
+
+
+def test_a_glob_over_its_entry_budget_is_refused(g, monkeypatch):
+    many = g.wt / "many"
+    many.mkdir()
+    for i in range(50):
+        (many / f"f{i}").write_text("x")
+    assert g.bash("cat {wt}/many/*") is None
+    monkeypatch.setattr(guards, "MAX_GLOB_ENTRIES", 10)
+    assert g.bash("cat {wt}/many/*") == "over_budget"
+    assert g.tool("Bash", command="cat {wt}/many/*") == "over_budget"
+
+
+def test_a_check_past_its_deadline_is_refused(g, monkeypatch):
+    monkeypatch.setattr(guards, "CHECK_DEADLINE_S", -1.0)
+    assert g.bash("cat {wt}/src/*") == "over_budget"
+    assert g.tool("Read", file_path="{wt}/README.md") == "over_budget"
+
+
+@pytest.mark.parametrize("command", [
+    "cat {wt}/*/*/*/*/*/x", "cat /usr/**/x", "ls /Volumes/*",
+    "ls /net/*/x", "ls /System/Volumes/Data/home/*"])
+def test_globs_the_guard_will_not_walk_are_refused(g, command):
+    assert g.bash(command) == "over_budget"
+
+
+@pytest.mark.parametrize("command", ["cat {h}/**/x", "cat /**/*/**/x"])
+def test_globs_reaching_a_guarded_root_are_refused_before_any_walk(g, command):
+    assert g.bash(command) == "transcripts"
+
+
+def test_a_double_star_under_the_tree_is_walked(g):
+    assert g.bash("cat {wt}/**/*.py") is None
+    assert g.bash("cat src/**/*.py") is None
+
+
+def test_too_many_paths_to_resolve_is_refused(g, monkeypatch):
+    monkeypatch.setattr(guards, "MAX_REALPATHS", 5)
+    guards._read_realpath.cache_clear()  # noqa: SLF001
+    assert g.bash("cat " + " ".join(f"f{i}" for i in range(20))) == "over_budget"
+
+
+def test_a_mention_scan_over_its_size_is_refused(g, monkeypatch):
+    monkeypatch.setattr(guards, "MAX_SCAN", 100)
+    assert g.bash("python3 -c \"print('" + "x" * 200 + "')\"") == "over_budget"
+    assert g.bash("python3 -c \"print('x')\"") is None

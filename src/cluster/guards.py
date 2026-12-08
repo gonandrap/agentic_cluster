@@ -75,16 +75,22 @@ Refused, for every tool call of every cluster session (subagents included):
   `.git/config` may be read.
 - The other CLIs' homes, whatever the order's vendor (`vendor_home`): `~/.codex`, `~/.gemini`,
   the user's Codex home the hook command names (`--vendor-home`), the `$CODEX_HOME` of the
-  hook's own environment (an addition; one at or above the session's own places is left
-  out), each with its real path: never read or written, by any tool (the CLIs read their
+  hook's own environment (an addition; one at or above the session's own places, as the hook
+  command names them, never the cwd the payload reports, is left out, its logins still
+  guarded), each with its real path: never read or written, by any tool (the CLIs read their
   own homes without the tools; no file is allowed yet). Transcripts and logins in them are
   reported by their own rules first. A shell word expanding `$CODEX_HOME` (the session's own
   home, `${CODEX_HOME...}`, a substitution naming it), and interpreter code naming
   `CODEX_HOME`, are refused as the home is.
 - Globs: a glob is refused when it matches a guarded probe path, when it can reach a guarded
   root (transcripts, any cluster's host directories, a login, a CLI home), from its literal
-  prefix or that prefix's real path, or when one of its first matches on disk is guarded or
-  links to a login, a CLI home or the transcripts.
+  prefix or that prefix's real path, or when one of its matches on disk is guarded or links
+  to a login, a CLI home or the transcripts.
+- Budgets (one constants block): one call's checks have a deadline, globs a number of entries
+  listed and of wildcard components, real paths a count, the mention scan a size; a `**`
+  outside the session's own tree, or a glob listing an automount root (`/home`, `/net`,
+  `/Volumes`), is not walked. Over any of them the call is refused (`over_budget`): a hook
+  that times out fails open on some CLIs.
 - `apply_patch` / `applypatch` run as a program in any position (`xargs apply_patch`, `sh -c
   'apply_patch ...'`, `$(which apply_patch)`, interpreter code), for every vendor: the Codex
   adapter turns the plain tool call into Write/Edit before the guard. Reported last, so a
@@ -123,8 +129,8 @@ an extraction into the working directory (`unzip`, `python -m zipfile`) or a pro
 output file; a patch file's content (`git apply p.diff` on a line that names no guarded
 path); a token already in the environment (`$GH_TOKEN`) used by Python or curl; anything a
 program decides at run time; a guarded name built from pieces (`'.co'+'dex'`) or a variable
-read indirectly (`${!name}`, `printenv CODEX_HOME | xargs ...`); a glob whose guarded match
-lies past the first matches expanded, or is reached by zsh's `**` through a link.
+read indirectly (`${!name}`, `printenv CODEX_HOME | xargs ...`); a guarded file reached by
+zsh's `**` through a link below the first level.
 A bare `auth.json` in interpreter code is not a login (any project may have one): only beside
 a Codex home's name or path.
 Interpreter code fed from a here-document that only mentions `git push` as text is refused
@@ -137,11 +143,10 @@ layers.
 """
 
 import functools
-import glob
-import itertools
 import os
 import posixpath
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -234,6 +239,7 @@ RULES: dict[str, str] = {
     "cluster_role": "this role may not call that verb",
     "git_unreadable": "a git command the guard cannot read",
     "too_deep": "nested too deeply to check",
+    "over_budget": "a call the guard cannot check within its time and size budgets",
     # recorded by PostToolUse, never a refusal
     "hooks_path_changed": "the clone's core.hooksPath no longer names the pinned hooks",
 }
@@ -289,6 +295,9 @@ class Context:
     #: `claude_dirs` are; `codex_homes` also hold a login (`auth.json`)
     vendor_homes: tuple[str, ...] = ()
     codex_homes: tuple[str, ...] = ()
+    #: Every Gemini home, unfiltered: its logins are refused even when `vendor_homes` leaves
+    #: the home out (as `codex_homes` keep theirs)
+    gemini_homes: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -353,9 +362,11 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         named = _norm(env["CLUSTER_VENDOR_HOME"])
         codex_homes += [named, _norm(os.path.realpath(named))]
     # a home at or above the session's own places would refuse everything: it keeps only its
-    # login and transcripts. The hook's own `$CODEX_HOME` only adds (a Codex session's is its
-    # host directory, already guarded; one at or above the session's places is ignored)
-    anchors = (user_home, ch, here, *own)
+    # login and transcripts. The places are the trusted ones (the hook command's identity),
+    # never the payload's cwd, which the session reports. The hook's own `$CODEX_HOME` only
+    # adds (a Codex session's is its host directory, already guarded; one at or above the
+    # session's places is ignored)
+    anchors = (user_home, ch, *own)
 
     def above(d: str) -> bool:
         return any(_under(a, d) for a in anchors)
@@ -365,8 +376,8 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         codex_homes += [d for d in (given, _norm(os.path.realpath(given)))
                         if not above(d) and not _under(d, ch)]
     codex_homes = list(dict.fromkeys(codex_homes))
-    vendor_homes = [d for d in (*codex_homes, *(f"{h}/.gemini" for h in homes))
-                    if not above(d)]
+    gemini_homes = [f"{h}/.gemini" for h in homes]
+    vendor_homes = [d for d in (*codex_homes, *gemini_homes) if not above(d)]
     transcripts = [d + "/projects" for d in claude_dirs]
     transcripts += [f"{d}/{s}" for d in codex_homes for s in CODEX_TRANSCRIPTS]
     transcripts += [f"{h}/.gemini/{s}" for h in homes for s in GEMINI_TRANSCRIPTS]
@@ -377,7 +388,8 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         transcripts=tuple(dict.fromkeys(transcripts)),
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
         git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
-        vendor_homes=tuple(dict.fromkeys(vendor_homes)), codex_homes=tuple(codex_homes))
+        vendor_homes=tuple(dict.fromkeys(vendor_homes)), codex_homes=tuple(codex_homes),
+        gemini_homes=tuple(gemini_homes))
 
 
 # -- paths
@@ -397,8 +409,9 @@ def _credentials(p: str, ctx: Context) -> bool:
         or any(p == d + "/auth.json" for d in ctx.codex_homes)
         or any(p == d + "/.credentials.json" for d in ctx.claude_dirs)
         or ((name == ".env" or name.startswith(".env.")) and any(
-            _under(p, d) for d in (*ctx.claude_dirs, *ctx.codex_homes, *ctx.vendor_homes)))
-        or any(_gemini_login(p, d) for d in ctx.vendor_homes if d.endswith("/.gemini")))
+            _under(p, d) for d in (*ctx.claude_dirs, *ctx.codex_homes, *ctx.gemini_homes,
+                                   *ctx.vendor_homes)))
+        or any(_gemini_login(p, d) for d in ctx.gemini_homes))
 
 
 def _login_files(ctx: Context) -> list[str]:
@@ -408,8 +421,7 @@ def _login_files(ctx: Context) -> list[str]:
             *(d + "/credentials" for d in ctx.git_config_dirs),
             *(d + "/auth.json" for d in ctx.codex_homes),
             *(d + "/.credentials.json" for d in ctx.claude_dirs),
-            *(f"{d}/{n}" for d in ctx.vendor_homes if d.endswith("/.gemini")
-              for n in GEMINI_LOGINS)]
+            *(f"{d}/{n}" for d in ctx.gemini_homes for n in GEMINI_LOGINS)]
 
 
 def _gemini_login(p: str, gemini: str) -> bool:
@@ -445,11 +457,61 @@ APPLY_PATCH = frozenset({"apply_patch", "applypatch"})
 READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_home"})
 
 
+# -- budgets: hook-time work driven by what the session wrote is bounded; over a budget the
+# call is refused (`over_budget`), never allowed: a hook that times out fails open on Codex
+
+#: Wall-clock seconds for one tool call's checks: far below the hook timeouts (Codex: 600),
+#: above a slow mount's lookups (an automounted home answers in seconds under load)
+CHECK_DEADLINE_S = 10.0
+#: Directory entries a glob's expansion may visit, over all globs of one call
+MAX_GLOB_ENTRIES = 20_000
+#: Wildcard path components in one glob
+MAX_GLOB_WILDCARDS = 4
+#: Real paths resolved for one call (each may touch the disk, a mount or the network)
+MAX_REALPATHS = 4096
+#: Characters of text the mention scan reads (interpreter code, unparseable lines)
+MAX_SCAN = 1_000_000
+#: Directories a glob never lists: listing them mounts every entry
+AUTOMOUNT_ROOTS = ("/home", "/net", "/Volumes", "/System/Volumes/Data/home")
+
+
+class OverBudget(Exception):
+    """A check would cost more than its budget"""
+
+
+class _Budget:
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.deadline = time.monotonic() + CHECK_DEADLINE_S
+        self.entries = 0
+        self.realpaths = 0
+
+    def spend(self, entries: int = 0, realpaths: int = 0) -> None:
+        self.entries += entries
+        self.realpaths += realpaths
+        if self.entries > MAX_GLOB_ENTRIES:
+            raise OverBudget(f"a glob lists more than {MAX_GLOB_ENTRIES} entries")
+        if self.realpaths > MAX_REALPATHS:
+            raise OverBudget(f"more than {MAX_REALPATHS} paths to resolve")
+        if time.monotonic() > self.deadline:
+            raise OverBudget(f"checks take more than {CHECK_DEADLINE_S}s")
+
+
+_budget = _Budget()
+
+
+def _realpath(p: str) -> str:
+    _budget.spend(realpaths=1)
+    return os.path.realpath(p)
+
+
 @functools.lru_cache(maxsize=4096)
 def _read_realpath(p: str) -> str:
     """A read's real path, once per path per process (a hook is one process per tool call;
     every word read as a path is resolved, and a lookup can cost a network or automount)"""
-    return os.path.realpath(p)
+    return _realpath(p)
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
@@ -544,14 +606,49 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
     return out
 
 
-#: How many paths of a glob are expanded on disk and checked through their links
-MAX_GLOB = 256
+@functools.lru_cache(maxsize=1024)
+def _comp_regex(comp: str) -> re.Pattern[str]:
+    return _glob_regex(comp)
 
 
 def _glob_comp(comp: str, name: str) -> bool:
     if not any(c in comp for c in "*?["):
         return comp == name
-    return bool(_glob_regex(comp).fullmatch(name))
+    return bool(_comp_regex(comp).fullmatch(name))
+
+
+def _expand(p: str, ctx: Context) -> list[str]:
+    """An absolute glob's matches on disk, as the shell finds them (a `**` as `*`), within
+    the budget: OverBudget for too many wildcards, a `**` outside the session's own tree, an
+    automount root to list, or too many entries or too long"""
+    comps = [c for c in p.split("/") if c]
+    wild = [i for i, c in enumerate(comps) if any(x in c for x in "*?[")]
+    if len(wild) > MAX_GLOB_WILDCARDS:
+        raise OverBudget(f"a glob with more than {MAX_GLOB_WILDCARDS} wildcard components")
+    if "**" in comps:
+        cut = "/" + "/".join(comps[:comps.index("**")])
+        if not any(_under(cut, a) for a in (*ctx.own, *ctx.write_area)):
+            raise OverBudget("a `**` outside the session's own tree")
+    paths = [""]
+    for i, c in enumerate(comps):
+        if i not in wild:
+            paths = [f"{b}/{c}" for b in paths]
+            continue
+        found: list[str] = []
+        for b in paths:
+            d = b or "/"
+            if d in AUTOMOUNT_ROOTS:
+                raise OverBudget(f"a glob listing {d}")
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        _budget.spend(entries=1)
+                        if _glob_comp(c, e.name):
+                            found.append(f"{b}/{e.name}")
+            except OSError:
+                continue
+        paths = found
+    return [m for m in paths if os.path.lexists(m)]
 
 
 def _reaches(pattern: str, root: str, above: bool = False) -> bool:
@@ -603,8 +700,7 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool) -> str | None:
         if rule:
             return rule
     if p.startswith("/") and OPAQUE not in p:
-        for match in itertools.islice(glob.iglob(p), MAX_GLOB):
-            m = _norm(match)
+        for m in _expand(p, ctx):
             rule = path_rule(m, ctx, write)
             if rule is None:
                 real = _read_realpath(m)
@@ -637,7 +733,7 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
             continue
         rule = path_rule(p, ctx, write)
         if rule is None and OPAQUE not in p and (write or not variant.startswith("-")):
-            real = os.path.realpath(p) if write else _read_realpath(p)
+            real = _realpath(p) if write else _read_realpath(p)
             if real != p:
                 rule = path_rule(real, ctx, write)
                 if not write and rule not in READ_GUARDED:
@@ -700,6 +796,8 @@ _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bc
 
 def mention_rule(text: str, ctx: Context) -> str | None:
     """A rule the text names, for text that is not checked as commands"""
+    if len(text) > MAX_SCAN:
+        raise OverBudget(f"more than {MAX_SCAN} characters to scan")
     for rule, rx in _MENTIONS:
         if rx.search(text):
             return rule
@@ -1977,7 +2075,7 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
     p = _norm(path if path.startswith("/") else f"{ctx.cwd}/{path}")
     rule = path_rule(p, ctx, write)
     if rule is None:
-        real = os.path.realpath(p)
+        real = _realpath(p)
         if real != p:
             rule = path_rule(real, ctx, write)
     return rule
@@ -2008,7 +2106,16 @@ def _mcp(tool_name: str, tool_input: dict[str, Any], ctx: Context) -> Decision:
 
 
 def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
-    """Allow, allow with a verb record, or refuse; pure but for reading a symlink's target"""
+    """Allow, allow with a verb record, or refuse; pure but for reading the disk (a link's
+    target, a glob's matches), within the budgets"""
+    _budget.reset()
+    try:
+        return _decide(tool_name, tool_input, ctx)
+    except OverBudget as e:
+        return Decision(Refusal("over_budget", str(e)))
+
+
+def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
     if not isinstance(tool_name, str) or not tool_name or not isinstance(tool_input, dict):
         return Decision(Refusal("malformed"))
     if tool_name.startswith("mcp__"):
@@ -2029,7 +2136,7 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     continue
                 value = ctx.home + value[1:] if value.startswith("~") else value
                 p = _norm(value if value.startswith("/") else f"{ctx.cwd}/{value}")
-                real = os.path.realpath(p)
+                real = _realpath(p)
                 if _credentials(p, ctx) or _credentials(real, ctx):
                     return Decision(Refusal("credentials", tool_name))
                 # a glob reaches whatever lies under its literal prefix (and that prefix's
@@ -2037,7 +2144,7 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 # a CLI home reaches them too
                 cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
                 prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
-                prefixes = (prefix, os.path.realpath(prefix))
+                prefixes = (prefix, _realpath(prefix))
                 recursive = tool_name in ("Grep", "Glob") or cut < len(p)
                 for rule, roots in (("transcripts", ctx.transcripts),
                                     ("vendor_home", ctx.vendor_homes)):
@@ -2053,12 +2160,20 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
     if "command" in tool_input:
         if not isinstance(command, str):
             return Decision(Refusal("malformed", "command is not a string"))
-        return check_command(command, ctx, bash=tool_name == "Bash")
+        return _check_command(command, ctx, bash=tool_name == "Bash")
     return Decision()
 
 
 def check_command(command: str, ctx: Context, bash: bool = True) -> Decision:
     """A Bash (or Monitor) command: refused, or allowed with the session verb it runs"""
+    _budget.reset()
+    try:
+        return _check_command(command, ctx, bash)
+    except OverBudget as e:
+        return Decision(Refusal("over_budget", str(e)))
+
+
+def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
     checker = _Checker(ctx, command)
     refusal = checker.shell(command, ctx.cwd, 0)
     if refusal:
