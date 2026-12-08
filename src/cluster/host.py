@@ -72,7 +72,11 @@ STDERR_TAIL = 4000
 RETRY_MARGIN_S = 60.0
 CONTINUE = "The usage limit has reset; continue."
 #: Failures the host pauses the order for (a usage limit: reconcile does, from the transcript)
-PAUSES = ("auth_failed", "cli_missing", "config_invalid", "codex_catalog_missing")
+#: The session changed the files the host wrote for its CLI outside the host directory
+#: (agy's `.agents/hooks.json`): the order pauses (D76)
+FILES_CHANGED = "vendor_files_changed"
+PAUSES = ("auth_failed", "cli_missing", "config_invalid", "codex_catalog_missing",
+          FILES_CHANGED)
 LOCK = "host.lock"
 #: The thread's running usage totals after its last completed turn (a CLI reporting totals per
 #: thread, not per turn: `Hosted.turn_usage` takes the difference)
@@ -526,15 +530,38 @@ class Host:
             raise RuntimeError(f"no hosted adapter for vendor {spec.get('vendor')!r}")
         return found
 
+    def _roots(self) -> list[str]:
+        """Where the composed files may be: this directory, and the adapter's `file_roots`"""
+        extra = self.adapter(self._spec).file_roots(self._spec) if self._spec else ()
+        return [os.path.realpath(self.dir), *(str(r) for r in extra)]
+
     def write_files(self) -> None:
-        """The CLI's own files, from memory, inside this directory only"""
-        root = os.path.realpath(self.dir)
+        """The CLI's own files, from memory, inside this directory or the adapter's roots
+        only (a parent that resolves elsewhere, through a link, is refused)"""
+        roots = self._roots()
         for name, text in self.files.items():
             target = Path(name)
             parent = os.path.realpath(target.parent)
-            if not target.is_absolute() or not (parent + "/").startswith(root + "/"):
+            if not target.is_absolute() or not any((parent + "/").startswith(r + "/")
+                                                   for r in roots):
                 raise RuntimeError(f"a composed file outside the host directory: {name}")
             write_text(target, text)
+
+    def files_changed(self) -> list[str]:
+        """The composed files outside this directory (the adapter's roots) that are no longer
+        what the host wrote: changed, removed, or replaced by a link"""
+        own = os.path.realpath(self.dir) + "/"
+        changed = []
+        for name, text in self.files.items():
+            if (os.path.realpath(Path(name).parent) + "/").startswith(own):
+                continue
+            try:
+                same = not Path(name).is_symlink() and Path(name).read_text() == text
+            except (OSError, UnicodeDecodeError):
+                same = False
+            if not same:
+                changed.append(name)
+        return changed
 
     # -- the loop
 
@@ -746,7 +773,15 @@ class Host:
             self.files = adapter.turn_files(spec, self.files)
         except (OSError, ValueError) as e:
             self.note(f"the CLI's files were not refreshed: {e}")
-        self.write_files()  # whatever the session did to them since the last turn
+        try:
+            self.write_files()  # whatever the session did to them since the last turn
+        except (OSError, RuntimeError) as e:
+            if not adapter.file_roots(spec):
+                raise
+            self.update(status="busy", failure=None, turn_started_at=time.time())
+            self._failed(spec, self.st.get("vendor_session_id"), FILES_CHANGED,
+                         f"the session's {adapter.name} files could not be written: {e}", None)
+            return
         state = self.update(status="busy", failure=None, turn_started_at=time.time(),
                             turns=int(self.st.get("turns") or 0) + 1)
         vsid = state.get("vendor_session_id")
@@ -761,6 +796,8 @@ class Host:
         self.timed_out = False
         try:
             argv = adapter.turn_argv(spec, vsid)
+            if not adapter.prompt_on_stdin:
+                argv = adapter.with_prompt(argv, text)
         except ValueError as e:
             argv, failure, rc = [adapter.cli], f"no turn: {e}", None
         self.note(f"turn {state['turns']}: {argv[:3]} resume={bool(vsid)}")
@@ -788,7 +825,7 @@ class Host:
                 done = threading.Event()
                 watch = threading.Thread(target=self._watch, args=(child, done), daemon=True)
                 watch.start()
-                self._feed(child, text)
+                self._feed(child, text if adapter.prompt_on_stdin else "")
                 assert child.stdout is not None
                 for line in child.stdout:
                     self.last_output = time.monotonic()
@@ -812,6 +849,8 @@ class Host:
                 rc = child.wait()
                 done.set()
                 watch.join(1.0)
+                if self.interrupted:  # a CLI that obeyed the stop may orphan its tool
+                    self._kill_turn()  # command (agy: its own session); `kill_tree`'s checks
         self.child = None
         self.update(child=None)
         if total is not None:
@@ -824,6 +863,12 @@ class Host:
                                                   "model": spec.get("model") or adapter.name,
                                                   "content": [{"type": "text", "text": said}],
                                                   "usage": usage}})
+        changed = self.files_changed()
+        if changed:  # whatever else the turn did: the session touched its own guard
+            self.note(f"{FILES_CHANGED}: {changed}")
+            self._failed(spec, vsid, FILES_CHANGED, "the session changed the files the"
+                         f" cluster wrote for its CLI: {', '.join(changed)[:300]}", rc)
+            return
         if self.stopping:
             self.note("stopped mid-turn")
             return
@@ -851,6 +896,16 @@ class Host:
         self._stop_hook("StopFailure", spec, vsid)
         if code in PAUSES:
             self._pause_order(spec, code, record["detail"])
+        self.update(status="idle", failure=record, turn_ended_at=time.time())
+
+    def _failed(self, spec: dict[str, Any], vsid: Any, code: str, detail: str,
+                rc: int | None) -> None:
+        """A turn that failed for a reason the host found itself (not the CLI's)"""
+        record = {"code": code, "detail": detail[:500], "rc": rc, "at": time.time()}
+        self.note(f"turn failed: {code}: {detail[:200]}")
+        self._stop_hook("StopFailure", spec, vsid)
+        if code in PAUSES:
+            self._pause_order(spec, code, detail)
         self.update(status="idle", failure=record, turn_ended_at=time.time())
 
     def _feed(self, child: subprocess.Popen[bytes], text: str) -> None:
