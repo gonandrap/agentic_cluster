@@ -208,7 +208,8 @@ def render(r: dict[str, Any]) -> str:
     out += _table(["round", "role", *USAGE_HEAD], usage_rows)
     out += ["", f"Totals: {t['rounds']} rounds, {t['prs']} PRs, {t['review_rounds']} reviews,"
             f" first pass {_rate(t['first_pass_rate'], t['first_pass_prs'], t['reviewed_prs'])},"
-            f" {t['ci_red_repairs']} CI-red repairs",
+            f" {t['ci_red_repairs']} CI-red repairs"
+            + (f", {t['redrives']} review re-drives" if t.get("redrives") else ""),
             f"  wait {_dur(t['wait_before_review_s'])}, review time"
             f" {_dur(t['review_time_s'])}, repair {_dur(t['repair_time_s'])}"
             " (summed over the reviewed PRs)",

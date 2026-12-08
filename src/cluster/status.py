@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, graph, machines, telemetry, whyheld
+from . import CONTRACT, db, graph, machines, stalls, telemetry, whyheld
 from .errors import VerbError
 
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
@@ -27,7 +27,8 @@ def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str,
 
 
 def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
-             held_why: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+             held_why: dict[str, dict[str, Any]] | None = None,
+             stall_s: float | None = None, now: float | None = None) -> dict[str, Any]:
     oid = o["order_id"]
     sessions = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                             (oid,)).fetchall()
@@ -65,6 +66,12 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
     waiting = graph.order_wait(conn, o)
     if waiting is not None:
         out["waiting"] = waiting
+    # additive: only on a live order with no progress for `stall_minutes` (unpaused time)
+    if stall_s is not None:
+        stall = stalls.order_stall(conn, o, db.now() if now is None else now, stall_s)
+        if stall is not None:
+            out["stalled"] = {k: stall[k] for k in ("since", "minutes", "waiting_on",
+                                                    "detail")}
     return out
 
 
@@ -98,7 +105,8 @@ def _project(conn: sqlite3.Connection, project: str, order_id: str | None,
             (project, *terminal)).fetchall()
     why = whyheld.project_held(conn, project, loop) if held else {}
     return {"live_count": live, "held": held,
-            "clusters": [_cluster(conn, o, why) for o in rows], "edges": _edges(conn, project)}
+            "clusters": [_cluster(conn, o, why, stalls.threshold_s(loop)) for o in rows],
+            "edges": _edges(conn, project)}
 
 
 def status(conn: sqlite3.Connection, project: str | None = None,

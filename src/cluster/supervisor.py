@@ -37,6 +37,9 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `unpause`: sessions a pause stopped mid-turn resumed (`claude --resume`), resting ones not.
 - `turns`: at each turn end, `record_usage` and `refresh_from_worktree` (`git diff`); a
   session that ended or was lost is counted once more (`record_usage`), turn end or not.
+- `redrive`: a turn that ended on the usage limit pauses its order (`usage_limit`) until the
+  reset; a lead's, worker's or integrator's turn that ended on another API error is mailed to
+  continue, `review_redrives` times at most (`redrive.session_errors`).
 - `stalled`: what reconcile flagged stalled or blocked gets one nudge, later a
   second event for the client.
 - `graph`: `graph.tick`.
@@ -97,10 +100,12 @@ from . import (
     handover,
     layout,
     machines,
+    orderwait,
     overlap,
     prepush,
     questions,
     queue,
+    redrive,
     reopen,
     roster,
     sessions,
@@ -127,8 +132,8 @@ from .lead_verbs import task_overrides
 from .orders import order_row
 
 STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
-          "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "stalled",
-          "graph", "tasks", "queue", "cleanup")
+          "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "redrive",
+          "stalled", "graph", "tasks", "queue", "cleanup")
 LOCK_NAME = "supervisor.lock"
 #: Order states whose sessions work
 ACTIVE = ("running", "finishing")
@@ -208,6 +213,12 @@ class Config:
     #: Seconds between two reads of a red final PR's checks while its order is back in
     #: `running` (`queue._red_watch`)
     red_watch_s: float = queue.RED_WATCH_S
+    #: An assigned reviewer idle this long with no verdict is re-driven (woken, or replaced
+    #: when it made no API call), and `review_redrives` re-drives per PR head before the
+    #: review is escalated to the lead and the client (`redrive`); the same bound caps the
+    #: re-drives of a session's turns that ended on an API error
+    reviewer_idle_s: float = redrive.REVIEWER_IDLE_S
+    review_redrives: int = redrive.REDRIVES
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
     #: Transient setup failures (git) before a `starting` order fails
@@ -265,6 +276,8 @@ class Supervisor:
         self.blocked_since: dict[str, float] = {}
         #: session id -> (last turn end, ended): what `stage_turns` last counted
         self.turns: dict[str, tuple[float | None, bool]] = {}
+        #: session id -> the turn end whose transcript `stage_redrive` already read
+        self.error_turns: dict[str, float] = {}
         self.threads: dict[str, threading.Thread] = {}
         self.queue_results: dict[str, Any] = {}
         self.ticks = 0
@@ -966,6 +979,13 @@ class Supervisor:
             out[sid] = done
         return out
 
+    def stage_redrive(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """A session whose turn ended on the usage limit pauses its order until the reset; a
+        lead, worker or integrator whose turn ended on another API error is mailed to continue,
+        bounded (`redrive.session_errors`). A reviewer's other errors: the queue's review step"""
+        return redrive.session_errors(conn, now, bound=self.config.review_redrives,
+                                      checked=self.error_turns)
+
     def stage_stalled(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Reconcile flags a stalled or blocked session (`stalled_at`, one `stalled` event);
         the supervisor sends it one nudge, and `stall_surface_s` later, still flagged, a
@@ -984,21 +1004,23 @@ class Supervisor:
                 if mark.get("at") != s["stalled_at"]:
                     mark = {"at": s["stalled_at"]}
                 if not mark.get("nudged"):
-                    minutes = max(1, int((now - float(s["last_hook_at"] or s["created_at"]))
+                    minutes = max(1, int(orderwait.unpaused(
+                        conn, s["order_id"], float(s["last_hook_at"] or s["created_at"]), now)
                                          // 60))
                     qs.tell(conn, s["order_id"], NUDGE.format(minutes=minutes), now, to=sid)
                     mark["nudged"] = now
                     out[sid] = "nudged"
-                elif (not mark.get("surfaced")
-                      and now - float(s["stalled_at"]) >= self.config.stall_surface_s):
+                elif (not mark.get("surfaced") and orderwait.unpaused(
+                        conn, s["order_id"], float(s["stalled_at"]), now)
+                      >= self.config.stall_surface_s):
                     first = next((json.loads(r["payload"]) for r in conn.execute(
                         "SELECT payload FROM events WHERE type = 'stalled' AND order_id = ?"
                         " ORDER BY id DESC", (s["order_id"],))
                         if json.loads(r["payload"]).get("session_id") == sid), {})
+                    quiet = orderwait.unpaused(conn, s["order_id"], float(s["stalled_at"]), now)
                     events.append_for_order(
                         conn, "stalled", s["order_id"], ts=now, session_id=sid,
-                        minutes=int((now - float(s["stalled_at"])) // 60) + int(
-                            first.get("minutes") or 0),
+                        minutes=int(quiet // 60) + int(first.get("minutes") or 0),
                         reason=first.get("reason") or "stalled", role=s["role"],
                         task_id=s["task_id"], surfaced=True)
                     mark["surfaced"] = now
@@ -1084,7 +1106,9 @@ class Supervisor:
                     r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt, now),
                                    home=self.rt.home, now=now, owner="supervisor",
                                    live_clock=getattr(self, "_live_clock", False),
-                                   red_watch_s=self.config.red_watch_s)
+                                   red_watch_s=self.config.red_watch_s,
+                                   reviewer_idle_s=self.config.reviewer_idle_s,
+                                   review_redrives=self.config.review_redrives)
                 out[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                             "waiting": r.waiting}
         return out
@@ -1093,7 +1117,9 @@ class Supervisor:
         conn = db.connect()
         try:
             r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt), home=self.rt.home,
-                           owner="supervisor", red_watch_s=self.config.red_watch_s)
+                           owner="supervisor", red_watch_s=self.config.red_watch_s,
+                           reviewer_idle_s=self.config.reviewer_idle_s,
+                           review_redrives=self.config.review_redrives)
             self.queue_results[oid] = {"state": r.state, "busy": r.busy, "actions": r.actions,
                                        "waiting": r.waiting}
         except Exception as exc:

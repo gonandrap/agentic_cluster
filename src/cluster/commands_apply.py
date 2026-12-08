@@ -368,6 +368,9 @@ def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
         if not is_paused(conn, order):
             _refuse(order, verb)
         raised = raise_fuse(conn, oid)
+        from . import redrive
+
+        redrive.reset_on_resume(conn, oid)  # the client's resume: stuck reviews tried again
         row = resume_order(conn, order, "client_resume", now)
         return {"order_id": oid, "state": row["state"], **({"fuse": raised} if raised else {})}
     if verb == "sync":

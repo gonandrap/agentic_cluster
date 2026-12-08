@@ -3,12 +3,17 @@
 Client-owned open questions; orders `ready_for_main` (oldest pushed first, the order to merge
 in); `failed` orders not yet purged; stalled sessions of live orders (and, with `reason:
 reopen_idle`, a reopen whose worker went idle with no new commit, and `reason: worker_idle`, a
-running task's worker idle with nothing delivered, asked or mailed: `reopen.idle_stalls`); and,
+running task's worker idle with nothing delivered, asked or mailed: `reopen.idle_stalls`;
+`reason: review_stuck`, a review past its re-drives, and `reason: turn_error`, a session past
+its error re-drives: `redrive.stalls`; a working session's row carries `minutes`, silent that
+long in unpaused time); and,
 when `client.toml` names no `learn_cmd` (unset or empty), the most recent learnings. Every
 row carries its `project`. Additive: `held` (each held order and why it waits, `whyheld`),
 `paused` (orders a pause holds, with who lifts it), `waiting` (orders held at `finishing` by
 another order for `wait_minutes` or longer, `graph.long_waits`: the blocking order, its PR
-to the default branch and what clears it) and `client_loop` (the thin client's last tick);
+to the default branch and what clears it), `stalls` (live orders with no progress for
+`stall_minutes` of unpaused time and what each waits on, `stalls.stalls`) and `client_loop`
+(the thin client's last tick);
 `loop_down` says so in words when that tick is too old. `--project` / `--order` narrow every
 list to one project or one order. One read snapshot; never settings, env, prompts or
 transcript text.
@@ -19,7 +24,7 @@ import sqlite3
 import tomllib
 from typing import Any
 
-from . import CONTRACT, boundary, db, graph, home, reopen, whyheld
+from . import CONTRACT, boundary, db, graph, home, orderwait, redrive, reopen, stalls, whyheld
 from .client_verbs import ArgsError, Parser
 from .errors import VerbError
 from .status import LIVE
@@ -134,9 +139,14 @@ def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
                                         " cleaned_at IS NULL" + where
                                         + " ORDER BY updated_at, rowid", args)]
         marks = ", ".join("?" for _ in LIVE)
+        now = db.now()
         stalled = [{"session_id": s["session_id"], "order_id": s["order_id"],
                     "project": s["project"], "role": s["role"], "task_id": s["task_id"],
-                    "stalled_at": s["stalled_at"]}
+                    "stalled_at": s["stalled_at"],
+                    # silent this long, paused time excluded
+                    "minutes": int(orderwait.unpaused(
+                        conn, s["order_id"], float(s["last_hook_at"] or s["created_at"]),
+                        now) // 60)}
                    for s in conn.execute(
                        "SELECT s.*, o.project FROM sessions s JOIN orders o USING (order_id)"
                        " WHERE s.stalled_at IS NOT NULL AND s.state = 'working'"
@@ -144,6 +154,8 @@ def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
                        (*LIVE, *args))]
         # additive: a reopen whose worker went idle with nothing committed (`reason`)
         stalled += reopen.idle_stalls(conn, project=project, order_id=order_id)
+        # additive: a review past its re-drives, a session past its error re-drives
+        stalled += redrive.stalls(conn, project=project, order_id=order_id)
         stalled.sort(key=lambda s: (s["stalled_at"] or 0.0, s["session_id"] or "",
                                     s.get("task_id") or ""))
         learnings: list[dict[str, Any]] = []
@@ -162,6 +174,8 @@ def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
                "paused": _paused(conn, project, order_id),
                "waiting": graph.long_waits(conn, wait_threshold_s(loop), project=project,
                                            order_id=order_id),
+               "stalls": stalls.stalls(conn, stalls.threshold_s(loop), project=project,
+                                       order_id=order_id, now=now),
                "client_loop": loop}
         if loop["down"]:
             out["loop_down"] = loop["detail"]

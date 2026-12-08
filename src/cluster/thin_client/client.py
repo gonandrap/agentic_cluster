@@ -269,8 +269,12 @@ class Client:
                                                "minutes": e.get("minutes"),
                                                **({"reason": e["reason"], "task_id":
                                                    e.get("task_id")}
-                                                  if e.get("reason") in ("reopen_idle",
-                                                                         "worker_idle")
+                                                  if e.get("reason") in (
+                                                      "reopen_idle", "worker_idle",
+                                                      "review_stuck", "turn_error")
+                                                  else {}),
+                                               **({"pr": e.get("pr")}
+                                                  if e.get("reason") == "review_stuck"
                                                   else {})}
             if e.get("reason") == "reopen_idle":
                 line = (f"[stalled {oid}] {self._label(data, oid)}: reopen of task"
@@ -280,6 +284,15 @@ class Client:
                 line = (f"[stalled {oid}] {self._label(data, oid)}: task {e.get('task_id')}:"
                         f" its {e.get('role') or 'worker'} idle {e.get('minutes')} min with"
                         " nothing delivered or asked; the lead was told")
+            elif e.get("reason") == "review_stuck":
+                line = (f"[stalled {oid}] {self._label(data, oid)}: PR #{e.get('pr')} (task"
+                        f" {e.get('task_id')}) has no review verdict after {e.get('redrives')}"
+                        " re-drives of its reviewer; the lead was told (pause then resume the"
+                        " order to try the review again)")
+            elif e.get("reason") == "turn_error":
+                line = (f"[stalled {oid}] {self._label(data, oid)}: {e.get('role')}"
+                        f" {e.get('session_id')} keeps ending its turn on an API error"
+                        f" ({e.get('error')})")
             else:
                 line = (f"[stalled {oid}] {self._label(data, oid)}: session"
                         f" {e.get('session_id')} silent {e.get('minutes')} min")
@@ -495,6 +508,7 @@ class Client:
             data["config"] = {"cap": self.cfg.cap, "max_ready": self.cfg.max_ready,
                               "tick_seconds": self.cfg.tick_seconds,
                               "wait_minutes": self.cfg.wait_minutes,
+                              "stall_minutes": self.cfg.stall_minutes,
                               "loaded_at": self.started_at}
             for qid, q in data["questions"].items():
                 if q["state"] != "awaiting" or now - q["notified_at"] < every:
