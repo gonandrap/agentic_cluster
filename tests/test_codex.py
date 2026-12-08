@@ -29,10 +29,10 @@ V = codex.VENDOR
 
 
 def ctx(role: str, home: str = CH, user_home: str = HOME, cluster_bin: str = "cluster",
-        **kw) -> SessionContext:
+        cwd_override: str | None = None, **kw) -> SessionContext:
     sid = f"s-{ROLES.index(role) + 1:08x}"
-    cwd = f"{home}/clusters/{CID}/" + (f"wt/{TID}" if role in ("worker", "integrator")
-                                       else "clone")
+    cwd = cwd_override or f"{home}/clusters/{CID}/" + (
+        f"wt/{TID}" if role in ("worker", "integrator") else "clone")
     return SessionContext(role=role, session_id=sid, cluster_home=home, home=user_home,
                           branch=BRANCHES[role], cluster_bin=cluster_bin,
                           settings_path=f"{home}/clusters/{CID}/settings/{sid}.json",
@@ -64,7 +64,7 @@ def _golden(name: str, text: str) -> None:
 def test_compose_golden_and_parsed_back(role):
     bundle = harness.load_default()
     out = composed(role, bundle)
-    host_dir = f"{CH}/clusters/{CID}/hosts/s-{ROLES.index(role) + 1:08x}"
+    host_dir = f"{CH}.hosts/clusters/{CID}/s-{ROLES.index(role) + 1:08x}"
     assert out.host_dir == host_dir and out.env == {"CODEX_HOME": f"{host_dir}/codex-home"}
     assert set(out.files) == {f"{host_dir}/codex-home/config.toml",
                               f"{host_dir}/codex-home/hooks.json"}
@@ -127,7 +127,7 @@ def test_model_and_effort_come_from_the_context_over_the_bundle(tmp_path):
     assert V.role_defaults(bundle, "worker") == ("gpt-5.5", "high")
     assert V.role_defaults(harness.load_default(), "worker") == (None, None)
     with pytest.raises(ValueError, match="effort"):
-        composed("worker", bundle, effort="max")
+        composed("worker", bundle, effort="ultra")
 
 
 @pytest.mark.parametrize("value", [
@@ -531,7 +531,7 @@ def test_the_named_codex_home_and_its_login_are_guarded_through_links(tmp_path):
     assert _tool(c, "Read", file_path=str(wt / "a.json")) == "credentials"
     # every session host directory (a transcript, a CODEX_HOME whose auth.json links to the
     # login) is guarded as Claude's transcripts directory: no read, no write, any tool
-    session_home = f"{c.cluster_home}/clusters/{CID}/hosts/s-1/codex-home"
+    session_home = f"{c.cluster_home}.hosts/clusters/{CID}/s-1/codex-home"
     assert _tool(c, "Write", file_path=f"{session_home}/auth.json") == "transcripts"
     assert _tool(c, "Read", file_path=f"{session_home}/auth.json") == "transcripts"
     assert _bash(c, f"cat {session_home}/config.toml") == "transcripts"
@@ -570,8 +570,10 @@ def test_stream_events():
     usage = {"input_tokens": 1000, "cached_input_tokens": 400, "cache_write_input_tokens": 5,
              "output_tokens": 30, "reasoning_output_tokens": 20}
     assert codex.parse_event({"type": "turn.completed", "usage": usage}) == [
-        E("usage", {"input_tokens": 600, "cache_read_input_tokens": 400,
-                    "cache_creation_input_tokens": 5, "output_tokens": 50}), E("end")]
+        E("usage_total", usage), E("end")]
+    assert V.turn_usage(usage, None) == {"input_tokens": 600, "cache_read_input_tokens": 400,
+                                         "cache_creation_input_tokens": 5,
+                                         "output_tokens": 30}
     assert codex.parse_event({"type": "turn.failed", "error": {"message": "boom"}}) == [
         E("failure", "boom")]
     assert codex.parse_event({"type": "turn.failed"}) == [E("failure", "turn failed")]
@@ -636,11 +638,12 @@ def test_classify():
 def test_turn_argv():
     assert codex.turn_argv("codex", "/w", None) == [
         "codex", "exec", "-C", "/w", "--skip-git-repo-check", "--json",
-        "--dangerously-bypass-hook-trust", "-"]
+        "--dangerously-bypass-hook-trust", "--strict-config", "-"]
     # every flag and override BEFORE `resume <id>`, the prompt (`-`) last
     assert codex.turn_argv("codex", "/w", "th", ["a=1"]) == [
         "codex", "exec", "-C", "/w", "--skip-git-repo-check", "--json",
-        "--dangerously-bypass-hook-trust", "-c", "a=1", "resume", "th", "-"]
+        "--dangerously-bypass-hook-trust", "--strict-config", "-c", "a=1", "resume", "th",
+        "-"]
     for bad in ("--dangerously-bypass-approvals-and-sandbox", "-", "a b", ""):
         with pytest.raises(ValueError):
             codex.turn_argv("codex", "/w", bad or "\n")
@@ -654,9 +657,10 @@ def test_the_security_settings_are_passed_as_overrides_too():
     assert parsed == {
         "features.hooks": True, "sandbox_mode": "workspace-write", "approval_policy": "never",
         "sandbox_workspace_write.network_access": True,
-        "sandbox_workspace_write.writable_roots": [CH, f"{CH}/h/codex-home"],
+        "sandbox_workspace_write.writable_roots": [CH],
         "web_search": "disabled", "agents.enabled": False,
-        "shell_environment_policy.exclude": ["CODEX_HOME", "CODEX_API_KEY"]}
+        "shell_environment_policy.exclude": ["CODEX_HOME", "CODEX_API_KEY"],
+        "shell_environment_policy.set.CLUSTER_HOST_DIR": f"{CH}/h"}
     assert argv.index("resume") > max(i for i, a in enumerate(argv) if a.startswith("-") and
                                       a != "-")
     with pytest.raises(ValueError, match="sandbox"):
@@ -737,19 +741,25 @@ def _mail_world(conn, cluster_home, role="worker"):
     return wt
 
 
-def test_post_tool_use_hands_no_mail_to_a_codex_session(conn, cluster_home):
+def test_post_tool_use_hands_mail_to_a_codex_session(conn, cluster_home):
+    """R9 (probed): Codex's PostToolUse `additionalContext` reaches the model, so mail goes
+    mid-turn as for Claude (reverses D34). The payload is the real one: `Bash {command}`, the
+    tool's output a string"""
     wt = _mail_world(conn, cluster_home)
     payload = {"hook_event_name": "PostToolUse", "session_id": "th-1", "cwd": str(wt),
-               "tool_name": "shell", "tool_input": {"command": ["bash", "-lc", "ls"]},
-               "tool_use_id": "call_1", "tool_response": {"output": ""}}
+               "tool_name": "Bash", "tool_input": {"command": "ls"},
+               "tool_use_id": "exec-1", "tool_response": "a.txt\n"}
     argv = [sys.executable, "-m", "cluster", "hook", "--vendor", "codex", "--home",
             str(cluster_home), "--session", "s-00000001", "--role", "worker", "--branch",
             f"work/{CID}/{TID}", "--user-home", str(cluster_home.parent), "PostToolUse"]
     p = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True,
                        timeout=60)
-    assert (p.returncode, p.stdout) == (0, ""), p.stderr
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "PostToolUse" and "use the v2 API" in out[
+        "additionalContext"]
     row = conn.execute("SELECT delivered_at FROM messages").fetchone()
-    assert row["delivered_at"] is None  # it waits for the turn's end, then goes by resume
+    assert row["delivered_at"] is not None
 
 
 # every login and transcript path of the other CLIs, read through each tool and the shell
@@ -802,3 +812,34 @@ def test_other_files_of_the_vendor_homes_are_refused_to_reads(tmp_path):
                  f"{h}/.gemini/antigravity-cli/settings.json"):
         assert _tool(c, "Read", file_path=path) == "vendor_home", path
         assert _bash(c, f"cat {path}") == "vendor_home", path
+
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd,
+                   check=True, capture_output=True)
+
+
+def test_writable_roots_hold_the_trees_gitdirs(tmp_path):
+    """R10 (probed): `workspace-write` leaves a root's `.git` read-only and a worktree's gitdir
+    outside every root, so `git commit` fails; the worktree's gitdir and the clone's `.git`
+    (from `git rev-parse`) become roots, before the cluster home, in the file and overrides"""
+    clone, wt = tmp_path / "clone", tmp_path / "wt" / "t-1"
+    clone.mkdir()
+    _git(clone, "init", "-q")
+    _git(clone, "commit", "-q", "--allow-empty", "-m", "x")
+    _git(clone, "worktree", "add", "-q", "-b", "t", str(wt))
+    gitdir = os.path.realpath(clone / ".git" / "worktrees" / "t-1")
+    common = os.path.realpath(clone / ".git")
+    assert [os.path.realpath(r) for r in codex.git_roots(str(wt))] == [gitdir, common]
+    assert [os.path.realpath(r) for r in codex.git_roots(str(clone))] == [common]
+    assert codex.git_roots(str(tmp_path)) == [] and codex.git_roots(None) == []
+    out = V.compose(harness.load_default(), "worker", ctx("worker", cwd_override=str(wt)))
+    assert isinstance(out, hosted.HostedComposed)
+    cfg = tomllib.loads(file_of(out, "config.toml"))
+    roots = cfg["sandbox_workspace_write"]["writable_roots"]
+    assert [os.path.realpath(r) for r in roots[:2]] == [gitdir, common] and roots[2] == CH
+    argv = V.turn_argv(out.settings, None)
+    over = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-c")
+    parsed = tomllib.loads(f"v = {over['sandbox_workspace_write.writable_roots']}")["v"]
+    assert parsed == roots

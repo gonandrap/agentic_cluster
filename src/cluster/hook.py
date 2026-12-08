@@ -57,6 +57,7 @@ refused, and the other events do nothing.
 import io
 import json
 import os
+import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -146,6 +147,72 @@ def main(verb: str, argv: list[str]) -> int:
         print(f"cluster: refused (internal): {type(e).__name__}: {e}", file=sys.stderr)
         return 2
     adapter: Any = None
+    armed = False
+    try:
+        try:
+            rest, name = vendor_arg(argv)
+            adapter = vendors.get(name)
+        except Exception:  # noqa: BLE001 - reported below, through `_early`
+            rest = list(argv)
+        armed = _arm(adapter, rest, raw)
+        return _main(adapter, argv, raw)
+    finally:
+        if armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def _arm(adapter: Any, argv: Sequence[str], raw: str) -> bool:
+    """For a call that may be a pre-tool one, the hard deadline (`guards.HOOK_DEADLINE_S`):
+    a real-time timer, outside every blocking call, that refuses the call when it fires"""
+    try:
+        pre = _maybe_pre(argv, raw) if adapter is None or adapter.canonical_hooks else (
+            not adapter.not_pre_tool(raw, _arg_event(argv)))
+    except Exception:  # noqa: BLE001 - unknown: treat as a pre-tool call
+        pre = True
+    if not pre:
+        return False
+
+    def fire(_sig: int, _frame: Any) -> None:
+        _over_deadline(adapter)
+
+    try:
+        signal.signal(signal.SIGALRM, fire)
+        signal.setitimer(signal.ITIMER_REAL, guards.HOOK_DEADLINE_S)
+    except (ValueError, OSError):  # not the main thread: the cooperative budgets only
+        return False
+    return True
+
+
+def _over_deadline(adapter: Any) -> None:
+    """The deadline fired: the refusal in the vendor's protocol (exit 2 when it cannot be
+    made), written straight to the streams, and exit at once"""
+    line = (f"cluster: refused (over_budget): the decision took more than "
+            f"{guards.HOOK_DEADLINE_S:g} s\n")
+    code, out, err = 2, "", line
+    try:
+        if adapter is not None:
+            from . import vendors
+
+            reply = adapter.hook_reply(vendors.HookReply(2, "", line))
+            code, out, err = reply.code, reply.out, reply.err
+    except BaseException:  # noqa: BLE001 - the plain refusal
+        code, out, err = 2, "", line
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except BaseException:  # noqa: BLE001, S110 - exiting anyway
+            pass
+    try:
+        if out:
+            os.write(1, out.encode())
+        os.write(2, err.encode())
+    finally:
+        os._exit(code)
+
+
+def _main(adapter: Any, argv: list[str], raw: str) -> int:
+    from . import vendors
+
     try:
         argv, name = vendor_arg(argv)
         adapter = vendors.get(name)

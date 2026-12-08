@@ -84,13 +84,13 @@ def test_a_start_runs_the_first_turn_and_records_the_thread(conn, made, fake_cod
     assert st["vendor_session_id"] == row["claude_session_id"] and host.alive(st["pid"])
     [call] = fake_codex.calls()
     assert bare(call["argv"]) == ["exec", "-C", str(made.path), "--skip-git-repo-check", "--json",
-                            "--dangerously-bypass-hook-trust", "-"]
+                            "--dangerously-bypass-hook-trust", "--strict-config", "-"]
     assert call["prompt"] == "Lead this order." and call["codex_home"].endswith("codex-home")
     lines = transcript(row)
     assert lines[0]["type"] == "user" and lines[0]["message"]["content"] == "Lead this order."
     assert lines[1]["message"]["usage"] == {"input_tokens": 600, "cache_read_input_tokens": 400,
                                             "cache_creation_input_tokens": 5,
-                                            "output_tokens": 50}
+                                            "output_tokens": 30}  # reasoning is inside
     s = sessions.session_row(conn, row["session_id"])
     assert s["last_turn_at"] is not None and s["transcript_path"] == str(
         hdir(row) / "transcript.jsonl")
@@ -110,7 +110,7 @@ def test_a_second_turn_goes_by_the_inbox_and_resumes_the_thread(conn, made, fake
     assert second["pid"] == first["pid"]  # the same host: a bare resume stops nothing
     calls = fake_codex.calls()
     assert [c["prompt"] for c in calls] == ["first", "second"]
-    assert bare(calls[1]["argv"])[6:8] == ["resume", row["claude_session_id"]]
+    assert bare(calls[1]["argv"])[7:9] == ["resume", row["claude_session_id"]]
     assert calls[1]["argv"][:4] == ["exec", "-C", str(made.path), "--skip-git-repo-check"]
     kinds = [(e["type"], e["message"].get("content") if e["type"] == "user" else None)
              for e in transcript(row)]
@@ -131,7 +131,7 @@ def test_a_resume_after_the_host_is_gone_spawns_one_that_resumes_the_thread(conn
     again = idle_after(conn, row, 2)
     assert again["pid"] != first["pid"] and host.alive(again["pid"])
     assert again["vendor_session_id"] == row["claude_session_id"]
-    assert bare(fake_codex.calls()[-1]["argv"])[6:8] == ["resume", row["claude_session_id"]]
+    assert bare(fake_codex.calls()[-1]["argv"])[7:9] == ["resume", row["claude_session_id"]]
 
 
 def test_sigterm_mid_turn_stops_the_turn_and_the_host(conn, made, fake_codex):
@@ -302,7 +302,8 @@ def test_a_refused_tool_call_never_runs_and_an_allowed_one_does(conn, made, fake
     idle_after(conn, row, 1)
     runs = fake_codex.hook_runs()
     pre = [(r["tool"], r["code"]) for r in runs if r["event"] == "PreToolUse"]
-    assert pre == [("shell", 2), ("apply_patch", 2), ("web_search", 2), ("Bash", 0)]
+    # the real CLI sends every shell call as `Bash {command}` (R1)
+    assert pre == [("Bash", 2), ("apply_patch", 2), ("web_search", 2), ("Bash", 0)]
     refused = [r["stderr"] for r in runs if r["code"] == 2]
     assert "refused (push_role)" in refused[0]
     assert "refused (role_no_edit)" in refused[1] and "refused (vendor)" in refused[2]
@@ -313,8 +314,9 @@ def test_a_refused_tool_call_never_runs_and_an_allowed_one_does(conn, made, fake
     assert rules[:2] == ["push_role", "role_no_edit"]
 
 
-def test_mail_to_a_working_session_waits_for_its_turn_end(conn, made, fake_codex,
-                                                         cluster_bin):
+def test_mail_to_a_working_session_goes_mid_turn(conn, made, fake_codex, cluster_bin):
+    """R9 (probed): PostToolUse `additionalContext` reaches the Codex model, so mail to a
+    working session goes with the next tool call's PostToolUse, as for Claude (reverses D34)"""
     fake_codex.queue(tools=[{"tool_name": "Bash", "tool_input": {"command": "sleep 2"}}])
     row = sessions.spawn(conn, "o-1", "lead", prompt="go", cluster_bin=cluster_bin)
     wait_for(lambda: state(row).get("status") == "busy")
@@ -324,9 +326,5 @@ def test_mail_to_a_working_session_waits_for_its_turn_end(conn, made, fake_codex
     idle_after(conn, row, 1)
     runs = fake_codex.hook_runs()
     assert [r["event"] for r in runs] == ["PreToolUse", "PostToolUse"]
-    assert runs[1]["code"] == 0 and runs[1]["stdout"] == ""  # PostToolUse handed nothing
-    assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is None
-    assert sessions.send(conn, row["session_id"], cluster_bin=cluster_bin) == [1]
-    idle_after(conn, row, 2)
-    assert "[from client] use the v2 API" in fake_codex.calls()[-1]["prompt"]
-    assert conn.execute("SELECT via FROM messages").fetchone()[0] == "resume"
+    assert any("use the v2 API" in c["text"] for c in fake_codex.context())
+    assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is not None

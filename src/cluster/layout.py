@@ -40,6 +40,18 @@ def cluster_dir(cluster_id: str, home: Path | None = None) -> Path:
     return clusters_dir(home) / check_cluster_id(cluster_id)
 
 
+def hosts_root(home: Path | str) -> Path:
+    """The session hosts' tree: `<cluster home>.hosts`, a sibling of the cluster home (same
+    parent), so no sandbox writable root (the cluster home, a tree inside it) contains it.
+    The one place this path is made (decision D61)"""
+    return Path(str(Path(home)) + ".hosts")
+
+
+def hosts_cluster_dir(home: Path | str, cluster_id: str) -> Path:
+    """One cluster's session host directories"""
+    return hosts_root(home) / "clusters" / cluster_id
+
+
 def clone_dir(cluster_id: str, home: Path | None = None) -> Path:
     return cluster_dir(cluster_id, home) / "clone"
 

@@ -14,7 +14,6 @@ persistence = "none"
 [features]
 hooks = true
 memories = false
-multi_agent = false
 apps = false
 plugins = false
 

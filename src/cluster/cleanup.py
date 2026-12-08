@@ -79,6 +79,9 @@ def _worktrees(clone: Path, cluster_id: str, home: Path | None) -> list[str]:
 
 
 def _remove_dir(cluster_id: str, home: Path | None) -> bool:
+    hosts = layout.hosts_cluster_dir(layout.home_dir(home), layout.check_cluster_id(cluster_id))
+    if hosts.exists():
+        shutil.rmtree(hosts)
     target = layout.cluster_dir(cluster_id, home)
     trash = target.with_name(f".trash-{cluster_id}")
     if target.exists():

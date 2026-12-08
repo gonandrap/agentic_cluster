@@ -19,7 +19,7 @@ import pytest
 from test_codex import CID, TID, _codex_payload, ctx, file_of
 from test_host import hdir, idle_after, state, transcript, wait_for
 
-from cluster import clones, db, guards, harness, host, sessions
+from cluster import clones, db, guards, harness, host, layout, sessions
 from cluster.vendors import codex
 
 V = codex.VENDOR
@@ -264,7 +264,7 @@ def test_a_payload_without_an_event_name_is_still_checked(hook):
 def g(tmp_path):
     h, ch, named = tmp_path / "h", tmp_path / "ch", tmp_path / "custom-codex"
     wt = ch / "clusters" / CID / "wt" / TID
-    sess = ch / "clusters" / CID / "hosts" / "s-1" / "codex-home"
+    sess = layout.hosts_cluster_dir(ch, CID) / "s-1" / "codex-home"
     for d in (h / ".claude/projects", h / ".codex/sessions", h / ".gemini", h / ".config/gh",
               named / "sessions", wt, sess):
         d.mkdir(parents=True, exist_ok=True)
@@ -321,7 +321,7 @@ def test_interpreter_reads_of_vendor_logins_are_refused(g, login):
     assert g(f"python3 -c \"print(open('{login}').read())\"") == "credentials"
 
 
-@pytest.mark.parametrize("command", ["cat {ch}/clusters/*/hosts/*/codex-home/auth.json",
+@pytest.mark.parametrize("command", ["cat {ch}.hosts/clusters/*/*/codex-home/auth.json",
                                      "cat {s}/auth*", "cat {s}/*"])
 def test_a_glob_into_host_directories_is_refused(g, command):
     assert g(command) is not None
@@ -407,10 +407,9 @@ def test_the_cli_killed_mid_turn_is_a_failed_turn_and_the_host_stays(conn, made,
     row = sessions.spawn(conn, "o-1", "lead", prompt="hang")
     wait_for(lambda: state(row).get("status") == "busy")
     pid = state(row)["pid"]
-    wait_for(lambda: len(_group(pid)) >= 2)
-    for child in _group(pid):
-        if child != pid:
-            os.kill(child, signal.SIGKILL)
+    wait_for(lambda: (state(row).get("child") or {}).get("pid"))
+    cli = state(row)["child"]["pid"]  # the CLI leads its own group (R6)
+    os.killpg(cli, signal.SIGKILL)
     st = idle_after(conn, row, 1)
     assert st["failure"]["code"] == "start_failed" and host.alive(pid)
 
@@ -420,18 +419,20 @@ def test_a_host_killed_mid_turn_leaves_no_cli_behind_after_stop(conn, made, fake
     row = sessions.spawn(conn, "o-1", "lead", prompt="hang")
     wait_for(lambda: state(row).get("status") == "busy")
     pid = state(row)["pid"]
-    wait_for(lambda: len(_group(pid)) >= 2)
+    wait_for(lambda: (state(row).get("child") or {}).get("pid"))
+    cli = state(row)["child"]["pid"]
     os.kill(pid, signal.SIGKILL)
     try:
         wait_for(lambda: not host.alive(pid))
         sessions.stop(conn, row["session_id"], wait=5)
         time.sleep(0.5)
-        assert _group(pid) == []
+        assert _group(pid) == [] and _group(cli) == []
     finally:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except OSError:
-            pass
+        for g in (pid, cli):
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 @pytest.mark.parametrize("body", [

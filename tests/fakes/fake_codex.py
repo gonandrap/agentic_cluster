@@ -1,4 +1,5 @@
-"""A fake `codex` CLI for tests: `codex exec --json` as rust-v0.174.0 documents it.
+"""A fake `codex` CLI for tests: `codex exec --json` as codex-cli 0.174.0 behaves (probed on the
+real CLI, 2026-12-07; vendors.md 5).
 
 The executable `tests/fakes/codex` runs `main()`; tests script turns through `FakeCodex`.
 State lives in the directory named by FAKE_CODEX_STATE; nothing is written anywhere else:
@@ -13,13 +14,23 @@ State lives in the directory named by FAKE_CODEX_STATE; nothing is written anywh
                                           (default 0: the default turn)}
 
 What it reads, as the real one: `CODEX_HOME/config.toml` (parsed: a TOML error exits 1),
-`CODEX_HOME/hooks.json` (PreToolUse and PostToolUse groups; matcher `*` or a regex), the
-prompt on stdin (`-`). Per scripted tool call it runs every matching PreToolUse hook with a
-realistic payload (`session_id` = the thread id, `transcript_path`, `cwd`, `hook_event_name`,
-`model`, `permission_mode`, `turn_id`, `tool_name`, `tool_use_id`, `tool_input`); exit 2 blocks
-the call (its stderr is the reason). An allowed Bash call runs for real in the session's cwd
-with `shell_environment_policy.set` added; then PostToolUse hooks run. A hook that exits with
-any other code, or times out, lets the call run (as the real CLI).
+`CODEX_HOME/hooks.json` (PreToolUse and PostToolUse groups; matcher `*`, `""`, omitted, or a
+regex), the prompt on stdin (`-`). An unknown config key is a warning item (`--strict-config`:
+exit 1, "unknown configuration field"). Hooks run only with `features.hooks` AND
+`--dangerously-bypass-hook-trust` (without it nothing runs and nothing is said). Per scripted
+tool call it runs every matching PreToolUse hook with the real payload (`session_id` = the
+thread id, `transcript_path` under `$CODEX_HOME/sessions/`, `cwd` = the session's (a
+`workdir` is dropped), `hook_event_name`, `model`, `permission_mode`, `turn_id`, `tool_name`,
+`tool_use_id`, `tool_input`). A shell call always reaches the hook as `Bash {"command":
+<string>}`; `apply_patch` as `apply_patch {"command": <patch>}`. Exit 2 blocks the call (no
+item; exec still exits 0). An allowed Bash call runs for real in the session's cwd with
+`shell_environment_policy.set` added; then PostToolUse hooks run with `tool_response` the
+output string, and their `additionalContext` is recorded as reaching the model
+(`context.jsonl`). A hook that exits with any other code, or times out, lets the call run.
+Usage: `turn.completed.usage` is the thread's running total (scripted usage is per turn;
+`output_tokens` includes reasoning). An effort outside the API's set fails the turn (HTTP 400
+text, rc 1). SIGTERM: exits at once, leaving the running tool command orphaned in its own
+group; SIGINT: kills the tool command, exits 1.
 
 A turn (all keys optional): {"tools": [{"tool_name", "tool_input", "files": {path: text}}],
 "usage": {...turn.completed usage}, "text": "...", "fail": "<turn.failed message>",
@@ -43,8 +54,12 @@ from pathlib import Path
 STATE_ENV = "FAKE_CODEX_STATE"
 VERSION = "codex-cli 0.174.0"
 DEFAULT_USAGE = {"input_tokens": 1200, "cached_input_tokens": 200,
-                 "cache_write_input_tokens": 0, "output_tokens": 40,
+                 "cache_write_input_tokens": 0, "output_tokens": 50,
                  "reasoning_output_tokens": 10}
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+BYPASS_WARNING = ("`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without "
+                  "review for this invocation.")
+SHELL_NAMES = ("shell", "exec_command", "unified_exec", "Bash", "local_shell")
 
 
 def _state() -> Path:
@@ -78,7 +93,7 @@ KNOWN_KEYS = ("model", "model_reasoning_effort", "approval_policy", "sandbox_mod
               "developer_instructions", "check_for_update_on_startup", "web_search",
               "sandbox_workspace_write.network_access", "sandbox_workspace_write.writable_roots",
               "history.persistence", "features.hooks", "features.memories",
-              "features.multi_agent", "features.apps", "features.plugins", "agents.enabled",
+              "features.apps", "features.plugins", "agents.enabled",
               "shell_environment_policy.exclude", "shell_environment_policy.set.*",
               "projects.*.trust_level")
 
@@ -101,11 +116,16 @@ def _known(key: str | tuple[str, ...]) -> bool:
     return False
 
 
-def _override(config: dict, item: str) -> None:
-    """`-c key=value`: the value is TOML, else a string (as the real CLI)"""
+def _override(config: dict, item: str, unknown: list[str] | None = None) -> None:
+    """`-c key=value`: the value is TOML, else a string (as the real CLI). An unknown key is
+    listed in `unknown` (a warning), else refused"""
     key, sep, raw = item.partition("=")
-    if not sep or not _known(key):
-        raise SystemExit(f"fake codex: unknown config override {item!r}")
+    if not sep:
+        raise SystemExit(f"fake codex: bad config override {item!r}")
+    if not _known(key):
+        if unknown is None:
+            raise SystemExit(f"fake codex: unknown config override {item!r}")
+        unknown.append(key)
     try:
         value = tomllib.loads(f"v = {raw}")["v"]
     except tomllib.TOMLDecodeError:
@@ -129,7 +149,7 @@ def parse_exec(argv: list[str]) -> dict:
     [--dangerously-bypass-hook-trust] [resume <id>] -`: strict about position (nothing but
     `-` after `resume <id>`) and about unknown flags"""
     opts: dict = {"cd": None, "resume": None, "json": False, "bypass": False, "model": None,
-                  "stdin": False, "config": []}
+                  "stdin": False, "config": [], "strict": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -162,6 +182,8 @@ def parse_exec(argv: list[str]) -> dict:
             opts["bypass"] = True
         elif a == "--skip-git-repo-check":
             pass
+        elif a == "--strict-config":
+            opts["strict"] = True
         elif a == "-":
             opts["stdin"] = True
         else:
@@ -198,7 +220,7 @@ def _take_turn(state: Path, key: str) -> dict:
 
 
 def _matches(group: dict, tool: str) -> bool:
-    pattern = group.get("matcher") or "*"
+    pattern = group.get("matcher") or "*"  # `""` and omitted match every tool, as `*`
     return pattern == "*" or re.fullmatch(pattern, tool) is not None
 
 
@@ -224,21 +246,46 @@ def run_hooks(state: Path, hooks: dict, event: str, payload: dict, cwd: str) -> 
 
 
 def _usage(state: Path, thread: str, turn: dict) -> dict:
-    """The turn's usage in the shape `config.json` asks for (the real CLI's is unverified,
-    vendors.md 5): `usage_cumulative` sums every turn of the thread so far;
-    `reasoning_in_output` counts reasoning inside `output_tokens` as well"""
-    switches = _read_json(state / "config.json", {})
+    """The thread's running total after this turn (the scripted usage is the turn's own), as
+    the real CLI reports it"""
     usage = dict(turn.get("usage") or DEFAULT_USAGE)
-    if switches.get("reasoning_in_output"):
-        usage["output_tokens"] = usage.get("output_tokens", 0) + usage.get(
-            "reasoning_output_tokens", 0)
-    if switches.get("usage_cumulative"):
-        path = state / "threads" / f"{thread}.usage.json"
-        total = _read_json(path, {})
-        usage = {k: total.get(k, 0) + v for k, v in usage.items()}
-        path.write_text(json.dumps(usage))
+    path = state / "threads" / f"{thread}.usage.json"
+    total = _read_json(path, {})
+    usage = {k: total.get(k, 0) + usage.get(k, 0) for k in {*usage, *total}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(usage))
     return usage
 
+
+def _shape(tool: str, tool_input) -> tuple[str, dict]:
+    """The payload the real CLI sends a hook: a shell call is `Bash {command: <string>}` (an
+    argv joined, `workdir` and every other key dropped); `apply_patch` is `{command: patch}`"""
+    import shlex
+
+    data = tool_input if isinstance(tool_input, dict) else {"command": tool_input}
+    if tool in SHELL_NAMES:
+        command = data.get("command", data.get("cmd"))
+        if isinstance(command, list):
+            command = shlex.join(str(x) for x in command)
+        return "Bash", {"command": str(command or "")}
+    if tool in ("apply_patch", "applypatch"):
+        patch = data.get("command", data.get("input", data.get("patch")))
+        return "apply_patch", {"command": str(patch or "")}
+    return tool, data
+
+
+_running: list[subprocess.Popen] = []
+
+
+def _on_int(_sig, _frame) -> None:
+    for p in _running:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+    os._exit(1)
+
+
+def _on_term(_sig, _frame) -> None:
+    os._exit(143)  # the tool command, in its own group, runs on
 
 def exec_turn(argv: list[str]) -> int:
     state = _state()
@@ -255,10 +302,7 @@ def exec_turn(argv: list[str]) -> int:
     except (OSError, tomllib.TOMLDecodeError) as e:
         print(f"Error loading config.toml: {e}", file=sys.stderr)
         return 1
-    unknown = [k for k in _leaves(config) if not _known(k)]
-    if unknown:
-        print(f"fake codex: unknown config keys {unknown}", file=sys.stderr)
-        return 2
+    unknown = [".".join(k) for k in _leaves(config) if not _known(k)]
     cwd = opts["cd"] or os.getcwd()
     # layers: CODEX_HOME's config, a TRUSTED project's `.codex/config.toml`, then `-c`
     trust = ((config.get("projects") or {}).get(cwd) or {}).get("trust_level")
@@ -266,14 +310,21 @@ def exec_turn(argv: list[str]) -> int:
     if trust == "trusted" and project.is_file():
         config = _merge(config, tomllib.loads(project.read_text()))
     for item in opts["config"]:
-        _override(config, item)
+        _override(config, item, unknown)
+    if unknown and opts["strict"]:
+        print(f"Error loading config.toml: unknown configuration field `{unknown[0]}` in "
+              "-c/--config override", file=sys.stderr)
+        return 1
     hooks = (_read_json(Path(home) / "hooks.json", {})
-             if (config.get("features") or {}).get("hooks") else {})
+             if (config.get("features") or {}).get("hooks") and opts["bypass"] else {})
+    signal.signal(signal.SIGINT, _on_int)
+    signal.signal(signal.SIGTERM, _on_term)
     prompt = sys.stdin.read()
     _append(state / "calls.jsonl", {"argv": argv, "cwd": cwd, "codex_home": home,
                                     "prompt": prompt, "resume": opts["resume"],
                                     "api_key": bool(os.environ.get("CODEX_API_KEY")),
-                                    "hooks_on": bool(hooks), "config": config})
+                                    "hooks_on": bool(hooks), "config": config,
+                                    "unknown_keys": unknown})
     turn = _take_turn(state, _key(config))
     if turn.get("stderr_fail"):
         print(turn["stderr_fail"], file=sys.stderr)
@@ -288,8 +339,28 @@ def exec_turn(argv: list[str]) -> int:
     tfile.parent.mkdir(parents=True, exist_ok=True)
     tfile.write_text(json.dumps(record))
     _emit({"type": "thread.started", "thread_id": thread})
+    n_item = 0
+    for key in unknown:
+        _emit({"type": "item.completed", "item": {
+            "id": f"item_{n_item}", "type": "error", "message": "Codex is ignoring 1 "
+            "unrecognized configuration setting. Check for typos or deprecated settings.\n"
+            f"  session-flags: `{key}` is ignored."}})
+        n_item += 1
+    if opts["bypass"]:
+        _emit({"type": "item.completed", "item": {"id": f"item_{n_item}", "type": "error",
+                                                  "message": BYPASS_WARNING}})
     turn_id = f"turn-{record['turns']}"
     _emit({"type": "turn.started"})
+    effort = config.get("model_reasoning_effort")
+    if effort is not None and effort not in EFFORTS:
+        bad = json.dumps({"type": "error", "error": {
+            "type": "invalid_request_error", "code": None, "message": "[ReasoningEffortParam] "
+            f"[reasoning.effort] [invalid_enum_value] Invalid value: '{effort}'. Supported "
+            "values are: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', and 'max'.",
+            "param": None}, "status": 400}, indent=2)
+        _emit({"type": "error", "message": bad})
+        _emit({"type": "turn.failed", "error": {"message": bad}})
+        return 1
     if turn.get("error_event"):
         _emit({"type": "error", "message": turn["error_event"]})
     model = config.get("model") or "gpt-fake"
@@ -299,24 +370,32 @@ def exec_turn(argv: list[str]) -> int:
                  if not any(fnmatch.fnmatchcase(k, p) for p in policy.get("exclude") or ())}
     for n, call in enumerate(turn.get("tools") or []):
         use_id = f"call_{uuid.uuid4().hex[:10]}"
-        payload = {"session_id": thread, "transcript_path": f"{home}/sessions/{thread}.jsonl",
+        tool, tool_input = _shape(call["tool_name"], call.get("tool_input") or {})
+        if call.get("raw"):  # a test sending a shape the real CLI does not
+            tool, tool_input = call["tool_name"], call.get("tool_input") or {}
+        payload = {"session_id": thread,
+                   "transcript_path": f"{home}/sessions/rollout-{thread}.jsonl",
                    "cwd": cwd, "hook_event_name": "PreToolUse", "model": model,
                    "permission_mode": "bypassPermissions", "turn_id": turn_id,
-                   "tool_name": call["tool_name"], "tool_use_id": use_id,
-                   "tool_input": call.get("tool_input") or {}}
+                   "tool_name": tool, "tool_use_id": use_id, "tool_input": tool_input}
         pre = run_hooks(state, hooks, "PreToolUse", payload, cwd)
         blocked = next((r for r in pre if r["code"] == 2), None)
-        item = {"id": f"item_{n}", "type": "command_execution"}
+        item = {"id": f"item_{n_item + n + 1}", "type": "command_execution"}
         if blocked is not None:
-            _emit({"type": "item.completed", "item": {**item, "status": "declined",
-                                                      "aggregated_output": blocked["stderr"]}})
-            continue
+            _append(state / "context.jsonl", {
+                "thread": thread, "text": f"Command blocked by PreToolUse hook: "
+                f"{blocked['stderr'].strip()}"})
+            continue  # no item: the model is told, the stream says nothing
         output, code = "", 0
-        command = (call.get("tool_input") or {}).get("command")
-        if call["tool_name"] == "Bash" and isinstance(command, str):
-            p = subprocess.run(["/bin/sh", "-c", command], cwd=cwd, capture_output=True,
-                               text=True, env={**shell_env, **env_set}, timeout=300)
-            output, code = p.stdout + p.stderr, p.returncode
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if tool == "Bash" and isinstance(command, str):
+            p = subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True,
+                                 env={**shell_env, **env_set}, start_new_session=True)
+            _running.append(p)
+            output = p.communicate(timeout=300)[0]
+            code = p.returncode
+            _running.remove(p)
         for path, text in (call.get("files") or {}).items():
             target = Path(path if path.startswith("/") else os.path.join(cwd, path))
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -324,9 +403,13 @@ def exec_turn(argv: list[str]) -> int:
         _emit({"type": "item.completed", "item": {**item, "status": "completed",
                                                   "aggregated_output": output,
                                                   "exit_code": code}})
-        run_hooks(state, hooks, "PostToolUse",
-                  {**payload, "hook_event_name": "PostToolUse",
-                   "tool_response": {"output": output, "exit_code": code}}, cwd)
+        post = run_hooks(state, hooks, "PostToolUse",
+                         {**payload, "hook_event_name": "PostToolUse",
+                          "tool_response": output}, cwd)
+        for r in post:  # `additionalContext` reaches the model (probed)
+            with contextlib.suppress(ValueError, AttributeError, TypeError):
+                extra = json.loads(r["stdout"])["hookSpecificOutput"]["additionalContext"]
+                _append(state / "context.jsonl", {"thread": thread, "text": extra})
     if turn.get("hang"):
         while True:
             time.sleep(1)
@@ -379,6 +462,11 @@ class FakeCodex:
 
     def calls(self) -> list[dict]:
         path = self.dir / "calls.jsonl"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def context(self) -> list[dict]:
+        """What hooks told the model: PostToolUse `additionalContext`, a block's reason"""
+        path = self.dir / "context.jsonl"
         return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
     def hook_runs(self) -> list[dict]:

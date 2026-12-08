@@ -5,6 +5,7 @@ as a program, and the interpreter mention scan names what the shell rules name.
 On a real tree under `tmp_path` (globs and links are resolved on disk); no `/proc`, no `/home`.
 """
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,8 +22,8 @@ class G:
         self.t = tmp_path
         self.h, self.ch, self.n = tmp_path / "h", tmp_path / "ch", tmp_path / "custom-codex"
         self.wt = self.ch / "clusters" / CID / "wt" / TID
-        self.s = self.ch / "clusters" / CID / "hosts" / "s-1" / "codex-home"
-        self.other = self.ch / "clusters" / "k-other" / "hosts" / "s-9" / "codex-home"
+        self.s = Path(f"{self.ch}.hosts") / "clusters" / CID / "s-1" / "codex-home"
+        self.other = Path(f"{self.ch}.hosts") / "clusters" / "k-other" / "s-9" / "codex-home"
         for d in (self.h / ".claude/projects", self.h / ".codex/sessions", self.h / ".gemini/tmp",
                   self.h / ".config/gh", self.n / "sessions", self.wt / "src", self.s,
                   self.other):
@@ -89,12 +90,12 @@ def test_naming_the_variable_without_expanding_it_is_allowed(g, command):
 
 
 @pytest.mark.parametrize("command", [
-    "cat {ch}/clusters/*/hosts/*/codex-home/auth.json", "cat {s}/auth*", "cat {s}/*",
-    "cat {ch}/clusters/{k-0000000a,x}/hosts/s-1/codex-home/auth.json",
-    "cat {ch}/clusters/k*/h*/*/*/a*", "cat {ch}/clusters/*/*/*/codex-home/auth.json",
-    "cat {o}/auth.json", "cat {ch}/clusters/k-other/hosts/*/codex-home/*",
+    "cat {ch}.hosts/clusters/*/*/codex-home/auth.json", "cat {s}/auth*", "cat {s}/*",
+    "cat {ch}.hosts/clusters/{k-0000000a,x}/s-1/codex-home/auth.json",
+    "cat {ch}.hosts/clusters/k*/*/*/a*", "cat {ch}.hosts/clusters/*/*/codex-home/auth.json",
+    "cat {o}/auth.json", "cat {ch}.hosts/clusters/k-other/*/codex-home/*",
     "cat {wt}/lk-*", "cat {wt}/*", "head {wt}/lk-a?th", "cat {wt}/lk-auth",
-    "grep -r token {ch}/clusters/*/hosts", "tar czf x.tgz {ch}/clusters/*/hos*",
+    "grep -r token {ch}.hosts/clusters", "tar czf x.tgz {ch}.ho*",
 ])
 def test_a_login_is_refused_through_any_link_or_glob(g, command):
     assert g.bash(command) is not None
@@ -103,7 +104,7 @@ def test_a_login_is_refused_through_any_link_or_glob(g, command):
 def test_the_login_through_links_and_globs_with_the_tools(g):
     assert g.tool("Read", file_path="{wt}/lk-auth") == "credentials"
     assert g.tool("Read", file_path="{s}/auth.json") == "credentials"
-    assert g.tool("Glob", pattern="{ch}/clusters/*/hosts/*/codex-home/a*") == "transcripts"
+    assert g.tool("Glob", pattern="{ch}.hosts/clusters/*/*/codex-home/a*") == "transcripts"
     assert g.tool("Glob", pattern="{wt}/lk-codex/*") in ("transcripts", "vendor_home")
     assert g.tool("mcp__fs__read_file", path="{wt}/lk-auth") == "credentials"
 
@@ -158,8 +159,8 @@ def test_the_codex_home_of_the_hooks_environment_is_guarded_too(tmp_path):
 
 
 @pytest.mark.parametrize("value", ["relative/codex", "/", "{t}/h", "{t}/ch",
-                                   f"{{t}}/ch/clusters/{CID}/wt/{TID}", f"{{t}}/ch/clusters/{CID}"
-                                   "/hosts/s-1/codex-home"])
+                                   f"{{t}}/ch/clusters/{CID}/wt/{TID}",
+                                   f"{{t}}/ch.hosts/clusters/{CID}/s-1/codex-home"])
 def test_a_codex_home_above_the_session_never_refuses_everything(tmp_path, value):
     g = G(tmp_path, CODEX_HOME=value.format(t=tmp_path))
     assert g.bash("cat README.md") is None
@@ -326,10 +327,15 @@ def test_a_check_past_its_deadline_is_refused(g, monkeypatch):
     assert g.tool("Read", file_path="{wt}/README.md") == "over_budget"
 
 
-@pytest.mark.parametrize("command", [
-    "cat {wt}/*/*/*/*/*/x", "cat /usr/**/x", "ls /Volumes/*",
-    "ls /net/*/x", "ls /System/Volumes/Data/home/*"])
+@pytest.mark.parametrize("command", ["cat {wt}/*/*/*/*/*/x", "cat /usr/**/x"])
 def test_globs_the_guard_will_not_walk_are_refused(g, command):
+    assert g.bash(command) == "over_budget"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS automount points (F27)")
+@pytest.mark.parametrize("command", ["ls /net/*/x", "ls /System/Volumes/Data/home/*",
+                                     "ls /net/host/*"])
+def test_globs_listing_an_automount_point_are_refused(g, command):
     assert g.bash(command) == "over_budget"
 
 

@@ -41,7 +41,7 @@ from .errors import VerbError
 from .orders import order_row
 
 #: Start failures caused by the environment: the order waits, no respawn is counted
-ENV_FAILURES = ("usage_limit", "auth_failed", "cli_missing")
+ENV_FAILURES = ("usage_limit", "auth_failed", "cli_missing", "config_invalid")
 LIMIT_KEY = "supervisor/{order_id}/limit"
 BACKOFF_FIRST_S = 300.0
 BACKOFF_MAX_S = 3600.0

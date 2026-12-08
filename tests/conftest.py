@@ -159,13 +159,17 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
     monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_CODEX_STATE", str(state))
     yield FakeCodex(state)
-    from cluster import host
+    from cluster import host, layout
 
-    for d in cluster_home.glob("clusters/*/hosts/*"):
+    for d in layout.hosts_root(cluster_home).glob("clusters/*/*"):
         pid = host.live_pid(d)
         if pid is not None:
             with contextlib.suppress(OSError):
                 os.killpg(pid, signal.SIGKILL)
+        child = host.read_json(d / "state.json").get("child")  # the turn has its own group
+        if isinstance(child, dict) and isinstance(child.get("pid"), int):
+            tree = {int(p): t for p, t in child.get("tree") or []}
+            host.kill_tree({**tree, child["pid"]: str(child.get("start"))})
 
 
 @pytest.fixture

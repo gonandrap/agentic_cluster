@@ -146,6 +146,13 @@ class AuthFailed(StartFailed):
     code = "auth_failed"
 
 
+class ConfigInvalid(StartFailed):
+    """The CLI's API refused the session's configuration (an effort or model it does not
+    take): no retry fixes it until the order changes"""
+
+    code = "config_invalid"
+
+
 class CliMissing(StartFailed):
     code = "cli_missing"
 

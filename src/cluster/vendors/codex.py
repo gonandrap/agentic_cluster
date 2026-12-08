@@ -12,7 +12,11 @@ import json
 import os
 import re
 import shlex
+import signal
+import stat
+import subprocess
 import time
+import tomllib
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -27,12 +31,16 @@ from . import REFUSAL_TOOL, hosted
 #: `codex --version` prints `codex-cli X.Y.Z`
 VERSION_PREFIX = "codex-cli "
 #: Reasoning efforts `model_reasoning_effort` takes
-EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 #: `codex exec` options. Every flag goes BEFORE `resume` (valid whether or not the CLI takes
 #: them as global flags), then the `-c` overrides; the prompt is `-` (stdin). The model is set
 #: in `config.toml`, never by `-m` (a role default of Claude's never leaks)
 EXEC_HEAD = ("exec",)
-EXEC_FLAGS = ("--skip-git-repo-check", "--json", "--dangerously-bypass-hook-trust")
+#: (probed) without `--dangerously-bypass-hook-trust` no hook runs at all and nothing is said;
+#: `--strict-config` turns an unknown key from a warning item into an error (every key the
+#: cluster writes is accepted under it)
+EXEC_FLAGS = ("--skip-git-repo-check", "--json", "--dangerously-bypass-hook-trust",
+              "--strict-config")
 RESUME = "resume"
 #: A thread id as `thread.started` gives it (it goes on the argv: never an option)
 THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -40,17 +48,28 @@ THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 DEFAULT_SANDBOX = "workspace-write"
 SANDBOXES = ("read-only", "workspace-write")
 #: `[features]` switches: hooks on; what could act outside the hook off
-FEATURES = {"hooks": True, "memories": False, "multi_agent": False, "apps": False,
-            "plugins": False}
+FEATURES = {"hooks": True, "memories": False, "apps": False, "plugins": False}
 #: Names kept out of every shell the session runs (`[shell_environment_policy] exclude`): its
 #: own home (config, hooks, the login link) and an API key
 SHELL_ENV_EXCLUDE = ("CODEX_HOME", "CODEX_API_KEY")
-# `-c sandbox_workspace_write.writable_roots=[<cluster home>, <session codex home>]` takes a
-# list of two (the second inside the first): the session's argv marker `ps` shows, which a
-# recorded turn must carry to be signalled (`Codex.child_markers`, `host.kill_child`)
+#: (probed) SIGTERM ends `codex exec` at once and leaves the running tool command orphaned in
+#: its own group, the turn's usage lost; SIGINT makes it kill the tool command and exit 1,
+#: the usage counted in the thread's total. Both threads resume
+STOP_SIGNAL = signal.SIGINT
+#: The argv marker `ps` shows for a session's turn (`Codex.child_markers`, `host.kill_child`):
+#: `-c shell_environment_policy.set.<MARKER_ENV>="<host directory>"`, accepted under
+#: `--strict-config` (a `set` table takes any name; the shell sees the host directory's path,
+#: which the guards refuse to read)
+MARKER_ENV = "CLUSTER_HOST_DIR"
 #: The project's own `.codex/` is not loaded: Codex layers a project's `config.toml` above
 #: `$CODEX_HOME/config.toml` only for a trusted project (we pass `--skip-git-repo-check`)
 PROJECT_TRUST = "untrusted"
+#: (probed) An untrusted project's AGENTS.md is NOT loaded either: the cluster appends the
+#: tree's AGENTS.md chain (the repository root down to the cwd; `AGENTS.override.md` never)
+#: to `developer_instructions`, at most `AGENTS_MAX_BYTES` in all, re-read before every turn
+AGENTS_FILE = "AGENTS.md"
+AGENTS_MAX_BYTES = 32 * 1024
+AGENTS_HEADER = "# Project instructions (AGENTS.md)"
 #: The project files Codex would load from a trusted tree (config, hooks, exec-policy rules):
 #: a tree tracking any is refused at setup as well (`Vendor.tracked_refused`)
 TRACKED_REFUSED = (".codex/config.toml", ".codex/hooks.json", ".codex/rules")
@@ -111,25 +130,50 @@ READ_TOOLS = {"view_image": "path"}
 LIMIT_TEXT = re.compile(r"hit your usage limit|quota exceeded", re.IGNORECASE)
 AUTH_TEXT = re.compile(r"not logged in|codex login|\b401\b|unauthori[sz]ed|invalid api key"
                        r"|token (?:has )?expired|refresh token", re.IGNORECASE)
+#: A request the API refused as invalid (an effort or model it does not take: HTTP 400 as
+#: `turn.failed`, rc 1): the order's configuration, not the login or the usage
+CONFIG_TEXT = re.compile(r"invalid value\b.*supported values|invalid_request_error",
+                         re.IGNORECASE | re.DOTALL)
 TRY_AGAIN = re.compile(
     r"try again at\s+(?:(?P<mon>[A-Za-z]{3,9})\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+"
     r"(?P<year>\d{4}),?\s+)?(?P<h>\d{1,2}):(?P<mi>\d{2})\s*(?P<ap>[AaPp][Mm])?", re.IGNORECASE)
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
-def config_overrides(cluster_home: str, sandbox: str, codex_home: str | None = None
-                     ) -> list[str]:
+def git_roots(cwd: str | None) -> list[str]:
+    """(probed) In `workspace-write` a writable root's top-level `.git` is read-only and a
+    worktree's gitdir lies outside it, so `git commit` fails unless they are roots too: the
+    tree's gitdir and common dir (`git rev-parse`, never guessed), the gitdir first; none when
+    `cwd` is no git tree"""
+    if not cwd:
+        return []
+    try:
+        p = subprocess.run(["git", "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+                           cwd=cwd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    lines = p.stdout.splitlines()
+    if p.returncode != 0 or len(lines) != 2:
+        return []
+    gitdir = lines[0]
+    common = os.path.normpath(os.path.join(cwd, lines[1]))
+    return list(dict.fromkeys([gitdir, common]))
+
+
+def config_overrides(cluster_home: str, sandbox: str, host_dir: str | None = None,
+                     roots: Iterable[str] = ()) -> list[str]:
     """The security-critical settings again as `-c key=value` (TOML values): they outrank every
-    config file, so a `config.toml` edited mid-session cannot switch them off. `codex_home`, the
-    session's own (inside the cluster home, so it adds no write access), is also listed as a
-    writable root: the argv marker that names this session's turn process (`child_markers`)"""
-    roots = [cluster_home, *([codex_home] if codex_home else [])]
+    config file, so a `config.toml` edited mid-session cannot switch them off. `host_dir`, the
+    session's host directory, goes last as the argv marker that names this session's turn
+    process (`MARKER_ENV`, `child_markers`)"""
     values: dict[str, Any] = {
         "features.hooks": True, "sandbox_mode": sandbox, "approval_policy": "never",
         "sandbox_workspace_write.network_access": True,
-        "sandbox_workspace_write.writable_roots": roots,
+        "sandbox_workspace_write.writable_roots": [*roots, cluster_home],
         "web_search": "disabled", "agents.enabled": False,
         "shell_environment_policy.exclude": list(SHELL_ENV_EXCLUDE)}
+    if host_dir:
+        values[f"shell_environment_policy.set.{MARKER_ENV}"] = host_dir
     return [f"{k}={toml_value(v)}" for k, v in values.items()]
 
 
@@ -147,13 +191,15 @@ def turn_argv(cli: str, cwd: str, vendor_session_id: str | None,
     return [*argv, "-"]
 
 
-def canonical_usage(usage: Any) -> dict[str, int] | None:
-    """`turn.completed.usage` as the transcript's canonical usage: the ONE place this mapping
-    lives. Read as per turn, with `input_tokens` including the cached part and reasoning counted
-    apart from the output: `input_tokens` = input - cached_input; `cache_read_input_tokens` =
-    cached_input; `cache_creation_input_tokens` = cache_write_input; `output_tokens` = output +
-    reasoning. Unverified (vendors.md 5): the usage may be cumulative per thread, and
-    reasoning may already be inside `output_tokens`; the smoke probe checks both"""
+#: `turn.completed.usage` fields (probed, 0.174.0): totals for the whole THREAD, across
+#: resumes; `cached_input_tokens` is inside `input_tokens`, `reasoning_output_tokens` inside
+#: `output_tokens`
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                "output_tokens", "reasoning_output_tokens")
+
+
+def usage_totals(usage: Any) -> dict[str, int] | None:
+    """The thread's running totals `turn.completed.usage` carries (absent or bad: 0)"""
     if not isinstance(usage, dict):
         return None
 
@@ -161,10 +207,30 @@ def canonical_usage(usage: Any) -> dict[str, int] | None:
         v = usage.get(key)
         return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
-    return {"input_tokens": max(n("input_tokens") - n("cached_input_tokens"), 0),
-            "cache_read_input_tokens": n("cached_input_tokens"),
-            "cache_creation_input_tokens": n("cache_write_input_tokens"),
-            "output_tokens": n("output_tokens") + n("reasoning_output_tokens")}
+    return {k: n(k) for k in USAGE_FIELDS}
+
+
+def turn_delta(total: Mapping[str, int], previous: Mapping[str, int] | None
+               ) -> dict[str, int]:
+    """This turn's share of the thread's totals: `total` less the previous turn's (first turn,
+    or totals that went down, as from another thread: the total itself)"""
+    if not previous or any(total.get(k, 0) < previous.get(k, 0) for k in USAGE_FIELDS):
+        return dict(total)
+    return {k: total.get(k, 0) - previous.get(k, 0) for k in USAGE_FIELDS}
+
+
+def canonical_usage(usage: Any) -> dict[str, int] | None:
+    """One turn's usage (a `turn_delta`) as the transcript's canonical usage: the ONE place
+    this mapping lives. `input_tokens` = input - cached_input; `cache_read_input_tokens` =
+    cached_input; `cache_creation_input_tokens` = cache_write_input; `output_tokens` = output
+    (reasoning is already inside it)"""
+    totals = usage_totals(usage)
+    if totals is None:
+        return None
+    return {"input_tokens": max(totals["input_tokens"] - totals["cached_input_tokens"], 0),
+            "cache_read_input_tokens": totals["cached_input_tokens"],
+            "cache_creation_input_tokens": totals["cache_write_input_tokens"],
+            "output_tokens": totals["output_tokens"]}
 
 
 def parse_event(obj: Mapping[str, Any]) -> list[hosted.Event]:
@@ -175,7 +241,8 @@ def parse_event(obj: Mapping[str, Any]) -> list[hosted.Event]:
     if kind == "thread.started":
         return [hosted.Event("session", obj.get("thread_id"))]
     if kind == "turn.completed":
-        return [hosted.Event("usage", canonical_usage(obj.get("usage"))), hosted.Event("end")]
+        return [hosted.Event("usage_total", usage_totals(obj.get("usage"))),
+                hosted.Event("end")]
     if kind == "turn.failed":
         error = obj.get("error")
         message = error.get("message") if isinstance(error, dict) else None
@@ -291,20 +358,81 @@ def hooks_json(ctx: harness.SessionContext) -> str:
         for event in HOOK_EVENTS}}, indent=2, sort_keys=True) + "\n"
 
 
+def _tree_root(cwd: Path) -> Path:
+    """The repository root above `cwd` (a `.git` entry: a directory or a worktree's file),
+    else `cwd` itself"""
+    for d in (cwd, *cwd.parents):
+        if os.path.lexists(d / ".git"):
+            return d
+    return cwd
+
+
+def _read_agents(path: Path, root: str) -> bytes | None:
+    """An AGENTS.md that is a regular file inside the tree (a link is never followed: it
+    could name a secret outside the tree), else None"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        if not (os.path.realpath(path.parent) + "/").startswith(root + "/"):
+            return None
+        return os.read(fd, AGENTS_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+
+
+def agents_chain(cwd: str | None) -> str:
+    """The tree's AGENTS.md files from its root down to `cwd`, each named, capped at
+    `AGENTS_MAX_BYTES` in all ("" when there is none)"""
+    if not cwd:
+        return ""
+    here = Path(cwd)
+    root = _tree_root(here)
+    real_root = os.path.realpath(root)
+    dirs = [root, *(root / Path(*here.relative_to(root).parts[:i + 1])
+                    for i in range(len(here.relative_to(root).parts)))]
+    parts: list[str] = []
+    left = AGENTS_MAX_BYTES
+    for d in dirs:
+        data = _read_agents(d / AGENTS_FILE, real_root)
+        if not data:
+            continue
+        text = data[:left].decode("utf-8", "replace")
+        cut = len(data) > left
+        left -= min(len(data), left)
+        name = os.path.relpath(d / AGENTS_FILE, root)
+        parts.append(f"## {name}\n\n{text}" + ("\n\n[truncated]" if cut else ""))
+        if left <= 0:
+            break
+    if not parts:
+        return ""
+    return f"{AGENTS_HEADER}\n\n" + "\n\n".join(parts)
+
+
+def developer_instructions(prompt: str, cwd: str | None) -> str:
+    """The role prompt, then the tree's AGENTS.md chain (clearly delimited) when it has one"""
+    chain = agents_chain(cwd)
+    return f"{prompt}\n\n---\n\n{chain}" if chain else prompt
+
+
 def config_toml(ctx: harness.SessionContext, *, prompt: str, model: str | None,
-                effort: str | None, sandbox: str) -> str:
+                effort: str | None, sandbox: str, roots: Iterable[str] = ()) -> str:
     top: dict[str, Any] = {}
     if model:
         top["model"] = model
     if effort:
         top["model_reasoning_effort"] = effort
-    top.update(approval_policy="never", sandbox_mode=sandbox, developer_instructions=prompt,
+    top.update(approval_policy="never", sandbox_mode=sandbox,
+               developer_instructions=developer_instructions(prompt, ctx.cwd),
                check_for_update_on_startup=False, web_search="disabled")
     identity = {"CLUSTER_HOME": ctx.cluster_home, "CLUSTER_SESSION": ctx.session_id,
                 "CLUSTER_ROLE": ctx.role, "CLUSTER_BRANCH": ctx.branch}
     tables: dict[str, dict[str, Any]] = {
         "sandbox_workspace_write": {"network_access": True,
-                                    "writable_roots": [ctx.cluster_home]},
+                                    "writable_roots": [*roots, ctx.cluster_home]},
         "history": {"persistence": "none"},
         "features": dict(FEATURES),
         "agents": {"enabled": False},
@@ -322,9 +450,11 @@ class Codex(hosted.Hosted):
     enabled = True
     efforts = EFFORTS
     background_wait = False
-    mid_turn_mail = False
+    #: PostToolUse `additionalContext` reaches the model (probed, 0.174.0; reverses D34)
+    mid_turn_mail = True
     child_programs = ("codex",)
     tracked_refused = TRACKED_REFUSED
+    stop_signal = STOP_SIGNAL
 
     def check_model(self, model: str) -> bool:
         from .. import sessions
@@ -354,12 +484,15 @@ class Codex(hosted.Hosted):
         codex_home = d / "codex-home"
         model, effort = self.role_defaults(bundle, role)
         model, effort = ctx.model or model, ctx.effort or effort
+        roots = git_roots(ctx.cwd)
         sandbox = harness.vendor_options(bundle, self.name).get("sandbox") or DEFAULT_SANDBOX
         prompt = bundle.agent_for(self.name, role).prompt
         spec = self.spec_of(bundle, role, ctx, codex_home=str(codex_home), model=model,
-                            effort=effort, sandbox=sandbox, user_codex_home=ctx.vendor_home)
+                            effort=effort, sandbox=sandbox, user_codex_home=ctx.vendor_home,
+                            developer_prompt=prompt, git_roots=roots)
         files = {str(codex_home / "config.toml"): config_toml(
-                     ctx, prompt=prompt, model=model, effort=effort, sandbox=sandbox),
+                     ctx, prompt=prompt, model=model, effort=effort, sandbox=sandbox,
+                     roots=roots),
                  str(codex_home / "hooks.json"): hooks_json(ctx)}
         return hosted.HostedComposed(spec, [], {"CODEX_HOME": str(codex_home)},
                                      ctx.settings_path, host_dir=str(d), files=files)
@@ -372,12 +505,13 @@ class Codex(hosted.Hosted):
             raise ValueError(f"sandbox must be one of {', '.join(SANDBOXES)}")
         return turn_argv(self.cli, str(spec.get("cwd") or "."), vendor_session_id,
                          config_overrides(str(spec["cluster_home"]), sandbox,
-                                          str(spec["codex_home"])))
+                                          str(Path(str(spec["codex_home"])).parent),
+                                          [str(r) for r in spec.get("git_roots") or ()]))
 
     def child_markers(self, d: Path, cwd: str | None = None) -> tuple[str, ...]:
-        """The session's codex home as `turn_argv` writes it in the writable roots override,
-        and `-C <cwd>` when the caller knows the tree"""
-        marker = toml_value(str(d / "codex-home"))
+        """The host directory as `turn_argv` writes it in the marker override, and
+        `-C <cwd>` when the caller knows the tree"""
+        marker = f"shell_environment_policy.set.{MARKER_ENV}={toml_value(str(d))}"
         return (marker, f" -C {cwd} ") if cwd else (marker,)
 
     def turn_env(self, spec: Mapping[str, Any], base: Mapping[str, str]) -> dict[str, str]:
@@ -404,6 +538,29 @@ class Codex(hosted.Hosted):
     def parse_event(self, obj: Mapping[str, Any]) -> Iterable[hosted.Event]:
         return parse_event(obj)
 
+    def turn_usage(self, total: Mapping[str, int], previous: Mapping[str, int] | None
+                   ) -> dict[str, int] | None:
+        return canonical_usage(turn_delta(total, previous))
+
+    def turn_files(self, spec: Mapping[str, Any], files: Mapping[str, str]) -> dict[str, str]:
+        """`config.toml` with `developer_instructions` made again: the role prompt and the
+        tree's AGENTS.md chain as it is now"""
+        out = dict(files)
+        name = str(Path(str(spec["codex_home"])) / "config.toml")
+        text, prompt = out.get(name), spec.get("developer_prompt")
+        if not isinstance(text, str) or not isinstance(prompt, str):
+            return out
+        try:
+            current = tomllib.loads(text).get("developer_instructions")
+        except tomllib.TOMLDecodeError:
+            return out
+        line = f"developer_instructions = {toml_string(str(current))}\n"
+        fresh = developer_instructions(prompt, spec.get("cwd"))
+        if isinstance(current, str) and line in text:
+            out[name] = text.replace(line, f"developer_instructions = {toml_string(fresh)}\n",
+                                     1)
+        return out
+
     def reset_at(self, text: str, now: float) -> float | None:
         return reset_at(text, now)
 
@@ -418,6 +575,8 @@ class Codex(hosted.Hosted):
                                        else text)
         if AUTH_TEXT.search(text or ""):
             return sessions.AuthFailed(text)
+        if CONFIG_TEXT.search(text or ""):
+            return sessions.ConfigInvalid(text)
         return sessions.StartFailed(text or f"codex exited {returncode}")
 
     # -- hooks

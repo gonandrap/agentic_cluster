@@ -146,6 +146,7 @@ import functools
 import os
 import posixpath
 import re
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -381,7 +382,8 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     transcripts = [d + "/projects" for d in claude_dirs]
     transcripts += [f"{d}/{s}" for d in codex_homes for s in CODEX_TRANSCRIPTS]
     transcripts += [f"{h}/.gemini/{s}" for h in homes for s in GEMINI_TRANSCRIPTS]
-    transcripts.append(f"{base}/hosts")  # every session host's transcript and CODEX_HOME
+    # every session host's directory (transcript, state, CODEX_HOME), of every cluster
+    transcripts.append(f"{ch}.hosts")
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -460,9 +462,13 @@ READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_home"})
 # -- budgets: hook-time work driven by what the session wrote is bounded; over a budget the
 # call is refused (`over_budget`), never allowed: a hook that times out fails open on Codex
 
-#: Wall-clock seconds for one tool call's checks: far below the hook timeouts (Codex: 600),
-#: above a slow mount's lookups (an automounted home answers in seconds under load)
-CHECK_DEADLINE_S = 10.0
+#: Wall-clock seconds for one tool call's checks, checked between steps (cooperative): far
+#: below the hook timeouts (Codex: 600), above a slow mount's lookups
+CHECK_DEADLINE_S = 5.0
+#: The hard deadline of one pre-tool `cluster hook` run, decision and store access included:
+#: a timer outside every blocking call (`hook.main`) refuses the call when it fires, so a
+#: lookup that never returns (a hung network mount) cannot outlast the CLI's hook timeout
+HOOK_DEADLINE_S = 8.0
 #: Directory entries a glob's expansion may visit, over all globs of one call
 MAX_GLOB_ENTRIES = 20_000
 #: Wildcard path components in one glob
@@ -471,8 +477,22 @@ MAX_GLOB_WILDCARDS = 4
 MAX_REALPATHS = 4096
 #: Characters of text the mention scan reads (interpreter code, unparseable lines)
 MAX_SCAN = 1_000_000
-#: Directories a glob never lists: listing them mounts every entry
-AUTOMOUNT_ROOTS = ("/home", "/net", "/Volumes", "/System/Volumes/Data/home")
+
+
+def _automount_roots() -> tuple[str, ...]:
+    """Directories, and all below them, a glob never lists, where they really are automount
+    points: macOS's `/net` and its autofs home (`/home` when it resolves there). Elsewhere
+    none: on Linux `/home` is an ordinary directory (and `/Volumes/<remote>` is not knowable
+    anywhere: the hard deadline covers what no list can)"""
+    if sys.platform != "darwin":
+        return ()
+    roots = ["/net", "/System/Volumes/Data/home"]
+    if os.path.realpath("/home") == "/System/Volumes/Data/home":
+        roots.append("/home")
+    return tuple(roots)
+
+
+AUTOMOUNT_ROOTS = _automount_roots()
 
 
 class OverBudget(Exception):
@@ -597,7 +617,7 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
            *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
-           *(t + "/s/codex-home/auth.json" for t in ctx.transcripts if t.endswith("/hosts")),
+           f"{ctx.cluster_home}.hosts/clusters/{ctx.cluster_id}/s/codex-home/auth.json",
            *(d + "/config.toml" for d in ctx.vendor_homes), *_login_files(ctx)]
     for r in roots:
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
@@ -637,7 +657,7 @@ def _expand(p: str, ctx: Context) -> list[str]:
         found: list[str] = []
         for b in paths:
             d = b or "/"
-            if d in AUTOMOUNT_ROOTS:
+            if any(d == r or d.startswith(r + "/") for r in AUTOMOUNT_ROOTS):
                 raise OverBudget(f"a glob listing {d}")
             try:
                 with os.scandir(d) as it:

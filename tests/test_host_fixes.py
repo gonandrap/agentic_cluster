@@ -405,15 +405,10 @@ def test_the_fake_rejects_argv_bugs(argv):
             fake._override({}, item)  # noqa: SLF001
 
 
-@pytest.mark.parametrize(("switches", "outs"), [
-    ({}, [50, 50]), ({"reasoning_in_output": True}, [60, 60]),
-    ({"usage_cumulative": True}, [50, 100])])
-def test_the_fake_gives_either_usage_shape(conn, made, fake_codex, switches,  # noqa: F811
-                                           outs):
-    """The mapping (`codex.canonical_usage`) is the same for both: which shape the real CLI
-    gives is a smoke item (vendors.md 5)"""
-    fake_codex.configure(**switches)
-    usage = {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 40,
+def test_cumulative_usage_becomes_per_turn_usage(conn, made, fake_codex):  # noqa: F811
+    """R7 (probed): `turn.completed.usage` is the thread's running total, reasoning inside
+    the output; the host records each turn's difference, across a host that is gone too"""
+    usage = {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 50,
              "reasoning_output_tokens": 10}
     fake_codex.queue(usage=usage)
     row = sessions.spawn(conn, "o-1", "lead", prompt="first")
@@ -421,9 +416,14 @@ def test_the_fake_gives_either_usage_shape(conn, made, fake_codex, switches,  # 
     fake_codex.queue(usage=usage)
     sessions.resume(conn, row["session_id"], "second")
     idle_after(conn, row, 2)
-    got = [e["message"]["usage"]["output_tokens"] for e in transcript(row)
-           if e["type"] == "assistant"]
-    assert got == outs
+    sessions.stop(conn, row["session_id"])
+    fake_codex.queue(usage=usage)
+    sessions.resume(conn, row["session_id"], "third")
+    idle_after(conn, row, 3)
+    got = [e["message"]["usage"] for e in transcript(row) if e["type"] == "assistant"]
+    assert [u["output_tokens"] for u in got] == [50, 50, 50]
+    assert [u["input_tokens"] for u in got] == [80, 80, 80]
+    assert [u["cache_read_input_tokens"] for u in got] == [20, 20, 20]
 
 
 def test_the_composed_config_is_known_to_the_strict_fake():

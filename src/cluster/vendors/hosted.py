@@ -9,12 +9,16 @@ What the base does, the same for every hosted CLI:
   `start` returning means the row can be adopted at once. A start that fails stops the host
   before raising: nothing is left running under a row about to be `lost`.
 - `resume`: a live host takes a message file (the canonical bare resume); with no live host,
-  one is spawned that resumes the recorded vendor session id (the canonical full resume). A
-  hosted session never forks: the short id is the cluster session id, one directory each.
-- `stop`: SIGTERM to the host's process group (the turn's process is in it), SIGKILL after
-  `STOP_GRACE_S`, then wait until the pid is gone. `remove`: stop, then delete the directory
-  but its transcript (usage is counted after a remove), leaving a `removed` mark.
-- `roster`: one canonical row per host directory under `$CLUSTER_HOME/clusters/*/hosts/`.
+  a host is spawned from the session composed again (`full`) that resumes the vendor session
+  id from the store (the canonical full resume). A hosted session never forks: the short id is
+  the cluster session id, one directory each. Every spawn sends the launch on stdin: nothing
+  in the directory is read back (D47).
+- `stop`: SIGTERM to the verified live host's process group (`host.live_pid`), SIGKILL after
+  `STOP_GRACE_S`, then wait until the pid is gone; then the turn a dead host left running, only
+  as this session's orphan (`host.kill_child`, `child_markers`, D49). `remove`: stop, then
+  delete the directory but its transcript (usage is counted after a remove), leaving a
+  `removed` mark.
+- `roster`: one canonical row per host directory under `$CLUSTER_HOME.hosts/clusters/*/`.
 - trust: nothing (a hosted CLI's trust is in the session's own composed configuration);
   `settings_carried`: always (each turn is launched with the composed configuration).
 
@@ -37,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .. import harness, host, roster
+from .. import harness, host, layout, roster
 from . import Ref, Vendor
 
 if TYPE_CHECKING:
@@ -56,8 +60,9 @@ REMOVED = "removed"
 @dataclass(frozen=True)
 class Event:
     """One fact from a CLI's event stream, in the host's terms: `session` (the vendor session
-    id), `usage` (the turn's canonical usage), `text` (the model's message), `end` (the turn
-    completed), `failure` (the turn failed: the CLI's text)"""
+    id), `usage` (the turn's canonical usage), `usage_total` (the thread's running totals, made
+    per turn by `Hosted.turn_usage`), `text` (the model's message), `end` (the turn completed),
+    `failure` (the turn failed: the CLI's text)"""
 
     kind: str
     value: Any = None
@@ -94,6 +99,8 @@ class Hosted(Vendor):
     canonical_hooks = False
     self_restarts = False
     host_between_turns = True
+    #: The signal a stop sends the turn's CLI first (SIGKILL follows the grace)
+    stop_signal: int = signal.SIGTERM
 
     # -- the CLI: supplied by the subclass
 
@@ -109,6 +116,17 @@ class Hosted(Vendor):
     @abstractmethod
     def parse_event(self, obj: Mapping[str, Any]) -> Iterable[Event]:
         """The host's facts in one JSON event of the CLI's stream"""
+
+    def turn_files(self, spec: Mapping[str, Any], files: Mapping[str, str]) -> dict[str, str]:
+        """The CLI's files for the next turn, from the launch's (`files`): what the adapter
+        re-reads before every turn (Codex: the tree's AGENTS.md chain)"""
+        return dict(files)
+
+    def turn_usage(self, total: Mapping[str, int], previous: Mapping[str, int] | None
+                   ) -> dict[str, int] | None:
+        """One turn's canonical usage from a `usage_total` event (the thread's running totals)
+        and the totals the previous turn of the thread reported (None: none known)"""
+        return dict(total)
 
     @abstractmethod
     def reset_at(self, text: str, now: float) -> float | None:
@@ -203,7 +221,7 @@ class Hosted(Vendor):
             return None
         if ref.cluster_id:
             return host.host_dir(ref.home, ref.cluster_id, sid)
-        found = sorted(Path(ref.home).glob(f"clusters/*/hosts/{sid}"))
+        found = sorted(layout.hosts_root(ref.home).glob(f"clusters/*/{sid}"))
         return found[0] if found else None
 
     def _spawn(self, d: Path, env: Mapping[str, str], cwd: str, composed: harness.Composed,
@@ -379,7 +397,7 @@ class Hosted(Vendor):
     def roster(self, home: Path, env: Mapping[str, str]) -> list[roster.Row]:
         """One row per host directory of this vendor whose vendor session id is known"""
         rows: list[roster.Row] = []
-        for d in sorted(Path(home).glob("clusters/*/hosts/*")):
+        for d in sorted(layout.hosts_root(home).glob("clusters/*/*")):
             if (d / REMOVED).exists():
                 continue
             row = host_row(d, self.name)

@@ -4,7 +4,8 @@ never by a user.
 
 One host per session, detached (its own session and process group, re-parented to init so it
 outlives the supervisor that started it and leaves no zombie behind). Its directory,
-`$CLUSTER_HOME/clusters/<cid>/hosts/<session_id>/`, holds:
+`$CLUSTER_HOME.hosts/clusters/<cid>/<session_id>/` (outside every sandbox writable root,
+D61), holds:
 
 - `spec.json`   what the adapter composed: vendor, role, identity, cwd (no secrets); for show:
                 the host never reads it
@@ -70,8 +71,11 @@ STDERR_TAIL = 4000
 RETRY_MARGIN_S = 60.0
 CONTINUE = "The usage limit has reset; continue."
 #: Failures the host pauses the order for (a usage limit: reconcile does, from the transcript)
-PAUSES = ("auth_failed", "cli_missing")
+PAUSES = ("auth_failed", "cli_missing", "config_invalid")
 LOCK = "host.lock"
+#: The thread's running usage totals after its last completed turn (a CLI reporting totals per
+#: thread, not per turn: `Hosted.turn_usage` takes the difference)
+TOTALS = "usage-totals.json"
 #: A starting host retries its lock this long (a liveness probe holds it for an instant)
 LOCK_WAIT_S = 2.0
 #: The turn's idle-output timeout: environment name, default
@@ -79,6 +83,12 @@ TURN_IDLE_ENV = "CLUSTER_TURN_IDLE_TIMEOUT_MIN"
 TURN_IDLE_DEFAULT_MIN = 30.0
 #: How often the turn's watchdog looks (idle output, a stop past its grace)
 WATCH_S = 0.2
+#: How often the turn's process tree is snapshotted (kept in memory and in `state.json`'s
+#: `child.tree`): the CLI's descendants by parent pid, with start times, so they can be
+#: killed even once the CLI is gone and they are orphans that carry no marker
+TREE_EVERY_S = 1.0
+#: Snapshots of the tree are repeated until two agree, at most this many
+TREE_TRIES = 5
 #: Pauses between tries of the turn's end against a locked store (about a minute in all)
 STOP_RETRY_S = (0.2, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 #: `inbox/bad/`: entries that could not be read
@@ -86,7 +96,10 @@ BAD = "bad"
 
 
 def host_dir(home: Path, cluster_id: str, session_id: str) -> Path:
-    return Path(home) / "clusters" / cluster_id / "hosts" / session_id
+    """`<cluster home>.hosts/clusters/<cid>/<session_id>` (`layout.hosts_root`)"""
+    from . import layout
+
+    return layout.hosts_cluster_dir(home, cluster_id) / session_id
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -208,6 +221,84 @@ def proc_parent(pid: int) -> int | None:
     return int(out) if p.returncode == 0 and out.isdigit() else None
 
 
+def proc_starts(pids: list[int]) -> dict[int, str]:
+    """Start times of several processes at once (`ps -o pid=,lstart=`); the dead are absent"""
+    pids = [p for p in pids if isinstance(p, int) and p > 1]
+    if not pids:
+        return {}
+    try:
+        out = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    found = {}
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            found[int(parts[0])] = " ".join(parts[1].split())
+    return found
+
+
+def descendants(pid: int) -> list[int]:
+    """Every live descendant of `pid` by parent pid (`ps -A -o pid=,ppid=`, portable)"""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    children: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, todo = [], [pid]
+    while todo:
+        for c in children.get(todo.pop(), []):
+            if c not in found and c != pid:
+                found.append(c)
+                todo.append(c)
+    return found
+
+
+def tree_snapshot(pid: int) -> dict[int, str]:
+    """`pid`'s descendants with their start times, repeated until two looks agree (a process
+    forking meanwhile is caught by the next look)"""
+    last: dict[int, str] | None = None
+    for _ in range(TREE_TRIES):
+        now = proc_starts(descendants(pid))
+        if now == last:
+            break
+        last = now
+    return last or {}
+
+
+def kill_tree(tree: dict[int, str], spared: tuple[int, ...] = ()) -> list[int]:
+    """SIGKILL each process of a snapshot that is still the same one (pid and start time);
+    never ours, our group's leader, or one in `spared`. The pids killed"""
+    me = {os.getpid(), os.getpgrp(), *spared}
+    live = proc_starts([p for p in tree if p not in me])
+    killed = []
+    for pid, start in tree.items():
+        if pid in me or live.get(pid) != start:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except OSError:
+            pass
+    return killed
+
+
+def _tree_of(child: Any) -> dict[int, str]:
+    """A recorded `child.tree` (`[[pid, start], ...]`), read as a snapshot"""
+    out: dict[int, str] = {}
+    for item in (child.get("tree") or []) if isinstance(child, dict) else []:
+        if isinstance(item, list) and len(item) == 2 and _int(item[0]) is not None \
+                and isinstance(item[1], str):
+            out[item[0]] = item[1]
+    return out
+
+
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 1 \
         else None
@@ -250,40 +341,43 @@ def group_members(pgid: int) -> list[int]:
 def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
                spared: tuple[int, ...] = (), note: Any = None, wait: float = 5.0,
                holding_lock: bool = False) -> bool:
-    """Kill the turn's process a dead host recorded in `state.json` (which a session could
-    write, so nothing in it is taken on trust). Signalled only when every check passes, else
-    nothing (logged): a pid > 1 that started when recorded; runs the vendor's `cli` (first two
-    words); its whole command line carries every one of `markers`, the caller's own knowledge
-    of this session (`Hosted.child_markers`: its host directory, its tree), so another
-    session's CLI or the user's own is never named; its parent is init (an orphan) or this
-    directory's verified live host. Its whole group only when the pid is in the recorded group
-    and that group is neither ours nor one in `spared` (the supervisor's), else the pid alone.
-    True when one was killed. Only called with no host running for the directory"""
+    """Kill the turn a dead host left running, as recorded in `state.json` (in the hosts
+    tree, outside the session's sandbox; still nothing in it is taken on trust).
+
+    The recorded process tree (`child.tree`, the CLI's descendants with start times) is
+    killed process by process, each only while it is still the same process: once the CLI
+    is dead its orphans carry no marker, and only that record names them. The CLI itself is
+    signalled only when every check passes, else nothing (logged): a pid > 1 that started
+    when recorded; runs the vendor's `cli` (first two words); its whole command line carries
+    every one of `markers`, the caller's own knowledge of this session
+    (`Hosted.child_markers`: its host directory, its tree), so another session's CLI or the
+    user's own is never named; its parent is init (an orphan) or this directory's verified
+    live host. Then its live descendants first, and its whole group only when the pid is in
+    the recorded group and that group is neither ours nor one in `spared` (the
+    supervisor's), else the pid alone. True when anything was killed. Only called with no
+    host running for the directory"""
     say = note or (lambda _text: None)
     if not holding_lock and running(directory):
         return False
     child = read_json(directory / "state.json").get("child")
     if not isinstance(child, dict):
         return False
+    tree = _tree_of(child)
     pid, pgid = _int(child.get("pid")), _int(child.get("pgid"))
-    if pid is None or pid == os.getpid() or not same_process(pid, child.get("start")):
-        return False
-    line = proc_line(pid)
-    if not any(os.path.basename(w) == cli for w in line.split()[:2]):
-        say(f"recorded turn {pid} does not run {cli}: not signalled")
-        return False
-    if not markers or not all(m in line for m in markers):
-        say(f"recorded turn {pid} is not this session's {cli}: not signalled")
-        return False
-    parent = proc_parent(pid)
-    if parent != 1 and (parent is None or parent != live_pid(directory)):
-        say(f"recorded turn {pid} is the child of {parent}, not of init or this host: "
-            "not signalled")
-        return False
+    cli_ok = _cli_verified(directory, cli, markers, pid, child.get("start"), say)
+    if cli_ok:
+        assert pid is not None
+        tree = {**tree, **tree_snapshot(pid)}
+    killed = kill_tree(tree, spared)
+    if killed:
+        say(f"killed what the recorded turn left running: {killed}")
+    if not cli_ok:
+        return bool(killed)
+    assert pid is not None
     try:
         group = os.getpgid(pid)
     except OSError:
-        return False
+        return bool(killed)
     whole = pgid is not None and group == pgid and pgid not in (os.getpgrp(), *spared)
     if not whole:
         say(f"recorded turn {pid}: its group is not the recorded one, or ours: the pid alone")
@@ -298,6 +392,26 @@ def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
     deadline = time.monotonic() + wait
     while proc_start(pid) is not None and time.monotonic() < deadline:
         time.sleep(0.05)
+    return True
+
+
+def _cli_verified(directory: Path, cli: str, markers: tuple[str, ...], pid: int | None,
+                  start: Any, say: Any) -> bool:
+    """The recorded CLI pid may be signalled (`kill_child`'s checks)"""
+    if pid is None or pid == os.getpid() or not same_process(pid, start):
+        return False
+    line = proc_line(pid)
+    if not any(os.path.basename(w) == cli for w in line.split()[:2]):
+        say(f"recorded turn {pid} does not run {cli}: not signalled")
+        return False
+    if not markers or not all(m in line for m in markers):
+        say(f"recorded turn {pid} is not this session's {cli}: not signalled")
+        return False
+    parent = proc_parent(pid)
+    if parent != 1 and (parent is None or parent != live_pid(directory)):
+        say(f"recorded turn {pid} is the child of {parent}, not of init or this host: "
+            "not signalled")
+        return False
     return True
 
 
@@ -339,6 +453,9 @@ class Host:
         self.timed_out = False
         self.idle_s = idle_timeout_s(self._spec, os.environ)
         self.st: dict[str, Any] = {}
+        self.st_lock = threading.Lock()
+        self.tree: dict[int, str] = {}  # the running turn's descendants (`tree_snapshot`)
+        self.interrupted = False
         self.lock_ino: int | None = None
         self.unreadable: set[str] = set()
         self.log: IO[str] = open(directory / "host.log", "a", buffering=1)  # noqa: SIM115
@@ -352,9 +469,10 @@ class Host:
         return dict(self.st)
 
     def update(self, **fields: Any) -> dict[str, Any]:
-        self.st.update(fields)
-        write_json(self.dir / "state.json", self.st)
-        return dict(self.st)
+        with self.st_lock:  # the watchdog thread records the turn's tree
+            self.st.update(fields)
+            write_json(self.dir / "state.json", self.st)
+            return dict(self.st)
 
     def note(self, text: str) -> None:
         self.log.write(f"{_now_iso()} {text}\n")
@@ -391,6 +509,16 @@ class Host:
                     lock.close()
                     return None
                 time.sleep(0.05)
+
+    def _last_total(self, vsid: str | None) -> dict[str, int] | None:
+        """The running totals the thread's previous turn reported (`TOTALS`), if they are this
+        thread's"""
+        saved = read_json(self.dir / TOTALS)
+        totals = saved.get("totals")
+        if not vsid or saved.get("thread") != vsid or not isinstance(totals, dict):
+            return None
+        return {str(k): v for k, v in totals.items()
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
 
     def _lock_lost(self) -> bool:
         """The lock file was replaced: another host could take the new one, so this one goes"""
@@ -474,43 +602,69 @@ class Host:
             self.note(f"unreadable message {path.name} skipped ({why[:200]}); not moved: {e}")
 
     def _on_signal(self, signum: int, _frame: Any) -> None:
+        """A stop: the watchdog interrupts the turn (`_interrupt`) and kills it past the
+        grace; nothing slow runs in the handler"""
         self.stopping = True
         if self.stop_at is None:
             self.stop_at = time.monotonic()
-        child = self.child
-        if child is not None and child.poll() is None:
-            try:
-                child.send_signal(signal.SIGTERM)
-            except OSError:
-                pass
+
+    def _record_tree(self, child: subprocess.Popen[bytes]) -> None:
+        """Snapshot the turn's descendants; kept in memory and written to `child.tree`"""
+        found = tree_snapshot(child.pid)
+        live = {p: t for p, t in self.tree.items() if p in found}
+        merged = {**live, **found}
+        if merged != self.tree:
+            self.tree = merged
+            record = dict(self.st.get("child") or {})
+            record["tree"] = [[p, t] for p, t in sorted(merged.items())]
+            self.update(child=record)
+
+    def _interrupt(self, child: subprocess.Popen[bytes]) -> None:
+        """Snapshot the tree, then the adapter's stop signal to the CLI (Codex: SIGINT, so it
+        kills its tool command itself and records the turn)"""
+        self._record_tree(child)
+        self.interrupted = True
+        try:
+            child.send_signal(self.adapter(self._spec).stop_signal)
+        except OSError:
+            pass
 
     def _kill_turn(self) -> None:
-        """SIGKILL the turn's process and every other process of this host's group"""
+        """SIGKILL every process of the turn's tree still the same (the last snapshot and
+        one taken now), the rest of the turn's group, then the CLI"""
         child = self.child
         if child is not None and child.poll() is None:
+            self.tree = {**self.tree, **tree_snapshot(child.pid)}
+        killed = kill_tree(self.tree)
+        if killed:
+            self.note(f"killed the turn's processes {killed}")
+        if child is not None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)  # the CLI leads its own group
+            except OSError:
+                pass
             try:
                 child.kill()
             except OSError:
                 pass
-        me = os.getpid()
-        for pid in group_members(os.getpgrp()):
-            if pid != me:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
 
     def _watch(self, child: subprocess.Popen[bytes], done: threading.Event) -> None:
         """While the turn runs: a stop past its grace, or no output for the idle timeout,
         kills it"""
+        snapped = 0.0
         while not done.wait(WATCH_S):
             if child.poll() is not None:
                 return
             now = time.monotonic()
+            if self.stop_at is not None and not self.interrupted:
+                self._interrupt(child)
             if self.stop_at is not None and now - self.stop_at >= CHILD_GRACE_S:
-                self.note("the turn outlived SIGTERM: killed")
+                self.note("the turn outlived its stop signal: killed")
                 self._kill_turn()
                 return
+            if now - snapped >= TREE_EVERY_S:
+                snapped = now
+                self._record_tree(child)
             if now - self.last_output >= self.idle_s:
                 self.timed_out = True
                 self.note(f"no output for {self.idle_s:.0f} s: the turn is killed")
@@ -519,15 +673,19 @@ class Host:
 
     def _stop_child(self) -> None:
         child = self.child
-        if child is None or child.poll() is not None:
+        if child is None:
             return
+        if child.poll() is None:
+            if not self.interrupted:
+                self._interrupt(child)
+            try:
+                child.wait(CHILD_GRACE_S)
+            except subprocess.TimeoutExpired:
+                pass
+        self._kill_turn()  # what the CLI left behind, the CLI if it outlived the grace
         try:
-            child.send_signal(signal.SIGTERM)
             child.wait(CHILD_GRACE_S)
         except subprocess.TimeoutExpired:
-            self._kill_turn()
-            child.wait()
-        except OSError:
             pass
 
     def _maybe_continue(self) -> None:
@@ -543,6 +701,10 @@ class Host:
     def turn(self, text: str) -> None:
         spec = self._spec
         adapter = self.adapter(spec)
+        try:
+            self.files = adapter.turn_files(spec, self.files)
+        except (OSError, ValueError) as e:
+            self.note(f"the CLI's files were not refreshed: {e}")
         self.write_files()  # whatever the session did to them since the last turn
         state = self.update(status="busy", failure=None, turn_started_at=time.time(),
                             turns=int(self.st.get("turns") or 0) + 1)
@@ -552,6 +714,7 @@ class Host:
                                   "message": {"role": "user", "content": text}})
         env = adapter.turn_env(spec, os.environ)
         usage: dict[str, int] | None = None
+        total: dict[str, int] | None = None
         said, failure, ended = "", "", False
         rc: int | None = None
         self.timed_out = False
@@ -565,9 +728,12 @@ class Host:
             try:
                 if failure:
                     raise RuntimeError(failure)
+                # its own group: a stop of the host's group never reaches the CLI directly
+                # (a SIGTERM would orphan its tool command); the host interrupts it
                 self.child = subprocess.Popen(argv, cwd=spec.get("cwd") or None, env=env,
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                              stderr=err)
+                                              stderr=err, start_new_session=True)
+                self.tree, self.interrupted = {}, False
             except OSError as e:
                 failure, rc = f"{argv[0]}: {e.strerror or e}", 127
             except RuntimeError:
@@ -593,6 +759,8 @@ class Host:
                             self.update(vendor_session_id=vsid)
                         elif kind == "usage" and isinstance(value, dict):
                             usage = value
+                        elif kind == "usage_total" and isinstance(value, dict):
+                            total = value
                         elif kind == "text" and isinstance(value, str):
                             said = value
                         elif kind == "end":
@@ -604,6 +772,9 @@ class Host:
                 watch.join(1.0)
         self.child = None
         self.update(child=None)
+        if total is not None:
+            usage = adapter.turn_usage(total, self._last_total(vsid))
+            write_json(self.dir / TOTALS, {"thread": vsid, "totals": total})
         if usage is not None:  # what the turn reported, even when it was stopped mid-way
             self._append(transcript, {"type": "assistant", "timestamp": _now_iso(),
                                       "message": {"id": f"turn_{uuid.uuid4().hex}",
