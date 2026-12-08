@@ -258,18 +258,23 @@ def _main(adapter: Any, argv: list[str], raw: str) -> int:
             # the reply is the CLI's own: straight to the real streams
             code = run(rest, payloads[0], env, sys.stdout, sys.stderr, check_agent=_check_agent)
             return adapter.hook_reply(vendors.HookReply(code)).code
-        out, err = io.StringIO(), io.StringIO()
+        out, err = _ReplyStream(adapter), io.StringIO()
         check = _agent_check(adapter, env)
         code = 0
         verbs: list[Callable[[], None]] | None = [] if len(payloads) > 1 else None
-        for payload in payloads:  # one call standing for several: one refusal refuses it
+        last = len(payloads) - 1
+        for k, payload in enumerate(payloads):  # one call standing for several: one
+            # refusal refuses it; mail goes once, with the last (one reply object)
             code = run(rest, payload, env, out, err, check_agent=check,
-                       deliver_mail=adapter.mid_turn_mail, defer=verbs)
+                       deliver_mail=adapter.mid_turn_mail and k == last, defer=verbs)
             if code != 0:
                 break
         if code == 0:
             for record in verbs or ():  # every payload allowed: now the verb records
                 record()
+        if out.sent:  # the mail's reply already went out (`_ReplyStream.flush`)
+            sys.stderr.write(err.getvalue())
+            return 0
         reply = adapter.hook_reply(vendors.HookReply(code, out.getvalue(), err.getvalue()))
         sys.stdout.write(reply.out)
         sys.stderr.write(reply.err)
@@ -277,6 +282,32 @@ def _main(adapter: Any, argv: list[str], raw: str) -> int:
     except BaseException as e:  # noqa: BLE001 - a reply that cannot be made refuses
         print(f"cluster: refused (internal): {type(e).__name__}: {e}", file=sys.stderr)
         return 2
+
+
+class _ReplyStream(io.StringIO):
+    """The canonical stdout of a vendor's hook call. A flush (PostToolUse's mail, inside the
+    transaction that marks it delivered) shapes what was written so far with the adapter's
+    `hook_reply` and writes it to the real stdout at once: the marks commit only once the
+    model's copy is out, and a reply the adapter refuses or a failed write raises, which
+    rolls them back (G8)"""
+
+    def __init__(self, adapter: Any) -> None:
+        super().__init__()
+        self.adapter = adapter
+        self.sent = False
+
+    def flush(self) -> None:
+        from . import vendors
+
+        text = self.getvalue()
+        if self.sent or not text:
+            return
+        reply = self.adapter.hook_reply(vendors.HookReply(0, text, ""))
+        if reply.code != 0 or reply.out != text:
+            raise RuntimeError("the vendor's reply would not carry the text")
+        sys.stdout.write(reply.out)
+        sys.stdout.flush()
+        self.sent = True
 
 
 def _early(adapter: Any, argv: Sequence[str], raw: str, line: str) -> int:

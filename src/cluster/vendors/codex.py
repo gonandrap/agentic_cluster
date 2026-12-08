@@ -796,8 +796,9 @@ class Codex(hosted.Hosted):
         """A rewritten tool input (`updatedInput`, from a bundle step) is refused: it is in the
         canonical shape, not Codex's, and Codex applies one only with a `permissionDecision`
         of "allow" that would skip its own checks; the call is refused instead of run
-        unrewritten"""
-        if reply.code == 0 and "updatedInput" in reply.out:
+        unrewritten. Decided on the reply's structure (a PreToolUse reply object with an
+        `updatedInput` key), never on its text: a mail body may name the word (G8)"""
+        if reply.code == 0 and _rewrites_input(reply.out):
             return HookReply(2, "", "cluster: refused (malformed): a bundle step rewrote the "
                              "call, which Codex cannot take; run the rewritten call yourself\n")
         return reply
@@ -810,6 +811,20 @@ class Codex(hosted.Hosted):
             named = None
         said = {e for e in (named, arg_event) if e is not None}
         return bool(said) and said <= {"PostToolUse"}
+
+
+def _rewrites_input(out: str) -> bool:
+    """A canonical PreToolUse reply object carrying `updatedInput`, on any line of `out`"""
+    for line in out.splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        specific = data.get("hookSpecificOutput") if isinstance(data, dict) else None
+        if isinstance(specific, dict) and specific.get("hookEventName") == "PreToolUse" and (
+                "updatedInput" in specific):
+            return True
+    return False
 
 
 def _strings(value: Any) -> list[str]:

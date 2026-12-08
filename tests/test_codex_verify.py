@@ -764,11 +764,6 @@ def test_mail_goes_once_through_post_tool_use(conn, cluster_home):
     assert row["delivered_at"] is not None and row["via"] == "hook"
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: `Codex.hook_reply` replaces any reply whose stdout contains `updatedInput` with "
-    "a refusal and empty stdout, also for PostToolUse; a mail body naming `updatedInput` is "
-    "marked delivered (the store commits before the reply is shaped) but the model never "
-    "receives it"))
 def test_a_mail_body_naming_updated_input_still_reaches_the_model(conn, cluster_home):
     wt = _mail_world(conn, cluster_home)
     from cluster import db
@@ -845,3 +840,44 @@ def test_hostile_agents_text_round_trips_through_config_and_turn_files(tmp_path)
     assert tomllib.loads(files[name])["model"] == "m"
     again = V.turn_files(spec, files)  # the rewritten value is recognised and replaced again
     assert again[name] == files[name]
+
+
+def test_a_multi_file_patch_post_tool_use_delivers_mail_once_in_one_object(conn, cluster_home):
+    """G8: one PostToolUse that stands for several canonical payloads (a two-file patch)
+    hands the mail once, in one JSON object"""
+    wt = _mail_world(conn, cluster_home)
+    patch = ("*** Begin Patch\n*** Add File: a.txt\n+a\n*** Add File: b.txt\n+b\n"
+             "*** End Patch\n")
+    payload = {"hook_event_name": "PostToolUse", "session_id": "th-1", "cwd": str(wt),
+               "tool_name": "apply_patch", "tool_input": {"command": patch},
+               "tool_use_id": "exec-2", "tool_response": "ok"}
+    argv = [sys.executable, "-m", "cluster", "hook", "--vendor", "codex", "--home",
+            str(cluster_home), "--session", "s-00000001", "--role", "worker", "--branch",
+            f"work/{CID}/{TID}", "--user-home", str(cluster_home.parent), "PostToolUse"]
+    p = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True,
+                       timeout=60)
+    assert p.returncode == 0, p.stderr
+    lines = [line for line in p.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1 and "use the v2 API" in lines[0], p.stdout
+    json.loads(lines[0])
+    [row] = conn.execute("SELECT delivered_at FROM messages").fetchall()
+    assert row["delivered_at"] is not None
+
+
+def test_mail_whose_reply_cannot_be_written_stays_pending(conn, cluster_home, tmp_path):
+    """G8: the marks commit only after the reply reached the real stdout: a stdout that
+    refuses the write (opened read-only) leaves the message undelivered"""
+    wt = _mail_world(conn, cluster_home)
+    payload = {"hook_event_name": "PostToolUse", "session_id": "th-1", "cwd": str(wt),
+               "tool_name": "Bash", "tool_input": {"command": "ls"},
+               "tool_use_id": "exec-1", "tool_response": "a.txt\n"}
+    argv = [sys.executable, "-m", "cluster", "hook", "--vendor", "codex", "--home",
+            str(cluster_home), "--session", "s-00000001", "--role", "worker", "--branch",
+            f"work/{CID}/{TID}", "--user-home", str(cluster_home.parent), "PostToolUse"]
+    sink = tmp_path / "ro"
+    sink.write_text("")
+    with open(sink, "rb") as ro:
+        subprocess.run(argv, input=json.dumps(payload).encode(), stdout=ro,
+                       stderr=subprocess.PIPE, timeout=60)
+    [row] = conn.execute("SELECT delivered_at FROM messages").fetchall()
+    assert row["delivered_at"] is None
