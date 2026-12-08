@@ -176,6 +176,30 @@ a shell call whose `cwd` is outside the session's own tree and write area (`cwd_
 tools arrive as `mcp__*`. Safety is never derived from `item.*` stream events, and a
 PreToolUse with no PostToolUse (a refused or interrupted call) is normal.
 
+Codex sessions run in **direct tool mode** by default (D70): one top-level call per tool
+instead of the models' own code mode, where the model writes one JS `exec` program whose
+nested `write_stdin` fires no hook. In direct mode the CLI writes the pending call to the
+rollout (`transcript_path`) before PreToolUse runs, and the hook cross-checks every shell
+call against it. The mode, the session's Codex home and its tree come from the PreToolUse
+hook command (`--tool-mode direct --codex-home <h> --codex-cwd <tree>`, taken off by
+`cluster hook` before anything reads the line), never from the payload. The call is refused,
+the reason named, unless all of these hold: the transcript resolves (real path) inside this
+session's `<codex home>/sessions/`, the home being `<cluster home>.hosts/clusters/<cid>/
+<session>/codex-home` for the session the command names; reading the rollout's last 4 MiB
+within 2 s (a few short retries for a write racing the hook) finds a `response_item` whose
+`function_call` has the payload's `tool_use_id` as `call_id` (the latest wins; lines that are
+not JSON are skipped); it is `exec_command`; its arguments parse and use only the schema's
+keys (`cmd`, `workdir`, `yield_time_ms`, `max_output_tokens`, `sandbox_permissions`,
+`justification`, `prefix_rule`, `shell`, `login`, `tty`), each of its type; `tty` is not
+truthy (a `tty` process is the only one `write_stdin` can feed: without `tty` its stdin is
+closed); `cmd` is exactly the payload's command; `sandbox_permissions` is absent or
+`use_default` (`require_escalated` asks for an unsandboxed run); `shell` passes the shell-key
+rule below; and `workdir` resolved from the session's tree (absent: the tree) is the
+payload's `cwd`, both by real path. Then the guards decide as for any Bash call. `write_stdin`
+itself stays refused by name should it ever reach a hook. In code mode (`vendors.codex.
+tool_mode = "code"`, chosen knowingly) none of this applies: the rollout holds only the JS
+source, and the residual is in section 4.
+
 The hook's own work is bounded (D68): one hard wall-clock deadline (`HOOK_DEADLINE_S`, 8 s,
 `setitimer`) around every PreToolUse check refuses the call in the vendor's reply shape when
 anything blocks (a hung mount), inside Codex's hook timeout; the cooperative budgets
@@ -205,14 +229,22 @@ read that could carry text, refuse; the `shell` key must be a system shell (D52)
 (the tree's own `.codex/` is never layered in; a tree tracking `.codex/config.toml`,
 `.codex/hooks.json` or `.codex/rules/` is refused at setup, D55),
 `history.persistence = "none"`, memories, sub-agents, apps, plugins, web search and the update
-check off, `shell_environment_policy.set` with the `CLUSTER_*` names), `hooks.json`, and
+check off, `shell_environment_policy.set` with the `CLUSTER_*` names, and in direct tool mode
+`model_catalog_json`), `hooks.json`, `model_catalog.json` (direct mode, D70: the user's
+`models_cache.json` with every model's `tool_mode` set to `direct`, all else kept; read at
+compose time, so a session runs on the catalog as it was then), and
 `auth.json` as a symlink to the user's (`$CODEX_HOME` or `~/.codex`) unless `CODEX_API_KEY` is set.
+A user home with no readable `models_cache.json` naming a model fails the start
+(`codex_catalog_missing`: "run `codex` once so it writes its model catalog"), an environment
+failure that pauses the order as `cli_missing` does; a CLI that refuses the catalog
+(`model_catalog_json` in its error) is classified the same.
 Turns: `codex exec -C <cwd> --skip-git-repo-check --json --dangerously-bypass-hook-trust
 --strict-config -c <override>... [resume <thread_id>] -` (prompt on stdin; `--strict-config`
 makes an unknown key an error, D64; no `-c` key holds a path): every flag before `resume`, nothing
 but `-` after the id. The `-c` overrides repeat what the guards rely on (hooks on, the sandbox,
 `approval_policy`, the writable roots, web search and sub-agents off, the shell environment's
-exclusions), because they outrank every config file (D47). `CODEX_HOME` and `CODEX_API_KEY`
+exclusions, and in direct mode `model_catalog_json`), because they outrank every config
+file (D47). `CODEX_HOME` and `CODEX_API_KEY`
 are excluded from every shell the session runs. No `-m`: the model and effort are in
 `config.toml` (D35). Session id:
 `thread.started.thread_id`. Usage: `turn.completed.usage`, cumulative per thread: the host
@@ -234,7 +266,9 @@ settings JSON sets `toolPermission: "always-proceed"`, `trustedWorkspaces` and `
 the `result` event's cumulative `usage`, turned into per-turn deltas.
 
 **Bundle.** The manifest gains an optional `vendors` table: `vendors.<name>.roles.<role>.{model,
-effort, agent}` and vendor options (`vendors.codex.sandbox`, `vendors.agy.tool_permission`).
+effort, agent}` and vendor options (`vendors.codex.sandbox`, `vendors.codex.tool_mode`: `"direct"`, the
+default, or `"code"`, `vendors.agy.tool_permission`). The tool mode is in the session's
+`spec.json` (`tool_mode`, for show); `status` and `doctor` do not show it yet.
 Top-level keys keep their Claude meaning. `agent` names a role prompt for that vendor; the default
 bundle ships variants only where the text must differ (the lead's wait instruction, the paths
 named under "Never").
@@ -274,10 +308,25 @@ named under "Never").
   `core.hooksPath` pin and the pre-push hook live. That is parity with Claude sessions, which
   have no sandbox at all: the hook's `git_config` / `git_config_override` / `git_hooks` rules
   and `ensure_guard` protect them on every vendor.
-- `write_stdin` (feeding input to a running command) fires no hook today; it is refused by name
-  should it ever reach one. A command that reads its own input later is not seen by the guard.
-- Codex's direct tool mode (one call per tool, rollout cross-check of `tool_use_id`) is not
-  built: the default code mode is what runs (R5, open).
+- `write_stdin` (feeding input to a running command) fires no hook; it is refused by name
+  should it ever reach one. In direct tool mode (the default, D70) it can only feed a process
+  started with `tty: true`, which the hook refuses, so it has nothing to feed (a process
+  without `tty` has its stdin closed; `write_stdin` can still poll its output). In code mode
+  (`vendors.codex.tool_mode = "code"`) a `tty` call reaches the hook as a plain
+  `Bash {command}` and the text fed to it later is never seen: a command that reads its input
+  (`cat > f`, an interpreter, `git` asking) can be made to run anything. Choose code mode only
+  knowing that.
+- Direct mode rests on two things outside the cluster. The rollout is the CLI's own record:
+  it lies outside the sandbox's writable roots and the guards refuse it to the session, but
+  an unsandboxed session that defeats the guard could append a record. And the catalog is a
+  copy of the user's `models_cache.json` taken at compose time: models the CLI learns of later
+  are missing from it until the session is composed again (a full resume, a new session), and
+  a model the catalog does not list runs with the CLI's fallback metadata, in whatever tool
+  mode that gives; if that is code mode, the cross-check finds no call and refuses every shell
+  command (fail closed). A user who never ran `codex` has no catalog: the start fails
+  (`codex_catalog_missing`) until they do.
+- The apply_patch tool's input is read from the hook payload, not cross-checked against the
+  rollout (where direct mode records it as a `custom_tool_call` with its `input`).
 - A dead host's turn is killed only when its command line carries the session's own markers
   and its parent is init or the session's verified host. Sessions sharing one tree (the lead
   and reviewers in the clone) could still name each other's orphaned CLI by a forged
@@ -315,6 +364,16 @@ named under "Never").
   `resume`, and two writable roots in the override.
 - Codex usage: verified cumulative per thread with reasoning inside `output_tokens`; the
   host records the per-turn difference from the stored totals (D63, supersedes D58).
+- Codex direct tool mode (D70), codex-cli 0.174.0, 2026-12-08, through the adapter's own
+  composed config and hook command (scratch homes, tiny turns): a normal shell call passes
+  the rollout cross-check and runs; a `tty: true` call is refused and the model is told the
+  reason; an `apply_patch` edit in the worktree passes; a push to the default branch is
+  refused before anything runs; usage deltas over the turns of one thread are the totals'
+  differences. The smoke script's direct-mode checks (tools shown to the model, the CLI's
+  catalog error, the pending call in the rollout at PreToolUse with the payload's command,
+  `tty` seen in the rollout, `write_stdin` firing no hook and feeding a `tty` process) all
+  came back CONFIRMED. `model_catalog_json` passes `--strict-config`; a missing catalog file,
+  one that is not JSON, or one with no model exits 1 before the thread starts.
 
 ## 6. Build phases
 

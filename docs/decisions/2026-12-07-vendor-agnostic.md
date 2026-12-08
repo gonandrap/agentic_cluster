@@ -594,10 +594,9 @@ an absolute path; D51). Tools: `write_stdin` (probed: fires no hook) and
 harmless; MCP tools arrive as `mcp__*`. Safety is never derived from `item.*` stream events, and
 a PreToolUse with no PostToolUse is normal. A rewritten input (`updatedInput` from a bundle
 step) is refused for Codex: it is in the canonical shape, and Codex applies one only with a
-`permissionDecision` of "allow". Not built (R5): Codex's direct tool mode with a
-rollout cross-check of `tool_use_id`; the default mode is what runs, and its residual is in
-vendors.md section 4. Turned down: following `workdir` in the guard instead (the CLI's own
-`cwd` is the one it runs).
+`permissionDecision` of "allow". Not built here (R5): Codex's direct tool mode with a
+rollout cross-check of `tool_use_id` (closed by D70). Turned down: following `workdir` in
+the guard instead (the CLI's own `cwd` is the one it runs).
 
 **D68. The hook's trusted anchors and bounded work** (phase 2 guards, F25, F26, F27). A CLI
 home is left out of `vendor_home` only when at or above the places the hook command names,
@@ -625,3 +624,48 @@ leads its live group. The host stopping its own turn uses its in-memory snapshot
 disk serves only when the host died. Residual: an unsandboxed session that defeats the guard
 could name another orphan of the same user started since the turn began (vendors.md section
 4). Turned down: killing the recorded group (any group of the user could be named).
+
+**D70. Codex runs in direct tool mode, and a shell call runs only as the rollout records it**
+(R5; closes what D67 left open). Probed with codex-cli 0.174.0: in the models' own code mode
+(`tool_mode: "code_mode_only"`) the model writes one JS `exec` program whose nested
+`tools.exec_command` reaches PreToolUse as `Bash {command}`, but whose `tools.write_stdin`
+fires no hook: `exec_command({cmd: "cat > f", tty: true})` then `write_stdin` wrote the file
+with no hook for the text, and no switch removes `write_stdin`. With `model_catalog_json`
+naming a copy of the CLI's `models_cache.json` whose models say `tool_mode: "direct"`, every
+tool is a top-level call, the hook payloads keep their shape, and the pending call is already
+in the rollout when PreToolUse runs: a `response_item` `function_call` named `exec_command`,
+its `call_id` the payload's `tool_use_id`, its full arguments as JSON text. Without `tty` a
+started process has its stdin closed, so `write_stdin` can feed only a `tty` process.
+Chosen: direct mode by default (bundle `vendors.codex.tool_mode`: `"direct"` or `"code"`).
+Compose copies the user's `models_cache.json` (the resolved Codex home of the `auth.json`
+link) with every model's `tool_mode` set to `direct` and all else kept, into
+`<codex home>/model_catalog.json`, named in `config.toml` and as a `-c` override; the host
+rewrites it before every turn with the other files. No readable catalog with a model fails
+the start as `codex_catalog_missing` ("run `codex` once so it writes its model catalog"), an
+environment failure (`adapter.ENV_FAILURES`, `host.PAUSES`) handled as `cli_missing` and
+`config_invalid`: the row is lost, the order pauses, no respawn is counted; on a resume the
+row is left as it was. The PreToolUse hook command carries `--tool-mode direct --codex-home
+<h> --codex-cwd <tree>` (`Vendor.hook_flags`, taken off by `cluster hook` and handed to the
+adapter with the session's identity, `HookContext`), and the adapter refuses a shell call
+unless the rollout backs it exactly (vendors.md 3.3): the transcript inside this session's
+own Codex home by real path, the call found in the last 4 MiB within 2 s, `exec_command`,
+known argument keys of their types, no `tty`, the same `cmd`, `sandbox_permissions` at most
+`use_default`, a system shell, and `workdir` resolved from the session's tree equal to the
+payload's `cwd`. `write_stdin` stays refused by name. Why: it closes the one way a session
+could run text no hook saw, with facts the CLI writes before the hook runs, read from a file
+the session can neither write (outside the sandbox's roots, refused by the guards) nor name
+(the path is checked against the hook command's home). Verified on the real CLI through the
+adapter's own composition (vendors.md 5). Cost: the catalog is a snapshot taken at compose
+time; a model the CLI learns of later is missing until the session is composed again, and a
+model the catalog lacks runs on the CLI's fallback metadata, which may be code mode, where
+the cross-check finds nothing and refuses every shell call (fails closed, visibly). A user
+who has never run `codex` (no `models_cache.json`; the build machine's `~/.codex` has none)
+cannot start a Codex order until they do. Turned down: staying in code mode and documenting
+the gap (a `tty` process takes any text); refusing `tty` from the payload (code mode's payload
+has no `tty`, and its rollout has only the JS source); the binary's bundled catalog
+(`codex debug models --bundled`: it lists other models than the account's, so the configured
+model could be missing); writing the catalog once at clone setup (a stale copy shared by every
+session of the order, with the same snapshot cost and a second place to keep in step);
+cross-checking `apply_patch` the same way (its payload already carries the whole patch, which
+the guard reads; the rollout's `custom_tool_call` adds nothing). Reverse: set
+`vendors.codex.tool_mode = "code"` in the bundle; nothing else changes.
