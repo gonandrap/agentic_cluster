@@ -81,29 +81,62 @@ Codex and `agy` have no background daemon: a headless run is one process per tur
 gives them one: `cluster host run`, a detached process per session (own process group, started by
 the supervisor, survives the supervisor like the Claude daemon does).
 
-- State: `$CLUSTER_HOME/clusters/<cid>/hosts/<session_id>/` holds `state.json` (pid, status
-  `busy|idle`, vendor session id, name, cwd, started_at; replaced atomically), `inbox/` (one file
-  per message, taken in name order), `transcript.jsonl` (canonical format, written by the host),
-  `stream.jsonl` (the CLI's raw event stream, for debugging) and `host.log`.
+- State: `<cluster home>.hosts/clusters/<cid>/<session_id>/` (a sibling of the cluster home,
+  outside every sandbox writable root, D61) holds `state.json` (pid and its start time, status
+  `busy|idle`, vendor session id, name, cwd, started_at, the running turn's `child` pid, start
+  time, group and descendant snapshot `tree`; replaced atomically), `usage-totals.json` (the
+  thread's last cumulative usage, D63), `inbox/` (one file per message,
+  taken in name order; one that cannot be read as text goes to `inbox/bad/`, an empty one is
+  skipped), `transcript.jsonl` (canonical format, written by the host), `stream.jsonl` (the
+  CLI's raw event stream, for debugging), `host.log` and `host.lock`.
+- The directory is outside the Codex sandbox, but an `agy` session has none, and the guard is
+  then all that keeps a session from it. So nothing in it decides anything: the adapter sends the host its launch on stdin (`host run <dir>
+  --stdin`: the composed spec, the CLI's files, the vendor session id from the store), the host
+  keeps it in memory and rewrites `config.toml` and `hooks.json` before every turn. A host
+  without a launch exits. `spec.json` is for show only (D47).
 - Loop: take the next message; run one CLI turn (`start` argv for the first, `resume` argv after);
   read the CLI's JSON event stream; record the vendor session id from its first event; append
   canonical transcript entries with usage; at the turn's end run the canonical `Stop` (or
   `StopFailure`) path, exactly what the Claude hook does; go `idle`; wait for the inbox.
 - `start`: write the first message, spawn the host. `resume` with a live host: write a message
-  file (the canonical "bare resume"). `resume` with no host: spawn a host that resumes the vendor
-  session id (the canonical "full resume"). `stop`: SIGTERM the host's process group, SIGKILL
-  after a grace period. `remove`: delete the host directory. `roster`: one `RosterRow` per host
-  directory, `pid` present only while the host process lives.
+  file (the canonical "bare resume"). `resume` with no host: a full resume (the session composed
+  again) spawns a host that resumes the vendor session id from the store. `stop`: SIGTERM the
+  host's process group, SIGKILL after a grace period; then the turn a dead host left running.
+  The host stops its turn itself (D62): the CLI runs in its own session; the host snapshots
+  the CLI's descendants (every second while the turn runs, kept in memory and in `child.tree`),
+  sends the adapter's stop signal (Codex: SIGINT, so it kills its tool command and records the
+  turn; SIGTERM would orphan it), waits `CHILD_GRACE_S`, then SIGKILLs, pid by pid, what is left
+  of the tree, then the CLI's own group. A SIGINT stop has no terminal event: it is recorded as
+  a stop, never a failure; stdout is read to its end in every path.
+  `remove`: delete the host directory. `roster`: one `RosterRow` per host directory, `pid`
+  present only while the host is live.
 - A crashed host is not restarted by anything but the supervisor: reconcile's existing path for
   a session with no pid resumes it, with no restart window (`self_restarts` false, D31). A
   resume of an idle host does not stop it first (`host_between_turns`).
-- Liveness: the host leads its own process group, and a pid counts as the host only while
-  `getpgid(pid) == pid` (D30). `remove` keeps `transcript.jsonl` and leaves a `REMOVED` marker
-  (D37).
+- Liveness: a host is live exactly while it holds `host.lock` (`flock`, probed without
+  blocking). A pid from `state.json` is signalled only when the lock is held, the pid leads its
+  group, started when recorded (`ps -o lstart=`) and runs `host run <this directory>` (D48). A
+  turn a dead host left running is killed (SIGKILL) only after the same checks plus: it runs
+  the CLI, its command line carries the session's own markers (the host directory, in the
+  `-c shell_environment_policy.set.CLUSTER_HOST_DIR=...` override, and its `-C <cwd>`), and
+  its parent is init or this directory's verified host (D49). A process of the recorded tree is
+  killed only by its pid, and only when it is the same process (pid and start time), started no
+  earlier than the turn, is not the caller, its group or an ancestor, and is either a live
+  descendant of the verified CLI or, the CLI dead, a true orphan (parent init, or a recorded
+  orphan); a CLI that runs on unverified leaves the record untouched; a recorded group id is
+  never signalled (D69). A host stopping its own turn uses its in-memory snapshot, never the
+  copy on disk. `remove` keeps
+  `transcript.jsonl` and leaves a `REMOVED` marker (D37).
+- Timeouts: a turn with no output on stdout or stderr for `turn_idle_timeout_min` minutes (the
+  bundle's `vendors.<name>.turn_idle_timeout_min`, else `CLUSTER_TURN_IDLE_TIMEOUT_MIN`, else 30)
+  is killed with its tree and fails as `turn_timeout`. A stop waits `CHILD_GRACE_S` after the
+  adapter's stop signal, then SIGKILLs the tree and the CLI's group (D50, D62).
+- The turn's end: the host runs the canonical Stop with backoff while the store is locked;
+  reconcile ends a turn whose end was still lost (F14, D57).
 - Failure in a turn: the adapter maps the stream's error or the CLI's stderr to `usage_limit`
   (with the reset time when the text has one) or `auth_failed`; the host writes the canonical
   transcript entry that `sessions.turn_usage_limit` reads and reports `StopFailure`, so the order
-  pauses the same way.
+  pauses the same way, once: through reconcile, never also by the host (D53).
 
 ### 3.3 Hooks and guards
 
@@ -125,26 +158,72 @@ tools (`spawn_agent`, `invoke_subagent`), browser tools and web tools are refuse
 adapter cannot read (an `apply_patch` with no parseable path) is refused.
 
 `guards.py` additionally protects, for every order whatever its vendor: `.codex/`, `.agents/`,
-`AGENTS.override.md` (written); `~/.codex`, `~/.gemini` and the user's resolved Codex home
-(named on the hook command, D45), guarded as `~/.claude` is: never written, read except their
-transcripts (`sessions`, `archived_sessions`) and the login (`auth.json`) (D46); the session
+`AGENTS.override.md` (written); `~/.codex`, `~/.gemini`, the user's resolved Codex home (named
+on the hook command, D45) and the `$CODEX_HOME` of the hook's own environment, each by its
+given and its real path: never read and never written, by any tool (`vendor_home`; D54
+reverses D46); a shell word expanding `$CODEX_HOME` is refused as the home is; the session
 host directories (no read, no write); and refuses `codex` and `agy` as child programs, as it
-refuses `claude`. A Codex shell call is a patch only when it is wholly one `apply_patch` (D44).
+refuses `claude`, and `apply_patch`/`applypatch` as a program anywhere on a line
+(`apply_patch_shell`).
+
+Codex payloads, as the real CLI sends them (D67): every shell call is `Bash {command}`,
+`apply_patch` is `apply_patch {command}`, PostToolUse `tool_response` is a string, and a shell
+call's `cwd` is the directory the command runs in (its `workdir` resolved), not the session's.
+The adapter marks the canonical payload (`cluster:cwd_is_the_commands`) and the guard refuses
+a shell call whose `cwd` is outside the session's own tree and write area (`cwd_outside`).
+`write_stdin` and `request_user_input*` are refused by name; the goal and clock tools
+(`get_goal`, `create_goal`, `update_goal`, `clockcurr_time`, `clock.sleep`) are harmless; MCP
+tools arrive as `mcp__*`. Safety is never derived from `item.*` stream events, and a
+PreToolUse with no PostToolUse (a refused or interrupted call) is normal.
+
+The hook's own work is bounded (D68): one hard wall-clock deadline (`HOOK_DEADLINE_S`, 8 s,
+`setitimer`) around every PreToolUse check refuses the call in the vendor's reply shape when
+anything blocks (a hung mount), inside Codex's hook timeout; the cooperative budgets
+(`CHECK_DEADLINE_S` 5 s, glob, real-path and scan limits) are the first line; a listing of a
+real automount point (macOS `/net`, `/System/Volumes/Data/home`, and `/home` when it resolves
+there; none on Linux) is refused. `hooks.json` is read once per CLI process, and the host
+rewrites it before every turn (each turn is a new process); the hook itself runs outside the
+sandbox, as the user.
+
+A Codex shell call is a patch only in two plain forms: the argv `[apply_patch|applypatch,
+<patch>]`, or a script that is wholly one `apply_patch <<TAG` heredoc (D44). Every other shell
+call naming `apply_patch` (after a `cd`, through a pipe, `$(...)`, `xargs`, a variable) is
+refused with a message telling the model to use the patch tool or the plain form (D51). Patch
+headers are read as Codex reads them: lines split on `\n` only, trimmed of Unicode
+whitespace, markers in any case; an unknown `***` line, another line break or a control
+character in a header refuses the patch (D52). A shell call's keys are read per tool
+(`SHELL_TOOLS`: the key Codex runs first); keys that disagree, or a key the adapter does not
+read that could carry text, refuse; the `shell` key must be a system shell (D52).
 
 ### 3.4 Per-vendor composition
 
-**Codex.** `CODEX_HOME=$CLUSTER_HOME/clusters/<cid>/hosts/<session_id>/codex-home`, holding:
-`config.toml` (model, `model_reasoning_effort`, `approval_policy = "never"`, `sandbox_mode`,
-`developer_instructions` = the role prompt, `[projects."<cwd>"] trust_level = "trusted"`,
+**Codex.** `CODEX_HOME=<cluster home>.hosts/clusters/<cid>/<session_id>/codex-home`, holding:
+`config.toml` (model, `model_reasoning_effort` (one of `none`, `minimal`, `low`, `medium`,
+`high`, `xhigh`, `max`; D64), `approval_policy = "never"`, `sandbox_mode`,
+`developer_instructions` = the role prompt then the tree's `AGENTS.md` chain (D65),
+`[projects."<cwd>"] trust_level = "untrusted"`
+(the tree's own `.codex/` is never layered in; a tree tracking `.codex/config.toml`,
+`.codex/hooks.json` or `.codex/rules/` is refused at setup, D55),
 `history.persistence = "none"`, memories, sub-agents, apps, plugins, web search and the update
 check off, `shell_environment_policy.set` with the `CLUSTER_*` names), `hooks.json`, and
 `auth.json` as a symlink to the user's (`$CODEX_HOME` or `~/.codex`) unless `CODEX_API_KEY` is set.
-Turns: `codex exec -C <cwd> --skip-git-repo-check --json --dangerously-bypass-hook-trust -`
-(prompt on stdin), then `codex exec -C <cwd> --skip-git-repo-check resume <thread_id> --json ...
--`. No `-m`: the model and effort are in `config.toml` (D35). Session id:
-`thread.started.thread_id`. Usage: `turn.completed.usage`. Default sandbox: `workspace-write`
-with network on and the cluster home writable (the store and the clone's `.git`, D36); the
-bundle can set it.
+Turns: `codex exec -C <cwd> --skip-git-repo-check --json --dangerously-bypass-hook-trust
+--strict-config -c <override>... [resume <thread_id>] -` (prompt on stdin; `--strict-config`
+makes an unknown key an error, D64; no `-c` key holds a path): every flag before `resume`, nothing
+but `-` after the id. The `-c` overrides repeat what the guards rely on (hooks on, the sandbox,
+`approval_policy`, the writable roots, web search and sub-agents off, the shell environment's
+exclusions), because they outrank every config file (D47). `CODEX_HOME` and `CODEX_API_KEY`
+are excluded from every shell the session runs. No `-m`: the model and effort are in
+`config.toml` (D35). Session id:
+`thread.started.thread_id`. Usage: `turn.completed.usage`, cumulative per thread: the host
+keeps the last totals and records the per-turn difference; cached tokens are inside
+`input_tokens`, reasoning inside `output_tokens` (D63). Default sandbox: `workspace-write`
+with network on; writable roots are a task worktree's own gitdir
+(`<clone>/.git/worktrees/<name>`) and the cluster home (the store), the clone gets the
+cluster home alone (D66). The gitdir comes from the cluster's layout, checked by real path,
+never from git run in the session's tree; a worktree whose `.git` points elsewhere fails the
+start (`worktree_invalid`). The bundle can set the sandbox. A configuration the API refuses
+(an effort or model it does not take) is `config_invalid`: the order pauses (D64).
 
 **agy.** No home relocation exists, so it runs on the user's `~/.gemini` login. The tree gets
 `.agents/agents/cluster-<role>.md` (the role prompt) and `.agents/hooks.json`, both excluded from
@@ -162,12 +241,15 @@ named under "Never").
 
 ### 3.5 Wake and mail
 
-- `background_wait` false: the lead is told to end its turn instead of starting `cluster wait`;
-  the supervisor's existing fallback (a lead event unread while the lead is idle goes by guarded
-  resume) runs with no delay for such a vendor, at the next tick.
-- `mid_turn_mail` false: mail for a working session waits for its turn end, then goes by resume.
-  Codex and `agy` are both false until a real-CLI probe shows Codex's PostToolUse
-  `additionalContext` reaching the model (D34).
+- `background_wait` false: the lead is told to end its turn instead of starting `cluster wait`.
+  The supervisor wakes such a lead only for an item `cluster wait` would print for it that its
+  own turn did not cause, at most every `lead_wake_floor_s` (20 s); after `lead_wake_tries` (3)
+  wakes that leave its read cursor still, only on design 3.4's `lead_unread_s` delay until the
+  cursor moves (D56).
+- `mid_turn_mail`: Codex true (probed: PostToolUse `additionalContext` reaches the model;
+  D65 reverses D34), so mail to a working Codex session goes with its next tool call's
+  PostToolUse, as for Claude. `agy` false: its mail waits for the turn end, then goes by
+  resume.
 - The Codex lead's prompt says to end the turn and, once woken, run `cluster wait --timeout 10`
   once (D41): the wake message is Claude's `LEAD_ITEMS`.
 
@@ -183,6 +265,30 @@ named under "Never").
 - Hosted web search (Codex) is switched off because no hook sees it.
 - Usage is per turn, not per API call: `api_calls` counts turns, and the wake rule of 3.5 is not
   measured for these vendors.
+- The Codex sandbox does not stop network access or reading the user's credentials: network is
+  on (`git push`, package installs), and reads outside the writable roots are allowed. The
+  guards are the protection there, as for Claude.
+- The sandbox is defence in depth for paths outside the cluster home, not a boundary inside it
+  (D66). The cluster home must stay a writable root (the store), so the clone's `.git/config`,
+  `.git/hooks/` and `.git/info/` stay writable to the sandboxed shell through it, where the
+  `core.hooksPath` pin and the pre-push hook live. That is parity with Claude sessions, which
+  have no sandbox at all: the hook's `git_config` / `git_config_override` / `git_hooks` rules
+  and `ensure_guard` protect them on every vendor.
+- `write_stdin` (feeding input to a running command) fires no hook today; it is refused by name
+  should it ever reach one. A command that reads its own input later is not seen by the guard.
+- Codex's direct tool mode (one call per tool, rollout cross-check of `tool_use_id`) is not
+  built: the default code mode is what runs (R5, open).
+- A dead host's turn is killed only when its command line carries the session's own markers
+  and its parent is init or the session's verified host. Sessions sharing one tree (the lead
+  and reviewers in the clone) could still name each other's orphaned CLI by a forged
+  `state.json`. A session runs as the user and can signal the user's processes by itself
+  anyway; the aim is only that the cluster is never the tool for it (D49). Where an init
+  subreaper (not pid 1) adopts orphans (some Linux sessions), such a turn is not killed: it
+  runs on until its own end.
+- The recorded descendant snapshot is outside the Codex sandbox, but an unsandboxed session
+  (`agy`) that defeats the guard could rewrite it. The kill checks (D69) keep it to the user's
+  orphans that started after the turn began: such a session could still name another orphan
+  of the same user started since then. It could signal that process itself anyway.
 
 ## 5. Verification state
 
@@ -190,9 +296,25 @@ named under "Never").
 - `agy` 1.5.25: start, resume, stream events, hook payloads and the deny reply were probed on the
   real CLI (2026-12-07). Not probed: the stop signal's result, the sandbox, trust for a directory
   outside `trustedWorkspaces`.
-- Codex: **not installed on the build machine**. The adapter follows the documentation and source
-  of rust-v0.174.0 and is tested against a fake. Before a real order: run
-  `scripts/probes/vendor_smoke.py codex` and read its report.
+- Codex: codex-cli 0.174.0 probed on the build machine (2026-12-08, scratch `CODEX_HOME`,
+  tiny turns). Verified: payload shapes (shell calls as `Bash {command}`, `apply_patch
+  {command}`, `tool_response` a string), a shell call's `cwd` being the command's, cumulative
+  usage with reasoning inside output, the seven efforts, `--strict-config` accepting the
+  composed config and overrides, SIGINT as the stop that kills the tool command, PostToolUse
+  `additionalContext` reaching the model, the writable roots a worktree commit needs
+  (`[<clone>/.git/worktrees/<name>, <cluster home>]` commits; the clone's git reads work with
+  `[<cluster home>]` alone; `[<cluster home>]` fails a commit in the clone, which no clone role
+  makes). The adapter is also tested against a fake that follows those facts. Before a real
+  order: run
+  `scripts/probes/vendor_smoke.py codex` and read its report. The `*` matcher is a gate: if it
+  does not match, no hook runs at all. Unverified and checked there: the raw key of the shell
+  command (`cmd` or `command`), PreToolUse firing for `exec_command`, `write_stdin`,
+  `apply_patch` and MCP tools, `apply_patch` input as a plain string, `cd X && apply_patch`
+  interception and an `apply_patch` program on PATH, lenient patch headers, `CODEX_HOME` kept
+  out of the shell, the untrusted project's `.codex/config.toml` ignored, flags before
+  `resume`, and two writable roots in the override.
+- Codex usage: verified cumulative per thread with reasoning inside `output_tokens`; the
+  host records the per-turn difference from the stored totals (D63, supersedes D58).
 
 ## 6. Build phases
 
