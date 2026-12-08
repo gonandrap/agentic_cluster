@@ -118,11 +118,15 @@ RUN = uuid.uuid4().hex
 SETTLE_FIELDS = "number,state,url,mergeCommit,headRefOid"
 #: In `ready_for_main`, a read whose PR was still open after a default-branch move is followed
 #: by a burst at these seconds after the move (GitHub may report a merge late); a new move
-#: restarts it. Reads asked for by moves and bursts are at least `MOVE_GAP_S` apart, so the
-#: worst case per order is 3600 / MOVE_GAP_S = 720 an hour (a move every tick) plus the
-#: interval's (at most 60 an hour); a move every 20 s gives 3 reads per move, 540 an hour
+#: restarts it. Reads asked for by moves and bursts are at least `MOVE_GAP_S` apart and at most
+#: `BURST_BUDGET` per order in any rolling `BURST_WINDOW_S`; with the budget spent a move or a
+#: burst step reads nothing (counted as `skipped` in `ghreads`) and the order falls back to
+#: the interval. Worst case per order: BURST_BUDGET (60) + the interval's (60 in the first
+#: hour, 12 after) = 120 reads an hour, however often the default branch moves
 MOVE_GAP_S = 5.0
 BURST_S = (5.0, 15.0, 30.0, 60.0)
+BURST_BUDGET = 60
+BURST_WINDOW_S = 3600.0
 #: A failed read's back-off: the exponent's cap (the wait is capped at the state's interval
 #: anyway), the stored failure count's cap, and how long a read fails in a row before one
 #: `final_read_failing` event and a `cluster doctor` problem line name the order
@@ -1697,6 +1701,29 @@ def _move_gap_ok(ctx: Ctx, rec: dict[str, Any]) -> bool:
     return age is None or age >= MOVE_GAP_S
 
 
+def _burst_reads(ctx: Ctx, rec: dict[str, Any]) -> list[float]:
+    """The times of the order's move and burst reads in the last `BURST_WINDOW_S` (a time in
+    the future, the clock gone back, is dropped)"""
+    out = []
+    for t in rec.get("burst_reads") or []:
+        age = _ago(ctx, t)
+        if age is not None and age < BURST_WINDOW_S:
+            out.append(float(t))
+    return out
+
+
+def _budget_left(ctx: Ctx, rec: dict[str, Any]) -> bool:
+    return len(_burst_reads(ctx, rec)) < BURST_BUDGET
+
+
+def _skip(ctx: Ctx, state: str, trigger: str, change: dict[str, Any]) -> None:
+    """A move or burst read the spent budget does not make: counted (`ghreads` `skipped`),
+    once per move (`skipped_main`) or per burst, recorded in the read record"""
+    k = _final_key(ctx)
+    qs.store(ctx.conn, k, {**(qs.get(ctx.conn, k) or {}), **change})
+    ghreads.note(ctx.conn, state, trigger, True, ctx.now, skipped=True)
+
+
 def _final_due(ctx: Ctx, state: str, number: int, *, main: str | None,
                head: str | None) -> str | None:
     """Why the PR to the default branch is read now (the trigger), or None: not now.
@@ -1707,7 +1734,8 @@ def _final_due(ctx: Ctx, state: str, number: int, *, main: str | None,
     changed), when the wall clock went back past the last read, when the fetched default
     branch moved since the last read (a merge always moves it; in `ready_for_main` at most one
     such read per `MOVE_GAP_S`, then a burst at `BURST_S` after it, which a new move
-    restarts), in `finishing` when the integration branch head moved (the cluster pushed),
+    restarts; both within `BURST_BUDGET` per `BURST_WINDOW_S`, `_skip` beyond it), in
+    `finishing` when the integration branch head moved (the cluster pushed),
     when a client command arrived for the order (`_signalled`), in `finishing` whenever the
     last read found neither pending CI nor a `ci_timeout` pause (every tick, as before), and
     once the state's interval elapsed"""
@@ -1726,10 +1754,15 @@ def _final_due(ctx: Ctx, state: str, number: int, *, main: str | None,
     since_read = _ago(ctx, rec["at"])
     if since_read is None:
         return "clock"
-    if main is not None and rec.get("main") != main:
-        if state == "ready_for_main" and not _move_gap_ok(ctx, rec):
+    moved = main is not None and rec.get("main") != main
+    if moved and state != "ready_for_main":
+        return "default-branch-moved"
+    if moved and _budget_left(ctx, rec):
+        if not _move_gap_ok(ctx, rec):
             return None  # read once the gap passed; `_ready_step` holds the re-sync till then
         return "default-branch-moved"
+    if moved and rec.get("skipped_main") != main:  # spent: the interval reads it
+        _skip(ctx, state, "default-branch-moved", {"skipped_main": main, "burst": None})
     if state == "finishing" and head != rec.get("head"):
         return "head-moved"
     if _signalled(ctx, float(rec["at"])):
@@ -1741,7 +1774,9 @@ def _final_due(ctx: Ctx, state: str, number: int, *, main: str | None,
     if state == "ready_for_main" and burst and n < len(BURST_S) and _move_gap_ok(ctx, rec):
         age = _ago(ctx, burst.get("at"))
         if age is None or age >= BURST_S[n]:
-            return "burst"
+            if _budget_left(ctx, rec):
+                return "burst"
+            _skip(ctx, state, "burst", {"burst": None})  # the rest of the burst too
     if since_read >= _interval(ctx, state, rec):
         return "interval"
     return None
@@ -1811,6 +1846,9 @@ def _final_view(ctx: Ctx, state: str, number: int, *, fields: str = ghcmd.PR_FIE
     if _ago(ctx, since) is None:
         since = ctx.now  # the clock went back past the state's start: count from now
     burst, moved_at = (rec.get("burst") if same else None), (rec.get("moved_at") if same else None)
+    spent = _burst_reads(ctx, rec)
+    if trigger in ("default-branch-moved", "burst") and state == "ready_for_main":
+        spent.append(ctx.now)
     if trigger == "default-branch-moved" and state == "ready_for_main":
         burst, moved_at = {"at": ctx.now, "n": 0}, ctx.now  # a new move restarts the burst
     elif trigger == "burst" and burst:
@@ -1820,7 +1858,7 @@ def _final_view(ctx: Ctx, state: str, number: int, *, fields: str = ghcmd.PR_FIE
     qs.store(ctx.conn, k, {
         "run": RUN, "state": state, "pr": number, "entered": entered, "since": since,
         "at": ctx.now, "main": main, "head": head, "pending": False, "detail": None,
-        "burst": burst, "moved_at": moved_at})
+        "burst": burst, "moved_at": moved_at, "burst_reads": spent})
     return view
 
 

@@ -1128,12 +1128,17 @@ read. Otherwise once per `ready_poll_s` (default 60 s) during the order's first
 A merge always moves `main`, but GitHub may still answer OPEN for a while. So a read made for a
 `main` move that still finds the PR open is followed by a burst of reads at 5, 15, 30 and 60 s
 after the move (`queue.BURST_S`, fixed); a new move restarts the burst. Reads made for moves and
-bursts are at least `queue.MOVE_GAP_S` (5 s) apart, and the order does nothing about an unread
-move meanwhile (no re-sync). A merge is therefore seen on the next tick when GitHub already
-reports it, within 60 s of the move when GitHub lags up to that long, and otherwise at the next
-interval read. Worst case per order: 3600 / 5 = 720 move and burst reads an hour (`main` moving
-every tick) plus the interval's (at most 60); `main` moving every 20 s costs 3 reads per move,
-540 an hour (tested).
+bursts are at least `queue.MOVE_GAP_S` (5 s) apart and at most `queue.BURST_BUDGET` (60) per
+order in any rolling hour (`queue.BURST_WINDOW_S`), whether a move restarted the burst or not.
+With the budget spent a move or a burst step reads nothing: it is counted once as `skipped` in
+`gh_reads`, and the order falls back to the plain interval. The order does nothing about an
+unread move meanwhile (no re-sync). A merge is therefore seen on the next tick when GitHub
+already reports it, within 60 s of the move when GitHub lags up to that long (budget left),
+and otherwise at the next interval read: within `ready_poll_s` (60 s; `ready_poll_slow_s`,
+300 s, after the first hour), or at once on the client's `feedback merged`, whose command
+still triggers an immediate read. Worst case per order: 60 move and burst reads an hour plus
+the interval's (60 in the first hour, 12 after): 120 reads an hour, however often `main`
+moves (tested with `main` moving every 20 s for an hour).
 
 In `finishing` there is one view per read (the read before the `main` sync is reused after it),
 and while the last read found CI pending or a `ci_timeout` pause, it is read again at most once
@@ -1144,8 +1149,8 @@ are supervisor `Config` keys; each must be a positive number (0, a negative, a n
 `bad_args`, never a per-tick poll).
 
 The record is meta `queue/<order_id>/final_read` (`run, state, entered, since, at, main, head,
-pending, detail, burst, moved_at, fails, retry_at, failing_since, error, reported`; no schema
-change), deleted when the order reaches a terminal state. Its times are the stored wall-clock
+pending, detail, burst, moved_at, burst_reads, skipped_main, fails, retry_at, failing_since,
+error, reported`; no schema change), deleted when the order reaches a terminal state. Its times are the stored wall-clock
 `now` of the tick (the supervisor keeps no in-memory timer for these reads); a stored time in
 the future (the clock went back) causes a read, never a wait. A failed read (`gh` error or
 timeout, after `ghcmd`'s own retries of a transient failure: 2, 4, 8, 16 s within its 600 s
@@ -1160,8 +1165,9 @@ moved `main`). After an hour of failed reads in a row (`queue.READ_FAIL_REPORT_S
 queue an exception in one order's tick never stops the other orders' ticks (it is still
 reported as the stage's error). Every read of the PR to `main` (these, the red watch's and the
 `feedback merged` check) is counted per minute in meta `supervisor/gh_reads` (`ghreads`):
-`cluster doctor --json` reports the last hour as `gh_reads: {window_s, total, failed, by:
-[{state, trigger, reads, failed}]}` (additive), the triggers being `entered`, `restart`,
+`cluster doctor --json` reports the last hour as `gh_reads: {window_s, total, failed,
+skipped, by: [{state, trigger, reads, failed, skipped}]}` (additive; `skipped`: reads a spent
+burst budget did not make), the triggers being `entered`, `restart`,
 `clock`, `default-branch-moved`, `burst`, `head-moved`, `signal`, `interval`, `not-pending` and
 `feedback`.
 

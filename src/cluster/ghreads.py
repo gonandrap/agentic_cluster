@@ -11,11 +11,13 @@ Triggers: `entered` (the order entered the state, or no read was made in it yet)
 (the first read of a supervisor process for an order that was already waiting), `clock`
 (the wall clock went back past the last read), `default-branch-moved` (the fetched default
 branch SHA changed since the last read), `burst` (a follow-up read after a move whose read
-still found the PR open: GitHub may report a merge late),
-`head-moved` (the integration branch head the cluster pushed changed), `signal` (a client
-command for the order arrived: `feedback`, `sync`), `interval` (the state's read interval
-elapsed), `not-pending` (`finishing` waiting on something other than pending CI or a CI
-timeout pause: read every tick, as before), `feedback` (the `feedback merged` command's own check).
+still found the PR open: GitHub may report a merge late), `head-moved` (the integration
+branch head the cluster pushed changed), `signal` (a client command for the order arrived:
+`feedback`, `sync`), `interval` (the state's read interval elapsed), `not-pending`
+(`finishing` waiting on something other than pending CI or a CI timeout pause: read every
+tick, as before), `feedback` (the `feedback merged` command's own check). A
+`default-branch-moved` or `burst` trigger the order's burst budget did not allow is counted
+as `skipped` under its trigger, never as a read.
 """
 
 import json
@@ -30,8 +32,10 @@ WINDOW_S = 3600.0
 _BUCKET_S = 60
 
 
-def note(conn: sqlite3.Connection, state: str, trigger: str, ok: bool, now: float) -> None:
-    """Count one read (in a write of its own)"""
+def note(conn: sqlite3.Connection, state: str, trigger: str, ok: bool, now: float, *,
+         skipped: bool = False) -> None:
+    """Count one read (in a write of its own), or with `skipped` one read not made: its
+    trigger fired but the order's burst budget was spent (`queue.BURST_BUDGET`)"""
     with db.write(conn):
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (KEY,)).fetchone()
         try:
@@ -44,10 +48,14 @@ def note(conn: sqlite3.Connection, state: str, trigger: str, ok: bool, now: floa
         buckets = {m: b for m, b in buckets.items() if _minute(m) is not None
                    and float(m) >= oldest}
         minute = str(int(now // _BUCKET_S * _BUCKET_S))
-        cell = buckets.setdefault(minute, {}).setdefault(f"{state}/{trigger}", [0, 0])
-        cell[0] += 1
-        if not ok:
-            cell[1] += 1
+        cell = buckets.setdefault(minute, {}).setdefault(f"{state}/{trigger}", [0, 0, 0])
+        cell.extend([0] * (3 - len(cell)))
+        if skipped:
+            cell[2] += 1
+        else:
+            cell[0] += 1
+            if not ok:
+                cell[1] += 1
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                      (KEY, json.dumps({"buckets": buckets}, sort_keys=True)))
 
@@ -60,8 +68,9 @@ def _minute(m: Any) -> float | None:
 
 
 def summary(raw: str | None, now: float) -> dict[str, Any]:
-    """`{window_s, total, failed, by: [{state, trigger, reads, failed}]}` for the reads of the
-    last `WINDOW_S` seconds, from the key's raw value (None: no read recorded)"""
+    """`{window_s, total, failed, skipped, by: [{state, trigger, reads, failed, skipped}]}` for
+    the reads of the last `WINDOW_S` seconds, from the key's raw value (None: no read
+    recorded); `skipped` (additive) counts reads a spent burst budget did not make"""
     totals: dict[tuple[str, str], list[int]] = {}
     try:
         buckets = json.loads(raw)["buckets"] if raw else {}
@@ -73,10 +82,12 @@ def summary(raw: str | None, now: float) -> dict[str, Any]:
             continue
         for k, v in cells.items():
             state, _, trigger = str(k).partition("/")
-            t = totals.setdefault((state, trigger), [0, 0])
+            t = totals.setdefault((state, trigger), [0, 0, 0])
             t[0] += int(v[0])
             t[1] += int(v[1])
-    by = [{"state": s, "trigger": t, "reads": v[0], "failed": v[1]}
+            t[2] += int(v[2]) if len(v) > 2 else 0
+    by = [{"state": s, "trigger": t, "reads": v[0], "failed": v[1], "skipped": v[2]}
           for (s, t), v in sorted(totals.items())]
     return {"window_s": WINDOW_S, "total": sum(b["reads"] for b in by),
-            "failed": sum(b["failed"] for b in by), "by": by}
+            "failed": sum(b["failed"] for b in by),
+            "skipped": sum(b["skipped"] for b in by), "by": by}

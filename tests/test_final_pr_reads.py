@@ -169,7 +169,7 @@ def test_a_restart_reads_once_then_resumes_the_cadence(w, monkeypatch):
     assert _record(w)["run"] == "another-process" and _record(w)["since"] == since
     reasons = ghreads.summary(json.dumps(qs.get(w.conn, ghreads.KEY)), w.now)
     assert {"state": "ready_for_main", "trigger": "restart", "reads": 1,
-            "failed": 0} in reasons["by"]
+            "failed": 0, "skipped": 0} in reasons["by"]
 
 
 def test_entering_the_state_reads_on_the_next_tick(w):
@@ -479,8 +479,9 @@ class _Trunk:
 
 
 def test_a_default_branch_moving_every_20_s_for_an_hour_stays_within_the_bound(w):
-    """The documented cost: each move's read plus the burst reads before the next move (5 and
-    15 s), never two closer than `MOVE_GAP_S`; nothing re-syncs here (a long resync interval)"""
+    """The documented cost: move and burst reads never two closer than `MOVE_GAP_S` and at most
+    `BURST_BUDGET` an hour, then the interval's; the skipped ones are counted; nothing
+    re-syncs here (a long resync interval)"""
     number = _ready(w)
     queue.set_resync_interval(w.conn, OID, 10**6)
     qs.store(w.conn, qs.key(OID, "resync_at"), w.now)
@@ -495,9 +496,56 @@ def test_a_default_branch_moving_every_20_s_for_an_hour_stays_within_the_bound(w
         times += [w.now] * (_views(w, number) - b)
     assert w.order()["state"] == "ready_for_main"
     reads = _views(w, number) - before
-    assert 3600 / 20 * 2 <= reads <= 3600 / 20 * 3 + 60, reads
-    assert reads <= 3600 / queue.MOVE_GAP_S + 60
+    assert reads <= queue.BURST_BUDGET + 3600 / queue.READY_POLL_S, reads  # 120
+    assert reads >= queue.BURST_BUDGET, reads
     assert all(b - a >= queue.MOVE_GAP_S for a, b in pairwise(times)), times
+    by = {(b["state"], b["trigger"]): b for b in ghreads.summary(
+        json.dumps(qs.get(w.conn, ghreads.KEY)), w.now)["by"]}
+    spent = by[("ready_for_main", "default-branch-moved")]["reads"] + by.get(
+        ("ready_for_main", "burst"), {"reads": 0})["reads"]
+    assert spent <= queue.BURST_BUDGET
+    assert by[("ready_for_main", "default-branch-moved")]["skipped"] >= 60
+
+
+def _spend_budget(w: World) -> None:
+    rec = _record(w)
+    qs.store(w.conn, qs.key(OID, "final_read"),
+             {**rec, "burst_reads": [w.now - i for i in range(queue.BURST_BUDGET)]})
+
+
+def test_a_merge_with_the_budget_spent_is_seen_within_the_interval(w, monkeypatch):
+    number = _ready(w)
+    queue.set_resync_interval(w.conn, OID, 10**6)
+    qs.store(w.conn, qs.key(OID, "resync_at"), w.now)
+    _steady(w, number, 70, 2)
+    _spend_budget(w)
+    lag = _Lagging(w, monkeypatch, number, 10.0)
+    _user(w, "pr", "merge", str(number), "--merge")
+    lag.merged_at = w.now
+    while w.order()["state"] != "merged" and w.now - lag.merged_at < 400:
+        w.tick(advance=2)
+    assert w.order()["state"] == "merged"
+    assert w.now - lag.merged_at <= queue.READY_POLL_S + 2
+    skipped = ghreads.summary(json.dumps(qs.get(w.conn, ghreads.KEY)), w.now)["skipped"]
+    assert skipped == 1  # the move, counted once
+
+
+def test_a_merge_with_the_budget_spent_is_seen_at_once_on_the_client_signal(w):
+    number = _ready(w)
+    queue.set_resync_interval(w.conn, OID, 10**6)
+    qs.store(w.conn, qs.key(OID, "resync_at"), w.now)
+    _steady(w, number, 70, 2)
+    _spend_budget(w)
+    _user(w, "pr", "merge", str(number), "--merge")
+    w.tick(advance=2)
+    assert w.order()["state"] == "ready_for_main"  # the move's read was not made
+    with db.write(w.conn):  # the client's `feedback merged`
+        w.conn.execute(
+            "INSERT INTO commands (command_id, verb, issuer, order_id, mode, args, args_hash,"
+            " state, created_at, applied_at) VALUES ('c-fb', 'feedback', 'client', ?, 'A', ?,"
+            " 'h', 'failed', ?, ?)", (OID, json.dumps({"kind": "merged"}), w.now, w.now))
+    w.tick(advance=2)
+    assert w.order()["state"] == "merged"
 
 
 def test_the_clock_going_back_past_the_last_read_reads_instead_of_stalling(w):
