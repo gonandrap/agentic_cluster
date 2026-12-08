@@ -148,6 +148,30 @@ def test_tmp_writes_stay_allowed(w):
     assert w.bash("ls /private/tmp") is None
 
 
+@pytest.mark.parametrize("role", ["lead", "worker"])
+def test_a_cluster_home_under_tmp_is_no_write_area(role):
+    """`/tmp` is a write area, but not over a cluster home made inside it (Linux, where `/tmp`
+    is no link): a lead's clone, another task's tree and the hosts' directories stay
+    refused, for writes and as a shell call's directory; the session's own tree and the rest
+    of `/tmp` stay allowed"""
+    ch = "/tmp/agentic-cluster-carve-out/ch"
+    base = f"{ch}/clusters/{CID}"
+    branch = f"work/{CID}/t-0000000b" if role == "worker" else f"cluster/{CID}"
+    env = {"CLUSTER_ROLE": role, "CLUSTER_SESSION": "s-00000001", "CLUSTER_HOME": ch,
+           "CLUSTER_BRANCH": branch, "HOME": "/nonexistent/u"}
+    ctx = guards.context(env)
+    own = ctx.own[0]
+    for p in (f"{base}/wt/t-0000000c", f"{ch}.hosts/clusters"):
+        assert guards.command_cwd_refusal(guards.context(env, p)) is not None, p
+        assert guards.check_command(f"echo x > {p}/f", ctx).refusal is not None, p
+    assert guards.check_command(f"echo x > {base}/clone/f", ctx).refusal is not None
+    assert guards.command_cwd_refusal(guards.context(env, own)) is None
+    # the rest of `/tmp` (by name: on macOS `/tmp` is a link, whose real path then holds the
+    # cluster home's own, so the renaming that names it `/tmp` is not made, G5)
+    assert guards._in_write_area("/tmp/agentic-cluster-carve-out/f", ctx)
+    assert not guards._in_write_area(f"{ch}/f", ctx)
+
+
 # -- G7: link-following recursive readers
 
 

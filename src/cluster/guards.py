@@ -540,9 +540,19 @@ def _under(p: str, root: str) -> bool:
 def command_cwd_refusal(ctx: Context) -> "Refusal | None":
     """A shell command whose own working directory (`ctx.cwd`, as a CLI that reports it per
     call gives it) lies outside the session's own places and its write area: refused"""
-    if any(_under(ctx.cwd, a) for a in (*ctx.own, *ctx.write_area)):
+    if any(_under(ctx.cwd, a) for a in ctx.own) or _in_write_area(ctx.cwd, ctx):
         return None
     return Refusal("cwd_outside", ctx.cwd)
+
+
+def _in_write_area(p: str, ctx: Context) -> bool:
+    """`p` lies in the session's write area. A temporary root never covers the cluster home
+    or its hosts' directories (a cluster home made under `/tmp`): there only a place of the
+    write area inside them counts (a pusher's own tree)"""
+    kept = (ctx.cluster_home, ctx.cluster_home + ".hosts")
+    inside = any(_under(p, k) for k in kept)
+    return any(_under(p, a) and (not inside or any(_under(a, k) for k in kept))
+               for a in ctx.write_area)
 
 
 def _credentials(p: str, ctx: Context) -> bool:
@@ -731,7 +741,7 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
         if not any(_under(p, o) for o in ctx.own):
             return "cluster_home"
     if write and not p.startswith(OPAQUE) and not any(_under(p, d) for d in _DEVICES):
-        if not any(_under(p, a) for a in ctx.write_area):
+        if not _in_write_area(p, ctx):
             if ctx.role in READ_ONLY_ROLES and any(_under(p, o) for o in ctx.own):
                 return "role_no_edit"
             return "write_outside"
