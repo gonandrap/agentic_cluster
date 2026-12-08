@@ -75,6 +75,7 @@ from . import (
     orderwait,
     prepush,
     roster,
+    subagents,
     transcript,
     trust,
 )
@@ -1156,7 +1157,10 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
     file shorter than the offset, or a `transcript_path` other than the one counted, adds
     nothing: the offset moves to the file's end. Compare-and-set on the offset and `usage`,
     so two readers never count a stretch twice; None when nothing changed or another reader
-    won."""
+    won. The same count reads the session's subagent files (`subagents.read`, never raising)
+    into `usage.subagents` and their bookkeeping into meta, in the same compare-and-set
+    write; the event carries the counted calls' first and last timestamp
+    (`calls_first_at`, `calls_last_at`)."""
     row = session_row(conn, session_id)
     path = row["transcript_path"]
     if not path:
@@ -1172,8 +1176,11 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
         u = transcript.Usage(stored, size, [], None, reset=True)
     else:
         u = transcript.usage(path, stored, last_message_id=total.get("last_message_id"))
+    # the session's subagents (`subagents`): their own files, counted apart in
+    # `usage.subagents`; never raises, never changes a field above
+    sub = subagents.read(conn, row, total.get("subagents"))
     if (u.offset == stored and not u.calls and counted == path
-            and u.last_message_id == total.get("last_message_id")):
+            and u.last_message_id == total.get("last_message_id") and sub is None):
         return None
     target = None
     if row["bundle"]:
@@ -1209,6 +1216,8 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
         total["context_now"] = u.context_now
     total.update(start_context_target=target, last_message_id=u.last_message_id,
                  counted_path=path)
+    if sub is not None:
+        total["subagents"] = sub.summary
     sets: dict[str, Any] = {"transcript_offset": u.offset,
                             "usage": json.dumps(total, sort_keys=True)}
     start = row["start_context"]
@@ -1224,7 +1233,10 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
                            (*sets.values(), session_id, stored, before))
         if cur.rowcount != 1:
             return None
+        if sub is not None and sub.state is not None:
+            subagents.save(conn, session_id, sub.state)
         if wake is not None:
+            first_at, last_at = u.call_span()
             events.append_for_order(
                 conn, "session", row["order_id"], session_id=session_id, role=row["role"],
                 task_id=row["task_id"], parent_session_id=row["parent_session_id"],
@@ -1232,7 +1244,8 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
                 api_calls=wake.api_calls, first_call_reads=wake.first_call_reads,
                 last_call_reads=wake.last_call_reads, start_context=start,
                 start_context_target=target, usage=wake.totals(),
-                counted={**u.totals(), **split})
+                counted={**u.totals(), **split}, calls_first_at=first_at,
+                calls_last_at=last_at)
     return u
 
 

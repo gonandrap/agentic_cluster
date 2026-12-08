@@ -31,7 +31,10 @@ session (one that merely ran a verb) adds only its turns that name an order, kep
 transcript (`held`): once the session is recognised as the lead (a later sighting gives its name
 or cwd, or `lead_checkouts` changes), they move to the lead's buckets (`promote`), so a role
 decided late loses nothing. Every call read is in exactly one of `orders`, `unattributed`,
-`other`, `ignored` or `uncounted` (past the id store's bound): together, the whole.
+`other`, `ignored` or `uncounted` (past the id store's bound): together, the whole. Each call is
+also counted once more in `read` (`{by_model, since}`), whatever its bucket: the independent
+side of `cluster report --orders`' reconciliation (a state from before it starts it from the
+buckets' sum).
 
 **Reading** (`read`, a step of the client loop, run outside the state's lock on a snapshot,
 within a budget of bytes and seconds per tick). Every sighted transcript is read once,
@@ -666,6 +669,9 @@ def _emit(ctx: _Ctx, t: dict[str, Any], orders: list[str],
         taken = ctx.seen.take(mid)
         if taken == "seen":
             continue
+        # every distinct call read, once, whatever bucket it lands in (`read`: the
+        # reconciliation's independent side)
+        _bucket(ctx.usage["read"], model, counts, 0, 1, False)
         leads = t.get("leads") or []
         projects = t.get("projects") or []
         held = t.setdefault("held", {})
@@ -967,6 +973,23 @@ def prune(data: dict[str, Any], now: float, keep_days: float) -> None:
             t.update(turns=[], carry=None, pruned=True)
 
 
+#: The buckets every call read lands in exactly one of (`_emit`)
+BUCKETS = ("orders", "other", "unattributed", "ignored", "uncounted")
+
+
+def baseline(usage: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """The counts per model of every bucket summed: where the `read` counter starts on a
+    state that has none (it was added later), so that it balances from then on"""
+    out: dict[str, dict[str, int]] = {}
+    for kind in BUCKETS:
+        for rec in (usage.get(kind) or {}).values():
+            for model, counts in (rec.get("by_model") or {}).items():
+                acc = out.setdefault(model, _zero())
+                for name, n in counts.items():
+                    acc[name] = int(acc.get(name) or 0) + int(n)
+    return out
+
+
 def read(data: dict[str, Any], now: float, settle_s: float = DEFAULT_SETTLE_S,
          seen: Seen | None = None, *, checkouts: Mapping[str, str] | None = None,
          keep_days: float = DEFAULT_KEEP_DAYS, budget_bytes: int = TICK_BYTES,
@@ -981,6 +1004,8 @@ def read(data: dict[str, Any], now: float, settle_s: float = DEFAULT_SETTLE_S,
     before = json.dumps([usage, data.get("lead_calls")], sort_keys=True, default=str)
     for key in ("orders", "other", "unattributed", "ignored", "uncounted", "transcripts"):
         usage.setdefault(key, {})
+    if "read" not in usage:  # a state from before the counter: it starts from what is there
+        usage["read"] = {"by_model": baseline(usage), "since": now}
     ctx = _Ctx(data, usage, seen, now)
     paths = sorted(transcripts(data, checkouts).items())
     for path, info in paths:  # a session recognised as a lead since: its earlier calls move
@@ -1015,3 +1040,36 @@ def read(data: dict[str, Any], now: float, settle_s: float = DEFAULT_SETTLE_S,
         usage["read_at"] = now
         return True
     return False
+
+
+# -- shared with the cluster's own subagent counting (`cluster.subagents`)
+#
+# A cluster session's subagent files are counted the same way as the project lead's: a file is
+# read incrementally from a stored cursor (`advance`: a file replaced, shortened or rewritten is
+# read again from its start, a line longer than `MAX_LINE` is skipped), and a call counts once
+# by its `message.id` digest (`message_key`) across every file reachable. These names are that
+# reader's public surface; the cluster side imports them lazily (nothing here imports it).
+
+
+def message_key(mid: str) -> int:
+    """The 8-byte digest a counted call is remembered by (`Seen.key`)"""
+    return Seen.key(mid)
+
+
+def advance(path: Path, cur: dict[str, Any], budget: int
+            ) -> tuple[list[tuple[int, bytes]], bool, float, int, bool] | None:
+    """`_advance`: the new complete lines of `path` past `cur`, `cur` moved after them"""
+    return _advance(path, cur, budget)
+
+
+def parse_line(line: bytes) -> dict[str, Any] | None:
+    return _obj(line)
+
+
+def parse_call(obj: dict[str, Any]) -> tuple[str, str, dict[str, int]] | None:
+    """(message id, model, counts) of an assistant entry that is an API call, else None"""
+    return _call(obj)
+
+
+def timestamp(obj: dict[str, Any]) -> float | None:
+    return _ts(obj)

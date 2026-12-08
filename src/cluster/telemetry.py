@@ -56,6 +56,11 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   model the table does not price, or wrote cache without the 5m/1h split. An estimate at list
   prices, never a bill (plan usage is not billed this way).
 
+- **Subagents** (additive): each session's counted subagents (`usage.subagents`, `subagents`)
+  stay out of the fields above; `totals` adds `subagent_usage` by role,
+  `usage_total_with_subagents`, `estimated_usd_subagents` by role and
+  `estimated_usd_total_with_subagents`, and the result's `subagents` gives them per session.
+
 Missing data is null, never estimated (the dollar estimate above is the one, labelled, exception).
 """
 
@@ -320,6 +325,70 @@ def role_usd(session_rows: Iterable[sqlite3.Row], table: prices.Table
     return out
 
 
+def models_usage(by_model: dict[str, Any] | None) -> Usage:
+    """A reported usage of counts per model (`transcript.MODEL_KEYS`); the 5m/1h split null
+    when a cache write was counted without it"""
+    out = _zero()
+    unsplit = 0
+    for c in (by_model or {}).values():
+        for k in BASE_KEYS:
+            out[k] += int(c.get(k) or 0)
+        for k in SPLIT_KEYS:
+            out[k] += int(c.get(k) or 0)
+        unsplit += int(c.get("cache_write_unsplit") or 0)
+    if unsplit:
+        out["cache_write_5m"] = out["cache_write_1h"] = None
+    out["cache_hit_rate"] = hit_rate(out)
+    return out
+
+
+def subagents_of(raw: str | None, table: prices.Table) -> dict[str, Any] | None:
+    """A session's counted subagents (`subagents`, the `usage.subagents` it stores) as
+    reported: `{usage, by_model, estimated_usd, files, missing, skipped_lines, uncounted,
+    error}`; null when they were never counted (a session counted before that existed, or
+    never counted)"""
+    if not raw:
+        return None
+    u = json.loads(raw)
+    sub = u.get("subagents") if isinstance(u, dict) else None
+    if not isinstance(sub, dict):
+        return None
+    bm = sub.get("by_model") if isinstance(sub.get("by_model"), dict) else {}
+    return {"usage": models_usage(bm), "by_model": bm, "estimated_usd": prices.estimate(bm, table),
+            **{k: int(sub.get(k) or 0) for k in ("files", "missing", "skipped_lines",
+                                                  "uncounted")},
+            "error": sub.get("error")}
+
+
+def _subagent_totals(session_rows: Iterable[sqlite3.Row], table: prices.Table,
+                     totals: dict[str, Any]) -> dict[str, dict[str, Any] | None]:
+    """Additive order totals with the sessions' subagents (`subagents`): `subagent_usage` by
+    role, `usage_total_with_subagents` (`usage_total` plus them), `estimated_usd_subagents` by
+    role and `estimated_usd_total_with_subagents` (null when a counted session's subagents were
+    never counted, or are not priced). The existing fields keep their meaning: the sessions'
+    own transcripts only. Returns each session's subagents as reported"""
+    per: dict[str, dict[str, Any] | None] = {}
+    usage: dict[str, Usage] = {}
+    usd: dict[str, float | None] = {}
+    for s in session_rows:
+        role = s["role"]
+        sub = subagents_of(s["usage"], table)
+        per[s["session_id"]] = sub
+        acc = usage.setdefault(role, _zero())
+        usd.setdefault(role, 0.0)
+        if sub is not None:
+            _add(acc, sub["usage"])
+            usd[role] = prices.add(usd[role], sub["estimated_usd"])
+        elif s["usage"]:  # counted, its subagents never: unknown, not 0
+            usd[role] = None
+    totals["subagent_usage"] = usage
+    totals["usage_total_with_subagents"] = total([totals["usage_total"], *usage.values()])
+    totals["estimated_usd_subagents"] = usd
+    totals["estimated_usd_total_with_subagents"] = prices.add(
+        totals["estimated_usd_total"], _usd_sum(usd.values()))
+    return per
+
+
 def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
                     table: prices.Table | None = None) -> dict[str, Any]:
     """`{prs: {number: fields}, rounds: [...], totals: {...}}` for one order (inside the
@@ -384,9 +453,11 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
               "sessions": sessions_by_role, "usage": usage_by_role,
               "usage_total": total(usage_by_role.values()),
               "sessions_without_usage": without}
-    usd = role_usd(session_rows, table or prices.load())
+    table = table or prices.load()
+    usd = role_usd(session_rows, table)
     totals["estimated_usd"] = usd
     totals["estimated_usd_total"] = _usd_sum(usd.values())
+    subs = _subagent_totals(session_rows, table, totals)
     resumes: dict[str, int] = {}
     for e in evs:
         if e["type"] == "session" and e.get("reason") == "resumed":
@@ -404,7 +475,9 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
     for r in rounds:
         r["usage_total"] = (None if any(v is None for v in r["usage"].values())
                             else total(r["usage"].values()))
-    return {"prs": prs, "rounds": rounds, "totals": totals, "sessions": per_session}
+    # `subagents`: each session's counted subagents (`report` shows them per session)
+    return {"prs": prs, "rounds": rounds, "totals": totals, "sessions": per_session,
+            "subagents": subs}
 
 
 def session_usage(raw: str | None) -> Usage | None:
