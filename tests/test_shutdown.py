@@ -1,0 +1,359 @@
+"""A graceful stop, and a killed child that is never a verdict.
+
+A `systemctl stop` under the default `KillMode=control-group` sent SIGTERM to every `git` and
+`gh` child of the supervisor at once: each stop left `queue_error` events behind, and once the
+push guard's `git config --local` died (exit -15), was read as `guard_unsafe`, and held an
+order at `ready_for_main` until a client `resume`. Here: the units signal the main process
+only; a stop finishes the step in flight and starts nothing new; a git killed by a signal is
+"unknown, retry", never `guard_unsafe` and never a hold; a real finding still holds; and a
+`resume` re-runs the guard and records a final PR merged while the order was held."""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from supfix import ORDER, REPO, make
+
+from cluster import commands_apply as ca
+from cluster import gitcmd, interrupt, layout, prepush, procs, units
+from cluster import queuestate as qs
+from cluster import supervisor as sv
+from cluster.cli import main
+
+
+@pytest.fixture(autouse=True)
+def no_stop_left_behind():
+    interrupt.reset()
+    yield
+    interrupt.reset()
+
+
+@pytest.fixture
+def w(conn, cli, fake_claude, fake_gh, tmp_path):
+    return make(conn, cli, fake_claude, fake_gh, tmp_path)
+
+
+@pytest.fixture
+def killer(tmp_path, monkeypatch):
+    """A `git` on PATH that kills itself with SIGTERM, once per `arm(text)`, when its
+    arguments contain `text`; every other call runs the real git"""
+    real = shutil.which("git")
+    assert real
+    bin_dir = tmp_path / "killer-bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "kill-next"
+    script = bin_dir / "git"
+    script.write_text(f"""#!/bin/sh
+if [ -f '{marker}' ]; then
+  want=$(cat '{marker}')
+  case " $* " in
+    *"$want"*) rm -f '{marker}'; kill -TERM $$; sleep 5; exit 99 ;;
+  esac
+fi
+exec '{real}' "$@"
+""")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    def arm(text: str) -> None:
+        marker.write_text(text)
+
+    arm.armed = lambda: marker.exists()  # type: ignore[attr-defined]
+    return arm
+
+
+def _running(w):
+    w.push(ORDER)
+    w.tick()
+    assert w.order()["state"] == "running"
+    return w.lead()["session_id"]
+
+
+def _to_ready_for_main(w):
+    lead = _running(w)
+    code, t = w.as_(lead, "task", "new", "--title", "First", "--brief", "Write a.txt")
+    assert code == 0, t
+    w.end_turn(lead)
+    w.tick()
+    tid = t["task_id"]
+    w.work(tid, {"a.txt": "a\n"})
+    w.until(lambda: w.review_pending() != [] or w.task(tid)["state"] == "integrated")
+    w.until(lambda: w.task(tid)["state"] == "integrated")
+    code, out = w.as_(lead, "complete", "--summary", "done")
+    assert code == 0, out
+    w.end_turn(lead)
+    w.until(lambda: w.order()["state"] == "ready_for_main")
+
+
+def _clone(w) -> Path:
+    return layout.clone_dir(w.order()["cluster_id"])
+
+
+# -- exit codes that are not answers
+
+
+@pytest.mark.parametrize(("code", "signalled", "unknown"), [
+    (0, False, False), (1, False, False), (128, False, False), (129, False, False),
+    (141, False, False), (-15, True, True), (-9, True, True), (143, True, True),
+    (137, True, True), (130, True, True), (124, False, True)])
+def test_which_exit_codes_say_nothing(code, signalled, unknown):
+    assert interrupt.signalled(code) is signalled
+    assert interrupt.unknown(code) is unknown
+
+
+def test_a_git_killed_by_a_signal_raises_even_unchecked(killer, tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path / "r")], check=True)
+    killer("config --local")
+    with pytest.raises(gitcmd.GitError) as e:
+        gitcmd.run("config", "--local", "--get", "x.y", cwd=tmp_path / "r", check=False)
+    assert e.value.code == -15 and e.value.interrupted
+    # an ordinary non-zero exit is still the caller's to read
+    p = gitcmd.run("config", "--local", "--get", "x.y", cwd=tmp_path / "r", check=False)
+    assert p.returncode == 1
+    killer("rev-parse")
+    with pytest.raises(gitcmd.GitError) as e:
+        qs.git("rev-parse", "HEAD", cwd=tmp_path / "r", check=False)
+    assert e.value.interrupted
+
+
+# -- the guard
+
+
+def test_a_killed_git_in_the_guard_is_unknown_not_unsafe(w, killer):
+    _running(w)
+    killer("config --local --get-regexp")
+    with pytest.raises(prepush.GuardUnknown) as e:
+        prepush.ensure_guard(_clone(w))
+    assert not isinstance(e.value, prepush.GuardError)
+    assert e.value.interrupted
+    assert prepush.ensure_guard(_clone(w)) == prepush.Guard([])  # the retry passes
+
+
+def test_a_killed_guard_git_holds_nothing_and_the_next_tick_passes(w, killer):
+    _to_ready_for_main(w)
+    killer("config --local --get-regexp")
+    r = w.tick()
+    assert not killer.armed()  # the guard's git was killed in that tick
+    assert r.stages["guards"][ORDER]["guard"] == "unknown"
+    o = w.order()
+    assert o["state"] == "ready_for_main" and ca.hold(w.conn, ORDER) is None
+    assert not [e for e in w.events("cluster_state") if e.get("reason") == "guard_unsafe"]
+    r = w.tick()
+    assert ORDER not in (r.stages["guards"] or {})  # passed: nothing to say
+    assert ca.hold(w.conn, ORDER) is None and w.order()["state"] == "ready_for_main"
+
+
+def test_a_real_unsafe_config_still_holds_the_order(w):
+    _to_ready_for_main(w)
+    gitcmd.run("config", "--local", "include.path", "/elsewhere", cwd=_clone(w))
+    r = w.tick()
+    assert r.stages["guards"][ORDER]["paused"] == "guard_unsafe"
+    assert (ca.hold(w.conn, ORDER) or {}).get("reason") == "guard_unsafe"
+    assert w.order()["state"] == "ready_for_main"
+
+
+def test_resume_reruns_the_guard_and_records_a_merge_made_while_held(w, monkeypatch):
+    """Item 3: held by `guard_unsafe` at `ready_for_main`, the user merges the final PR; a
+    `resume` re-runs the guard (the guards stage, then the queue's own) and the merge is
+    recorded in that same tick, with no `feedback merged` from the client"""
+    _to_ready_for_main(w)
+    clone = _clone(w)
+    gitcmd.run("config", "--local", "include.path", "/elsewhere", cwd=clone)
+    w.tick()
+    assert (ca.hold(w.conn, ORDER) or {}).get("reason") == "guard_unsafe"
+    main_pr = w.order()["main_pr"]
+    p = subprocess.run(["gh", "pr", "merge", str(main_pr), "--repo", REPO, "--merge"],
+                       capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    for _ in range(3):  # held: the queue waits, the merge is not seen
+        w.tick()
+    assert w.order()["state"] == "ready_for_main"
+    # resumed while the config is still unsafe: the guard runs again and holds it again
+    w.client("resume", ORDER)
+    w.tick()
+    assert (ca.hold(w.conn, ORDER) or {}).get("reason") == "guard_unsafe"
+    assert w.order()["state"] == "ready_for_main"
+    # fixed, then resumed: the guard runs, passes, and the merge lands in the same tick
+    gitcmd.run("config", "--local", "--unset", "include.path", cwd=clone)
+    seen = []
+    real = prepush.ensure_guard
+    monkeypatch.setattr(prepush, "ensure_guard",
+                        lambda c, h=None: (seen.append(c), real(c, h))[1])
+    w.client("resume", ORDER)
+    w.tick()
+    assert len(seen) >= 1
+    assert ca.hold(w.conn, ORDER) is None
+    assert w.order()["state"] == "merged" and w.order()["reason"] == "user_merged"
+    assert [e["pr"] for e in w.events("merged")] == [main_pr]
+
+
+# -- a stop in the middle of a tick
+
+
+def test_a_stop_mid_tick_finishes_the_step_and_starts_nothing_new(w, monkeypatch):
+    _running(w)
+    real = sv._checkpoint
+
+    def stop_at(name):
+        if name == "reconcile":
+            interrupt.request_stop()
+        real(name)
+
+    monkeypatch.setattr(sv, "_checkpoint", stop_at)
+    r = w.tick()
+    assert "reconcile" in r.stages  # the stage in flight finished
+    after = list(sv.STAGES[sv.STAGES.index("reconcile") + 1:])
+    assert r.skipped == after and not set(after) & set(r.stages)
+    assert r.as_dict()["skipped"] == after
+    interrupt.reset()
+    monkeypatch.setattr(sv, "_checkpoint", real)
+    r = w.tick()
+    assert not r.skipped and "skipped" not in r.as_dict()
+
+
+def test_a_git_killed_while_stopping_is_no_queue_error_and_the_restart_is_clean(
+        w, killer, monkeypatch):
+    """The queue's fetch dies by SIGTERM while the supervisor stops (the old KillMode): no
+    `queue_error`, no message to the lead; after the restart the order carries on"""
+    _running(w)
+    real_fetch = qs.fetch
+
+    def fetch(ctx):
+        interrupt.request_stop()
+        killer("fetch -q --prune origin")
+        real_fetch(ctx)
+
+    monkeypatch.setattr(qs, "fetch", fetch)
+    r = w.tick()
+    assert not killer.armed()
+    assert r.stages["queue"][ORDER]["state"] == "running"
+    assert "cleanup" in r.skipped
+    assert w.events("queue_error") == []
+    assert not w.conn.execute("SELECT 1 FROM messages WHERE body LIKE 'merge queue%'"
+                              ).fetchone()
+    monkeypatch.setattr(qs, "fetch", real_fetch)
+    interrupt.reset()
+    for _ in range(3):
+        w.tick()
+    assert w.events("queue_error") == []
+    o = w.order()
+    assert o["state"] == "running" and ca.hold(w.conn, ORDER) is None
+    assert w.lead()["session_id"]
+
+
+def test_the_same_killed_git_without_a_stop_is_an_ordinary_retried_error(
+        w, killer, monkeypatch):
+    _running(w)
+    killer("fetch -q --prune origin")
+    w.tick()
+    assert not killer.armed()
+    errors = w.events("queue_error")
+    assert len(errors) == 1 and errors[0]["stage"] == "git"
+    w.tick()
+    assert len(w.events("queue_error")) == 1 and w.order()["state"] == "running"
+
+
+def test_the_loop_records_itself_and_stops_after_the_stage_in_flight(conn, monkeypatch,
+                                                                     fake_claude):
+    seen: list[list[dict]] = []
+    monkeypatch.setattr(procs, "alive", lambda pid, _started=None: True)
+    loop = sv.Loop(sv.Config(threaded_queue=False, interval=0.01))
+    real = sv._checkpoint
+
+    def stop_at(name):
+        if name == "guards":
+            seen.append(procs.listed())
+            loop.request_stop()
+        real(name)
+
+    monkeypatch.setattr(sv, "_checkpoint", stop_at)
+    last = loop.run(max_ticks=50)
+    assert loop.ticks == 1 and last is not None and "fuse" in last.stages
+    assert last.skipped[0] == "reconcile"
+    [[rec]] = seen
+    assert rec["kind"] == "supervisor"
+    assert procs.listed(live_only=False) == []  # removed on exit
+
+
+# -- the units
+
+
+@pytest.mark.parametrize(("name", "command", "timeout"), [
+    (units.SUPERVISOR, "supervisor run", 180), (units.CLIENT, "client run", 90),
+    (units.UI, "ui", 15)])
+def test_each_unit_signals_the_main_process_only(cluster_home, name, command, timeout):
+    text = units.unit_text(name, exe="/opt/x/bin/cluster", path="/opt/x/bin:/usr/bin")
+    lines = text.splitlines()
+    assert "KillMode=mixed" in lines and "KillSignal=SIGTERM" in lines
+    assert f"TimeoutStopSec={timeout}" in lines and "Restart=on-failure" in lines
+    assert f"ExecStart=/opt/x/bin/cluster {command}" in lines
+    assert [line for line in lines if line.startswith("Environment=")] == [
+        f'Environment="CLUSTER_HOME={cluster_home}"', 'Environment="PATH=/opt/x/bin:/usr/bin"']
+    assert "WantedBy=default.target" in lines
+
+
+def test_the_verbs_print_the_units(capsys, cluster_home):
+    for argv, command in ((["supervisor", "unit"], "supervisor run"),
+                          (["client", "unit"], "client run"), (["ui", "unit"], " ui")):
+        assert main(argv) == 0
+        text = capsys.readouterr().out
+        assert "KillMode=mixed" in text and f'CLUSTER_HOME={cluster_home}"' in text
+        exec_line = next(x for x in text.splitlines() if x.startswith("ExecStart="))
+        assert exec_line.endswith(command) and exec_line.split("=", 1)[1].startswith("/")
+    assert main(["client", "unit", "--json"]) == 0
+    assert "client run" in capsys.readouterr().out
+
+
+def test_the_client_unit_starts_after_the_supervisor(cluster_home):
+    text = units.unit_text(units.CLIENT, exe="/x/cluster", path="/x")
+    assert f"After={units.SUPERVISOR}.service" in text.splitlines()
+
+
+# -- a tick begun after the stop request
+
+
+def test_a_tick_begun_while_stopping_runs_nothing(w):
+    _running(w)
+    interrupt.request_stop()
+    r = w.tick()
+    # nothing was started, nothing errored
+    assert r.skipped == list(sv.STAGES) and r.stages == {} and not r.errors
+    interrupt.reset()
+    w.tick()
+    assert w.order()["state"] == "running" and w.events("queue_error") == []
+
+
+# -- a guard that keeps not looking is reported, still never a verdict
+
+
+def test_a_guard_that_cannot_look_n_ticks_in_a_row_is_reported_once(conn, cli, fake_claude,
+                                                                    fake_gh, tmp_path,
+                                                                    monkeypatch):
+    from cluster import doctor
+
+    w = make(conn, cli, fake_claude, fake_gh, tmp_path, guard_unknown_after=3)
+    _to_ready_for_main(w)
+    real = prepush.ensure_guard
+
+    def unknown(*_a, **_k):
+        raise prepush.GuardUnknown(["config", "--local", "--get-regexp"], -15, "killed")
+
+    monkeypatch.setattr(prepush, "ensure_guard", unknown)
+    for n in range(1, 6):
+        r = w.tick(errors_ok=True)
+        assert r.stages["guards"][ORDER] == {"guard": "unknown", "count": n,
+                                             "detail": r.stages["guards"][ORDER]["detail"]}
+        assert ca.hold(w.conn, ORDER) is None and w.order()["state"] == "ready_for_main"
+        assert len(w.events("guard_unknown")) == (1 if n >= 3 else 0)
+    ev = w.events("guard_unknown")[0]
+    assert ev["count"] == 3
+    found = doctor.doctor()
+    assert [g["order_id"] for g in found["guard_unknown"]] == [ORDER]
+    assert any(ORDER in p and "push guard" in p for p in found["problems"])
+    monkeypatch.setattr(prepush, "ensure_guard", real)
+    w.tick()  # it looks again: the streak is over
+    assert qs.get(w.conn, f"supervisor/{ORDER}/guard_unknown") is None
+    assert doctor.doctor()["guard_unknown"] == []
+    assert not [e for e in w.events("cluster_state") if e.get("reason") == "guard_unsafe"]

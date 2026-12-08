@@ -1,0 +1,706 @@
+"""`cluster upgrade [--to <sha|branch>] [--wait-quiet MIN] [--dry-run] [--json]`
+
+Installs another commit of the cluster over a running one, the hand procedure of the README
+made one verb. Run it from a shell (never from a session: it stops the supervisor). One at a
+time per cluster home (`flock` on `$CLUSTER_HOME/upgrade.lock`: a second one is refused with
+`upgrade_running` and the holder's pid; a lock left by a dead upgrade is free, as the kernel
+drops a dead process's `flock`). Steps:
+
+1. Record `cluster doctor --json` and every order's state (and pause reason).
+2. Resolve `--to` (default `main`) to a commit (`git ls-remote`, unless it is a SHA); the
+   repository is the one the installed package came from (`direct_url.json`), or `--repo`.
+   A package with no recorded commit (not a `uv tool install git+...`) is refused: there
+   would be nothing to roll back to. When that commit is installed already, the services
+   whose process doctor reports on an older commit are restarted (steps 3-5, 7, 8 without
+   the install); none: nothing to do.
+3. Wait for a quiet moment, at most `--wait-quiet` minutes (default 25): no session
+   `spawning` or `working`, a lead inside a fresh `cluster wait` excepted.
+4. Stop the client loop, then the supervisor, gracefully: SIGTERM to each unit's main process
+   only (`systemctl --user kill --kill-whom=main`), whatever `KillMode` the installed unit
+   has, then wait for it to exit (`Options.stop_timeout_s`). One still running then is
+   stopped by `systemctl --user stop` (systemd's own `TimeoutStopSec`, then SIGKILL) and
+   waited for again. **From the SIGTERM on, the upgrade owns that unit**: every way out of
+   it (done, failed, interrupted) waits for the unit's exit and starts it again; one it
+   cannot start is named in `down` with the exact command, and the verb fails.
+5. Quiet again? Else start both again and keep waiting (step 3) while time remains.
+6. `uv tool install --force git+<repo>@<commit>`, then `cluster doctor --json` must report
+   that commit.
+7. Start the supervisor, then the client loop; restart `cluster-ui` when it ran as a unit.
+8. Verify: doctor's schema and indexes as this code expects them, the supervisor ticked after
+   its start (within `SETTLE_S`), the started units active, none of the processes this
+   upgrade started (each unit's `MainPID`) on an old commit (any other process doctor flags,
+   such as a `cluster ui` run by hand, is reported, never a failure), and no order newly
+   `failed`, paused or held (other state changes, such as a merge landing, are reported).
+9. On a failure from step 6 on, or an install interrupted or unverified: stop what this
+   upgrade started, reinstall the previous commit, check it, start the units. A rollback
+   install that fails leaves the units stopped (never started on a broken install) and says
+   so with the commands to run.
+
+SIGINT, SIGTERM and SIGHUP (Ctrl-C, `kill`, a dropped terminal) and any unexpected error
+inside the stopped window end the same way: the recovery above runs, with those signals
+ignored until it is done, and the report names the signal (`interrupted`).
+
+`--dry-run` runs only the read-only steps (doctor, states, the commit, which units are active,
+one quiet check) and lists the commands it would run.
+
+Every command runs through a `Runner` (`SystemRunner` here; tests pass a fake), so nothing in
+the suite ever runs `systemctl`, `uv` or `git ls-remote` for real. Everything this module needs
+is imported before the install replaces the package's files under the running process.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import threading
+import time
+import traceback
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO, Any, NoReturn, Protocol
+
+from . import CONTRACT, boundary, home, units
+from . import commands_apply as capply
+from .build import installed, source_url
+from .errors import VerbError
+from .exe import resolve_cluster_bin
+from .waitverb import STALE_WAIT_S
+
+DEFAULT_WAIT_QUIET_MIN = 25.0
+#: Seconds between two quiet checks, and two looks at a unit while it stops
+POLL_S = 15.0
+UNIT_POLL_S = 1.0
+#: Seconds a unit's main process gets to exit after SIGTERM before `systemctl stop`
+STOP_TIMEOUT_S = 240.0
+#: The bound on `systemctl --user stop` (above every unit's own `TimeoutStopSec`), and the
+#: wait for the exit after it
+ESCALATE_TIMEOUT_S = max(units.TIMEOUT_STOP_S.values()) + 120.0
+AFTER_ESCALATE_S = 30.0
+#: Seconds the supervisor gets to tick after it starts
+SETTLE_S = 90.0
+INSTALL_TIMEOUT_S = 900.0
+CALL_TIMEOUT_S = 120.0
+LOCK_NAME = "upgrade.lock"
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_SHA = re.compile(r"^[0-9a-f]{7,40}$")
+_RUNNING = ("active", "activating", "deactivating", "reloading")
+_KIND_UNIT = {"supervisor": "supervisor_unit", "client": "client_unit", "ui": "ui_unit"}
+
+
+class Runner(Protocol):
+    def run(self, argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
+        """Run `argv`; (exit code, stdout, stderr). Never raises for a non-zero exit"""
+        ...
+
+    def sleep(self, seconds: float) -> None:
+        ...
+
+    def now(self) -> float:
+        ...
+
+
+class SystemRunner:
+    """The real commands (`cluster upgrade` from a shell)"""
+
+    def run(self, argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
+        try:
+            p = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "", f"timed out after {int(timeout or 0)} s"
+        except OSError as exc:
+            return 127, "", str(exc)
+        return p.returncode, p.stdout, p.stderr
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def now(self) -> float:
+        return time.time()
+
+
+@dataclass
+class Options:
+    to: str = "main"
+    wait_quiet_min: float = DEFAULT_WAIT_QUIET_MIN
+    dry_run: bool = False
+    repo: str | None = None
+    supervisor_unit: str = units.SUPERVISOR
+    client_unit: str = units.CLIENT
+    ui_unit: str = units.UI
+    poll_s: float = POLL_S
+    stop_timeout_s: float = STOP_TIMEOUT_S
+    settle_s: float = SETTLE_S
+
+
+class Failed(Exception):
+    def __init__(self, step: str, detail: str) -> None:
+        super().__init__(f"{step}: {detail}")
+        self.step, self.detail = step, detail
+
+
+class Interrupted(BaseException):
+    """A signal arrived (SIGINT, SIGTERM, SIGHUP): the upgrade stops and recovers"""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
+# -- one upgrade at a time
+
+
+class Locked(VerbError):
+    def __init__(self, path: Path, holder: str) -> None:
+        super().__init__("upgrade_running", lock=str(path), pid=holder,
+                         detail=f"another `cluster upgrade` (pid {holder or '?'}) holds {path}")
+
+
+def acquire_lock(root: Path) -> IO[str]:
+    """The one-upgrade-per-home lock, held while the returned file stays open. A dead
+    holder's `flock` is gone with it, so its leftover file is simply taken over"""
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / LOCK_NAME
+    f = open(path, "a+")  # noqa: SIM115 - held for the upgrade's life
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        f.seek(0)
+        holder = f.read().strip()
+        f.close()
+        raise Locked(path, holder) from exc
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
+
+
+# -- the store, read-only
+
+
+def _ro(root: Path) -> sqlite3.Connection | None:
+    path = home.db_path(root)
+    if not path.is_file():
+        return None
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def busy_sessions(root: Path, now: float) -> list[dict[str, Any]]:
+    """Sessions acting now: `spawning` or `working`, not stopped; a lead inside a `cluster
+    wait` whose heartbeat is fresh is waiting, not acting (quiet)"""
+    conn = _ro(root)
+    if conn is None:
+        return []
+    try:
+        rows = conn.execute("SELECT session_id, order_id, role, state, waiting_since FROM"
+                            " sessions WHERE state IN ('spawning', 'working') AND stopped_at"
+                            " IS NULL ORDER BY created_at").fetchall()
+    finally:
+        conn.close()
+    return [{"session_id": r["session_id"], "order_id": r["order_id"], "role": r["role"],
+             "state": r["state"]} for r in rows
+            if not (r["role"] == "lead" and r["waiting_since"] is not None
+                    and now - float(r["waiting_since"]) < STALE_WAIT_S)]
+
+
+def order_states(root: Path) -> dict[str, dict[str, Any]]:
+    """Every order: `{state, paused}` (`paused`: the pause or hold reason, or None)"""
+    conn = _ro(root)
+    if conn is None:
+        return {}
+    try:
+        return {o["order_id"]: {"state": o["state"],
+                                "paused": capply.pause_reason(conn, o)}
+                for o in conn.execute("SELECT * FROM orders ORDER BY created_at, rowid")}
+    finally:
+        conn.close()
+
+
+def compare(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]
+            ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(changed, worse): every order whose state or pause changed; of those, the ones newly
+    `failed`, paused or held, which fail the upgrade"""
+    changed, worse = [], []
+    for oid, was in before.items():
+        now = after.get(oid)
+        if now is None or now == was:
+            continue
+        row = {"order_id": oid, "before": was, "after": now}
+        changed.append(row)
+        if (now["state"] == "failed" and was["state"] != "failed") or (
+                now["paused"] and not was["paused"]):
+            worse.append(row)
+    return changed, worse
+
+
+# -- the upgrade
+
+
+@dataclass
+class Upgrade:
+    opts: Options
+    runner: Runner
+    cluster_bin: str
+    root: Path
+    version: str
+    commit: str | None
+    url: str | None
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    #: Units sent SIGTERM and not started again since: the upgrade owes each a start
+    owed: list[str] = field(default_factory=list)
+    #: Units this upgrade started on the new code (rolled back, they are stopped first)
+    started: list[str] = field(default_factory=list)
+    #: `none`, `in_flight` (uv running or cut short), `done` (uv exited 0), `verified`
+    install: str = "none"
+    #: What every way out must leave running, in start order
+    starting: list[str] = field(default_factory=list)
+    restart_ui: bool = False
+
+    def step(self, name: str, **fields: Any) -> None:
+        self.steps.append({"step": name, **fields})
+
+    def call(self, argv: Sequence[str], timeout: float = CALL_TIMEOUT_S
+             ) -> tuple[int, str, str]:
+        return self.runner.run(list(argv), timeout=timeout)
+
+    # -- reads
+
+    def doctor(self) -> dict[str, Any]:
+        code, out, err = self.call([self.cluster_bin, "doctor", "--json"])
+        try:
+            found = json.loads(out.strip().splitlines()[-1]) if out.strip() else None
+        except ValueError:
+            found = None
+        if not isinstance(found, dict) or not found.get("ok"):
+            raise Failed("doctor", f"`cluster doctor` exited {code}: {(err or out)[:300]}")
+        return found
+
+    def resolve(self, url: str) -> str:
+        if _SHA.match(self.opts.to):
+            return self.opts.to
+        code, out, err = self.call(["git", "ls-remote", url, f"refs/heads/{self.opts.to}",
+                                    f"refs/tags/{self.opts.to}"])
+        if code != 0:
+            raise Failed("resolve", f"git ls-remote exited {code}: {err.strip()[:300]}")
+        for line in out.splitlines():
+            sha, _, _ref = line.partition("\t")
+            if _SHA.match(sha):
+                return sha
+        raise Failed("resolve", f"{self.opts.to!r} is not a branch or tag of {url}")
+
+    def active(self, unit: str) -> bool:
+        _code, out, _ = self.call(["systemctl", "--user", "is-active", unit])
+        return out.strip() in _RUNNING
+
+    def main_pid(self, unit: str) -> int | None:
+        code, out, _ = self.call(["systemctl", "--user", "show", "-p", "MainPID", "--value",
+                                  unit])
+        try:
+            pid = int(out.strip()) if code == 0 else 0
+        except ValueError:
+            return None
+        return pid or None
+
+    # -- stopping and starting
+
+    def _wait_exit(self, unit: str, seconds: float) -> bool:
+        deadline = self.runner.now() + seconds
+        while self.active(unit):
+            if self.runner.now() >= deadline:
+                return False
+            self.runner.sleep(UNIT_POLL_S)
+        return True
+
+    def stop(self, unit: str) -> None:
+        """SIGTERM to the unit's main process only, then wait for its exit; past
+        `stop_timeout_s`, `systemctl stop` (systemd's timeout, then SIGKILL) and wait again.
+        From the SIGTERM on, the unit is owed a start (`owed`)"""
+        if unit not in self.owed:
+            self.owed.append(unit)  # before the signal: it cannot be taken back
+        code, _, err = self.call(["systemctl", "--user", "kill", "--kill-whom=main",
+                                  "--signal=SIGTERM", unit])
+        if code != 0 and self.active(unit):
+            raise Failed("stop", f"{unit}: systemctl kill exited {code}: {err.strip()[:200]}")
+        if not self._wait_exit(unit, self.opts.stop_timeout_s):
+            self.step("stop_escalated", unit=unit, after_s=self.opts.stop_timeout_s)
+            self.call(["systemctl", "--user", "stop", unit], timeout=ESCALATE_TIMEOUT_S)
+            if not self._wait_exit(unit, AFTER_ESCALATE_S):
+                raise Failed("stop", f"{unit} still runs after SIGTERM and `systemctl --user"
+                             " stop`")
+        self.step("stopped", unit=unit)
+
+    def start(self, unit: str, verb: str = "start") -> None:
+        code, _, err = self.call(["systemctl", "--user", verb, unit])
+        if code != 0 or not self.active(unit):
+            raise Failed("start", f"{unit}: systemctl {verb} exited {code}:"
+                         f" {err.strip()[:200]}")
+        if unit in self.owed:
+            self.owed.remove(unit)
+        self.step("started" if verb == "start" else "restarted", unit=unit)
+
+    def bring_back(self) -> list[dict[str, str]]:
+        """Start every unit the upgrade stopped, in start order, waiting (and escalating) for
+        an old process still exiting first. Never raises: the units it could not start, each
+        with why and the command to start it"""
+        down = []
+        for u in [u for u in self.starting if u in self.owed]:
+            try:
+                if self.active(u):
+                    if not self._wait_exit(u, self.opts.stop_timeout_s):
+                        self.call(["systemctl", "--user", "stop", u],
+                                  timeout=ESCALATE_TIMEOUT_S)
+                        if not self._wait_exit(u, AFTER_ESCALATE_S):
+                            raise Failed("start", f"{u}: its old process will not exit")
+                self.start(u)
+            except Failed as exc:
+                down.append({"unit": u, "why": exc.detail,
+                             "command": f"systemctl --user start {u}"})
+        return down
+
+    def install_commit(self, url: str, sha: str) -> None:
+        spec = f"git+{url}@{sha}"
+        self.install = "in_flight"
+        code, _, err = self.call(["uv", "tool", "install", "--force", spec],
+                                 timeout=INSTALL_TIMEOUT_S)
+        if code != 0:
+            raise Failed("install", f"uv tool install exited {code}: {err.strip()[-300:]}")
+        self.install = "done"
+        self.step("installed", spec=spec)
+
+    def check_commit(self, sha: str) -> dict[str, Any]:
+        found = self.doctor()
+        have = found.get("commit") or ""
+        if not (have and have.startswith(sha)):
+            raise Failed("version", f"installed commit is {have or 'unknown'}, not {sha}")
+        self.step("version", commit=have, version=found.get("version"))
+        return found
+
+    # -- the flow
+
+    def wait_quiet(self, deadline: float) -> None:
+        while True:
+            busy = busy_sessions(self.root, self.runner.now())
+            if not busy:
+                self.step("quiet")
+                return
+            if self.runner.now() >= deadline:
+                raise Failed("quiet", f"{len(busy)} session(s) still acting after"
+                             f" {self.opts.wait_quiet_min:g} min: "
+                             + ", ".join(f"{b['role']} {b['session_id']}" for b in busy[:5]))
+            self.runner.sleep(self.opts.poll_s)
+
+    def run(self) -> dict[str, Any]:
+        report: dict[str, Any] = {"ok": False, "contract": CONTRACT,
+                                  "dry_run": self.opts.dry_run, "from": self.commit,
+                                  "to": None, "steps": self.steps, "notes": self.notes,
+                                  "rolled_back": False, "down": []}
+        before = self.doctor()
+        orders = order_states(self.root)
+        report["before"] = {"problems": before.get("problems", []), "orders": orders}
+        self.step("recorded", orders=len(orders))
+        url = self.opts.repo or self.url
+        if url is None:
+            raise Failed("source", "the installed package records no repository: pass --repo")
+        sha = self.resolve(url)
+        report["to"] = sha
+        if self.commit is None:
+            raise Failed("source", "the installed package records no commit (not a `uv tool"
+                         " install git+...`): there would be nothing to roll back to")
+        client, sup, ui = (self.opts.client_unit, self.opts.supervisor_unit,
+                           self.opts.ui_unit)
+        was = {u: self.active(u) for u in (client, sup, ui)}
+        report["units"] = was
+        stopping = [u for u in (client, sup) if was[u]]
+        self.restart_ui = was[ui]
+        restart_only = self.commit.startswith(sha)
+        if restart_only:
+            stale = {p.get("kind") for p in before.get("processes") or [] if p.get("stale")}
+            units_of = {getattr(self.opts, _KIND_UNIT[k]) for k in stale if k in _KIND_UNIT}
+            stopping = [u for u in stopping if u in units_of]
+            self.restart_ui = was[ui] and ui in units_of
+            for p in before.get("processes") or []:
+                if p.get("stale") and p.get("kind") == "ui" and not was[ui]:
+                    self.notes.append(f"a `cluster ui` run by hand (pid {p.get('pid')}) runs"
+                                      " an older commit: restart it")
+            if not stopping and not self.restart_ui:
+                self.notes.append(f"{sha} is installed already: nothing to do")
+                report["ok"] = True
+                return report
+            again = [*stopping, *([ui] if self.restart_ui else [])]
+            self.notes.append(f"{sha} is installed already; restarting what runs an older"
+                              f" commit: {', '.join(again)}")
+        if not was[sup]:
+            self.notes.append(f"{sup} is not active: not stopped or started")
+        self.starting = list(reversed(stopping))
+        if self.opts.dry_run:
+            report["busy"] = busy_sessions(self.root, self.runner.now())
+            plan = [f"systemctl --user kill --kill-whom=main --signal=SIGTERM {u}"
+                    for u in stopping]
+            if not restart_only:
+                plan.append(f"uv tool install --force git+{url}@{sha}")
+            plan += [f"systemctl --user start {u}" for u in self.starting]
+            if self.restart_ui:
+                plan.append(f"systemctl --user restart {ui}")
+            report["plan"] = plan
+            report["ok"] = True
+            return report
+        with _signals_raise():
+            try:
+                after = self._window(url, sha, orders, stopping, restart_only)
+            except Interrupted as exc:
+                report["interrupted"] = str(exc)
+                report["failed"] = {"step": "interrupted", "detail": f"{exc} received"}
+                self._recover(report, url, rollback=self.install in ("in_flight", "done"))
+                return report
+            except Failed as exc:
+                report["failed"] = {"step": exc.step, "detail": exc.detail}
+                rollback = self.install in ("in_flight", "done") or (
+                    self.install == "verified" and exc.step in ("start", "verify"))
+                self._recover(report, url, rollback=rollback)
+                return report
+            except Exception as exc:  # noqa: BLE001 - whatever it is, the units come back
+                traceback.print_exc()
+                report["failed"] = {"step": "internal",
+                                    "detail": f"{type(exc).__name__}: {str(exc)[:300]}"}
+                self._recover(report, url, rollback=self.install in ("in_flight", "done"))
+                return report
+        changed, _ = compare(orders, after)
+        report["after"] = {"orders": after, "changed": changed}
+        report["ok"] = True
+        return report
+
+    def _window(self, url: str, sha: str, orders: dict[str, dict[str, Any]],
+                stopping: list[str], restart_only: bool) -> dict[str, dict[str, Any]]:
+        """From the first stop to the verified start; raises on any failure (the caller
+        recovers)"""
+        deadline = self.runner.now() + self.opts.wait_quiet_min * 60.0
+        while True:
+            self.wait_quiet(deadline)
+            for u in stopping:
+                self.stop(u)
+            busy = busy_sessions(self.root, self.runner.now())
+            if not busy:
+                break
+            self.step("busy_after_stop", sessions=[b["session_id"] for b in busy])
+            down = self.bring_back()
+            if down:
+                raise Failed("start", "; ".join(f"{d['unit']}: {d['why']}" for d in down))
+            if self.runner.now() >= deadline:
+                raise Failed("quiet", "sessions became active while the loops were stopped,"
+                             " and the wait ran out")
+            self.runner.sleep(self.opts.poll_s)
+        if not restart_only:
+            self.install_commit(url, sha)
+            self.check_commit(sha)
+            self.install = "verified"
+        started_at = self.runner.now()
+        for u in self.starting:
+            self.start(u)
+            self.started.append(u)
+        if self.restart_ui:
+            self.start(self.opts.ui_unit, "restart")
+            self.started.append(self.opts.ui_unit)
+        return self.verify(started_at, orders)
+
+    def verify(self, started_at: float, before: dict[str, dict[str, Any]]
+               ) -> dict[str, dict[str, Any]]:
+        deadline = self.runner.now() + self.opts.settle_s
+        while True:
+            found = self.doctor()
+            tick = (found.get("supervisor") or {}).get("last_tick")
+            if (self.opts.supervisor_unit not in self.started
+                    or (tick is not None and float(tick) >= started_at)):
+                break
+            if self.runner.now() >= deadline:
+                raise Failed("verify", f"the supervisor did not tick within"
+                             f" {int(self.opts.settle_s)} s of its start")
+            self.runner.sleep(self.opts.poll_s)
+        if found.get("schema_version") != found.get("schema_expected"):
+            raise Failed("verify", f"store schema {found.get('schema_version')}, the new code"
+                         f" runs {found.get('schema_expected')}")
+        missing = (found.get("indexes") or {}).get("missing")
+        if missing:
+            raise Failed("verify", f"missing indexes: {', '.join(missing)}")
+        mine: dict[int, str] = {}
+        for u in self.started:
+            if not self.active(u):
+                raise Failed("verify", f"{u} is not active after its start")
+            pid = self.main_pid(u)
+            if pid is not None:
+                mine[pid] = u
+        for p in found.get("processes") or []:
+            if not p.get("stale"):
+                continue
+            if p.get("pid") in mine:
+                raise Failed("verify", f"{mine[p['pid']]} (pid {p['pid']}) still runs"
+                             f" {p.get('commit') or p.get('version')}")
+            self.notes.append(f"a `cluster {p.get('kind')}` (pid {p.get('pid')}), not"
+                              " started by this upgrade, runs an older commit: restart it")
+        after = order_states(self.root)
+        _, worse = compare(before, after)
+        if worse:
+            raise Failed("verify", "orders newly failed or paused since the upgrade began: "
+                         + ", ".join(f"{w['order_id']} ({w['after']['state']},"
+                                     f" {w['after']['paused']})" for w in worse))
+        self.step("verified", supervisor_tick=(found.get("supervisor") or {}).get("last_tick"))
+        return after
+
+    def _recover(self, report: dict[str, Any], url: str, *, rollback: bool) -> None:
+        """Every way out of the stopped window: a working commit installed (the previous one
+        when the new one is not known good), then every unit the upgrade stopped started
+        again. Signals are ignored meanwhile; never raises"""
+        with _signals_ignored():
+            out: dict[str, Any] = {"ok": True, "to": self.commit} if rollback else {}
+            broken = False
+            if rollback:
+                try:
+                    for u in [u for u in reversed(self.starting) if u in self.started]:
+                        if self.active(u):
+                            try:  # the new code stopped gracefully, then owed a start
+                                self.stop(u)
+                            except Failed as exc:  # still exiting: `bring_back` waits
+                                self.notes.append(f"rollback: {exc.detail}")
+                    if self.commit is None:
+                        raise Failed("rollback", "no previous commit recorded")
+                    self.install_commit(url, self.commit)
+                    self.check_commit(self.commit)
+                except Failed as exc:
+                    out = {"ok": False, "to": self.commit,
+                           "failed": {"step": exc.step, "detail": exc.detail}}
+                    broken = exc.step in ("install", "version", "rollback")
+                except Exception as exc:  # noqa: BLE001 - recovery never raises
+                    out = {"ok": False, "to": self.commit,
+                           "failed": {"step": "internal", "detail": str(exc)[:300]}}
+                    broken = True
+                report["rolled_back"] = True
+                report["rollback"] = out
+            if broken:
+                spec = f"git+{url}@{self.commit}"
+                down = [{"unit": u, "why": "no working install: not started on it",
+                         "command": f"uv tool install --force {spec} && systemctl --user"
+                                    f" start {u}"}
+                        for u in self.starting if u in self.owed]
+            else:
+                down = self.bring_back()
+                if self.restart_ui and self.opts.ui_unit in self.started and rollback:
+                    try:
+                        self.start(self.opts.ui_unit, "restart")
+                    except Failed as exc:
+                        self.notes.append(str(exc))
+            report["down"] = down
+            for d in down:
+                self.notes.append(f"UNIT DOWN: {d['unit']} ({d['why']}); start it with:"
+                                  f" {d['command']}")
+
+
+@contextmanager
+def _signals_raise() -> Iterator[None]:
+    """SIGINT, SIGTERM, SIGHUP raise `Interrupted` in the main thread while the body runs"""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def raise_(signum: int, _frame: object) -> None:
+        raise Interrupted(signum)
+
+    previous = {s: signal.signal(s, raise_) for s in SIGNALS}
+    try:
+        yield
+    finally:
+        for s, h in previous.items():
+            signal.signal(s, h)
+
+
+@contextmanager
+def _signals_ignored() -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {s: signal.signal(s, signal.SIG_IGN) for s in SIGNALS}
+    try:
+        yield
+    finally:
+        for s, h in previous.items():
+            signal.signal(s, h)
+
+
+# -- the verb
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise VerbError("bad_args", detail=message)
+
+
+def parser() -> argparse.ArgumentParser:
+    p = _Parser(prog="cluster upgrade", description="install another commit of the cluster"
+                " at a quiet moment, restarting its services; rolled back on a failure")
+    p.add_argument("--to", default="main", help="a commit SHA, a branch or a tag (main)")
+    p.add_argument("--wait-quiet", type=float, default=DEFAULT_WAIT_QUIET_MIN,
+                   metavar="MINUTES", help="how long to wait for no session acting (25)")
+    p.add_argument("--dry-run", action="store_true", help="read-only: what it would do")
+    p.add_argument("--repo", help="the repository URL (default: where it was installed from)")
+    p.add_argument("--json", action="store_true", help="one JSON object on one line")
+    return p
+
+
+def upgrade(opts: Options, runner: Runner | None = None, *, cluster_bin: str | None = None,
+            root: Path | None = None, version: tuple[str, str | None] | None = None,
+            url: str | None = None) -> dict[str, Any]:
+    ver, commit = installed() if version is None else version
+    base = root or home.cluster_home()
+    lock = None if opts.dry_run else acquire_lock(base)  # Locked: `upgrade_running`
+    try:
+        u = Upgrade(opts=opts, runner=runner or SystemRunner(),
+                    cluster_bin=cluster_bin or resolve_cluster_bin(None),
+                    root=base, version=ver, commit=commit,
+                    url=source_url() if url is None else url)
+        try:
+            report = u.run()
+        except Failed as exc:  # before anything was stopped
+            return {"ok": False, "error": "upgrade_failed", "contract": CONTRACT,
+                    "failed": {"step": exc.step, "detail": exc.detail}, "steps": u.steps,
+                    "notes": u.notes, "rolled_back": False, "down": []}
+        if not report["ok"]:
+            report["error"] = "upgrade_failed"
+        return report
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def render(r: dict[str, Any]) -> str:
+    lines = [f"upgrade {'(dry run) ' if r.get('dry_run') else ''}"
+             f"{(r.get('from') or '?')[:12]} -> {(r.get('to') or '?')[:12]}"]
+    for s in r.get("steps", []):
+        extra = ", ".join(f"{k}={v}" for k, v in s.items() if k != "step")
+        lines.append(f"  {s['step']}" + (f" ({extra})" if extra else ""))
+    lines += [f"  would run: {c}" for c in r.get("plan", [])]
+    lines += [f"  busy: {b['role']} {b['session_id']}" for b in r.get("busy", [])]
+    for c in (r.get("after") or {}).get("changed", []):
+        lines.append(f"  order {c['order_id']}: {c['before']['state']} ->"
+                     f" {c['after']['state']}")
+    lines += [f"  note: {n}" for n in r.get("notes", [])]
+    return "\n".join(lines)
+
+
+def main(verb: str, argv: list[str]) -> int:
+    as_json = "--json" in argv
+
+    def body() -> dict[str, Any]:
+        ns = parser().parse_args(argv)
+        if ns.wait_quiet < 0:
+            raise VerbError("bad_args", detail="--wait-quiet must be 0 or more")
+        return upgrade(Options(to=ns.to, wait_quiet_min=ns.wait_quiet, dry_run=ns.dry_run,
+                               repo=ns.repo))
+
+    return boundary.guarded(body, as_json, render)

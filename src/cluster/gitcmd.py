@@ -1,11 +1,16 @@
-"""Running `git` for the supervisor: a clean environment, errors as `GitError`"""
+"""Running `git` for the supervisor: a clean environment, errors as `GitError`
+
+A git killed by a signal (or, with a `timeout`, after it) raises `GitError` even with
+`check=False`: its exit code is not git's answer, so no caller may read it as one
+(`interrupt.unknown`); the step fails and is retried on the next tick.
+"""
 
 import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import harness
+from . import harness, interrupt
 
 #: Variables that would point git at another repository or inject config
 _SCRUB = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
@@ -19,6 +24,11 @@ class GitError(RuntimeError):
         super().__init__(f"git {' '.join(args)} exited {code}: {stderr.strip()[:500]}")
         self.git_args, self.code, self.stderr = list(args), code, stderr
 
+    @property
+    def interrupted(self) -> bool:
+        """git did not finish (a signal, a time limit): nothing is known, retry"""
+        return interrupt.unknown(self.code)
+
 
 def env() -> dict[str, str]:
     """The supervisor's environment less `harness.SCRUB_ENV` and git's repository pointers"""
@@ -28,14 +38,21 @@ def env() -> dict[str, str]:
 
 
 def run(*args: str, cwd: Path | str | None = None, check: bool = True,
-        config: Sequence[str] = ()) -> subprocess.CompletedProcess[str]:
-    """`git [-c k=v]... <args>` in `cwd`; raises `GitError` on a non-zero exit when `check`"""
+        config: Sequence[str] = (), timeout: float | None = None
+        ) -> subprocess.CompletedProcess[str]:
+    """`git [-c k=v]... <args>` in `cwd`; raises `GitError` on a non-zero exit when `check`,
+    and always when git was killed by a signal or after `timeout` (code 124)"""
     argv = ["git"]
     for item in config:
         argv += ["-c", item]
     argv += list(args)
-    p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=env())
-    if check and p.returncode != 0:
+    try:
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, env=env(),
+                           timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise GitError(argv[1:], interrupt.TIMED_OUT,
+                       f"timed out after {int(timeout or 0)} s") from exc
+    if p.returncode != 0 and (check or interrupt.signalled(p.returncode)):
         raise GitError(argv[1:], p.returncode, p.stderr)
     return p
 

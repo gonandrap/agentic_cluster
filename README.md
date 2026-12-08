@@ -17,7 +17,9 @@ A first real run of the cluster has been made on its own repository (agentic_clu
 uv tool install --force git+https://github.com/gonandrap/agentic_cluster@main
 ```
 
-`--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`.
+`--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`. Over a
+running cluster, use `cluster upgrade` ("Upgrading" below): the services keep the old code until
+they restart.
 
 ## Running an order
 
@@ -68,9 +70,21 @@ reported (`ci_not_reported`, after 5 minutes) and asked about, not merged past.
 ```
 cluster supervisor run                 # the loop, in the foreground (one per CLUSTER_HOME)
 cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
-systemctl --user enable --now cluster-supervisor   # your own step: the cluster never runs it
+cluster client unit > ~/.config/systemd/user/cluster-client.service
+cluster ui unit > ~/.config/systemd/user/cluster-ui.service          # optional
+systemctl --user daemon-reload
+systemctl --user enable --now cluster-supervisor cluster-client   # your own step
 cluster supervisor stop-all [--order <id>]
 ```
+
+**A stop is graceful.** The units set `KillMode=mixed`: `systemctl --user stop` sends SIGTERM
+to the main process only. The supervisor finishes the stage in flight (its `git`, `gh` and
+`claude` children run to their end), starts nothing new, gives the merge-queue threads in flight
+20 s and exits 0; the client loop finishes its step in flight and exits 0. A `git` or `gh`
+killed anyway (an old unit file, an OOM kill) is "unknown, retry next tick": never
+`guard_unsafe`, never a hold, and no `queue_error` while stopping. A client loop started with
+`systemd-run --user --unit=cluster-client ...` is a transient unit: move it to the unit file once
+(docs/client.md "Moving off the transient unit").
 
 **Stopping the supervisor does not stop the sessions.** They run under the Claude daemon and
 keep working with the loop down. `cluster pause` and `cluster cancel` are applied by the loop,
@@ -78,6 +92,47 @@ so with the loop down they only wait: use `cluster supervisor stop-all` to stop 
 session now (it exits non-zero if any could not be stopped). When the loop starts again it
 resumes the stopped sessions of orders still running, so record a `cluster pause` first to keep
 them stopped.
+
+## Upgrading
+
+```bash
+cluster upgrade --dry-run                  # read-only: the target commit, active units, who is busy
+cluster upgrade                            # to the head of main
+cluster upgrade --to <sha|branch|tag> --wait-quiet 25
+cluster doctor                             # `process ... STALE`: a process still on the old code
+```
+
+`cluster upgrade` does the hand procedure, run from a shell (never from a session): it records
+`cluster doctor` and every order's state; waits up to `--wait-quiet` minutes (default 25) for no
+session `working` or `spawning` (a lead inside `cluster wait` is quiet); stops `cluster-client`
+then `cluster-supervisor` by SIGTERM to each main process (`systemctl --user kill
+--kill-whom=main`, systemd 252 or later) and waits for each to exit; re-checks quiet (else starts
+both again and keeps waiting); runs `uv tool install --force git+<repo>@<commit>` (the repository
+the installed copy came from, or `--repo`); checks `cluster doctor` reports that commit; starts
+the supervisor then the client loop, restarts `cluster-ui` when it runs as a unit; then checks
+the supervisor ticked, the units are active, doctor's schema and indexes, no service on the old
+commit, and that no order became `failed`, paused or held. A failure from the install on
+reinstalls the previous commit and starts the units again; the report says both. Only units
+active before are stopped and started. A `cluster ui` run by hand is not restarted: the report and
+`cluster doctor` name it while it runs the old code. Exit 0 when done (or nothing to do), 1 with
+`upgrade_failed` and the failed step.
+
+Safe to interrupt. Once it has sent a unit SIGTERM it owns bringing it back: a unit slower than
+the stop timeout is stopped with `systemctl --user stop` and waited for, and its start waits for
+the old process to exit (`systemctl start` on a unit still stopping does nothing, and an exit 0
+is not restarted by `Restart=on-failure`). Ctrl-C, SIGTERM, a closed terminal or an unexpected
+error while the units are down runs the same recovery: the previous commit reinstalled when the
+new install was cut short or not yet verified, then both units started. A unit it could not
+bring back is listed under `down` and printed as `UNIT DOWN: <unit>` with the command to start it.
+One upgrade runs per cluster home: a second one exits with `upgrade_running` and the first one's
+pid (`$CLUSTER_HOME/upgrade.lock`; a lock left by a dead upgrade is taken over). With the target
+installed already, it restarts only the services `cluster doctor` reports on an older commit.
+
+By hand, the same: wait for a quiet moment, `systemctl --user kill --kill-whom=main
+--signal=SIGTERM cluster-client cluster-supervisor`, wait until neither `is-active`, `uv tool
+install --force git+https://github.com/gonandrap/agentic_cluster@<sha>`, `systemctl --user start
+cluster-supervisor cluster-client`, `systemctl --user restart cluster-ui` (or restart a hand-run
+`cluster ui`), `cluster doctor`.
 
 ## Running tests
 
