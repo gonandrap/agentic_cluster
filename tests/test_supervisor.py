@@ -540,6 +540,34 @@ def test_a_question_escalates_to_the_client_and_the_answer_reaches_the_parked_wo
     assert w.conn.execute("SELECT answer_delivered_at FROM questions").fetchone()[0]
 
 
+def test_a_client_answer_to_a_question_the_lead_escalated_reaches_both(w):
+    """Live report: the lead escalated a worker's question, the client answered, the worker
+    acted, but the lead never heard and the worker's PR claimed the lead's approval. Now the
+    worker is told the client decided it, and the lead is woken with the same answer"""
+    lead, tid = with_task(w)
+    worker = w.worker(tid)["session_id"]
+    code, q = w.as_(worker, "ask", "Which colour?")
+    assert code == 0, q
+    w.end_turn(worker)
+    code, out = w.as_(lead, "escalate", q["question_id"])
+    assert code == 0 and out["owner"] == "client", out
+    w.end_turn(lead)
+    w.client("answer", q["question_id"], "Blue.")
+    w.tick()
+    assert w.task(tid)["state"] == "running"  # the worker did not wait on the lead
+    last = w.claude.transcript(w.session(worker)["short_id"])[-1]["message"]["content"]
+    assert f"Answer to your question {q['question_id']} from the client (not your lead)" in (
+        json.dumps(last))
+    w.tick()
+    lead_seen = json.dumps(w.claude.transcript(w.session(lead)["short_id"]))
+    assert f"The client answered question {q['question_id']}" in lead_seen
+    assert "Blue." in lead_seen
+    [a] = w.cli("status", "--order", ORDER)[1]["projects"]["p"]["clusters"][0]["answers"]
+    assert (a["asker_session_id"], a["escalated_by"], a["answered_by"]) == (
+        worker, [lead], "client")
+    assert a["asker_delivered_at"] and a["lead_notice"]["delivered_at"]
+
+
 # -- stalls, heartbeat, agents
 
 

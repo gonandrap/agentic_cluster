@@ -18,7 +18,8 @@ GOLDEN = Path(__file__).parent / "golden"
 UPDATE = os.environ.get("UPDATE_GOLDEN") == "1"
 #: "A few hundred words" each: the start-context targets are 18K (lead) and 20K (worker)
 # lead and worker carry the reopen rules (design 3.11) on top of their first budget
-WORD_LIMITS = {"lead": 520, "worker": 435, "reviewer": 400, "integrator": 400}
+#: raised by 15 (lead, worker) and 5 (integrator) for naming who decided a question
+WORD_LIMITS = {"lead": 535, "worker": 450, "reviewer": 400, "integrator": 405}
 
 HOME = "/home/u"
 CLUSTER_HOME = "/home/u/.cluster"

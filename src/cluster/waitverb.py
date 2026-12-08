@@ -210,12 +210,12 @@ def collect(conn: sqlite3.Connection, session_id: str, now: float,
         for q in conn.execute("SELECT * FROM questions WHERE asker_session_id = ? AND"
                               " state = 'answered' AND answer_delivered_at IS NULL"
                               " ORDER BY answered_at", (session_id,)).fetchall():
-            qid, by = q["question_id"], q["answered_by"]
+            qid, by = q["question_id"], questions.answered_by_phrase(conn, q)
             line = f"answer to {qid} from {by}: {q['answer']}"
             if _whole(line):
                 if not d.add("answer", qid, line):
                     break
-                questions.deliver_answer(conn, qid, now)
+                questions.deliver_answer(conn, qid, now, via="wait")
             elif not d.add("answer", qid, f"answer to {qid} from {by} ({len(q['answer'])} chars;"
                            f" read it whole: cluster question show {qid}):"
                            f" {_preview(q['answer'])}", whole=False):

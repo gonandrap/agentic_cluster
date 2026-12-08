@@ -209,7 +209,7 @@ def test_a_short_answer_is_printed_whole_and_delivered(ready):
     qid = ask(ready)
     answer(ready, qid, "orders")
     out = run_wait(w.WORKER)
-    assert out["digest"] == f"answer to {qid} from {w.LEAD}: orders"
+    assert out["digest"] == f"answer to {qid} from your lead: orders"
     assert qrow(ready, qid)["answer_delivered_at"] is not None
 
 
