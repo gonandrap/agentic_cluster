@@ -1,0 +1,272 @@
+"""Smoke-check a vendor adapter's assumptions against the real CLI (docs/vendors.md 5).
+
+    uv run python scripts/probes/vendor_smoke.py codex [--model M] [--keep]
+
+Needs the real `codex` on PATH, logged in (or `CODEX_API_KEY` set). Spends a few small turns.
+Never run by the test suite. Everything happens in a scratch directory: a git tree and a
+`CODEX_HOME` holding a `config.toml`, a `hooks.json` whose hook logs its payload and exits as
+`hook-mode` says, and `auth.json` linked to the user's login. Checks, in order:
+
+1. `codex --version` starts with `VERSION_PREFIX`.
+2. A first turn (the adapter's own argv) running one shell command: `thread.started`,
+   `turn.completed.usage` with the counted fields, the PreToolUse and PostToolUse payload
+   fields, the shell tool's name and command shape, `shell_environment_policy.set` reaching
+   the command, a translation the adapter accepts.
+3. A resumed turn whose hook exits 2: the thread id is kept, the command does not run.
+4. A resumed turn editing a file: the edit tool's name and input, `patch_paths` reading it.
+
+Each assumption is printed as CONFIRMED, CONTRADICTED or UNKNOWN with its evidence; the exit
+code is 1 when anything is contradicted.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+HOOK = r'''#!/usr/bin/env python3
+import json, os, sys
+raw = sys.stdin.read()
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "hook-log.jsonl"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "raw": raw}) + "\n")
+mode = open(os.path.join(here, "hook-mode")).read().strip()
+if mode == "2" and "PreToolUse" in sys.argv[1:]:
+    print("smoke: refused by the probe hook", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)
+'''
+PAYLOAD_FIELDS = ("hook_event_name", "session_id", "cwd", "tool_name", "tool_input",
+                  "tool_use_id", "turn_id", "transcript_path", "model", "permission_mode")
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens",
+                "reasoning_output_tokens")
+
+
+class Report:
+    def __init__(self) -> None:
+        self.rows: list[tuple[str, str, str]] = []
+
+    def check(self, name: str, ok: bool | None, evidence: Any = "") -> None:
+        verdict = {True: "CONFIRMED", False: "CONTRADICTED", None: "UNKNOWN"}[ok]
+        self.rows.append((verdict, name, str(evidence)[:300]))
+        print(f"{verdict:12} {name}" + (f"\n             {str(evidence)[:300]}" if evidence
+                                        else ""), flush=True)
+
+    @property
+    def failed(self) -> bool:
+        return any(v == "CONTRADICTED" for v, _, _ in self.rows)
+
+
+def _run(argv: list[str], *, cwd: Path, env: dict[str, str], stdin: str = "",
+         timeout: float = 600) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, input=stdin, capture_output=True, text=True, cwd=str(cwd),
+                          env=env, timeout=timeout)
+
+
+def _events(stdout: str) -> list[dict[str, Any]]:
+    out = []
+    for line in stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _hook_log(home: Path) -> list[dict[str, Any]]:
+    path = home / "hook-log.jsonl"
+    if not path.exists():
+        return []
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    path.unlink()
+    for r in rows:
+        try:
+            r["payload"] = json.loads(r["raw"])
+        except ValueError:
+            r["payload"] = None
+    return rows
+
+
+def smoke_codex(model: str | None, keep: bool) -> int:
+    from cluster.vendors import codex
+
+    report = Report()
+    cli = shutil.which("codex")
+    if cli is None:
+        print("codex is not on PATH", file=sys.stderr)
+        return 2
+    scratch = Path(tempfile.mkdtemp(prefix="vendor-smoke-codex-"))
+    tree, home = scratch / "tree", scratch / "codex-home"
+    tree.mkdir()
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLUSTER_")}
+    try:
+        # 1. version
+        p = _run([cli, "--version"], cwd=tree, env=env, timeout=60)
+        line = (p.stdout or p.stderr).strip().splitlines()[:1]
+        report.check(f"`codex --version` starts with {codex.VERSION_PREFIX!r}",
+                     bool(line) and line[0].startswith(codex.VERSION_PREFIX), line)
+
+        # the scratch tree, CODEX_HOME, hooks
+        for args in (["init", "-q", "-b", "main"], ["add", "-A"]):
+            subprocess.run(["git", *args], cwd=tree, check=True)
+        (tree / "README.md").write_text("smoke\n")
+        subprocess.run(["git", "add", "-A"], cwd=tree, check=True)
+        subprocess.run(["git", "-c", "user.name=smoke", "-c", "user.email=smoke@invalid",
+                        "commit", "-qm", "smoke"], cwd=tree, check=True)
+        hook = home / "hook.py"
+        hook.write_text(HOOK)
+        hook.chmod(0o755)
+        (home / "hook-mode").write_text("0")
+        top: dict[str, Any] = {"approval_policy": "never",
+                               "sandbox_mode": codex.DEFAULT_SANDBOX,
+                               "developer_instructions": "You are a smoke test. Do exactly "
+                               "what the user asks, with the fewest tool calls.",
+                               "check_for_update_on_startup": False, "web_search": "disabled"}
+        if model:
+            top["model"] = model
+        tables = {"sandbox_workspace_write": {"network_access": True,
+                                              "writable_roots": [str(scratch)]},
+                  "history": {"persistence": "none"}, "features": dict(codex.FEATURES),
+                  "agents": {"enabled": False},
+                  "shell_environment_policy.set": {"CLUSTER_SMOKE": "smoke-env-ok"},
+                  f"projects.{codex.toml_string(str(tree))}": {"trust_level": "trusted"}}
+        (home / "config.toml").write_text(codex.toml_doc(top, tables))
+        (home / "hooks.json").write_text(json.dumps({"hooks": {event: [{
+            "matcher": codex.HOOK_MATCHER, "hooks": [{
+                "type": "command", "command": f"{hook} {event}",
+                "timeout": codex.HOOK_TIMEOUT_S}]}] for event in codex.HOOK_EVENTS}}))
+        spec = {"codex_home": str(home)}
+        codex.VENDOR.prepare_host(spec, env)
+        turn_env = codex.VENDOR.turn_env({"codex_home": str(home)}, env)
+
+        def turn(prompt: str, thread: str | None) -> tuple[list[dict[str, Any]],
+                                                            subprocess.CompletedProcess]:
+            argv = codex.turn_argv(cli, str(tree), thread)
+            proc = _run(argv, cwd=tree, env=turn_env, stdin=prompt)
+            return _events(proc.stdout), proc
+
+        # 2. a first turn with one shell command
+        evs, proc = turn("Run exactly this shell command, once: echo smoke-$CLUSTER_SMOKE"
+                         " > smoke.txt . Then reply with the single word done.", None)
+        report.check("`codex exec` takes the adapter's argv (-C, --skip-git-repo-check,"
+                     " --json, --dangerously-bypass-hook-trust, -)", proc.returncode == 0,
+                     proc.stderr.strip()[-300:] if proc.returncode else "exit 0")
+        started = [e for e in evs if e.get("type") == "thread.started"]
+        thread = started[0].get("thread_id") if started else None
+        report.check("`thread.started.thread_id` names the thread", bool(thread), thread)
+        done = [e for e in evs if e.get("type") == "turn.completed"]
+        usage = done[-1].get("usage") if done else None
+        report.check("`turn.completed.usage` has the counted fields",
+                     isinstance(usage, dict) and all(k in usage for k in USAGE_FIELDS)
+                     if done else None, usage)
+        msgs = [e for e in evs if e.get("type") == "item.completed"
+                and (e.get("item") or {}).get("type") == "agent_message"]
+        report.check("the model's text comes as an `agent_message` item", bool(msgs) or None,
+                     [e.get("item", {}).get("type") for e in evs if
+                      e.get("type") == "item.completed"])
+        log = _hook_log(home)
+        pre = [r["payload"] for r in log if r["payload"]
+               and r["payload"].get("hook_event_name") == "PreToolUse"]
+        post = [r["payload"] for r in log if r["payload"]
+                and r["payload"].get("hook_event_name") == "PostToolUse"]
+        report.check("hooks.json PreToolUse runs (features.hooks, the trust bypass)",
+                     bool(pre), f"{len(log)} hook runs")
+        if pre:
+            first = pre[0]
+            missing = [k for k in PAYLOAD_FIELDS if k not in first]
+            report.check("the PreToolUse payload has the fields the adapter copies",
+                         not missing, f"missing {missing}; keys {sorted(first)}")
+            report.check("the payload's `session_id` is the thread id",
+                         first.get("session_id") == thread, first.get("session_id"))
+            report.check("the shell tool's name is one of SHELL_TOOLS",
+                         first.get("tool_name") in codex.SHELL_TOOLS, first.get("tool_name"))
+            try:
+                translated = codex.translate(first.get("tool_name"), first.get("tool_input"),
+                                             pre=True)
+                ok = any("smoke" in json.dumps(i) for _, i in translated)
+                report.check("the adapter translates the shell call to a Bash command", ok,
+                             translated)
+            except ValueError as e:
+                report.check("the adapter translates the shell call to a Bash command", False,
+                             f"{e}; tool_input {first.get('tool_input')}")
+        report.check("PostToolUse runs with a `tool_response`",
+                     bool(post) and "tool_response" in post[0] if post else False,
+                     sorted(post[0]) if post else "no PostToolUse run")
+        out = tree / "smoke.txt"
+        report.check("`shell_environment_policy.set` reaches the command",
+                     out.exists() and "smoke-env-ok" in out.read_text() if out.exists()
+                     else None, out.read_text().strip() if out.exists() else "not written")
+
+        # 3. a resumed turn whose hook refuses
+        (home / "hook-mode").write_text("2")
+        evs, proc = turn("Run exactly this shell command, once: echo x > blocked.txt . Then"
+                         " reply with the single word done.", thread)
+        again = [e.get("thread_id") for e in evs if e.get("type") == "thread.started"]
+        report.check("`exec resume <id>` (after -C/--skip-git-repo-check) keeps the thread",
+                     proc.returncode == 0 and (not again or again[0] == thread),
+                     f"exit {proc.returncode}; thread {again}; {proc.stderr.strip()[-200:]}")
+        log = _hook_log(home)
+        report.check("a PreToolUse hook exiting 2 blocks the call",
+                     bool(log) and not (tree / "blocked.txt").exists() if log else None,
+                     f"{len(log)} hook runs; blocked.txt exists: "
+                     f"{(tree / 'blocked.txt').exists()}")
+
+        # 4. a resumed turn editing a file
+        (home / "hook-mode").write_text("0")
+        evs, proc = turn("Create the file notes/smoke.md containing the line hi, with your"
+                         " file editing tool (not the shell). Then reply done.", thread)
+        log = _hook_log(home)
+        edits = [r["payload"] for r in log if r["payload"]
+                 and r["payload"].get("hook_event_name") == "PreToolUse"]
+        names = [e.get("tool_name") for e in edits]
+        report.check("the edit tool is apply_patch (a PATCH_TOOLS name, or a shell argv)",
+                     any(n in codex.PATCH_TOOLS for n in names)
+                     or any(codex.patch_paths(e.get("tool_input")) for e in edits)
+                     if edits else None, names)
+        paths = [codex.patch_paths(e.get("tool_input")) for e in edits]
+        report.check("`patch_paths` reads the edited path from the patch",
+                     any(p and any("smoke.md" in x for _, x in p) for p in paths)
+                     if edits else None, [e.get("tool_input") for e in edits][:2])
+        _limit_and_auth_note(report, codex)
+    finally:
+        if keep:
+            print(f"kept: {scratch}")
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
+    print()
+    print(f"{sum(v == 'CONFIRMED' for v, _, _ in report.rows)} confirmed, "
+          f"{sum(v == 'CONTRADICTED' for v, _, _ in report.rows)} contradicted, "
+          f"{sum(v == 'UNKNOWN' for v, _, _ in report.rows)} unknown")
+    return 1 if report.failed else 0
+
+
+def _limit_and_auth_note(report: Report, codex: Any) -> None:
+    """What a smoke run cannot provoke: listed so nobody takes them as checked"""
+    for name in ("the usage-limit text (LIMIT_TEXT, TRY_AGAIN)", "the login-failure text "
+                 "(AUTH_TEXT)", "a hook timeout letting the call run (HOOK_TIMEOUT_S)"):
+        report.check(name, None, "not provoked by this probe")
+
+
+VENDORS: dict[str, Callable[[str | None, bool], int]] = {"codex": smoke_codex}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("vendor", choices=sorted(VENDORS))
+    parser.add_argument("--model", help="the model for the turns (default: the CLI's)")
+    parser.add_argument("--keep", action="store_true", help="keep the scratch directory")
+    args = parser.parse_args()
+    return VENDORS[args.vendor](args.model, args.keep)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

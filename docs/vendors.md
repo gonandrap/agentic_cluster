@@ -56,14 +56,20 @@ src/cluster/host.py               `cluster host run`: the session host process (
 | `prepare_tree(tree, bundle, roles)` | files the CLI reads from the working tree | `harness.install_agents` |
 | `tree_excludes()` | paths kept out of commits (`.git/info/exclude`) | `.claude/agents/cluster-*` |
 | `trust(dirs)`, `untrust`, `ensure_trusted` | the CLI's trust store | `trust.py` |
-| `start(row, composed, prompt)` | start a session; returns its vendor session id and short id | `claude --bg -n ...` |
-| `resume(row, message, full)` | deliver a message to an idle session, or restart a stopped one | `claude --bg --resume` |
-| `stop(row)`, `remove(row)` | end the process; forget the session | `claude stop`, `claude rm` |
-| `roster(env)` | the live sessions, as `RosterRow`s | `claude agents --json --all` |
+| `self_restarts`, `host_between_turns` | the CLI restarts a dead session itself; a live process between turns is an idle host (D31) | true, false |
+| `start(ref, composed, prompt, cwd, env)` | start a session; returns its vendor session id and short id | `claude --bg -n ...` |
+| `resume(ref, vendor_sid, message, cwd, env, full)` | deliver a message to an idle session, or restart a stopped one (`full`: the composed session) | `claude --bg --resume` |
+| `stop(ref, short, env, wait)`, `remove(ref, short, env)` | end the process; forget the session | `claude stop`, `claude rm` |
+| `roster(home, env)` | the live sessions, as `roster.Row`s (the row contract: `roster.py`, D29) | `claude agents --json --all` |
 | `classify(text, rc)` | start-failure code: `cli_missing`, `auth_failed`, `usage_limit`, ... | `sessions.classify` |
-| `hook_payload(raw)` | vendor hook stdin to the canonical payload; `None` refuses (fail closed) | identity |
+| `hook_payloads(raw)` | vendor hook stdin to canonical payloads (several for a multi-file patch, D38); `None` or `ValueError` refuses | identity |
 | `hook_reply(decision)` | canonical decision to the vendor's stdout and exit code | identity |
-| `guarded_paths(ctx)`, `child_programs` | config and transcript paths sessions may not touch; CLIs they may not run | `~/.claude`, `claude` |
+| `agent_type(given, env)` | the role the role check compares | the payload's `agent_type` |
+| `role_defaults(bundle, role)` | model and effort when the order and task name none | the role's |
+| `selftest(...)` | the composed PreToolUse command and its allow / refuse cases | the settings hook |
+| `guarded_paths(home)`, `child_programs` | config and transcript paths sessions may not touch; CLIs they may not run | `~/.claude`, `claude` |
+
+`Ref` is `(home, session_id, cluster_id, name)`, built by `sessions.ref_of` (D28).
 
 `sessions.py` picks the adapter from `sessions.vendor`. `roster.read` merges the rosters of the
 vendors that have live or recent sessions in the store, so a machine without `claude` runs a
@@ -89,7 +95,11 @@ the supervisor, survives the supervisor like the Claude daemon does).
   after a grace period. `remove`: delete the host directory. `roster`: one `RosterRow` per host
   directory, `pid` present only while the host process lives.
 - A crashed host is not restarted by anything but the supervisor: reconcile's existing path for
-  a session with no pid past the restart window resumes it.
+  a session with no pid resumes it, with no restart window (`self_restarts` false, D31). A
+  resume of an idle host does not stop it first (`host_between_turns`).
+- Liveness: the host leads its own process group, and a pid counts as the host only while
+  `getpgid(pid) == pid` (D30). `remove` keeps `transcript.jsonl` and leaves a `REMOVED` marker
+  (D37).
 - Failure in a turn: the adapter maps the stream's error or the CLI's stderr to `usage_limit`
   (with the reset time when the text has one) or `auth_failed`; the host writes the canonical
   transcript entry that `sessions.turn_usage_limit` reads and reports `StopFailure`, so the order
@@ -107,7 +117,7 @@ the stdin payload to the canonical one, runs today's logic, and translates the r
 | Refusal | exit 2 | exit 2 | exit 0 and `{"decision":"deny","reason":...}` |
 | On hook crash or timeout | wrapper turns it into exit 2 | wrapper turns a crash into exit 2; **a timeout lets the call run** | wrapper prints a deny; **a timeout lets the call run** |
 | Identity | flags in the command | flags in the command | the host's environment (`CLUSTER_SESSION`...), else the conversation id looked up in the store, else refused |
-| Tool names | canonical | `Bash`; `apply_patch` to `Edit` with the paths of its patch headers; `mcp__*` | `run_command` to `Bash`; `view_file` to `Read`; `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `sed_file`, `notebook_edit` to `Write`/`Edit`; `call_mcp_tool` to `mcp__*` |
+| Tool names | canonical | shell tools (`shell`, `exec_command`, ...) to `Bash`; `apply_patch` to one `Write` (`Add File`) or `Edit` per patch header path (D38); `view_image` to `Read`; `mcp__*` | `run_command` to `Bash`; `view_file` to `Read`; `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `sed_file`, `notebook_edit` to `Write`/`Edit`; `call_mcp_tool` to `mcp__*` |
 
 **Unmapped tools are refused** for Codex and `agy`, except a short per-vendor list of tools that
 neither write nor run anything (plan and todo tools, read-only search inside the tree). Sub-agent
@@ -126,10 +136,12 @@ refuses `codex` and `agy` as child programs, as it refuses `claude`.
 `history.persistence = "none"`, memories, sub-agents, apps, plugins, web search and the update
 check off, `shell_environment_policy.set` with the `CLUSTER_*` names), `hooks.json`, and
 `auth.json` as a symlink to the user's (`$CODEX_HOME` or `~/.codex`) unless `CODEX_API_KEY` is set.
-Turns: `codex exec --json --dangerously-bypass-hook-trust -C <cwd> -` (prompt on stdin), then
-`codex exec resume <thread_id> --json ... -`. Session id: `thread.started.thread_id`. Usage:
-`turn.completed.usage`. Default sandbox: `workspace-write` with network on and the cluster
-directory writable (the store and the clone's `.git`); the bundle can set it.
+Turns: `codex exec -C <cwd> --skip-git-repo-check --json --dangerously-bypass-hook-trust -`
+(prompt on stdin), then `codex exec -C <cwd> --skip-git-repo-check resume <thread_id> --json ...
+-`. No `-m`: the model and effort are in `config.toml` (D35). Session id:
+`thread.started.thread_id`. Usage: `turn.completed.usage`. Default sandbox: `workspace-write`
+with network on and the cluster home writable (the store and the clone's `.git`, D36); the
+bundle can set it.
 
 **agy.** No home relocation exists, so it runs on the user's `~/.gemini` login. The tree gets
 `.agents/agents/cluster-<role>.md` (the role prompt) and `.agents/hooks.json`, both excluded from
@@ -151,7 +163,10 @@ named under "Never").
   the supervisor's existing fallback (a lead event unread while the lead is idle goes by guarded
   resume) runs with no delay for such a vendor, at the next tick.
 - `mid_turn_mail` false: mail for a working session waits for its turn end, then goes by resume.
-  Codex is true if its PostToolUse takes `additionalContext` (as documented); `agy` is false.
+  Codex and `agy` are both false until a real-CLI probe shows Codex's PostToolUse
+  `additionalContext` reaching the model (D34).
+- The Codex lead's prompt says to end the turn and, once woken, run `cluster wait --timeout 10`
+  once (D41): the wake message is Claude's `LEAD_ITEMS`.
 
 ## 4. What is weaker on Codex and agy (design 6 addendum)
 
@@ -182,7 +197,8 @@ named under "Never").
    protocol with no behaviour change. Non-Claude names are refused until their adapter lands.
 2. The session host, the hosted base, hook translation, the Codex adapter, a fake `codex`.
 3. The `agy` adapter, a fake `agy`, a smoke run on the real CLI.
-4. Guards for vendor paths, doctor, docs (`design.md`, `client.md`, README), examples.
+4. Doctor, docs (`design.md`, `client.md`, README), examples. (The guards for vendor paths
+   came in phase 2, with Codex enabled: D42.)
 
 Each phase: one subagent implements, a second tests it independently, a third reviews the diff;
 findings are fixed before the next phase starts.

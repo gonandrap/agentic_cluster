@@ -187,3 +187,106 @@ result and the `cleaned` event), `stop_sessions` ends the rows with a `note` on 
 raising before anything was recorded and leaving a claimed row `spawning`. Why lost is safe:
 nothing on this machine could have started a process for it. `unknown_vendor` is not an
 environment failure: it does not pause the order (it is not a reason `resume` could fix).
+
+**D28. Process methods take a `Ref`, not a name or a row** (phase 2). `vendors.Ref(home,
+session_id, cluster_id, name)`: `start(ref, composed, prompt, *, cwd, env)`, `resume(ref,
+vendor_session_id, message, *, cwd, env, full)`, `stop(ref, short_id, env, wait)`, `remove(ref,
+short_id, env)`, `settings_carried(ref, short_id, settings_path, env)`, `roster(home, env)`.
+`sessions.ref_of(conn, row, home)` builds it. Why: a hosted vendor finds its host directory from
+the cluster home, cluster id and session id; Claude only needs the name. `full` is the composed
+session (not flags), so a hosted full resume can rewrite its files. Turned down: passing the
+store row (couples every adapter to the schema) or the host directory (Claude has none).
+
+**D29. The hosted roster row contract** (phase 2; written down in `roster.py`). `short_id` is the
+cluster session id; `session_id` is the CLI's thread id, and a host directory is listed only
+once that id is known; `pid` only while the host lives; `status` busy or idle; `state` is
+`blocked` while a usage limit has not reset. A hosted `start` waits (`START_WAIT_S`, 60 s) for
+the thread id or a failure and stops the host before raising, so the claimed-start path sees
+the same "id or error" as with Claude. Turned down: listing rows with an empty `session_id`
+(the copy and fork checks would read it as a stranger).
+
+**D30. A host is alive when its pid is alive and leads its own process group** (phase 2). The
+host double-forks and calls `setpgid(0, 0)`; `host.alive(pid)` checks `getpgid(pid) == pid`.
+Why: no `/proc` on macOS, and a reused pid would otherwise read as a live host. Turned down:
+reading the command line from `/proc` (Linux only) and a heartbeat file (a write every few
+seconds per session). A `host.lock` (flock) makes a second host for the same directory exit.
+
+**D31. Two capabilities for hosts: `self_restarts` false, `host_between_turns` true** (phase 2;
+corrects vendors.md 3.2). Guard 3 of `resume` does not stop an idle host before handing it a
+message: the message goes to its inbox (the bare resume). Reconcile skips the restart window for
+a hosted session with no pid, because nothing but the supervisor restarts a host; it resumes at
+once. Claude keeps both rules.
+
+**D32. Turn ends come from the stream; the host runs the canonical Stop / StopFailure in
+process** (phase 2). `turn.completed` with exit 0 runs `hook.run(["Stop"], ...)` with the
+session's identity and `agent_type = cluster-<role>`; anything else runs StopFailure. The Codex
+`hooks.json` registers only PreToolUse and PostToolUse. `Vendor.agent_type` answers the role
+check from the identity for a hosted vendor, because its role prompt is in `config.toml`, not a
+named agent. Turned down: a Codex Stop hook (it fires per turn but carries no failure reason).
+
+**D33. Failures inside a turn** (phase 2). The host classifies the turn's error text with the
+adapter's `classify`. A usage limit writes the transcript entry `turn_usage_limit` reads (with a
+`|<unix>` reset when the text names one), and the order pauses through
+`adapter.note_start_failure`, but only for a session whose thread is recorded: an unrecorded
+start's caller pauses it once from the raised error. With the bundle's `auto_continue` the host
+posts a continue message after the reset. A crash is a `start_failed` failure on the turn; the
+host stays up. Turned down: the host exiting on every failure (reconcile would restart it in a
+loop while the limit holds).
+
+**D34. Codex `mid_turn_mail` is false** (phase 2; corrects vendors.md 3.5). Whether Codex shows a
+PostToolUse `additionalContext` to the model is undocumented in behaviour and unprobed; marking a
+message delivered that the model never saw loses it. So PostToolUse hands no mail and mail waits
+for the turn's end, then goes by resume (`sessions.send`). Cost: a working Codex session sees
+mail one turn late. To revisit after a real-CLI probe.
+
+**D35. The Codex model and effort go in `config.toml`, never `-m`** (phase 2). With no order or
+task model, `vendors.codex.roles.<role>.model` is used, else the CLI's default; the bundle's
+top-level (Claude) model never reaches Codex (`Vendor.role_defaults`). The integrator takes the
+worker's vendor model and effort under its own keys, as its top-level `inherit` does.
+
+**D36. The Codex sandbox's writable root is the cluster home** (phase 2; corrects vendors.md
+3.4's "cluster directory"). The store (`cluster.db` at the home's root) and the clone's `.git`
+must be writable for `cluster` verbs and commits from inside the sandbox. The guards still
+refuse writes to the home outside the session's own area; the sandbox is a second line, not
+the guard. Turned down: the cluster directory only (every verb that writes the store would fail).
+
+**D37. A hosted `remove` keeps `transcript.jsonl`** (phase 2). It stops the host, deletes the
+rest of the directory and leaves a `REMOVED` marker the roster skips. Why: `count_final_usage`
+reads the transcript after the remove, as it reads Claude's.
+
+**D38. One Codex hook call may be several canonical calls** (phase 2). `Vendor.hook_payloads`
+returns a list: an `apply_patch` touching several files is checked once per path (`Add File`
+as Write, `Update File`, `Delete File` and `Move to` as Edit), and the first refusal refuses the
+call. A shell argv `[sh|bash|zsh|dash, -c|-lc, script]` is its script; another argv is joined
+with shell quoting; a `workdir` becomes a `cd <workdir> &&` prefix so relative paths resolve.
+A patch with no readable path is refused. `hook_payload` stays for single-call vendors.
+
+**D39. The hook self-test runs per enabled vendor** (phase 2). Claude's result stays at the top
+level (its shape unchanged); others go under `vendors.<name>`. A failure of any vendor fails the
+self-test, which pauses every order. Turned down: pausing only that vendor's orders (the stage
+has no vendor; a broken `cluster` binary breaks every vendor alike).
+
+**D40. The host is started as `<cluster_bin> host run <dir>`**, or `python -m cluster` when the
+recorded `cluster_bin` is not an absolute executable path (phase 2). The parent waits up to
+`SPAWN_WAIT_S` for the double fork. Why: the host must run the same code as the hook command.
+
+**D41. Codex prompt variants for all four roles** (phase 2). Every role's "Never" line names
+`.codex/`, `AGENTS.override.md` and `~/.codex` instead of Claude's paths. The lead's step 3 says
+to end the turn, and, once woken, to run `cluster wait --timeout 10` once: the wake message
+(`LEAD_ITEMS`, shared with Claude) tells it to run `cluster wait`, which returns at once when
+items are waiting. Turned down: a vendor-specific wake message (changes Claude's text) and
+"never run `cluster wait`" (contradicted the wake message).
+
+**D42. The guards protect the other CLIs' files for every order** (phase 2, moved up from phase
+4: Codex is enabled now; as vendors.md 3.3 says). New rules: `vendor_config` (writing `.codex`, `.agents` or `AGENTS.override.md`
+anywhere), `vendor_home` (reading or writing `~/.codex`, `~/.gemini`), `vendor_child` (running
+`codex` or `agy`, except `--version`/`--help`). Why: a Codex session in a trusted tree would load
+a `.codex/config.toml` it wrote, which could switch hooks off. This is a deliberate behaviour
+change for Claude orders too; no Claude test or golden changed. The host directory and
+`CODEX_HOME` are under the cluster home, already refused by `cluster_home`.
+
+**D43. The fake `codex` is scriptable and runs the real hooks** (phase 2). `tests/fakes/codex`
+reads `CODEX_HOME/config.toml` (parsed) and `hooks.json`, runs each scripted tool call's
+PreToolUse hooks (exit 2 blocks it), runs an allowed string `Bash` command, then PostToolUse.
+Scripts: tool calls, usage, a turn failure (usage limit), a stderr failure (login), crash, hang.
+The conftest stubs `codex` on PATH for every test and points `CODEX_HOME` at scratch.
