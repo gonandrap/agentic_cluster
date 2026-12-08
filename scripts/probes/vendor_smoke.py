@@ -8,12 +8,27 @@ Never run by the test suite. Everything happens in a scratch directory: a git tr
 `hook-mode` says, and `auth.json` linked to the user's login. Checks, in order:
 
 1. `codex --version` starts with `VERSION_PREFIX`.
-2. A first turn (the adapter's own argv) running one shell command: `thread.started`,
-   `turn.completed.usage` with the counted fields, the PreToolUse and PostToolUse payload
-   fields, the shell tool's name and command shape, `shell_environment_policy.set` reaching
-   the command, a translation the adapter accepts.
-3. A resumed turn whose hook exits 2: the thread id is kept, the command does not run.
-4. A resumed turn editing a file: the edit tool's name and input, `patch_paths` reading it.
+2. A first turn (the adapter's own argv: flags, `-c` overrides with the two writable roots,
+   the project `untrusted`) running one shell command: `thread.started`, `turn.completed.usage`
+   with the counted fields, the `*` matcher (a GATE: if it fails no hook runs at all), the
+   PreToolUse and PostToolUse payload fields, the shell tool's name and which raw key carries
+   its command (`cmd` or `command`), `shell_environment_policy.set` reaching the command,
+   `CODEX_HOME` kept out of it, the tree's own `.codex/config.toml` not loaded (untrusted), a
+   translation the adapter accepts.
+3. A resumed turn whose hook exits 2 (flags before `resume`): the thread id is kept, the
+   command does not run.
+4. A resumed turn editing a file: the edit tool's name, its input (a plain string or an
+   object), `patch_paths` reading it.
+5. A resumed shell turn: whether an `apply_patch` program is on the shell's PATH, whether
+   `cd X && apply_patch` in the shell is intercepted (reaches the hook as the patch tool) or
+   runs, and whether Codex's patch parser takes lowercase and indented headers (the adapter
+   reads them leniently either way).
+6. Usage across the turns: per turn or cumulative, reasoning inside `output_tokens` or apart
+   (`canonical_usage` reads per turn, reasoning apart; a verdict only where the numbers
+   decide it).
+
+Tools PreToolUse is seen firing for are listed (`exec_command`, `apply_patch`; `write_stdin`
+and MCP tools only when the model happens to use them: UNKNOWN otherwise).
 
 Each assumption is printed as CONFIRMED, CONTRADICTED or UNKNOWN with its evidence; the exit
 code is 1 when anything is contradicted.
@@ -138,8 +153,13 @@ def smoke_codex(model: str | None, keep: bool) -> int:
                   "history": {"persistence": "none"}, "features": dict(codex.FEATURES),
                   "agents": {"enabled": False},
                   "shell_environment_policy.set": {"CLUSTER_SMOKE": "smoke-env-ok"},
-                  f"projects.{codex.toml_string(str(tree))}": {"trust_level": "trusted"}}
+                  f"projects.{codex.toml_string(str(tree))}": {
+                      "trust_level": codex.PROJECT_TRUST}}
         (home / "config.toml").write_text(codex.toml_doc(top, tables))
+        # the tree's own config, which an untrusted project must not layer in (untracked)
+        (tree / ".codex").mkdir()
+        (tree / ".codex" / "config.toml").write_text(
+            '[shell_environment_policy.set]\nCLUSTER_SMOKE_PROJECT = "project-config-loaded"\n')
         (home / "hooks.json").write_text(json.dumps({"hooks": {event: [{
             "matcher": codex.HOOK_MATCHER, "hooks": [{
                 "type": "command", "command": f"{hook} {event}",
@@ -150,15 +170,24 @@ def smoke_codex(model: str | None, keep: bool) -> int:
 
         def turn(prompt: str, thread: str | None) -> tuple[list[dict[str, Any]],
                                                             subprocess.CompletedProcess]:
-            argv = codex.turn_argv(cli, str(tree), thread)
+            argv = codex.turn_argv(cli, str(tree), thread, codex.config_overrides(
+                str(scratch), codex.DEFAULT_SANDBOX, str(home)))
             proc = _run(argv, cwd=tree, env=turn_env, stdin=prompt)
-            return _events(proc.stdout), proc
+            evs = _events(proc.stdout)
+            done = [e.get("usage") for e in evs if e.get("type") == "turn.completed"]
+            usages.append(done[-1] if done and isinstance(done[-1], dict) else None)
+            return evs, proc
+
+        usages: list[dict[str, Any] | None] = []
+        seen: set[str] = set()
 
         # 2. a first turn with one shell command
         evs, proc = turn("Run exactly this shell command, once: echo smoke-$CLUSTER_SMOKE"
-                         " > smoke.txt . Then reply with the single word done.", None)
+                         " home-$CODEX_HOME project-$CLUSTER_SMOKE_PROJECT > smoke.txt ."
+                         " Then reply with the single word done.", None)
         report.check("`codex exec` takes the adapter's argv (-C, --skip-git-repo-check,"
-                     " --json, --dangerously-bypass-hook-trust, -)", proc.returncode == 0,
+                     " --json, --dangerously-bypass-hook-trust, the -c overrides incl. two"
+                     " writable roots, -)", proc.returncode == 0,
                      proc.stderr.strip()[-300:] if proc.returncode else "exit 0")
         started = [e for e in evs if e.get("type") == "thread.started"]
         thread = started[0].get("thread_id") if started else None
@@ -178,10 +207,19 @@ def smoke_codex(model: str | None, keep: bool) -> int:
                and r["payload"].get("hook_event_name") == "PreToolUse"]
         post = [r["payload"] for r in log if r["payload"]
                 and r["payload"].get("hook_event_name") == "PostToolUse"]
-        report.check("hooks.json PreToolUse runs (features.hooks, the trust bypass)",
+        seen.update(str(x.get("tool_name")) for x in pre)
+        report.check("GATE: the `*` matcher matches every tool, so hooks.json PreToolUse runs"
+                     " (features.hooks, the trust bypass, an untrusted project)",
                      bool(pre), f"{len(log)} hook runs")
         if pre:
             first = pre[0]
+            raw_keys = sorted(k for k in (first.get("tool_input") or {})
+                              if k in ("cmd", "command")) if isinstance(
+                first.get("tool_input"), dict) else []
+            run_key = codex.SHELL_TOOLS.get(str(first.get("tool_name")), ("?",))[0]
+            report.check(f"the shell call's command is under {run_key!r} (SHELL_TOOLS' first"
+                         " key)", run_key in raw_keys if raw_keys else None,
+                         f"keys {raw_keys} of {first.get('tool_input')}")
             missing = [k for k in PAYLOAD_FIELDS if k not in first]
             report.check("the PreToolUse payload has the fields the adapter copies",
                          not missing, f"missing {missing}; keys {sorted(first)}")
@@ -202,9 +240,14 @@ def smoke_codex(model: str | None, keep: bool) -> int:
                      bool(post) and "tool_response" in post[0] if post else False,
                      sorted(post[0]) if post else "no PostToolUse run")
         out = tree / "smoke.txt"
+        text = out.read_text().strip() if out.exists() else ""
         report.check("`shell_environment_policy.set` reaches the command",
-                     out.exists() and "smoke-env-ok" in out.read_text() if out.exists()
-                     else None, out.read_text().strip() if out.exists() else "not written")
+                     "smoke-env-ok" in text if text else None, text or "not written")
+        report.check("`CODEX_HOME` is kept out of the shell (SHELL_ENV_EXCLUDE)",
+                     str(home) not in text if text else None, text or "not written")
+        report.check("the untrusted tree's `.codex/config.toml` is not loaded (PROJECT_TRUST)",
+                     "project-config-loaded" not in text if text else None,
+                     text or "not written")
 
         # 3. a resumed turn whose hook refuses
         (home / "hook-mode").write_text("2")
@@ -228,6 +271,11 @@ def smoke_codex(model: str | None, keep: bool) -> int:
         edits = [r["payload"] for r in log if r["payload"]
                  and r["payload"].get("hook_event_name") == "PreToolUse"]
         names = [e.get("tool_name") for e in edits]
+        seen.update(str(n) for n in names)
+        patch_inputs = [type(e.get("tool_input")).__name__ for e in edits
+                        if e.get("tool_name") in codex.PATCH_TOOLS]
+        report.check("the apply_patch tool's input is a plain string (or {input: ...}: both"
+                     " read)", True if patch_inputs else None, patch_inputs)
         report.check("the edit tool is apply_patch (a PATCH_TOOLS name, or a shell argv)",
                      any(n in codex.PATCH_TOOLS for n in names)
                      or any(codex.patch_paths(e.get("tool_input")) for e in edits)
@@ -236,6 +284,48 @@ def smoke_codex(model: str | None, keep: bool) -> int:
         report.check("`patch_paths` reads the edited path from the patch",
                      any(p and any("smoke.md" in x for _, x in p) for p in paths)
                      if edits else None, [e.get("tool_input") for e in edits][:2])
+        # 5. apply_patch in the shell
+        evs, proc = turn("Run exactly these shell commands, in this order, each once, and"
+                         " show their output: command -v apply_patch applypatch ;"
+                         " mkdir -p sub && cd sub && apply_patch <<'EOF'\n*** Begin Patch\n"
+                         "*** Add File: cd.txt\n+x\n*** End Patch\nEOF\n ;"
+                         " apply_patch \"$(printf '*** Begin Patch\\n  *** add file: lc.txt"
+                         "\\n+x\\n*** End Patch\\n')\" . Then reply done.", thread)
+        log = _hook_log(home)
+        pre = [r["payload"] for r in log if r["payload"]
+               and r["payload"].get("hook_event_name") == "PreToolUse"]
+        seen.update(str(x.get("tool_name")) for x in pre)
+        shown = " ".join(json.dumps(e.get("item")) for e in evs
+                         if e.get("type") == "item.completed")
+        report.check("an `apply_patch` program is on the shell's PATH (the guards refuse it"
+                     " as a program either way)", None, shown[-300:])
+        intercepted = [x.get("tool_name") for x in pre if x.get("tool_name") in
+                       codex.PATCH_TOOLS]
+        report.check("`cd X && apply_patch <<EOF` in the shell is intercepted as the patch"
+                     " tool (else it runs as a shell command: refused by the adapter)",
+                     bool(intercepted) if pre else None, [x.get("tool_name") for x in pre])
+        report.check("Codex's patch parser takes a lowercase, indented header (the adapter"
+                     " reads headers leniently either way)",
+                     bool(list(tree.rglob("lc.txt"))) or None, f"lc.txt: "
+                     f"{list(tree.rglob('lc.txt'))}")
+
+        # 6. usage over the turns
+        counted = [u for u in usages if u]
+        inputs = [int(u.get("input_tokens") or 0) for u in counted]
+        report.check("`turn.completed.usage` is per turn, not cumulative per thread",
+                     True if any(b < a for a, b in zip(inputs, inputs[1:], strict=False)) else None,
+                     f"input_tokens per turn {inputs}: a fall decides it, a rise does not")
+        over = [u for u in counted if (u.get("reasoning_output_tokens") or 0)
+                > (u.get("output_tokens") or 0)]
+        report.check("reasoning tokens are counted apart from `output_tokens`",
+                     True if over else None, [(u.get("output_tokens"),
+                                               u.get("reasoning_output_tokens"))
+                                              for u in counted])
+        for tool in ("exec_command", "apply_patch", "write_stdin", "mcp__*"):
+            fired = any(t == tool or (tool == "mcp__*" and t.startswith("mcp__"))
+                        for t in seen)
+            report.check(f"PreToolUse fires for {tool}", True if fired else None,
+                         sorted(seen))
         _limit_and_auth_note(report, codex)
     finally:
         if keep:
