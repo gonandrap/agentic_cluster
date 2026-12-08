@@ -328,9 +328,11 @@ named under "Never").
 - The session's own hooks file is in its writable tree. The guard refuses any write to
   `.agents/` (any case, real path); the host rewrites the files before every turn and pauses
   the order when a turn changed them or put a link on their way. A change made and undone
-  within one turn is not seen, and agy may read the file again mid-turn (unknown). A process
-  a turn left running (`nohup ... &`) could change the files between the host's write and the
-  next turn's start.
+  within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
+  writes and reads them by descriptors from the tree down, never following a link, and kills
+  what each turn left running (the descendants its snapshots saw, under `kill_tree`'s checks);
+  a process that forked away between two snapshots (one a second) is not seen and could
+  still change the files between turns.
 - The pause for a changed hooks file is the environment-failure pause, which retries after
   its backoff; the files are rewritten before that retry's turn.
 - Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`.

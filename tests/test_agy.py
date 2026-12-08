@@ -455,3 +455,44 @@ def test_an_agy_order_runs_its_lead_behind_a_host(conn, cli, fake_agy, fake_gh, 
 def _code(e: Exception) -> str:
     assert isinstance(e, sessions.StartFailed)
     return e.code
+
+
+# -- the host's descriptor walk to the session's files (D76)
+
+
+def test_a_link_swapped_in_between_the_walk_and_the_write_is_never_followed(
+        tmp_path, monkeypatch):
+    tree, outside = tmp_path / "tree", tmp_path / "outside"
+    (tree / ".agents" / "agents").mkdir(parents=True)
+    outside.mkdir()
+    host.write_beneath(str(tree), ".agents/hooks.json", "one")
+
+    def swap(_fd: int, comp: str) -> None:  # the race, made deterministic
+        if comp == ".agents" and not (tree / ".agents").is_symlink():
+            (tree / ".agents").rename(tree / "moved")
+            (tree / ".agents").symlink_to(outside)
+
+    monkeypatch.setattr(host, "_walk_hook", swap)
+    with pytest.raises(OSError):
+        host.write_beneath(str(tree), ".agents/hooks.json", "two")
+    with pytest.raises(OSError):
+        host.read_beneath(str(tree), ".agents/hooks.json")
+    assert list(outside.iterdir()) == []
+    assert (tree / "moved" / "hooks.json").read_text() == "one"
+
+
+def test_the_walk_refuses_a_link_at_the_name_and_a_file_on_the_way(tmp_path):
+    tree = tmp_path / "tree"
+    (tree / ".agents").mkdir(parents=True)
+    (tmp_path / "real.json").write_text("x")
+    (tree / ".agents" / "hooks.json").symlink_to(tmp_path / "real.json")
+    with pytest.raises(OSError):
+        host.read_beneath(str(tree), ".agents/hooks.json")
+    host.write_beneath(str(tree), ".agents/hooks.json", "new")  # the link is replaced
+    assert not (tree / ".agents" / "hooks.json").is_symlink()
+    assert (tmp_path / "real.json").read_text() == "x"
+    (tree / ".agents" / "agents").write_text("a file, not a directory")
+    with pytest.raises(OSError):
+        host.write_beneath(str(tree), ".agents/agents/cluster-lead.md", "x")
+    with pytest.raises(OSError):
+        host.write_beneath(str(tree), ".agents/../x", "x")

@@ -50,6 +50,7 @@ exited` and no pid. A SIGKILL leaves the turn's process running: its pid and sta
 `state.json`, and a new host, `stop` and `remove` kill it while it is still that process.
 """
 
+import errno
 import fcntl
 import json
 import os
@@ -133,11 +134,69 @@ def write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def unlinked(path: str, root: str) -> bool:
-    """No link from `root` (itself included) to `path`'s directory: each resolves to itself"""
-    d = os.path.dirname(path)
-    return (os.path.realpath(root) == root and os.path.realpath(d) == os.path.normpath(d)
-            and (d + "/").startswith(root + "/"))
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _walk_hook(_fd: int, _comp: str) -> None:
+    """Tests replace it to act between the walk's steps (a race made deterministic)"""
+
+
+def open_dir(base: str, rel: str, *, create: bool) -> int:
+    """A descriptor on `base`/`rel`, each step opened relative to the last without following
+    a link (`O_NOFOLLOW`; `base` is the tree, which a session cannot replace); a missing step
+    is made when `create`. OSError (ELOOP, ENOTDIR, ENOENT...): the way was tampered with"""
+    fd = os.open(base, _DIR_FLAGS)
+    try:
+        for comp in rel.split("/"):
+            if comp in ("", "."):
+                continue
+            if comp == "..":
+                raise OSError(errno.EINVAL, f"not a plain path: {rel}")
+            _walk_hook(fd, comp)
+            try:
+                nxt = os.open(comp, _DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(comp, 0o700, dir_fd=fd)
+                nxt = os.open(comp, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def write_beneath(base: str, rel: str, text: str) -> None:
+    """Replace `base`/`rel` atomically, no link followed on the way or at the name (D76)"""
+    folder, name = os.path.split(rel)
+    fd = open_dir(base, folder, create=True)
+    try:
+        tmp = f".{name}.{os.getpid()}.tmp"
+        try:
+            os.unlink(tmp, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                      dir_fd=fd)
+        with os.fdopen(out, "w") as f:
+            f.write(text)
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def read_beneath(base: str, rel: str) -> str:
+    """`base`/`rel`'s text, no link followed on the way or at the name; OSError otherwise"""
+    folder, name = os.path.split(rel)
+    fd = open_dir(base, folder, create=False)
+    try:
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(f) as fh:
+        return fh.read()
 
 
 def post(directory: Path, text: str) -> Path:
@@ -543,44 +602,43 @@ class Host:
         extra = self.adapter(self._spec).file_roots(self._spec) if self._spec else ()
         return [os.path.normpath(str(r)) for r in extra]
 
-    def _root_of(self, name: str) -> str | None:
-        """The adapter root a composed file is declared under, by its composed path"""
+    def _beneath(self, name: str) -> tuple[str, str] | None:
+        """(base, relative path) of a composed file declared under an adapter root, by its
+        composed path: the base is the root's parent (the tree), the path starts at the root"""
         path = os.path.normpath(name)
-        return next((r for r in self._adapter_roots() if path.startswith(r + "/")), None)
+        for root in self._adapter_roots():
+            if path.startswith(root + "/"):
+                base = os.path.dirname(root)
+                return base, os.path.relpath(path, base)
+        return None
 
     def write_files(self) -> None:
-        """The CLI's own files, from memory. A file declared under an adapter root is written
-        only when no link is anywhere on its way (the root included) and never through a
-        link at its own name (replaced); any other file only inside this directory"""
+        """The CLI's own files, from memory. One declared under an adapter root is written by
+        descriptors from the tree down, never following a link (`write_beneath`); any other
+        only inside this directory. OSError: a link or a non-directory on the way"""
         own = os.path.realpath(self.dir)
         for name, text in self.files.items():
             target = Path(os.path.normpath(name))
             if not target.is_absolute():
                 raise RuntimeError(f"a composed file that is not absolute: {name}")
-            root = self._root_of(name)
-            if root is None:
-                if not (os.path.realpath(target.parent) + "/").startswith(own + "/"):
-                    raise RuntimeError(f"a composed file outside the host directory: {name}")
-            else:
-                if not unlinked(str(target), root):
-                    raise RuntimeError(f"a link on the way to {name}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if not unlinked(str(target), root):
-                    raise RuntimeError(f"a link on the way to {name}")
-            write_text(target, text)  # a link at the name itself is replaced, not followed
+            where = self._beneath(name)
+            if where is not None:
+                write_beneath(*where, text)
+                continue
+            if not (os.path.realpath(target.parent) + "/").startswith(own + "/"):
+                raise RuntimeError(f"a composed file outside the host directory: {name}")
+            write_text(target, text)
 
     def files_changed(self) -> list[str]:
         """The composed files under the adapter's roots that are no longer what the host
         wrote: changed, removed, replaced by a link, or reached through one"""
         changed = []
         for name, text in self.files.items():
-            root = self._root_of(name)
-            if root is None:
+            where = self._beneath(name)
+            if where is None:
                 continue
-            path = Path(os.path.normpath(name))
             try:
-                same = (unlinked(str(path), root) and not path.is_symlink()
-                        and path.read_text() == text)
+                same = read_beneath(*where) == text
             except (OSError, UnicodeDecodeError):
                 same = False
             if not same:
@@ -872,8 +930,11 @@ class Host:
                 rc = child.wait()
                 done.set()
                 watch.join(1.0)
-                if self.interrupted:  # a CLI that obeyed the stop may orphan its tool
-                    self._kill_turn()  # command (agy: its own session); `kill_tree`'s checks
+                if self.interrupted or adapter.file_roots(spec):
+                    # what the CLI left running: a stopped agy orphans its tool command (its own
+                    # session), and anything left behind could change the session's files
+                    # between turns (D76); `kill_tree`'s checks
+                    self._kill_turn()
         self.child = None
         self.update(child=None)
         if total is not None:

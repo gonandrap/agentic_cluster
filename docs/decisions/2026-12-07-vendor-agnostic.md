@@ -814,9 +814,13 @@ the workspace hooks (probed: a deny hook never ran). The files (`.agents/hooks.j
 agent file) live in the tree, so: the guard refuses any write to `.agents/`; both are in
 `.git/info/exclude` and a tree tracking the hooks file is refused; the host rewrites them
 before every turn and compares them after it. Which files are the adapter's is decided by
-the composed path, never a resolved one; such a file is written or judged unchanged only when
-no link lies on its way, the `.agents` root included (its real path was taken when the
-session was composed), and a link at the file's own name is replaced, never followed. A
+the composed path, never a resolved one; such a file is written and read back by
+descriptors walked from the tree down (`O_NOFOLLOW` at each step, the temp file and the rename
+relative to the last one), so a link anywhere on the way, the `.agents` root included, fails
+the walk instead of being followed, even one swapped in mid-walk; a link at the file's own
+name is replaced. After every agy turn the host kills what the turn left running (its
+snapshots' descendants, `kill_tree`'s checks), so nothing of the session's is alive while the
+files are written. A
 change, a removal or any such link is `vendor_files_changed`, a StopFailure that pauses the order. Turned
 down: `~/.gemini/config/hooks.json` (the user's global file, shared by every agy use);
 trusting the files between turns without a check.

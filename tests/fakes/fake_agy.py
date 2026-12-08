@@ -14,15 +14,15 @@ session's tree (by allowed tools):
 What it reads, as the real one: the message as `-p=<message>` or, with `--input-format
 stream-json`, the first stdin line `{"event": "user", "message": {"content": "<text>"}}` (a
 bare `-p` is refused: "flag needs an argument: -p"), `--output-format stream-json`, `--agent
-<name>` (`<cwd>/.agents/agents/<name>.md` must exist), `--conversation <id>` (must exist), `<cwd>/.agents/hooks.json`
-(`{group: {event: [{matcher, hooks: [{command, timeout}]}]}}`). A hook runs with `/bin/sh -c`,
-the turn's environment, cwd `<cwd>/.agents`, the payload on stdin; its stdout
-`{"decision": "deny", "reason"}` blocks the call; ANY other outcome (exit 2, a crash, no JSON,
-a timeout) lets it run (fail open, as the real CLI). An allowed `run_command` runs its
-`CommandLine` with /bin/sh in the tree, in its own session (a SIGTERM to the
-CLI leaves it running, as the real one: probed); an allowed `write_file`/`edit_file` writes the
-scripted `files`. PostToolUse hooks get `result`. Usage in `result.usage` is the
-conversation's running total. SIGTERM/SIGINT: exit at once (130).
+<name>` (`<cwd>/.agents/agents/<name>.md` must exist), `--conversation <id>` (must exist),
+`<cwd>/.agents/hooks.json` (`{group: {event: [{matcher, hooks: [{command, timeout}]}]}}`). A
+hook runs with `/bin/sh -c`, the turn's environment, cwd `<cwd>/.agents`, the payload on stdin;
+its stdout `{"decision": "deny", "reason"}` blocks the call; ANY other outcome (exit 2, a
+crash, no JSON, a timeout) lets it run (fail open, as the real CLI). An allowed `run_command`
+runs its `CommandLine` with /bin/sh in the tree, in its own session (a SIGTERM to the CLI
+leaves it running, as the real one: probed); an allowed `write_file`/`edit_file` writes the
+scripted `files`. PostToolUse hooks get `result`. Usage in `result.usage` is the conversation's
+running total. SIGTERM/SIGINT: exit at once (130).
 
 A turn (all keys optional): {"tools": [{"name", "args", "files": {path: text}}],
 "usage": {input_tokens, output_tokens, thinking_tokens, cache_read_tokens} (this turn's),
