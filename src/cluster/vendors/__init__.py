@@ -94,6 +94,10 @@ class Vendor(ABC):
     #: A live process between turns is an idle host waiting for a message, not a running
     #: turn: a resume of an idle session hands it the message without stopping it first
     host_between_turns: bool = False
+    #: Tracked paths (a file, or a directory and all under it) a tree may not carry: the CLI's
+    #: own project configuration, which could switch the guards off. Such an order or tree is
+    #: refused at clone and worktree setup (`bad_tracked_settings`)
+    tracked_refused: tuple[str, ...] = ()
 
     # -- what an order may ask for
 

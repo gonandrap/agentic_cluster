@@ -126,6 +126,13 @@ class Hosted(Vendor):
     def prepare_host(self, spec: Mapping[str, Any], env: Mapping[str, str]) -> None:
         """What a turn needs that depends on the caller's environment (a login link)"""
 
+    def child_markers(self, d: Path, cwd: str | None = None) -> tuple[str, ...]:
+        """Text the command line of this session's turn process carries, from what the cluster
+        knows (its host directory `d`, its tree `cwd` when the caller has it): a recorded turn
+        is signalled only when its command line has all of them (`host.kill_child`). Empty
+        (the default): never signalled"""
+        return ()
+
     # -- composition helpers
 
     @staticmethod
@@ -263,7 +270,7 @@ class Hosted(Vendor):
         d.mkdir(parents=True, exist_ok=True)
         since = time.time()
         if not host.running(d):
-            host.kill_child(d, self.cli)
+            host.kill_child(d, self.cli, self.child_markers(d, cwd))
             host.post(d, prompt)
             self._spawn(d, env, cwd, composed, None)
             self._wait_started(d, since, SPAWN_WAIT_S)
@@ -299,7 +306,7 @@ class Hosted(Vendor):
             return ref.session_id, ""
         if full is None:
             raise self._failed("the session host is gone: a full resume composes it again")
-        host.kill_child(d, self.cli)
+        host.kill_child(d, self.cli, self.child_markers(d, cwd))
         host.post(d, message)
         now = time.time()
         self._spawn(d, env, cwd, full, session_id)
@@ -325,7 +332,7 @@ class Hosted(Vendor):
         if pid is None:
             if host.running(d):
                 return False  # a lock held by a process we cannot name: not signalled
-            host.kill_child(d, self.cli)
+            host.kill_child(d, self.cli, self.child_markers(d))
             return True
         deadline = time.monotonic() + max(wait, 0.0)
         grace = time.monotonic() + min(STOP_GRACE_S, max(wait, 0.0))
@@ -336,7 +343,7 @@ class Hosted(Vendor):
             pass
         while True:
             if not host.alive(pid):
-                host.kill_child(d, self.cli)
+                host.kill_child(d, self.cli, self.child_markers(d))
                 return True
             now = time.monotonic()
             if not sent_kill and now >= grace:
@@ -349,7 +356,7 @@ class Hosted(Vendor):
                 time.sleep(0.2)
                 gone = not host.alive(pid)
                 if gone:
-                    host.kill_child(d, self.cli)
+                    host.kill_child(d, self.cli, self.child_markers(d))
                 return gone
             time.sleep(0.05)
 

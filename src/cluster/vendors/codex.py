@@ -45,9 +45,15 @@ FEATURES = {"hooks": True, "memories": False, "multi_agent": False, "apps": Fals
 #: Names kept out of every shell the session runs (`[shell_environment_policy] exclude`): its
 #: own home (config, hooks, the login link) and an API key
 SHELL_ENV_EXCLUDE = ("CODEX_HOME", "CODEX_API_KEY")
+# `-c sandbox_workspace_write.writable_roots=[<cluster home>, <session codex home>]` takes a
+# list of two (the second inside the first): the session's argv marker `ps` shows, which a
+# recorded turn must carry to be signalled (`Codex.child_markers`, `host.kill_child`)
 #: The project's own `.codex/` is not loaded: Codex layers a project's `config.toml` above
 #: `$CODEX_HOME/config.toml` only for a trusted project (we pass `--skip-git-repo-check`)
 PROJECT_TRUST = "untrusted"
+#: The project files Codex would load from a trusted tree (config, hooks, exec-policy rules):
+#: a tree tracking any is refused at setup as well (`Vendor.tracked_refused`)
+TRACKED_REFUSED = (".codex/config.toml", ".codex/hooks.json", ".codex/rules")
 #: Hook events the cluster registers (turn ends come from the host, not a Stop hook)
 HOOK_EVENTS = ("PreToolUse", "PostToolUse")
 #: `hooks.json`'s match-everything matcher. A GATE: if Codex does not match every tool with
@@ -111,13 +117,17 @@ TRY_AGAIN = re.compile(
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
-def config_overrides(cluster_home: str, sandbox: str) -> list[str]:
+def config_overrides(cluster_home: str, sandbox: str, codex_home: str | None = None
+                     ) -> list[str]:
     """The security-critical settings again as `-c key=value` (TOML values): they outrank every
-    config file, so a `config.toml` edited mid-session cannot switch them off"""
+    config file, so a `config.toml` edited mid-session cannot switch them off. `codex_home`, the
+    session's own (inside the cluster home, so it adds no write access), is also listed as a
+    writable root: the argv marker that names this session's turn process (`child_markers`)"""
+    roots = [cluster_home, *([codex_home] if codex_home else [])]
     values: dict[str, Any] = {
         "features.hooks": True, "sandbox_mode": sandbox, "approval_policy": "never",
         "sandbox_workspace_write.network_access": True,
-        "sandbox_workspace_write.writable_roots": [cluster_home],
+        "sandbox_workspace_write.writable_roots": roots,
         "web_search": "disabled", "agents.enabled": False,
         "shell_environment_policy.exclude": list(SHELL_ENV_EXCLUDE)}
     return [f"{k}={toml_value(v)}" for k, v in values.items()]
@@ -314,6 +324,7 @@ class Codex(hosted.Hosted):
     background_wait = False
     mid_turn_mail = False
     child_programs = ("codex",)
+    tracked_refused = TRACKED_REFUSED
 
     def check_model(self, model: str) -> bool:
         from .. import sessions
@@ -360,7 +371,14 @@ class Codex(hosted.Hosted):
         if sandbox not in SANDBOXES:
             raise ValueError(f"sandbox must be one of {', '.join(SANDBOXES)}")
         return turn_argv(self.cli, str(spec.get("cwd") or "."), vendor_session_id,
-                         config_overrides(str(spec["cluster_home"]), sandbox))
+                         config_overrides(str(spec["cluster_home"]), sandbox,
+                                          str(spec["codex_home"])))
+
+    def child_markers(self, d: Path, cwd: str | None = None) -> tuple[str, ...]:
+        """The session's codex home as `turn_argv` writes it in the writable roots override,
+        and `-C <cwd>` when the caller knows the tree"""
+        marker = toml_value(str(d / "codex-home"))
+        return (marker, f" -C {cwd} ") if cwd else (marker,)
 
     def turn_env(self, spec: Mapping[str, Any], base: Mapping[str, str]) -> dict[str, str]:
         return {**base, "CODEX_HOME": str(spec["codex_home"])}

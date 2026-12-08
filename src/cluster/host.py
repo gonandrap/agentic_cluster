@@ -182,14 +182,30 @@ def same_process(pid: Any, start: Any) -> bool:
     return isinstance(start, str) and bool(start) and proc_start(pid) == start
 
 
-def proc_command(pid: int) -> list[str]:
-    """A process's command line as `ps -o command=` prints it, split on blanks"""
+def proc_line(pid: int) -> str:
+    """A process's whole command line as `ps -ww -o command=` prints it ("": none)"""
     try:
-        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+        p = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True,
                            text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    return p.stdout.split() if p.returncode == 0 else []
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def proc_command(pid: int) -> list[str]:
+    """A process's command line split on blanks"""
+    return proc_line(pid).split()
+
+
+def proc_parent(pid: int) -> int | None:
+    """A process's parent pid (`ps -o ppid=`, portable); None when there is no such process"""
+    try:
+        p = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = p.stdout.strip()
+    return int(out) if p.returncode == 0 and out.isdigit() else None
 
 
 def _int(value: Any) -> int | None:
@@ -231,12 +247,17 @@ def group_members(pgid: int) -> list[int]:
     return found
 
 
-def kill_child(directory: Path, cli: str, spared: tuple[int, ...] = (),
-               note: Any = None, wait: float = 5.0, holding_lock: bool = False) -> bool:
+def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
+               spared: tuple[int, ...] = (), note: Any = None, wait: float = 5.0,
+               holding_lock: bool = False) -> bool:
     """Kill the turn's process a dead host recorded in `state.json` (which a session could
-    write, so nothing in it is taken on trust): only a pid > 1 that started when recorded and
-    runs the vendor's `cli`; its whole group only when the pid is in the recorded group and
-    that group is neither ours nor one in `spared` (the supervisor's), else the pid alone.
+    write, so nothing in it is taken on trust). Signalled only when every check passes, else
+    nothing (logged): a pid > 1 that started when recorded; runs the vendor's `cli` (first two
+    words); its whole command line carries every one of `markers`, the caller's own knowledge
+    of this session (`Hosted.child_markers`: its host directory, its tree), so another
+    session's CLI or the user's own is never named; its parent is init (an orphan) or this
+    directory's verified live host. Its whole group only when the pid is in the recorded group
+    and that group is neither ours nor one in `spared` (the supervisor's), else the pid alone.
     True when one was killed. Only called with no host running for the directory"""
     say = note or (lambda _text: None)
     if not holding_lock and running(directory):
@@ -247,9 +268,17 @@ def kill_child(directory: Path, cli: str, spared: tuple[int, ...] = (),
     pid, pgid = _int(child.get("pid")), _int(child.get("pgid"))
     if pid is None or pid == os.getpid() or not same_process(pid, child.get("start")):
         return False
-    words = proc_command(pid)
-    if not any(os.path.basename(w) == cli for w in words[:2]):
+    line = proc_line(pid)
+    if not any(os.path.basename(w) == cli for w in line.split()[:2]):
         say(f"recorded turn {pid} does not run {cli}: not signalled")
+        return False
+    if not markers or not all(m in line for m in markers):
+        say(f"recorded turn {pid} is not this session's {cli}: not signalled")
+        return False
+    parent = proc_parent(pid)
+    if parent != 1 and (parent is None or parent != live_pid(directory)):
+        say(f"recorded turn {pid} is the child of {parent}, not of init or this host: "
+            "not signalled")
         return False
     try:
         group = os.getpgid(pid)
@@ -383,7 +412,9 @@ class Host:
         signal.signal(signal.SIGINT, self._on_signal)
         spec = self._spec
         spared = tuple(p for p in (_int(self.caller_pgid),) if p is not None)
-        if kill_child(self.dir, self.adapter(spec).cli, spared, self.note, holding_lock=True):
+        adapter = self.adapter(spec)
+        markers = adapter.child_markers(self.dir, spec.get("cwd"))
+        if kill_child(self.dir, adapter.cli, markers, spared, self.note, holding_lock=True):
             self.note("killed the turn a previous host left running")
         prior = read_json(self.dir / "state.json").get("turns")
         turns = prior if isinstance(prior, int) and not isinstance(prior, bool) else 0

@@ -171,7 +171,7 @@ def test_a_usage_limit_mid_session_pauses_the_order(conn, made, fake_codex):
     d = sessions.reconcile_one(conn, row["session_id"], [r], pidless_since={},
                                blocked_since={})
     assert (d.action, d.reason) == ("error", "usage_limit")
-    adapter.note_start_failure(conn, "o-1", d.reason, d.detail or "", time.time())
+    adapter.note_start_failure(conn, "o-1", d.reason or "", d.detail or "", time.time())
     held = adapter.limit(conn, "o-1")
     assert held is not None and held["attempts"] == 1
     assert held is not None and held["code"] == "usage_limit"

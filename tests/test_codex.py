@@ -11,11 +11,10 @@ import time
 import tomllib
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from cluster import db, guards, harness, sessions, supervisor
+from cluster import db, guards, harness, sessions
 from cluster.harness import SessionContext
 from cluster.vendors import codex, hosted
 
@@ -648,19 +647,21 @@ def test_turn_argv():
 
 
 def test_the_security_settings_are_passed_as_overrides_too():
-    argv = V.turn_argv({"cwd": "/w", "cluster_home": CH, "sandbox": "workspace-write"}, "th")
+    argv = V.turn_argv({"cwd": "/w", "cluster_home": CH, "sandbox": "workspace-write",
+                        "codex_home": f"{CH}/h/codex-home"}, "th")
     overrides = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-c")
     parsed = {k: tomllib.loads(f"v = {v}")["v"] for k, v in overrides.items()}
     assert parsed == {
         "features.hooks": True, "sandbox_mode": "workspace-write", "approval_policy": "never",
         "sandbox_workspace_write.network_access": True,
-        "sandbox_workspace_write.writable_roots": [CH], "web_search": "disabled",
-        "agents.enabled": False, "shell_environment_policy.exclude": ["CODEX_HOME",
-                                                                     "CODEX_API_KEY"]}
+        "sandbox_workspace_write.writable_roots": [CH, f"{CH}/h/codex-home"],
+        "web_search": "disabled", "agents.enabled": False,
+        "shell_environment_policy.exclude": ["CODEX_HOME", "CODEX_API_KEY"]}
     assert argv.index("resume") > max(i for i, a in enumerate(argv) if a.startswith("-") and
                                       a != "-")
     with pytest.raises(ValueError, match="sandbox"):
-        V.turn_argv({"cwd": "/w", "cluster_home": CH, "sandbox": "danger-full-access"}, None)
+        V.turn_argv({"cwd": "/w", "cluster_home": CH, "sandbox": "danger-full-access",
+                     "codex_home": CH}, None)
 
 
 # -- the bundle's `vendors` table
@@ -715,12 +716,7 @@ def test_the_default_bundle_ships_codex_variants_for_every_role():
 # -- capability branches
 
 
-def test_a_lead_without_background_wait_is_woken_with_no_delay():
-    sup = SimpleNamespace(config=SimpleNamespace(lead_unread_s=600.0))
-    after = supervisor.Supervisor._unread_after  # noqa: SLF001
-    assert after(sup, {"vendor": "codex"}) == 0.0  # type: ignore[arg-type]
-    assert after(sup, {"vendor": "claude"}) == 600.0  # type: ignore[arg-type]
-    assert after(sup, {"vendor": "gone"}) == 600.0  # type: ignore[arg-type]
+# A lead without background wait: its wake rule (F6) is tested in test_vendor_supervisor.py
 
 
 def _mail_world(conn, cluster_home, role="worker"):

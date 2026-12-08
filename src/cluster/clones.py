@@ -162,12 +162,18 @@ def _check_remote_default(clone: Path, default_branch: str) -> None:
         raise VerbError("default_branch_mismatch", recorded=default_branch, actual=actual)
 
 
-def tracked_settings(tree: Path, rev: str = "HEAD") -> TrackedSettings:
+def tracked_settings(tree: Path, rev: str = "HEAD",
+                     refused: tuple[str, ...] = ()) -> TrackedSettings:
     """The tracked settings at `rev` in `tree`; `bad_tracked_settings` if any key breaks the
-    guards (design 3.6). Read from git, so it works before anything is checked out."""
+    guards (design 3.6), or if `rev` tracks any of `refused` (the order's vendor's
+    `tracked_refused`). Read from git, so it works before anything is checked out."""
     listed = gitcmd.out("ls-tree", "--name-only", rev, "--", *SETTINGS_FILES, cwd=tree)
     out = TrackedSettings()
     problems: list[str] = []
+    if refused:
+        carried = gitcmd.out("ls-tree", "-r", "--name-only", rev, "--", *refused, cwd=tree)
+        problems += [f"{name}: the CLI's own project configuration may not be tracked"
+                     for name in sorted(set(carried.splitlines()))]
     for name in sorted(set(listed.splitlines())):
         text = gitcmd.out("show", f"{rev}:{name}", cwd=tree)
         try:
@@ -197,8 +203,8 @@ def order_roles(bundle_ref: str | None, home: Path | None = None,
     return lambda tree: v.prepare_tree(tree, bundle)
 
 
-def refresh_lead_checkout(clone: Path, cluster_id: str,
-                          home: Path | None = None) -> tuple[str, prepush.Guard]:
+def refresh_lead_checkout(clone: Path, cluster_id: str, home: Path | None = None,
+                          refused: tuple[str, ...] = ()) -> tuple[str, prepush.Guard]:
     """Re-assert the guard, fetch, check the new tree's tracked settings, then detach the
     clone's HEAD at `origin/cluster/<id>` (design 3.3: refreshed after each `integrated`).
     Returns that SHA and what `ensure_guard` repaired. The lead edits nothing, so this forces."""
@@ -206,7 +212,7 @@ def refresh_lead_checkout(clone: Path, cluster_id: str,
     gitcmd.run("fetch", "-q", "--prune", "origin", cwd=clone)
     ref = f"refs/remotes/origin/cluster/{layout.check_cluster_id(cluster_id)}"
     sha = gitcmd.out("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=clone)
-    tracked_settings(clone, sha)
+    tracked_settings(clone, sha, refused)
     gitcmd.run("checkout", "-q", "--force", "--detach", sha, cwd=clone)
     return sha, guard
 
@@ -234,10 +240,12 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
     _configure(clone, home, v.tree_excludes())
     gitcmd.run("fetch", "-q", "--prune", "origin", cwd=clone)
     _check_remote_default(clone, default_branch)
-    tracked_settings(clone, f"refs/remotes/origin/{default_branch}")  # before anything is pushed
+    refused = v.tracked_refused
+    # before anything is pushed
+    tracked_settings(clone, f"refs/remotes/origin/{default_branch}", refused)
     _ensure_cluster_branch(clone, branch, default_branch, home)
-    head, guard = refresh_lead_checkout(clone, cluster_id, home)
-    found = tracked_settings(clone, head)
+    head, guard = refresh_lead_checkout(clone, cluster_id, home, refused)
+    found = tracked_settings(clone, head, refused)
     # `git clone` made a local default branch; the clone keeps none, so no `push --all` or
     # stray checkout carries it
     if gitcmd.run("rev-parse", "-q", "--verify", f"refs/heads/{default_branch}", cwd=clone,

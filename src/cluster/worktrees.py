@@ -85,8 +85,9 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
                 f"refs/remotes/origin/cluster/{cluster_id}")
             gitcmd.run("worktree", "add", "-q", "--no-track", "-b", branch, str(path), base,
                        cwd=clone)
-    clones.tracked_settings(path)
-    vendors.of(order_row(conn, order_id)).trust(conn, order_id, [path], config=config,
+    v = vendors.of(order_row(conn, order_id))
+    clones.tracked_settings(path, refused=v.tracked_refused)
+    v.trust(conn, order_id, [path], config=config,
                                                 home=home)
     return path
 

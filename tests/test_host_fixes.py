@@ -16,7 +16,7 @@ import pytest
 from test_codex_blackbox import _group
 from test_host import bare, hdir, idle_after, made, state, transcript, wait_for  # noqa: F401
 
-from cluster import home, host, sessions
+from cluster import db, home, host, sessions
 from cluster.vendors import codex
 
 
@@ -104,6 +104,60 @@ def test_the_project_config_is_not_loaded(conn, made, fake_codex):  # noqa: F811
     assert fake_codex.calls()[-1]["hooks_on"]
 
 
+def _codex_order(conn, tmp_path, tracked: str | None):
+    from gitfix import commit_to, make_remote
+    from gitfix import order as add_order
+
+    bare = make_remote(tmp_path / "remote.git", "trunk")
+    if tracked:
+        commit_to(bare, "trunk", tracked, "[features]\nhooks = false\n")
+    add_order(conn, "o-1", "k-0000000a")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET vendor = 'codex'")
+    return bare
+
+
+@pytest.mark.parametrize("tracked", [".codex/config.toml", ".codex/hooks.json",
+                                     ".codex/rules/default.rules"])
+def test_a_codex_order_tracking_codex_config_is_refused(conn, tmp_path, tracked):
+    """F7: refused at setup as well, before anything is pushed"""
+    from gitfix import sha
+
+    from cluster import clones
+    from cluster.errors import VerbError
+
+    bare = _codex_order(conn, tmp_path, tracked)
+    with pytest.raises(VerbError) as e:
+        clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json")
+    assert e.value.error == "bad_tracked_settings"
+    assert any(tracked in p for p in e.value.fields["problems"])
+    assert sha(bare, "refs/heads/cluster/k-0000000a") is None
+
+
+def test_a_claude_order_may_track_codex_files(conn, tmp_path):
+    from gitfix import commit_to, new_cluster
+
+    from cluster import clones
+
+    bare, clone = new_cluster(conn, tmp_path)
+    commit_to(bare, "trunk", ".codex/config.toml", "x = 1\n")
+    assert clones.tracked_settings(clone.path, "refs/remotes/origin/trunk").files == []
+
+
+def test_a_codex_worktree_that_gained_codex_config_is_refused(conn, tmp_path):
+    from gitfix import commit_to
+
+    from cluster import clones, worktrees
+    from cluster.errors import VerbError
+
+    bare = _codex_order(conn, tmp_path, None)
+    clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json")
+    commit_to(bare, "cluster/k-0000000a", ".codex/rules/x.rules", "prefix_rule()\n")
+    with pytest.raises(VerbError) as e:
+        worktrees.add_task_worktree(conn, "o-1", "t-0000000b", config=tmp_path / "c.json")
+    assert e.value.error == "bad_tracked_settings"
+
+
 # -- F10: liveness is the lock; nothing unverified is signalled
 
 
@@ -164,34 +218,77 @@ def test_a_resume_after_a_killed_host_kills_its_turn_first(conn, made, fake_code
 # -- F24: a recorded turn is a signalling target only once verified
 
 
-@pytest.mark.parametrize("forge", ["other-group", "not-the-cli", "wrong-start", "own-group"])
+def _orphan(*args: str) -> int:
+    """A process running `args` whose parent has exited (an orphan, as a dead host leaves its
+    turn); skipped where an init subreaper, not pid 1, adopts orphans"""
+    sh = subprocess.run(["/bin/sh", "-c", '"$@" >/dev/null 2>&1 & echo $!', "sh", *args],
+                        capture_output=True, text=True, timeout=10, start_new_session=True)
+    pid = int(sh.stdout.strip())
+    deadline = time.monotonic() + 5
+    while host.proc_parent(pid) not in (1, None) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if host.proc_parent(pid) != 1:
+        os.kill(pid, signal.SIGKILL)
+        pytest.skip("orphans are adopted by a subreaper here, not by init")
+    return pid
+
+
+SLEEPER = (sys.executable, "-c", "import time; time.sleep(30)")
+
+
+@pytest.mark.parametrize("forge", ["none", "other-group", "own-group", "not-the-cli",
+                                   "wrong-start", "other-session", "other-tree", "not-orphan"])
 def test_a_forged_child_record_signals_nothing_else(tmp_path, forge):
     d = tmp_path / "hosts" / "s-1"
     d.mkdir(parents=True)
-    victim = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    markers = codex.Codex().child_markers(d, "/wt")
+    named = codex.Codex().child_markers(tmp_path / "hosts" / "s-2" if forge == "other-session"
+                                        else d, "/wt")
+    tree = "/other" if forge == "other-tree" else "/wt"
+    argv = (*SLEEPER, "-C", tree, "-c", f"x=[{named[0]}]")
+    direct = subprocess.Popen(argv, start_new_session=True) if forge == "not-orphan" else None
+    victim = direct.pid if direct else _orphan(*argv)
     bystander = subprocess.Popen(["sleep", "30"], start_new_session=True)
     try:
-        child = {"pid": victim.pid, "start": host.proc_start(victim.pid), "pgid": victim.pid}
-        cli = "sleep"
-        if forge == "other-group":  # the victim really runs the cli: only it may die
+        child = {"pid": victim, "start": host.proc_start(victim), "pgid": os.getpgid(victim)}
+        cli = os.path.basename(sys.executable)
+        if forge == "other-group":  # the victim really is the turn: only it may die
             child["pgid"] = bystander.pid
+        elif forge == "own-group":
+            child["pgid"] = os.getpgrp()
         elif forge == "not-the-cli":
             cli = "codex"
         elif forge == "wrong-start":
             child["start"] = "Mon Jan  1 00:00:00 2001"
-        else:
-            child["pgid"] = os.getpgrp()
         host.write_json(d / "state.json", {"child": child})
-        killed = host.kill_child(d, cli, wait=2)
+        killed = host.kill_child(d, cli, markers, wait=2)
         assert bystander.poll() is None  # never the recorded group's other members
-        if forge in ("other-group", "own-group"):
-            assert killed and victim.wait(5) is not None  # the verified pid alone
+        if forge in ("none", "other-group", "own-group"):
+            assert killed and host.proc_start(victim) is None
         else:
-            assert not killed and victim.poll() is None
+            assert not killed and host.proc_start(victim) is not None
     finally:
-        for p in (victim, bystander):
-            p.kill()
-            p.wait()
+        for proc in (bystander, direct):
+            if proc is not None:
+                proc.kill()
+                proc.wait()
+        try:
+            os.kill(victim, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_without_markers_nothing_is_signalled(tmp_path):
+    d = tmp_path / "hosts" / "s-1"
+    d.mkdir(parents=True)
+    victim = _orphan(*SLEEPER)
+    try:
+        host.write_json(d / "state.json", {"child": {
+            "pid": victim, "start": host.proc_start(victim), "pgid": os.getpgid(victim)}})
+        assert not host.kill_child(d, os.path.basename(sys.executable), (), wait=1)
+        assert host.proc_start(victim) is not None
+    finally:
+        os.kill(victim, signal.SIGKILL)
 
 
 def test_a_live_pid_must_run_this_directorys_host(conn, made, fake_codex):  # noqa: F811
