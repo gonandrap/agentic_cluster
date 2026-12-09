@@ -47,10 +47,11 @@ through the outage (design 3.2 "Upgrading while sessions work"). Steps:
    install that fails leaves the units stopped (never started on a broken install) and says
    so with the commands to run.
 
-Before step 6 the store is copied with SQLite's backup API to
+Before step 6 (the install) the store is copied with SQLite's backup API to
 `$CLUSTER_HOME/store-before-upgrade-<from commit>.db` (`backup` in the report). The new code
 migrates the store on its first open; the previous code refuses a store newer than it
-(`schema_too_new`). So when the store's schema version went up during the upgrade, a rollback
+(`schema_too_new`). So when the store's schema version (read before the install: from then on
+any `cluster` verb runs the new code) went up during the upgrade, a rollback
 is refused (`rollback.refused = "schema_moved"`, `rolled_back` false): the new code stays
 installed and its units running, and the report says so with the commands that go back by hand
 (stop the units, restore the copy, reinstall, start). Restoring the copy automatically is not
@@ -614,14 +615,16 @@ class Upgrade:
                              " and the wait ran out")
             self.runner.sleep(self.opts.poll_s)
         if not restart_only:
-            self.install_commit(url, sha)
-            self.check_commit(sha)
-            self.install = "verified"
+            # before the install: from it on the new code is on PATH, and any `cluster` verb
+            # run then migrates the store; the copy is the store `schema_before` describes
             self.schema_before = store_version(self.root)
             self.backup = backup_store(self.root,
                                        f"store-before-upgrade-{(self.commit or 'unknown')[:12]}.db")
             if self.backup is not None:
                 self.step("backed_up", path=str(self.backup), schema=self.schema_before)
+            self.install_commit(url, sha)
+            self.check_commit(sha)
+            self.install = "verified"
         started_at = self.runner.now()
         for u in self.starting:
             self.start(u)
