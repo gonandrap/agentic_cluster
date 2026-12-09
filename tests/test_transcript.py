@@ -125,3 +125,32 @@ def test_a_compaction_summary_continues_the_turn(tmp_path):
           assistant("b", input=2))
     u = transcript.usage(path)
     assert [(t.started_by, t.api_calls) for t in u.turns] == [("prompt", 2)]
+
+
+def _launch(use_id, *, background=True):
+    return {"type": "assistant", "message": {"id": f"m-{use_id}", "role": "assistant",
+            "content": [{"type": "tool_use", "id": use_id, "name": "Bash",
+                         "input": {"command": "sleep 9", "run_in_background": background}}]}}
+
+
+def _result(use_id, *, error=False):
+    return {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": use_id, "content": "x", "is_error": error}]}}
+
+
+def test_background_calls_pending_until_their_task_notification(tmp_path):
+    path = tmp_path / "t.jsonl"
+    assert transcript.background_pending(path) == 0  # missing file
+    assert transcript.background_pending(None) == 0
+    write(path, user("start"), _launch("u1"), _result("u1"), _launch("u2", background=False),
+          _result("u2"))
+    assert transcript.background_pending(path) == 1
+    write(path, _launch("u3"), _result("u3", error=True))  # refused: never started
+    assert transcript.background_pending(path) == 1
+    write(path, _launch("u4"), _result("u4"))
+    assert transcript.background_pending(path) == 2
+    write(path, user("<task-notification><status>completed</status></task-notification>"))
+    assert transcript.background_pending(path) == 1
+    write(path, user("<task-notification><status>completed</status></task-notification>"),
+          user("<task-notification><status>completed</status></task-notification>"))
+    assert transcript.background_pending(path) == 0  # an extra notification is ignored

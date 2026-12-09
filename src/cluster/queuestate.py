@@ -22,6 +22,9 @@ keys, one JSON value each:
                                      head (`redrive`)
     queue/<order_id>/ci_poll/<pr>    when a queued PR's checks were last read while the taken
                                      PR waited on its review (display `ci_state` only)
+    queue/<order_id>/review_read     {run, pr, task_id, at, head, task_head, base, review}: the
+                                     taken PR's last read while its review is pending
+                                     (`queue._take_due`)
     queue/<order_id>/final_read      {run, state, entered, since, at, main, head, pending,
                                      detail, fails, retry_at}: the last read of the PR to the
                                      default branch in `finishing` / `ready_for_main`, what it
@@ -138,6 +141,9 @@ class Ctx:
     #: how many re-drives one PR head gets before it is escalated (`redrive`)
     reviewer_idle_s: float = 900.0
     review_redrives: int = 3
+    #: The Claude session ids the roster reported `busy` on the supervisor's tick: an idle
+    #: reviewer among them is not re-driven (`redrive.check`)
+    busy_sessions: frozenset[str] = frozenset()
     #: Seconds between two reads of the PR to the default branch while the order waits in
     #: `ready_for_main` (`ready_poll_s` during its first `ready_slow_after_s` there,
     #: `ready_poll_slow_s` after), and while its CI is pending in `finishing` (`queue`)

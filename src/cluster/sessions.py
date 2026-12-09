@@ -954,7 +954,7 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     row = session_row(conn, sid)
     if row["state"] in TERMINAL or row["respawns"] == ABANDONED:
         pidless.pop(sid, None)
-        blocked.pop(sid, None)
+        _forget_blocked(blocked, sid)
     if row["state"] in TERMINAL:
         return Decision(sid, "none", row["state"])
     if row["respawns"] == ABANDONED:
@@ -968,7 +968,7 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     if entry is not None and entry.alive:
         pidless.pop(sid, None)
         return _watch(conn, row, entry, ts, blocked, stall_after, blocked_window, copies)
-    blocked.pop(sid, None)
+    _forget_blocked(blocked, sid)
     if row["stopped_at"] is not None or row["state"] in ("idle", "parked"):
         return Decision(sid, "keep", row["state"], copies=copies)
     from .reopen import resting
@@ -1044,7 +1044,7 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     from .reopen import resting
 
     if resting(conn, row):  # kept for a reopen after its merge: not live work, never flagged
-        blocked.pop(sid, None)
+        _forget_blocked(blocked, sid)
         if row["stalled_at"] is not None:
             with db.write(conn):
                 conn.execute("UPDATE sessions SET stalled_at = NULL WHERE session_id = ?"
@@ -1055,16 +1055,21 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     if entry.state == "blocked":
         hit = turn_usage_limit(row["transcript_path"])
         if hit is not None:
-            blocked.pop(sid, None)
+            _forget_blocked(blocked, sid)
             return Decision(sid, "error", row["state"], UsageLimit.code, copies, detail=hit)
     if entry.state == "blocked" and lead_waits_on_others(conn, row, ts):
-        blocked.pop(sid, None)
+        _forget_blocked(blocked, sid)
     elif entry.state == "blocked":
+        cleared = blocked.pop(sid + _CLEARED, None)
+        if cleared is not None and ts - cleared >= BLOCKED_QUIET_S:
+            _forget_blocked(blocked, sid)  # cleared long enough: a new episode
         since = blocked.setdefault(sid, ts)
         if ts - since >= blocked_window:
             reason, minutes = "blocked", int((ts - since) // 60)
-    else:
-        blocked.pop(sid, None)
+    elif sid in blocked:
+        cleared = blocked.setdefault(sid + _CLEARED, ts)
+        if ts - cleared >= BLOCKED_QUIET_S:
+            _forget_blocked(blocked, sid)
     waiting = row["role"] == "lead" and row["waiting_since"] is not None
     if reason is None and row["state"] == "working" and not waiting \
             and ts - activity >= stall_after:
@@ -1081,14 +1086,34 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
                              " AND stalled_at = ?", (sid, row["stalled_at"]))
         return Decision(sid, "keep", row["state"], copies=copies)
     if not flagged:
+        # one `blocked` event per continuous episode: hook activity clears `stalled_at`, but
+        # the episode it was told for goes on until the roster stops saying `blocked` for
+        # `BLOCKED_QUIET_S`
+        told = reason == "blocked" and blocked.get(sid + _TOLD) is not None
         with db.write(conn):
             cur = conn.execute("UPDATE sessions SET stalled_at = ? WHERE session_id = ?"
                                " AND stalled_at IS ?", (ts, sid, row["stalled_at"]))
-            if cur.rowcount == 1:
+            if cur.rowcount == 1 and not told:
                 events.append_for_order(conn, "stalled", row["order_id"], ts=ts,
                                         session_id=sid, minutes=minutes, reason=reason,
                                         role=row["role"], task_id=row["task_id"])
+        if reason == "blocked" and cur.rowcount == 1:
+            blocked[sid + _TOLD] = ts
     return Decision(sid, reason, row["state"], reason, copies)
+
+
+#: The roster must stop saying `blocked` this long before a new `blocked` episode (and its one
+#: `stalled` event) can start; a shorter gap continues the episode
+BLOCKED_QUIET_S = 300.0
+#: Suffixes of the caller's `blocked_since` keys that keep a session's episode: when the
+#: roster stopped saying `blocked`, and when the episode's event was emitted
+_CLEARED, _TOLD = "#cleared", "#told"
+
+
+def _forget_blocked(blocked: MutableMapping[str, float], sid: str) -> None:
+    """The session's blocked episode is over: its keys go"""
+    for k in (sid, sid + _CLEARED, sid + _TOLD):
+        blocked.pop(k, None)
 
 
 def _reconcile_unrecorded(conn: sqlite3.Connection, row: sqlite3.Row,

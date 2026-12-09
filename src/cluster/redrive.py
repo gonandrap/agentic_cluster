@@ -12,8 +12,9 @@ only while the order is `running` or `finishing` and not held in place). The ass
 - `spawning` or `working`: acting; never disturbed (one a pause stopped mid-turn is resumed by
   the supervisor's `unpause` stage).
 - `parked`: it asked a question; it waits on the answer, not on a re-drive.
-- `idle` (its turn ended, no verdict for this head): re-driven when the order is not limited
-  (`adapter.limited`: a hold, or a usage limit before its reset) and no mail is on its way to
+- any other, while the order is limited (`adapter.limited`: a hold, or a usage limit before its
+  reset): not re-driven (a start would be refused, and a re-drive spent for nothing).
+- `idle` (its turn ended, no verdict for this head): re-driven when no mail is on its way to
   it, on the one idle clock of `reopen._idle_s` (unpaused time since the latest of its turn's
   end, the last re-drive and the order's last resume):
   - at once when it has been idle since before the order's last resume (a pause lifted, by the
@@ -21,9 +22,14 @@ only while the order is `running` or `finishing` and not held in place). The ass
     re-driven, the first time promptly);
   - `ERROR_REDRIVE_S` after a turn that ended on an API error (`sessions.turn_error`); a turn
     that ended on the usage limit after the last resume is the limit itself: the queue waits for
-    the pause it brings (the `redrive` stage), never re-drives into it;
+    the pause it brings (the `redrive` stage), never re-drives into it, until its reset passes;
+    one with no reset time (none, or unparseable) counts as passed, the order not being
+    limited, and is re-driven on the plain idle rule below;
   - `reviewer_idle_s` (supervisor `Config`, default 15 minutes) after a turn that ended with
-    plain text and no `review` verb (the idle worker's class, 3.11).
+    plain text and no `review` verb (the idle worker's class, 3.11);
+  - never while the roster reports its process `busy` or its transcript has a background tool
+    call no task notification answered yet (`_still_busy`), until `BUSY_CEILING_S` of its idle
+    clock: then it is re-driven anyway.
 - `ended` or `lost` without a verdict: re-driven at once (a fresh reviewer).
 
 How: a reviewer that made no API call has no context worth keeping, and one that cannot be
@@ -31,7 +37,8 @@ resumed (no Claude id, ended, lost) has none to offer: it is ended and a **fresh
 spawned for the same head (`respawned`). One that worked and stopped mid-review keeps what it
 read: it is **woken** with its assignment by mail, which the `mail` stage delivers by guarded
 resume (`woken`); a resume refused or forked leaves it `lost`, and the next check spawns a
-fresh one.
+fresh one. A fresh reviewer is owed (`owe`) when the old one is detached and counted (`pay`)
+only once a new one started: a refused start consumes no re-drive.
 
 Bounded per PR head: `queue/<order_id>/redrive/<pr>` (`meta`) keeps `{sha, n, at, since,
 session_id, why, escalated_at}`; a new head starts again at 0. Past `review_redrives`
@@ -55,10 +62,11 @@ event `reason: turn_error` reaches the client.
 import json
 import re
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
-from . import db, events, orderwait, reopen, sessions
+from . import db, events, orderwait, reopen, sessions, transcript
 from . import queuestate as qs
 
 #: Re-drives of an assigned review per PR head, and of one session's error turns, by default
@@ -67,6 +75,9 @@ REDRIVES = 3
 ERROR_REDRIVE_S = 60.0
 #: Seconds a reviewer may sit idle with no verdict before it is re-driven, by default
 REVIEWER_IDLE_S = reopen.IDLE_S
+#: Seconds of its idle clock an idle reviewer the roster reports `busy`, or one waiting on a
+#: background task, is left alone; past it, it is re-driven as any idle reviewer (`_still_busy`)
+BUSY_CEILING_S = 3600.0
 #: The `stalled` reason of a review past its re-drives, and of a session's error turns
 REVIEW_STUCK, TURN_ERROR = "review_stuck", "turn_error"
 #: The mail that re-drives a session whose turn ended on an API error
@@ -96,10 +107,30 @@ def api_calls(row: sqlite3.Row) -> int:
         return 0
 
 
+def reset_at(text: str) -> float | None:
+    """The reset a usage-limit text gives (`|<unix seconds>`), None when it gives none"""
+    m = _RESET_UNIX.search(text or "")
+    return None if m is None else float(m.group(1))
+
+
 def limit_passed(text: str, now: float) -> bool:
     """A usage-limit text whose reset (`|<unix seconds>`) is already past"""
-    m = _RESET_UNIX.search(text or "")
-    return m is not None and float(m.group(1)) <= now
+    at = reset_at(text)
+    return at is not None and at <= now
+
+
+def _still_busy(s: sqlite3.Row, busy: Collection[str], idle: float) -> str | None:
+    """Why an idle reviewer is not woken although its idle clock ran out: the roster reports
+    its process `busy`, or its transcript has a background tool call no task notification has
+    answered (the CLI wakes it when that call ends: probe B). None when neither holds, or once
+    it has been so for `BUSY_CEILING_S` of its idle clock: a hung process is re-driven anyway"""
+    if idle >= BUSY_CEILING_S:
+        return None
+    if s["claude_session_id"] and s["claude_session_id"] in busy:
+        return "is busy"
+    if transcript.background_pending(s["transcript_path"]):
+        return "waits on a background task"
+    return None
 
 
 def _limited(conn: sqlite3.Connection, order_id: str, now: float) -> bool:
@@ -124,33 +155,37 @@ class Decision:
 
 def check(conn: sqlite3.Connection, order: sqlite3.Row, pr: sqlite3.Row, head: str,
           now: float, *, idle_after: float = REVIEWER_IDLE_S,
-          bound: int = REDRIVES) -> Decision:
+          bound: int = REDRIVES, busy: Collection[str] = ()) -> Decision:
     """Whether the reviewer assigned to `pr` (at `head`) will act by itself, and if not, how it
-    is re-driven (module docstring). Reads only"""
+    is re-driven (module docstring). `busy`: the Claude session ids the roster reports `busy`
+    this tick. Reads only"""
     oid, sid = order["order_id"], pr["reviewer_session_id"]
     s = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
     rec = record(conn, oid, int(pr["number"]), head)
     n = int(rec.get("n") or 0)
-    if s is None:
-        why, detail, fresh = "lost", "its session row is gone", True
-    elif s["state"] in ("spawning", "working"):
+    if s is not None and s["state"] in ("spawning", "working"):
         return Decision("act", "waiting for the review verdict", session_id=sid, redrives=n)
-    elif s["state"] == "parked":
+    if s is not None and s["state"] == "parked":
         return Decision("act", f"waiting for the review verdict (reviewer {sid} asked a "
                         "question)", session_id=sid, redrives=n)
+    if _limited(conn, oid, now):
+        # nothing starts or resumes now: a re-drive would be refused and still be counted
+        return Decision("wait", "waiting for the review verdict (the order is limited)",
+                        session_id=sid, redrives=n)
+    if s is None:
+        why, detail, fresh = "lost", "its session row is gone", True
     elif s["state"] in sessions.TERMINAL:
         why, detail, fresh = s["state"], f"it {s['state']} without a verdict", True
     else:  # idle: its turn ended with no verdict for this head
-        if _limited(conn, oid, now):
-            return Decision("wait", "waiting for the review verdict (the order is limited)",
-                            session_id=sid, redrives=n)
         turn = float(s["last_turn_at"] or s["created_at"])
         last_resume = orderwait.last_unpaused(conn, oid, now)
         resumed = (last_resume is not None and turn < last_resume
                    and float(rec.get("at") or 0.0) < last_resume)
         err = sessions.turn_error(s["transcript_path"])
+        limit_unknown = (err is not None and err[0] == sessions.TURN_USAGE_LIMIT
+                         and reset_at(err[1]) is None)
         if (err is not None and err[0] == sessions.TURN_USAGE_LIMIT and not resumed
-                and not limit_passed(err[1], now)):
+                and not limit_unknown and not limit_passed(err[1], now)):
             return Decision("wait", f"reviewer {sid} hit the usage limit: the order pauses "
                             "until its reset", session_id=sid, redrives=n)
         idle = reopen._idle_s(conn, order, sid, [turn, float(rec.get("at") or 0.0)], now)
@@ -160,6 +195,11 @@ def check(conn: sqlite3.Connection, order: sqlite3.Row, pr: sqlite3.Row, head: s
         if resumed:
             why, after = "resumed", 0.0
             detail = "idle since before the order's last resume"
+        elif err is not None and limit_unknown:
+            # no reset time to wait for, and the order is not limited: the normal idle rule
+            why, after = err[0], idle_after
+            detail = (f"its turn ended on {err[1][:120]} with no reset time; idle "
+                      f"{int(idle // 60)} min")
         elif err is not None:
             why, after, detail = err[0], ERROR_REDRIVE_S, f"its turn ended on {err[1][:120]}"
         else:
@@ -168,6 +208,10 @@ def check(conn: sqlite3.Connection, order: sqlite3.Row, pr: sqlite3.Row, head: s
         if idle < after:
             return Decision("wait", "waiting for the review verdict", session_id=sid,
                             redrives=n)
+        waiting = _still_busy(s, busy, idle)
+        if waiting is not None:
+            return Decision("wait", f"waiting for the review verdict (reviewer {sid} "
+                            f"{waiting})", session_id=sid, redrives=n)
         fresh = api_calls(s) == 0 or not s["claude_session_id"]
     if n >= bound:
         return Decision("escalated" if rec.get("escalated_at") else "escalate", why, detail,
@@ -191,6 +235,35 @@ def bump(conn: sqlite3.Connection, order_id: str, pr: sqlite3.Row, head: str, d:
                             pr=number, head_sha=head, session_id=d.session_id, action=action,
                             reason=d.why, detail=d.detail, redrives=n)
     return n
+
+
+def owe(conn: sqlite3.Connection, order_id: str, pr: sqlite3.Row, head: str,
+        d: Decision) -> None:
+    """Inside the caller's write: a fresh reviewer is owed for `pr` at `head` (the old one
+    detached); `pay` counts it once one started, so a refused start consumes no re-drive"""
+    db.require_write(conn)
+    number = int(pr["number"])
+    rec = record(conn, order_id, number, head)
+    qs.put(conn, key(order_id, number),
+           {**rec, "sha": head, "owed": {"session_id": d.session_id, "why": d.why,
+                                         "detail": d.detail}})
+
+
+def pay(conn: sqlite3.Connection, order_id: str, pr: sqlite3.Row, head: str,
+        now: float) -> tuple[str | None, str, int] | None:
+    """Inside the caller's write, a reviewer having started: the owed replacement (`owe`)
+    counted (`bump`, action `respawned`); (the replaced session id, why, the new count), None
+    when none was owed"""
+    rec = record(conn, order_id, int(pr["number"]), head)
+    owed = rec.get("owed")
+    if not isinstance(owed, dict):
+        return None
+    d = Decision("fresh", str(owed.get("why") or ""), str(owed.get("detail") or ""),
+                 owed.get("session_id"))
+    n = bump(conn, order_id, pr, head, d, "respawned", now)
+    qs.put(conn, key(order_id, int(pr["number"])),
+           {**record(conn, order_id, int(pr["number"]), head), "owed": None})
+    return d.session_id, d.why, n
 
 
 def wake_text(number: int, head: str, d: Decision) -> str:

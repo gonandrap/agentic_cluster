@@ -1165,7 +1165,7 @@ class Supervisor:
                     continue
                 if oid in self.queue_results:
                     out[oid] = self.queue_results.pop(oid)
-                t = threading.Thread(target=self._queue_thread, args=(oid,),
+                t = threading.Thread(target=self._queue_thread, args=(oid, self._busy()),
                                      name=f"queue-{oid}", daemon=True)
                 self.threads[oid] = t
                 t.start()
@@ -1185,7 +1185,8 @@ class Supervisor:
                                        ready_poll_s=self.config.ready_poll_s,
                                        ready_poll_slow_s=self.config.ready_poll_slow_s,
                                        ready_slow_after_s=self.config.ready_slow_after_s,
-                                       finish_poll_s=self.config.finish_poll_s)
+                                       finish_poll_s=self.config.finish_poll_s,
+                                       busy_sessions=self._busy())
                 except Exception as exc:  # this order's: the others still tick
                     if conn.in_transaction:
                         conn.rollback()
@@ -1198,11 +1199,18 @@ class Supervisor:
             raise failed  # every order ticked; the stage still reports the failure
         return out
 
-    def _queue_thread(self, oid: str) -> None:
+    def _busy(self) -> frozenset[str]:
+        """The Claude session ids this tick's roster read (if any) reports `busy` with a live
+        process: an idle reviewer among them is not re-driven (`redrive.check`)"""
+        return frozenset(r.session_id for r in self._roster or ()
+                         if r.alive and r.status == "busy")
+
+    def _queue_thread(self, oid: str, busy: frozenset[str] = frozenset()) -> None:
         conn = db.connect()
         try:
             r = queue.tick(conn, oid, sessions=SessionsAdapter(self.rt), home=self.rt.home,
-                           owner="supervisor", red_watch_s=self.config.red_watch_s,
+                           owner="supervisor", busy_sessions=busy,
+                           red_watch_s=self.config.red_watch_s,
                            reviewer_idle_s=self.config.reviewer_idle_s,
                            review_redrives=self.config.review_redrives,
                            ready_poll_s=self.config.ready_poll_s,
