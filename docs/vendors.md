@@ -186,11 +186,17 @@ sessions do):
   gemini dir included.
 - `vendor_config`: a write to a path with an agy customization root (`.agents`, `.agent`,
   `_agents`, `_agent`) as a component.
-- `agy_child`: running `agy` other than `--version` or `--help`.
+- `agy_child`: running `agy` other than `--version` or `--help`, by name (case-folded), by
+  path, behind a wrapper or runner, or by its looked-up path (`$(which agy)`).
 
 They apply where the Claude rules apply:
-- A tree reader (Grep, Glob, `grep -r`, `find`, ...) aimed at a directory above a vendor dir,
-  `~/.ssh` or `~/.config/gh` is refused.
+- A tree reader (Grep, Glob, `grep -r`, `ls -R`, `find`, ...) whose root, or a glob root's
+  literal prefix, is at, above or under a vendor dir, a login dir or the transcripts is refused.
+  Both sides are compared as named and by their real paths, so a link above a vendor dir, or a
+  vendor dir that is a link, changes nothing.
+- A glob whose leading components match a vendor dir or a login dir names it, whatever follows
+  (`cat ~/.gemin?/oauth_creds.json`).
+- A read through a link into a vendor dir is refused, as one into the transcripts or a login.
 - Text the guard cannot parse as commands (interpreter code, an opaque program, substitution
   output) is refused when it names `agy` (a word, or a path ending in `/agy`), a vendor dir
   (absolute or `~/` form), `.gemini`, or a customization root as a path component.
@@ -234,5 +240,5 @@ CONTRADICTED or UNKNOWN. The probe rows were checked once by hand.
 | `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
 | Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
 | A new `agy acp` loads a conversation; after `session/close` a prompt is `-32002` and a load works | smoke; probe |
-| `--sandbox` refuses shell writes into the session's own tree, with `--add-dir` too | probe (so it is not used: V18) |
+| `--sandbox` refuses shell writes into the session's own tree, with `--add-dir` too | probe (so it is not used: V27) |
 | The shapes of an auth failure and of a usage limit | UNKNOWN: not provoked |

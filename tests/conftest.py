@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import tempfile
 import time
 import zlib
 from collections.abc import Callable, Iterator
@@ -35,6 +36,25 @@ def _shard(config: pytest.Config, items: list[pytest.Item]) -> None:
     if drop:
         config.hook.pytest_deselected(items=drop)
         items[:] = keep
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Every test's tmp directory lies outside the guards' write area. On Linux the system
+    temp dir is `/tmp`, a write area (`guards.TMP_ROOTS`): a test's cluster home and the
+    "outside" places it names would all be writable there, as they are not on macOS
+    (`/private/var/folders`). Then pytest's temp root moves to the user's cache directory
+    (`PYTEST_DEBUG_TEMPROOT`, which xdist's workers inherit through `--basetemp`)"""
+    from cluster import guards
+
+    if config.option.basetemp or os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+        return
+    temp = os.path.realpath(tempfile.gettempdir())
+    if not any(temp == r or temp.startswith(r + "/") for r in guards.TMP_ROOTS):
+        return
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    root = Path(cache) / "agentic-cluster-pytest"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(root)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

@@ -31,6 +31,11 @@ flags the settings file's `env` supplies it. Never by anything a tool call's com
   when first seen; the session goes `working` to `idle` (a `parked` one stays parked). They
   write no usage: the sessions step's `record_usage` is the only writer of those columns.
 
+A PreToolUse run has a hard deadline (`guards.HOOK_DEADLINE_S`, read when the run starts): a
+watchdog thread sleeps it out and, if the run has not finished, writes the refusal
+(`over_budget`) to stderr and ends the process with exit 2 (`os._exit`), so a check stuck in a
+system call no signal interrupts (a hung network mount) still refuses in time.
+
 PostToolUse, Stop and StopFailure never block: a failure is one line on stderr and exit 0.
 An event name the hook does not know exits 2 when the payload is shaped like a PreToolUse
 (fail closed), 0 otherwise. The hook never creates the store: without one a verb call is
@@ -40,6 +45,7 @@ refused, and the other events do nothing.
 import json
 import os
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
@@ -105,7 +111,52 @@ def main(verb: str, argv: list[str]) -> int:
     except ValueError as e:
         print(f"cluster: refused (identity): {e}", file=sys.stderr)
         return 2 if _event_of(argv, raw) in (PRE, None) else 0
-    return run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+    done = _watchdog(guards.HOOK_DEADLINE_S) if _maybe_pre(argv, raw) else None
+    try:
+        return run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+    finally:
+        if done is not None:
+            sys.stdout.flush()
+            done()
+
+
+def _maybe_pre(argv: Sequence[str], raw: str) -> bool:
+    """Whether the run may decide a tool call: anything but a known non-blocking event"""
+    try:
+        return _event_of(argv, raw) not in (POST, STOP, STOP_FAILURE)
+    except Exception:  # noqa: BLE001 - when unsure, the deadline holds
+        return True
+
+
+def _watchdog(deadline: float) -> Callable[[], None]:
+    """Start a daemon thread that refuses the call and exits (2) `deadline` seconds from now
+    unless the returned function was called first. The check and the exit happen under one
+    lock, so a run that finished first is never refused after the fact"""
+    lock = threading.Lock()
+    finished = False
+
+    def fire() -> None:
+        if done_event.wait(deadline):
+            return
+        with lock:
+            if finished:
+                return
+            line = (f"cluster: refused (over_budget): the guard did not decide within "
+                    f"{deadline:g}s\n")
+            try:
+                os.write(2, line.encode())
+            finally:
+                os._exit(2)
+
+    def done() -> None:
+        nonlocal finished
+        with lock:
+            finished = True
+        done_event.set()
+
+    done_event = threading.Event()
+    threading.Thread(target=fire, name="hook-deadline", daemon=True).start()
+    return done
 
 
 def _check_agent(conn: Any, session_id: str, agent_type: str | None, *,

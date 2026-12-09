@@ -124,6 +124,32 @@ def test_guard_refuses_recursive_reads_above_vendor_dirs(tmp_path):
     assert _bash(s, f"grep -r x {s['user_home']}/.ssh") == "credentials"
 
 
+def test_guard_refuses_globs_and_links_that_reach_vendor_dirs(tmp_path):
+    s = spec(tmp_path / "deep" / "ch")
+    deep, home, tree = tmp_path / "deep", s["user_home"], s["cwd"]
+    # a glob reaches what lies under its literal prefix, and names what it matches
+    for command in (f"grep -r x {deep}/ch.a*", f"ls -R {deep}/ch.ag?",
+                    f"cat {deep}/ch.ag?/k/x", f"cat {deep}/*.agy/k/x"):
+        assert _bash(s, command) == "vendor_dir", command
+    for command in (f"cat {home}/.gemin?/oauth_creds.json", f"ls -R {home}/.gem*",
+                    f"cat {home}/.ss?/id_ed25519"):
+        assert _bash(s, command) is not None, command
+    # a link above a vendor dir, and a vendor dir that is a link, by their real paths
+    (tmp_path / "up").symlink_to(deep)
+    (tmp_path / "store" / "r").mkdir(parents=True)
+    deep.mkdir(exist_ok=True)
+    (deep / "ch.agy").symlink_to(tmp_path / "store" / "r")
+    guards._place_realpath.cache_clear()  # noqa: SLF001 - a hook is one process per call
+    for target in (tmp_path / "up", tmp_path / "store"):
+        assert _bash(s, f"grep -r x {target}") == "vendor_dir", target
+        d = guards.decide("Grep", {"pattern": "x", "path": str(target)}, guards.context(
+            agy.identity_env(s["cluster_home"], SID, "worker", s["branch"], home), tree))
+        assert d.refusal is not None and d.refusal.rule == "vendor_dir", (target, d)
+    # a glob in the session's own tree stays allowed
+    assert _bash(s, f"grep -r x {tree}/src*") is None
+    assert _bash(s, "cat src/*.py") is None
+
+
 def test_guard_folds_case_for_vendor_roots_and_dirs(cluster_home):
     s = spec(cluster_home)
     tree, home = s["cwd"], s["user_home"]

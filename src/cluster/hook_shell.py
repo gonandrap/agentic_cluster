@@ -12,6 +12,13 @@ variables the caller passes plus any `NAME=value` assigned earlier in the same c
 Everything else (`$1`, `${x:-y}`, `$(...)`, arithmetic, an unknown variable) leaves OPAQUE in
 the word, so the guard can tell "this word is not what it looks like" from a literal.
 Unbalanced quotes or parentheses raise ParseError; the guard then falls back to a mention scan.
+
+zsh (the shell Codex and Claude Code run on macOS) reads some text differently from bash in ways
+that run code or name a program: parameter flags `${(e)...}`, `${~x}`, `${=x}`, `$~x`, nested
+`${${x}}`, `$[...]`, `=prog` at a word's start, a glob qualifier or `=(...)` (a `(` that
+continues a word, or opens one inside a command's words), and the `>!` redirection. These
+raise ZshSyntax, which the guard refuses (`zsh_syntax`) whatever the vendor: agents write
+plain POSIX sh. A bash array assignment `x=(a b)` makes `x` unknown.
 """
 
 import re
@@ -28,6 +35,8 @@ WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _REDIRECTS = WRITE_REDIRECTS | {"<", "<<<", ">&", "<&"}
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.S)
+#: The start of an array assignment, `NAME=(` / `NAME+=(`
+_ARRAY = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=")
 _ANSI = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b",
          "f": "\f", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 MAX_NESTED = 64
@@ -35,6 +44,19 @@ MAX_NESTED = 64
 
 class ParseError(ValueError):
     """A command line the lexer cannot split with confidence"""
+
+
+class ZshSyntax(ParseError):
+    """A construct zsh reads differently from POSIX sh, in a way that can run code or name a
+    program (module docstring): refused, never a mention scan"""
+
+
+#: Reserved words after which a `(` opens a subshell (`time` is one in bash and zsh)
+_SUBSHELL_AFTER = frozenset({"if", "then", "else", "elif", "while", "until", "do", "!", "{",
+                             "time"})
+
+#: zsh's expansions that bash has not: flags, `~`/`=`/`^`/`+` forms, nested, `$[...]`
+ZSH_DOLLAR = re.compile(r"\$\{[(~=^+$]|\$[~=^+][A-Za-z_{(]|\$\[")
 
 
 @dataclass
@@ -192,6 +214,8 @@ class _Lexer:
                 self.i += 1
             elif c in ";&|()<>":
                 self.operator()
+            elif c == "=" and not self.started and re.match(r"=[\w./(-]", s[self.i:]):
+                raise ZshSyntax("`=prog` at a word's start (zsh's program path expansion)")
             else:
                 self.add(c)
                 self.glob_in_word = self.glob_in_word or c in "*?["
@@ -206,6 +230,14 @@ class _Lexer:
     def operator(self) -> None:
         s = self.s
         op = next(o for o in _OPERATORS if s.startswith(o, self.i))
+        if op == "(" and self.started and _ARRAY.fullmatch("".join(self.buf)):
+            self.array()
+            return
+        if (op == "(" and (self.started or self.cmd.words) and not self.after_keywords()
+                and not self.function_parens()):
+            raise ZshSyntax("a `(` inside a command's words (a zsh glob qualifier or `=(...)`)")
+        if op in (">", ">>", "&>", "&>>") and s.startswith("!", self.i + len(op)):
+            raise ZshSyntax("the `>!` redirection")
         if op in ("<(", ">("):
             end = _balanced(s, self.i + 1)
             self.nest(s[self.i + 2:end])
@@ -226,6 +258,42 @@ class _Lexer:
             return
         self.i += len(op)
         self.end_command(op)
+
+    def after_keywords(self) -> bool:
+        """A `(` that starts a command after reserved words only (`if (`, `while (`, `! (`,
+        `time (`, `{ (`, `then (`...): a subshell, as bash and zsh read it, never a glob"""
+        words = self.cmd.words
+        return not self.started and all(
+            w.raw == w.text and (w.text in _SUBSHELL_AFTER or (
+                w.text == "-p" and k and words[k - 1].text == "time"))
+            for k, w in enumerate(words))
+
+    def function_parens(self) -> bool:
+        """`name()` / `name ()` / `function name ()` opening a function definition, or a `(`
+        inside `[[ ... ]]` or a `case` pattern: not a zsh glob"""
+        words = [w.text for w in self.cmd.words]
+        if words[:1] == ["[["] or (words[:1] == ["case"] and "in" in words):
+            return not self.started
+        name = "".join(self.buf) if self.started else (words[-1] if words else "")
+        before = words if not self.started else [*words, name]
+        if not (_NAME.fullmatch(name) or re.fullmatch(r"[\w.:-]+", name)):
+            return False
+        if len(before) not in (1, 2) or (len(before) == 2 and before[0] != "function"):
+            return False
+        return bool(re.match(r"\(\s*\)", self.s[self.i:]))
+
+    def array(self) -> None:
+        """`NAME=(...)`: a bash or zsh array; its elements are words the guard does not
+        follow, so the name becomes unknown (OPAQUE); substitutions in it are still checked"""
+        s = self.s
+        end = _balanced(s, self.i)
+        body = s[self.i + 1:end]
+        for sub in substitutions(body):
+            self.nest(sub)
+        if ZSH_DOLLAR.search(body):
+            raise ZshSyntax("a zsh expansion in an array")
+        self.add(OPAQUE)
+        self.i = end + 1
 
     def double_quoted(self) -> None:
         s, n = self.s, self.n
@@ -253,6 +321,8 @@ class _Lexer:
     def dollar(self, in_dq: bool) -> None:
         s, n, i = self.s, self.n, self.i
         nxt = s[i + 1] if i + 1 < n else ""
+        if ZSH_DOLLAR.match(s, i):
+            raise ZshSyntax(f"the zsh expansion {s[i:i + 3]!r}")
         if nxt == "(":
             end = _balanced(s, i + 1)
             body = s[i + 2:end]
@@ -362,6 +432,8 @@ class _Lexer:
                 raise ParseError(f"here-document not closed by {delim!r}")
             body = "\n".join(lines)
             cmd.heredocs.append(body)
+            if expand and ZSH_DOLLAR.search(body):
+                raise ZshSyntax("a zsh expansion in a here-document")
             if expand:
                 for sub in substitutions(body):
                     self.nest(sub)
