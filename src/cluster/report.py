@@ -486,7 +486,7 @@ def render_orders(r: dict[str, Any]) -> str:
                    "estimated", "gaps"], rows)
     out.append("  usd*: incomplete (a gap may hide dollars: unpriced calls, subagents not"
                " read yet or capped, client lead not measured, ...); gaps: `--json` names"
-               " them")
+               " them. Lead usage naming no order is per project, below, never a gap")
     rc = r["reconciliation"]
     cl = rc["cluster"]["overall"]
     out += ["", f"cluster sessions: {_n(cl['store']['api_calls'])} calls in the store, "
@@ -505,8 +505,42 @@ def render_orders(r: dict[str, Any]) -> str:
                    f" {_n(o['uncounted']['api_calls'])} = {_n(o['sum']['api_calls'])} calls;"
                    f" read {_n((o['read'] or {}).get('api_calls'))}"
                    + {True: "", False: " (NOT BALANCED)", None: ""}[o["balanced"]])
+    out += _project_total_lines(rc.get("projects"))
     out += _aggregate_lines(r.get("phase_aggregates"))
     return "\n".join(out)
+
+
+def _project_total_lines(pt: dict[str, Any] | None) -> list[str]:
+    """Per project, the lead usage tied to no order (all time), then the identity: the orders'
+    totals + project-level leftovers = the reconciled total, per project and overall"""
+    if pt is None:
+        return []
+    out = [""]
+    for p, b in pt["projects"].items():
+        nt = b["lead_not_tied_to_an_order"]
+        if not nt["measured"]:
+            out.append(f"{p}: lead usage not tied to an order: not measured")
+            continue
+        u = nt["usage"]
+        out.append(f"{p}: lead usage not tied to an order (all time): {_n(u['api_calls'])}"
+                   f" calls, input {_k(u['input'])}, cache read {_k(u['cache_read'])}, cache"
+                   f" write {_k(u['cache_write'])}, output {_k(u['output'])},"
+                   f" ~{_usd(nt['usd'])}")
+
+    def identity(name: str, b: dict[str, Any]) -> str:
+        left = b["leftovers"]
+        others = sum(v["usd"] for k, v in left.items() if k != "lead_not_tied_to_an_order")
+        return (f"{name}: orders {_usd(b['orders']['usd'])} + lead not tied to an order"
+                f" {_usd(left['lead_not_tied_to_an_order']['usd'])} + other project-level"
+                f" {_usd(others)} = {_usd(b['sum_of_parts']['usd'])}; reconciled total"
+                f" {_usd(b['reconciled_total']['usd'])}"
+                + ("" if b["balanced"] else " (NOT BALANCED)"))
+
+    out += [identity(p, b) for p, b in pt["projects"].items()]
+    out.append(identity("overall", pt["overall"]))
+    out.append("  (orders pushed in the window; client lead all time; other project-level:"
+               " lead turns on orders not listed, other sessions, ignored, uncounted)")
+    return out
 
 
 def _aggregate_lines(ag: dict[str, Any] | None) -> list[str]:

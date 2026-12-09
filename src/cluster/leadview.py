@@ -23,8 +23,10 @@ other_sessions + ignored + uncounted = every distinct call the client read.
 
 Additive: `order_block`'s `subagents` (`{usage, by_model, estimated_usd}`: the lead's subagents
 on the order, the same part as `subagent_usage`, as their own line), `project_block`'s
-`subagents` (`{attributed, unattributed, estimated_usd}`), and `reconcile` (`report --orders`:
-the buckets against `lead_usage.read`, the client's count of every distinct call read).
+`subagents` (`{attributed, unattributed, estimated_usd}`) and `scope: "all_time"`, `reconcile`
+(`report --orders`: the buckets against `lead_usage.read`, the client's count of every distinct
+call read), and `project_parts` (`report --orders`' project totals: the buckets split into the
+listed orders' part and the project-level leftovers).
 """
 
 import json
@@ -172,7 +174,9 @@ def project_block(state: dict[str, Any], project: str,
             "unpriced_models": prices.unpriced(whole, table),
             "other_sessions": _other([o for o in (lu.get("other") or {}).values()
                                       if o.get("project") == project], table),
-            "read_at": lu.get("read_at")}
+            "read_at": lu.get("read_at"),
+            # the client's buckets are not dated: every figure above covers all time
+            "scope": "all_time"}
 
 
 #: The client's buckets, as the reconciliation names them
@@ -236,6 +240,37 @@ def reconcile(state: dict[str, Any], table: prices.Table, projects: Iterable[str
     overall["balanced"] = None if read is None else _exact(whole) == _exact(_merge([read]))
     return {"scope": "all_time", "read_at": lu.get("read_at"), "projects": per,
             "overall": overall}
+
+
+#: The parts of a project's client-lead usage that no listed order's total holds, as
+#: `project_parts` names them
+LEFTOVERS = ("lead_not_tied_to_an_order", "lead_on_unlisted_orders", "other_sessions",
+             "ignored", "uncounted")
+
+
+def project_parts(state: dict[str, Any], project: str | None, listed: Iterable[str]
+                  ) -> dict[str, dict[str, dict[str, Any]]] | None:
+    """A project's client-lead buckets (`project` None: every project's) as exact counts per
+    model (`api_units`), split by where `report --orders` puts them: `lead_on_listed_orders`
+    (inside the listed orders' totals) and the `LEFTOVERS` (project-level: turns naming no
+    order, turns naming orders not listed, other sessions' turns, ignored, uncounted). Their
+    sum is every call of the project the client read. All time. Null when not measured"""
+    lu = _measured(state)
+    if lu is None:
+        return None
+    listed = set(listed)
+    orders = [(oid, r) for oid, r in (lu.get("orders") or {}).items()
+              if project is None or r.get("project") == project]
+    return {
+        "lead_on_listed_orders": _merge(r.get("by_model") for oid, r in orders
+                                        if oid in listed),
+        "lead_not_tied_to_an_order": _merge(r.get("by_model") for r in _records(
+            lu, "unattributed", project)),
+        "lead_on_unlisted_orders": _merge(r.get("by_model") for oid, r in orders
+                                          if oid not in listed),
+        "other_sessions": _merge(r.get("by_model") for r in _records(lu, "other", project)),
+        "ignored": _merge(r.get("by_model") for r in _records(lu, "ignored", project)),
+        "uncounted": _merge(r.get("by_model") for r in _records(lu, "uncounted", project))}
 
 
 def add_usage(a: dict[str, Any], b: dict[str, Any] | None) -> dict[str, Any]:

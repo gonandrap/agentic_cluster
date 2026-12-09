@@ -459,33 +459,47 @@ as gaps, never as backfilled numbers. Fields:
 | `ready_for_main_s` | unpaused time at `ready_for_main`, waiting for the human merge |
 | `working_s` | `wall_s` minus the union of the spans above (held before release, paused, at `ready_for_main`, waiting on orders), each second counted once where they overlap |
 | `usd_total` | the priced parts summed; null, never 0, when no call could be priced |
-| `usd_complete` | every call read was priced and no gap can hide dollars: false whenever `known_gaps` holds any reason but `order_still_running` and `no_usage_measured` (else `usd_total` is the priced part and `known_gaps` says why; the text listing marks it `*`) |
+| `usd_complete` | nothing is missing from `usd_total`: every session that worked on the order (the cluster lead, workers, reviewers, the integrator and all their subagents) is counted and priced, and the project lead's turns that NAME this order are counted and priced. It says nothing about the project lead's usage that names no order: that is a project figure (`report --orders`' `reconciliation.projects`), never a gap of an order. True when every call read was priced and `known_gaps` holds no reason that makes the figure incomplete (the list below says which do: all but `no_usage_measured`; an order not yet ended is incomplete, `order_still_running`, its figure still growing). Else `usd_total` is the priced part and `known_gaps` says why; the text listing marks it `*`. Not the same as `estimated`: complete = nothing missing, estimated = some of it is apportioned or list-priced |
 | `usd_cluster` | the cluster roles' part |
 | `usd_by_role` | `{lead, workers, reviewers, integrator, client_lead}` (and any other role by name): `{usd, subagents, sessions}`; `usd` includes its `subagents` part; 0.0 for no call, null for calls none of which is priced |
 | `roles` | per cluster role: `{sessions, usage, usd, own: {usage, by_model, usd}, subagents: {usage, by_model, usd}}` |
 | `client_lead` | null when not measured, else `{usage, by_model, usd, subagents: {usage, by_model, usd}}` (the project lead's share, its own subagents apart) |
 | `tokens_by_class` | `{input, cache_read, cache_write, cache_write_5m, cache_write_1h, output, api_calls}` over every contributor (calls may be fractional: the client lead's) |
 | `models` | per model: its counts and `estimated_usd` |
-| `estimated` | true when any part is an estimate or split share (the client lead's turn attribution); the cluster sessions' own and subagent transcripts are measured |
+| `estimated` | true when any part is an estimate or split share: the client lead's share is apportioned (each lead turn's cost split equally among the orders it names), so it stays `estimated` even when `usd_complete` is true; the cluster sessions' own and subagent transcripts are measured. Every dollar is a list-price estimate either way |
 | `coverage` | `contributors` (each session `{kind: session}`, each counted session's `{kind: subagents}` (with `files, missing, skipped_lines, uncounted, capped_files, capped_bytes, pending_files, pending_bytes, lost_files, lost_bytes, error`), and `{kind: client_lead}`, each with `status`: `measured`, `partial` or `missing`, and its `gaps`), `sessions`, `sessions_with_usage`, `sessions_ratio`, `calls_read`, `calls_priced`, `calls_priced_ratio` |
 | `known_gaps` | sorted reasons, below |
 | `lead_spend` | the cluster lead's spend `waiting` (paused, held in place, waiting on other orders, at `ready_for_main`) versus `working` (`{api_calls, input, cache_read, cache_write, output, usd, usd_complete}` each), `unplaced` (`{api_calls, usd}`: lead calls with no time to place them, e.g. counted before `counted` existed), `estimated: true`, `method`. Each counted chunk of a lead transcript (a `session` event's `counted`) is spread evenly over `calls_first_at`..`calls_last_at` (else placed at the event's time), each lead subagent file over its first..last call; the share inside waiting time is `waiting`. A chunk's dollars: at its model's prices when the session ran one model, else its share by calls of the session's dollars |
 | `prices_as_of` | the price table's date |
 | `phases` | additive: the order's life split into phases, net of pauses ("Order phases", below) |
 
-`known_gaps`: `session_without_transcript` (a session with no counted usage), `pre_feature_session`
-(counted before per-model counts: tokens kept, not priced), `model_unpriced`, `cache_write_unsplit`
-(cache writes without their 5m/1h split: not priced), `subagents_not_counted` (a session whose
-subagents were never read: its order ended before subagent counting existed), `subagents_pending`
-(bytes not read yet, read at the next ticks), `subagents_lost` (bytes of a file known and never read, gone, truncated or replaced),
-`subagents_capped` (a file past `subagent_file_cap`: its rest
-is never read), `subagents_unreadable` (a subagent file never read, or a read error),
-`subagents_uncounted` (past the per-order id bound), `skipped_lines` (a subagent file's or the project
-lead's), `client_not_measured` (no client state), `lead_not_sighted` (the client measured the lead
-but nothing was attributed to the order), `lead_transcript_missing`,
-`lead_turns_unattributed_in_project` (the project lead has turns naming no order: some may be
-this order's), `lead_calls_uncounted` (past the client's id bound), `order_still_running`,
-`no_usage_measured`.
+`known_gaps`, each with whether it makes `usd_complete` false ("incomplete") or not:
+
+| Gap | Meaning | Incomplete |
+|---|---|---|
+| `session_without_transcript` | a cluster session with no counted usage | yes |
+| `pre_feature_session` | counted before per-model counts: tokens kept, not priced | yes |
+| `model_unpriced` | a model the price table does not list: its calls are not priced | yes |
+| `cache_write_unsplit` | cache writes without their 5m/1h split: not priced | yes |
+| `subagents_not_counted` | a session whose subagents were never read (its order ended before subagent counting existed) | yes |
+| `subagents_pending` | subagent bytes not read yet, read at the next ticks | yes (until read) |
+| `subagents_capped` | a subagent file past `subagent_file_cap`: its rest is never read | yes |
+| `subagents_lost` | bytes of a subagent file known and never read, then gone, truncated or replaced | yes |
+| `subagents_unreadable` | a subagent file never read, or a read error | yes |
+| `subagents_uncounted` | subagent calls past the per-order id bound | yes |
+| `skipped_lines` | over-long lines skipped in a subagent file or a project lead transcript | yes |
+| `client_not_measured` | no client state: the client lead's share is unknown | yes |
+| `lead_not_sighted` | the client measured the lead but nothing was attributed to the order | yes |
+| `lead_transcript_missing` | a project lead transcript the client could not read | yes |
+| `lead_calls_uncounted` | project lead calls past the client's id bound | yes |
+| `order_still_running` | the order has not ended: its figures still grow | yes (until it ends: merged, cancelled or failed) |
+| `no_usage_measured` | no call was measured for the order | no (`usd_total` is null) |
+
+`lead_transcript_missing`, `lead_calls_uncounted` and the project lead's `skipped_lines` come from
+project-wide, all-time client figures: they mark every order of the project while they last,
+because what they lost may name the order. The project lead's turns naming no order are not a gap
+(the former `lead_turns_unattributed_in_project` is gone): they are no order's by definition, and
+`report --orders` reports them once per project.
 
 **Order phases** (additive; `src/cluster/phases.py`; `cost.phases`). Every second from the
 order's push to its end (now while it runs, `open: true`) is in exactly one phase, the first rule
@@ -593,7 +607,7 @@ episodes_end_estimated}, review: {blocked, stalled, active, blocked_episodes, st
 episodes_end_unknown, end_estimated, episodes_end_estimated}}`, each time figure in the same `{orders, total_s, mean_s,
 median_s, excluded_null}` form and each count a sum.
 
-`report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
+`report --orders` adds `reconciliation: {cluster, client_lead, projects}`. `cluster` (`kind: sum_of_parts`): per project and
 `overall`, `store` (every cluster-session call of the listed orders, own transcripts and
 subagents, summed straight from the store) against `sum_over_orders` (the cost objects'
 roles), `balanced` when equal. It checks the cost objects' arithmetic, not the counters: that the
@@ -604,6 +618,22 @@ other_sessions, ignored, uncounted`, their `sum`, `attributed_to_listed_orders` 
 `estimated_usd`; `overall` the same over every project plus `read` (the client's independent count
 of every distinct call read, `lead_usage.read`; on a client state from before it, it starts from
 the buckets' sum, `read_since`) and `balanced` (the sum equals `read` exactly, tokens and calls).
+
+`projects` (additive; nothing disappears by moving lead usage off the orders): `period: {orders:
+"pushed in the window", client_lead: "all_time"}`, `client_lead_read_at`, and per project (and
+`overall`, the listed projects summed) `orders` (the listed orders' `tokens_by_class` and
+`usd_total` summed, `orders`, `orders_usd_complete`), `lead_not_tied_to_an_order` (the project
+lead's turns naming no order: `{usage: {input, cache_read, cache_write, output, api_calls}, usd,
+estimated_usd, unpriced_models, period: "all_time", read_at, measured}`), `leftovers` (every
+project-level part no listed order holds, each `{usage, usd}`: `lead_not_tied_to_an_order`,
+`lead_on_unlisted_orders` (lead turns naming orders outside the window), `other_sessions`,
+`ignored`, `uncounted`), `sum_of_parts` (orders + leftovers), `reconciled_total` (rebuilt apart
+from the cost objects: every cluster session of the listed orders straight from the store, own
+transcript and subagents, plus every client-lead call of the project), `difference_usd` and
+`balanced` (tokens equal exactly, calls within rounding, dollars within a cent). Dollars are the
+priced part on both sides. The text listing prints one "lead usage not tied to an order" line per
+project and the identity per project and overall. `report --order`'s `client_lead_project` adds
+`scope: "all_time"`.
 
 ## 3. Internals
 

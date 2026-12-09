@@ -740,7 +740,10 @@ def test_mixed_measured_and_estimated_parts_with_the_lead_subagents_apart(conn, 
     r = _report(cli)
     c = r["cost"]
     assert c["estimated"] is True
-    assert "lead_turns_unattributed_in_project" in c["known_gaps"]
+    # lead turns naming no order are a project figure, never a gap on the order
+    assert "lead_turns_unattributed_in_project" not in c["known_gaps"]
+    assert r["client_lead_project"]["unattributed"]["api_calls"] == 1
+    assert r["client_lead_project"]["scope"] == "all_time"
     lead_usd = _usd((OPUS, _c(inp=1000)), (OPUS, _c(inp=50)))
     assert c["usd_by_role"]["client_lead"]["usd"] == lead_usd
     assert c["usd_by_role"]["client_lead"]["subagents"] == _usd((OPUS, _c(inp=50)))
@@ -750,7 +753,7 @@ def test_mixed_measured_and_estimated_parts_with_the_lead_subagents_apart(conn, 
     proj = r["client_lead_project"]["subagents"]
     assert proj["unattributed"]["api_calls"] == 1 and proj["attributed"]["api_calls"] == 1
     statuses = {x["kind"]: x["status"] for x in c["coverage"]["contributors"]}
-    assert statuses["client_lead"] == "partial" and statuses["session"] in (
+    assert statuses["client_lead"] == "measured" and statuses["session"] in (
         "measured", "missing")
     capsys.readouterr()
     assert main(["report", "--order", "o-1"]) == 0
@@ -843,6 +846,153 @@ def test_usd_complete_only_when_no_gap_can_hide_dollars(conn, tmp_path, cli, clu
                            "sessions": ["lead-1"]}}})
     c = _report(cli)["cost"]
     assert c["known_gaps"] == [] and c["usd_complete"] is True
+
+
+def _measured_order(conn, tmp_path, oid: str = "o-1", *, state: str = "merged",
+                    count_subagents: bool = True) -> None:
+    """An order whose one worker session and its subagents are counted and priced"""
+    f.order(conn, oid, state=state)
+    t = f.transcript(tmp_path, f"w-{oid}", f.prompt("go", 1) + f.call(f"{oid}-m1", 2))
+    f.subagent(t, "a", f.call(f"{oid}-s1", 3))
+    f.session(conn, f"s-{oid}", "worker", 1, t, order_id=oid, task="t-1")
+    if count_subagents:
+        with db.write(conn):
+            conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)",
+                         (f"subagents/{oid}", json.dumps({"v": 0})))
+    sessions.record_usage(conn, f"s-{oid}")
+    _drain(conn)
+
+
+#: The project lead's turns naming no order: 2 calls, all time
+UNATTRIBUTED = {"p": {"by_model": _bucket((OPUS, _c(inp=7)), (OPUS, _c(inp=9)))}}
+
+
+def test_lead_turns_naming_no_order_are_a_project_figure_not_an_order_gap(
+        conn, tmp_path, cli, cluster_home, capsys):
+    """Full coverage in a project whose lead also talks about no order: the order is complete
+    and carries no gap for it; the project block reports that usage once, with its period"""
+    _measured_order(conn, tmp_path)
+    _client_state(cluster_home, {
+        "read_at": f.T0, "transcripts": {},
+        "orders": {"o-1": {"project": "p", "by_model": _bucket((OPUS, _c())),
+                           "sessions": ["lead-1"]}},
+        "unattributed": UNATTRIBUTED})
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == [] and c["usd_complete"] is True
+    assert c["coverage"]["calls_priced_ratio"] == 1
+    assert c["estimated"] is True  # the client lead's share is still apportioned
+    [lead] = [x for x in c["coverage"]["contributors"] if x["kind"] == "client_lead"]
+    assert lead["status"] == "measured" and lead["estimated"] is True
+    code, out = cli("report", "--orders", "--since", f.iso(0))
+    assert code == 0, out
+    [o] = out["orders"]
+    assert o["usd_complete"] is True and o["known_gaps"] == []
+    pt = out["reconciliation"]["projects"]["projects"]["p"]
+    un = pt["lead_not_tied_to_an_order"]
+    assert un["period"] == "all_time" and un["read_at"] == f.T0
+    assert un["usage"]["api_calls"] == 2 and un["usage"]["input"] == 16
+    assert {"input", "cache_read", "cache_write", "output", "api_calls"} <= set(un["usage"])
+    assert un["usd"] == pytest.approx(_usd((OPUS, _c(inp=7)), (OPUS, _c(inp=9))))
+    assert un["estimated_usd"] == un["usd"]
+    capsys.readouterr()
+    assert main(["report", "--orders", "--since", f.iso(0)]) == 0
+    text = capsys.readouterr().out
+    [row] = [ln for ln in text.splitlines() if ln.startswith("o-1 ")]
+    assert "*" not in row
+    [line] = [ln for ln in text.splitlines() if "lead usage not tied to an order" in ln]
+    assert line.lstrip().startswith("p:") and "2 calls" in line and "all time" in line
+
+
+def test_a_real_gap_still_makes_the_order_incomplete(conn, tmp_path, cli, cluster_home):
+    _measured_order(conn, tmp_path, count_subagents=False)  # its subagents were never read
+    _client_state(cluster_home, {
+        "read_at": f.T0, "transcripts": {},
+        "orders": {"o-1": {"project": "p", "by_model": _bucket((OPUS, _c())),
+                           "sessions": ["lead-1"]}},
+        "unattributed": UNATTRIBUTED})
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == ["subagents_not_counted"] and c["usd_complete"] is False
+
+
+def test_an_order_whose_lead_was_never_sighted_stays_incomplete(conn, tmp_path, cli,
+                                                                cluster_home):
+    _measured_order(conn, tmp_path)
+    _client_state(cluster_home, {"read_at": f.T0, "transcripts": {}, "orders": {},
+                                 "unattributed": UNATTRIBUTED})
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == ["lead_not_sighted"] and c["usd_complete"] is False
+
+
+def test_an_open_order_is_incomplete_until_it_ends(conn, tmp_path, cli, cluster_home):
+    """An order not yet ended with nothing else missing: its figure still grows, so it is
+    incomplete (`order_still_running`); the same order once merged is complete"""
+    _measured_order(conn, tmp_path, state="running")
+    _client_state(cluster_home, {
+        "read_at": f.T0, "transcripts": {},
+        "orders": {"o-1": {"project": "p", "by_model": _bucket((OPUS, _c())),
+                           "sessions": ["lead-1"]}},
+        "unattributed": UNATTRIBUTED})
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == ["order_still_running"]
+    assert c["usd_complete"] is False
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'merged' WHERE order_id = 'o-1'")
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == [] and c["usd_complete"] is True
+
+
+def test_moving_lead_usage_off_the_orders_loses_nothing(three, cli, cluster_home, capsys):
+    """Per project and overall: the listed orders' totals + the lead usage tied to no order +
+    the other project-level leftovers = the reconciled total, rebuilt from the store and the
+    client's buckets"""
+    half = leadcost.API_UNIT // 2
+    _client_state(cluster_home, {
+        "read_at": f.T0, "transcripts": {},
+        "orders": {
+            "o-a": {"project": "p", "by_model": _bucket((OPUS, _c(inp=20)), units=half),
+                    "sessions": ["lead-1"]},
+            "o-b": {"project": "p", "by_model": _bucket((OPUS, _c(inp=20)), units=half),
+                    "sessions": ["lead-1"]},
+            "o-old": {"project": "p", "by_model": _bucket((OPUS, _c(inp=4))),
+                      "sessions": ["lead-1"]}},  # pushed before the window: not listed
+        "other": {"o-a": {"project": "p", "by_model": _bucket((SONNET, _c(inp=3))),
+                          "sessions": ["x-1"]}},
+        "unattributed": UNATTRIBUTED,
+        "ignored": {"p": {"by_model": _bucket((OPUS, _c(inp=5)))}},
+        "uncounted": {"q": {"by_model": _bucket((OPUS, _c(inp=6)))}}})
+    code, out = cli("report", "--orders", "--since", f.iso(0))
+    assert code == 0, out
+    rp = out["reconciliation"]["projects"]
+    assert rp["period"] == {"orders": "pushed in the window", "client_lead": "all_time"}
+    for key, oids in (("p", ("o-a", "o-b")), ("q", ("o-c",)), ("overall", None)):
+        b = rp["overall"] if key == "overall" else rp["projects"][key]
+        mine = [o for o in out["orders"] if oids is None or o["order_id"] in oids]
+        assert b["orders"]["usd"] == pytest.approx(sum(o["usd_total"] for o in mine))
+        left = b["leftovers"]
+        parts = ("lead_not_tied_to_an_order", "lead_on_unlisted_orders", "other_sessions",
+                 "ignored", "uncounted")
+        assert set(left) == set(parts)
+        assert left["lead_not_tied_to_an_order"] == b["lead_not_tied_to_an_order"]
+        total = b["reconciled_total"]
+        assert b["orders"]["usd"] + sum(left[k]["usd"] for k in parts) == pytest.approx(
+            total["usd"], abs=1e-3)
+        for k in ("input", "cache_read", "cache_write", "output"):
+            assert b["orders"]["usage"][k] + sum(left[x]["usage"][k] for x in parts) == (
+                total["usage"][k]), (key, k)
+        assert b["balanced"] is True
+    p = rp["projects"]["p"]
+    assert p["leftovers"]["lead_on_unlisted_orders"]["usage"]["input"] == 4
+    assert p["leftovers"]["other_sessions"]["usage"]["input"] == 3
+    assert p["leftovers"]["ignored"]["usage"]["input"] == 5
+    assert rp["projects"]["q"]["leftovers"]["uncounted"]["usage"]["input"] == 6
+    # the reconciled total is the store's cluster calls plus every client call of the project
+    assert p["reconciled_total"]["usage"]["input"] == (
+        2 * (10 + 10 + 3) + 2 * 20 + 4 + 3 + 16 + 5)
+    capsys.readouterr()
+    assert main(["report", "--orders", "--since", f.iso(0)]) == 0
+    text = capsys.readouterr().out
+    [line] = [ln for ln in text.splitlines() if ln.startswith("overall: orders")]
+    assert "lead not tied to an order" in line and "= " in line and "NOT BALANCED" not in line
 
 
 def test_a_pause_taken_over_by_the_client_splits_by_reason(conn):
