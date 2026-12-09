@@ -408,12 +408,46 @@ def test_gh_everyday_forms_stay_allowed(w, command):
     assert w.bash(command) is None, command
 
 
-def test_a_link_following_reader_with_a_glob_root_checks_each_match(w):
-    (w.wt / "src" / "uc").symlink_to(w.home / ".claude")
-    assert w.bash("grep -R token s*") is not None
-    assert w.bash("rg -L token ./sr?") is not None
-    (w.wt / "src" / "uc").unlink()
-    assert w.bash("grep -R token s*") is None
+@pytest.mark.parametrize("command", [
+    "grep -R token s*", "rg -L token ./sr?", "find -L s* -name x", "ls -RL s*",
+    "du -L s*", "cp -RL s* /tmp/c", "rsync -aL sr? /tmp/r"])
+def test_a_link_following_reader_with_a_glob_root_is_refused(w, command):
+    """Second review: whatever the glob matches (here only a clean `src`)"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", ["grep -r token s*", "rg token ./sr?", "ls -R s*"])
+def test_a_recursive_reader_with_a_glob_root_that_follows_no_link_is_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "gh api repos/{a,b}/pulls", "gh api repos/o/r/pulls/{1..3}", "gh pr view {1,2}",
+    "gh {pr,issue} list", "gh api -X {GET,POST} repos/o/r/pulls",
+    "gh api -H x:{a,b} repos/o/r", "git {push,status} origin"])
+def test_a_brace_expansion_in_a_gh_or_git_verb_is_refused(w, command):
+    """Second review: no per-variant expansion; `{owner}`-style placeholders only"""
+    assert w.bash(command) in ("gh_unreadable", "git_unreadable"), command
+
+
+def test_gh_s_own_placeholders_stay_allowed(w):
+    assert w.bash("gh api repos/{owner}/{repo}/branches/{branch}") is None
+    assert w.bash("gh api 'repos/o/r/{a,b}'") is None  # quoted: no expansion
+
+
+@pytest.mark.parametrize("command", [
+    "pytest --anything=/etc/x", "pytest --foo ~/.claude/x tests",
+    "pytest --cov-report=xml:/etc/x.xml", "pytest -o cache_dir=/etc/c",
+    f"pytest --whatever=../{OTHER}/x"])
+def test_every_pytest_option_value_is_a_write_target(w, command):
+    """Second review: by the path rules, whatever the option is called"""
+    assert w.bash(command) is not None, command
+
+
+def test_in_tree_pytest_option_values_stay_allowed(w):
+    assert w.bash("pytest --junitxml=out.xml --cov=src --basetemp=tmp -p no:cacheprovider "
+                  "-q tests") is None
+    assert w.bash("pytest -x --tb=short -n 4 tests/test_a.py::test_b") is None
 
 
 def test_a_planted_git_directory_is_walked(w):

@@ -139,7 +139,6 @@ layers.
 
 import dataclasses
 import functools
-import glob
 import os
 import posixpath
 import re
@@ -828,12 +827,6 @@ _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send
 _ARGS_ONLY = frozenset({"pytest", "py.test"})
 #: pytest's selection expressions: they name tests, never run a program
 _PYTEST_SELECT = ("-k", "-m", "--keyword", "--markers-expr")
-#: pytest options whose value is a path it writes
-_PYTEST_WRITES = ("--basetemp", "--junitxml", "--junit-xml", "--rootdir", "--result-log",
-                  "--resultlog", "--report-log", "--debug", "--lf-dir", "--html",
-                  "--json-report-file")
-#: `-o <name>=<path>` ini names whose value pytest writes to
-_PYTEST_INI_PATHS = frozenset({"cache_dir", "log_file"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -859,6 +852,16 @@ _ELEMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\[[^\]]*\]\+?=(.*)", re.S)
 #: A word in a program's subcommand position that is not a plain literal: an expansion,
 #: a substitution, a glob, a brace or a leading `~`
 _NOT_LITERAL = re.compile(r"[$`*?\[{\x00]|^~")
+#: An unquoted brace expansion (`{a,b}`, `{1..3}`) in a word's source; gh's own
+#: placeholders (`{owner}`) have neither a comma nor `..`
+_BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+
+
+def _brace_expansion(raw: str) -> bool:
+    return bool(_BRACE_EXPANSION.search(_QUOTED.sub("", raw)))
+
+
 #: Options by which a recursive reader follows the links it meets inside its roots
 _FOLLOW_LETTERS = {"grep": "R", "egrep": "R", "fgrep": "R", "rgrep": "R", "rg": "L",
                    "ag": "f", "fd": "L", "fdfind": "L", "find": "L", "ls": "L", "du": "L",
@@ -943,15 +946,6 @@ def _own_git_dirs(ctx: Context) -> frozenset[str]:
         places.append(f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone")
     return frozenset(_place_realpath(p + "/.git") for p in places
                      if os.path.isdir(p + "/.git"))
-
-
-def _glob_matches(pattern: str) -> list[str]:
-    """What a glob root expands to, within the entry budget"""
-    out = []
-    for m in glob.iglob(pattern):
-        _budget.spend(entries=1)
-        out.append(m)
-    return out
 
 
 def _followed_rule(root: str, ctx: Context) -> str | None:
@@ -1427,20 +1421,31 @@ class _Checker:
 
     def test_runner(self, args: list[Word], cmd: Command, cwd: str, depth: int
                     ) -> Refusal | None:
-        """`pytest`: the options that write are write targets; a selection expression (`-k`,
-        `-m`) runs nothing, so a CLI's name there is a word (`pytest -k claude`). Every other
-        word is read as any program's (`pytest -p claude`, `pytest -- claude -p hi` stay
-        refused)"""
-        targets = _option_values(args, _PYTEST_WRITES)
-        targets += [Word(v.text.split("=", 1)[1], v.raw)
-                    for v in _option_values(args, ("-o", "--override-ini"))
-                    if "=" in v.text and v.text.split("=", 1)[0].strip() in _PYTEST_INI_PATHS]
-        targets += [Word(v.text.split(":", 1)[1], v.raw)
-                    for v in _option_values(args, ("--cov-report",)) if ":" in v.text]
-        for w in targets:
-            refusal = self.write_target(w, cwd)
-            if refusal:
-                return refusal
+        """`pytest`: every option's value is a write target, whatever the option is called
+        (`--opt=v`, `-ov`, and the next word that is no option, which may also be a test id),
+        and so is its text after a first `=` or `:` (`-o cache_dir=p`, `--cov-report=xml:p`);
+        an in-tree value passes. A selection expression (`-k`, `-m`) runs nothing, so a CLI's
+        name there is a word (`pytest -k claude`). Every other word is read as any program's
+        (`pytest -p claude`, `pytest -- claude -p hi` stay refused)"""
+        for k, w in enumerate(args):
+            t = w.text
+            if t == "--":
+                break
+            if not t.startswith("-") or t == "-" or t.startswith(_PYTEST_SELECT):
+                continue
+            if t.startswith("--"):
+                values = [t.split("=", 1)[1]] if "=" in t else []
+            else:
+                values = [t[2:]] if len(t) > 2 else []
+            if not values and k + 1 < len(args) and not args[k + 1].text.startswith("-"):
+                values = [args[k + 1].text]
+            for v in values:
+                parts = {v, *(v.split(s, 1)[1] for s in "=:" if s in v)}
+                for part in sorted(parts):
+                    if part:
+                        refusal = self.write_target(Word(part, w.raw), cwd)
+                        if refusal:
+                            return refusal
         rest: list[Word] = []
         skip = False
         for w in args:
@@ -1618,11 +1623,13 @@ class _Checker:
             for root, rule in _read_roots(self.ctx):
                 if _under(root, p) and p != root:
                     return Refusal(rule, f"{prog} reads {root} through {p}")
+            if follows and w.glob:
+                return Refusal("path_unreadable", f"{prog} follows links under a glob root "
+                               f"({w.raw}): name the root explicitly")
             if follows:
-                for root in (_glob_matches(p) if w.glob else [p]):
-                    rule = _followed_rule(root, self.ctx)
-                    if rule:
-                        return Refusal(rule, f"{prog} follows a link under {root}")
+                rule = _followed_rule(p, self.ctx)
+                if rule:
+                    return Refusal(rule, f"{prog} follows a link under {p}")
         return None
 
     def http(self, args: list[Word]) -> Refusal | None:
@@ -1769,7 +1776,8 @@ class _Checker:
                 i += 1
         if i >= len(words):
             return None
-        if _NOT_LITERAL.search(words[i].raw) or OPAQUE in words[i].text or words[i].glob:
+        if (_NOT_LITERAL.search(words[i].raw) or OPAQUE in words[i].text or words[i].glob
+                or _brace_expansion(words[i].raw)):
             return Refusal("git_unreadable", "a subcommand that is not a plain word")
         sub = _fold(words[i].text)
         args = words[i + 1:]
@@ -2059,6 +2067,8 @@ class _Checker:
 
     def gh(self, words: list[Word]) -> Refusal | None:
         ctx = self.ctx
+        if any(_brace_expansion(w.raw) for w in words):
+            return Refusal("gh_unreadable", "a brace expansion in gh's words")
         pos: list[Word] = []
         j = 0
         while j < len(words) and len(pos) < 2:
