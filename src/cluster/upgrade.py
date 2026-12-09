@@ -36,7 +36,7 @@ drops a dead process's `flock`). Steps:
    install that fails leaves the units stopped (never started on a broken install) and says
    so with the commands to run.
 
-Before step 7 the store is copied with SQLite's backup API to
+Before step 6 (the install) the store is copied with SQLite's backup API to
 `$CLUSTER_HOME/store-before-upgrade-<from commit>.db` (`backup` in the report). The new code
 migrates the store on its first open; the previous code refuses a store newer than it
 (`schema_too_new`). So when the store's schema version (read before the install: from then on
@@ -547,15 +547,15 @@ class Upgrade:
             self.runner.sleep(self.opts.poll_s)
         if not restart_only:
             # before the install: from it on the new code is on PATH, and any `cluster` verb
-            # run then migrates the store
+            # run then migrates the store; the copy is the store `schema_before` describes
             self.schema_before = store_version(self.root)
-            self.install_commit(url, sha)
-            self.check_commit(sha)
-            self.install = "verified"
             self.backup = backup_store(self.root,
                                        f"store-before-upgrade-{(self.commit or 'unknown')[:12]}.db")
             if self.backup is not None:
                 self.step("backed_up", path=str(self.backup), schema=self.schema_before)
+            self.install_commit(url, sha)
+            self.check_commit(sha)
+            self.install = "verified"
         started_at = self.runner.now()
         for u in self.starting:
             self.start(u)
