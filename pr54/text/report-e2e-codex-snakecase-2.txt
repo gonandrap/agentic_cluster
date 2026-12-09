@@ -1,0 +1,59 @@
+order e2e-codex-snakecase-2 (merged): Add snake_case to textkit
+
+PRs (verdicts: verdict(findings), oldest first; review start: the first review's reviewer spawn; usage: its reviewers')
+pr       task        state   opened       reviews  verdicts                 ci_red  review start  1st verdict  merged       wait  review time  repair  review net  repair net  calls  input  cache read  cache write  write 5m  write 1h  output  hit
+#1       t-b29984ed  merged  12-09 14:50  3        fail(1) fail(1) pass(0)  0       12-09 14:50   12-09 14:51  12-09 14:53  3s    1m           58s     1m          58s         3      60k    138k        0            -         -         3k      70%
+#2 main  -           merged  12-09 14:54  0        -                        0       -             -            12-09 14:54  -     -            -       -           -           -      -      -           -            -         -         -       -
+  wait: opened -> first review started; review time: sum over its reviews of verdict - review start; repair: sum over its failed reviews of verdict -> next review start (review repair); review net, repair net: the same with paused time taken out
+
+Rounds (times: summed over the round's reviewed PRs)
+round  kind   started      ready        sessions                    prs  reviews  first pass  wait  review time  repair  review net  repair net
+1      build  12-09 14:44  12-09 14:54  lead=1 reviewer=3 worker=1  1    3        0/1 0%      3s    1m           58s     1m          58s
+
+Usage by round and role (input: uncached; hit: cache read / (read + write + input))
+round  role      calls  input  cache read  cache write  write 5m  write 1h  output  hit
+1      lead      2      80k    1.4M        0            -         -         6k      95%
+1      reviewer  3      60k    138k        0            -         -         3k      70%
+1      worker    7      42k    258k        0            -         -         3k      86%
+1      all       12     182k   1.8M        0            -         -         12k     91%
+order  lead      2      80k    1.4M        0            -         -         6k      95%
+order  reviewer  3      60k    138k        0            -         -         3k      70%
+order  worker    7      42k    258k        0            -         -         3k      86%
+order  all       12     182k   1.8M        0            -         -         12k     91%
+
+Totals: 1 rounds, 1 PRs, 3 reviews, first pass 0/1 0%, 0 CI-red repairs of task PRs (the PR to the default branch's: Phases, CI repair)
+  wait 3s, review time 1m, repair 58s (summed over the reviewed PRs)
+  net of pauses: review time 1m (paused 0s), review repair 58s (paused 0s)
+  sessions: lead=1 reviewer=3 worker=1
+  waited on other orders: 0s (0 ended waits)
+  client lead: 0 calls, input 0, cache read 0, cache write 0, output 0, hit -; subagents 0 calls; 0 session(s); ~$0.00
+  order total with client lead: 12 calls, ~- (cluster alone ~-; list prices, an estimate)
+  project lead (all orders): attributed 0 calls ~$0.00, unattributed 0 calls ~$0.00, total 0 calls ~$0.00; other sessions naming no order (ignored) 62.6667 calls
+
+Sessions (resume writes: cache write of the first call after each resume)
+session     role      resumes  resume writes  calls  input  cache read  cache write  write 5m  write 1h  output  hit
+s-b77fe206  lead      1        0              2      80k    1.4M        0            -         -         6k      95%
+s-68a05fb7  worker    6        0 0 0 0 0 0    7      42k    258k        0            -         -         3k      86%
+s-f0bc303c  reviewer  0        none           1      18k    37k         0            -         -         709     67%
+s-d97e3f5e  reviewer  0        none           1      21k    46k         0            -         -         1k      69%
+s-b7ceac9c  reviewer  0        none           1      20k    55k         0            -         -         1k      73%
+
+Cost (list prices as of 2026-11-03; an estimate)
+  total ~- (INCOMPLETE: a gap below may hide dollars); lead -, workers -, reviewers -, integrator $0.00, client_lead $0.00
+  coverage: sessions 5/5, calls priced 0/12
+  gaps: lead_not_sighted, model_unpriced
+  time: wall 10m, held before release 2s, paused (usage limit) 0s, paused (other) 0s, waiting on orders 0s, ready for main 20s, working 10m
+  cluster lead while waiting: 0 calls ~$0.00; while working: 2 calls ~$0.00; unplaced 0 calls (estimated)
+Phases (net of pauses; each second of push -> end in one phase)
+  phase              net  paused  null because
+  held               2s   0s
+  work               7m   0s
+  review             1m   0s
+  review repair      58s  0s
+  CI repair          0s   0s
+  finishing          29s  0s
+  waiting on orders  0s   0s
+  waiting for merge  20s  0s
+  paused (all)            0s
+  CI repairs (PR to the default branch red): 0 (0 back to finishing); review repairs: 2
+  reconciliation: net + paused + unplaced = 10m, wall 10m

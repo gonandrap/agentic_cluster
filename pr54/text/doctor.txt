@@ -1,0 +1,14 @@
+home        /Users/gonzalo.raposo/contribution/e2e-pr54/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr54/cluster-home/cluster.db
+schema      2 (this cluster: 2)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 2 s ago
+client loop running, last tick 2 s ago
+process     client pid 46379 (0.1.0)
+process     supervisor pid 66185 (0.1.0)
+process     ui pid 45340 (0.1.0)
+vendor      claude: claude 2.1.340 (Claude Code)
+vendor      codex: codex codex-cli 0.174.0
+vendor      agy: agy 1.5.27 (WARNING: assumptions verified on 1.5.25; run scripts/probes/vendor_smoke.py agy)
+no problems found

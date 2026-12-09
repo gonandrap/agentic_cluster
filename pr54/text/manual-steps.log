@@ -1,0 +1,10 @@
+06:43:08 MANUAL answer q-abc99ad6 (claude worker gh env)
+06:43:56 MANUAL cancel e2e-codex-snakecase: Codex sandbox (workspace-write) refused the worker's push to the local file remote (remote could not create temporary object directory); stand-in switched to git:// daemon
+06:44:11 MANUAL supervisor restarted (SIGTERM) with CLUSTER_REPO_SOURCE=git://127.0.0.1:9418/{repo}.git
+06:46:46 MANUAL opened e2e/codex-kit PR #1 (work/k-35819e19/t-b29984ed -> cluster/k-35819e19) for the codex worker: its gh pr create failed in the Codex sandbox (fake gh state dir not writable)
+06:46:51 MANUAL cluster send to codex lead: deliver PR #1
+06:50:33 MANUAL moved fake gh state into $CLUSTER_HOME/fake-gh-state (a Codex sandbox writable root) so sandboxed gh calls can record
+06:50:40 MANUAL cluster send to codex lead: retry delivered
+06:52:42 MANUAL (user step) merged e2e/claude-kit PR #2 to main via fake gh --merge
+06:52:47 MANUAL (user step) merged e2e/agy-kit PR #2 to main via fake gh --merge
+06:54:51 MANUAL (user step) merged e2e/codex-kit PR #2 to main via fake gh --merge
