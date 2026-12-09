@@ -718,9 +718,11 @@ def fail_closed(command: str, cluster_bin: str = "cluster",
     (refuse), stdout untouched. Exit 0 is an allow only on positive proof that a complete
     package from before the protocol answered (`_PRE_PROTOCOL`): the package directory
     beside the entry point `cluster_bin` resolves to has `cli.py` and `hook.py` and no module
-    whose line is `PROTOCOL_HEADER`, which no install of this code, complete or cut short, can
-    show while it imports (`uv tool install` empties the package directory before it fills
-    it, so one install never mixes versions). That allow is loud: a stderr line and a
+    whose line is `PROTOCOL_HEADER` (grep's own "no match", exit 1: an unreadable file or
+    folder, a file gone mid-scan, a grep without `--include` or no grep at all is no proof),
+    which no install of this code, complete or cut short, can show while it imports (`uv tool
+    install` empties the package directory before it fills it, so one install never mixes
+    versions). That allow is loud: a stderr line and a
     `FALLBACK_FILE` line. Anything else becomes 2 with one line on stderr: 0 from this
     code (it ended without deciding), 1 (an import failed), 126/127 (the binary removed or
     not executable mid-life, which Claude Code would treat as a non-blocking error and run
@@ -734,7 +736,7 @@ def fail_closed(command: str, cluster_bin: str = "cluster",
            ' _d=$(dirname "$(dirname "$_p")") &&'
            ' for _k in "$_d"/lib/python*/site-packages/cluster; do :; done &&'
            ' [ -f "$_k/cli.py" ] && [ -f "$_k/hook.py" ] &&'
-           f' ! grep -rqx --include="*.py" {_quote(PROTOCOL_HEADER)} "$_k"')
+           f' {{ grep -rqsx --include="*.py" {_quote(PROTOCOL_HEADER)} "$_k"; [ "$?" -eq 1 ]; }}')
     return (f"{ALLOW_ENV}={ALLOW_EXIT} {command}"
             f'; c=$?; [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
             f' if [ "$c" -eq 0 ] && {pre}; then'

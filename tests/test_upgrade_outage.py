@@ -465,6 +465,22 @@ def test_a_schema_raise_is_refused_before_anything_stops_unless_told(store, clus
         assert any(s["step"] == "schema_change" for s in r["steps"])
 
 
+def test_a_dry_run_says_plainly_it_did_not_check_the_schema(store, cluster_home):
+    """The dry run builds nothing, so it cannot know the target's schema: it says so rather
+    than pass for a run the real upgrade would refuse"""
+    host = FakeHost()
+    host.target_schema = schema.SCHEMA_VERSION + 1
+    r = run(host, cluster_home, dry_run=True)
+    assert r["ok"] and host.side_effects() == [] and r["schema_checked"] is False
+    text = upgrade.render(r)
+    assert "schema check not performed in a dry run" in text, text
+    # nothing to build, nothing to say
+    host = FakeHost(commit=NEW)
+    host.stale_ui = True
+    r = run(host, cluster_home, to=NEW, dry_run=True)
+    assert "schema_checked" not in r
+
+
 # -- (b) the switch: one rename forward, one back
 
 

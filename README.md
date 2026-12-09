@@ -126,7 +126,7 @@ them stopped.
 ## Upgrading
 
 ```bash
-cluster upgrade --dry-run                  # read-only: the target commit, active units, who works now
+cluster upgrade --dry-run                  # read-only: the target commit, active units, who works now (no schema check: builds nothing)
 cluster upgrade                            # to the head of main, at once
 cluster upgrade --to <sha|branch|tag>      # --wait-quiet 25: opt in to waiting for no session acting
 cluster doctor                             # `process ... STALE`: a process still on the old code

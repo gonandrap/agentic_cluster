@@ -83,7 +83,8 @@ inside the stopped window end the same way: the recovery above runs, with those 
 ignored until it is done, and the report names the signal (`interrupted`).
 
 `--dry-run` runs only the read-only steps (doctor, states, the commit, which units are active,
-the sessions working now, as information) and lists the commands it would run.
+the sessions working now, as information) and lists the commands it would run. It builds
+nothing, so it does not check the target's schema (it says so: `schema_checked` false).
 
 Every command runs through a `Runner` (`SystemRunner` here; tests pass a fake), so nothing in
 the suite ever runs `systemctl`, `uv` or `git ls-remote` for real. Everything this module needs
@@ -723,6 +724,12 @@ class Upgrade:
             if not restart_only:
                 plan.append(f"UV_TOOL_DIR={where}/tools uv tool install --force"
                             f" git+{url}@{sha}  (staged, nothing stopped yet)")
+                # the target's schema version is known only from its staged build
+                report["schema_checked"] = False
+                self.notes.append("schema check not performed in a dry run (it builds"
+                                  " nothing): the real upgrade refuses a target that raises"
+                                  " the store schema, or whose schema it cannot read, unless"
+                                  " --wait-quiet or --allow-schema-change")
             plan += [f"systemctl --user kill --kill-whom=main --signal=SIGTERM {u}"
                      for u in stopping]
             if not restart_only and _link_target(self.cluster_bin) is not None:

@@ -293,3 +293,62 @@ def test_this_package_never_passes_for_a_pre_protocol_one(world, tmp_path):
         if f.name != "roleverbs.py":
             f.write_text(f.read_text().removeprefix(harness.PROTOCOL_HEADER + "\n"))
     assert world.call(cmd, world.refused["push_default"]).returncode == 2
+
+
+def _headerless_undecided(where: Path) -> tuple[Path, Path]:
+    """A copy of this package that looks pre-protocol to the probe: its hook ends without
+    deciding (exit 0) and no module has the header. (entry point, package dir)"""
+    exe, site = make_env(where, SRC)
+    pkg = site / "cluster"
+    hook = pkg / "hook.py"
+    hook.write_text(hook.read_text().replace(
+        "def main(verb: str, argv: list[str]) -> int:",
+        "def main(verb: str, argv: list[str]) -> int:\n    return 0\n"
+        "\n\ndef _was_main(verb: str, argv: list[str]) -> int:"))
+    for f in sorted(pkg.rglob("*.py")):
+        f.write_text(f.read_text().removeprefix(harness.PROTOCOL_HEADER + "\n"))
+    return exe, pkg
+
+
+def test_a_grep_that_cannot_read_the_package_is_no_proof_of_an_older_one(world, tmp_path):
+    """Only grep's own "no match" (exit 1) proves no module has the header: an unreadable
+    module or subfolder (exit 2) or no grep at all (127) refuses"""
+    exe, pkg = _headerless_undecided(tmp_path / "env")
+    cmd = pretool_command(exe, world.home)
+    body = world.refused["push_default"]
+    # the probe's premise holds: this headerless package passes for an older one
+    assert world.call(cmd, body).returncode == 0
+    # an unreadable module (outside the guard path) that carries the header
+    hidden = pkg / "upgrade.py"
+    hidden.write_text(harness.PROTOCOL_HEADER + "\n" + hidden.read_text())
+    hidden.chmod(0)
+    try:
+        p = world.call(cmd, body)
+        assert p.returncode == 2 and "could not run or decide (exit 0)" in p.stderr, p.stderr
+    finally:
+        hidden.chmod(0o644)
+    hidden.write_text(hidden.read_text().removeprefix(harness.PROTOCOL_HEADER + "\n"))
+    # an unreadable subfolder holding a module with the header
+    sub = pkg / "zz_sub"
+    sub.mkdir()
+    (sub / "m.py").write_text(harness.PROTOCOL_HEADER + "\nEND_OF_MODULE = True\n")
+    sub.chmod(0)
+    try:
+        assert world.call(cmd, body).returncode == 2
+    finally:
+        sub.chmod(0o755)
+    shutil.rmtree(sub)
+    assert world.call(cmd, body).returncode == 0
+    # no grep on PATH
+    bin_dir = tmp_path / "nogrep"
+    bin_dir.mkdir()
+    for tool in ("readlink", "dirname", "date", "mkdir", "sh"):
+        found = shutil.which(tool)
+        assert found is not None, tool
+        (bin_dir / tool).symlink_to(found)
+    env = {**world.env, "PATH": str(bin_dir)}
+    payload = {"hook_event_name": "PreToolUse", "session_id": "x", "tool_use_id": "u-1",
+               "cwd": str(world.wt), **body}
+    p = subprocess.run(["/bin/sh", "-c", cmd], input=json.dumps(payload), capture_output=True,
+                       text=True, cwd=str(world.wt), env=env, timeout=60)
+    assert p.returncode == 2, p.stderr
