@@ -513,3 +513,22 @@ def test_a_fifo_or_a_directory_at_the_hooks_path_is_tampering_and_never_blocks(t
         host.read_beneath(str(tree), ".agents/hooks.json", 100)
     with pytest.raises(OSError):
         host.write_beneath(str(tree), ".agents/hooks.json", "x")
+
+
+def test_the_hook_command_names_bin_sh_and_holds_one_quoted_word(tmp_path):
+    """The user's `$SHELL` (fish, nu) may run the command agy is given: it is `/bin/sh -c`
+    and one single-quoted word with no quote inside, read the same by every shell (an install
+    path holding a single quote is the one exception: sh-style quoting then splits it)"""
+    command = agy.hook_command(str(tmp_path / "a b $HOME `x`" / "cluster"), "PreToolUse")
+    assert command.startswith("/bin/sh -c '") and command.endswith("'")
+    assert "'" not in command[len("/bin/sh -c '"):-1]
+
+
+def test_a_deny_with_its_reason_passes_the_wrapper(tmp_path):
+    hook = tmp_path / "cluster"
+    reply = agy.reply_json("deny", 'no {push} "here"')
+    hook.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{reply}'\n")
+    hook.chmod(0o755)
+    p = subprocess.run(["/bin/sh", "-c", agy.hook_command(str(hook), "PreToolUse")],
+                       input="{}", capture_output=True, text=True, timeout=30)
+    assert json.loads(p.stdout) == {"decision": "deny", "reason": 'no {push} "here"'}

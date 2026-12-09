@@ -194,14 +194,32 @@ def reply_json(decision: str, reason: str | None = None) -> str:
 WRAPPER_DENY = reply_json(DENY, "cluster hook could not run: tool call refused")
 
 
+def _dq(word: str) -> str:
+    """`word` in POSIX sh double quotes (no single quote in the result)"""
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", word) + '"'
+
+
+#: The only stdouts of `cluster hook --vendor agy` the wrapper passes on (`reply_json`): one
+#: line, an allow with no reason or a deny with one; as POSIX `case` patterns
+_PASSED = ('"{\\"decision\\":\\"allow\\"}"', '"{\\"decision\\":\\"deny\\",\\"reason\\":\\""*"\\"}"')
+
+
 def hook_command(cluster_bin: str, event: str) -> str:
     """`cluster hook --vendor agy <event>`, run so that agy always gets exit 0 and a JSON
-    decision: the hook's stdout when it exits 0, else a deny (agy fails OPEN on a hook error;
-    D78). No identity flags: the tree's file is shared; the identity is the turn's
-    environment"""
-    inner = f"{_q(cluster_bin)} hook --vendor agy {event}"
-    return (f'o=$({inner}); c=$?; if [ "$c" -eq 0 ] && [ -n "$o" ]; then printf "%s\\n" "$o";'
-            f" else printf '%s\\n' {_q(WRAPPER_DENY)}; fi; exit 0")
+    decision: the hook's stdout only when it exited 0 and printed exactly one allow or deny
+    object on one line, else the wrapper's deny (agy fails OPEN on a hook error and on any
+    output that is not a decision; D78, D85). Run by `/bin/sh` by name, whatever shell agy
+    hands the command to (fish, nu: the user's `$SHELL`); the script holds no single quote,
+    so its one quoted word reads the same there. No identity flags: the tree's file is shared;
+    the identity is the turn's environment"""
+    inner = f"{_dq(cluster_bin)} hook --vendor agy {event}"
+    nl = "\n"
+    script = (f"o=$({inner}); c=$?; d={_dq(WRAPPER_DENY)}; "
+              f'case "$o" in *"{nl}"*) o="$d";; esac; '
+              f'if [ "$c" -ne 0 ]; then o="$d"; fi; '
+              f'case "$o" in {_PASSED[0]}|{_PASSED[1]}) ;; *) o="$d";; esac; '
+              f'printf "%s\\n" "$o"; exit 0')
+    return f"/bin/sh -c {_q(script)}"
 
 
 def hooks_json(cluster_bin: str) -> str:

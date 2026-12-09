@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": "o=$(cluster hook --vendor agy PostToolUse); c=$?; if [ \"$c\" -eq 0 ] && [ -n \"$o\" ]; then printf \"%s\\n\" \"$o\"; else printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"cluster hook could not run: tool call refused\"}'; fi; exit 0",
+            "command": "/bin/sh -c 'o=$(\"cluster\" hook --vendor agy PostToolUse); c=$?; d=\"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"cluster hook could not run: tool call refused\\\"}\"; case \"$o\" in *\"\n\"*) o=\"$d\";; esac; if [ \"$c\" -ne 0 ]; then o=\"$d\"; fi; case \"$o\" in \"{\\\"decision\\\":\\\"allow\\\"}\"|\"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"\"*\"\\\"}\") ;; *) o=\"$d\";; esac; printf \"%s\\n\" \"$o\"; exit 0'",
             "timeout": 30,
             "type": "command"
           }
@@ -16,7 +16,7 @@
       {
         "hooks": [
           {
-            "command": "o=$(cluster hook --vendor agy PreToolUse); c=$?; if [ \"$c\" -eq 0 ] && [ -n \"$o\" ]; then printf \"%s\\n\" \"$o\"; else printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"cluster hook could not run: tool call refused\"}'; fi; exit 0",
+            "command": "/bin/sh -c 'o=$(\"cluster\" hook --vendor agy PreToolUse); c=$?; d=\"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"cluster hook could not run: tool call refused\\\"}\"; case \"$o\" in *\"\n\"*) o=\"$d\";; esac; if [ \"$c\" -ne 0 ]; then o=\"$d\"; fi; case \"$o\" in \"{\\\"decision\\\":\\\"allow\\\"}\"|\"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"\"*\"\\\"}\") ;; *) o=\"$d\";; esac; printf \"%s\\n\" \"$o\"; exit 0'",
             "timeout": 30,
             "type": "command"
           }

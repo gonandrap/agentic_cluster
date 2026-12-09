@@ -155,15 +155,6 @@ def test_the_wrapper_denies_whatever_the_hook_process_does(tmp_path, body):
     assert _decision(p) == "deny", (body, p.stdout)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "defect: the wrapper passes ANY non-empty stdout of an exit-0 hook straight to agy; "
-        "garbage, whitespace or an allow followed by more output is not a deny, and agy fails "
-        "open on anything but a deny object. The wrapper should print the hook's output only "
-        "when it is exactly one allow/deny object, else WRAPPER_DENY"
-    ),
-)
 @pytest.mark.parametrize(
     "body",
     [
