@@ -219,3 +219,20 @@ def test_the_roster_skips_a_vendor_with_no_cli_and_no_live_session(conn, tmp_pat
     assert sessions.read_roster(os.environ, conn) == []  # neither claude nor agy here
     with pytest.raises(Exception, match="claude"):
         sessions.read_roster(os.environ)  # without the store: every vendor is read
+
+
+@pytest.mark.parametrize("vendor", ["claude", "agy"])
+def test_a_recursive_reader_at_the_home_or_root_keeps_the_original_rule(cluster_home, vendor):
+    # one ancestor check (`_read_roots`) for the file tools and the shell: the vendor dirs are
+    # more entries in it, and what #65 refused stays refused with #65's rule
+    s = spec(cluster_home)
+    home = s["user_home"]
+    for top in (home, "/", f"{home}/"):
+        assert _tool(s, "Grep", {"pattern": "x", "path": top}, vendor) == "transcripts", top
+        assert _tool(s, "Glob", {"pattern": f"{top.rstrip('/')}/**"}, vendor) == "transcripts"
+        assert _bash(s, f"grep -r x {top}", vendor) == "transcripts", top
+    for d in (".ssh", ".config/gh"):
+        assert _tool(s, "Grep", {"pattern": "x", "path": f"{home}/{d}"}, vendor) \
+            == "credentials", d
+        assert _tool(s, "Glob", {"pattern": f"{home}/{d}/**"}, vendor) == "credentials", d
+    assert _tool(s, "Grep", {"pattern": "x", "path": f"{home}/.gemini"}, vendor) == "vendor_dir"

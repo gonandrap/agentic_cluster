@@ -1254,6 +1254,18 @@ def _read_roots(ctx: Context) -> list[tuple[str, str]]:
             *((d, "vendor_dir") for d in ctx.vendor_dirs)]
 
 
+def _root_reached(paths: Iterable[str], ctx: Context, recursive: bool) -> str | None:
+    """The rule of a read root (`_read_roots`) that a reader at `paths` (named and real)
+    reaches: one the reader is at or under, or, when it recurses, one under it. The one
+    ancestor check of the file tools and the shell's tree readers; compared folded"""
+    fctx = _folded(ctx)
+    fpaths = [_fold(x) for x in paths]
+    for root, rule in _read_roots(fctx):
+        if any(_under(x, root) or (recursive and _under(root, x)) for x in fpaths):
+            return rule
+    return None
+
+
 def _own_git_dirs(ctx: Context) -> frozenset[str]:
     """The real git directories of the session's places and of its cluster's clone: the only
     `.git` a walk skips (a `.git` planted anywhere else is walked like any directory)"""
@@ -1941,9 +1953,9 @@ class _Checker:
             for t in self.ctx.transcripts:
                 if _under(t, p) or _under(p, t):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
-            for root, rule in _read_roots(self.ctx):
-                if _under(root, p) and p != root:
-                    return Refusal(rule, f"{prog} reads {root} through {p}")
+            rule = _root_reached([p], self.ctx, True)
+            if rule:
+                return Refusal(rule, f"{prog} reads {p}, at or above a guarded place")
             if w.glob:
                 rule = _glob_rule(p, self.ctx, cwd, ancestors=True)
                 if rule:
@@ -2622,12 +2634,10 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     if (_under(p, t) or _under(real, t) or _under(bare, t)
                             or (recursive and any(_under(t, x) for x in prefixes))):
                         return Decision(Refusal("transcripts", tool_name))
-                fx = [_fold(x) for x in (p, real, bare)]
-                fpre = [_fold(x) for x in prefixes]
-                for d in _folded(ctx).vendor_dirs:
-                    if (any(_under(x, d) for x in fx)
-                            or (recursive and any(_under(d, x) for x in fpre))):
-                        return Decision(Refusal("vendor_dir", tool_name))
+                rule = _root_reached((p, real, bare), ctx, False) or (
+                    _root_reached(prefixes, ctx, True) if recursive else None)
+                if rule:
+                    return Decision(Refusal(rule, tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
