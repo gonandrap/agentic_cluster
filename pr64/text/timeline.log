@@ -1,0 +1,7 @@
+09:45:53 pushed+started (main code)
+09:47:27 main supervisor+client stopped
+09:47:43 venv swapped to PR code
+09:48:35 PR supervisor+client started
+09:49:10 pushed e2e-explicit-wordcount (PR code)
+09:50:16 client loop stopped for args_hash test
+09:50:35 MANUAL cancel e2e-hash-compat (args_hash test order, never released); client loop restarted

@@ -1,0 +1,94 @@
+# args_hash compatibility, PR #64 code. Idempotency key = order_id.
+
+## A. Replay of an order pushed by origin/main code (e2e-default-slugify, hash computed by main before the upgrade)
+store row: e2e-default-slugify state=finishing vendor=claude args_hash=9b5d3ab624bad4a403629deb6f289484032f4dc460311855ba0089bc139ee070
+$ cluster client push /Users/gonzalo.raposo/.claude-contribution/jobs/2b3f70b7/tmp/e2e64/orders/default.toml      # same file, no vendor key
+{
+  "cluster_id": "k-fde5a8f6",
+  "contract": 1,
+  "duplicate": true,
+  "kind": "work_order",
+  "ok": true,
+  "order_id": "e2e-default-slugify",
+  "state": "held"
+}
+rc=0
+$ diff default.toml default-with-vendor.toml
+8a9,10
+> 
+> vendor = "claude"
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/default-with-vendor.toml   # vendor = "claude" added
+{
+  "cluster_id": "k-fde5a8f6",
+  "contract": 1,
+  "duplicate": true,
+  "kind": "work_order",
+  "ok": true,
+  "order_id": "e2e-default-slugify",
+  "state": "held"
+}
+rc=0
+store row after: e2e-default-slugify state=finishing vendor=claude args_hash=9b5d3ab624bad4a403629deb6f289484032f4dc460311855ba0089bc139ee070
+
+## B. Fresh order, CLI: push with no vendor, re-push same order id with --vendor claude
+$ cluster push --order-id e2e-hash-compat --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Hash --brief hash-test --test-cmd true
+{
+  "cluster_id": "k-8f892732",
+  "contract": 1,
+  "ok": true,
+  "order_id": "e2e-hash-compat",
+  "state": "held"
+}
+rc=0
+store row: e2e-hash-compat state=held vendor=claude args_hash=2810aff1c84e3ee67616a50552ede72c1772d9f443ad152a2d93fb092d11612e
+$ cluster push --order-id e2e-hash-compat --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Hash --brief hash-test --test-cmd true --vendor claude
+{
+  "cluster_id": "k-8f892732",
+  "contract": 1,
+  "duplicate": true,
+  "ok": true,
+  "order_id": "e2e-hash-compat",
+  "state": "held"
+}
+rc=0
+store row: e2e-hash-compat state=held vendor=claude args_hash=2810aff1c84e3ee67616a50552ede72c1772d9f443ad152a2d93fb092d11612e
+
+## C. Order pushed with vendor = "claude" (e2e-explicit-wordcount), replayed with the key removed
+$ cluster client push explicit-no-vendor.toml   # explicit.toml minus the vendor line
+{
+  "cluster_id": "k-c354009a",
+  "contract": 1,
+  "duplicate": true,
+  "kind": "work_order",
+  "ok": true,
+  "order_id": "e2e-explicit-wordcount",
+  "state": "held"
+}
+rc=0
+
+## D. Controls: the same order id with a real argument change is still a conflict
+$ cluster push --order-id e2e-hash-compat --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Hash2 --brief hash-test --test-cmd true
+{
+  "contract": 1,
+  "error": "order_id_reused",
+  "ok": false,
+  "order_id": "e2e-hash-compat"
+}
+rc=1
+$ cluster push --order-id e2e-hash-compat --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Hash --brief hash-test --test-cmd true --vendor codex
+{
+  "contract": 1,
+  "error": "order_id_reused",
+  "ok": false,
+  "order_id": "e2e-hash-compat"
+}
+rc=1
+$ cluster push --order-id e2e-hash-compat --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Hash --brief hash-test --test-cmd true --vendor nope
+{
+  "contract": 1,
+  "error": "order_id_reused",
+  "ok": false,
+  "order_id": "e2e-hash-compat"
+}
+rc=1
+store row: e2e-hash-compat state=held vendor=claude args_hash=2810aff1c84e3ee67616a50552ede72c1772d9f443ad152a2d93fb092d11612e

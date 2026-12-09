@@ -1,0 +1,8 @@
+home        /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home/cluster.db
+schema      1 (this cluster: 1)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 6 s ago
+client loop running, last tick 4 s ago
+no problems found

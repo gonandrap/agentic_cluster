@@ -1,0 +1,129 @@
+=== PHASE A: origin/main code (9a78f15), venv /Users/gonzalo.raposo/contribution/e2e-pr64/venv -> /opt/miniconda3/bin/python3.12 editable /Users/gonzalo.raposo/contribution/e2e-pr64/main-src/src/cluster
+$ CLUSTER_HOME=/Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home cluster client push /Users/gonzalo.raposo/.claude-contribution/jobs/2b3f70b7/tmp/e2e64/orders/default.toml
+{
+  "cluster_id": "k-fde5a8f6",
+  "contract": 1,
+  "kind": "work_order",
+  "ok": true,
+  "order_id": "e2e-default-slugify",
+  "state": "held"
+}
+
+=== v1 store as main left it (sqlite3)
+$ sqlite3 cluster.db "select value from meta where key='schema_version'"
+1
+$ sqlite3 cluster.db 'pragma table_info(orders)' | grep -c vendor
+0
+
+=== main code: cluster doctor (before)
+home        /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home/cluster.db
+schema      1 (this cluster: 1)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 6 s ago
+client loop running, last tick 4 s ago
+no problems found
+
+=== main code: cluster status --json (before), orders/sessions summary
+order e2e-default-slugify running <no vendor key>
+  session s-a8cdf644 lead idle <no vendor key>
+  task session s-a05df8fe worker idle <no vendor key>
+  task session s-2b08326f reviewer working <no vendor key>
+
+=== PHASE B: PR #64 code (57210b3), same venv path, same CLUSTER_HOME
+$ cluster doctor
+home        /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home/cluster.db
+schema      1 (this cluster: 2)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 22 s ago
+client loop running, last tick 20 s ago
+vendor      claude: claude 2.1.340 (Claude Code)
+vendor      codex: not available yet
+vendor      agy: not available yet
+problem: store schema 1, this cluster runs 2
+rc=0
+$ sqlite3 cluster.db "select value from meta where key='schema_version'"
+1
+
+$ cluster status --json   (PR code; first store open by a verb)
+rc=0
+order e2e-default-slugify running vendor= claude
+  session s-a8cdf644 lead idle vendor= claude
+  task session s-a05df8fe worker idle vendor= claude
+  task session s-2b08326f reviewer idle vendor= claude
+$ sqlite3 cluster.db "select value from meta where key='schema_version'"
+2
+$ sqlite3 cluster.db 'select order_id,state,vendor from orders; select session_id,role,state,vendor from sessions'
+e2e-default-slugify|running|claude
+s-a8cdf644|lead|idle|claude
+s-a05df8fe|worker|idle|claude
+s-2b08326f|reviewer|idle|claude
+$ row counts orders/sessions/events/tasks/prs (v1 backup taken before the swap vs now)
+before: (sqlite3 counts on the v1 snapshot taken while main was live: 1 orders, 3 sessions, 23 events, 1 tasks, 1 prs -- see the 'select count(*)' run before the swap; a plain cp of the WAL store is not a valid backup, ignore it)
+now:    1 3 24 1 1 
+$ cluster doctor
+home        /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home/cluster.db
+schema      2 (this cluster: 2)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 33 s ago
+client loop running, last tick 31 s ago
+vendor      claude: claude 2.1.340 (Claude Code)
+vendor      codex: not available yet
+vendor      agy: not available yet
+no problems found
+
+=== status --json diff, v1 (main) vs v2 (PR), order e2e-default-slugify
+order keys only in v2: ['vendor']  only in v1: []
+  changed rounds : [{'first_pass_prs': 0, 'first_pass_rate': None, 'kind': 'build', 'prs': [1], 'ready_at': None, 'repa -> [{'first_pass_prs': 1, 'first_pass_rate': 1.0, 'kind': 'build', 'prs': [1], 'ready_at': None, 'repai
+  changed totals : {'ci_red_repair_time_net_s': 0.0, 'ci_red_repair_time_paused_s': 0, 'ci_red_repair_time_s': 0, 'ci_r -> {'ci_red_repair_time_net_s': 0.0, 'ci_red_repair_time_paused_s': 0, 'ci_red_repair_time_s': 0, 'ci_r
+tasks v1: [('t-4b4162ff', 'in_queue', 1)]  v2: [('t-4b4162ff', 'in_queue', 1)]
+prs v1: [1]  v2: [1]
+
+=== PHASE C: origin/main code again (venv-main, /Users/gonzalo.raposo/contribution/e2e-pr64/main-src/src/cluster) on the migrated store
+$ cluster status --json
+{"contract": 1, "detail": "store schema 2 is newer than this cluster (1)", "error": "schema_too_new", "ok": false}
+rc=4
+$ cluster doctor
+home        /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home/cluster.db
+schema      2 (this cluster: 1)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 60 s ago
+client loop running, last tick 58 s ago
+problem: store schema 2, this cluster runs 1
+rc=0
+$ cluster push --order-id e2e-too-new --project kit-refuse --repo e2e/kit-refuse --title t --brief b --test-cmd true
+{
+  "contract": 1,
+  "detail": "the following arguments are required: --default-branch",
+  "error": "bad_args",
+  "ok": false
+}
+rc=2
+$ cluster supervisor tick
+{
+  "contract": 1,
+  "detail": "store schema 2 is newer than this cluster (1)",
+  "error": "schema_too_new",
+  "ok": false
+}
+rc=4
+$ sqlite3 cluster.db "select value from meta where key='schema_version'; select count(*) from orders"
+2
+1
+$ cluster push --order-id e2e-too-new --project kit-refuse --repo e2e/kit-refuse --default-branch main --title t --brief b --test-cmd true
+{
+  "contract": 1,
+  "detail": "store schema 2 is newer than this cluster (1)",
+  "error": "schema_too_new",
+  "ok": false
+}
+rc=4
+$ sqlite3 cluster.db 'select count(*) from orders'
+1

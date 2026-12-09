@@ -1,0 +1,10 @@
+09:45:47 MANUAL scenario 1 setup: e2e-default-slugify pushed with origin/main code (cluster client push), main supervisor + client loop started
+09:47:27 MANUAL scenario 1: main supervisor + client loop stopped (SIGTERM) mid-run (lead idle, worker idle, reviewer working on PR #1)
+09:47:43 MANUAL scenario 1: the same venv reinstalled with PR #64 code (uv pip install -e pr64); doctor + status --json run (migration)
+~09:48:20 MANUAL scenario 1: origin/main code (venv-main) run on the migrated store (status, doctor, push, supervisor tick)
+09:48:35 MANUAL PR supervisor + client loop + UI started on the same CLUSTER_HOME
+09:49:10 MANUAL e2e-explicit-wordcount pushed (cluster client push, vendor = "claude")
+09:50:16 MANUAL scenario 5: client loop stopped ~1 min so the e2e-hash-compat test order stays held
+09:50:35 MANUAL cancel e2e-hash-compat: scenario-5 test order (held, never released) cancelled; client loop was stopped 1 min for the test and restarted
+09:51:20 MANUAL (user step) merged e2e/kit-default PR #2 (final PR of e2e-default-slugify) to main via fake gh pr merge --merge
+09:52:43 MANUAL (user step) merged e2e/kit-explicit PR #2 (final PR of e2e-explicit-wordcount) to main via fake gh pr merge --merge

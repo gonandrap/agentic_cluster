@@ -1,0 +1,50 @@
+$ cluster doctor
+home        /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home/cluster.db
+schema      2 (this cluster: 2)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 7 s ago
+client loop running, last tick 0 s ago
+process     client pid 78135 (0.1.0)
+process     supervisor pid 37787 (0.1.0)
+process     ui pid 39687 (0.1.0)
+vendor      claude: claude 2.1.340 (Claude Code)
+vendor      codex: not available yet
+vendor      agy: not available yet
+no problems found
+rc=0
+
+$ cluster doctor --json  (vendors key)
+{
+  "schema_version": 2,
+  "vendors": [
+    {
+      "available": true,
+      "cli": "claude",
+      "found": true,
+      "name": "claude",
+      "version": "2.1.340 (Claude Code)"
+    },
+    {
+      "available": false,
+      "cli": null,
+      "found": null,
+      "name": "codex",
+      "version": null
+    },
+    {
+      "available": false,
+      "cli": null,
+      "found": null,
+      "name": "agy",
+      "version": null
+    }
+  ]
+}
+keys: ['client_loop', 'commit', 'contract', 'db_exists', 'db_path', 'final_read_failing', 'gh_reads', 'guard_unknown', 'home', 'indexes', 'ok', 'order_waits', 'owner_waits', 'problems', 'processes', 'schema_expected', 'schema_version', 'stalls', 'supervisor', 'vendors', 'version']
+
+$ which claude codex agy
+/Users/gonzalo.raposo/.local/share/claude-shim/bin/claude
+/opt/homebrew/bin/codex
+/opt/homebrew/bin/agy

@@ -1,0 +1,220 @@
+# Push refusals, PR #64 code (57210b3), CLUSTER_HOME=/Users/gonzalo.raposo/contribution/e2e-pr64/cluster-home, Wed Dec  9 09:49:22 PST 2026
+# after each: sqlite3 count of orders rows with order_id like 'e2e-refuse%'
+
+$ cluster push --order-id e2e-refuse-codex --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor codex
+{
+  "contract": 1,
+  "detail": "vendor 'codex' is not available yet; available: claude",
+  "error": "unknown_vendor",
+  "ok": false,
+  "order_id": "e2e-refuse-codex"
+}
+rc=1 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-agy --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor agy
+{
+  "contract": 1,
+  "detail": "vendor 'agy' is not available yet; available: claude",
+  "error": "unknown_vendor",
+  "ok": false,
+  "order_id": "e2e-refuse-agy"
+}
+rc=1 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-blank --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor ''
+{
+  "contract": 1,
+  "detail": "vendor is empty",
+  "error": "bad_args",
+  "ok": false,
+  "order_id": "e2e-refuse-blank"
+}
+rc=2 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-spaces --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor '   '
+{
+  "contract": 1,
+  "detail": "vendor is empty",
+  "error": "bad_args",
+  "ok": false,
+  "order_id": "e2e-refuse-spaces"
+}
+rc=2 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-case --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor Claude
+{
+  "contract": 1,
+  "detail": "vendor must be one of claude",
+  "error": "unknown_vendor",
+  "ok": false,
+  "order_id": "e2e-refuse-case"
+}
+rc=1 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-nope --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor nope
+{
+  "contract": 1,
+  "detail": "vendor must be one of claude",
+  "error": "unknown_vendor",
+  "ok": false,
+  "order_id": "e2e-refuse-nope"
+}
+rc=1 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-effort --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor claude --effort bogus
+{
+  "contract": 1,
+  "detail": "claude takes effort low, medium, high, xhigh, max",
+  "error": "bad_effort",
+  "ok": false,
+  "order_id": "e2e-refuse-effort"
+}
+rc=1 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-effort-default --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --effort bogus
+{
+  "contract": 1,
+  "detail": "claude takes effort low, medium, high, xhigh, max",
+  "error": "bad_effort",
+  "ok": false,
+  "order_id": "e2e-refuse-effort-default"
+}
+rc=1 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-codex-effort --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor codex --effort bogus
+{
+  "contract": 1,
+  "detail": "vendor 'codex' is not available yet; available: claude",
+  "error": "unknown_vendor",
+  "ok": false,
+  "order_id": "e2e-refuse-codex-effort"
+}
+rc=1 ; refuse order rows now: 0
+
+$ cluster push --order-id e2e-refuse-codex-json --project kit-refuse --repo e2e/kit-refuse --default-branch main --title Refuse --brief b --test-cmd true --vendor codex --json
+{"contract": 1, "detail": "vendor 'codex' is not available yet; available: claude", "error": "unknown_vendor", "ok": false, "order_id": "e2e-refuse-codex-json"}
+rc=1 ; refuse order rows now: 0
+
+# ---- through an order file: cluster client push <file> ----
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/codex.toml
+vendor = "codex"
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/codex.toml
+{
+  "contract": 1,
+  "detail": "vendor 'codex' is not available yet; available: claude",
+  "error": "unknown_vendor",
+  "kind": "work_order",
+  "ok": false,
+  "order_id": "e2e-refuse-file-codex"
+}
+rc=1 ; refuse order rows now: 0
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/agy.toml
+vendor = "agy"
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/agy.toml
+{
+  "contract": 1,
+  "detail": "vendor 'agy' is not available yet; available: claude",
+  "error": "unknown_vendor",
+  "kind": "work_order",
+  "ok": false,
+  "order_id": "e2e-refuse-file-agy"
+}
+rc=1 ; refuse order rows now: 0
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/blank.toml
+vendor = ""
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/blank.toml
+{
+  "contract": 1,
+  "detail": "vendor must be a non-empty string",
+  "error": "bad_args",
+  "ok": false
+}
+rc=2 ; refuse order rows now: 0
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/spaces.toml
+vendor = "  "
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/spaces.toml
+{
+  "contract": 1,
+  "detail": "vendor must be a non-empty string",
+  "error": "bad_args",
+  "ok": false
+}
+rc=2 ; refuse order rows now: 0
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/case.toml
+vendor = "Claude"
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/case.toml
+{
+  "contract": 1,
+  "detail": "vendor must be one of claude",
+  "error": "unknown_vendor",
+  "kind": "work_order",
+  "ok": false,
+  "order_id": "e2e-refuse-file-case"
+}
+rc=1 ; refuse order rows now: 0
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/nope.toml
+vendor = "nope"
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/nope.toml
+{
+  "contract": 1,
+  "detail": "vendor must be one of claude",
+  "error": "unknown_vendor",
+  "kind": "work_order",
+  "ok": false,
+  "order_id": "e2e-refuse-file-nope"
+}
+rc=1 ; refuse order rows now: 0
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/effort.toml
+order_id = "e2e-refuse-file-effort"
+vendor = "claude"
+effort = "bogus"
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/effort.toml
+{
+  "contract": 1,
+  "detail": "claude takes effort low, medium, high, xhigh, max",
+  "error": "bad_effort",
+  "kind": "work_order",
+  "ok": false,
+  "order_id": "e2e-refuse-file-effort"
+}
+rc=1 ; refuse order rows now: 0
+
+$ grep -E 'vendor|effort' /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/int.toml
+vendor = 1
+$ cluster client push /Users/gonzalo.raposo/contribution/e2e-pr64/refuse-orders/int.toml
+{
+  "contract": 1,
+  "detail": "vendor must be a non-empty string",
+  "error": "bad_args",
+  "ok": false
+}
+rc=2 ; refuse order rows now: 0
+
+# refused pushes left in the store: orders like 'e2e-refuse%' = 0; events naming e2e-refuse = 15
+
+# Each refusal that reached the cluster left one 'rejected' event (payload {"reason": <code>}) and one commands row, and no orders row:
+$ sqlite3 cluster.db "select order_id,type,payload from events where order_id like 'e2e-refuse%'"
+e2e-refuse-codex|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-agy|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-blank|rejected|{"reason": "bad_args"}
+e2e-refuse-spaces|rejected|{"reason": "bad_args"}
+e2e-refuse-case|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-nope|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-effort|rejected|{"reason": "bad_effort"}
+e2e-refuse-effort-default|rejected|{"reason": "bad_effort"}
+e2e-refuse-codex-effort|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-codex-json|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-file-codex|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-file-agy|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-file-case|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-file-nope|rejected|{"reason": "unknown_vendor"}
+e2e-refuse-file-effort|rejected|{"reason": "bad_effort"}
+$ sqlite3 cluster.db "select count(*) from orders where order_id like 'e2e-refuse%'"
+0
