@@ -69,8 +69,13 @@ own=
 case "$gitdir" in
   "$common") ;;
   "$common"/worktrees/?*)
-    own=${{gitdir#"$common"/worktrees/}}
-    case "$own" in */*) refuse "not a cluster worktree" ;; esac ;;
+    # the task from the worktree's real path (.../wt/<task>), not from git's admin dir name,
+    # which gets a number when a stale one of that name is left (t-abc1)
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || refuse "cannot locate the worktree"
+    top=$(cd "$top" 2>/dev/null && pwd -P) || refuse "cannot resolve the worktree"
+    own=${{top#"$CLUSTERS/$cluster"/wt/}}
+    [ "$own" != "$top" ] || refuse "not a cluster worktree"
+    case "$own" in ""|*/*) refuse "not a cluster worktree" ;; esac ;;
   *) refuse "not a cluster worktree" ;;
 esac
 input=$(cat) || refuse "cannot read the refs being pushed"
