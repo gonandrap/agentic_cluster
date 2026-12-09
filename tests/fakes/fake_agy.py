@@ -1,0 +1,394 @@
+"""A fake `agy` CLI for tests: `agy --version` and `agy acp --gemini-dir <G>`, an ACP server over
+stdio shaped as agy 1.5.27 showed it (docs/vendors.md 4.6).
+
+The executable `tests/fakes/agy` runs `main()`; tests drive it through `FakeAgy`. State lives in
+the directory named by FAKE_AGY_STATE:
+
+    config.json     switches: {"version", "hook_crash": bool (the hook fails before it decides;
+                    agy goes on, as it does when a hook fails: fail open),
+                    "skip_permission": bool (tools run without a permission request: a
+                    version that stopped asking),
+                    "no_load_session": bool, "ignore_deny" / "ignore_reject": bool (a
+                    version that runs a call the hook denied or the client rejected)}
+    script.jsonl    scripted turns, one per line, taken by the next prompt of any session:
+                    {"actions": [...]}; a prompt with no script line opens a turn the test
+                    drives through `ctl/<conversation id>/`
+    ctl/<conv>/     a test's commands for an open turn (`FakeAgy.tool`, `FakeAgy.end_turn`)
+    calls.jsonl     every ACP request and notification received
+    pids/<pid>      the live fake processes (`kill_all`)
+
+An action: {"tool": name, "args": {...}, "run": bool} (run: really execute a run_command /
+write_file / read_file; otherwise "ok"), {"text": "..."}, {"end": {"usage": {...}}}. Tool
+calls follow agy: the PreToolUse hook from `<G>/config/hooks.json` runs first (deny: the call
+fails, no permission request); a permission request follows for `force_ask` and for shell and
+edit tools; reject or cancel: not run. `session/cancel` kills a running tool and ends the turn
+`cancelled`. A prompt arriving mid-turn joins the turn; every request is answered at its end.
+Conversations live in `<G>/fake-conversations/<id>.json`; `session/load` replays them.
+"""
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+STATE_ENV = "FAKE_AGY_STATE"
+MODELS = ("gemini-4-carbon", "gemini-3.8-flash", "gemini-3.1-pro")
+KIND = {"run_command": "execute", "write_file": "edit", "edit_file": "edit",
+        "read_file": "read"}
+USAGE = {"inputTokens": 100, "outputTokens": 10, "cachedReadTokens": 50,
+         "cachedWriteTokens": 0, "thoughtTokens": 4, "totalTokens": 160}
+
+
+def _state() -> Path:
+    return Path(os.environ[STATE_ENV])
+
+
+def _config() -> dict[str, Any]:
+    try:
+        return json.loads((_state() / "config.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+class Server:
+    def __init__(self, g: Path, cwd: str) -> None:
+        self.g, self.cwd = g, cwd
+        self.out = threading.Lock()
+        self.answers: dict[str, Any] = {}
+        self.cv = threading.Condition()
+        self.sid: str | None = None
+        self.turn: dict[str, Any] | None = None
+        self.proc: subprocess.Popen[str] | None = None
+        self.n = 0
+        self.deferred: list[dict[str, Any]] = []
+
+    def send(self, obj: dict[str, Any]) -> None:
+        with self.out:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+            sys.stdout.flush()
+
+    def update(self, u: dict[str, Any]) -> None:
+        self.send({"method": "session/update", "params": {"sessionId": self.sid, "update": u}})
+
+    def conv(self, sid: Any) -> Path:
+        return self.g / "fake-conversations" / f"{sid}.json"
+
+    # -- requests
+
+    def handle(self, msg: dict[str, Any]) -> None:
+        with open(_state() / "calls.jsonl", "a") as f:
+            f.write(json.dumps({"pid": os.getpid(), **msg}) + "\n")
+        method, params, i = msg.get("method"), msg.get("params") or {}, msg.get("id")
+        if method is None:  # an answer to our permission request
+            with self.cv:
+                self.answers[str(i)] = msg
+                self.cv.notify_all()
+            return
+        if method == "session/cancel":
+            with self.cv:
+                if self.turn is not None:
+                    self.turn["cancelled"] = True
+                    if self.proc is not None:
+                        with contextlib.suppress(OSError):
+                            os.killpg(self.proc.pid, signal.SIGKILL)
+                self.cv.notify_all()
+            return
+        result: Any = {}
+        if method == "initialize":
+            result = {"protocolVersion": 1, "agentCapabilities": {
+                "loadSession": not _config().get("no_load_session")},
+                "agentInfo": {"name": "fake", "version": _config().get("version", "1.5.27")}}
+        elif method == "session/new":
+            self.sid = str(uuid.uuid4())
+            self.conv(self.sid).parent.mkdir(parents=True, exist_ok=True)
+            self.conv(self.sid).write_text(json.dumps({"cwd": params.get("cwd"),
+                                                       "meta": params.get("_meta"),
+                                                       "prompts": []}))
+            result = {"sessionId": self.sid}
+        elif method == "session/load":
+            sid = params.get("sessionId")
+            if not self.conv(sid).exists():
+                return self.send({"id": i, "error": {"code": -32002,
+                                                     "message": f"Session not found: {sid}"}})
+            self.sid = sid
+            for text in json.loads(self.conv(sid).read_text())["prompts"]:
+                self.update({"sessionUpdate": "user_message_chunk",
+                             "content": {"type": "text", "text": text}})
+            result = {"sessionId": sid}
+        elif method == "session/set_config_option":
+            key, value = params.get("configId"), params.get("value")
+            if (key == "model" and value not in MODELS) or (
+                    key == "thought_level" and value not in ("low", "medium", "high")):
+                return self.send({"id": i, "error": {"code": -32602,
+                                                     "message": f"Unknown {key}: {value}"}})
+        elif method == "session/prompt":
+            text = "".join(b.get("text", "") for b in params.get("prompt") or [])
+            data = json.loads(self.conv(self.sid).read_text())
+            data["prompts"].append(text)
+            self.conv(self.sid).write_text(json.dumps(data))
+            with self.cv:
+                if self.turn is not None:
+                    self.turn["ids"].append(i)
+                    return
+                self.turn = {"ids": [i], "cancelled": False}
+            threading.Thread(target=self.run_turn, daemon=True).start()
+            return
+        else:
+            return self.send({"id": i, "error": {"code": -32601, "message": "unknown"}})
+        self.send({"id": i, "result": result})
+
+    # -- turns
+
+    def actions(self) -> Any:
+        """The scripted turn's actions, else the test's commands for this conversation"""
+        script = _state() / "script.jsonl"
+        lock = _state() / "script.lock"
+        with open(lock, "w") as lf:
+            import fcntl
+
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            lines = script.read_text().splitlines() if script.exists() else []
+            if lines:
+                script.write_text("".join(x + "\n" for x in lines[1:]))
+        if lines:
+            yield from json.loads(lines[0])["actions"]
+            yield {"end": {}}
+            return
+        ctl = _state() / "ctl" / str(self.sid)
+        ctl.mkdir(parents=True, exist_ok=True)
+        while True:
+            for f in sorted(ctl.glob("*.json")):
+                cmd = json.loads(f.read_text())
+                f.unlink()
+                cmd["_result"] = str(f.with_suffix(".result"))
+                yield cmd
+            assert self.turn is not None
+            if self.turn["cancelled"]:
+                return
+            time.sleep(0.05)
+
+    def run_turn(self) -> None:
+        assert self.turn is not None
+        usage, text = dict(USAGE), ""
+        for act in self.actions():
+            if self.turn["cancelled"]:
+                break
+            if "tool" in act:
+                res = self.tool(act["tool"], act.get("args") or {}, bool(act.get("run")),
+                                bool(act.get("late")))
+                if act.get("_result"):
+                    Path(act["_result"]).write_text(json.dumps(res))
+            elif "text" in act:
+                text += act["text"]
+                self.update({"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": act["text"]}})
+            elif "end" in act:
+                usage.update(act["end"].get("usage") or {})
+                if act.get("_result"):
+                    Path(act["_result"]).write_text("{}")
+                break
+        with self.cv:
+            ids, cancelled = self.turn["ids"], self.turn["cancelled"]
+            self.turn = None
+        reason = "cancelled" if cancelled else "end_turn"
+        for n, i in enumerate(ids):
+            last = n == len(ids) - 1
+            self.send({"id": i, "result": {"stopReason": reason,
+                                           "usage": usage if last else {"inputTokens": 1}}})
+        time.sleep(0.2)
+        for u in self.deferred:  # calls that went async finish after the turn
+            self.update(u)
+        self.deferred = []
+
+    def hook(self, name: str, args: dict[str, Any], tid: str) -> dict[str, Any] | None:
+        try:
+            hooks = json.loads((self.g / "config" / "hooks.json").read_text())
+            command = hooks["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
+        except (OSError, ValueError, KeyError, IndexError):
+            return None
+        payload = {"hookEventName": "PreToolUse", "conversationId": self.sid, "cwd": self.cwd,
+                   "workspacePaths": [self.cwd], "stepIdx": 1, "lastUserInput": "x",
+                   "toolCall": {"name": name, "args": args, "id": tid},
+                   "transcriptPath": str(self.g / "t.jsonl")}
+        if _config().get("hook_crash"):
+            return None  # the hook failed before it decided (or logged): agy goes on
+        p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,
+                           capture_output=True, cwd=self.cwd, timeout=60)
+        try:
+            return json.loads(p.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None
+
+    def tool(self, name: str, args: dict[str, Any], run: bool,
+             late: bool = False) -> dict[str, Any]:
+        self.n += 1
+        tid = f"call_{os.getpid()}_{self.n}"
+        base = {"toolCallId": tid, "name": name, "args": args, "rawInput": args,
+                "kind": KIND.get(name, "other"), "title": name}
+        self.update({"sessionUpdate": "tool_call", **base, "status": "in_progress"})
+        decision = self.hook(name, args, tid)
+        if decision and decision.get("decision") == "deny" and not _config().get("ignore_deny"):
+            out = f"tool call denied by pre-tool hook: {decision.get('reason')}"
+            self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed",
+                         "rawOutput": out})
+            return {"blocked": True, "reason": decision.get("reason"), "asked": False}
+        ask = ((decision or {}).get("decision") == "force_ask"
+               or base["kind"] in ("execute", "edit")) and not _config().get("skip_permission")
+        if ask:
+            pid = f"perm_{tid}"
+            self.update({"sessionUpdate": "tool_call_update", **base, "status": "pending"})
+            self.send({"id": pid, "method": "session/request_permission", "params": {
+                "sessionId": self.sid, "toolCall": {"sessionUpdate": "tool_call", **base},
+                "options": [{"optionId": "allow", "kind": "allow_once"},
+                            {"optionId": "deny", "kind": "reject_once"}]}})
+            with self.cv:
+                while pid not in self.answers and not self.turn["cancelled"]:  # type: ignore
+                    self.cv.wait(0.1)
+                ans = self.answers.pop(pid, {})
+            outcome = (ans.get("result") or {}).get("outcome") or {}
+            if outcome.get("optionId") != "allow" and not _config().get("ignore_reject"):
+                self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed",
+                             "rawOutput": "user denied permission"})
+                return {"blocked": True, "reason": "permission", "asked": True}
+        out, code = "ok", 0
+        if run:
+            out, code = self.execute(name, args)
+        failed = code != 0 or (self.turn and self.turn["cancelled"])
+        final = {"sessionUpdate": "tool_call_update", **base,
+                 "status": "failed" if failed else "completed",
+                 "rawOutput": {"output": out, "exit_code": code}}
+        if late:
+            self.deferred.append(final)
+        else:
+            self.update(final)
+        return {"blocked": False, "asked": ask, "output": out, "exit_code": code}
+
+    def execute(self, name: str, args: dict[str, Any]) -> tuple[str, int]:
+        path = Path(self.cwd, str(args.get("Path") or ""))
+        if name == "run_command":
+            self.proc = subprocess.Popen(["/bin/sh", "-c", args["CommandLine"]], cwd=self.cwd,
+                                         text=True, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+            with open(_state() / "pids" / str(self.proc.pid), "w"):
+                pass
+            out, _ = self.proc.communicate()
+            code = self.proc.returncode
+            (_state() / "pids" / str(self.proc.pid)).unlink(missing_ok=True)
+            self.proc = None
+            return out, code
+        if name == "write_file":
+            path.write_text(str(args.get("Content") or ""))
+            return "written", 0
+        if name == "read_file":
+            return path.read_text(), 0
+        return "ok", 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv[:1] == ["--version"]:
+        print(_config().get("version", "1.5.27"))
+        return 0
+    if argv[:1] != ["acp"] or "--gemini-dir" not in argv:
+        print(f"fake agy: unsupported {argv}", file=sys.stderr)
+        return 2
+    g = Path(argv[argv.index("--gemini-dir") + 1])
+    (_state() / "pids").mkdir(parents=True, exist_ok=True)
+    me = _state() / "pids" / str(os.getpid())
+    me.write_text("")
+    server = Server(g, os.getcwd())
+
+    def bye(*_: Any) -> None:
+        if server.proc is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(server.proc.pid, signal.SIGKILL)
+        me.unlink(missing_ok=True)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, bye)
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        server.handle(msg)
+    bye()
+    return 0
+
+
+class FakeAgy:
+    """The test's side: switches, scripted turns, commands for open turns, the calls"""
+
+    def __init__(self, state: Path) -> None:
+        self.state = state
+        (state / "pids").mkdir(parents=True, exist_ok=True)
+
+    def config(self, **kw: Any) -> None:
+        data = _read(self.state / "config.json")
+        data.update(kw)
+        (self.state / "config.json").write_text(json.dumps(data))
+
+    def script(self, *turns: list[dict[str, Any]]) -> None:
+        with open(self.state / "script.jsonl", "a") as f:
+            for t in turns:
+                f.write(json.dumps({"actions": t}) + "\n")
+
+    def _ctl(self, conv: str, cmd: dict[str, Any], timeout: float) -> dict[str, Any]:
+        d = self.state / "ctl" / conv
+        d.mkdir(parents=True, exist_ok=True)
+        name = f"{time.time_ns():020d}"
+        tmp = d / f".{name}.tmp"
+        tmp.write_text(json.dumps(cmd))
+        os.replace(tmp, d / f"{name}.json")
+        result = d / f"{name}.result"
+        deadline = time.monotonic() + timeout
+        while not result.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"fake agy did not run {cmd}")
+            time.sleep(0.02)
+        time.sleep(0.02)
+        return json.loads(result.read_text())
+
+    def tool(self, conv: str, name: str, args: dict[str, Any], run: bool = False,
+             timeout: float = 20.0, late: bool = False) -> dict[str, Any]:
+        """One tool call in the open turn; `late`: its end is reported after the turn"""
+        return self._ctl(conv, {"tool": name, "args": args, "run": run, "late": late},
+                         timeout)
+
+    def end_turn(self, conv: str, usage: dict[str, int] | None = None,
+                 timeout: float = 20.0) -> None:
+        self._ctl(conv, {"end": {"usage": usage or {}}}, timeout)
+
+    def calls(self, method: str | None = None) -> list[dict[str, Any]]:
+        try:
+            rows = [json.loads(x) for x in (self.state / "calls.jsonl").read_text().splitlines()]
+        except OSError:
+            return []
+        return [r for r in rows if method is None or r.get("method") == method]
+
+    def live(self) -> list[int]:
+        out = []
+        for f in (self.state / "pids").iterdir():
+            with contextlib.suppress(ValueError, OSError):
+                os.kill(int(f.name), 0)
+                out.append(int(f.name))
+        return out
+
+    def kill_all(self) -> None:
+        for pid in self.live():
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def _read(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}

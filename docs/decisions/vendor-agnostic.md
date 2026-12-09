@@ -219,3 +219,29 @@ the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clus
 one of that name is left. The git dir must still be one of the clone's worktrees. The task's tree
 may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the
 `work/<cluster>/*` rule.
+
+## agy
+
+**V26. agy sessions run on agy's own long-lived mode, `agy acp`, held by one thin process per
+session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
+stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
+into prompts, answers permission requests, writes the transcript and ends turns. It does not host
+several sessions, restart agy, snapshot process trees or read `ps`. Liveness is the flock on the
+session's lock file, held by the holder for its whole life. When a holder dies, the next resume
+starts a new one, which loads the conversation (`session/load`).
+
+**V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
+`force_ask` makes agy send a permission request for the call, and the holder answers it with the
+guard's decision in-process, allowing only an explicit allow. agy fails open when the hook fails,
+so the permission request is the gate that holds. For the tools that do not ask without the hook
+(in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
+when a call ran without the holder's allow or without a hook entry
+(`agy_unguarded_tool_call`, `agy_hook_missing`). A call counts as stopped by a gate only when
+agy also reports it did not run, never by its status text alone. That check is after the fact;
+vendors.md 4.2 lists what is fail-closed and what is not.
+
+**V28. Usage is per turn, in Claude's transcript shape.** agy answers each prompt with that
+prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
+fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `outputTokens`
+already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
+fields. The transcript is kept when the session directory is removed.

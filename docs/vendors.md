@@ -57,3 +57,112 @@ transcript. The Claude goldens (`tests/golden/launch-*.json`, `settings-*.json`)
 - Phase 3, Codex: an adapter on `codex app-server` / `codex queue`, with its hook translation and
   guards.
 - Each adds to the interface only the members it needs, and registers its name.
+
+## 4. agy
+
+agy is not a registered vendor: `--vendor agy` is refused as not available yet, and nothing in
+the supervisor starts an agy session. What is here runs and gates one agy session:
+`src/cluster/vendors/agy.py` holds the session directory, the holder's start and stop, the tool
+translation and the hook; `agy_holder.py` is the holder. The facts they rest on are in the
+`ASSUMPTIONS` block of `agy.py` (probed on agy 1.5.27).
+
+### 4.1 One holder per session, on `agy acp`
+
+agy has no daemon. `agy acp` is its long-lived mode: the Agent Client Protocol, JSON-RPC over
+stdio. Each session has one holder process, `cluster agy-holder <dir>`, that runs one `agy acp` and
+speaks ACP to it. Its directory `<dir>` is `<CLUSTER_HOME>.agy/<cluster_id>/<session_id>/`, outside
+every tree and outside the cluster home:
+
+| File | What |
+|---|---|
+| `launch.json` | written by whoever starts the holder: identity, tree, model, effort, role prompt |
+| `state.json` | written by the holder: pid, agy's conversation id, `busy`/`idle`/`stopped`, a failure |
+| `lock` | flock held by the live holder: the session's liveness |
+| `inbox/` | one file per message for the session |
+| `stop` | asks the holder to stop |
+| `hooks.log` | per tool call the PreToolUse hook saw: its id, tool and the hook's decision |
+| `gemini/` | agy's `--gemini-dir`: `config/hooks.json`, `antigravity-cli/settings.json`, agy's conversations |
+
+The canonical transcript is `<CLUSTER_HOME>.agy/<cluster_id>/transcripts/<session_id>.jsonl`. It is
+kept when the session is removed.
+
+The holder:
+
+- **Start.**
+  - It takes the lock. If another holder holds it, it exits.
+  - It refuses a tree with agy's customization roots (`.agents`, `.agent`, `_agents`, `_agent`):
+    `vendor_files_in_tree`.
+  - It writes the hook and the permission rules into the gemini dir. Then it spawns `agy acp
+    --gemini-dir <dir>/gemini` in the tree, in its own process group, with
+    `AGY_CLI_DISABLE_AUTO_UPDATE=1`.
+  - `initialize` must advertise `loadSession`. Then `session/new` with the role prompt in
+    `_meta.antigravity.systemPrompt.append`, or `session/load` of the stored conversation with
+    the same `_meta`. Then `session/set_config_option` for `mode` (`default`), `model` and
+    `thought_level`, after every load too.
+- **Messages.** Each inbox file becomes a `session/prompt`, sent at once, mid-turn too. agy
+  injects it into the running turn and answers each prompt with its own usage.
+- **Gate 2.** The holder answers every `session/request_permission` with the guard's decision,
+  in-process (`agy.permission`). Only an explicit allow selects `allow_once`. These all select
+  `reject_once`: an unknown tool, an argument the cluster does not read, `IsDaemon`,
+  `BypassSandbox`, an exception, a stopping holder.
+- **Tool calls.** The update stream goes to the transcript. Each completed tool call runs the
+  canonical PostToolUse in-process: hook activity, touched paths, mail. Mail it delivers is
+  prompted, and agy injects it.
+- **Turn end.** The last `session/prompt` response ends the turn:
+  - the turn's usage goes to the transcript as one assistant entry (4.3);
+  - the per-turn check runs. Every tool call agy reported, whatever its status, must have had
+    the holder's allow (else `agy_unguarded_tool_call`) and a hook entry (else
+    `agy_hook_missing`). Only a call a gate stopped, and that agy reports did not run, is
+    exempt: status `failed` with agy's plain-string `rawOutput` (a call that ran has the
+    structured `{output, exit_code}`), and either the holder rejected its permission request
+    (its own record) or the cluster's hook denied it (the hook's own `deny` in `hooks.log`, and
+    agy's hook-denied text as the whole `rawOutput`). A rejected or denied call that reports
+    having run fails the check. A prompt
+    answered with an error is `agy_turn_failed`. Each of these is recorded in `state.json` and
+    as a `guard_refused` event, and pauses the order;
+  - then the canonical Stop hook runs.
+- **After the turn.** A shell call runs in the background once it outlasts its
+  `WaitMsBeforeAsync` (agy sets 5000 or 10000 ms on every call, so the cluster cannot refuse
+  the argument). Its end then arrives with no turn running. The holder records it, runs
+  PostToolUse for it and holds it to the same check; an unaccounted call pauses the order.
+  Updates during `session/load` are the conversation's replay and are skipped.
+- **Stop.** `session/cancel`, then up to 5 s for the turn to end. Close agy's stdin, then up to
+  5 s. SIGTERM to agy, then up to 5 s. Last, SIGKILL to agy's process group.
+- **agy exits.** The holder exits. The supervisor's next resume starts a new holder, which loads
+  the conversation.
+
+The holder never reads `ps`, never signals a process it did not start, and never restarts agy
+itself.
+
+### 4.2 The two gates
+
+| Gate | Where | Answers |
+|---|---|---|
+| 1. The hook | `<gemini>/config/hooks.json`, PreToolUse, matcher `*`: `cluster agy-hook <identity> --dir <dir>` under `/bin/sh` | `deny` with the guard's reason, or `force_ask`; never allow. The wrapper prints a deny when `cluster agy-hook` prints no decision |
+| 2. The permission request | the holder, `agy.permission` | `allow_once` only on the guard's explicit allow; `reject_once` otherwise |
+
+`force_ask` makes agy ask permission for every call the hook lets through. So every call that
+runs was allowed twice by the same guard. agy fails open when the hook fails (exit code, timeout,
+bad output). The permission rules in `antigravity-cli/settings.json` ask for every action
+(`read_file(*)`, `write_file(*)`, `command(*)`, `read_url(*)`, `execute_url(*)`, `mcp(*)`), so some
+tools still ask with no hook. What fails closed when the hook does not run:
+
+| Tool kind | Without a working hook |
+|---|---|
+| `run_command`, `write_file`, `edit_file` | asks; gate 2 decides: fail-closed |
+| `read_file` outside the workspace | asks (ask rule); gate 2 decides: fail-closed |
+| `read_file` inside the workspace | runs unasked; the per-turn check pauses the order after the turn |
+| `search_web` and every other tool (web, browser, MCP, sub-agents, `send_message`, `manage_task`) | runs unasked (seen for `search_web`); the per-turn check pauses the order after the turn |
+
+With the hook working, the hook denies every tool by name except the shell, the file tools,
+`manage_task` (`list`, `status`, `kill`) and `update_steps`.
+
+### 4.3 Usage and the transcript
+
+agy's `session/prompt` response carries the turn's usage: `inputTokens` (not cached),
+`outputTokens` (thought tokens included), `cachedReadTokens`, `cachedWriteTokens`,
+`thoughtTokens`, `totalTokens`. The holder sums the responses of one turn; a mid-turn prompt is
+answered separately, with its own usage. It writes one assistant entry in Claude's transcript
+shape: `input_tokens`, `output_tokens`, `cache_read_input_tokens`,
+`cache_creation_input_tokens`. `transcript.usage` reads it as it reads Claude's. Nothing is
+cumulative.
