@@ -425,8 +425,7 @@ def test_a_rule_file_changed_by_a_turn(conn, made, fake_agy, role, tracked, chan
         name.write_text("rules\n")
         _git(tree, "add", "GEMINI.md")
         _git(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules")
-    row = sessions.spawn(conn, "o-1", role, prompt="go",
-                         **({"task_id": task} if role == "worker" else {}))
+    row = sessions.spawn(conn, "o-1", role, task if role == "worker" else None, prompt="go")
     idle_after(conn, row, 1)
     shell = {"edit": ["echo more >> GEMINI.md"], "create": ["echo x > GEMINI.md"],
              "remove": ["rm GEMINI.md"], "link": ["rm GEMINI.md", "ln -s /etc/hosts GEMINI.md"]}
