@@ -216,7 +216,7 @@ def test_upgrade_stops_client_then_supervisor_installs_and_starts_them_back(stor
                                      "o-2": {"state": "ready_for_main", "paused": None}}
     assert r["after"]["changed"] == []
     assert [s["step"] for s in r["steps"]] == [
-        "recorded", "quiet", "stopped", "stopped", "installed", "version", "backed_up",
+        "recorded", "quiet", "stopped", "stopped", "backed_up", "installed", "version",
         "started", "started", "verified"]
     assert r["backup"] == str(cluster_home / f"store-before-upgrade-{OLD[:12]}.db")
 
@@ -385,6 +385,35 @@ def test_a_failed_verify_after_a_schema_bump_refuses_the_rollback(store, cluster
     assert "ROLLBACK REFUSED" in text and "rolled back" not in text.lower().replace(
         "rolled_back", "")
     assert any(f"cp {backup} " in n and f"git+{URL}@{OLD}" in n for n in r["notes"])
+
+
+def test_a_store_migrated_right_after_the_install_still_refuses_the_rollback(store,
+                                                                          cluster_home):
+    """Review of #64 (follow-up): the new code is on PATH from the install on, so a session's
+    `cluster` verb may migrate the store before the units start; the schema read before the
+    install still sees the bump and the rollback is refused"""
+    host = FakeHost()
+    host.no_tick = True
+
+    def migrate_now() -> None:  # a `cluster` verb on the new code, during the install
+        with db.write(store):
+            store.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                          (str(schema.SCHEMA_VERSION + 1),))
+
+    host.on[f"install {NEW}"] = once(migrate_now)
+    r = run(host, cluster_home)
+    assert not r["ok"] and r["failed"]["step"] == "verify"
+    assert r["rolled_back"] is False and r["rollback"]["refused"] == "schema_moved"
+    assert host.commit == NEW and host.all_up()
+    # the copy the go-back-by-hand steps restore is the pre-install store, not the migrated one
+    copy = sqlite3.connect(r["rollback"]["backup"])
+    try:
+        held = int(copy.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0])
+    finally:
+        copy.close()
+    assert held == schema.SCHEMA_VERSION, (
+        f"backup holds schema {held}, the pre-install store was {schema.SCHEMA_VERSION}")
 
 
 def test_a_failed_verify_without_a_schema_bump_still_rolls_back_and_keeps_a_copy(

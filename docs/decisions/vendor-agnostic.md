@@ -63,7 +63,7 @@ vendor's CLI is looked up on `PATH` (found, path); only an available vendor's `-
 run, with the scrubbed environment and a 3 s timeout. `cluster upgrade`'s polls pass
 `--no-vendors` (falling back without it for a commit from before the flag).
 
-**V13. The registry is a name-to-adapter table; `codex` is known but not registered.**
+**V13. The registry is a name-to-adapter table; `codex` and `agy` are known but not registered.**
 `vendors.KNOWN` names every vendor the design knows; `vendors.REGISTERED` the ones this install can
 run. A known name without an adapter is refused as `unknown_vendor` with "not available yet", so a
 client learns it is a phase not landed rather than a typo.
@@ -83,125 +83,139 @@ The PreToolUse guard (`guards.py`, `hook_shell.py`, `hook.py`) and the session p
 These hold for every vendor; nothing in them names one but Claude.
 
 **V16. Shell syntax only zsh reads is refused (`zsh_syntax`), in shell source only.** Claude Code
-runs Bash tool calls in zsh on macOS, and the guard reads them as POSIX sh: a parameter flag
-(`${(e)...}`), `$[...]`, `=prog`, a glob qualifier, `=(...)`, `>!`, zsh-only builtins, an
-assignment to a zsh special parameter or `set -o` with a zsh option would run what the guard did
-not read. The check runs in the shell lexer on what the shell expands, an unquoted here-document's
-body included. It never runs on a quoted here-document or on `-c`/`-e` interpreter code, which zsh
-hands over untouched (a Python regex `$[0-9]`, a JS template `${(a+1)}`). A `(` that starts a
-command after reserved words only (`if (`, `while (`, `until (`, `! (`, `time (`, `{ (`, after
-`then`, `do`, `else`, `elif`) is a subshell, as both shells read it.
+runs Bash tool calls in zsh on macOS, and the guard reads them as POSIX sh, so whatever zsh
+would read differently is refused:
+- a parameter flag (`${(e)...}`), `$[...]`, a glob qualifier, `=(...)`, `>!` and the zsh-only
+  builtins (`setopt`, `emulate`, `zmodload`...);
+- `=prog` at the start of a word, and at the start of an assignment value or of one of its
+  `:` elements (`G==git`, `X=a:=git`, `export H==ls`, `a=(=git)`): zsh puts a program's path
+  there;
+- `~name`: anything but `~`, `~/...`, `~+` and `~-`. That covers another user's home, a zsh
+  named directory (`d=~/.claude; cat ~d/...`), a directory stack entry (`~+1`) and `~$x`.
+- a write to a zsh special parameter (`functions`, `aliases`, `options`, `fpath`, `ZDOTDIR`...),
+  whichever builtin makes it. One reading of "the parameter this word sets" (`name`,
+  `name[key]`, each with `=`, `+=` or neither) serves the prefix assignment, the typeset family
+  (`typeset`, `declare`, `local`, `export`, `readonly`, `integer`, `float`, a `-n` target, a
+  `-T` tie), `read`, `getopts`, `printf -v`, `print -v` and a `for` variable. A name the
+  guard cannot read (`export $(grep -v '^#' .env | xargs)`) is not refused: it is data from
+  a file or the environment, as a sourced file is, which the guard never reads.
+- `set` with anything but the letters `e`, `u`, `x`, `v` (a cluster such as `-euT` included):
+  zsh reads every other letter as an option of its own (`-T` makes `cd d` enter `$d`). Also
+  `set -o name` / `-oname` with a name bash lacks, and an argument the guard cannot read
+  before `--` (zsh does not split `$x`, so its value can be one option word).
 
-**V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, `git {push,x}`, an
-expansion among git's options and an expansion before gh's command are refused (`git_unreadable`,
-`gh_unreadable`): the guard decides by the verb and cannot read one the shell makes up. For gh,
-both the group and its action are checked (`gh pr $x`, `gh pr m*`), and `gh api`'s method and a
-glob in its path too. An unquoted brace expansion (`{a,b}`, `{1..3}`) in any of gh's words or in
-git's subcommand is refused outright, with no per-variant expansion; only a placeholder with
-neither a comma nor `..` (gh's own `{owner}`, `{repo}`, `{branch}`) stays allowed. A leading `~`
-counts; the `=~` of a `[[ ]]` does not.
+The check runs in the shell lexer on what the shell expands, an unquoted here-document's body
+included (`\$[` there is a literal `$[`). It never runs on a quoted here-document or on
+`-c`/`-e` interpreter code, which zsh hands over untouched (a Python regex `$[0-9]`, a JS
+template `${(a+1)}`). A `(` that starts a command after reserved words only (`if (`, `while (`,
+`until (`, `! (`, `time (`, `{ (`, after `then`, `do`, `else`, `elif`) is a subshell, as both
+shells read it.
 
-**V18. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
+**V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, an expansion among git's
+options and an expansion before gh's command are refused (`git_unreadable`, `gh_unreadable`): the
+guard decides by the verb and cannot read one the shell makes up. For gh, both the group and its
+action are checked (`gh pr $x`, `gh pr m*`), and `gh api`'s method and a glob in its path too.
+A leading `~` counts; the `=~` of a `[[ ]]` does not. These checks are for the real git and gh.
+When the program word itself is unreadable (`$EDITOR *.txt`, `$PY x.py --out=$OUT`), the guard
+reads the arguments as git's and as gh's to find a push or a merge, and that guess is judged as on
+main. `[[ ... ]]` is a test and a `for`/`select` list is a list of words: neither has a program,
+and their substitutions are checked as commands.
+
+**V18. A brace expansion is read as the shell does it.** In the program word it is refused
+(`program_unreadable`). Elsewhere each word it makes (`{a,b}`, nested, `{1..3}` and `{a..c}`
+ranges) is checked in its place, keeping its source, so a wrapper or a runner that takes one of
+those words for a program refuses it (`env {git,push,...}`, `uv run {f..h}it push`,
+`xargs {git,...}`, `bash -c {'git push',x}`). An expansion of more than 256 words or of a word
+over 1,024 characters is refused. In gh's words and git's subcommand any brace expansion is
+refused outright, as before. Only a placeholder with neither a comma nor `..` (gh's own `{owner}`,
+`{repo}`, `{branch}`) and `${x,,}` are no expansion. The scan is one pass over the text.
+
+**V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
 (`/private/tmp` is `/tmp`), then checked both as named and as they really are: a link never turns
-a guarded place into an allowed name, and a link to another task's tree is that tree. `$TMPDIR` is
-a write area only when it is the user's own private directory (no link, the user's, writable by no
-one else) outside the session's places and the cluster home. A temporary root never covers the
-cluster home: one made under `/tmp` (Linux) keeps its trees apart. The test suite keeps pytest's
-temp root out of `/tmp` on Linux, so the tests see the same split as on macOS.
+a guarded place into an allowed name, and a link to another task's tree is that tree. The guarded
+places are also compared by their own real paths, for refusing only, so a home reached through a
+link keeps its guards. `$TMPDIR` is a write area only when it is the user's own private
+directory (no link, the user's, writable by no one else) outside the session's places and the
+cluster home. A temporary root never covers the cluster home: one made under `/tmp` (Linux) keeps
+its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see
+the same split as on macOS.
 
-**V19. A recursive reader that follows links has every link under its roots read by its real
-path.** `grep -R`, `rg -L`, `find -L`, `ls -RL`, `du -L`, `tar -h`, `cp -L`, `rsync -L`, `zip`,
-`scp -r`: a link in the tree to the transcripts or a login is refused. Such a reader with a glob
-in a root is refused (`path_unreadable`: name the root explicitly). Any recursive reader whose
-root, or a glob root's literal prefix, is at, above or under the transcripts, a login dir or a
-vendor dir is refused, each side as named and by its real path; a glob whose leading components
-match one of them names it, whatever follows. The walk skips only the real git directory of the session's own places and
-of its cluster's clone, so a `.git` planted anywhere else is walked like any directory, all within
-the entry budget. `ls -R` is a recursive reader.
+**V20. A recursive reader that follows links has every link under its roots read by its real
+path.** The readers known to follow are:
+- `grep -R`/`-S` (BSD grep's `-S`, macOS's default) and the same in `egrep`, `fgrep`, `rgrep`
+  and `ugrep`;
+- `rg -L`, `ag -f`, `fd -L`, `find -L`/`-follow`, `ls -RL`, `du -L`, `tree -l`, `cpio -L`,
+  `pax -L`;
+- `tar -h`/`-L`, `bsdtar -h`/`-L` and `gtar -h`, including tar's dashless bundled first word
+  (`tar chf o.tar d`);
+- `cp -L`, `rsync -L`/`-k`, and any of the `--follow`/`--dereference`/`--copy-links` words;
+- `zip` and `scp -r` always, and `7z`/`7za`/`7zr` unless `-snl`.
 
-**V20. The logins are a fixed list.** `~/.config/gh`, `~/.ssh`, `~/.git-credentials`, `~/.netrc`,
-git's `credentials`, each Claude dir's `.credentials.json`, a `.env` in a Claude dir and any
-`mcp-oauth-tokens.json`, read by any tool, also through a link.
+A link in the tree to the transcripts or a login is refused. A program not known as such a reader
+is not walked: it is taken to read only the paths it is given, and those are checked as paths.
+A reader that does not follow links is never walked either: it cannot leave its tree through a
+link.
 
-**V21. Case folding and NFC only where a match refuses.** macOS volumes take `.Claude` for
+The walk takes one `scandir` per directory and no `stat` per entry: about 0.05 s for 25,000
+entries and 0.5 s for 200,000 on a warm macOS disk. It may visit 1,000,000 entries within the
+5 s check deadline; past either limit the call is refused (`over_budget`), with the advice to read
+without following (`grep -r`, `rg` without `-L`, `cp -R`, `rsync -a` without `-L`) or to
+exclude big directories. grep's own `--exclude-dir` directories are not entered, since grep does
+not enter them either; links are checked whatever their name. The walk skips only the real git
+directory of the session's own places and of its cluster's clone, so a `.git` planted anywhere
+else is walked like any directory. `ls -R` is a recursive reader. A following reader with a glob
+in a root is refused (`path_unreadable`: name the root explicitly). Any recursive reader is
+refused when a glob root can match a directory above the transcripts or a login.
+
+**V21. The logins are a fixed list, and a glob is read by what it can match.** The logins are
+`~/.config/gh`, `~/.ssh`, `~/.git-credentials`, `~/.netrc`, git's `credentials`, each Claude
+dir's `.credentials.json`, a `.env`/`.env.*` in a Claude dir and any `mcp-oauth-tokens.json`.
+They are guarded when read by any tool, also through a link.
+
+A glob is checked in two ways:
+- **By pattern**, against the transcripts and the fixed logins, as written and with its literal
+  prefix resolved through links. Under a Claude dir, any glob whose last part can match a
+  dotfile counts as a login. zsh's `**` and `***` count as any number of directories.
+- **By what it matches on disk now**, listed as the shell does and paid from the walk budget.
+  Each match is read by its real path, which is also how an `mcp-oauth-tokens.json` anywhere is
+  found.
+
+The concrete probes stay as a second net.
+
+On macOS, Claude Code keeps its login in the Keychain. `security` is a guarded program, in command
+position and behind wrappers and runners. Its commands that print a secret or the keychain
+(`find-generic-password`, `find-internet-password`, `dump-keychain`, `export`) are refused
+(`credentials`). So are its interactive mode (`-i`, `-p`), which reads commands from stdin, and a
+command word that is not a plain word. Those names are also refused in text the guard cannot
+parse.
+
+**V22. Case folding and NFC only where a match refuses.** macOS volumes take `.Claude` for
 `.claude`, so guarded names, program names, the transcripts, the logins and the cluster home are
 compared folded. The session's own tree and its write area are compared exactly: folding there
 would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as the session's own.
 
-**V22. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
+**V23. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
 behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
 (`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
 unparsed line). A data program's argument is a word, as on main: `grep -r claude src`, `rg
 claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as on main (`pytest
 -k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
-allowance was tried and dropped, as each closed form of it opened another hole. `agy` is a
-guarded child program under the same rule (`agy_child`): command position, wrappers and
-runners, unparsed code (also by a path ending in `/agy`), not plain arguments of a parsed
-command. `codex` is not a guarded name in this phase.
+allowance was tried and dropped, as each closed form of it opened another hole. `codex` and `agy`
+are not guarded names in this phase. When a later phase adds a vendor CLI as a guarded child
+program, its rule applies to command position, wrappers and runners, and unparsed code, not to
+plain arguments of a parsed command; that is decided in that phase, with its own tests.
 
-**V23. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
-limit and a count of links resolved and directory entries walked; the mention scan has a size.
-Over any of them the call is refused (`over_budget`). A watchdog thread, not SIGALRM, holds the
-hook's deadline (`guards.HOOK_DEADLINE_S`): it writes the refusal and exits 2 even when the
-decision is stuck in a system call no signal interrupts (a hung network mount).
+**V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
+limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan
+has a size. Over any of them the call is refused (`over_budget`). A watchdog thread, not SIGALRM,
+holds the hook's deadline (`guards.HOOK_DEADLINE_S`): it writes the refusal and exits 2 even when
+the decision is stuck in a system call no signal interrupts (a hung network mount, an automount
+listed by a glob such as `/*/*`).
 
-**V24. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
-the worktree's own git dir by real path (`<clone>/.git/worktrees/<task>`) and lets it push only
-`work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the `work/<cluster>/*`
-rule.
-
-## agy
-
-**V25. agy sessions run on agy's own long-lived mode, `agy acp`, held by one thin process per
-session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
-stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
-into prompts, answers permission requests, writes the transcript and ends turns. It does not host
-several sessions, restart agy, snapshot process trees or read `ps`. Liveness is the flock on the
-session's lock file, held by the holder for its whole life. When a holder dies, the next resume
-starts a new one, which loads the conversation (`session/load`).
-
-**V26. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
-`force_ask` makes agy send a permission request for the call, and the holder answers it with the
-guard's decision in-process, allowing only an explicit allow. agy fails open when the hook fails,
-so the permission request is the gate that holds. For the tools that do not ask without the hook
-(in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
-when a call ran without the holder's allow or without a hook entry
-(`agy_unguarded_tool_call`, `agy_hook_missing`). That check is after the fact; vendors.md 4.2
-lists what is fail-closed and what is not.
-
-**V27. No `--sandbox`.** Under ACP on agy 1.5.27, `--sandbox` refuses shell writes into the
-session's own tree. This held with the tree given as `/var` or `/private/var`, with `--add-dir` for
-the tree, the clone's `.git` and the store, with `additionalDirectories` and
-`_meta.additionalRoots` on `session/new`, with `trustedWorkspaces` and with `write_file(..)` allow
-rules. A worker could not commit (`index.lock` in the clone's `.git/worktrees`). Only `$TMPDIR` was
-writable, and the sandbox log showed `workspaceDirs=[]`. Read confinement therefore rests on the
-guard and on the ask rules, which make reads outside the workspace ask even when the hook fails.
-
-**V28. The cluster owns agy's whole configuration dir.** Each session's `--gemini-dir` is in its
-session directory, outside every tree. It holds the hook and the permission rules, and nothing of
-the user's `~/.gemini` (the login comes from the keyring). The guard refuses every read and write
-of these dirs and of `~/.gemini` (`vendor_dir`), and writes under agy's in-tree customization roots
-(`vendor_config`). A tree that already has one of those roots is refused at start
-(`vendor_files_in_tree`), so agy never loads hooks, MCP servers or agents from a tree. There is no
-tamper check: nothing the session can write is ever loaded as configuration.
-
-**V29. A version the self-test has not passed blocks turns.** agy updates itself (the cluster
-disables that for its own runs, but the user's agy updates). The self-test runs the gates through
-the real `agy acp` once per version, two small model turns, and caches the verdict in the cluster
-home. A version that failed, or whose self-test could not run, blocks turns (`agy_unverified`)
-rather than warning: a release that stopped loading the hook would otherwise run unguarded.
-`verified_version` is the version the facts were checked on. It is shown, not enforced; the
-self-test is the gate.
-
-**V30. A lead on agy ends its turns and is woken; it never waits in the background.** agy runs no
-background command, and a lead looping on `cluster wait` would spend a turn per poll. The role
-prompt gets a short note for agy. The supervisor wakes an idle agy lead with waiting items at once
-(`background_wait` False), and a resume of a live idle agy session only adds to its inbox
-(`live_resume` True), so a wake does not restart agy.
-
-**V31. Usage is per turn, in Claude's transcript shape.** agy answers each prompt with that
-prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
-fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `outputTokens`
-already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
-fields. The transcript is kept when the session directory is removed.
+**V25. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
+the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clusters>/<id>/wt/
+<task>`). It does not use the name of git's admin dir, which gets a number (`t-abc1`) when a stale
+one of that name is left. The git dir must still be one of the clone's worktrees. The task's tree
+may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the
+`work/<cluster>/*` rule.
