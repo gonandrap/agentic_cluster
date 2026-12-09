@@ -111,6 +111,13 @@ template `${(a+1)}`). A `(` that starts a command after reserved words only (`if
 `until (`, `! (`, `time (`, `{ (`, after `then`, `do`, `else`, `elif`) is a subshell, as both
 shells read it.
 
+An arithmetic body (`$(( ))`, `(( ))` as a command, `for (( ; ; ))`) is not shell source: no
+glob, paren or word check runs on it (`$(( 3*(1+2) ))`). Only what runs in it is read: each
+`$(...)`, backquote and `${...}` holding one is judged as a command, and a zsh `$` form
+(`$[...]`, `${(e)...}`) is refused. A body that cannot be arithmetic (two operands side by side,
+`;` outside a `for`, a quote: `$((git push))`) may run as a command in bash and zsh, so it is
+read as shell source, as before.
+
 **V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, an expansion among git's
 options and an expansion before gh's command are refused (`git_unreadable`, `gh_unreadable`): the
 guard decides by the verb and cannot read one the shell makes up. For gh, both the group and its
@@ -121,14 +128,19 @@ reads the arguments as git's and as gh's to find a push or a merge, and that gue
 main. `[[ ... ]]` is a test and a `for`/`select` list is a list of words: neither has a program,
 and their substitutions are checked as commands.
 
-**V18. A brace expansion is read as the shell does it.** In the program word it is refused
-(`program_unreadable`). Elsewhere each word it makes (`{a,b}`, nested, `{1..3}` and `{a..c}`
-ranges) is checked in its place, keeping its source, so a wrapper or a runner that takes one of
-those words for a program refuses it (`env {git,push,...}`, `uv run {f..h}it push`,
-`xargs {git,...}`, `bash -c {'git push',x}`). An expansion of more than 256 words or of a word
-over 1,024 characters is refused. In gh's words and git's subcommand any brace expansion is
-refused outright, as before. Only a placeholder with neither a comma nor `..` (gh's own `{owner}`,
-`{repo}`, `{branch}`) and `${x,,}` are no expansion. The scan is one pass over the text.
+**V18. A brace expansion is never judged by the words it makes.** Whether a word holds one is
+read from its source as the shell quotes it, in one pass: an unquoted `{` with an unquoted `,` or
+`..` before its `}` (`{a,b}`, `{1..3}`, a later group after an unbalanced `{` too). A quoted or
+escaped brace or comma, gh's own `{owner}` and `${x,,}` are none. The guard does not emulate the
+expansion to decide what runs: emulating the shell is where guard and shell disagree. So:
+- it is refused in the program word, in any word a wrapper or runner takes for a program
+  (`env`, `command`, `exec`, `xargs`, `find -exec`...), in gh's words and git's subcommand
+  (`program_unreadable`, `gh_unreadable`, `git_unreadable`), and anywhere in what a shell `-c`
+  or `eval` runs (`generated_code`);
+- in an unknown program's arguments it is read like an unreadable word: refused on a line naming
+  a guarded action (`uv run {g,x}it push`), allowed otherwise (`uv run pytest tests/{a,b}.py`);
+- as a path argument (`cp a.py{,.bak}`, `mkdir -p src/{a,b}`), each variant is read as a path,
+  as on main, with quoted braces expanded too (a superset of the shell's).
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
