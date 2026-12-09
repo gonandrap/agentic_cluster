@@ -3,7 +3,7 @@
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
 age_s, loop, down, detail}, processes, order_waits, stalls, owner_waits, gh_reads,
-final_read_failing,
+final_read_failing, vendors: [{name, available, cli, found, version}],
 problems}`. The store's content is never written: it is opened read-only (`mode=ro`), never
 created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
 does may create its `-wal` / `-shm` companion files when absent; the database itself is
@@ -54,8 +54,10 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 """
 
 import json
+import os
 import re
 import sqlite3
+from collections.abc import Mapping
 from typing import Any
 
 from . import (
@@ -77,9 +79,9 @@ _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
 
 
 def expected_indexes() -> list[str]:
-    """Every index the schema version and its additive indexes create"""
-    names = [m.group(1) for sql in schema.MIGRATIONS[schema.SCHEMA_VERSION]
-             if (m := _INDEX.match(sql.strip()))]
+    """Every index the schema's migrations and its additive indexes create"""
+    names = [m.group(1) for v in range(1, schema.SCHEMA_VERSION + 1)
+             for sql in schema.MIGRATIONS[v] if (m := _INDEX.match(sql.strip()))]
     return sorted({*names, *schema.ADDITIVE_INDEXES})
 
 
@@ -117,6 +119,7 @@ def doctor(now: float | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
     problems += _processes(out, version, commit)
+    out["vendors"] = vendor_lines(os.environ)
     out["guard_unknown"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _guard_unknown(out, path)
@@ -131,6 +134,25 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems += _gh_reads(out, path, ts)
         problems += _read_failing(out, path)
     out["problems"] = problems
+    return out
+
+
+def vendor_lines(env: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Per known vendor (docs/vendors.md): whether this install can run it, its CLI, whether
+    `PATH` has it and its `--version` line. Never a problem: an install uses the vendors its
+    orders name"""
+    from . import vendors
+
+    out: list[dict[str, Any]] = []
+    for name in vendors.KNOWN:
+        if not vendors.enabled(name):
+            out.append({"name": name, "available": False, "cli": None, "found": None,
+                        "version": None})
+            continue
+        v = vendors.get(name)
+        found = v.available(env)
+        out.append({"name": name, "available": True, "cli": v.cli, "found": found,
+                    "version": v.version(env) if found else None})
     return out
 
 
@@ -344,6 +366,10 @@ def render(r: dict[str, Any]) -> str:
     lines += [f"process     {p['kind']} pid {p['pid']}"
               f" ({procs.short(p['commit'], p['version'])})" + (" STALE" if p["stale"] else "")
               for p in r.get("processes") or []]
+    lines += [f"vendor      {v['name']}: " + (
+        "not available yet" if not v["available"]
+        else f"{v['cli']} {v['version'] or '(no version)'}" if v["found"]
+        else f"{v['cli']} not on PATH") for v in r.get("vendors") or []]
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)
 
