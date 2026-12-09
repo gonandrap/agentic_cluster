@@ -58,6 +58,12 @@ class ZshSyntax(ParseError):
 
 
 #: Reserved words after which a `(` opens a subshell (`time` is one in bash and zsh)
+#: What an arithmetic body may hold once its substitutions are taken out; two operands side by
+#: side (`git push`) are no arithmetic, and a shell may then run the body as a command
+_ARITH = re.compile(r"[\w\s+\-*/%<>=!&|^~?:,()\[\].#$@]*")
+_ARITH_SIDE = re.compile(r"[\w\].$@#]\s+[\w$@#]")
+
+
 _SUBSHELL_AFTER = frozenset({"if", "then", "else", "elif", "while", "until", "do", "!", "{",
                              "time"})
 
@@ -252,6 +258,17 @@ class _Lexer:
         if op == "(" and self.started and _ARRAY.fullmatch("".join(self.buf)):
             self.array()
             return
+        if op == "(" and not self.started and s.startswith("((", self.i) and (
+                [w.text for w in self.cmd.words] in ([], ["for"]) or self.after_keywords()):
+            end = _balanced(s, self.i)
+            if _balanced(s, self.i + 1) == end - 1:
+                # `(( ... ))` and `for (( ...; ...; ... ))`: arithmetic, one word of no program
+                body = s[self.i + 2:end - 1]
+                if self.arithmetic(body, loop=[w.text for w in self.cmd.words] == ["for"]):
+                    self.add("((" + OPAQUE + "))", quoted=True)
+                    self.i = end + 1
+                    self.end_word()
+                    return
         if (op == "(" and (self.started or self.cmd.words) and not self.after_keywords()
                 and not self.function_parens()):
             raise ZshSyntax("a `(` inside a command's words (a zsh glob qualifier or `=(...)`)")
@@ -347,9 +364,10 @@ class _Lexer:
         if nxt == "(":
             end = _balanced(s, i + 1)
             body = s[i + 2:end]
-            if body.startswith("(") and body.endswith(")"):
-                body = body[1:-1]  # $(( arithmetic )): may still hold a $(...)
-            self.nest(body)
+            if body.startswith("(") and body.endswith(")") and _balanced(s, i + 2) == end - 1:
+                self.arithmetic(body[1:-1])  # $(( arithmetic )): may still hold a $(...)
+            else:
+                self.nest(body)
             self.add(OPAQUE, quoted=in_dq)
             self.i = end + 1
         elif nxt == "{":
@@ -429,6 +447,56 @@ class _Lexer:
         self.nest("".join(body))
         self.add(OPAQUE)
         self.i = j + 1
+
+    def arithmetic(self, body: str, loop: bool = False) -> bool:
+        """An arithmetic body (`$(( ))`, `(( ))`, `for (( ))`) is not shell source: only the
+        substitutions in it run, and those are nested. A body that cannot be arithmetic (two
+        operands side by side, `;`, a quote: `$((git push))`) is one bash and zsh may run as a
+        command instead, so it is nested whole as shell source, as before. True if arithmetic"""
+        subs: list[str] = []
+        flat: list[str] = []
+        j, n = 0, len(body)
+        while j < n:
+            c = body[j]
+            if c == "$" and ZSH_DOLLAR.match(body, j):
+                raise ZshSyntax(f"the zsh expansion {body[j:j + 3]!r}")
+            if body.startswith("$((", j) and _balanced(body, j + 2) == _balanced(body, j + 1) - 1:
+                end = _balanced(body, j + 1)
+                self.arithmetic(body[j + 3:end - 1])  # nested: its own substitutions
+                flat.append("0")
+                j = end + 1
+            elif body.startswith("$(", j):
+                end = _balanced(body, j + 1)
+                subs.append(body[j + 2:end])
+                flat.append("0")
+                j = end + 1
+            elif c == "`":
+                end = body.find("`", j + 1)
+                while end > 0 and body[end - 1] == "\\":
+                    end = body.find("`", end + 1)
+                if end < 0:
+                    raise ParseError("unclosed backquote")
+                subs.append(body[j + 1:end])
+                flat.append("0")
+                j = end + 1
+            elif body.startswith("${", j):
+                end = body.find("}", j + 2)
+                if end < 0:
+                    raise ParseError("unclosed ${")
+                inner = body[j + 2:end]
+                if "$" in inner or "`" in inner:
+                    subs.append(inner)
+                flat.append("0")
+                j = end + 1
+            else:
+                flat.append(c)
+                j += 1
+        pieces = "".join(flat).split(";") if loop else ["".join(flat)]
+        arith = len(pieces) in (1, 3) and all(
+            _ARITH.fullmatch(t) and not _ARITH_SIDE.search(t) for t in pieces)
+        for sub in (subs if arith else [body]):
+            self.nest(sub)
+        return arith
 
     def nest(self, body: str) -> None:
         if len(self.nested) >= MAX_NESTED:
@@ -576,93 +644,9 @@ def brace_expansion(raw: str) -> bool:
     return False
 
 
-_RANGE = re.compile(r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?|([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?")
-
-
-class _TooMany(Exception):
-    pass
-
-
-def _range(inner: str, limit: int) -> list[str] | None:
-    m = _RANGE.fullmatch(inner)
-    if not m:
-        return None
-    if m.group(1) is not None:
-        a, b = int(m.group(1)), int(m.group(2))
-        width = max(len(m.group(1)), len(m.group(2))) if re.match(
-            r"-?0\d", m.group(1)) or re.match(r"-?0\d", m.group(2)) else 0
-        step_text = m.group(3)
-    else:
-        a, b, width, step_text = ord(m.group(4)), ord(m.group(5)), 0, m.group(6)
-    step = abs(int(step_text or 1)) or 1
-    if abs(b - a) // step + 1 > limit:
-        raise _TooMany
-    seq = range(a, b + 1, step) if a <= b else range(a, b - 1, -step)
-    if m.group(1) is None:
-        return [chr(x) for x in seq]
-    return [str(x).zfill(width) if width else str(x) for x in seq]
-
-
-def _first_brace(t: str, limit: int) -> tuple[int, int, list[str]] | None:
-    i = 0
-    while True:
-        i = t.find("{", i)
-        if i < 0:
-            return None
-        if i > 0 and t[i - 1] == "$":
-            i += 1
-            continue
-        depth, cuts, j = 0, [], i
-        while j < len(t):
-            c = t[j]
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            elif c == "," and depth == 1:
-                cuts.append(j)
-            j += 1
-        if j >= len(t):
-            return None
-        if cuts:
-            bounds = [i, *cuts, j]
-            return i, j, [t[bounds[k] + 1:bounds[k + 1]] for k in range(len(bounds) - 1)]
-        alts = _range(t[i + 1:j], limit)
-        if alts is not None:
-            return i, j, alts
-        i += 1
-
-
-def brace_words(text: str, limit: int = 256) -> list[str] | None:
-    """The words a brace expansion makes of `text`, as bash and zsh do (`x{a,b}` as `xa`
-    `xb`, nested, `{1..3}` and `{a..c}` ranges); None past `limit` words or 1024 characters"""
-    if len(text) > 1024:
-        return None
-    out: list[str] = []
-    todo = [text]
-    try:
-        while todo:
-            t = todo.pop()
-            m = _first_brace(t, limit)
-            if m is None:
-                out.append(t)
-            else:
-                s, e, alts = m
-                todo.extend(t[:s] + a + t[e + 1:] for a in reversed(alts))
-            if len(out) + len(todo) > limit:
-                return None
-    except _TooMany:
-        return None
-    return out
-
-
 def expand_braces(text: str, limit: int = 64) -> list[str]:
-    """`a{b,c}d` as `abd`, `acd`, for reading a word as paths (at most `limit` results)"""
-    words = brace_words(text, limit)
-    if words is not None:
-        return words
+    """`a{b,c}d` as `abd`, `acd` (one level at a time, at most `limit` results): the variants
+    a word is read as paths in, a superset of the shell's (a quoted brace is expanded too)"""
     out, todo = [], [text]
     while todo and len(out) + len(todo) <= limit:
         t = todo.pop()

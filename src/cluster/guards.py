@@ -161,7 +161,6 @@ from .hook_shell import (
     ZshSyntax,
     assignment,
     brace_expansion,
-    brace_words,
     parse,
     substitutions,
     unstable_names,
@@ -1125,8 +1124,6 @@ _NOT_LITERAL = re.compile(r"[$`*?\[{\x00]|^~")
 #: An unquoted brace expansion (`{a,b}`, `{1..3}`) in a word's source; gh's own
 #: placeholders (`{owner}`) have neither a comma nor `..`
 _brace_expansion = brace_expansion
-#: Most words one brace expansion may make before the command is refused as unreadable
-MAX_BRACE_WORDS = 256
 
 #: Options by which a recursive reader follows the links it meets inside its roots (BSD
 #: grep's `-S` too: macOS's default grep)
@@ -1535,22 +1532,10 @@ class _Checker:
         # every word, assignment value and redirection target, read as a path; a bare
         # program name is looked up on PATH, not in the working directory
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
-        # brace expansion, as the shell does it: never in the program word; elsewhere each
-        # word it makes is checked in its place (keeping the source, so a later rule that
-        # takes it for a program refuses it too)
+        # a brace expansion is never judged by its words: in the program word it is refused
+        # (and in any word a wrapper or runner takes for a program, `program`)
         if first is not None and not listing and brace_expansion(words[first].raw):
             return Refusal("program_unreadable", "a brace expansion in the program word"), cwd
-        expanded: list[Word] = []
-        for k, w in enumerate(words):
-            if first is None or k < first or "{" not in w.raw or not brace_expansion(w.raw):
-                expanded.append(w)
-                continue
-            pieces = brace_words(w.text, MAX_BRACE_WORDS)
-            if pieces is None:
-                return Refusal("program_unreadable", f"a brace expansion too large ({w.raw[:40]})"
-                               ), cwd
-            expanded += [Word(t, w.raw, w.glob) for t in pieces if t]
-        words = expanded
         for k, w in enumerate(words):
             if k == first and "/" not in w.text:
                 continue
@@ -1690,6 +1675,8 @@ class _Checker:
         if prog == "shopt" and any(w.text == "expand_aliases" for w in args) and any(
                 w.text == "-s" for w in args):
             return Refusal("alias", "shopt -s expand_aliases"), cwd
+        if (prog == "eval" or prog in _SHELLS) and any(brace_expansion(w.raw) for w in args):
+            return Refusal("generated_code", "a brace expansion in what a shell or eval runs"), cwd
         if prog == "eval":
             return self.text(" ".join(w.text for w in args), cwd, depth,
                              " ".join(w.raw for w in args)), cwd
@@ -1788,6 +1775,14 @@ class _Checker:
                     refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                     if refusal:
                         return refusal
+                continue
+            if brace_expansion(w.raw):
+                # read like an unreadable word: it may make a program (`uv run {g,x}it push`);
+                # on a line naming a guarded action it is refused, never expanded and judged
+                rest = " ".join(x.raw for x in args[j:])
+                if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
+                    return Refusal("program_unreadable",
+                                   f"a brace expansion that may make a program ({w.raw})")
                 continue
             if (_guarded_program(w.text) or _ruled_program(w.text)
                     or (not w.opaque and _fold(w.text) in _DATA)):

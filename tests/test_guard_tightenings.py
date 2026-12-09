@@ -696,3 +696,68 @@ def test_a_home_reached_through_a_link_keeps_its_guards(tmp_path):
     assert v.bash("grep -R x hl") == "transcripts"
     assert v.bash("cat hl/.claude/.cred*") == "credentials"
     assert v.bash("cat h?/.claude/.credentials.json") == "credentials"
+
+
+# -- security review of the brace fix: no emulation, the quote-aware source test only
+
+
+@pytest.mark.parametrize("raw,expands", [
+    ("{a,b}", True), ("{a','b}", False), ("'{'a,b}", False), ("{a,b'}'", False),
+    ("\\{a,b}", False), ("{a\\,b}", False), ('{a",b"}', False), ("{x{a,b}", True),
+    ("{x {a,b}", True), ("${x}{a,b}", True), ("${x,,}", False), ("${x,{a,b}}", True),
+    ("{1..3}", True), ("{owner}", False), ("{a,b", False), ("a}{b,c}", True)])
+def test_the_brace_test_reads_the_source_as_the_shell_quotes_it(raw, expands):
+    assert guards._brace_expansion(raw) is expands, raw
+
+
+@pytest.mark.parametrize("command", [
+    "{x{git,push,origin,HEAD:main}", "${x}{git,push} origin HEAD:main",
+    "env ${x}{git,push,origin,HEAD:main}", "uv run {x{git,push} origin HEAD:main",
+    "eval {'git push origin HEAD:main',x}", "eval git{,} push origin HEAD:main"])
+def test_a_brace_expansion_a_program_may_come_from_is_refused_whatever_precedes_it(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "env '{'git,push,origin,HEAD:main}", "echo {a','b}", "ls *.{py,md}",
+    "git add src/{a,b}.py"])
+def test_a_brace_the_shell_does_not_expand_or_an_argument_one_is_not_refused(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_a_brace_argument_is_read_as_paths_in_every_variant(w):
+    assert w.bash("cp src/a.py {x,/etc/passwd}") == "write_outside"
+    assert w.bash("cp src/a.py {a,{b,/etc/passwd}}") == "write_outside"
+    assert w.bash("cp src/a.py {{,/etc/passwd}") is None  # `{` and `{/etc/passwd`, here
+
+
+# -- review round 2 of #65: an arithmetic body is not shell source
+
+
+@pytest.mark.parametrize("command", [
+    "echo $(( 3*(1+2) ))", "x=$(( 3*(1+2) ))", "(( x = 3*(1+2) ))",
+    "for ((i=0;i<3*(1+2);i++)); do echo $i; done", "for ((;;)); do break; done",
+    "while (( i < 3 )); do (( i++ )); done", "if (( (a+1)*2 > 3 )); then echo y; fi",
+    "echo ${a[ 3*(1+2) ]}", "echo $(( 16#ff + ${#x} ))", "echo $(( $(( (1+2) )) * 2 ))",
+    "echo $((x)) $(( a[1] * 2 ))"])
+def test_an_arithmetic_body_is_not_read_as_shell_source(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "echo $(( $(git push origin HEAD:main; echo 1) + 1 ))",
+    "echo $(( `git push origin HEAD:main` + 1 ))", "(( $(git push origin HEAD:main) ))",
+    "echo $(( a[$(git push origin HEAD:main)] ))",
+    "echo $(( $(( $(git push origin HEAD:main) )) ))",
+    "for ((i=0; i<$(git push origin HEAD:main); i++)); do :; done",
+    "echo $((git push origin HEAD:main))", "((git push origin HEAD:main))",
+    "(( i++ )) && git push origin HEAD:main"])
+def test_a_substitution_in_arithmetic_or_a_body_that_is_no_arithmetic_is_still_judged(
+        w, command):
+    assert w.bash(command) == "push_other_branch", command
+
+
+def test_the_zsh_dollar_bracket_arithmetic_stays_refused(w):
+    assert w.bash("echo $[1+2]") == "zsh_syntax"
+    assert w.bash("echo $(( 1 + $[2] ))") == "zsh_syntax"
+    assert w.bash("echo $(( 1 + ${(e)x} ))") == "zsh_syntax"
