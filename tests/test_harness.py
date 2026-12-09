@@ -344,6 +344,7 @@ def test_compose_invariants(role):
                    f" --branch {c.branch} --user-home {c.home} --config-dir {c.home}/.claude")
         if event == "PreToolUse":  # fails closed when the binary cannot run
             command += harness.FAIL_CLOSED
+        command = harness.swap_wait(CLUSTER_HOME) + command  # waits out an upgrade's swap
         assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
     assert s["permissions"]["defaultMode"] == m["permission_mode"]

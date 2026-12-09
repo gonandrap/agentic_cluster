@@ -4,34 +4,45 @@ Installs another commit of the cluster over a running one, the hand procedure of
 made one verb. Run it from a shell (never from a session: it stops the supervisor). One at a
 time per cluster home (`flock` on `$CLUSTER_HOME/upgrade.lock`: a second one is refused with
 `upgrade_running` and the holder's pid; a lock left by a dead upgrade is free, as the kernel
-drops a dead process's `flock`). Steps:
+drops a dead process's `flock`). It does not wait for a quiet moment: sessions are `claude`
+processes of the Claude Code daemon, not of the supervisor's or client's unit, and work on
+through the outage (design 3.2 "Upgrading while sessions work"). Steps:
 
 1. Record `cluster doctor --json` and every order's state (and pause reason).
 2. Resolve `--to` (default `main`) to a commit (`git ls-remote`, unless it is a SHA); the
    repository is the one the installed package came from (`direct_url.json`), or `--repo`.
    A package with no recorded commit (not a `uv tool install git+...`) is refused: there
    would be nothing to roll back to. When that commit is installed already, the services
-   whose process doctor reports on an older commit are restarted (steps 3-5, 7, 8 without
-   the install); none: nothing to do.
-3. Wait for a quiet moment, at most `--wait-quiet` minutes (default 25): no session
-   `spawning` or `working`, a lead inside a fresh `cluster wait` excepted.
-4. Stop the client loop, then the supervisor, gracefully: SIGTERM to each unit's main process
-   only (`systemctl --user kill --kill-whom=main`), whatever `KillMode` the installed unit
-   has, then wait for it to exit (`Options.stop_timeout_s`). One still running then is
-   stopped by `systemctl --user stop` (systemd's own `TimeoutStopSec`, then SIGKILL) and
-   waited for again. **From the SIGTERM on, the upgrade owns that unit**: every way out of
-   it (done, failed, interrupted) waits for the unit's exit and starts it again; one it
-   cannot start is named in `down` with the exact command, and the verb fails.
-5. Quiet again? Else start both again and keep waiting (step 3) while time remains.
-6. `uv tool install --force git+<repo>@<commit>`, then `cluster doctor --json` must report
-   that commit.
-7. Start the supervisor, then the client loop; restart `cluster-ui` when it ran as a unit.
-8. Verify: doctor's schema and indexes as this code expects them, the supervisor ticked after
+   whose process doctor reports on an older commit are restarted (steps 4, 6, 7 without
+   the stage and the install); none: nothing to do.
+3. Stage: `uv tool install --force git+<repo>@<commit>` into a throwaway tool directory
+   (`$CLUSTER_HOME/upgrade-stage`), with everything still running. The download and the
+   build land in uv's cache, so the install of step 5 is a copy from it (about a second) and
+   the outage is stop, swap and start only. A failed stage stops nothing.
+   Only with `--wait-quiet MIN`: wait at most that long for no session `spawning` or
+   `working` (a lead inside a fresh `cluster wait` excepted), and after the stop re-check
+   (busy again: start both again and keep waiting). Without it there is no wait.
+4. Record the sessions `working` or `spawning` at that moment (`working_at_stop`, also on its
+   step), then stop the client loop, then the supervisor, gracefully: SIGTERM to each unit's
+   main process only (`systemctl --user kill --kill-whom=main`), whatever `KillMode` the
+   installed unit has, then wait for it to exit (`Options.stop_timeout_s`): the supervisor
+   finishes the step in flight (a spawn's `claude --bg` and its id record included) first.
+   One still running then is stopped by `systemctl --user stop` (systemd's own
+   `TimeoutStopSec`, then SIGKILL) and waited for again. **From the SIGTERM on, the upgrade
+   owns that unit**: every way out of it (done, failed, interrupted) waits for the unit's
+   exit and starts it again; one it cannot start is named in `down` with the exact command,
+   and the verb fails.
+5. With `$CLUSTER_HOME/upgrade.swap` present (each session hook waits, bounded, while it is:
+   `harness.swap_wait`), `uv tool install --force git+<repo>@<commit>`; then `cluster doctor
+   --json` must report that commit.
+6. Start the supervisor, then the client loop; restart `cluster-ui` when it ran as a unit.
+   `outage_s`: seconds from the supervisor's SIGTERM to its start.
+7. Verify: doctor's schema and indexes as this code expects them, the supervisor ticked after
    its start (within `SETTLE_S`), the started units active, none of the processes this
    upgrade started (each unit's `MainPID`) on an old commit (any other process doctor flags,
    such as a `cluster ui` run by hand, is reported, never a failure), and no order newly
    `failed`, paused or held (other state changes, such as a merge landing, are reported).
-9. On a failure from step 6 on, or an install interrupted or unverified: stop what this
+8. On a failure from step 5 on, or an install interrupted or unverified: stop what this
    upgrade started, reinstall the previous commit, check it, start the units. A rollback
    install that fails leaves the units stopped (never started on a broken install) and says
    so with the commands to run.
@@ -41,7 +52,7 @@ inside the stopped window end the same way: the recovery above runs, with those 
 ignored until it is done, and the report names the signal (`interrupted`).
 
 `--dry-run` runs only the read-only steps (doctor, states, the commit, which units are active,
-one quiet check) and lists the commands it would run.
+the sessions working now, as information) and lists the commands it would run.
 
 Every command runs through a `Runner` (`SystemRunner` here; tests pass a fake), so nothing in
 the suite ever runs `systemctl`, `uv` or `git ls-remote` for real. Everything this module needs
@@ -53,6 +64,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -65,14 +77,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, NoReturn, Protocol
 
-from . import CONTRACT, boundary, home, units
+from . import CONTRACT, boundary, harness, home, units
 from . import commands_apply as capply
 from .build import installed, source_url
 from .errors import VerbError
 from .exe import resolve_cluster_bin
 from .waitverb import STALE_WAIT_S
 
-DEFAULT_WAIT_QUIET_MIN = 25.0
+#: `--wait-quiet` with no minutes given is not a thing: without the flag there is no wait
+DEFAULT_WAIT_QUIET_MIN: float | None = None
+#: The throwaway uv tool directory the new commit is built into before anything stops
+STAGE_NAME = "upgrade-stage"
 #: Seconds between two quiet checks, and two looks at a unit while it stops
 POLL_S = 15.0
 UNIT_POLL_S = 1.0
@@ -87,6 +102,8 @@ SETTLE_S = 90.0
 INSTALL_TIMEOUT_S = 900.0
 CALL_TIMEOUT_S = 120.0
 LOCK_NAME = "upgrade.lock"
+#: Present while `uv tool install` replaces the package: the session hooks wait (bounded)
+SWAP_NAME = harness.SWAP_MARKER
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 _RUNNING = ("active", "activating", "deactivating", "reloading")
@@ -127,7 +144,8 @@ class SystemRunner:
 @dataclass
 class Options:
     to: str = "main"
-    wait_quiet_min: float = DEFAULT_WAIT_QUIET_MIN
+    #: None: no wait for a quiet moment (the default); minutes: wait at most that long
+    wait_quiet_min: float | None = DEFAULT_WAIT_QUIET_MIN
     dry_run: bool = False
     repo: str | None = None
     supervisor_unit: str = units.SUPERVISOR
@@ -264,6 +282,11 @@ class Upgrade:
     #: What every way out must leave running, in start order
     starting: list[str] = field(default_factory=list)
     restart_ui: bool = False
+    #: Sessions `working` or `spawning` when the first unit was sent SIGTERM
+    working_at_stop: list[dict[str, Any]] = field(default_factory=list)
+    #: unit -> when it was sent SIGTERM; unit -> seconds it was down (SIGTERM to its start)
+    down_since: dict[str, float] = field(default_factory=dict)
+    outage: dict[str, float] = field(default_factory=dict)
 
     def step(self, name: str, **fields: Any) -> None:
         self.steps.append({"step": name, **fields})
@@ -326,6 +349,7 @@ class Upgrade:
         From the SIGTERM on, the unit is owed a start (`owed`)"""
         if unit not in self.owed:
             self.owed.append(unit)  # before the signal: it cannot be taken back
+        self.down_since.setdefault(unit, self.runner.now())
         code, _, err = self.call(["systemctl", "--user", "kill", "--kill-whom=main",
                                   "--signal=SIGTERM", unit])
         if code != 0 and self.active(unit):
@@ -345,6 +369,8 @@ class Upgrade:
                          f" {err.strip()[:200]}")
         if unit in self.owed:
             self.owed.remove(unit)
+        if unit in self.down_since:
+            self.outage[unit] = round(self.runner.now() - self.down_since.pop(unit), 3)
         self.step("started" if verb == "start" else "restarted", unit=unit)
 
     def bring_back(self) -> list[dict[str, str]]:
@@ -366,11 +392,34 @@ class Upgrade:
                              "command": f"systemctl --user start {u}"})
         return down
 
+    def stage(self, url: str, sha: str) -> None:
+        """Build the commit into a throwaway uv tool directory while everything runs: the
+        download and the build land in uv's cache, so the install inside the outage is a
+        copy. Raises `Failed("stage")`, with nothing stopped yet"""
+        spec = f"git+{url}@{sha}"
+        where = self.root / STAGE_NAME
+        shutil.rmtree(where, ignore_errors=True)
+        t0 = self.runner.now()
+        try:
+            code, _, err = self.call(
+                ["env", f"UV_TOOL_DIR={where / 'tools'}", f"UV_TOOL_BIN_DIR={where / 'bin'}",
+                 "uv", "tool", "install", "--force", spec], timeout=INSTALL_TIMEOUT_S)
+        finally:
+            shutil.rmtree(where, ignore_errors=True)
+        if code != 0:
+            raise Failed("stage", f"uv tool install (staged) exited {code}:"
+                         f" {err.strip()[-300:]}")
+        self.step("staged", spec=spec, seconds=round(self.runner.now() - t0, 3))
+
     def install_commit(self, url: str, sha: str) -> None:
+        """`uv tool install --force` over the live tool directory, which it empties and
+        refills in place (measured with uv 0.11: the entry point is gone for about half a
+        second and comes back before every module has), with the swap marker present"""
         spec = f"git+{url}@{sha}"
         self.install = "in_flight"
-        code, _, err = self.call(["uv", "tool", "install", "--force", spec],
-                                 timeout=INSTALL_TIMEOUT_S)
+        with swap_marker(self.root):
+            code, _, err = self.call(["uv", "tool", "install", "--force", spec],
+                                     timeout=INSTALL_TIMEOUT_S)
         if code != 0:
             raise Failed("install", f"uv tool install exited {code}: {err.strip()[-300:]}")
         self.install = "done"
@@ -387,6 +436,7 @@ class Upgrade:
     # -- the flow
 
     def wait_quiet(self, deadline: float) -> None:
+        assert self.opts.wait_quiet_min is not None
         while True:
             busy = busy_sessions(self.root, self.runner.now())
             if not busy:
@@ -442,9 +492,14 @@ class Upgrade:
             self.notes.append(f"{sup} is not active: not stopped or started")
         self.starting = list(reversed(stopping))
         if self.opts.dry_run:
+            # information only: the upgrade does not wait for them (`--wait-quiet` does)
             report["busy"] = busy_sessions(self.root, self.runner.now())
-            plan = [f"systemctl --user kill --kill-whom=main --signal=SIGTERM {u}"
-                    for u in stopping]
+            plan = []
+            if not restart_only:
+                plan.append(f"UV_TOOL_DIR={self.root / STAGE_NAME}/tools uv tool install"
+                            f" --force git+{url}@{sha}  (staged, nothing stopped yet)")
+            plan += [f"systemctl --user kill --kill-whom=main --signal=SIGTERM {u}"
+                     for u in stopping]
             if not restart_only:
                 plan.append(f"uv tool install --force git+{url}@{sha}")
             plan += [f"systemctl --user start {u}" for u in self.starting]
@@ -455,7 +510,7 @@ class Upgrade:
             return report
         with _signals_raise():
             try:
-                after = self._window(url, sha, orders, stopping, restart_only)
+                after = self._window(url, sha, orders, stopping, restart_only, report)
             except Interrupted as exc:
                 report["interrupted"] = str(exc)
                 report["failed"] = {"step": "interrupted", "detail": f"{exc} received"}
@@ -473,20 +528,34 @@ class Upgrade:
                                     "detail": f"{type(exc).__name__}: {str(exc)[:300]}"}
                 self._recover(report, url, rollback=self.install in ("in_flight", "done"))
                 return report
+            finally:
+                report["outage_s"] = self.outage.get(sup)
+                report["outage"] = dict(self.outage)
         changed, _ = compare(orders, after)
         report["after"] = {"orders": after, "changed": changed}
         report["ok"] = True
         return report
 
     def _window(self, url: str, sha: str, orders: dict[str, dict[str, Any]],
-                stopping: list[str], restart_only: bool) -> dict[str, dict[str, Any]]:
-        """From the first stop to the verified start; raises on any failure (the caller
-        recovers)"""
-        deadline = self.runner.now() + self.opts.wait_quiet_min * 60.0
+                stopping: list[str], restart_only: bool, report: dict[str, Any]
+                ) -> dict[str, dict[str, Any]]:
+        """From the stage to the verified start; raises on any failure (the caller recovers:
+        a failed stage has stopped nothing)"""
+        if not restart_only:
+            self.stage(url, sha)
+        quiet = self.opts.wait_quiet_min
+        deadline = self.runner.now() + (quiet or 0.0) * 60.0
         while True:
-            self.wait_quiet(deadline)
+            if quiet is not None:
+                self.wait_quiet(deadline)
+            self.working_at_stop = busy_sessions(self.root, self.runner.now())
+            report["working_at_stop"] = self.working_at_stop
+            self.step("stopping", units=list(stopping),
+                      working=[w["session_id"] for w in self.working_at_stop])
             for u in stopping:
                 self.stop(u)
+            if quiet is None:
+                break  # sessions work on through the outage: nothing to re-check
             busy = busy_sessions(self.root, self.runner.now())
             if not busy:
                 break
@@ -603,6 +672,20 @@ class Upgrade:
 
 
 @contextmanager
+def swap_marker(root: Path) -> Iterator[Path]:
+    """`$CLUSTER_HOME/upgrade.swap` while the body runs (the package being replaced): every
+    session hook command waits while it is present, a bounded `harness.SWAP_WAIT_S`, and a
+    marker older than `harness.SWAP_STALE_MIN` (a SIGKILLed upgrade) is not waited for"""
+    path = root / SWAP_NAME
+    root.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{os.getpid()}\n")
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@contextmanager
 def _signals_raise() -> Iterator[None]:
     """SIGINT, SIGTERM, SIGHUP raise `Interrupted` in the main thread while the body runs"""
     if threading.current_thread() is not threading.main_thread():
@@ -643,10 +726,12 @@ class _Parser(argparse.ArgumentParser):
 
 def parser() -> argparse.ArgumentParser:
     p = _Parser(prog="cluster upgrade", description="install another commit of the cluster"
-                " at a quiet moment, restarting its services; rolled back on a failure")
+                " and restart its services at once (sessions work on); rolled back on a"
+                " failure")
     p.add_argument("--to", default="main", help="a commit SHA, a branch or a tag (main)")
     p.add_argument("--wait-quiet", type=float, default=DEFAULT_WAIT_QUIET_MIN,
-                   metavar="MINUTES", help="how long to wait for no session acting (25)")
+                   metavar="MINUTES", help="opt in: first wait at most MINUTES for no session"
+                   " acting (default: no wait)")
     p.add_argument("--dry-run", action="store_true", help="read-only: what it would do")
     p.add_argument("--repo", help="the repository URL (default: where it was installed from)")
     p.add_argument("--json", action="store_true", help="one JSON object on one line")
@@ -685,7 +770,12 @@ def render(r: dict[str, Any]) -> str:
         extra = ", ".join(f"{k}={v}" for k, v in s.items() if k != "step")
         lines.append(f"  {s['step']}" + (f" ({extra})" if extra else ""))
     lines += [f"  would run: {c}" for c in r.get("plan", [])]
-    lines += [f"  busy: {b['role']} {b['session_id']}" for b in r.get("busy", [])]
+    lines += [f"  working now: {b['role']} {b['session_id']} ({b['state']})"
+              for b in r.get("busy", [])]
+    lines += [f"  working at the stop: {b['role']} {b['session_id']} ({b['state']},"
+              f" order {b['order_id']})" for b in r.get("working_at_stop", [])]
+    if r.get("outage_s") is not None:
+        lines.append(f"  supervisor down: {r['outage_s']:.1f} s")
     for c in (r.get("after") or {}).get("changed", []):
         lines.append(f"  order {c['order_id']}: {c['before']['state']} ->"
                      f" {c['after']['state']}")
@@ -698,7 +788,7 @@ def main(verb: str, argv: list[str]) -> int:
 
     def body() -> dict[str, Any]:
         ns = parser().parse_args(argv)
-        if ns.wait_quiet < 0:
+        if ns.wait_quiet is not None and ns.wait_quiet < 0:
             raise VerbError("bad_args", detail="--wait-quiet must be 0 or more")
         return upgrade(Options(to=ns.to, wait_quiet_min=ns.wait_quiet, dry_run=ns.dry_run,
                                repo=ns.repo))

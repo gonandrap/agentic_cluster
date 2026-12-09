@@ -659,15 +659,38 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
     session's hooks run in the daemon's. PreToolUse has no matcher, so it sees every tool, Bash,
     file writes and `mcp__*` included (3.7)"""
     command = f"{_quote(cluster_bin)} hook"
+    wait = "" if cluster_home is None else swap_wait(cluster_home)
     for flag, value in (("home", cluster_home), ("session", session_id), ("role", role),
                         ("branch", branch), ("user-home", user_home),
                         ("config-dir", config_dir)):
         if value is not None:
             command += f" --{flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
-                                "command": fail_closed(command) if event == "PreToolUse"
-                                else command}]}]
+                                "command": wait + (fail_closed(command)
+                                                   if event == "PreToolUse" else command)}]}]
             for event in HOOK_EVENTS}
+
+
+#: `$CLUSTER_HOME/upgrade.swap`: present while `cluster upgrade` runs `uv tool install --force`
+#: over the live package (`upgrade.swap_marker`), which empties the tool directory and fills
+#: it again in place: for about a second the `cluster` entry point is missing, then present
+#: before every module is
+SWAP_MARKER = "upgrade.swap"
+#: Each hook command first waits while the marker is there, at most this long (0.25 s steps)
+SWAP_WAIT_S = 15
+#: A marker older than this many minutes (an upgrade killed by SIGKILL) is not waited for
+SWAP_STALE_MIN = 2
+
+
+def swap_wait(cluster_home: str) -> str:
+    """The shell prefix of every hook command: while `upgrade.swap` is present (and fresh),
+    sleep, at most `SWAP_WAIT_S` seconds. It reads no stdin, so the payload reaches the hook.
+    Past the bound the hook runs anyway: a PreToolUse that cannot run is refused
+    (`FAIL_CLOSED`), never allowed"""
+    marker = _quote(f"{cluster_home.rstrip('/')}/{SWAP_MARKER}")
+    steps = SWAP_WAIT_S * 4
+    return (f'_w=0; while [ -e {marker} ] && [ -n "$(find {marker} -mmin -{SWAP_STALE_MIN}'
+            f' 2>/dev/null)" ] && [ "$_w" -lt {steps} ]; do sleep 0.25; _w=$((_w+1)); done; ')
 
 
 #: What the PreToolUse command appends: the hook's own 0 (allow) and 2 (refuse) pass through
@@ -675,7 +698,8 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
 #: or not executable mid-life, which Claude Code would treat as a non-blocking error and run
 #: the tool unguarded), becomes 2 with one line on stderr. PostToolUse/Stop stay fail-open
 FAIL_CLOSED = ('; c=$?; [ "$c" -eq 0 ] || [ "$c" -eq 2 ] || { echo "cluster hook could not'
-               ' run (exit $c): tool call refused" >&2; exit 2; }; exit "$c"')
+               ' run (exit $c): tool call refused; retry it in a few seconds (a cluster'
+               ' upgrade may be replacing the hook)" >&2; exit 2; }; exit "$c"')
 
 
 def fail_closed(command: str) -> str:

@@ -100,23 +100,31 @@ them stopped.
 ## Upgrading
 
 ```bash
-cluster upgrade --dry-run                  # read-only: the target commit, active units, who is busy
-cluster upgrade                            # to the head of main
-cluster upgrade --to <sha|branch|tag> --wait-quiet 25
+cluster upgrade --dry-run                  # read-only: the target commit, active units, who works now
+cluster upgrade                            # to the head of main, at once
+cluster upgrade --to <sha|branch|tag>      # --wait-quiet 25: opt in to waiting for no session acting
 cluster doctor                             # `process ... STALE`: a process still on the old code
 ```
 
 `cluster upgrade` does the hand procedure, run from a shell (never from a session): it records
-`cluster doctor` and every order's state; waits up to `--wait-quiet` minutes (default 25) for no
-session `working` or `spawning` (a lead inside `cluster wait` is quiet); stops `cluster-client`
+`cluster doctor` and every order's state; builds the commit first, with everything running
+(`uv tool install` into `$CLUSTER_HOME/upgrade-stage`, so the download and the build are in uv's
+cache); records the sessions working at that moment (`working_at_stop`); stops `cluster-client`
 then `cluster-supervisor` by SIGTERM to each main process (`systemctl --user kill
---kill-whom=main`, systemd 252 or later) and waits for each to exit; re-checks quiet (else starts
-both again and keeps waiting); runs `uv tool install --force git+<repo>@<commit>` (the repository
-the installed copy came from, or `--repo`); checks `cluster doctor` reports that commit; starts
+--kill-whom=main`, systemd 252 or later) and waits for each to exit; runs `uv tool install
+--force git+<repo>@<commit>` (the repository the installed copy came from, or `--repo`) with
+`$CLUSTER_HOME/upgrade.swap` present, which session hooks wait out (at most 15 s); checks `cluster doctor` reports that commit; starts
 the supervisor then the client loop, restarts `cluster-ui` when it runs as a unit; then checks
 the supervisor ticked, the units are active, doctor's schema and indexes, no service on the old
 commit, and that no order became `failed`, paused or held. A failure from the install on
-reinstalls the previous commit and starts the units again; the report says both. Only units
+reinstalls the previous commit and starts the units again; the report says both. The report
+gives the supervisor's downtime (`outage_s`, `supervisor down: N s`): stop, swap and start.
+
+It does not wait for a quiet moment: sessions are processes of the Claude Code daemon, not of the
+units, and work on through the outage (what each moment does to a session: docs/design.md 3.2
+"Upgrading while sessions work"). `--wait-quiet MIN` opts in to the old behaviour: wait up to MIN
+minutes for no session `working` or `spawning` (a lead inside `cluster wait` is quiet), and after
+the stop re-check (else start both again and keep waiting). Only units
 active before are stopped and started. A `cluster ui` run by hand is not restarted: the report and
 `cluster doctor` name it while it runs the old code. Exit 0 when done (or nothing to do), 1 with
 `upgrade_failed` and the failed step.
@@ -132,7 +140,7 @@ One upgrade runs per cluster home: a second one exits with `upgrade_running` and
 pid (`$CLUSTER_HOME/upgrade.lock`; a lock left by a dead upgrade is taken over). With the target
 installed already, it restarts only the services `cluster doctor` reports on an older commit.
 
-By hand, the same: wait for a quiet moment, `systemctl --user kill --kill-whom=main
+By hand, the same: `systemctl --user kill --kill-whom=main
 --signal=SIGTERM cluster-client cluster-supervisor`, wait until neither `is-active`, `uv tool
 install --force git+https://github.com/gonandrap/agentic_cluster@<sha>`, `systemctl --user start
 cluster-supervisor cluster-client`, `systemctl --user restart cluster-ui` (or restart a hand-run

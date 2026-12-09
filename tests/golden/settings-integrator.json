@@ -42,7 +42,7 @@
       {
         "hooks": [
           {
-            "command": "cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude",
+            "command": "_w=0; while [ -e /home/u/.cluster/upgrade.swap ] && [ -n \"$(find /home/u/.cluster/upgrade.swap -mmin -2 2>/dev/null)\" ] && [ \"$_w\" -lt 60 ]; do sleep 0.25; _w=$((_w+1)); done; cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude",
             "type": "command"
           }
         ]
@@ -52,7 +52,7 @@
       {
         "hooks": [
           {
-            "command": "cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude; c=$?; [ \"$c\" -eq 0 ] || [ \"$c\" -eq 2 ] || { echo \"cluster hook could not run (exit $c): tool call refused\" >&2; exit 2; }; exit \"$c\"",
+            "command": "_w=0; while [ -e /home/u/.cluster/upgrade.swap ] && [ -n \"$(find /home/u/.cluster/upgrade.swap -mmin -2 2>/dev/null)\" ] && [ \"$_w\" -lt 60 ]; do sleep 0.25; _w=$((_w+1)); done; cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude; c=$?; [ \"$c\" -eq 0 ] || [ \"$c\" -eq 2 ] || { echo \"cluster hook could not run (exit $c): tool call refused; retry it in a few seconds (a cluster upgrade may be replacing the hook)\" >&2; exit 2; }; exit \"$c\"",
             "type": "command"
           }
         ]
@@ -62,7 +62,7 @@
       {
         "hooks": [
           {
-            "command": "cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude",
+            "command": "_w=0; while [ -e /home/u/.cluster/upgrade.swap ] && [ -n \"$(find /home/u/.cluster/upgrade.swap -mmin -2 2>/dev/null)\" ] && [ \"$_w\" -lt 60 ]; do sleep 0.25; _w=$((_w+1)); done; cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude",
             "type": "command"
           }
         ]
@@ -72,7 +72,7 @@
       {
         "hooks": [
           {
-            "command": "cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude",
+            "command": "_w=0; while [ -e /home/u/.cluster/upgrade.swap ] && [ -n \"$(find /home/u/.cluster/upgrade.swap -mmin -2 2>/dev/null)\" ] && [ \"$_w\" -lt 60 ]; do sleep 0.25; _w=$((_w+1)); done; cluster hook --home /home/u/.cluster --session s-00000004 --role integrator --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude",
             "type": "command"
           }
         ]

@@ -51,6 +51,14 @@ class FakeHost:
         self.keeps_old: set[str] = set()
         self.pid = {u: 100 + i for i, u in enumerate((SUP, CLI, UI))}
         self.runs = {u: commit for u in self.units}  # the commit each unit's process runs
+        #: the staged build (`env UV_TOOL_DIR=... uv tool install`): seconds it takes, the
+        #: commits whose stage fails, and the commits staged so far
+        self.stage_s = 0.0
+        self.fail_stage: set[str] = set()
+        self.staged: list[str] = []
+        #: whether `upgrade.swap` was present during each live install, by commit
+        self.marker_seen: dict[str, bool] = {}
+        self.home: Path | None = None
 
     def sleep(self, seconds: float) -> None:
         self.t += seconds
@@ -108,11 +116,24 @@ class FakeHost:
                     self.tick_at = self.t + 1
                 return 0, "", ""
             raise AssertionError(argv)
+        if argv[0] == "env":
+            assert argv[1].startswith("UV_TOOL_DIR=") and argv[2].startswith("UV_TOOL_BIN_DIR=")
+            assert argv[3:7] == ["uv", "tool", "install", "--force"]
+            assert "upgrade-stage" in argv[1]
+            sha = argv[7].rsplit("@", 1)[1]
+            self.t += self.stage_s  # the download and the build
+            self.hook(f"stage {sha}")
+            if sha in self.fail_stage:
+                return 1, "", "network unreachable"
+            self.staged.append(sha)
+            return 0, "", ""
         if argv[0] == "uv":
             assert argv[:4] == ["uv", "tool", "install", "--force"]
             spec = argv[4]
             assert spec.startswith(f"git+{URL}@")
             sha = spec.rsplit("@", 1)[1]
+            if self.home is not None:
+                self.marker_seen[sha] = (self.home / "upgrade.swap").exists()
             self.hook(f"install {sha}")
             if sha in self.fail_install:
                 return 1, "", "resolution failed"
@@ -168,6 +189,7 @@ def interrupt(signum: int = signal.SIGTERM) -> Callable[[], None]:
 
 
 def run(host: FakeHost, cluster_home: Path, **opts: Any) -> dict[str, Any]:
+    host.home = cluster_home
     return upgrade.upgrade(upgrade.Options(poll_s=10, **opts), host,
                            cluster_bin="/opt/bin/cluster", root=cluster_home,
                            version=("0.1.0", host.commit), url=URL)
@@ -210,8 +232,12 @@ def test_upgrade_stops_client_then_supervisor_installs_and_starts_them_back(stor
                                      "o-2": {"state": "ready_for_main", "paused": None}}
     assert r["after"]["changed"] == []
     assert [s["step"] for s in r["steps"]] == [
-        "recorded", "quiet", "stopped", "stopped", "installed", "version", "started",
-        "started", "verified"]
+        "recorded", "staged", "stopping", "stopped", "stopped", "installed", "version",
+        "started", "started", "verified"]
+    assert host.staged == [NEW] and host.marker_seen == {NEW: True}
+    assert not (cluster_home / "upgrade.swap").exists()
+    assert not (cluster_home / "upgrade-stage").exists()
+    assert r["working_at_stop"] == [] and r["outage_s"] is not None
 
 
 def test_a_ui_unit_is_restarted_and_a_hand_run_ui_on_old_code_is_reported(store,
@@ -231,7 +257,8 @@ def test_dry_run_changes_nothing_and_lists_the_commands(store, cluster_home):
     host = FakeHost()
     r = run(host, cluster_home, dry_run=True)
     assert r["ok"] and r["dry_run"] and host.side_effects() == []
-    assert r["plan"] == [
+    assert r["plan"][0].startswith(f"UV_TOOL_DIR={cluster_home}/upgrade-stage/tools uv")
+    assert r["plan"][1:] == [
         f"systemctl --user kill --kill-whom=main --signal=SIGTERM {CLI}",
         f"systemctl --user kill --kill-whom=main --signal=SIGTERM {SUP}",
         f"uv tool install --force git+{URL}@{NEW}",
@@ -274,9 +301,11 @@ def test_it_waits_for_quiet_and_a_lead_in_cluster_wait_counts_as_quiet(store, cl
 
     host.sleep = sleep  # type: ignore[method-assign]
     host.t = db.now()
-    r = run(host, cluster_home)
+    r = run(host, cluster_home, wait_quiet_min=25)
     assert r["ok"], r
     assert len(slept) >= 3 and host.commit == NEW
+    assert [s["step"] for s in r["steps"]][:4] == ["recorded", "staged", "quiet", "stopping"]
+    assert r["working_at_stop"] == []  # the lead in `cluster wait` is not acting
 
 
 def test_no_quiet_moment_in_time_touches_nothing(store, cluster_home):
@@ -303,7 +332,7 @@ def test_busy_again_after_the_stop_starts_both_back_and_keeps_waiting(store, clu
         real(s)
 
     host.sleep = calm_later  # type: ignore[method-assign]
-    r = run(host, cluster_home)
+    r = run(host, cluster_home, wait_quiet_min=25)
     assert r["ok"], r
     steps = [s["step"] for s in r["steps"]]
     assert steps.index("busy_after_stop") < steps.index("installed")

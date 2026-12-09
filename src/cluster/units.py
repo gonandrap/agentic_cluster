@@ -19,6 +19,9 @@ SIGTERM at once, and died mid-step.
 """
 
 import os
+import re
+import secrets
+import shutil
 from pathlib import Path
 
 from . import layout
@@ -55,6 +58,49 @@ KINDS = {
     CLIENT: ("cluster client loop", "client run", "mixed"),
     UI: ("cluster status page", "ui", "mixed"),
 }
+
+
+#: The first stderr line of a `systemd-run` that never ran the command (as Jarvis OS
+#: `systemd_units`): the command is then run once without a scope
+_SCOPE_FAILED = re.compile(
+    r"^(Failed to (connect to (user scope )?bus|create bus connection|start transient scope unit"
+    r"|find executable|wait until scope unit|request name)|systemd-run: )", re.MULTILINE)
+CGROUP_FILE = "/proc/self/cgroup"
+
+
+def own_unit(text: str | None = None) -> str | None:
+    """The cluster unit (`SUPERVISOR`, `CLIENT`, `UI`) this process runs in, from its cgroup
+    (`/proc/self/cgroup`, or `text`); None outside them"""
+    if text is None:
+        try:
+            with open(CGROUP_FILE) as f:
+                text = f.read()
+        except OSError:
+            return None
+    lines = [ln for ln in text.splitlines() if ln]
+    parts = lines[-1].rsplit(":", 1)[-1].split("/") if lines else []
+    return next((u for u in KINDS if f"{u}.service" in parts), None)
+
+
+def scope_prefix() -> list[str]:
+    """`systemd-run --user --scope ... --` when this process runs inside a cluster unit and
+    `systemd-run` exists, else []. A `claude --bg` call that finds no Claude Code daemon
+    starts one as its own descendant, in the caller's cgroup: in a cluster unit, the unit's
+    next stop (`KillMode=mixed`: SIGKILL to what is left once the main process exits) kills
+    the daemon and every session it hosts. In a scope of its own the daemon outlives any
+    restart of the unit (design 3.2 "Upgrading while sessions work")"""
+    if own_unit() is None:
+        return []
+    exe = shutil.which("systemd-run")
+    if exe is None:
+        return []
+    return [exe, "--user", "--scope", "--collect", "--quiet",
+            f"--unit=cluster-claude-{secrets.token_hex(4)}", "--"]
+
+
+def scope_failed(returncode: int, stderr: str) -> bool:
+    """Did `systemd-run` fail before running the command? (then it never ran)"""
+    return returncode != 0 and bool(_SCOPE_FAILED.search(stderr or ""))
 
 
 def unit_text(name: str, home: Path | None = None, exe: str | None = None,

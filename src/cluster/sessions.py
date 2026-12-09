@@ -78,6 +78,7 @@ from . import (
     roster,
     transcript,
     trust,
+    units,
 )
 from .errors import Busy, StateChanged, VerbError
 from .orders import order_row
@@ -205,8 +206,23 @@ def classify(text: str, returncode: int | None = None) -> StartFailed:
 
 def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
             timeout: float = CLI_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+    """One `claude` call. A `--bg` call (a start or resume, which starts the Claude Code
+    daemon when none runs) made from inside a cluster unit runs in a transient scope of its
+    own (`units.scope_prefix`), so a stop of the unit never kills the daemon and its sessions;
+    a scope that cannot be made runs the call plain, once"""
+    head = list(args[:list(args).index("--")] if "--" in args else args)
+    argv = ["claude", *args]
+    prefix = units.scope_prefix() if "--bg" in head else []
     try:
-        return subprocess.run(["claude", *args], cwd=cwd, env=dict(env), capture_output=True,
+        if prefix:
+            try:
+                p = subprocess.run([*prefix, *argv], cwd=cwd, env=dict(env),
+                                   capture_output=True, text=True, timeout=timeout)
+                if not units.scope_failed(p.returncode, p.stderr):
+                    return p
+            except FileNotFoundError:
+                pass  # systemd-run went away: the call runs plain
+        return subprocess.run(argv, cwd=cwd, env=dict(env), capture_output=True,
                               text=True, timeout=timeout)
     except FileNotFoundError as e:
         raise CliMissing("claude is not on PATH") from e

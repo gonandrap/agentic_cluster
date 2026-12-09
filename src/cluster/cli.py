@@ -49,7 +49,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "hook": "the sessions' hook entry point",
         "client": "the thin client: run | push | unit",
         "ui": "the local status page",
-        "upgrade": "install another commit at a quiet moment; restart the services",
+        "upgrade": "install another commit and restart the services; sessions work on",
     },
 }
 

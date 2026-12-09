@@ -798,8 +798,9 @@ as they start and remove it as they exit. A record names its process exactly: th
 start time (`/proc/<pid>/stat` field 22), so a pid the kernel has since given to another program
 is not taken for it. `cluster doctor` lists the live ones as `processes` and reports each one
 still running another commit than the installed package (a problem line: restart it).
-`cluster upgrade` (README "Upgrading") installs another commit at a quiet moment and restarts
-the units around it, one upgrade per home at a time (`upgrade.lock`). From the SIGTERM it sends
+`cluster upgrade` (README "Upgrading") installs another commit and restarts the units around
+it at once, one upgrade per home at a time (`upgrade.lock`); it waits for a quiet moment only
+when asked (`--wait-quiet MIN`). From the SIGTERM it sends
 a unit on, the upgrade owns bringing that unit back: a slow exit is waited for, then escalated
 to `systemctl --user stop`, and every way out (done, failed, rolled back, Ctrl-C, SIGTERM,
 SIGHUP, an unexpected error) ends with a working commit installed and each unit it stopped
@@ -807,6 +808,32 @@ started again, or names the unit left down (`down`) with the command to start it
 target installed already, it restarts only the services doctor reports on an older commit.
 It fails its check on an old-commit process only when that process is the `MainPID` of a unit
 it started; any other one is a note.
+
+**Upgrading while sessions work.** Sessions are `claude` processes of the Claude Code daemon;
+the supervisor and the client loop only start, resume, stop and observe them, so an upgrade
+changes what the supervisor does next, not what a session is doing. The upgrade builds the
+new commit first (`uv tool install` into `$CLUSTER_HOME/upgrade-stage`: the download and the
+build land in uv's cache), records the sessions `working` or `spawning` (`working_at_stop`,
+on the report and its `stopping` step), stops client then supervisor, swaps the package under
+`$CLUSTER_HOME/upgrade.swap`, and starts them; the report gives the supervisor's downtime
+(`outage_s`, SIGTERM to start: stop, swap and start, the build excluded). Measured with uv
+0.11: `uv tool install --force` empties the live tool directory and fills it again in place
+(same directory, no rename); the entry point is missing for about half a second, then present
+before every module is; after a staged build the live install took 0.09 s. What each moment
+of the outage does to a session:
+
+| Situation | What happens | Why it is safe, or what was changed |
+|---|---|---|
+| (a) A session's process when a unit stops | Sessions run under the Claude Code daemon. A `claude --bg` that finds no daemon starts one as its own descendant, in the caller's cgroup: from the supervisor, inside `cluster-supervisor.service`, where the unit's stop (`KillMode=mixed`: SIGKILL to what is left once the main process exits) killed the daemon and every session it hosts. A daemon a user's terminal started was never at risk. | Changed: a `--bg` call made from inside a cluster unit runs under `systemd-run --user --scope` (`units.scope_prefix`), so the daemon it may start lives in a scope of its own; no scope possible: the call runs plain, once. |
+| (b) PreToolUse while the package is replaced | The `cluster` entry point is missing (127), or present with modules missing or half written: the hook cannot import, or raises before deciding. | Already fail-closed: `FAIL_CLOSED` turns any exit but 0 and 2 into 2, and `pre_tool_use` turns any exception into 2. Tested on every module missing in turn, the guard's modules cut in half, and no package at all: a refused call is never allowed. Changed: every hook command first waits while `upgrade.swap` is present (at most `harness.SWAP_WAIT_S`, 15 s; a marker over 2 minutes old is ignored), so a call during the swap is decided by the new package instead of refused; the refusal text now says to retry. |
+| (b) PostToolUse, Stop, StopFailure during the swap | They exit 127 (Claude Code: a non-blocking error) and record nothing: a lost Stop left the row `working` while the session sat idle (no mail by resume, a `stalled` flag after `STALL_S`). | Changed: the same marker wait, so the hook runs on the new package. Sessions composed before this change have no wait until their settings are written again (spawn, `recompose` before a resume). |
+| (b) The git pre-push hooks | Shell scripts in `$CLUSTER_HOME/hooks`, run by git, calling no `cluster`; rewritten by temp file and rename (`prepush._write_executable`). | Unaffected by the swap or by the loops being down. |
+| (b) Hooks and session verbs need the supervisor? | No: they read and write the store (SQLite, WAL) and files; there is no socket, lock or writer process they wait on. | Hook records, `delivered`, `review`, `ask`, `answer`, `complete` land in the store during the outage. |
+| (c) A spawn in flight at the stop (`spawning`, no Claude id yet) | The graceful stop (SIGTERM, PR 44) lets the stage in flight finish its step: the `claude --bg` call and the id record complete. Past the stop timeout the unit is SIGKILLed: the row keeps its claim (`stalled_at`) and no id. | Recovered: the restarted supervisor's reconcile adopts the session by its unique name; the claim keeps any other caller from starting it again; a claim with no session is judged only after `CLAIM_HOLD_S`. Tested: adopted after a restart with empty memory, started once. |
+| (d) Events a session emits during the outage (turn end, verdict, PR delivered, question, answer delivered) | Written by the hook or the verb into the store (`sessions`, `events`, `questions`, `messages`). | Read by the first tick after the start; nothing lives only in the supervisor. |
+| (e) Supervisor memory lost at the restart | `pidless_since`, `blocked_since`: windows start again (a later resume or `blocked` report, not a wrong one). `episodes`: rebuilt from events (`_resume_episodes`, `_end_while_down`). `turns`: each session read again from its stored transcript offset (`record_usage`, compare-and-set): nothing counted twice. `error_turns`: transcripts read again; the redrive's owe/pay is in meta per turn (`redrive.session_key`), so no second mail. `subagents.Counter`: durable totals in meta. Queue threads: given `stop_grace_s` to finish their step; the queue's lease and intent (a killed `gh pr merge`, `gh pr update-branch`) are in the store and finished next tick, as after a crash. | Re-derived or harmlessly repeated; no change. |
+| (f) The schema while sessions write | `db.connect` migrates under `BEGIN IMMEDIATE`, contract 1 schema v1 is frozen (only `ADDITIVE_INDEXES` may be added); a writer waits on the lock within its busy deadline; a PreToolUse past `HOOK_BUSY_MS` fails closed. | Additive only: an old hook process runs against the new indexes unchanged. |
+| (g) A lead's or the user's client command during the outage (`cluster client push`, `answer`, `pause`, `resume`) | Each is its own `cluster` process writing the store (commands, questions); the loops apply commands on their next tick. During the half second of the swap the command fails to start (127 or an import error) before any write. | Fails cleanly and is retried; nothing half-applies (each write is one transaction). |
 
 ### 3.3 Clone, branches, trust
 
