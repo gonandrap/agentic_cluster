@@ -59,6 +59,18 @@ class Vendor(ABC):
     #: Whether a live, idle session takes a resume's message as it runs (agy's holder: an
     #: inbox). False (Claude): a resume first stops the session's process
     live_resume: bool = False
+    #: Directory names, at any depth in a tree, this CLI loads configuration from (hooks, MCP
+    #: servers, agents): no session of any vendor writes under one (the guard, `guarded`)
+    tree_roots: tuple[str, ...] = ()
+
+    def guarded_dirs(self, cluster_home: str, home: str) -> list[str]:
+        """This CLI's own state and configuration directories: no session of any vendor
+        reads or writes them (the guard, `guarded`)"""
+        return []
+
+    def login_files(self, home: str) -> list[str]:
+        """This CLI's login files: refused as credentials to every session"""
+        return []
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
         """More of this vendor's `cluster doctor` line (agy: the self-test's verdict)"""
@@ -158,6 +170,22 @@ def _agy() -> Vendor:
 
 #: The adapters this install has, by name (loaded on first use)
 REGISTERED = {"claude": _claude, "agy": _agy}
+
+
+def guarded(cluster_home: str, home: str) -> tuple[tuple[str, ...], tuple[str, ...],
+                                                     tuple[str, ...]]:
+    """What every session is kept from, whatever its own vendor: the union over this
+    install's adapters of their directories, in-tree configuration roots and login files"""
+    dirs: list[str] = []
+    roots: list[str] = []
+    logins: list[str] = []
+    for load in REGISTERED.values():
+        v = load()
+        dirs += v.guarded_dirs(cluster_home, home)
+        roots += v.tree_roots
+        logins += v.login_files(home)
+    return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
+            tuple(dict.fromkeys(logins)))
 
 
 def names() -> tuple[str, ...]:

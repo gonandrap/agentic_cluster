@@ -195,16 +195,16 @@ parse.
 compared folded. The session's own tree and its write area are compared exactly: folding there
 would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as the session's own.
 
-**V23. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
+**V23. `claude` and `agy` are the guarded child CLIs, and only where they run.** It is refused as a program,
 behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
 (`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
 unparsed line). A data program's argument is a word, as on main: `grep -r claude src`, `rg
 claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as on main (`pytest
 -k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
-allowance was tried and dropped, as each closed form of it opened another hole. `codex` and `agy`
-are not guarded names in this phase. When a later phase adds a vendor CLI as a guarded child
-program, its rule applies to command position, wrappers and runners, and unparsed code, not to
-plain arguments of a parsed command; that is decided in that phase, with its own tests.
+allowance was tried and dropped, as each closed form of it opened another hole. `agy` is a
+guarded child program under the same rule (`agy_child`): command position, wrappers and runners,
+its looked-up path, and unparsed code, not plain arguments of a parsed command. `codex` is not a
+guarded name in this phase.
 
 **V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan
@@ -219,3 +219,64 @@ the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clus
 one of that name is left. The git dir must still be one of the clone's worktrees. The task's tree
 may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the
 `work/<cluster>/*` rule.
+
+## agy
+
+**V26. agy sessions run on agy's own long-lived mode, `agy acp`, held by one thin process per
+session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
+stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
+into prompts, answers permission requests, writes the transcript and ends turns. It does not host
+several sessions, restart agy, snapshot process trees or read `ps`. Liveness is the flock on the
+session's lock file, held by the holder for its whole life. When a holder dies, the next resume
+starts a new one, which loads the conversation (`session/load`).
+
+**V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
+`force_ask` makes agy send a permission request for the call, and the holder answers it with the
+guard's decision in-process, allowing only an explicit allow. agy fails open when the hook fails,
+so the permission request is the gate that holds. For the tools that do not ask without the hook
+(in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
+when a call ran without the holder's allow or without a hook entry
+(`agy_unguarded_tool_call`, `agy_hook_missing`). A call counts as stopped by a gate only when
+agy also reports it did not run, never by its status text alone. That check is after the fact;
+vendors.md 4.2 lists what is fail-closed and what is not.
+
+**V28. Usage is per turn, in Claude's transcript shape.** agy answers each prompt with that
+prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
+fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `outputTokens`
+already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
+fields. The transcript is kept when the session directory is removed.
+
+**V29. No `--sandbox`.** Under ACP on agy 1.5.27, `--sandbox` refuses shell writes into the
+session's own tree. This held with the tree given as `/var` or `/private/var`, with `--add-dir` for
+the tree, the clone's `.git` and the store, with `additionalDirectories` and
+`_meta.additionalRoots` on `session/new`, with `trustedWorkspaces` and with `write_file(..)` allow
+rules. A worker could not commit (`index.lock` in the clone's `.git/worktrees`). Only `$TMPDIR` was
+writable, and the sandbox log showed `workspaceDirs=[]`. Read confinement therefore rests on the
+guard and on the ask rules, which make reads outside the workspace ask even when the hook fails.
+
+**V30. The cluster owns agy's whole configuration dir, and no session reaches any vendor's.**
+Each session's `--gemini-dir` is in its session directory under the cluster home, outside every
+tree. It holds the hook and the permission rules, and nothing of the user's `~/.gemini` (the
+login comes from the keyring). Each adapter declares its directories, its in-tree configuration
+roots and its login files, and every session gets the union, whatever its own vendor: a Claude
+session in the same cluster cannot read `~/.gemini` or plant `.agents/` for an agy session to
+load. The agy state lives in the cluster home so that no new guarded root is needed beside it. A
+tree that already has a customization root is refused at start, and the holder checks again
+before every prompt and at every turn's end (a checkout or merge brings files no hook sees). A
+repository that tracks one cannot run on agy; there is no allowance. AGENTS.md and GEMINI.md
+are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
+nothing a session can write is ever loaded as configuration.
+
+**V31. A version the self-test has not passed blocks turns.** agy updates itself (the cluster
+disables that for its own runs, but the user's agy updates). The self-test runs the gates through
+the real `agy acp` once per version, two small model turns, and caches the verdict in the cluster
+home. A version that failed, or whose self-test could not run, blocks turns (`agy_unverified`)
+rather than warning: a release that stopped loading the hook would otherwise run unguarded.
+`verified_version` is the version the facts were checked on. It is shown, not enforced; the
+self-test is the gate.
+
+**V32. A lead on agy ends its turns and is woken; it never waits in the background.** agy runs no
+background command, and a lead looping on `cluster wait` would spend a turn per poll. The role
+prompt gets a short note for agy. The supervisor wakes an idle agy lead with waiting items at once
+(`background_wait` False), and a resume of a live idle agy session only adds to its inbox
+(`live_resume` True), so a wake does not restart agy.

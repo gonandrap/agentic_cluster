@@ -6,7 +6,7 @@ So before a holder starts a session it asks `gate`: the installed version must h
 this test, run through the real `agy acp` on a scratch tree and a scratch gemini dir with a
 self-test hook (`cluster agy-hook --selftest`). It needs model turns (agy runs no tool without
 the model), so it runs at most once per version and the verdict is cached in
-`<CLUSTER_HOME>.agy/selftest/<version>.json` (a failure is retried after `RETRY_S`):
+`<CLUSTER_HOME>/agy/selftest/<version>.json` (a failure is retried after `RETRY_S`):
 
 1. `initialize` advertises `loadSession`;
 2. one prompt, two shell calls: the allowed one produces a hook entry and a permission request

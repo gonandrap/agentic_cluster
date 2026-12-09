@@ -6,9 +6,10 @@ in the session's tree and speaks ACP to it:
 
 - start: the hook and the permission rules into the gemini dir; refuse a tree with agy's
   customization roots (`vendor_files_in_tree`); the version must have passed the self-test
-  (`agy_unverified`); `initialize` must advertise `loadSession`; `session/new` with the role
-  prompt (`_meta.antigravity.systemPrompt.append`), or `session/load` of the stored
-  conversation; mode, model and thought level set again after every load;
+  (`agy_unverified`); `initialize` must advertise `loadSession`;
+  `session/new` with the role prompt (`_meta.antigravity.systemPrompt.append`), or
+  `session/load` of the stored conversation; mode, model and thought level set again after
+  every load;
 - each inbox message becomes a `session/prompt`, sent at once even mid-turn (agy injects it);
 - every `session/request_permission` is answered by the guard in-process (`agy.permission`):
   allowed only on an explicit allow, everything else rejected (gate 2);
@@ -191,14 +192,25 @@ class Holder:
             raise Failure(_error_code(msg["error"]), f"{method}: {json.dumps(msg['error'])}")
         return msg.get("result") or {}
 
+    def roots_check(self) -> None:
+        """agy's customization roots must not be in the tree: at start, before every prompt
+        and at the end of every turn (a tracked one can arrive by checkout or merge, which no
+        hook sees). One is `vendor_files_in_tree`: the holder ends and the order pauses. A
+        repository that tracks one is refused, with no allowance"""
+        roots = {r.casefold() for r in agy.CUSTOMIZATION_ROOTS}
+        try:
+            names = os.listdir(self.spec["cwd"])
+        except OSError as e:
+            raise Failure("start_failed", f"the tree cannot be listed: {e}") from None
+        found = sorted(n for n in names if n.casefold() in roots)  # folded: as macOS finds it
+        if found:
+            raise Failure("vendor_files_in_tree", f"agy would load {found} from the tree; "
+                          "a repository that tracks one cannot run on agy")
+
     def setup(self) -> None:
         s = self.spec
         tree = Path(s["cwd"])
-        found = [r for r in agy.CUSTOMIZATION_ROOTS if os.path.lexists(tree / r)]
-        if found:
-            raise Failure("vendor_files_in_tree", f"agy would load {found} from the tree")
-        from . import agy_selftest
-
+        self.roots_check()
         g = agy.gemini_dir(self.d)
         (g / "config").mkdir(parents=True, exist_ok=True)
         (g / "antigravity-cli").mkdir(parents=True, exist_ok=True)
@@ -209,10 +221,12 @@ class Holder:
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
+        from . import agy_selftest
+
         verdict = agy_selftest.gate(env, Path(s["cluster_home"]))
         if verdict is not None:
             raise Failure("agy_unverified", verdict)
-        self.acp = Acp([agy.VENDOR.cli, "acp", "--gemini-dir", str(g)], str(tree), env,
+        self.acp = Acp([agy.CLI, "acp", "--gemini-dir", str(g)], str(tree), env,
                        open(self.d / "agy.stderr", "ab"))
         self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid, status="starting")
         init = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
@@ -279,6 +293,7 @@ class Holder:
 
     def prompt(self, text: str) -> None:
         assert self.acp is not None
+        self.roots_check()
         if not self.pending:
             self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None}
             self.save(status="busy")
@@ -391,6 +406,10 @@ class Holder:
                       "cache_read_input_tokens": u.get("cachedReadTokens", 0),
                       "cache_creation_input_tokens": u.get("cachedWriteTokens", 0)}}})
         failure = t["failure"] or self.check(t)
+        try:
+            self.roots_check()
+        except Failure as e:
+            failure = failure or (e.code, e.detail)
         self.turn = {}
         if failure is not None and not self.stopping:
             self.save(failure={"code": failure[0], "detail": failure[1], "at": time.time()})
@@ -496,6 +515,8 @@ def main(_verb: str, argv: list[str]) -> int:
     except Failure as e:
         holder.save(failure={"code": e.code, "detail": e.detail, "at": time.time()})
         print(f"agy-holder: {e}", file=sys.stderr)
+        if e.code == "vendor_files_in_tree":
+            holder.pause(e.code, e.detail)
     except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
         holder.save(failure={"code": "start_failed", "detail": f"{type(e).__name__}: {e}",
                              "at": time.time()})

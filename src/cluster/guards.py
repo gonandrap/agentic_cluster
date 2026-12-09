@@ -225,6 +225,12 @@ RULES: dict[str, str] = {
     "jarvis": "the cluster never calls jarvis",
     "claude_child": "an unharnessed claude session: in code the guard cannot read, the name "
                     "counts wherever it stands; put such code in a file",
+    "agy_child": "an unharnessed agy session: in code the guard cannot read, the name counts "
+                 "wherever it stands; put such code in a file",
+    "vendor_dir": "a session CLI's own state or configuration (the cluster's agy state, "
+                  "~/.gemini)",
+    "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
+                     ".agents, .agent, _agents, _agent)",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -298,6 +304,14 @@ class Context:
     #: reached through a link): a real path under one is also read in the guarded name,
     #: for refusing only
     guarded_real: tuple[tuple[str, str], ...] = ()
+    #: Every registered vendor's own directories, read and written by no session
+    #: (`vendors.guarded`)
+    vendor_dirs: tuple[str, ...] = ()
+    #: Directory names, at any depth, a vendor loads configuration from in a tree: written by
+    #: no session
+    vendor_roots: tuple[str, ...] = ()
+    #: Every registered vendor's login files (`credentials`)
+    vendor_logins: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -365,6 +379,10 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
             write_area = (*write_area, t)
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
     transcripts = [d + "/projects" for d in claude_dirs]
+    from . import vendors  # the declarations of every vendor this install runs
+
+    vendor_dirs, vendor_roots, vendor_logins = vendors.guarded(ch, user_home)
+    vendor_dirs = tuple(_norm(d) for d in vendor_dirs)
     guarded = [*transcripts, *claude_dirs, *git_dirs,
                *(f"{h}/{n}" for h in homes for n in (".ssh", ".config/gh", ".git-credentials",
                                                       ".netrc"))]
@@ -378,7 +396,10 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         transcripts=tuple(dict.fromkeys(transcripts)),
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
         git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
-        real_roots=real_roots, guarded_real=_guarded_real(guarded))
+        # the agy state is in the cluster home: not a mark against the cluster home's own pair
+        real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
+        vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
+        vendor_logins=tuple(_norm(f) for f in vendor_logins))
 
 
 @functools.lru_cache(maxsize=1024)
@@ -557,7 +578,7 @@ def _in_write_area(p: str, ctx: Context) -> bool:
 #: A login wherever it lies (Claude's MCP OAuth tokens)
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
-READ_GUARDED = frozenset({"transcripts", "credentials"})
+READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_dir"})
 
 
 def _credentials(p: str, ctx: Context) -> bool:
@@ -570,6 +591,7 @@ def _credentials(p: str, ctx: Context) -> bool:
         or name in LOGIN_FILES
         or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs)
         or any(p == d + "/.credentials.json" for d in ctx.claude_dirs)
+        or p in ctx.vendor_logins
         or ((name == ".env" or name.startswith(".env.")) and any(
             _under(p, d) for d in ctx.claude_dirs)))
 
@@ -579,7 +601,7 @@ def _login_files(ctx: Context) -> list[str]:
     h = ctx.home
     return [f"{h}/.config/gh", f"{h}/.ssh", f"{h}/.git-credentials", f"{h}/.netrc",
             *(d + "/credentials" for d in ctx.git_config_dirs),
-            *(d + "/.credentials.json" for d in ctx.claude_dirs)]
+            *(d + "/.credentials.json" for d in ctx.claude_dirs), *ctx.vendor_logins]
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
@@ -593,8 +615,12 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
             return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
+    if any(_under(p, d) for d in fctx.vendor_dirs):
+        return "vendor_dir"
     if write:
         comps = p.split("/")
+        if any(c in fctx.vendor_roots for c in comps):
+            return "vendor_config"
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
             if c == ".claude":
@@ -664,8 +690,10 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
-           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts]
+           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
+           *(d + "/x" for d in ctx.vendor_dirs), *ctx.vendor_dirs]
     for r in roots:
+        out += [x for v in ctx.vendor_roots for x in (f"{r}/{v}", f"{r}/{v}/x")]
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
                 f"{r}/.claude", f"{r}/.claude/settings.json", f"{r}/.claude/settings.local.json",
                 f"{r}/.mcp.json"]
@@ -769,6 +797,9 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         for f in _login_files(fctx):
             if _reaches(parts, tuple(f.split("/")), ancestors):
                 return "credentials"
+        for d in fctx.vendor_dirs:
+            if _reaches(parts, tuple(d.split("/")), ancestors):
+                return "vendor_dir"
         for d in fctx.claude_dirs:
             # `.env`, `.env.*` and `.credentials.json` at any depth: a component that can
             # match a dotfile under a Claude config directory
@@ -863,10 +894,11 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
+    ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
 )
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
-_GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
+_GUARDED_PATHS = re.compile(r"\.claude\b|\.gemini\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
                             r"\.config/(git|gh)\b|\.git-credentials")
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
@@ -874,9 +906,10 @@ _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|filter-branch)\b", re.I)
+                           r"jarvis|claude|agy|filter-branch)\b", re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
-_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
+_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.agents?\b|"
+                            r"\b_agents?\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
                             r"\.ssh|\.netrc|projects")
 
@@ -894,6 +927,16 @@ def mention_rule(text: str, ctx: Context) -> str | None:
         return "transcripts"
     if any(f in low for f in _login_files(fctx)):
         return "credentials"
+    for d in fctx.vendor_dirs:
+        # absolute, `~/` and `$HOME/` forms, and the name under the home (`.gemini`)
+        rel = d[len(fctx.home) + 1:] if _under(d, fctx.home) and d != fctx.home else None
+        forms = [d] + ([f"~/{rel}", f"$home/{rel}", f"${{home}}/{rel}"] if rel else [])
+        if any(f in low for f in forms) or (rel and re.search(
+                r"(?<![\w.-])" + re.escape(rel) + r"(?![\w-])", low)):
+            return "vendor_dir"
+    for r in fctx.vendor_roots:
+        if re.search(r"(?:^|[/\\'\"\s=])" + re.escape(r) + r"(?:[/\\'\"\s]|$)", low):
+            return "vendor_config"
     if fctx.cluster_home in low:
         return "cluster_home"
     if _GIT.search(text) and _PUSH.search(text):
@@ -971,7 +1014,7 @@ _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "gtar", "zip", "7z", "
                         "rsync", "scp", "rgrep", "fd", "fdfind", "du", "tree", "cpio", "pax",
                         "bsdtar"})
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
-_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
+_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "jarvis", "cluster", "send-pack",
                                "receive-pack", "upload-pack", "security"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
@@ -1210,7 +1253,8 @@ def _follows(prog: str, args: list[Word], letters: set[str]) -> bool:
 def _read_roots(ctx: Context) -> list[tuple[str, str]]:
     """What a recursive reader may not reach, with the rule it breaks"""
     return [*((t, "transcripts") for t in ctx.transcripts),
-            *((f, "credentials") for f in _login_files(ctx))]
+            *((f, "credentials") for f in _login_files(ctx)),
+            *((d, "vendor_dir") for d in ctx.vendor_dirs)]
 
 
 def _own_git_dirs(ctx: Context) -> frozenset[str]:
@@ -1716,6 +1760,10 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
+        if prog == "agy":
+            if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
+                return None, cwd
+            return Refusal("agy_child"), cwd
         if prog == "cluster":
             self.cluster_calls.append((depth, Command(words, cmd.redirects, cmd.heredocs),
                                        wrapped or tail_opaque))
@@ -1742,6 +1790,8 @@ class _Checker:
                            head.raw)
         if looked and _fold(looked.group(1)) == "claude":
             return Refusal("claude_child", head.raw)  # `$(which claude) -p`
+        if looked and _fold(looked.group(1)) == "agy":
+            return Refusal("agy_child", head.raw)
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
             if refusal and not re.fullmatch(
@@ -1890,7 +1940,7 @@ class _Checker:
         for w in paths:
             p = _resolve(w.text, cwd)
             if OPAQUE in p:
-                if re.search(r"\.claude|projects|~|\bHOME\b", self.top_src):
+                if re.search(r"\.claude|\.gemini|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
                 continue
             for t in self.ctx.transcripts:
@@ -2577,6 +2627,12 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     if (_under(p, t) or _under(real, t) or _under(bare, t)
                             or (recursive and any(_under(t, x) for x in prefixes))):
                         return Decision(Refusal("transcripts", tool_name))
+                fx = [_fold(x) for x in (p, real, bare)]
+                fpre = [_fold(x) for x in prefixes]
+                for d in _folded(ctx).vendor_dirs:
+                    if (any(_under(x, d) for x in fx)
+                            or (recursive and any(_under(d, x) for x in fpre))):
+                        return Decision(Refusal("vendor_dir", tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:

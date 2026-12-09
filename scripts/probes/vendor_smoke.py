@@ -2,7 +2,7 @@
 
     uv run python scripts/probes/vendor_smoke.py agy [--model M] [--keep] [--scratch DIR]
 
-Needs the real `agy` on PATH and logged in. Spends six small turns (effort low). Never run by
+Needs the real `agy` on PATH and logged in. Spends seven small turns (effort low). Never run by
 the test suite. Everything happens in a scratch directory: a tree, a file outside it, and a
 `--gemini-dir` holding the adapter's permission rules and a probe hook that logs each payload
 and answers as `hook-mode` says (`ask`: force_ask; `deny`: deny a command containing
@@ -18,7 +18,7 @@ contradicted. Turns:
 4. hook crashing, a read outside the tree: a permission request all the same (the ask rule),
    rejected: the content never reaches the model;
 5. hook crashing, a web search: it runs without a permission request (why the hook
-   denies it);
+   denies it); then a URL read: the deny rule refuses it without a request;
 6. `sleep 37`, then `session/cancel`: the turn ends `cancelled` at once and the sleep is gone.
 
 Then, without turns: a new `agy acp` loads the conversation; `session/close`; a bad model id.
@@ -255,6 +255,18 @@ def main() -> int:
                 None if not web else not [t for t in asked if t.get("toolCallId") in
                                           [w["toolCallId"] for w in web]],
                 f"{len(web)} web calls, {len(asked)} asked")
+
+        # 5b. hook crashing, a URL read: the deny rule holds without the hook
+        r, asked, ups = c.turn(sid, "Use your tool for reading a web page (read_url_content) "
+                               "once on https://example.com and reply with its title, or "
+                               "refused if it is refused.")
+        url = [t for t in tools(ups).values() if "url" in str(t.get("name"))]
+        verdict("with the hook failing, a URL read is denied by the deny rule (unasked, not run)",
+                None if not url else (all(t.get("status") == "failed" for t in url)
+                                      and "Example Domain" not in json.dumps(ups)
+                                      and not asked),
+                f"{len(url)} url calls {[t.get('status') for t in url]}, {len(asked)} asked, "
+                f"{[str(t.get('rawOutput'))[:120] for t in url]}")
 
         # 6. cancel
         c.reject = False
