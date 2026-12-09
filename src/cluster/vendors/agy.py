@@ -57,6 +57,11 @@ CONVERSATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 AGENTS_DIR = ".agents"
 HOOKS_FILE = f"{AGENTS_DIR}/hooks.json"
 AGENT_FILES = f"{AGENTS_DIR}/agents"
+#: Every in-tree root agy loads customization from (hooks.json, mcp_config.json, rules,
+#: skills, plugins, agents; real agy 1.5.26 ran a hook from each); the host watches them all
+CUSTOMIZATION_ROOTS = (".agents", ".agent", "_agents", "_agent")
+#: Instructions agy loads from every directory between the workspace and the repository root
+RULE_FILES = ("GEMINI.md", "AGENTS.md")
 HOOK_GROUP = "cluster"
 HOOK_EVENTS = ("PreToolUse", "PostToolUse")
 HOOK_MATCHER = "*"
@@ -208,7 +213,7 @@ def hook_command(cluster_bin: str, event: str) -> str:
     """`cluster hook --vendor agy <event>`, run so that agy always gets exit 0 and a JSON
     decision: the hook's stdout only when it exited 0 and printed exactly one allow or deny
     object on one line, else the wrapper's deny (agy fails OPEN on a hook error and on any
-    output that is not a decision; D78, D85). Run by `/bin/sh` by name, whatever shell agy
+    output that is not a decision; D78, D82). Run by `/bin/sh` by name, whatever shell agy
     hands the command to (fish, nu: the user's `$SHELL`); the script holds no single quote,
     so its one quoted word reads the same there. No identity flags: the tree's file is shared;
     the identity is the turn's environment"""
@@ -303,6 +308,19 @@ class Agy(hosted.Hosted):
     def file_roots(self, spec: Mapping[str, Any]) -> tuple[str, ...]:
         root = spec.get("tree_files")
         return (str(root),) if root else ()
+
+    def watched_roots(self, spec: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
+        root = spec.get("tree_files")
+        return (os.path.dirname(str(root)), CUSTOMIZATION_ROOTS) if root else None
+
+    def expected_entries(self, spec: Mapping[str, Any]) -> frozenset[str]:
+        """Every role's agent file: the sessions sharing a tree (a lead and a reviewer in
+        the clone) each write their own"""
+        return frozenset({f"{AGENT_FILES}/", HOOKS_FILE,
+                          *(f"{AGENT_FILES}/cluster-{r}.md" for r in harness.ROLES)})
+
+    def rule_files(self, spec: Mapping[str, Any]) -> tuple[str, ...]:
+        return RULE_FILES
 
     def turn_argv(self, spec: Mapping[str, Any], vendor_session_id: str | None) -> list[str]:
         effort = spec.get("effort")

@@ -312,8 +312,9 @@ named under "Never").
   blocks reading `~/.ssh` but lets a command write outside the tree, read `~/.gemini` and reach
   the network, so it is not a boundary; it is left off.
 - agy FAILS OPEN on a hook that errors, crashes, prints nothing, exits 2 or times out (probed:
-  exit 2 and a crash both let the call run). The composed command is wrapped so that anything
-  but exit 0 with output prints a deny; a hook that hangs past the CLI's timeout (30 s; the
+  exit 2 and a crash both let the call run). The composed command is wrapped (`/bin/sh` by
+  name) so that anything but exit 0 with exactly one allow or deny object on one line prints a
+  deny (D82); a hook that hangs past the CLI's timeout (30 s; the
   hook's own deadline is 8 s) still lets the call run.
 - Tools that fire no hook are not seen at all. Probed: `run_command`, `write_file`,
   `read_file`, `edit_file`, `search_web`, `invoke_subagent` and `manage_task` fire it. The
@@ -325,8 +326,14 @@ named under "Never").
 - `agy` loads the user's global rules, `~/.gemini/AGENTS.md`, plugins and global hooks
   (`~/.gemini/config/hooks.json`): `user_memory: exclude` is not enforced for it. The guard
   refuses every read or write of `~/.gemini`.
-- The session's own hooks file is in its writable tree. The guard refuses any write to
-  `.agents/` (any case, real path); the host rewrites the files before every turn and pauses
+- The session's own hooks file is in its writable tree. agy loads customization from four
+  roots, `.agents/`, `.agent/`, `_agents/`, `_agent/`: the guard refuses any write to each (any
+  case, real path), and the host pauses the order when anything but its own files is found in
+  them before or after a turn (D81). `GEMINI.md` and `AGENTS.md` between the cwd and the tree's
+  root, which agy loads as rules, are compared around each turn: a worker or integrator may
+  edit or remove one git tracks (it then reaches the next turn's rules and the review's diff,
+  as any source change does); any other change pauses. A rule file above the tree's root
+  (the user's own directories) is not watched. The host rewrites the files before every turn and pauses
   the order when a turn changed them or put a link on their way. A change made and undone
   within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
   writes and reads them by descriptors from the tree down, never following a link, and kills

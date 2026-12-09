@@ -456,15 +456,6 @@ def made(conn, tmp_path, fake_agy):
     return made
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BLOCKER: the host compares only the two files it writes; a hooks file at another root "
-        "agy loads (`_agents/hooks.json`, `.agent/`, `_agent/`) written in a turn (by any "
-        "interpreter the guard cannot read, or by write_file) is not `vendor_files_changed`, and "
-        "agy runs it from the next turn on"
-    ),
-)
 @pytest.mark.parametrize("root", AGY_ROOTS)
 def test_a_hooks_file_planted_at_another_agy_root_is_detected(conn, made, fake_agy, root):
     row = sessions.spawn(conn, "o-1", "lead", prompt="go")

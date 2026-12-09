@@ -370,6 +370,74 @@ def test_a_link_at_the_agents_directory_is_never_written_through(conn, made, fak
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize("planted", ["_agent/mcp_config.json", ".agents/rules/r.md",
+                                     ".agents/skills/s/SKILL.md", ".agent/plugins/p"])
+def test_a_file_found_at_an_agy_root_before_a_turn_pauses_it_named(conn, made, fake_agy,
+                                                                    planted):
+    """Put there between turns (by anything): the host removes nothing silently, runs no
+    turn, and names the path (B2, D81)"""
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, row, 1)
+    (made.path / planted).parent.mkdir(parents=True, exist_ok=True)
+    (made.path / planted).write_text("x")
+    sessions.resume(conn, row["session_id"], "next")
+    wait_for(lambda: (state(row).get("failure") or {}).get("code") == host.FILES_CHANGED)
+    assert planted in state(row)["failure"]["detail"]
+    assert len(fake_agy.calls()) == 1 and (made.path / planted).exists()
+    assert adapter.limit(conn, "o-1") is not None
+
+
+def test_another_roles_agent_file_in_a_shared_tree_is_expected(conn, made, fake_agy):
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, row, 1)
+    (made.path / ".agents" / "agents" / "cluster-reviewer.md").write_text("x")
+    sessions.resume(conn, row["session_id"], "next")
+    s = idle_after(conn, row, 2)
+    assert s.get("failure") is None
+
+
+def _git(tree: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(tree), *args], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize(("role", "tracked", "change", "paused"), [
+    ("lead", True, "edit", True),       # no editing role
+    ("worker", False, "create", True),  # a new instruction file: untracked
+    ("worker", True, "edit", False),    # a normal edit of a tracked file
+    ("worker", True, "remove", False),
+    ("worker", True, "link", True),     # replaced by a link
+])
+def test_a_rule_file_changed_by_a_turn(conn, made, fake_agy, role, tracked, change, paused):
+    """GEMINI.md / AGENTS.md, which agy loads as rules: a turn's change pauses unless an
+    editing role edits or removes a file git tracks (B2, D81)"""
+    tree = made.path
+    task = "t-0000000b"
+    if role == "worker":
+        from cluster import worktrees
+
+        with db.write(conn):
+            conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state,"
+                         " branch, created_at, updated_at) VALUES (?, 'o-1', 'work', 'x', 'x',"
+                         " 'running', ?, 1, 1)", (task, f"work/{CID}/{task}"))
+        tree = worktrees.add_task_worktree(conn, "o-1", task, config=tree.parent / "c.json")
+    name = tree / "GEMINI.md"
+    if tracked:
+        name.write_text("rules\n")
+        _git(tree, "add", "GEMINI.md")
+        _git(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules")
+    row = sessions.spawn(conn, "o-1", role, prompt="go",
+                         **({"task_id": task} if role == "worker" else {}))
+    idle_after(conn, row, 1)
+    shell = {"edit": ["echo more >> GEMINI.md"], "create": ["echo x > GEMINI.md"],
+             "remove": ["rm GEMINI.md"], "link": ["rm GEMINI.md", "ln -s /etc/hosts GEMINI.md"]}
+    fake_agy.queue(shell=shell[change])
+    sessions.resume(conn, row["session_id"], "turn")
+    wait_for(lambda: state(row).get("turns", 0) >= 2 and state(row).get("status") != "busy")
+    wait_for(lambda: state(row).get("status") == "idle" or state(row).get("failure"))
+    failure = state(row).get("failure") or {}
+    assert (failure.get("code") == host.FILES_CHANGED) is paused, failure
+
+
 def _snapshot(target: Path) -> Any:
     """The copied `.agents` files at a link's target (a host dir's own files change)"""
     if target.is_dir():

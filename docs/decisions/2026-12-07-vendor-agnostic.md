@@ -862,3 +862,34 @@ package or target named as a plain argument stay only where the shell line is fu
 and the word is an argument of a known non-exec subcommand (`npm install @openai/codex-sdk`,
 `pip install claude-sdk`, `make codex`). Turned down: further exemptions in the scan (each one
 reviewed so far was a bypass).
+
+**D81. agy's four customization roots and its rule files are watched around every turn**
+(PR #54, B1/B2). agy loads `hooks.json`, `mcp_config.json`, `rules/`, `skills/`, `plugins/`
+and `agents/` from `.agents/`, `.agent/`, `_agents/` and `_agent/` (real agy 1.5.26 ran a hook
+from each for one call). (a) The guard's `vendor_config` covers all four (any case, through
+links, every tool, every vendor). (b) The host lists the four roots by descriptors (no link
+followed) before and after every turn: anything but the files it writes, the directories
+leading to them and the other roles' agent files of a shared tree is `vendor_files_changed`
+(the pause); before a turn nothing is removed, the path is named. (c) `GEMINI.md` and
+`AGENTS.md`, which agy loads as rules from every directory between the turn's cwd and the
+tree's root, are hashed at the turn's start and compared at its end. A change pauses, except a
+change or removal of a regular file git tracks by a role that edits (worker, integrator): that
+is an ordinary working-tree edit, reviewed with the rest of the diff. Turned down: forbidding
+any change (a repository may keep its own AGENTS.md current) and trusting tracked files for
+every role (a lead or reviewer edits nothing). Residual in docs/vendors.md section 4.
+
+**D82. The agy hook wrapper forwards one decision object only, run by `/bin/sh` by name**
+(PR #54, B3; refines D78). agy fails open on any hook output that is not a decision. The
+wrapper prints the hook's stdout only when the hook exited 0 and printed, on one line,
+`{"decision":"allow"}` or `{"decision":"deny","reason":"..."}` (the forms `reply_json`
+writes), else its own deny. The command is `/bin/sh -c '<script>'` with no single quote in the
+script, so a user's fish or nu reads it as one word (an install path holding a single quote
+is the exception). POSIX sh only: no jq, no python.
+
+**D83. Process start times come from /proc on Linux** (PR #54, CI). procps derives `ps -o
+lstart` from the clock minus the uptime on each call, so one process's start moved by a
+second between two calls: a recorded turn tree never matched a fresh look and a stop killed
+nothing. On Linux the host takes `/proc/stat`'s fixed `btime` plus the process's start ticks,
+in lstart's form; macOS keeps `ps`. Also: on Linux `/tmp` is a write area that covered a
+cluster home made under it; a temporary root of the write area never covers the cluster home
+or `<cluster home>.hosts` now (only a write-area place inside them counts there).
