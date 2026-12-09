@@ -1825,3 +1825,7 @@ def check_command(command: str, ctx: Context, bash: bool = True) -> Decision:
 #: A bundle's own PreToolUse step, run before the guard: returns the (possibly rewritten)
 #: tool input, or a Refusal. The guard always checks what the last step returned.
 PreStep = Callable[[str, dict[str, Any]], "dict[str, Any] | Refusal"]
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

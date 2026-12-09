@@ -31,3 +31,7 @@ def resolve_cluster_bin(given: str | None = None, *, argv0: str | None = None,
     raise VerbError("cluster_bin_missing",
                     detail="no executable `cluster` at an absolute path"
                     + (f" (tried {', '.join(tried)})" if tried else ""))
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

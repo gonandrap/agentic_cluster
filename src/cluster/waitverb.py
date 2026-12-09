@@ -370,3 +370,7 @@ def wait(session_id: str, timeout: float | None = None, *, poll: float = POLL_S,
             pass
         if conn is not None:
             conn.close()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

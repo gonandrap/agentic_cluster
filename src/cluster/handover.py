@@ -211,3 +211,7 @@ def transfer(conn: sqlite3.Connection, order_id: str, old_lead: str, new_lead: s
         questions.deliver_answer(conn, qid, now, via="handover")
     return {"questions": moved, "asked": asked, "parents": parents, "messages": mail,
             "answers": answered}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

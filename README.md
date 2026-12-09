@@ -109,17 +109,25 @@ cluster doctor                             # `process ... STALE`: a process stil
 ```
 
 `cluster upgrade` does the hand procedure, run from a shell (never from a session): it records
-`cluster doctor` and every order's state; builds the commit first, with everything running
-(`uv tool install` into `$CLUSTER_HOME/upgrade-stage`, so the download and the build are in uv's
-cache); records the sessions working at that moment (`working_at_stop`); stops `cluster-client`
-then `cluster-supervisor` by SIGTERM to each main process (`systemctl --user kill
---kill-whom=main`, systemd 252 or later) and waits for each to exit; runs `uv tool install
---force git+<repo>@<commit>` (the repository the installed copy came from, or `--repo`) with
-`$CLUSTER_HOME/upgrade.swap` present, which session hooks wait out (at most 15 s); checks `cluster doctor` reports that commit; starts
-the supervisor then the client loop, restarts `cluster-ui` when it runs as a unit; then checks
-the supervisor ticked, the units are active, doctor's schema and indexes, no service on the old
-commit, and that no order became `failed`, paused or held. A failure from the install on
-reinstalls the previous commit and starts the units again; the report says both. Before the
+`cluster doctor` and every order's state; refuses (`sessions_in_unit`, also in `--dry-run`)
+when a `claude` process, the Claude Code daemon or a session, runs inside a unit it would
+stop, since the stop would kill it (`--allow-kill-sessions` stops anyway; `cluster doctor`
+lists them too); builds the commit first, with everything running, into a uv tool directory of
+its own (`$CLUSTER_HOME/versions/<commit>`; a short `--to` becomes the full commit there);
+refuses a commit that raises the store's schema version unless `--wait-quiet` or
+`--allow-schema-change`; records the sessions working at that moment (`working_at_stop`);
+stops `cluster-client` then `cluster-supervisor` by SIGTERM to each main process (`systemctl
+--user kill --kill-whom=main`, systemd 252 or later) and waits for each to exit; makes the new
+build live by pointing `~/.local/bin/cluster` (the symlink uv made) at it with one rename, so
+a hook or verb starting then runs the old tree or the new one, each whole (when `cluster` is
+not a symlink: `uv tool install --force git+<repo>@<commit>` in place, with
+`$CLUSTER_HOME/upgrade.swap` present, which session hooks wait out, at most 15 s); checks
+`cluster doctor` reports that commit; starts the supervisor then the client loop, restarts
+`cluster-ui` when it runs as a unit; then checks the supervisor ticked, the units are active,
+doctor's schema and indexes, no service on the old commit, and that no order became `failed`,
+paused or held, and removes every staged version but the live one and the previous one. A
+failure from the switch on goes back to the previous commit (one rename back to the previous
+tree: no network) and starts the units again; the report says both. Before the
 new code starts, a copy of the store is written with SQLite's backup API
 (`$CLUSTER_HOME/store-before-upgrade-<from>.db`, `backup` in the report). When the new code moved
 the store to a newer schema (it migrates on its first open) and the verify then fails, the
@@ -127,7 +135,10 @@ rollback is refused, as the previous commit would refuse that store (`schema_too
 code stays installed and running, the report prints `ROLLBACK REFUSED` with the commands that go
 back by hand (stop the units, restore the copy, reinstall, start), and nothing is restored
 automatically, because what the new supervisor did meanwhile is not in the copy.
-The report gives the supervisor's downtime (`outage_s`, `supervisor down: N s`): stop, swap and start.
+The report gives the outage (`outage_s`, `outage: N s`): from the first unit's SIGTERM to the
+supervisor's first tick on the new code. A session hook allows a tool call only on an explicit
+allow: a hook that ends without deciding (a module cut short, a crash, a missing binary) refuses
+it, with a message to retry.
 
 It does not wait for a quiet moment: sessions are processes of the Claude Code daemon, not of the
 units, and work on through the outage (what each moment does to a session: docs/design.md 3.2

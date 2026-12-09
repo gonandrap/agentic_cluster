@@ -1,4 +1,5 @@
-"""`cluster upgrade [--to <sha|branch>] [--wait-quiet MIN] [--dry-run] [--json]`
+"""`cluster upgrade [--to <sha|branch>] [--wait-quiet MIN] [--allow-kill-sessions]
+[--allow-schema-change] [--dry-run] [--json]`
 
 Installs another commit of the cluster over a running one, the hand procedure of the README
 made one verb. Run it from a shell (never from a session: it stops the supervisor). One at a
@@ -15,10 +16,14 @@ through the outage (design 3.2 "Upgrading while sessions work"). Steps:
    would be nothing to roll back to. When that commit is installed already, the services
    whose process doctor reports on an older commit are restarted (steps 4, 6, 7 without
    the stage and the install); none: nothing to do.
-3. Stage: `uv tool install --force git+<repo>@<commit>` into a throwaway tool directory
-   (`$CLUSTER_HOME/upgrade-stage`), with everything still running. The download and the
-   build land in uv's cache, so the install of step 5 is a copy from it (about a second) and
-   the outage is stop, swap and start only. A failed stage stops nothing.
+   A `claude` process (the Claude Code daemon, a session) inside a unit about to stop
+   (`units.claude_in_units`: its `/proc/<pid>/cgroup`) refuses the upgrade
+   (`sessions_in_unit`, each named), `--dry-run` included, unless `--allow-kill-sessions`.
+3. Stage: `uv tool install --force git+<repo>@<commit>` into a tool directory of its own,
+   `$CLUSTER_HOME/versions/<commit>`, with everything still running; a short commit is
+   resolved to the full one its `direct_url.json` records. A failed stage stops nothing.
+   A commit whose schema version (asked of the staged interpreter) is above the store's is
+   refused (`schema`) unless `--wait-quiet` or `--allow-schema-change`.
    Only with `--wait-quiet MIN`: wait at most that long for no session `spawning` or
    `working` (a lead inside a fresh `cluster wait` excepted), and after the stop re-check
    (busy again: start both again and keep waiting). Without it there is no wait.
@@ -32,18 +37,24 @@ through the outage (design 3.2 "Upgrading while sessions work"). Steps:
    owns that unit**: every way out of it (done, failed, interrupted) waits for the unit's
    exit and starts it again; one it cannot start is named in `down` with the exact command,
    and the verb fails.
-5. With `$CLUSTER_HOME/upgrade.swap` present (each session hook waits, bounded, while it is:
-   `harness.swap_wait`), `uv tool install --force git+<repo>@<commit>`; then `cluster doctor
-   --json` must report that commit.
+5. Make the staged build live: when `cluster_bin` is a symlink (as `uv tool install` makes
+   it), point it at the staged entry point with one rename (`point`): a process starting
+   `cluster` runs the old tree or the new one, each complete. Otherwise, with
+   `$CLUSTER_HOME/upgrade.swap` present (each session hook waits, bounded, while it is:
+   `harness.swap_wait`), `uv tool install --force git+<repo>@<full commit>` in place (not
+   atomic; noted). Then `cluster doctor --json` must report that commit.
 6. Start the supervisor, then the client loop; restart `cluster-ui` when it ran as a unit.
-   `outage_s`: seconds from the supervisor's SIGTERM to its start.
+   `outage_s`: seconds from the first unit's SIGTERM to the supervisor's first verified tick
+   (`outage`: each unit's SIGTERM to its start).
 7. Verify: doctor's schema and indexes as this code expects them, the supervisor ticked after
    its start (within `SETTLE_S`), the started units active, none of the processes this
    upgrade started (each unit's `MainPID`) on an old commit (any other process doctor flags,
    such as a `cluster ui` run by hand, is reported, never a failure), and no order newly
    `failed`, paused or held (other state changes, such as a merge landing, are reported).
+   Verified: every staged version but the live one and the previous one is removed.
 8. On a failure from step 5 on, or an install interrupted or unverified: stop what this
-   upgrade started, reinstall the previous commit, check it, start the units. A rollback
+   upgrade started, go back to the previous commit (one rename back to the previous tree
+   after a switch: no network; else a reinstall), check it, start the units. A rollback
    install that fails leaves the units stopped (never started on a broken install) and says
    so with the commands to run.
 
@@ -97,8 +108,11 @@ from .waitverb import STALE_WAIT_S
 
 #: `--wait-quiet` with no minutes given is not a thing: without the flag there is no wait
 DEFAULT_WAIT_QUIET_MIN: float | None = None
-#: The throwaway uv tool directory the new commit is built into before anything stops
-STAGE_NAME = "upgrade-stage"
+#: `$CLUSTER_HOME/versions/<commit>`: each commit is built into a uv tool directory of its
+#: own before anything stops; the live one and the one before it are kept
+VERSIONS_NAME = "versions"
+#: The package's name as a uv tool (its directory under a tool directory)
+TOOL_NAME = "agentic-cluster"
 #: Seconds between two quiet checks, and two looks at a unit while it stops
 POLL_S = 15.0
 UNIT_POLL_S = 1.0
@@ -117,6 +131,7 @@ LOCK_NAME = "upgrade.lock"
 SWAP_NAME = harness.SWAP_MARKER
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _RUNNING = ("active", "activating", "deactivating", "reloading")
 _KIND_UNIT = {"supervisor": "supervisor_unit", "client": "client_unit", "ui": "ui_unit"}
 
@@ -165,6 +180,10 @@ class Options:
     poll_s: float = POLL_S
     stop_timeout_s: float = STOP_TIMEOUT_S
     settle_s: float = SETTLE_S
+    #: Stop the units even with `claude` processes inside them (they die with the stop)
+    allow_kill_sessions: bool = False
+    #: Install a commit that raises the store's schema version without `--wait-quiet`
+    allow_schema_change: bool = False
 
 
 class Failed(Exception):
@@ -330,6 +349,14 @@ class Upgrade:
     #: The store's schema version before the new code started, and the copy made then
     schema_before: int | None = None
     backup: Path | None = None
+    #: The first unit's SIGTERM; the upgrade's outage ends at the verified supervisor tick
+    first_down: float | None = None
+    outage_s: float | None = None
+    #: The staged build (`$CLUSTER_HOME/versions/<commit>`) and its entry point
+    staged_dir: Path | None = None
+    staged_entry: Path | None = None
+    #: What `cluster_bin` (a symlink) pointed at before the flip: the rollback is one rename
+    flipped_from: str | None = None
 
     def step(self, name: str, **fields: Any) -> None:
         self.steps.append({"step": name, **fields})
@@ -397,6 +424,8 @@ class Upgrade:
         if unit not in self.owed:
             self.owed.append(unit)  # before the signal: it cannot be taken back
         self.down_since.setdefault(unit, self.runner.now())
+        if self.first_down is None:
+            self.first_down = self.down_since[unit]
         code, _, err = self.call(["systemctl", "--user", "kill", "--kill-whom=main",
                                   "--signal=SIGTERM", unit])
         if code != 0 and self.active(unit):
@@ -439,31 +468,114 @@ class Upgrade:
                              "command": f"systemctl --user start {u}"})
         return down
 
-    def stage(self, url: str, sha: str) -> None:
-        """Build the commit into a throwaway uv tool directory while everything runs: the
-        download and the build land in uv's cache, so the install inside the outage is a
-        copy. Raises `Failed("stage")`, with nothing stopped yet"""
+    def stage(self, url: str, sha: str) -> str:
+        """Build the commit into `$CLUSTER_HOME/versions/<sha>` (a uv tool directory of its
+        own, kept) while everything runs; the full commit it built (a short `--to` resolved
+        before anything stops, so nothing fetches in the outage). Raises `Failed("stage")`,
+        with nothing stopped yet"""
         spec = f"git+{url}@{sha}"
-        where = self.root / STAGE_NAME
+        where = self.root / VERSIONS_NAME / sha
+        live = _link_target(self.cluster_bin)
+        if live is not None and Path(live).is_relative_to(where):
+            raise Failed("stage", f"{where} is the live install")
         shutil.rmtree(where, ignore_errors=True)
+        where.parent.mkdir(parents=True, exist_ok=True)
         t0 = self.runner.now()
-        try:
-            code, _, err = self.call(
-                ["env", f"UV_TOOL_DIR={where / 'tools'}", f"UV_TOOL_BIN_DIR={where / 'bin'}",
-                 "uv", "tool", "install", "--force", spec], timeout=INSTALL_TIMEOUT_S)
-        finally:
-            shutil.rmtree(where, ignore_errors=True)
+        code, _, err = self.call(
+            ["env", f"UV_TOOL_DIR={where / 'tools'}", f"UV_TOOL_BIN_DIR={where / 'bin'}",
+             "uv", "tool", "install", "--force", spec], timeout=INSTALL_TIMEOUT_S)
         if code != 0:
+            shutil.rmtree(where, ignore_errors=True)
             raise Failed("stage", f"uv tool install (staged) exited {code}:"
                          f" {err.strip()[-300:]}")
-        self.step("staged", spec=spec, seconds=round(self.runner.now() - t0, 3))
+        full = staged_commit(where / "tools") or (sha if _FULL_SHA.match(sha) else None)
+        if full is None or not full.startswith(sha):
+            raise Failed("stage", f"the staged build records commit {full or 'none'}, not"
+                         f" {sha}")
+        self.staged_dir = where
+        entry = where / "tools" / TOOL_NAME / "bin" / "cluster"
+        self.staged_entry = entry if entry.is_file() else None
+        self.step("staged", spec=spec, commit=full, seconds=round(self.runner.now() - t0, 3))
+        return full
+
+    def target_schema(self) -> int | None:
+        """The store schema version the staged commit runs (its own interpreter); None when
+        there is no staged interpreter to ask"""
+        if self.staged_dir is None:
+            return None
+        py = self.staged_dir / "tools" / TOOL_NAME / "bin" / "python"
+        code, out, err = self.call([str(py), "-I", "-c", "from cluster import schema;"
+                                    " print(schema.SCHEMA_VERSION)"])
+        try:
+            return int(out.strip().splitlines()[-1]) if code == 0 else None
+        except (ValueError, IndexError):
+            return None
+
+    def check_schema(self) -> None:
+        """Refuse, before anything stops, a commit that raises the store's schema version,
+        unless `--wait-quiet` or `--allow-schema-change`: the first `cluster` process on the
+        new code migrates the store, a hook of a session that works through the outage among
+        them, after which every process still on the old code refuses the store
+        (`schema_too_new`) and the previous commit can no longer be rolled back to"""
+        now_v, to_v = store_version(self.root), self.target_schema()
+        if now_v is None or to_v is None or to_v <= now_v:
+            return
+        self.step("schema_change", store=now_v, target=to_v)
+        if self.opts.wait_quiet_min is None and not self.opts.allow_schema_change:
+            raise Failed("schema", f"the target commit raises the store schema from {now_v} to"
+                         f" {to_v}: hooks of sessions working through the outage would migrate"
+                         " it, and a failed upgrade could not roll back. Run it with"
+                         " --wait-quiet MINUTES (no session acting) or --allow-schema-change")
+
+    def check_cgroups(self, names: Sequence[str]) -> list[dict[str, Any]]:
+        """The `claude` processes inside a unit about to stop: refused unless
+        `--allow-kill-sessions`, before anything stops (and in `--dry-run`)"""
+        found = units.claude_in_units(tuple(names))
+        if found and not self.opts.allow_kill_sessions:
+            raise Failed("sessions_in_unit", "; ".join(units.describe_in_unit(p) for p in found)
+                         + ". Let their sessions finish and end that process (the next"
+                         " `claude --bg` starts the daemon in a scope of its own), or pass"
+                         " --allow-kill-sessions to stop the units anyway")
+        if found:
+            self.notes.append("--allow-kill-sessions: stopping the units kills "
+                              + ", ".join(f"claude {p['role']} pid {p['pid']}" for p in found))
+        return found
+
+    def flip(self, target: str) -> None:
+        """Point `cluster_bin` (a symlink) at `target` with one rename: a process starting
+        `cluster` runs the old tree or the new one, each complete"""
+        point(self.cluster_bin, target)
+        self.step("switched", to=target)
+
+    def cleanup(self) -> None:
+        """Remove every staged version but the live one and the one before it"""
+        keep = [Path(t) for t in (_link_target(self.cluster_bin), self.flipped_from) if t]
+        removed = []
+        for d in sorted((self.root / VERSIONS_NAME).glob("*")):
+            if not any(k.is_relative_to(d) for k in keep):
+                shutil.rmtree(d, ignore_errors=True)
+                removed.append(d.name)
+        if removed:
+            self.step("cleaned", versions=removed)
 
     def install_commit(self, url: str, sha: str) -> None:
-        """`uv tool install --force` over the live tool directory, which it empties and
-        refills in place (measured with uv 0.11: the entry point is gone for about half a
-        second and comes back before every module has), with the swap marker present"""
+        """The staged build made live: `cluster_bin` flipped to its entry point (one rename,
+        atomic) when it is a symlink; otherwise `uv tool install --force` over the live tool
+        directory, which it empties and refills in place (measured with uv 0.11: the entry
+        point is gone for about half a second and comes back before every module has), with
+        the swap marker present"""
         spec = f"git+{url}@{sha}"
         self.install = "in_flight"
+        live = _link_target(self.cluster_bin)
+        if live is not None and self.staged_entry is not None:
+            self.flipped_from = live
+            self.flip(str(self.staged_entry))
+            self.install = "done"
+            self.step("installed", spec=spec, atomic=True)
+            return
+        self.notes.append(f"{self.cluster_bin} is not a symlink to a staged build: the install"
+                          " replaced the package in place (not atomic; the hooks wait on"
+                          " the swap marker and fail closed meanwhile)")
         with swap_marker(self.root):
             code, _, err = self.call(["uv", "tool", "install", "--force", spec],
                                      timeout=INSTALL_TIMEOUT_S)
@@ -538,16 +650,22 @@ class Upgrade:
         if not was[sup]:
             self.notes.append(f"{sup} is not active: not stopped or started")
         self.starting = list(reversed(stopping))
+        report["claude_in_units"] = self.check_cgroups(
+            [*stopping, *([ui] if self.restart_ui else [])])
         if self.opts.dry_run:
             # information only: the upgrade does not wait for them (`--wait-quiet` does)
             report["busy"] = busy_sessions(self.root, self.runner.now())
             plan = []
+            where = self.root / VERSIONS_NAME / sha
             if not restart_only:
-                plan.append(f"UV_TOOL_DIR={self.root / STAGE_NAME}/tools uv tool install"
-                            f" --force git+{url}@{sha}  (staged, nothing stopped yet)")
+                plan.append(f"UV_TOOL_DIR={where}/tools uv tool install --force"
+                            f" git+{url}@{sha}  (staged, nothing stopped yet)")
             plan += [f"systemctl --user kill --kill-whom=main --signal=SIGTERM {u}"
                      for u in stopping]
-            if not restart_only:
+            if not restart_only and _link_target(self.cluster_bin) is not None:
+                plan.append(f"ln -sfn {where}/tools/{TOOL_NAME}/bin/cluster {self.cluster_bin}"
+                            "  (one rename)")
+            elif not restart_only:
                 plan.append(f"uv tool install --force git+{url}@{sha}")
             plan += [f"systemctl --user start {u}" for u in self.starting]
             if self.restart_ui:
@@ -576,7 +694,10 @@ class Upgrade:
                 self._recover(report, url, rollback=self.install in ("in_flight", "done"))
                 return report
             finally:
-                report["outage_s"] = self.outage.get(sup)
+                # from the first unit's SIGTERM to the supervisor's first tick on the new code;
+                # unverified: to the supervisor's start
+                report["outage_s"] = (self.outage_s if self.outage_s is not None
+                                      else self.outage.get(sup))
                 report["outage"] = dict(self.outage)
         changed, _ = compare(orders, after)
         report["after"] = {"orders": after, "changed": changed}
@@ -589,7 +710,9 @@ class Upgrade:
         """From the stage to the verified start; raises on any failure (the caller recovers:
         a failed stage has stopped nothing)"""
         if not restart_only:
-            self.stage(url, sha)
+            sha = self.stage(url, sha)
+            report["to"] = sha
+            self.check_schema()
         quiet = self.opts.wait_quiet_min
         deadline = self.runner.now() + (quiet or 0.0) * 60.0
         while True:
@@ -674,7 +797,11 @@ class Upgrade:
             raise Failed("verify", "orders newly failed or paused since the upgrade began: "
                          + ", ".join(f"{w['order_id']} ({w['after']['state']},"
                                      f" {w['after']['paused']})" for w in worse))
-        self.step("verified", supervisor_tick=(found.get("supervisor") or {}).get("last_tick"))
+        if tick is not None and self.first_down is not None:
+            self.outage_s = round(float(tick) - self.first_down, 3)
+        self.step("verified", supervisor_tick=tick)
+        if self.flipped_from is not None or self.staged_dir is not None:
+            self.cleanup()
         return after
 
     def _refuse_rollback(self, report: dict[str, Any], url: str, was: int, now: int) -> None:
@@ -721,7 +848,13 @@ class Upgrade:
                                 self.notes.append(f"rollback: {exc.detail}")
                     if self.commit is None:
                         raise Failed("rollback", "no previous commit recorded")
-                    self.install_commit(url, self.commit)
+                    if self.flipped_from is not None:
+                        try:  # one rename back: no network, nothing to build
+                            self.flip(self.flipped_from)
+                        except OSError as exc:
+                            raise Failed("install", f"switching back: {exc}") from exc
+                    else:
+                        self.install_commit(url, self.commit)
                     self.check_commit(self.commit)
                 except Failed as exc:
                     out = {"ok": False, "to": self.commit,
@@ -735,9 +868,10 @@ class Upgrade:
                 report["rollback"] = out
             if broken:
                 spec = f"git+{url}@{self.commit}"
+                again = (f"ln -sfn {self.flipped_from} {self.cluster_bin}"
+                         if self.flipped_from is not None else f"uv tool install --force {spec}")
                 down = [{"unit": u, "why": "no working install: not started on it",
-                         "command": f"uv tool install --force {spec} && systemctl --user"
-                                    f" start {u}"}
+                         "command": f"{again} && systemctl --user start {u}"}
                         for u in self.starting if u in self.owed]
             else:
                 down = self.bring_back()
@@ -764,6 +898,43 @@ def swap_marker(root: Path) -> Iterator[Path]:
         yield path
     finally:
         path.unlink(missing_ok=True)
+
+
+def _link_target(path: str) -> str | None:
+    """Where the symlink `path` points, made absolute; None when it is not a symlink"""
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return None
+    return os.path.normpath(os.path.join(os.path.dirname(path), target))
+
+
+def point(link: str, target: str) -> None:
+    """Make `link` a symlink to `target` with one `rename(2)`: there is no moment without it"""
+    tmp = f"{link}.upgrade-{os.getpid()}"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.symlink(target, tmp)
+    try:
+        os.replace(tmp, link)
+    except OSError:
+        os.unlink(tmp)
+        raise
+
+
+def staged_commit(tool_dir: Path) -> str | None:
+    """The commit a uv tool directory's build of the package came from (its
+    `direct_url.json`), None when not readable"""
+    for f in tool_dir.glob(f"{TOOL_NAME}/lib/python*/site-packages/*.dist-info/direct_url.json"):
+        try:
+            found = (json.loads(f.read_text()).get("vcs_info") or {}).get("commit_id")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(found, str) and _FULL_SHA.match(found):
+            return found
+    return None
 
 
 @contextmanager
@@ -814,6 +985,10 @@ def parser() -> argparse.ArgumentParser:
                    metavar="MINUTES", help="opt in: first wait at most MINUTES for no session"
                    " acting (default: no wait)")
     p.add_argument("--dry-run", action="store_true", help="read-only: what it would do")
+    p.add_argument("--allow-kill-sessions", action="store_true", help="stop the units even"
+                   " with claude processes (the daemon, sessions) inside them: they die")
+    p.add_argument("--allow-schema-change", action="store_true", help="install a commit that"
+                   " raises the store schema without --wait-quiet")
     p.add_argument("--repo", help="the repository URL (default: where it was installed from)")
     p.add_argument("--json", action="store_true", help="one JSON object on one line")
     return p
@@ -856,8 +1031,10 @@ def render(r: dict[str, Any]) -> str:
               for b in r.get("busy", [])]
     lines += [f"  working at the stop: {b['role']} {b['session_id']} ({b['state']},"
               f" order {b['order_id']})" for b in r.get("working_at_stop", [])]
+    lines += [f"  claude {p['role']} pid {p['pid']} inside {p['unit']}"
+              for p in r.get("claude_in_units") or []]
     if r.get("outage_s") is not None:
-        lines.append(f"  supervisor down: {r['outage_s']:.1f} s")
+        lines.append(f"  outage: {r['outage_s']:.1f} s (first stop to the supervisor's tick)")
     for c in (r.get("after") or {}).get("changed", []):
         lines.append(f"  order {c['order_id']}: {c['before']['state']} ->"
                      f" {c['after']['state']}")
@@ -877,6 +1054,11 @@ def main(verb: str, argv: list[str]) -> int:
         if ns.wait_quiet is not None and ns.wait_quiet < 0:
             raise VerbError("bad_args", detail="--wait-quiet must be 0 or more")
         return upgrade(Options(to=ns.to, wait_quiet_min=ns.wait_quiet, dry_run=ns.dry_run,
-                               repo=ns.repo))
+                               repo=ns.repo, allow_kill_sessions=ns.allow_kill_sessions,
+                               allow_schema_change=ns.allow_schema_change))
 
     return boundary.guarded(body, as_json, render)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

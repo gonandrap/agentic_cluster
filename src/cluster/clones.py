@@ -240,3 +240,7 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
     vendors.of(order).trust(conn, order_id, [clone], trust_store=config, home=home)
     return Clone(order_id, cluster_id, default_branch, clone, branch, head, found,
                  guard.tampered)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

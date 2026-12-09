@@ -26,3 +26,7 @@ VERB_ROLES: dict[str, tuple[str, ...]] = {
 #: role -> the verbs it may call
 ROLE_VERBS: dict[str, frozenset[str]] = {
     role: frozenset(v for v, roles in VERB_ROLES.items() if role in roles) for role in ALL_ROLES}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

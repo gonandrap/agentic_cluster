@@ -825,3 +825,7 @@ def long_waits(conn: sqlite3.Connection, threshold_s: float, *, project: str | N
                     "detail": f"order {o['order_id']} has waited {minutes} min at finishing on "
                               f"{names}: {w['detail']}"})
     return sorted(out, key=lambda x: (x["since"], x["order_id"]))
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

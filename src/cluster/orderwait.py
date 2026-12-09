@@ -218,3 +218,7 @@ def history(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
             out.append({k: p.get(k) for k in ("since", "until", "waited_s", "paused_s",
                                                "edges", "on", "reason")})
     return out
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

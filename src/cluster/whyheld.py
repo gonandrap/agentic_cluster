@@ -193,3 +193,7 @@ def project_held(conn: sqlite3.Connection, project: str,
     config = loop["config"]
     return held_why(held, int(live), int(ready), config["cap"], config["max_ready"], unmet,
                     loop)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

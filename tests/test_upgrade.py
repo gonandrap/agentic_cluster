@@ -61,6 +61,11 @@ class FakeHost:
         #: whether `upgrade.swap` was present during each live install, by commit
         self.marker_seen: dict[str, bool] = {}
         self.home: Path | None = None
+        #: the schema version the staged build's interpreter reports
+        self.target_schema = schema.SCHEMA_VERSION
+        #: a stage writes a uv tool directory on disk (an entry point, `direct_url.json`),
+        #: each entry point a script printing its commit: `cluster_bin` can be flipped to it
+        self.real_stage = False
 
     def sleep(self, seconds: float) -> None:
         self.t += seconds
@@ -121,14 +126,20 @@ class FakeHost:
         if argv[0] == "env":
             assert argv[1].startswith("UV_TOOL_DIR=") and argv[2].startswith("UV_TOOL_BIN_DIR=")
             assert argv[3:7] == ["uv", "tool", "install", "--force"]
-            assert "upgrade-stage" in argv[1]
+            assert "/versions/" in argv[1]
             sha = argv[7].rsplit("@", 1)[1]
             self.t += self.stage_s  # the download and the build
             self.hook(f"stage {sha}")
             if sha in self.fail_stage:
                 return 1, "", "network unreachable"
             self.staged.append(sha)
+            if self.real_stage:
+                fake_tool_dir(Path(argv[1].split("=", 1)[1]), Path(argv[2].split("=", 1)[1]),
+                              FULL.get(sha, sha))
             return 0, "", ""
+        if argv[0].endswith("/bin/python"):
+            assert "/versions/" in argv[0] and "schema.SCHEMA_VERSION" in argv[-1]
+            return 0, f"{self.target_schema}\n", ""
         if argv[0] == "uv":
             assert argv[:4] == ["uv", "tool", "install", "--force"]
             spec = argv[4]
@@ -174,6 +185,26 @@ class FakeHost:
 
     def all_up(self) -> bool:
         return self.up(SUP) and self.up(CLI)
+
+
+#: short commit -> the full one a stage records (`direct_url.json`)
+FULL = {NEW[:9]: NEW}
+
+
+def fake_tool_dir(tools: Path, bin_dir: Path, commit: str) -> None:
+    """What `uv tool install` writes: the package's env with its entry point and
+    `direct_url.json`, and the entry point's symlink in the bin directory"""
+    env = tools / upgrade.TOOL_NAME
+    info = env / "lib" / "python3.12" / "site-packages" / "agentic_cluster-0.1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "direct_url.json").write_text(json.dumps(
+        {"url": URL, "vcs_info": {"vcs": "git", "commit_id": commit}}))
+    entry = env / "bin" / "cluster"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(f"#!/bin/sh\necho {commit}\n")
+    entry.chmod(0o755)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "cluster").symlink_to(entry)
 
 
 def once(fn: Callable[[], None]) -> Callable[[], None]:
@@ -243,7 +274,7 @@ def test_upgrade_stops_client_then_supervisor_installs_and_starts_them_back(stor
     assert r["backup"] == str(cluster_home / f"store-before-upgrade-{OLD[:12]}.db")
     assert host.staged == [NEW] and host.marker_seen == {NEW: True}
     assert not (cluster_home / "upgrade.swap").exists()
-    assert not (cluster_home / "upgrade-stage").exists()
+    assert list((cluster_home / "versions").iterdir()) == []
     assert r["working_at_stop"] == [] and r["outage_s"] is not None
 
 
@@ -264,7 +295,7 @@ def test_dry_run_changes_nothing_and_lists_the_commands(store, cluster_home):
     host = FakeHost()
     r = run(host, cluster_home, dry_run=True)
     assert r["ok"] and r["dry_run"] and host.side_effects() == []
-    assert r["plan"][0].startswith(f"UV_TOOL_DIR={cluster_home}/upgrade-stage/tools uv")
+    assert r["plan"][0].startswith(f"UV_TOOL_DIR={cluster_home}/versions/{NEW}/tools uv")
     assert r["plan"][1:] == [
         f"systemctl --user kill --kill-whom=main --signal=SIGTERM {CLI}",
         f"systemctl --user kill --kill-whom=main --signal=SIGTERM {SUP}",

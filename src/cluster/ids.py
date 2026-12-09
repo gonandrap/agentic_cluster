@@ -56,3 +56,7 @@ def new_task_id(cluster_id: str, default_branch: str = DEFAULT_BRANCH, draw: Dra
     """A task id whose branch `work/<cluster_id>/<id>` does not contain the default branch name"""
     return _redraw("task", lambda tid: task_branch(cluster_id, tid),
                    f"work/{cluster_id}/t-", default_branch, draw, taken)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

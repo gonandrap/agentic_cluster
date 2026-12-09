@@ -302,3 +302,7 @@ def move_pr(conn: sqlite3.Connection, order_id: str, number: int, frm: str, to: 
     events.append_for_order(conn, "pr_state", order_id, ts=ts, task_id=row["task_id"],
                             pr=number, **{"from": frm, "to": to})
     return row
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

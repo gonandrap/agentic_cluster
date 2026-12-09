@@ -271,3 +271,7 @@ def release(conn: sqlite3.Connection, order_id: str, command_id: str,
 
     return idempotency.run(conn, command_id=command_id, verb="release", mode="S",
                            args={"order_id": order_id}, order_id=order_id, apply=apply, now=ts)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

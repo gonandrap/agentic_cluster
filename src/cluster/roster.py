@@ -140,3 +140,7 @@ def by_short(rows: Sequence[Row], short_id: str) -> Row | None:
 def by_name(rows: Sequence[Row], name: str) -> list[Row]:
     """Every row with this name: more than one is a duplicate (a forked copy)"""
     return [r for r in rows if r.name == name]
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

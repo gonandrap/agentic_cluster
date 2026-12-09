@@ -731,3 +731,7 @@ def deliver(state: StateFile, call: Call, qid: str, clock: Callable[[], float],
 
 def state_dir(base: Path) -> Path:
     return base / "client"
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

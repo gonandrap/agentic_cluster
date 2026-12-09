@@ -277,3 +277,7 @@ def _note_lead(verb: str, ns: argparse.Namespace) -> None:
         leadcost.note(verb, [order], getattr(ns, "project", None))
     except Exception:  # noqa: BLE001, S110 - a sighting never fails a verb
         pass
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

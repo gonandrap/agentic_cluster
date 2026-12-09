@@ -832,3 +832,7 @@ def delivered(conn: sqlite3.Connection, task_id: str, session_id: str | None, pr
                             task_id=task_id, session_id=rec.get("session_id"),
                             by_session_id=session_id, reopens=rec.get("n"),
                             from_pr=rec.get("from_pr"), pr=pr)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

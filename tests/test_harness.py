@@ -342,8 +342,8 @@ def test_compose_invariants(role):
         c = ctx(role)
         command = (f"cluster hook --home {CLUSTER_HOME} --session {c.session_id} --role {role}"
                    f" --branch {c.branch} --user-home {c.home} --config-dir {c.home}/.claude")
-        if event == "PreToolUse":  # fails closed when the binary cannot run
-            command += harness.FAIL_CLOSED
+        if event == "PreToolUse":  # allows on ALLOW_EXIT only, fails closed otherwise
+            command = harness.fail_closed(command)
         command = harness.swap_wait(CLUSTER_HOME) + command  # waits out an upgrade's swap
         assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
@@ -465,7 +465,9 @@ def _hook_logger(tmp_path: Path) -> tuple[str, Path]:
         f"with open({str(log)!r}, 'a') as f:\n"
         "    f.write(json.dumps({'argv': sys.argv[1:], 'event': event['hook_event_name'],\n"
         "        'tool': event.get('tool_name'), 'session': os.environ.get('CLUSTER_SESSION'),\n"
-        "        'role': os.environ.get('CLUSTER_ROLE')}) + '\\n')\n")
+        "        'role': os.environ.get('CLUSTER_ROLE')}) + '\\n')\n"
+        "a = sys.argv\n"
+        "sys.exit(int(a[a.index('--allow-exit') + 1]) if '--allow-exit' in a else 0)\n")
     script.chmod(0o755)
     return str(script), log
 
@@ -634,7 +636,8 @@ def _run_hook(entries: dict, event: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.mark.parametrize(("body", "want_exit", "want_out"), [
-    ("cat >/dev/null; echo '{\"ok\":1}'; exit 0", 0, '{"ok":1}'),   # allow, stdout kept
+    ("cat >/dev/null; echo '{\"ok\":1}'; exit 42", 0, '{"ok":1}'),  # allow, stdout kept
+    ("cat >/dev/null; echo '{\"ok\":1}'; exit 0", 2, '{"ok":1}'),   # no decision: refused
     ("cat >/dev/null; echo refused >&2; exit 2", 2, ""),            # its own refusal
     ("cat >/dev/null; exit 1", 2, ""),                               # a crash fails closed
 ])
@@ -649,7 +652,7 @@ def test_the_pretooluse_command_fails_closed_when_the_binary_is_gone(tmp_path):
     """Removed mid-life (a reinstall, a venv rebuild): the shell's 127, which Claude Code
     would treat as a non-blocking error, becomes 2; not executable (126) too. PostToolUse
     and Stop keep failing open"""
-    exe = _hook_script(tmp_path / "cluster", "cat >/dev/null; exit 0")
+    exe = _hook_script(tmp_path / "cluster", "cat >/dev/null; exit 42")
     entries = harness.hook_entries(exe, "/ch", "s-1")
     assert _run_hook(entries, "PreToolUse").returncode == 0
     os.chmod(exe, 0o644)
@@ -657,6 +660,6 @@ def test_the_pretooluse_command_fails_closed_when_the_binary_is_gone(tmp_path):
     assert p.returncode == 2 and "exit 126" in p.stderr
     os.unlink(exe)
     p = _run_hook(entries, "PreToolUse")
-    assert p.returncode == 2 and "could not run (exit 127)" in p.stderr
+    assert p.returncode == 2 and "could not run or decide (exit 127)" in p.stderr
     assert _run_hook(entries, "PostToolUse").returncode == 127
     assert _run_hook(entries, "Stop").returncode == 127

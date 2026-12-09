@@ -59,3 +59,7 @@ def run(*args: str, cwd: Path | str | None = None, check: bool = True,
 
 def out(*args: str, cwd: Path | str | None = None, config: Sequence[str] = ()) -> str:
     return run(*args, cwd=cwd, config=config).stdout.strip()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

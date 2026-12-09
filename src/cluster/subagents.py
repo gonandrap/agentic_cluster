@@ -580,3 +580,7 @@ def _needs(state: dict[str, Any], row: sqlite3.Row) -> bool:
     if not isinstance(entry, dict):
         return True
     return bool(entry.get("pending")) or entry.get("mark") != mark(row)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

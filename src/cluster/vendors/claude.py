@@ -122,3 +122,7 @@ class Claude(Vendor):
 
 
 VENDOR = Claude()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

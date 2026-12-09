@@ -434,3 +434,7 @@ def inbox_verb(verb: str, argv: list[str]) -> int:
             return handler(verb, argv)
     print("cluster inbox: not implemented for the client (build step 13)", file=sys.stderr)
     return 1
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

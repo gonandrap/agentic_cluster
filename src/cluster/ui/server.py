@@ -231,6 +231,10 @@ def serve_in_thread(server: ThreadingHTTPServer) -> threading.Thread:
     t.start()
     return t
 
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
+
 
 if __name__ == "__main__":
     sys.exit(main("ui", sys.argv[1:]))

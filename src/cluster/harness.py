@@ -693,18 +693,26 @@ def swap_wait(cluster_home: str) -> str:
             f' 2>/dev/null)" ] && [ "$_w" -lt {steps} ]; do sleep 0.25; _w=$((_w+1)); done; ')
 
 
-#: What the PreToolUse command appends: the hook's own 0 (allow) and 2 (refuse) pass through
-#: with its stdout untouched; any other exit, 126/127 above all (the `cluster` binary removed
-#: or not executable mid-life, which Claude Code would treat as a non-blocking error and run
-#: the tool unguarded), becomes 2 with one line on stderr. PostToolUse/Stop stay fail-open
-FAIL_CLOSED = ('; c=$?; [ "$c" -eq 0 ] || [ "$c" -eq 2 ] || { echo "cluster hook could not'
-               ' run (exit $c): tool call refused; retry it in a few seconds (a cluster'
-               ' upgrade may be replacing the hook)" >&2; exit 2; }; exit "$c"')
+#: The exit code a PreToolUse `cluster hook --allow-exit ALLOW_EXIT` gives for an allow, and
+#: only for an explicit one (`hook.main`): not 0, which any process that ends without deciding
+#: also gives (a function cut short returns None, and `sys.exit(None)` is 0)
+ALLOW_EXIT = 42
+
+#: What the PreToolUse command appends: `ALLOW_EXIT` becomes 0 (allow) and 2 stays 2 (refuse),
+#: stdout untouched; any other exit becomes 2 with one line on stderr: 0 (the hook ended
+#: without deciding), 1 (an import failed), 126/127 (the `cluster` binary removed or not
+#: executable mid-life, which Claude Code would treat as a non-blocking error and run the tool
+#: unguarded). PostToolUse/Stop stay fail-open
+FAIL_CLOSED = (f'; c=$?; [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
+               ' echo "cluster hook could not run or decide (exit $c): tool call refused;'
+               ' retry it in a few seconds (a cluster upgrade may be replacing the hook)" >&2;'
+               ' exit 2')
 
 
 def fail_closed(command: str) -> str:
-    """The PreToolUse form of a hook command: fails closed when the command cannot run"""
-    return command + FAIL_CLOSED
+    """The PreToolUse form of a hook command: allows only on `ALLOW_EXIT`, fails closed on
+    anything else"""
+    return f"{command} --allow-exit {ALLOW_EXIT}" + FAIL_CLOSED
 
 
 def _quote(word: str) -> str:
@@ -821,3 +829,7 @@ def harness_verb(_verb: str, argv: list[str]) -> int:
         return {"ok": True, "ref": load(dest).ref, "path": str(dest)}
 
     return boundary.guarded(body, as_json)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

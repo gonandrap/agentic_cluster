@@ -120,3 +120,7 @@ def unpriced(by_model: dict[str, dict[str, Any]] | None, table: Table) -> list[s
 def add(a: float | None, b: float | None) -> float | None:
     """A sum of estimates: null when either is"""
     return None if a is None or b is None else round(a + b, 4)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -2108,3 +2108,7 @@ def _ready_step(ctx: Ctx) -> None:
     ctx.wait(ctx.order_id, f"re-syncing with {ctx.default_branch}")
     ctx.did(f"{ctx.default_branch} moved: re-sync and re-verify"
             + (" (the PR conflicts)" if conflicting else ""))
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

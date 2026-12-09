@@ -175,3 +175,7 @@ def spawn_main_sync(ctx: Ctx, task_id: str) -> str | None:
                                 task_id=task_id, pr=None, cause="main_conflict",
                                 repairer_session_id=sid)
     return sid
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

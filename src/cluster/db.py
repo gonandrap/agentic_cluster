@@ -208,3 +208,7 @@ def require_write(conn: sqlite3.Connection) -> None:
     """State changes and events happen only inside `write`"""
     if id(conn) not in _writing or not conn.in_transaction:
         raise RuntimeError("a state change or event must be written inside db.write()")
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

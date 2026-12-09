@@ -39,3 +39,7 @@ def source_url() -> str | None:
     if not isinstance(url, str) or not url:
         return None
     return url[4:] if url.startswith("git+") else url
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

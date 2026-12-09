@@ -5,6 +5,7 @@ where there was one, then the safe one"""
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -13,9 +14,9 @@ from pathlib import Path
 
 import pytest
 from gitfix import new_cluster
-from test_upgrade import CLI, NEW, OLD, SUP, URL, FakeHost, _busy, run
+from test_upgrade import CLI, NEW, OLD, SUP, URL, FakeHost, _busy, fake_tool_dir, run
 
-from cluster import adapter, harness, roster, sessions, trust, units, upgrade
+from cluster import adapter, doctor, harness, roster, schema, sessions, trust, units, upgrade
 from cluster.cli import main
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "cluster"
@@ -52,7 +53,7 @@ def test_a_working_session_does_not_delay_the_upgrade_and_is_reported(store, clu
     assert len(host.ran("uv")) == 1 and host.t - t0 < 60
     text = upgrade.render(r)
     assert "working at the stop: worker s-w (working, order o-1)" in text
-    assert "supervisor down:" in text
+    assert "outage:" in text
 
 
 def test_wait_quiet_given_still_waits_and_without_it_there_is_none(store, cluster_home):
@@ -98,7 +99,7 @@ def test_a_failed_stage_stops_nothing(store, cluster_home):
     r = run(host, cluster_home)
     assert not r["ok"] and r["failed"]["step"] == "stage" and not r["rolled_back"]
     assert host.side_effects() == [] and host.all_up() and host.commit == OLD
-    assert r["down"] == [] and not (cluster_home / "upgrade-stage").exists()
+    assert r["down"] == [] and not (cluster_home / "versions" / NEW).exists()
 
 
 def test_a_rollback_install_swaps_under_the_marker_too(store, cluster_home):
@@ -159,7 +160,8 @@ def test_a_hook_during_the_swap_waits_for_the_new_package_instead_of_failing(tmp
     exe = tmp_path / "bin" / "cluster"
     exe.parent.mkdir()
     ran = tmp_path / "ran"
-    body = f"cat >/dev/null; echo {event} > {ran}; exit 0"
+    allow = harness.ALLOW_EXIT if event == "PreToolUse" else 0
+    body = f"cat >/dev/null; echo {event} > {ran}; exit {allow}"
     # before: the entry point is missing mid-swap, the hook never runs (a Stop's `idle`
     # record lost, a PreToolUse refused)
     unguarded = harness.hook_entries(str(exe))[event][0]["hooks"][0]["command"]
@@ -181,7 +183,7 @@ def test_a_hook_during_the_swap_waits_for_the_new_package_instead_of_failing(tmp
 def test_the_wait_is_bounded_and_a_stale_marker_is_not_waited_for(tmp_path, monkeypatch):
     home = tmp_path / "ch"
     home.mkdir()
-    exe = _stub(tmp_path / "cluster", "cat >/dev/null; exit 0")
+    exe = _stub(tmp_path / "cluster", f"cat >/dev/null; exit {harness.ALLOW_EXIT}")
     marker = home / harness.SWAP_MARKER
     marker.write_text("1\n")
     old = time.time() - 10 * 60
@@ -326,6 +328,228 @@ def test_a_scope_that_cannot_be_made_runs_the_call_plain_once(fake_claude, tmp_p
     monkeypatch.setattr(units.shutil, "which", lambda n, *a, **k: exe)
     row = sessions.spawn(conn, "o-1", "lead")
     assert row["claude_session_id"] is not None and len(fake_claude.rows()) == 1
+    # loud: before this change the plain call left no trace
+    ev = conn.execute("SELECT payload FROM events WHERE type = 'claude_unscoped'").fetchall()
+    assert len(ev) == 1 and json.loads(ev[0]["payload"])["unit"] == units.SUPERVISOR
+    found = doctor.doctor(vendors=False)
+    assert found["claude_unscoped"]["unit"] == units.SUPERVISOR
+    assert any("without a scope of its own" in p for p in found["problems"])
+    # the next call that gets its scope clears the record
+    ok = _stub(tmp_path / "systemd-run-ok", 'while [ "$1" != "--" ]; do shift; done; shift;'
+               ' exec "$@"')
+    monkeypatch.setattr(units.shutil, "which", lambda n, *a, **k: ok)
+    sessions._claude(["--bg", "-n", "y"], str(tmp_path), harness.scrub_env(dict(os.environ)))
+    assert doctor.doctor(vendors=False)["claude_unscoped"] is None
+
+
+def test_no_systemd_run_inside_a_unit_is_loud_too(fake_claude, tmp_path, monkeypatch, conn):
+    cgroup = tmp_path / "cg"
+    cgroup.write_text("0::/user.slice/cluster-client.service\n")
+    monkeypatch.setattr(units, "CGROUP_FILE", str(cgroup))
+    real_which = shutil.which
+    monkeypatch.setattr(units.shutil, "which",
+                        lambda n, *a, **k: None if n == "systemd-run" else real_which(n, *a, **k))
+    sessions._claude(["--bg", "-n", "x"], str(tmp_path), harness.scrub_env(dict(os.environ)))
+    rec = units.unscoped_record()
+    assert rec is not None and rec["unit"] == units.CLIENT and "not on PATH" in str(rec["reason"])
+    assert conn.execute("SELECT COUNT(*) FROM events WHERE type = 'claude_unscoped'"
+                        ).fetchone()[0] == 1
+
+
+# -- a claude process inside a unit about to stop: found, and the upgrade refuses
+
+
+def _proc(root: Path, pid: int, argv: list[str], cgroup: str) -> None:
+    d = root / str(pid)
+    d.mkdir(parents=True)
+    (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    (d / "cgroup").write_text(f"0::/user.slice/user-1000.slice/user@1000.service/{cgroup}\n")
+
+
+@pytest.fixture
+def proc_table(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    root.mkdir()
+    monkeypatch.setattr(units, "PROC_ROOT", root)
+    _proc(root, 300, ["/usr/bin/bash"], "app.slice/cluster-supervisor.service")
+    _proc(root, 301, ["claude", "bg-spare", "--bg-spare", "/tmp/x.sock"],
+          "app.slice/app-ghostty-transient-1.scope")  # a terminal's daemon: safe
+    _proc(root, 302, ["/opt/claude/versions/2.1.340", "--resume", "x.jsonl"],
+          "app.slice/cluster-claude-ab12cd34.scope")  # a session in its own scope: safe
+    return root
+
+
+def test_claude_processes_are_found_by_their_cgroup(proc_table):
+    assert units.claude_in_units() == []
+    _proc(proc_table, 400, ["/home/u/.local/bin/claude", "daemon", "run"],
+          "app.slice/cluster-supervisor.service")
+    _proc(proc_table, 401, ["/home/u/.local/share/claude/versions/2.1.340", "--resume", "y"],
+          "app.slice/cluster-client.service")
+    assert units.claude_in_units() == [
+        {"pid": 400, "unit": units.SUPERVISOR, "role": "daemon"},
+        {"pid": 401, "unit": units.CLIENT, "role": "session"}]
+    assert units.claude_in_units((units.CLIENT,)) == [
+        {"pid": 401, "unit": units.CLIENT, "role": "session"}]
+    found = doctor.doctor(vendors=False)
+    assert len(found["claude_in_units"]) == 2
+    assert any("claude daemon pid 400 runs inside cluster-supervisor.service" in p
+               and "every session it hosts" in p for p in found["problems"])
+
+
+def test_the_upgrade_refuses_to_stop_a_unit_with_claude_inside_unless_told(
+        store, cluster_home, proc_table):
+    _proc(proc_table, 400, ["claude", "daemon", "run"], "app.slice/cluster-supervisor.service")
+    for dry in (False, True):
+        host = FakeHost()
+        r = run(host, cluster_home, dry_run=dry)
+        assert not r["ok"] and r["failed"]["step"] == "sessions_in_unit", r
+        assert "claude daemon pid 400" in r["failed"]["detail"]
+        assert "--allow-kill-sessions" in r["failed"]["detail"]
+        assert host.side_effects() == [] and host.staged == [] and host.all_up()
+    host = FakeHost()
+    r = run(host, cluster_home, allow_kill_sessions=True)
+    assert r["ok"] and host.commit == NEW
+    assert any("--allow-kill-sessions" in n and "pid 400" in n for n in r["notes"])
+    assert upgrade.parser().parse_args(["--allow-kill-sessions"]).allow_kill_sessions
+
+
+# -- the outage, the commit, the schema
+
+
+def test_the_outage_runs_from_the_first_stop_to_the_verified_tick(store, cluster_home):
+    host = FakeHost()
+    killed: list[float] = []
+    host.on[f"kill {CLI}"] = lambda: killed.append(host.t)
+    host.linger = {SUP: 7.0}  # the supervisor takes 7 s to finish its step
+    r = run(host, cluster_home)
+    assert r["ok"], r
+    assert host.tick_at is not None and r["outage_s"] == round(host.tick_at - killed[0], 3)
+    assert r["outage_s"] > r["outage"][SUP]  # the client's stop and the tick are in it
+
+
+def test_a_short_commit_is_resolved_by_the_stage_and_installed_in_full(store, cluster_home):
+    host = FakeHost()
+    host.real_stage = True
+    r = run(host, cluster_home, to=NEW[:9])
+    assert r["ok"] and r["to"] == NEW
+    assert not host.ran("git")  # a SHA is not looked up
+    stage = next(c for c in host.calls if c[0] == "env")
+    assert stage[-1].endswith(f"@{NEW[:9]}") and f"/versions/{NEW[:9]}/" in stage[1]
+    assert [c[-1] for c in host.ran("uv")] == [f"git+{URL}@{NEW}"]  # nothing to fetch
+
+
+def test_a_schema_raise_is_refused_before_anything_stops_unless_told(store, cluster_home):
+    host = FakeHost()
+    host.target_schema = schema.SCHEMA_VERSION + 1
+    r = run(host, cluster_home)
+    assert not r["ok"] and r["failed"]["step"] == "schema"
+    assert "--allow-schema-change" in r["failed"]["detail"]
+    assert host.side_effects() == [] and host.all_up() and host.commit == OLD
+    for opts in ({"allow_schema_change": True}, {"wait_quiet_min": 1}):
+        host = FakeHost()
+        host.target_schema = schema.SCHEMA_VERSION + 1
+        r = run(host, cluster_home, **opts)
+        assert r["ok"] and host.commit == NEW, (opts, r)
+        assert any(s["step"] == "schema_change" for s in r["steps"])
+
+
+# -- (b) the switch: one rename forward, one back
+
+
+class LinkHost(FakeHost):
+    """`cluster_bin` is a real symlink; the commit doctor reports is the one its target
+    prints (the fake entry points of `fake_tool_dir`)"""
+
+    def __init__(self, link: Path) -> None:
+        super().__init__()
+        self.link = link
+        self.real_stage = True
+
+    def run(self, argv, timeout=None):
+        out = subprocess.run([str(self.link)], capture_output=True, text=True)
+        self.commit = out.stdout.strip() or "none"
+        return super().run(argv, timeout)
+
+
+def _linked(tmp_path: Path, cluster_home: Path) -> tuple[Path, Path]:
+    """The live install a previous upgrade made (`versions/OLD`), a leftover version, and
+    `cluster_bin` pointing at the live one"""
+    old = cluster_home / "versions" / OLD
+    fake_tool_dir(old / "tools", old / "bin", OLD)
+    junk = cluster_home / "versions" / ("c" * 40)
+    fake_tool_dir(junk / "tools", junk / "bin", "c" * 40)
+    link = tmp_path / "bin" / "cluster"
+    link.parent.mkdir()
+    entry = old / "tools" / upgrade.TOOL_NAME / "bin" / "cluster"
+    link.symlink_to(entry)
+    return link, entry
+
+
+def _run_linked(host: LinkHost, link: Path, cluster_home: Path, **opts) -> dict:
+    host.home = cluster_home
+    return upgrade.upgrade(upgrade.Options(poll_s=10, **opts), host, cluster_bin=str(link),
+                           root=cluster_home, version=("0.1.0", OLD), url=URL)
+
+
+def test_the_switch_is_one_rename_and_keeps_the_previous_version(store, cluster_home,
+                                                                 tmp_path):
+    link, old_entry = _linked(tmp_path, cluster_home)
+    host = LinkHost(link)
+    r = _run_linked(host, link, cluster_home)
+    assert r["ok"], r
+    new_entry = cluster_home / "versions" / NEW / "tools" / upgrade.TOOL_NAME / "bin" / "cluster"
+    assert os.readlink(link) == str(new_entry) and host.commit == NEW
+    assert host.ran("uv") == []  # nothing installed in the outage: a rename
+    steps = [s["step"] for s in r["steps"]]
+    assert steps.index("staged") < steps.index("stopping") < steps.index("switched")
+    assert next(s for s in r["steps"] if s["step"] == "installed")["atomic"] is True
+    # the live version and the one before it stay; older ones go
+    assert sorted(p.name for p in (cluster_home / "versions").iterdir()) == [OLD, NEW]
+    assert old_entry.is_file()
+    assert not (cluster_home / "upgrade.swap").exists()
+
+
+def test_the_rollback_is_one_rename_back(store, cluster_home, tmp_path):
+    link, old_entry = _linked(tmp_path, cluster_home)
+    host = LinkHost(link)
+    host.no_tick = True  # the new supervisor never ticks: rolled back
+    r = _run_linked(host, link, cluster_home, settle_s=30)
+    assert not r["ok"] and r["rolled_back"] and r["rollback"]["ok"], r
+    assert os.readlink(link) == str(old_entry) and host.commit == OLD
+    assert host.ran("uv") == []  # no network, no build: the old tree is still there
+    assert host.all_up()
+
+
+def test_a_process_starting_during_the_switch_runs_one_whole_version(tmp_path):
+    """Real processes exec the link while it flips back and forth: every one runs, and runs
+    v1 or v2, never a mix and never a missing entry point (`rename(2)` of a symlink)"""
+    entries = []
+    for v in ("v1", "v2"):
+        e = tmp_path / v / "cluster"
+        e.parent.mkdir()
+        e.write_text(f"#!/bin/sh\necho {v}\n")
+        e.chmod(0o755)
+        entries.append(str(e))
+    link = tmp_path / "cluster"
+    link.symlink_to(entries[0])
+    stop = threading.Event()
+    seen: list[tuple[int, str]] = []
+
+    def runner() -> None:
+        while not stop.is_set():
+            p = subprocess.run([str(link)], capture_output=True, text=True)
+            seen.append((p.returncode, p.stdout.strip()))
+
+    t = threading.Thread(target=runner)
+    t.start()
+    try:
+        for i in range(400):
+            upgrade.point(str(link), entries[(i + 1) % 2])
+    finally:
+        stop.set()
+        t.join()
+    assert seen and all(c == 0 and out in ("v1", "v2") for c, out in seen), seen[:5]
+    assert not list(tmp_path.glob("cluster.upgrade-*"))
 
 
 # -- (c) a spawn in progress when the supervisor stops
@@ -338,15 +562,30 @@ def made(conn, tmp_path, fake_claude):
 
 
 def test_a_spawn_cut_short_by_the_stop_is_adopted_after_the_restart_not_doubled(
-        conn, made, fake_claude, monkeypatch):
+        conn, made, fake_claude, cluster_home):
     """The stop escalated to SIGKILL between `claude --bg` and the id record: the row is
     `spawning`, claimed, with no Claude id. The restarted supervisor (empty memory) adopts the
-    session by name; nothing is started twice, nothing is lost"""
-    with monkeypatch.context() as m:
-        m.setattr(sessions, "_record_ids",
-                  lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
-        with pytest.raises(KeyboardInterrupt):
-            sessions.spawn(conn, "o-1", "lead")
+    session by name; nothing is started twice, nothing is lost. The spawn runs in a process of
+    its own, SIGKILLed for real once its `claude --bg` has run"""
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import time\n"
+         "from cluster import db, sessions\n"
+         "sessions._record_ids = lambda *a, **k: time.sleep(600)\n"
+         "sessions.spawn(db.connect(), 'o-1', 'lead')\n"],
+        env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 60
+        while not fake_claude.rows():
+            assert child.poll() is None, child.stderr.read() if child.stderr else ""
+            assert time.monotonic() < deadline, "the child never ran claude --bg"
+            time.sleep(0.05)
+        child.send_signal(signal.SIGKILL)
+        assert child.wait(timeout=30) == -signal.SIGKILL
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
     row = conn.execute("SELECT * FROM sessions").fetchone()
     assert (row["state"], row["claude_session_id"]) == ("spawning", None)
     assert row["stalled_at"] is not None  # the claim

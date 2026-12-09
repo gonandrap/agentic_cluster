@@ -178,3 +178,7 @@ def load(path: Path) -> Order:
     if not isinstance(raw, dict):
         raise OrderFileError(f"{path}: an order is one table/object")
     return parse(raw, path.parent, content)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

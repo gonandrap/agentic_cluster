@@ -50,6 +50,10 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   (the `--version` line, only for an available vendor found on `PATH`, run with the scrubbed
   environment and a 3 s timeout; a vendor not available yet is never executed). Null with
   `--no-vendors` (`cluster upgrade`'s polls).
+- `claude_in_units` (additive): `claude` processes running inside a cluster unit's cgroup
+  (`{pid, unit, role}`, role `daemon` or `session`), each killed by that unit's next stop;
+  `claude_unscoped` (additive): the last `claude --bg` call a unit made without a scope of
+  its own (`{ts, unit, reason}`) or null. A problem line each.
 - `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
   newer schema, missing indexes, no or unreadable tick, an order waiting on another order
   past `wait_minutes`: which order, its PR, and that the PR's merge clears it; a stall and
@@ -64,6 +68,7 @@ import re
 import shutil
 import sqlite3
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from . import (
@@ -77,6 +82,7 @@ from . import (
     procs,
     schema,
     stalls,
+    units,
     whyheld,
 )
 from .build import DIST, installed  # noqa: F401 - re-exported
@@ -125,6 +131,7 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
     problems += _processes(out, version, commit)
+    problems += _claude_cgroups(out, root)
     out["vendors"] = vendor_lines(os.environ) if vendors else None
     out["guard_unknown"] = None
     if out["db_exists"] and out["schema_version"]:
@@ -194,6 +201,21 @@ def _guard_unknown(out: dict[str, Any], path: Any) -> list[str]:
                         f"{str(rec.get('detail'))[:120]}); nothing is held, the guard keeps"
                         " retrying: check git on that clone")
     out["guard_unknown"] = found
+    return problems
+
+
+def _claude_cgroups(out: dict[str, Any], root: Path) -> list[str]:
+    """`claude_in_units`: the `claude` processes inside a cluster unit's cgroup;
+    `claude_unscoped`: the last unscoped `--bg` call from a unit. A problem line each"""
+    found = units.claude_in_units()
+    out["claude_in_units"] = found
+    out["claude_unscoped"] = units.unscoped_record(root)
+    problems = [units.describe_in_unit(p) for p in found]
+    rec = out["claude_unscoped"]
+    if rec:
+        problems.append(f"a claude --bg call ran inside {rec.get('unit')}.service without a"
+                        f" scope of its own ({rec.get('reason')}): a daemon it started dies"
+                        f" with that unit")
     return problems
 
 
@@ -396,3 +418,7 @@ def main(verb: str, argv: list[str]) -> int:
                                  f" {rest[0]!r}"}, as_json)
         return boundary.BAD_ARGS
     return boundary.guarded(lambda: doctor(vendors=with_vendors), as_json, render)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

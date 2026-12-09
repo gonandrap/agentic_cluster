@@ -114,3 +114,7 @@ class GhCli:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return 127, "", str(exc)
         return p.returncode, p.stdout, p.stderr
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

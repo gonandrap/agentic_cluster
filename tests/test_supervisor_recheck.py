@@ -65,7 +65,7 @@ def test_a_hook_binary_removed_mid_life_blocks_tools_pauses_orders_then_resumes(
     os.unlink(exe)  # a reinstall, a venv rebuild
     # the session's own PreToolUse hook now fails closed: exit 2, not 127
     call = w.claude.bash(worker["short_id"], "git push origin HEAD:refs/heads/trunk")
-    assert call.blocked and "could not run (exit 127)" in call.reason
+    assert call.blocked and "could not run or decide (exit 127)" in call.reason
     w.tick()  # the self-test is not due yet
     assert w.order()["state"] == "running"
     r = w.tick(advance=301)

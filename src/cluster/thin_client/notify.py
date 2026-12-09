@@ -51,3 +51,7 @@ class DefaultNotifier:
                                         "order_id": notice.get("order_id") or "",
                                         "project": notice.get("project") or ""})
         return self.runner(argv, line + "\n") == 0
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

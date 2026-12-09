@@ -624,3 +624,7 @@ def _usd_sum(values: Iterable[float | None]) -> float | None:
     for v in values:
         acc = prices.add(acc, v)
     return acc
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

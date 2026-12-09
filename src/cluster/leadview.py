@@ -262,3 +262,7 @@ def extend_totals(totals: dict[str, Any], block: dict[str, Any] | None) -> None:
     totals["estimated_usd_total_with_client"] = (
         None if block is None else prices.add(totals.get("estimated_usd_total"),
                                               block["estimated_usd"]))
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

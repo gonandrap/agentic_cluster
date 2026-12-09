@@ -308,3 +308,7 @@ def pairs(candidates: Sequence[Candidate], paths: Mapping[str, Iterable[str]]) -
         out.append(Overlap(dep.task_id, tgt.task_id, tuple(sorted(common))))
     out.sort(key=lambda o: (o.dependent, o.target))
     return out
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

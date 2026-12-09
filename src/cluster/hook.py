@@ -93,8 +93,42 @@ def identity_env(argv: Sequence[str], environ: Mapping[str, str]
     return rest, env
 
 
+#: `--allow-exit <code>` (the PreToolUse command `harness.hook_entries` composes): the exit code
+#: that means allow. The shell around it (`harness.FAIL_CLOSED`) allows on that code only, so a
+#: process that ends without deciding (a function or module cut short while an upgrade replaces
+#: the package returns None, and `sys.exit(None)` is 0) is refused
+ALLOW_FLAG = "--allow-exit"
+MID_UPGRADE = ("cluster: refused (no decision): the hook ended without deciding; the cluster"
+               " is being upgraded or its install is broken: retry in a few seconds")
+
+
+#: Modules without the `END_OF_MODULE` line yet (never loaded by a hook): the check passes
+#: them; `tests/test_guard_truncation.py` holds every other module to the line
+NO_SENTINEL = frozenset({"cluster.ordercost", "cluster.report", "cluster.thin_client.leadcost"})
+
+
+def complete() -> bool:
+    """Every `cluster` module this process loaded ran to its last line (`END_OF_MODULE`): none
+    is a copy cut short"""
+    loaded = [(name, m) for name, m in list(sys.modules.items())
+              if name == "cluster" or name.startswith("cluster.")]
+    return bool(loaded) and all(getattr(m, "END_OF_MODULE", None) is True
+                                for name, m in loaded if name not in NO_SENTINEL)
+
+
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster hook [--home --session --role --branch] [<event>]`: the payload on stdin"""
+    """`cluster hook [--home --session --role --branch] [--allow-exit N] [<event>]`: the
+    payload on stdin. With `--allow-exit`, an allow is that code, and only after the decision
+    returned exactly 0 with every loaded module complete; anything else exits 2"""
+    allow_exit: int | None = None
+    if ALLOW_FLAG in argv:
+        at = argv.index(ALLOW_FLAG)
+        try:
+            allow_exit = int(argv[at + 1])
+        except (IndexError, ValueError):
+            print(f"cluster: refused (malformed): {ALLOW_FLAG} needs a code", file=sys.stderr)
+            return 2
+        argv = argv[:at] + argv[at + 2:]
     try:
         raw = sys.stdin.read()
     except Exception as e:  # noqa: BLE001 - fail closed, whatever the event
@@ -105,7 +139,15 @@ def main(verb: str, argv: list[str]) -> int:
     except ValueError as e:
         print(f"cluster: refused (identity): {e}", file=sys.stderr)
         return 2 if _event_of(argv, raw) in (PRE, None) else 0
-    return run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+    code = run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+    if allow_exit is None:
+        return code
+    if type(code) is int and code == 0 and complete():
+        return allow_exit
+    if type(code) is int and code == 2:
+        return 2
+    print(MID_UPGRADE, file=sys.stderr)
+    return 2
 
 
 def _check_agent(conn: Any, session_id: str, agent_type: str | None, *,
@@ -463,3 +505,7 @@ def stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> guards.Contex
     finally:
         conn.close()
     return ctx if first else None
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

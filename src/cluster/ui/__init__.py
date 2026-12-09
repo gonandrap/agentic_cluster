@@ -7,3 +7,7 @@ is a self-contained page that renders only that JSON. See `server` and `snapshot
 from .server import main
 
 __all__ = ["main"]
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

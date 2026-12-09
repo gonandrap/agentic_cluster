@@ -280,3 +280,7 @@ def supervisor_push(repo: Path, *args: str, home: Path | None = None) -> str:
     """`git -c core.hooksPath=<supervisor hooks> push <args>` from `repo`"""
     ensure_hooks(home)
     return gitcmd.run("push", *args, cwd=repo, config=supervisor_config(home)).stderr
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

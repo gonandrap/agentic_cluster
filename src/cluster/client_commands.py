@@ -246,3 +246,7 @@ def answer(conn: sqlite3.Connection, question_id: str, text: str, command_id: st
     return idempotency.run(conn, command_id=command_id, verb="answer", mode="S",
                            args={"question_id": question_id, "text": text},
                            order_id=order["order_id"] if order else None, apply=apply, now=ts)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -95,3 +95,7 @@ def read_graph(conn: sqlite3.Connection, project: str) -> dict[str, Any]:
             if r is not None:
                 node(type_, id_, r["order_id"], r["title"], r["state"])
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

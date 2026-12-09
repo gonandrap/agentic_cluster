@@ -280,3 +280,7 @@ def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) ->
                 "needs_you": _needs_you(out["projects"], now),
                 "events": [_event(r) for r in tail]})
     return out
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

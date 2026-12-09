@@ -154,3 +154,7 @@ def render(template: str, values: dict[str, str]) -> list[str]:
             arg = arg.replace("{" + name + "}", value)
         out.append(arg)
     return out
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -45,3 +45,7 @@ def make(name: str) -> Judge:
     if name == "user":
         return AskUser()
     raise ValueError(f"unknown judge {name!r}")
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

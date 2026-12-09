@@ -52,7 +52,7 @@
       {
         "hooks": [
           {
-            "command": "_w=0; while [ -e /home/u/.cluster/upgrade.swap ] && [ -n \"$(find /home/u/.cluster/upgrade.swap -mmin -2 2>/dev/null)\" ] && [ \"$_w\" -lt 60 ]; do sleep 0.25; _w=$((_w+1)); done; cluster hook --home /home/u/.cluster --session s-00000002 --role worker --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude; c=$?; [ \"$c\" -eq 0 ] || [ \"$c\" -eq 2 ] || { echo \"cluster hook could not run (exit $c): tool call refused; retry it in a few seconds (a cluster upgrade may be replacing the hook)\" >&2; exit 2; }; exit \"$c\"",
+            "command": "_w=0; while [ -e /home/u/.cluster/upgrade.swap ] && [ -n \"$(find /home/u/.cluster/upgrade.swap -mmin -2 2>/dev/null)\" ] && [ \"$_w\" -lt 60 ]; do sleep 0.25; _w=$((_w+1)); done; cluster hook --home /home/u/.cluster --session s-00000002 --role worker --branch work/k-0000000a/t-0000000b --user-home /home/u --config-dir /home/u/.claude --allow-exit 42; c=$?; [ \"$c\" -eq 42 ] && exit 0; [ \"$c\" -eq 2 ] && exit 2; echo \"cluster hook could not run or decide (exit $c): tool call refused; retry it in a few seconds (a cluster upgrade may be replacing the hook)\" >&2; exit 2",
             "type": "command"
           }
         ]

@@ -313,3 +313,7 @@ def completion_summary(conn: sqlite3.Connection, order_id: str) -> str | None:
                        " AND state = 'applied' ORDER BY created_at DESC, rowid DESC LIMIT 1",
                        (order_id,)).fetchone()
     return json.loads(row["args"]).get("summary") if row else None
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

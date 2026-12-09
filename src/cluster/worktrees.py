@@ -118,3 +118,7 @@ def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, 
         shutil.rmtree(path)
         removed = True
     return removed
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

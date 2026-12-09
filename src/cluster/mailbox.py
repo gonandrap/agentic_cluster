@@ -241,3 +241,6 @@ def send_verb(verb: str, argv: list[str], env: Mapping[str, str] | None = None) 
             pass
     return code
 
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -344,3 +344,7 @@ class SessionsAdapter:
         if not kept:
             worktrees.remove_task_worktree(conn, order_id, task_id,
                                            config=self.rt.claude_config, home=self.rt.home)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

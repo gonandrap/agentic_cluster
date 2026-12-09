@@ -278,3 +278,7 @@ def _ensure_indexes(conn: sqlite3.Connection) -> None:
         conn.rollback()
         raise
     conn.commit()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
