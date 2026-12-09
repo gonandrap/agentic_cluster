@@ -328,3 +328,29 @@ def test_mail_to_a_working_session_goes_mid_turn(conn, made, fake_codex, cluster
     assert [r["event"] for r in runs] == ["PreToolUse", "PostToolUse"]
     assert any("use the v2 API" in c["text"] for c in fake_codex.context())
     assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is not None
+
+
+def test_a_tool_calls_hook_never_replaces_the_canonical_transcript(conn, made, fake_codex):
+    """D-b, D90: the first hook's payload names the Codex rollout; the store keeps the host's
+    canonical transcript, recorded at composition, and the turn's usage is counted from it"""
+    fake_codex.queue(tools=[{"tool_name": "Bash", "tool_input": {"command": "true"}}],
+                     usage={"input_tokens": 1000, "cached_input_tokens": 0,
+                            "cache_write_input_tokens": 0, "output_tokens": 30,
+                            "reasoning_output_tokens": 0})
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, row, 1)
+    s = sessions.session_row(conn, row["session_id"])
+    assert s["transcript_path"] == str(hdir(row) / "transcript.jsonl")
+    sessions.record_usage(conn, row["session_id"])
+    usage = json.loads(sessions.session_row(conn, row["session_id"])["usage"])
+    assert usage["api_calls"] == 1 and usage["input"] == 1000
+
+
+def test_a_hosted_session_has_its_transcript_before_any_hook(conn, made, fake_codex):
+    """D-c, D90: a session stopped right after its start (a reviewer after its verdict, whose
+    hooks named no transcript) is still counted from its host's transcript"""
+    fake_codex.queue(hang=True)
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    assert sessions.session_row(conn, row["session_id"])["transcript_path"] == str(
+        hdir(row) / "transcript.jsonl")
+    sessions.stop(conn, row["session_id"], wait=20)

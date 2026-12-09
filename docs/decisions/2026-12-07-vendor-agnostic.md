@@ -930,8 +930,8 @@ before the command the hook saw, so anything there ran unchecked. Every agy and 
 gets `ZDOTDIR=<host dir>/zdotdir`, an empty directory the host owns; one found with anything
 in it is moved aside (`zdotdir.bad-<time>`), never emptied, and a fresh one made. Claude
 sessions are unchanged (not hosted; their goldens are byte-identical). Variables such as
-`ANTIGRAVITY_CSRF_TOKEN` are not set by the cluster, so nothing is scrubbed: one in the user's
-environment passes through (docs/vendors.md section 4). `/etc/zshenv` stays a residual.
+`ANTIGRAVITY_CSRF_TOKEN` are not set by the cluster: agy sets them itself in its tool shells
+(e2e evidence), so the cluster cannot scrub them (docs/vendors.md section 4). `/etc/zshenv` stays a residual.
 
 **D88. Only the client's resume accepts changed rule files** (orchestrator decision after a
 security review of D86's first form, which re-baselined when the supervisor detached the clone
@@ -955,3 +955,10 @@ an integration that edits those files pauses the lead once per change.
 files, against D37. It now empties each session's host directory but `transcript.jsonl` (the
 inbox, state, raw stream, logs and CLI home go, a Codex rollout and login link included) and
 leaves the `removed` marker the roster skips; a directory left with nothing is removed.
+
+**D90. A hosted session's transcript is its host's, recorded at composition** (PR #54, D-b,
+D-c). The hook recorded the first `transcript_path` a payload named and never replaced it:
+for Codex that was the CLI's rollout, whose format usage is not read from (usage stayed 0), and
+an agy reviewer stopped after its verdict had none at all (never counted). The supervisor now
+records `<host dir>/transcript.jsonl` when it composes a hosted session (a start and a full
+resume), before any hook can run; the hook's "only when none" rule then keeps it.

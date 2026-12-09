@@ -665,6 +665,7 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
         e.fields.update(session_id=sid)
         raise
     composed.write()
+    _record_canonical_transcript(conn, sid, composed)
     _guard(conn, row, order, config, home)
     ref = ref_of(conn, row, home)
     named = roster.by_name(v.roster(ref.home, base), row["name"])
@@ -689,6 +690,20 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
         e.fields.update(session_id=sid, abandoned=not gone)
         raise
     return _record_ids(conn, sid, entry)
+
+
+def _record_canonical_transcript(conn: sqlite3.Connection, session_id: str,
+                                 composed: harness.Composed) -> None:
+    """A hosted session's transcript is its host's canonical `transcript.jsonl`, recorded
+    when it is composed (D90): never the CLI's own file a hook payload names (a Codex rollout,
+    whose format usage is not read from), and known before any hook runs, so a session
+    stopped before its first turn ends (a reviewer after its verdict) is still counted"""
+    host_dir = getattr(composed, "host_dir", "")
+    if not host_dir:
+        return
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET transcript_path = ? WHERE session_id = ?",
+                     (str(Path(host_dir) / "transcript.jsonl"), session_id))
 
 
 def _adapter_or_lose(conn: sqlite3.Connection, row: sqlite3.Row,
@@ -799,6 +814,7 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     v = vendors.of(row)
     composed = _compose(conn, row, order, cluster_bin, home)
     composed.write()
+    _record_canonical_transcript(conn, sid, composed)
     ref = ref_of(conn, row, home)
     since = time.time()
     got, said = v.resume(ref, cid, message, cwd=row["cwd"], env=base, full=composed)
