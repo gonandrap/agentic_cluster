@@ -66,6 +66,7 @@ class Server:
         self.turn: dict[str, Any] | None = None
         self.proc: subprocess.Popen[str] | None = None
         self.n = 0
+        self.deferred: list[dict[str, Any]] = []
 
     def send(self, obj: dict[str, Any]) -> None:
         with self.out:
@@ -179,7 +180,8 @@ class Server:
             if self.turn["cancelled"]:
                 break
             if "tool" in act:
-                res = self.tool(act["tool"], act.get("args") or {}, bool(act.get("run")))
+                res = self.tool(act["tool"], act.get("args") or {}, bool(act.get("run")),
+                                bool(act.get("late")))
                 if act.get("_result"):
                     Path(act["_result"]).write_text(json.dumps(res))
             elif "text" in act:
@@ -199,6 +201,10 @@ class Server:
             last = n == len(ids) - 1
             self.send({"id": i, "result": {"stopReason": reason,
                                            "usage": usage if last else {"inputTokens": 1}}})
+        time.sleep(0.2)
+        for u in self.deferred:  # calls that went async finish after the turn
+            self.update(u)
+        self.deferred = []
 
     def hook(self, name: str, args: dict[str, Any], tid: str) -> dict[str, Any] | None:
         try:
@@ -219,7 +225,8 @@ class Server:
         except (ValueError, IndexError):
             return None
 
-    def tool(self, name: str, args: dict[str, Any], run: bool) -> dict[str, Any]:
+    def tool(self, name: str, args: dict[str, Any], run: bool,
+             late: bool = False) -> dict[str, Any]:
         self.n += 1
         tid = f"call_{os.getpid()}_{self.n}"
         base = {"toolCallId": tid, "name": name, "args": args, "rawInput": args,
@@ -252,9 +259,14 @@ class Server:
         out, code = "ok", 0
         if run:
             out, code = self.execute(name, args)
-        status = "failed" if self.turn and self.turn["cancelled"] else "completed"
-        self.update({"sessionUpdate": "tool_call_update", **base, "status": status,
-                     "rawOutput": {"output": out, "exit_code": code}})
+        failed = code != 0 or (self.turn and self.turn["cancelled"])
+        final = {"sessionUpdate": "tool_call_update", **base,
+                 "status": "failed" if failed else "completed",
+                 "rawOutput": {"output": out, "exit_code": code}}
+        if late:
+            self.deferred.append(final)
+        else:
+            self.update(final)
         return {"blocked": False, "asked": ask, "output": out, "exit_code": code}
 
     def execute(self, name: str, args: dict[str, Any]) -> tuple[str, int]:
@@ -344,8 +356,10 @@ class FakeAgy:
         return json.loads(result.read_text())
 
     def tool(self, conv: str, name: str, args: dict[str, Any], run: bool = False,
-             timeout: float = 20.0) -> dict[str, Any]:
-        return self._ctl(conv, {"tool": name, "args": args, "run": run}, timeout)
+             timeout: float = 20.0, late: bool = False) -> dict[str, Any]:
+        """One tool call in the open turn; `late`: its end is reported after the turn"""
+        return self._ctl(conv, {"tool": name, "args": args, "run": run, "late": late},
+                         timeout)
 
     def end_turn(self, conv: str, usage: dict[str, int] | None = None,
                  timeout: float = 20.0) -> None:

@@ -639,13 +639,13 @@ class Supervisor:
 
     # -- reconcile, agents
 
-    def _read_roster(self) -> list[roster.Row]:
+    def _read_roster(self, conn: sqlite3.Connection) -> list[roster.Row]:
         if self._roster is None:
-            self._roster = sessions.read_roster(self.rt.env)
+            self._roster = sessions.read_roster(self.rt.env, conn)
         return self._roster
 
     def stage_reconcile(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        rows = self._read_roster()
+        rows = self._read_roster(conn)
         out: dict[str, Any] = {}
         marks = ",".join("?" * len(handover.LIVE_SESSION))
         omarks = ",".join("?" * len(NON_TERMINAL_ORDER))

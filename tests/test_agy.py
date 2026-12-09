@@ -74,6 +74,66 @@ def test_permission_allows_only_an_explicit_guard_allow(cluster_home):
     assert agy.permission(broken, "run_command", {"CommandLine": "ls"}) is not None
 
 
+def _bash(s: dict, command: str) -> str | None:
+    d = guards.decide("Bash", {"command": command}, guards.context(
+        agy.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"]),
+        s["cwd"]))
+    return d.refusal.rule if d.refusal else None
+
+
+def test_guard_refuses_agy_wherever_it_refuses_claude(cluster_home):
+    s = spec(cluster_home)
+    for name in ("claude", "agy"):
+        want = f"{name}_child"
+        # as for claude: a word of a fully parsed ordinary command is not a session
+        assert _bash(s, f"grep -r {name} src") is None
+        assert _bash(s, f"git log --grep={name}") is None
+        for command in (f"python3 -c \"import os; os.system('{name} -p hi')\"",
+                        f"env {name} acp", f"/opt/homebrew/bin/{name} acp", f"npx {name}",
+                        f"bash -c '{name} acp'", f"sh -c \"$(echo {name}) acp\""):
+            assert _bash(s, command) is not None, command
+        assert _bash(s, f"python3 -c \"import os; os.system('{name} -p hi')\"") == want
+    # agy by path in code too (claude's mention has no path form)
+    assert _bash(s, "python3 -c \"import subprocess; subprocess.run(['/opt/x/bin/agy'])\"") \
+        == "agy_child"
+    assert _bash(s, "python3 -c \"open('src/agy.py'); open('/tmp/agy-acp/x')\"") is None
+
+
+def test_guard_refuses_vendor_places_named_in_code(cluster_home):
+    s = spec(cluster_home)
+    home = s["user_home"]
+    root = agy.agy_root(cluster_home)
+    for text in (f"{home}/.gemini/settings.json", "~/.gemini/settings.json",
+                 f"{root}/{CID}/{SID}/gemini/config/hooks.json", ".agents/hooks.json",
+                 "sub/_agent/x", "x\\\\.agent\\\\y"):
+        why = _bash(s, f"python3 -c \"open('{text}')\"")
+        assert why in ("vendor_dir", "vendor_config", "cluster_home"), (text, why)
+    assert _bash(s, "python3 -c \"open('agents.txt')\"") is None
+
+
+def test_guard_refuses_recursive_reads_above_vendor_dirs(tmp_path):
+    s = spec(tmp_path / "deep" / "ch")
+    above = str(tmp_path / "deep")  # holds ch.agy, not the user's home
+    for tool, inp in (("Grep", {"pattern": "x", "path": above}),
+                      ("Glob", {"pattern": f"{above}/*.agy/**"})):
+        d = guards.decide(tool, inp, guards.context(agy.identity_env(
+            s["cluster_home"], SID, "worker", s["branch"], s["user_home"]), s["cwd"]))
+        assert d.refusal is not None and d.refusal.rule == "vendor_dir", (tool, d)
+    assert _bash(s, f"grep -r x {above}") == "vendor_dir"
+    assert _bash(s, f"find {above} -name x") == "vendor_dir"
+    assert _bash(s, f"grep -r x {s['user_home']}/.ssh") == "credentials"
+
+
+def test_guard_folds_case_for_vendor_roots_and_dirs(cluster_home):
+    s = spec(cluster_home)
+    tree, home = s["cwd"], s["user_home"]
+    for path in (f"{tree}/.AGENTS/hooks.json", f"{tree}/sub/_Agent/x", f"{tree}/.Agent/x"):
+        why = agy.permission(s, "write_file", {"Path": path, "Content": ""})
+        assert why is not None and why.startswith("vendor_config"), (path, why)
+    why = agy.permission(s, "read_file", {"Path": f"{home}/.GEMINI/settings.json"})
+    assert why is not None and why.startswith("vendor_dir"), why
+
+
 def test_guard_refuses_the_vendor_dirs_and_customization_roots(cluster_home):
     s = spec(cluster_home)
     root = agy.agy_root(cluster_home)
@@ -311,3 +371,51 @@ def test_remove_stops_and_deletes_the_session_dir_but_keeps_the_transcript(clust
     assert not r.d.exists() and fake_agy.live() == []
     assert r.transcript("assistant")
     assert agy.VENDOR.roster(os.environ) == []
+
+
+def test_the_roster_skips_a_vendor_with_no_cli_and_no_live_session(conn, tmp_path,
+                                                                    monkeypatch):
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    assert sessions.read_roster(os.environ, conn) == []  # neither claude nor agy here
+    with pytest.raises(Exception, match="claude"):
+        sessions.read_roster(os.environ)  # without the store: every vendor is read
+
+
+def test_a_tool_that_ran_and_failed_unasked_fails_the_turn(cluster_home, fake_agy):
+    fake_agy.config(skip_permission=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "touch ran.txt; exit 3"},
+                        run=True)
+    assert res["exit_code"] == 3 and (Path(r.spec["cwd"]) / "ran.txt").exists()
+    r.end_turn()
+    assert r.state["failure"]["code"] == "agy_unguarded_tool_call"
+
+
+def test_calls_the_gates_stopped_do_not_fail_the_turn(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    assert fake_agy.tool(r.conv, "search_web", {"query": "x"})["blocked"]  # hook deny
+    outside = Path(r.spec["user_home"]) / "x.txt"
+    fake_agy.config(hook_crash=True)
+    assert fake_agy.tool(r.conv, "write_file", {"Path": str(outside), "Content": ""},
+                         run=True)["blocked"]  # the holder's reject
+    r.end_turn()
+    assert "failure" not in r.state
+
+
+def test_a_call_that_ends_after_the_turn_is_accounted_for(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
+    r.end_turn()
+    time.sleep(1)
+    assert "failure" not in r.state  # allowed by both gates: accounted for
+    agy.post(r.d, "next")
+    r.wait(lambda: r.state.get("status") == "busy")
+    fake_agy.config(skip_permission=True)
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
+    r.end_turn()
+    r.wait(lambda: r.state.get("failure", {}).get("code") == "agy_unguarded_tool_call")

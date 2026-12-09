@@ -80,7 +80,7 @@ every tree and outside the cluster home:
 | `lock` | flock held by the live holder: the session's liveness |
 | `inbox/` | one file per message for the session |
 | `stop` | asks the holder to stop |
-| `hooks.log` | the tool call ids the PreToolUse hook saw |
+| `hooks.log` | per tool call the PreToolUse hook saw: its id, tool and the hook's decision |
 | `gemini/` | agy's `--gemini-dir`: `config/hooks.json`, `antigravity-cli/settings.json`, agy's conversations |
 
 The canonical transcript is `<CLUSTER_HOME>.agy/<cluster_id>/transcripts/<session_id>.jsonl`. It is
@@ -123,11 +123,19 @@ The holder:
   prompted, and agy injects it.
 - **Turn end.** The last `session/prompt` response ends the turn:
   - the turn's usage goes to the transcript as one assistant entry (4.3);
-  - the per-turn check runs. Every tool call that completed must have had the holder's allow
-    (else `agy_unguarded_tool_call`) and a hook entry (else `agy_hook_missing`). A prompt
+  - the per-turn check runs. Every tool call agy reported, whatever its status, must have had
+    the holder's allow (else `agy_unguarded_tool_call`) and a hook entry (else
+    `agy_hook_missing`). Only a call a gate stopped before it ran is exempt: one whose
+    permission request the holder rejected (its own record), or one the cluster's hook denied
+    (the hook's decision in `hooks.log` and agy's hook-denied text together). A prompt
     answered with an error is `agy_turn_failed`. Each of these is recorded in `state.json` and
     as a `guard_refused` event, and pauses the order;
   - then the canonical Stop hook runs.
+- **After the turn.** A shell call runs in the background once it outlasts its
+  `WaitMsBeforeAsync` (agy sets 5000 or 10000 ms on every call, so the cluster cannot refuse
+  the argument). Its end then arrives with no turn running. The holder records it, runs
+  PostToolUse for it and holds it to the same check; an unaccounted call pauses the order.
+  Updates during `session/load` are the conversation's replay and are skipped.
 - **Stop.** `session/cancel`, then up to 5 s for the turn to end. Close agy's stdin, then up to
   5 s. SIGTERM to agy, then up to 5 s. Last, SIGKILL to agy's process group.
 - **agy exits.** The holder exits. The supervisor's next resume starts a new holder, which loads
@@ -179,6 +187,17 @@ sessions do):
 - `vendor_config`: a write to a path with an agy customization root (`.agents`, `.agent`,
   `_agents`, `_agent`) as a component.
 - `agy_child`: running `agy` other than `--version` or `--help`.
+
+They apply where the Claude rules apply:
+- A tree reader (Grep, Glob, `grep -r`, `find`, ...) aimed at a directory above a vendor dir,
+  `~/.ssh` or `~/.config/gh` is refused.
+- Text the guard cannot parse as commands (interpreter code, an opaque program, substitution
+  output) is refused when it names `agy` (a word, or a path ending in `/agy`), a vendor dir
+  (absolute or `~/` form), `.gemini`, or a customization root as a path component.
+- As for `claude`, `agy` as a plain argument of a fully parsed ordinary command (`grep -r agy
+  src`, `git log --grep=agy`) is not refused, but `pytest -k agy` is, as `pytest -k claude` is.
+- Vendor dirs and customization roots are compared case-folded and NFC-normalised (refusals
+  only).
 
 ### 4.5 The self-test
 

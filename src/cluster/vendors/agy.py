@@ -537,7 +537,6 @@ def hook_main(_verb: str, argv: list[str]) -> int:
 
 
 def hook_decide(argv: Sequence[str], raw: str) -> str:
-    from .. import hook
 
     flags: dict[str, str] = {}
     for flag, value in zip(argv[::2], argv[1::2], strict=False):
@@ -548,10 +547,18 @@ def hook_decide(argv: Sequence[str], raw: str) -> str:
     call = payload.get("toolCall") if isinstance(payload, dict) else None
     if not isinstance(call, dict) or payload.get("hookEventName") != "PreToolUse":
         return reply("deny", "cluster: refused (malformed): not a PreToolUse tool call")
+    answer = _hook_answer(flags, payload, call)
     log = flags.get("--selftest") or flags.get("--dir")
-    if log:
+    if log:  # the holder's check reads it: the id, the tool, this hook's decision
         with open(Path(log) / "hooks.log", "a") as f:
-            f.write(f"{call.get('id')}\t{call.get('name')}\n")
+            f.write(f"{call.get('id')}\t{call.get('name')}\t{json.loads(answer)['decision']}\n")
+    return answer
+
+
+def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
+                 call: Mapping[str, Any]) -> str:
+    from .. import hook
+
     if "--selftest" in flags:
         args = call.get("args")
         args = args if isinstance(args, dict) else {}

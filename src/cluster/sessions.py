@@ -842,11 +842,22 @@ def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "clust
 # -- reconcile
 
 
-def read_roster(env: Mapping[str, str] | None = None) -> list[roster.Row]:
+def read_roster(env: Mapping[str, str] | None = None,
+                conn: sqlite3.Connection | None = None) -> list[roster.Row]:
     """One roster read per vendor this install runs, merged and filtered to the cluster's
-    rows (`roster.select`). The environment as given, as `roster.read` takes it"""
+    rows (`roster.select`). The environment as given, as `roster.read` takes it. With `conn`,
+    a vendor whose CLI is not on `PATH` and that has no live session in the store is skipped
+    (an install that runs only agy has no `claude`); one with a live session is read, and
+    its error stands"""
     base = os.environ if env is None else env
-    return [r for name in vendors.names() for r in roster.select(vendors.get(name).roster(base))]
+    names = vendors.names()
+    if conn is not None:
+        marks = ",".join("?" * len(TERMINAL))
+        live = {r[0] for r in conn.execute(
+            f"SELECT DISTINCT vendor FROM sessions WHERE state NOT IN ({marks})",
+            tuple(TERMINAL))}
+        names = [n for n in names if n in live or vendors.get(n).available(base)]
+    return [r for name in names for r in roster.select(vendors.get(name).roster(base))]
 
 
 @dataclass(frozen=True)

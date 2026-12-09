@@ -112,6 +112,10 @@ class Holder:
         self.waiting: dict[int, Any] = {}  # setup requests' responses
         self.turn: dict[str, Any] = {}
         self.stopping = False
+        self.loading = False  # inside session/load: its updates are the replay
+        # every permission request the holder answered, by tool call id, for the session's life
+        self.allowed: set[Any] = set()
+        self.rejected: set[Any] = set()
 
     # -- state and transcript
 
@@ -219,8 +223,12 @@ class Holder:
         meta = {"antigravity": {"systemPrompt": {"append": s["system_prompt"]}}}
         conv = self.state.get("conversation_id")
         if conv:
-            self.call("session/load", {"sessionId": conv, "cwd": s["cwd"], "mcpServers": [],
-                                       "_meta": meta})
+            self.loading = True
+            try:
+                self.call("session/load", {"sessionId": conv, "cwd": s["cwd"],
+                                           "mcpServers": [], "_meta": meta})
+            finally:
+                self.loading = False
             self.sid = conv
         else:
             got = self.call("session/new", {"cwd": s["cwd"], "mcpServers": [], "_meta": meta})
@@ -272,8 +280,7 @@ class Holder:
     def prompt(self, text: str) -> None:
         assert self.acp is not None
         if not self.pending:
-            self.turn = {"tools": {}, "allowed": set(), "asked": set(), "text": [],
-                         "usage": {}, "failure": None}
+            self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None}
             self.save(status="busy")
         self.record({"type": "user", "message": {"role": "user", "content": text}})
         self.pending.add(self.acp.request("session/prompt", {
@@ -294,10 +301,7 @@ class Holder:
         options = {o.get("kind"): o.get("optionId") for o in params.get("options") or []
                    if isinstance(o, dict)}
         want = "allow_once" if why is None else "reject_once"
-        if self.turn:
-            self.turn["asked"].add(tid)
-            if why is None and options.get(want):
-                self.turn["allowed"].add(tid)
+        (self.allowed if why is None and options.get(want) else self.rejected).add(tid)
         outcome = ({"outcome": "selected", "optionId": options[want]} if options.get(want)
                    else {"outcome": "cancelled"})
         self.acp.send({"id": msg["id"], "result": {"outcome": outcome}})
@@ -307,8 +311,12 @@ class Holder:
 
     def on_update(self, u: dict[str, Any]) -> None:
         kind = u.get("sessionUpdate")
+        if self.loading:
+            return  # the load's replay
         if not self.turn:
-            return  # a load's replay, or nothing running
+            if kind in ("tool_call", "tool_call_update"):
+                self.late_tool(u)
+            return
         if kind == "agent_message_chunk":
             content = u.get("content") or {}
             if isinstance(content, dict) and isinstance(content.get("text"), str):
@@ -319,12 +327,28 @@ class Holder:
             if u.get("status"):
                 seen["status"] = u["status"]
             if u.get("status") in ("completed", "failed"):
-                seen["output"] = str(u.get("rawOutput"))[:200]
+                seen["output"] = str(u.get("rawOutput"))
                 self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
                              "input": u.get("rawInput"), "status": u.get("status"),
                              "output": u.get("rawOutput")})
             if u.get("status") == "completed":
                 self.post_tool(u)
+
+    def late_tool(self, u: dict[str, Any]) -> None:
+        """A tool call update with no turn running (a call that went async ends after the
+        turn): recorded, and held to the same check; unaccounted, it pauses the order"""
+        tid = u.get("toolCallId")
+        status = u.get("status")
+        self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
+                     "input": u.get("rawInput"), "status": status, "late": True,
+                     "output": u.get("rawOutput")})
+        if status == "completed":
+            self.post_tool(u)
+        failure = self.check({"tools": {tid: {"name": u.get("name"), "status": status,
+                                              "output": str(u.get("rawOutput"))}}})
+        if failure is not None and not self.stopping:
+            self.save(failure={"code": failure[0], "detail": failure[1], "at": time.time()})
+            self.pause(*failure)
 
     def post_tool(self, u: dict[str, Any]) -> None:
         """The canonical PostToolUse; mail it delivered is prompted (agy injects it)"""
@@ -376,21 +400,28 @@ class Holder:
         self.save(status="idle")  # after Stop: `idle` here means the store has the turn's end
 
     def check(self, t: dict[str, Any]) -> tuple[str, str] | None:
-        """The per-turn check: a tool call that ran must have had the holder's allow and a
-        hook entry"""
-        hooked = set()
+        """The per-turn check. Every tool call agy reported (any status) ran, or may have,
+        unless a gate stopped it before it ran: the holder rejected its permission request
+        (the holder's own record), or the cluster's hook denied it (the hook's own record,
+        `hooks.log`, and agy's hook-denied marker together). Every other call must have had
+        the holder's allow and a hook entry"""
+        hooked: dict[str, str] = {}
         try:
-            hooked = {line.split("\t", 1)[0] for line in
-                      (self.d / "hooks.log").read_text().splitlines()}
+            for line in (self.d / "hooks.log").read_text().splitlines():
+                parts = line.split("\t")
+                hooked[parts[0]] = parts[2] if len(parts) > 2 else ""
         except OSError:
             pass
         for tid, seen in t["tools"].items():
-            if seen["status"] != "completed":
+            if tid in self.rejected and tid not in self.allowed:
                 continue
-            if tid not in t["allowed"]:
+            if (hooked.get(str(tid)) == "deny" and agy.HOOK_DENIED in str(seen.get("output"))
+                    and tid not in self.allowed):
+                continue
+            if tid not in self.allowed:
                 return ("agy_unguarded_tool_call",
                         f"{seen['name']} {tid} ran without the holder's allow")
-            if tid not in hooked:
+            if str(tid) not in hooked:
                 return "agy_hook_missing", f"{seen['name']} {tid} ran with no hook entry"
         return None
 
