@@ -15,10 +15,10 @@ their 5m/1h split, leave their calls unpriced; the priced part is summed and the
 `usd_total` is null, never 0, when no call could be priced.
 
 `usd_complete`: nothing is missing (the order ended, and every session of the order and its
-subagents, and the project lead's turns naming the order, counted and priced); `estimated`: some of it is
-apportioned (the client lead's share). The project lead's turns naming no order are no order's:
-`listing` reports them once per project (`reconciliation.projects`), with the identity orders +
-project-level leftovers = the reconciled total.
+subagents, and the project lead's turns naming the order, counted and priced); `estimated`:
+some of it is apportioned (the client lead's share). The project lead's turns naming no order
+are no order's: `listing` reports them once per project (`reconciliation.projects`), with the
+identity orders + project-level leftovers = the reconciled total.
 
 Times are what the store records: the order's push (`created_at`), release, first session,
 merge or other end (its `cluster_state` events), pauses (`orderwait.pauses`' spans, by the
