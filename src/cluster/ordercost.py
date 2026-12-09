@@ -460,13 +460,17 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
     # as before (`reconciliation.vs_cost_fields` reports any difference)
     mono = phases.monotone(evs)
     mono_end = phases.end_of(mono)
+    phase_end = (mono_end if mono_end is not None
+                 else times["ended_at"] if times["ended_at"] is not None else now)
+    order_evs = telemetry.order_events(conn, oid)
     phase_obj = phases.partition(
-        pushed=times["pushed_at"],
-        end=(mono_end if mono_end is not None
-             else times["ended_at"] if times["ended_at"] is not None else now),
+        pushed=times["pushed_at"], end=phase_end,
         released=times["released_at"], open_=times["ended_at"] is None, evs=mono,
         pauses=pause_spans(mono, now), waits=wait_spans,
-        reviews=telemetry.reviews_of(conn, oid), cost_times=times)
+        reviews=telemetry.reviews_of(conn, oid), cost_times=times,
+        ci_internal=phases.internal_ci_windows(order_evs, phase_end),
+        episodes=phases.flag_episodes(order_evs, phase_end, times["ended_at"] is None),
+        session_events=phases.has_session_events(order_evs))
     sub_state = subagents.load(conn, oid)
 
     roles: dict[str, dict[str, Any]] = {}

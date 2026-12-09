@@ -301,6 +301,9 @@ class Supervisor:
             rt.cluster_bin, path=(rt.env or os.environ).get("PATH")))
         self.pidless_since: dict[str, float] = {}
         self.blocked_since: dict[str, float] = {}
+        #: flag episodes recorded for their `stall_cleared` event (`sessions.reconcile_one`);
+        #: no decision reads it
+        self.episodes: dict[str, float] = {}
         #: session id -> (last turn end, ended): what `stage_turns` last counted
         self.turns: dict[str, tuple[float | None, bool]] = {}
         #: the subagents stage's memory (each order's counted ids, who was served last)
@@ -645,12 +648,21 @@ class Supervisor:
         out: dict[str, Any] = {}
         marks = ",".join("?" * len(handover.LIVE_SESSION))
         omarks = ",".join("?" * len(NON_TERMINAL_ORDER))
-        for s in conn.execute(f"SELECT s.session_id, s.order_id, s.claude_session_id,"
+        listed = conn.execute(f"SELECT s.session_id, s.order_id, s.claude_session_id,"
                               f" o.state AS order_state FROM"
                               f" sessions s JOIN orders o ON o.order_id = s.order_id WHERE"
                               f" s.state IN ({marks}) AND o.state IN ({omarks})"
                               f" ORDER BY s.created_at",
-                              (*handover.LIVE_SESSION, *NON_TERMINAL_ORDER)).fetchall():
+                              (*handover.LIVE_SESSION, *NON_TERMINAL_ORDER)).fetchall()
+        # flag episodes of sessions no longer listed (ended, their order ended) or whose order
+        # is paused / held / limited end now: one `stall_cleared` each, for the report;
+        # nothing below reads it
+        paused = {s["session_id"] for s in listed
+                  if s["order_state"] == "paused" or limited(conn, s["order_id"], now)}
+        sessions.end_gone_episodes(conn, self.episodes,
+                                   {s["session_id"] for s in listed} - paused, now,
+                                   paused=paused)
+        for s in listed:
             sid, oid = s["session_id"], s["order_id"]
             if limited(conn, oid, now) or self._over(oid):
                 continue
@@ -666,7 +678,8 @@ class Supervisor:
                         stall_after=self.config.stall_s,
                         blocked_window=self.config.blocked_s,
                         cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                        config=self.rt.claude_config, home=self.rt.home)
+                        config=self.rt.claude_config, home=self.rt.home,
+                        episodes=self.episodes)
             except sessions.SessionError as exc:
                 self._env_failure(conn, oid, exc, now)
                 out[sid] = {"error": exc.code}

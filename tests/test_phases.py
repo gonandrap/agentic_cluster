@@ -58,6 +58,11 @@ def _set_state(conn, state: str, oid: str = "o-1") -> None:
         conn.execute("UPDATE orders SET state = ? WHERE order_id = ?", (state, oid))
 
 
+def _main(v: dict[str, Any]) -> dict[str, Any]:
+    """A phase's own fields, its additive sub-parts left out (`phases.SUBPARTS`)"""
+    return {k: v[k] for k in ("net_s", "paused_s", "reason") if k in v}
+
+
 def _balanced(ph: dict[str, Any]) -> None:
     rc = ph["reconciliation"]
     assert rc["balanced"] is True, rc
@@ -154,8 +159,8 @@ def test_a_pause_that_starts_in_one_phase_and_ends_in_another(conn):
     _hold(conn, 450, "ready_for_main", False)
     _states(conn, (500, "ready_for_main", "merged", "merged"))
     ph = _cost(conn, 600)["phases"]
-    assert ph["review"] == {"net_s": 50.0, "paused_s": 50.0}
-    assert ph["work"] == {"net_s": (100 - 12) + 2 + 40, "paused_s": 100.0}
+    assert _main(ph["review"]) == {"net_s": 50.0, "paused_s": 50.0}
+    assert _main(ph["work"]) == {"net_s": (100 - 12) + 2 + 40, "paused_s": 100.0}
     assert ph["finishing"] == {"net_s": 10.0, "paused_s": 50.0}
     assert ph["waiting_for_merge"] == {"net_s": 50.0, "paused_s": 50.0}
     assert ph["paused_s"] == 250 and ph["paused_usage_limit_s"] == 150
@@ -178,7 +183,7 @@ def test_nested_and_repeated_pauses_count_each_second_once(conn):
     assert ph["paused_s"] == 50 + 30 + 20
     assert (ph["paused_usage_limit_s"], ph["paused_other_s"]) == (20, 80)
     assert ph["paused_s"] == c["paused_usage_limit_s"] + c["paused_other_s"]
-    assert ph["work"] == {"net_s": 300 - 10 - 100, "paused_s": 100.0}
+    assert _main(ph["work"]) == {"net_s": 300 - 10 - 100, "paused_s": 100.0}
     _balanced(ph)
 
 
@@ -187,7 +192,7 @@ def test_an_order_still_paused_now(conn):
     _states(conn, *BUILD, (100, "running", "paused", "usage_limit"))
     ph = _cost(conn, 1000)["phases"]
     assert ph["open"] is True and ph["wall_s"] == 1000
-    assert ph["work"] == {"net_s": 90.0, "paused_s": 900.0}
+    assert _main(ph["work"]) == {"net_s": 90.0, "paused_s": 900.0}
     assert ph["paused_s"] == 900
     _balanced(ph)
 
@@ -256,7 +261,8 @@ def test_orders_from_before_the_events_existed_are_null_with_a_reason(conn):
     assert ph["held"] == {"net_s": 10.0, "paused_s": 0.0}
     for k in ("work", "review", "review_repair", "ci_repair", "finishing",
               "waiting_for_merge"):
-        assert ph[k] == {"net_s": None, "paused_s": None, "reason": "no_state_events"}
+        assert _main(ph[k]) == {"net_s": None, "paused_s": None, "reason": "no_state_events"}
+        assert all(ph[k][x] is None for x in phases.SUBPARTS.get(k, ()))  # null as the phase
     assert ph["complete"] is False and ph["reconciliation"]["unplaced_s"] == 490
     _balanced(ph)
 

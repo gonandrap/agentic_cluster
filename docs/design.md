@@ -157,6 +157,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `guard_unknown` | additive (3.2): `count, since, detail`: the push guard could not read the clone's git config (its `git` killed or timed out) `count` ticks in a row, `Config.guard_unknown_after` (default 5); once per streak; nothing held, nothing let through |
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`, `worker_idle`, additive `review_stuck`, `turn_error`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr`; `worker_idle` (3.11, once per idle turn of a running task's worker); `review_stuck` (3.10, once per PR head past its re-drives): also `pr, head_sha, redrives, why`; `turn_error` (3.10, once per session past its error re-drives): also `redrives, error`. `minutes` counts unpaused time only |
+| `stall_cleared` | additive: the end of a `blocked` / `stalled` flag episode (`sessions._watch`): `session_id, role, task_id, reason, since` (the flag's `stalled` event time), `last_seen` (last seen flagged), `until` (first seen not), `why` (`activity`, `unblocked`, `session_gone`, `not_live`, `resting`, `usage_limit`, `lead_waiting`, `superseded`, `restart`, `order_paused`), `end_estimated` (a restarted supervisor guessed the end: the report keeps its time apart, never in blocked / stalled). Read only by the report; changes no decision; consumers that do not know it ignore it |
 | `review_redrive` | additive (3.10 "Review re-drive"): `task_id, pr, head_sha, session_id` (the reviewer that would not act), `action` (`woken`: mailed its assignment; `respawned`: ended, a fresh reviewer spawned), `reason` (`resumed`: idle since before the order's last resume; `api_error`; `usage_limit` (one whose reset passed); `idle`; `ended`, `lost`: gone without a verdict), `detail, redrives` (the count for this head, this one included) |
 | `final_read_failing` | additive (3.10 "Reading the PR to `main`"): `pr, state, since, fails, error`: the supervisor's read of the PR to the default branch has failed in a row for an hour (`queue.READ_FAIL_REPORT_S`); once per streak; `cluster doctor` lists the order under `final_read_failing` with a problem line until a read answers |
 | `order_wait` | `phase` (`started`, `ended`), `since, edges, on` (the holding edge ids and the orders they point at); `until, waited_s, paused_s, reason` on `ended` (`until`: when the last holding edge stopped holding, its drop or its target's merge, so a merge during a pause ends the wait then; `waited_s` unpaused time only) (`ready for main`, `left finishing for <state>`): an order held at `finishing` by other orders (2.5, 3.9), recorded by the merge queue once per wait |
@@ -288,6 +289,8 @@ never estimated. A PR object also carries:
 | `review_rounds` | verdicts given on it (its applied `review` commands, so older orders count too) |
 | `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` a reported usage (below) or null when none was counted. `started_at`: when that review started, the reviewer session's spawn for the PR (its row's `created_at`, else the `reviewed` event's `started_at`, else the session's first event; null when none, or when later than the verdict); `verdict_at`: when the `review` verb ran; `duration_s` = verdict_at - started_at |
 | `ci_red_repairs` | its moves to `repair` with reason `ci_red` |
+| `ci_red_repair_time_s`, `ci_red_repair_time_net_s`, `ci_red_repair_time_paused_s`, `ci_red_repairs_open`, `ci_red_repair_spans` | additive: those repairs timed. Each runs from the task's move to `repair` (`ci_red`: the queue sends it back to its worker) to its next move to `in_queue` (the repaired head pushed and delivered, CI pending again: `repaired`); one with no later push runs to the task's end (`failed`, `cancelled`) or the order's end / now and is `open` (counted in `ci_red_repairs_open`). Gross, then split by the order's pauses (`orderwait.pauses`): net + paused = gross. `ci_red_repair_spans`: `[{task_id, since, until, outcome, open}]`. A per-PR figure: in `cost.phases` only the part that falls in `work` is `work.ci_repair_internal_s`. `totals` sums the four numbers over the task PRs |
+| `review_blocked_s`, `review_blocked_episodes`, `review_stalled_s`, `review_stalled_episodes`, `review_active_s`, `review_episodes_end_unknown` | additive (a SUM per review, not the phase's union; flags with no known end are counted in `review_episodes_end_unknown`, never timed): `review_time_net_s` split by its reviewers' flag episodes ("Order phases", sub-parts): the seconds of each review (start -> verdict, the order's pauses taken out: the pause wins) its reviewer session was flagged `blocked` / `stalled`, the episodes that gave it a second, and the rest (`active`); summed over its reviews, and per round and order over the reviewed PRs. Null when a review's start is unknown, or, with `review_sessions_reason: no_session_events`, when the order has no `session` event (its sessions' history is not in the store), never 0 |
 | `redrives` | additive: its `review_redrive` events, each a reviewer that would not act woken or replaced by code (3.10 "Review re-drive"); never a review round, which only a verdict makes |
 | `opened_at` | the row's creation (`delivered`) |
 | `first_review_at` | kept for compatibility, meaning unchanged: the first verdict (= `first_verdict_at`) |
@@ -528,6 +531,54 @@ What the store does not have is null with a reason, never 0, and its seconds are
 every state-derived phase) or `review_start_unknown` (a review whose start is unknown: `work`,
 `review`, `review_repair`). Cost: one sort of the span boundaries, then one pass.
 
+**Sub-parts** (additive; not phases). Two phases carry a breakdown of their own `net_s`, computed
+in the same pass: a sub-part never moves a second from one phase to another, never exceeds its
+phase's `net_s`, and leaves every phase's `net_s`/`paused_s`, the identity and every other field
+as they were. A paused second is in no sub-part (the pause wins); a sub-part of a null phase is
+null.
+
+- `work.ci_repair_internal_s`: the `work` seconds in which an internal task PR's CI-red repair
+  was under way. A repair: the task's `task_state` move to `repair` with reason `ci_red` (the
+  queue sends it back to its worker) -> its next move to `in_queue` (the repaired head pushed
+  and delivered: CI pending again), or, with no later push, -> its end state (`failed`,
+  `cancelled`) or the order's end / now (`open`). `work.ci_repairs_internal` counts the repairs
+  (= `totals.ci_red_repairs`), `work.ci_repairs_internal_open` those open. Seconds of a repair
+  that fall in another phase (a review of another PR under way, a pause) stay there: the PR's own
+  `ci_red_repair_time_*_s` count the whole repair. The final PR's CI repair stays the
+  `ci_repair` phase; the report's CI repair time is the two added.
+- `work` and `review`: `blocked_s`, `stalled_s` (with `blocked_episodes`, `stalled_episodes`: the
+  episodes that gave the phase at least one second) and `active_s` = `net_s` - `blocked_s` -
+  `stalled_s`. The seconds a session of the phase's roles (`review`: reviewers; `work`: workers
+  and integrators; a lead's flags are not counted) was in a flag episode for `blocked` (the roster
+  said `blocked` for `BLOCKED_WINDOW_S`) or `stalled` (`working` with no hook activity for
+  `STALL_S`); blocked wins over stalled at the same second. An **episode** is read from the
+  `stalled` events (`sessions._watch`, reasons `blocked` / `stalled`, `surfaced: true` re-reports
+  left out; the other reasons, such as `review_stuck` or `worker_idle`, are not flags of a running
+  turn) and their `stall_cleared` events (the events table): a flag with its clear (the same
+  session, `since` = the flag's time) runs flag -> the clear's `until`. A clear with
+  `end_estimated` (a restarted supervisor guessed the end) is never added to `blocked_s` /
+  `stalled_s` nor taken from `active_s`: it is counted in `episodes_end_estimated` and its
+  seconds (the same union, the pause winning) reported apart as `end_estimated_s`. Without a clear (events from before `stall_cleared`): per
+  session, sorted by time (a few seconds out of order are read in time order), consecutive flags
+  for the same reason each at most `EPISODE_GAP_S` = 180 s after the one before are one episode,
+  first -> last (the old once-a-minute `blocked` loop: 66 s apart on the live case). A SINGLE flag
+  with no clear has an unknown end: it is counted in `episodes_end_unknown`
+  (`episodes_end_unknown_reason: episode_end_unknown`), its time is null and left out of
+  `blocked_s` / `stalled_s`, never stretched to a verdict or to now. Except an open episode: on an
+  open order, the newest flag of a session still live (no `session` event ended it), with no
+  clear yet, runs to now and is `open`. The detection delay before the first flag
+  (`BLOCKED_WINDOW_S`, `STALL_S`) is not counted. With no `session` event at all for the order
+  (orders from before they were recorded) these are null with `sessions_reason:
+  no_session_events`, never 0.
+- **Union vs sum.** A phase's `blocked_s` / `stalled_s` is a UNION over its sessions: a second in
+  which two reviewers are blocked counts once, and never more than the phase's `net_s`. The
+  per-PR `review_blocked_s` (and `review_stalled_s`, `review_active_s`) and their `totals` are a
+  SUM per review and per PR: the same second counts once per review it falls in. They agree when
+  reviews do not overlap; otherwise the totals can exceed `cost.phases.review.blocked_s`.
+
+The report prints a phase whose session was flagged as "active (+ blocked, stalled)", and the CI
+repair time as the final PR's plus the task PRs'.
+
 Field names: `review_time_s`, `repair_time_s` and the order cost's time fields keep their meaning
 and values (gross: `status`, the golden report test and these docs read them); the net figures
 are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration of the contract.
@@ -536,6 +587,11 @@ are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration o
 `orders` and `open_orders` (open orders are included, measured to now), per phase (and `paused`)
 the NET seconds `{orders, total_s, mean_s, median_s, excluded_null}` (an order whose figure is
 null is left out of that phase and counted in `excluded_null`), and `ci_repairs`, their sum.
+Additive: `subparts: {work: {ci_repair_internal, blocked, stalled, active, ci_repairs_internal,
+ci_repairs_internal_open, blocked_episodes, stalled_episodes, episodes_end_unknown, end_estimated,
+episodes_end_estimated}, review: {blocked, stalled, active, blocked_episodes, stalled_episodes,
+episodes_end_unknown, end_estimated, episodes_end_estimated}}`, each time figure in the same `{orders, total_s, mean_s,
+median_s, excluded_null}` form and each count a sum.
 
 `report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
 `overall`, `store` (every cluster-session call of the listed orders, own transcripts and
@@ -635,7 +691,22 @@ resumed after an interruption or woken by mail): reconcile sets `stalled_at` and
 stops saying so for less than `sessions.BLOCKED_QUIET_S` (5 minutes); only after a longer clear
 can a new block emit a new event (**fact, live use:** a session blocked on a prompt emitted one
 about every 66 s, 68 in all). The episode is the supervisor process's memory (the caller's
-`blocked_since` map): a restart may emit one more;
+`blocked_since` map): a restart may emit one more. Each `blocked` / `stalled` episode ends with
+one `stall_cleared` event (read only by the report; no decision reads it or the separate
+`episodes` map that records it): on hook activity, the roster no longer saying `blocked` (its end
+is when it was first seen not saying so), the session ending or no longer live, its replacement,
+the order ending or pausing, a usage limit, a lead waiting on others. An episode ended because
+its session is no longer observed (ended, replaced, not live, resting, its order paused or
+ended) ends when its condition was last seen true, or at the session's recorded end (its move
+to a terminal state, else `stopped_at`) when that is later and not after now, never at the
+tick. A restarted supervisor, at its first tick for a listed session whose newest flag has no
+clear, carries the episode on if the condition still holds, else writes the clear with the best
+known end and `end_estimated: true` (blocked: its last re-flag, `stalled_at`; silent: the first
+`session` event of it after the flag, else its last hook activity, else its end; never before
+the flag nor after the session's end or now); once per process, a session no longer listed
+(it ended while the supervisor was down) whose newest flag since the store's first
+`stall_cleared` has no clear gets one at its recorded end, `end_estimated: true`. The `episodes`
+map drops every key of a session once it is gone;
 the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
 event (`surfaced: true`) for the client. Every one of these minutes is unpaused time
 (`orderwait.unpaused`): time the order spent paused or held in place is nobody's silence, and a
