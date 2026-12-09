@@ -97,7 +97,7 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
         table = prices.load()
         now = db.now()
         tel = telemetry.order_telemetry(conn, o, table, now)
-        srows = conn.execute("SELECT session_id, role, task_id, state, usage FROM sessions"
+        srows = conn.execute("SELECT session_id, role, task_id, state, vendor, usage FROM sessions"
                              " WHERE order_id = ? ORDER BY created_at", (order_id,)).fetchall()
         rows = conn.execute("SELECT number, task_id, base, state, ci_state, review_state FROM"
                             " prs WHERE order_id = ? ORDER BY number", (order_id,)).fetchall()
@@ -120,14 +120,15 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
     if waiting is not None:
         waited += float(waiting["waited_s"])
     return {"ok": True, "contract": CONTRACT, "order_id": order_id, "title": o["title"],
-            "state": o["state"], "main_pr": o["main_pr"], "prs": prs, "rounds": tel["rounds"],
+            "state": o["state"], "vendor": o["vendor"], "main_pr": o["main_pr"], "prs": prs,
+            "rounds": tel["rounds"],
             "totals": tel["totals"], "waiting": waiting, "order_waits": ended,
             "waited_on_orders_s": round(waited, 1),
             "client_lead": lead,
             "client_lead_project": leadview.project_block(client, o["project"], table),
             "prices": table.describe(), "cost": cost,
             "sessions": [{"session_id": s["session_id"], "role": s["role"],
-                          "task_id": s["task_id"], "state": s["state"],
+                          "task_id": s["task_id"], "state": s["state"], "vendor": s["vendor"],
                           "usage": telemetry.session_usage(s["usage"]),
                           "subagents": tel["subagents"].get(s["session_id"]),
                           **tel["sessions"][s["session_id"]]} for s in srows]}
