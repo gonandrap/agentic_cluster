@@ -250,3 +250,18 @@ def test_a_record_whose_cli_runs_on_unverified_is_untouched(tmp_path):
             os.kill(pid, signal.SIGKILL)
         cli.kill()
         cli.wait()
+
+
+def test_the_stop_log_does_not_say_nothing_was_killed_when_the_group_kill_killed(
+        tmp_path, monkeypatch):
+    """N7 (e2e): the turn's tree was already gone (the CLI exited on SIGTERM) and the group
+    kill took the tool commands; the log said "nothing of the turn's tree killed" anyway"""
+    h = host.Host(tmp_path)
+    h.tree, h.groups, h.child_start = {4242: "start"}, {4243: "start"}, "cli-start"
+    monkeypatch.setattr(host, "kill_tree", lambda *_a, **_k: [])
+    monkeypatch.setattr(host, "kill_groups", lambda *_a, **_k: [4243])
+    h._kill_turn()  # noqa: SLF001
+    h.log.close()
+    log = (tmp_path / "host.log").read_text()
+    assert "killed the turn's process groups [4243]" in log
+    assert "nothing of the turn's tree killed" not in log

@@ -350,8 +350,8 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     started.forEach(function (c) { sec.appendChild(clusterView(c, name)); });
     add(sec, graphView(p.graph));
     if (p.finished.length) add(sec, [el("h4", {text: "finished (failed until purged; others for a day)"}),
-      table(["order", "title", "state", "reason", "PR to main", "when"], p.finished.map(function (f) {
-        return el("tr", null, td(el("code", {text: f.order_id})), td(f.title, "wrap"), td(badge(f.state)),
+      table(["order", "vendor", "title", "state", "reason", "PR to main", "when"], p.finished.map(function (f) {
+        return el("tr", null, td(el("code", {text: f.order_id})), td(f.vendor || ""), td(f.title, "wrap"), td(badge(f.state)),
           td(f.reason || ""), td(prLink(f.main_pr, f.main_pr_url)), td(rel(f.updated_at)));
       }))]);
     return sec;

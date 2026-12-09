@@ -1192,7 +1192,7 @@ class Host:
             self.note(f"killed the turn's process groups {groups}")
         if killed:
             self.note(f"killed the turn's processes {killed}")
-        elif self.tree:
+        elif self.tree and not groups:  # the group kill took them (N7)
             self.note(f"nothing of the turn's tree killed (cli alive: {alive}, started "
                       f"{self.child_start!r}): {sorted(self.tree.items())[:20]}")
         if child is not None:

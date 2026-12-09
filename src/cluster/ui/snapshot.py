@@ -122,7 +122,11 @@ def _session_extra(row: sqlite3.Row, task_titles: dict[str, str], bundle: str | 
             "model": row["model"], "effort": row["effort"], "respawns": row["respawns"],
             "created_at": row["created_at"], "last_turn_at": row["last_turn_at"],
             "last_hook_at": row["last_hook_at"], "last_activity": max(times),
-            "waiting_since": row["waiting_since"], "stalled_at": row["stalled_at"],
+            "waiting_since": row["waiting_since"],
+            # until the CLI's ids are recorded, `stalled_at` holds the start's claim
+            # (`sessions._claim`), not a stall (N6b)
+            "stalled_at": (row["stalled_at"] if row["claude_session_id"] is not None
+                           or row["state"] != "spawning" else None),
             "start_context_target": target_for(row["bundle"] or bundle, row["role"])}
 
 
@@ -211,6 +215,7 @@ def _finished(conn: sqlite3.Connection, project: str, now: float) -> list[dict[s
         " ORDER BY updated_at DESC, rowid DESC LIMIT ?",
         (project, *terminal, now - FINISHED_WINDOW_S, FINISHED_MAX))
     return [{"order_id": r["order_id"], "cluster_id": r["cluster_id"],
+             "vendor": status._vendor(r),  # noqa: SLF001 - the one reading of an old store
              "title": _clip(r["title"], TITLE_MAX), "state": r["state"], "reason": r["reason"],
              "main_pr": r["main_pr"], "updated_at": r["updated_at"],
              "main_pr_url": _main_pr_url(conn, r["order_id"], r["main_pr"], {})}

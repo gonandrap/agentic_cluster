@@ -560,3 +560,29 @@ def test_the_page_shows_the_vendor_of_each_order_and_session(conn, cluster_home)
     html = server.page_html().decode()
     assert '"vendor ", c.vendor' in html and "td(s.vendor" in html
     assert '["role", "vendor", "state"' in html
+
+
+def test_the_finished_table_shows_each_orders_vendor(conn, cluster_home):
+    """N6a (e2e): the FINISHED table had no vendor column"""
+    build_rich(conn)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET vendor = 'agy' WHERE order_id = 'o-fail'")
+    [f] = snap(cluster_home)["projects"]["p"]["finished"]
+    assert f["vendor"] == "agy"
+    html = server.page_html().decode()
+    assert '["order", "vendor", "title", "state", "reason", "PR to main", "when"]' in html
+    assert "td(f.vendor" in html
+
+
+def test_a_spawning_session_whose_start_is_claimed_is_not_stalled(conn, cluster_home):
+    """N6b (e2e): a reviewer at `spawning` read `stalled` at once: `stalled_at` holds the
+    start's claim (`sessions._claim`) until the CLI's ids are recorded, not a stall"""
+    build_rich(conn)
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET stalled_at = NULL WHERE session_id = 's-w1'")
+    session(conn, "s-rv", "o-run", "reviewer", "spawning", task_id="t-b", stalled_at=NOW - 1)
+    s = snap(cluster_home)
+    assert not [n for n in s["needs_you"] if n["kind"] == "stalled"]
+    [rv] = [x for c in s["projects"]["p"]["clusters"] for t in c["tasks"]
+            for x in t["sessions"] if x["session_id"] == "s-rv"]
+    assert rv["stalled_at"] is None
