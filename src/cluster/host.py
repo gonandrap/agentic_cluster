@@ -268,11 +268,53 @@ def lstart_epoch(start: Any) -> float | None:
         return None
 
 
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _boot_time() -> int | None:
+    """Linux: the boot time `/proc/stat` records (`btime`, fixed while the system runs)"""
+    global _BTIME
+    if _BTIME is None:
+        try:
+            for line in Path("/proc/stat").read_text().splitlines():
+                if line.startswith("btime "):
+                    _BTIME = int(line.split()[1])
+                    break
+        except (OSError, ValueError, IndexError):
+            return None
+    return _BTIME
+
+
+_BTIME: int | None = None
+
+
+def _proc_lstart(pid: int) -> str | None:
+    """Linux: a process's start time from `/proc` (the boot time plus its start ticks), in
+    `ps -o lstart=`'s form. Not `ps`: procps takes the boot time as the clock minus the
+    uptime on each call, so its `lstart` of one process can differ by a second from one call
+    to the next, and a recorded start then no longer matches a fresh one"""
+    from .procs import start_ticks
+
+    ticks, boot = start_ticks(pid), _boot_time()
+    if ticks is None or boot is None:
+        return None
+    t = time.localtime(boot + ticks // os.sysconf("SC_CLK_TCK"))
+    return (f"{_DAYS[t.tm_wday]} {_MONTHS[t.tm_mon - 1]} {t.tm_mday} "
+            f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} {t.tm_year}")
+
+
+def _procfs() -> bool:
+    return sys.platform.startswith("linux") and Path("/proc/self/stat").exists()
+
+
 def proc_start(pid: Any) -> str | None:
-    """A process's start time as `ps -o lstart=` prints it (portable: no `/proc`); None when
-    there is no such process"""
+    """A process's start time as `ps -o lstart=` prints it (C locale, blanks squeezed); None
+    when there is no such process. From `/proc` on Linux (`_proc_lstart`), else from `ps`"""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return None
+    if _procfs():
+        return _proc_lstart(pid)
     try:
         p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
                            text=True, timeout=10, env=PS_ENV)
@@ -317,6 +359,9 @@ def proc_starts(pids: list[int]) -> dict[int, str]:
     pids = [p for p in pids if isinstance(p, int) and p > 1]
     if not pids:
         return {}
+    if _procfs():
+        found = {p: _proc_lstart(p) for p in pids}
+        return {p: s for p, s in found.items() if s is not None}
     try:
         out = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))],
                              capture_output=True, text=True, timeout=10, env=PS_ENV).stdout

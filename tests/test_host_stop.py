@@ -134,6 +134,29 @@ def test_lstart_parses_in_the_c_locale():
     assert host.lstart_epoch("x") is None and host.lstart_epoch(None) is None
 
 
+def test_a_start_time_is_the_same_on_every_look():
+    """A recorded start matches a fresh one (Linux: procps' `lstart` moved by a second from
+    one call to the next, so a recorded tree never matched and a stop killed nothing)"""
+    pid = os.getpid()
+    first = host.proc_start(pid)
+    assert first is not None
+    for _ in range(20):
+        assert host.proc_start(pid) == first
+        assert host.proc_starts([pid]) == {pid: first}
+    assert abs(host.lstart_epoch(first) - (time.time() - _age(pid))) < 3  # type: ignore[operator]
+
+
+def _age(pid: int) -> float:
+    """Seconds since `pid` started, by `ps -o etime=` (portable)"""
+    out = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True,
+                         text=True, env={"LC_ALL": "C", "PATH": os.environ["PATH"]}).stdout
+    secs = 0.0
+    days, _, rest = out.strip().rpartition("-")
+    for part in rest.split(":"):
+        secs = secs * 60 + float(part)
+    return secs + (float(days) * 86400 if days else 0.0)
+
+
 def test_a_dead_cli_s_orphan_is_killed_only_if_it_started_after_the_turn(tmp_path):
     pid = _orphan(tmp_path)
     try:
