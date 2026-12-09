@@ -25,7 +25,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import gitcmd, harness, host
+from .. import gitcmd, harness, host, layout
 from . import HookContext, HookReply, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (agy 1.5.25)
@@ -252,14 +252,20 @@ def tree_root(cwd: str) -> str:
     return f"{os.path.realpath(cwd)}/{AGENTS_DIR}"
 
 
-def tracked(base: str, paths: Iterable[str]) -> list[str]:
-    """Those of `paths` (relative to the tree `base`) that the tree's checked-out commit
-    tracks, by `gitcmd.hardened` (no repository-controlled program runs)"""
+def tracked(git_dir: str, branch: str, paths: Iterable[str]) -> list[str]:
+    """Those of `paths` (relative to the tree's root) that `branch`'s commit in the clone's
+    repository `git_dir` (from the cluster layout, never found from the tree) tracks, by
+    `gitcmd.hardened`; [] when the branch does not resolve"""
     paths = sorted(paths)
-    if not paths:
+    if not paths or not branch or branch.startswith("-"):
         return []
     try:
-        p = gitcmd.hardened(base, "ls-tree", "-z", "--full-tree", "--name-only", "HEAD",
+        rev = gitcmd.hardened(git_dir, "rev-parse", "--verify", "--quiet",
+                              f"refs/heads/{branch}^{{commit}}")
+        commit = rev.stdout.decode("ascii", "replace").strip()
+        if rev.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+            return []
+        p = gitcmd.hardened(git_dir, "ls-tree", "-z", "--full-tree", "--name-only", commit,
                             "--", *paths)
     except (OSError, subprocess.SubprocessError):
         return []
@@ -323,7 +329,9 @@ class Agy(hosted.Hosted):
         base = os.path.dirname(root)
         spec["file_hashes"] = {p: host.sha256_text(t) for p, t in files.items()}
         spec["rule_baseline"] = host.rule_hashes(base, ctx.cwd, RULE_FILES)
-        spec["tracked_rules"] = tracked(base, spec["rule_baseline"])
+        spec["tracked_rules"] = tracked(
+            str(layout.clone_dir(ctx.cluster_id, Path(ctx.cluster_home)) / ".git"),
+            ctx.branch, spec["rule_baseline"]) if ctx.cluster_id else []
         return hosted.HostedComposed(spec, [], {}, ctx.settings_path, host_dir=str(d),
                                      files=files)
 

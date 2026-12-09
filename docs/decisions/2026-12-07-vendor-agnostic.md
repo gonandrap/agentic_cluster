@@ -881,9 +881,11 @@ process a turn left or another session of the tree). After a turn a difference p
 change or removal of a regular file the tree's commit tracked at composition, by a role that
 edits (worker, integrator): an ordinary working-tree edit, reviewed with the rest of the diff.
 (d) The host runs no git: "tracked" is `tracked_rules`, computed by the supervisor at
-composition with `gitcmd.hardened` (`git ls-tree HEAD`; no system or global configuration,
-`core.fsmonitor=false`, hooks off, no replace objects, a minimal environment, no stdin), since
-the tree's index and configuration are the session's to write. Turned down: forbidding any
+composition with `gitcmd.hardened`: the clone's git dir from the cluster layout, given and
+never found from the tree, no work tree; the commit the session's branch names, then `ls-tree
+<commit> -- <paths>`; no system or global configuration, fsmonitor, hooks, replace objects,
+lazy fetch, transports, ssh or askpass, a minimal environment, no stdin. The clone's own
+`.git/config` is still read (G10, supervisor-side git hardening, open). Turned down: forbidding any
 change (a repository may keep its own AGENTS.md current), trusting tracked files for every role
 (a lead or reviewer edits nothing), asking the worktree's index from the host (it runs code the
 session wrote) and accepting `cluster-<role>.md` for every role (a session could plant another

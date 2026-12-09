@@ -428,30 +428,50 @@ def test_a_rule_file_changed_between_turns_pauses_before_the_next(conn, made, fa
     assert len(fake_agy.calls()) == 1
 
 
-def test_the_hardened_git_runs_no_repository_program(tmp_path):
-    """`gitcmd.hardened` (agy's tracked rule files): a session-written `core.fsmonitor` or
-    hook never runs"""
-    from cluster import gitcmd
-
-    tree = tmp_path / "t"
-    tree.mkdir()
-    _git(tree, "init", "-q")
-    marker = tmp_path / "ran"
-    (tree / "GEMINI.md").write_text("r")
-    _git(tree, "add", "GEMINI.md")
-    _git(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "r")
-    _git(tree, "config", "core.fsmonitor", f"touch {marker}; false")
-    (tree / "GEMINI.md").write_text("changed")
-    subprocess.run(["git", "-C", str(tree), "status"], capture_output=True)
-    assert marker.exists()  # a plain git runs it
-    marker.unlink()
-    assert gitcmd.hardened(tree, "status", "--porcelain").returncode == 0
-    assert agy.tracked(str(tree), ["GEMINI.md", "AGENTS.md"]) == ["GEMINI.md"]
-    assert not marker.exists()
-
-
 def _git(tree: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(tree), *args], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("where", ["clone", "worktree"])
+def test_the_hardened_git_runs_no_program_the_repository_names(tmp_path, where):
+    """`gitcmd.hardened` (agy's tracked rule files): a `core.fsmonitor`, `core.sshCommand`,
+    hook or alias a session wrote in the clone's or a worktree's config never runs; the
+    repository is the clone's git dir, given, never found from the tree"""
+    from cluster import gitcmd
+
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _git(clone, "init", "-q", "-b", "trunk")
+    (clone / "GEMINI.md").write_text("r")
+    _git(clone, "add", "GEMINI.md")
+    _git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "r")
+    _git(clone, "branch", "work/t")
+    wt = tmp_path / "wt"
+    _git(clone, "worktree", "add", "-q", str(wt), "work/t")
+    target = clone if where == "clone" else wt
+    marker = tmp_path / "ran"
+    cmd = f"touch {marker}; false"
+    if where == "worktree":
+        _git(clone, "config", "extensions.worktreeConfig", "true")
+    scope = ["--worktree"] if where == "worktree" else []
+    for key, value in (("core.fsmonitor", cmd), ("core.sshCommand", cmd),
+                       ("alias.ls-tree", f"!{cmd}"), ("alias.rev-parse", f"!{cmd}"),
+                       ("core.pager", cmd)):
+        _git(target, "config", *scope, key, value)
+    hooks = clone / ".git" / "hooks"
+    (hooks / "post-checkout").write_text(f"#!/bin/sh\n{cmd}\n")
+    (hooks / "post-checkout").chmod(0o755)
+    (target / "GEMINI.md").write_text("changed")
+    subprocess.run(["git", "-C", str(target), "status"], capture_output=True)
+    assert marker.exists()  # a plain git runs the session's program
+    marker.unlink()
+    git_dir = str(clone / ".git")
+    assert gitcmd.hardened(git_dir, "status", "--porcelain").returncode != 0  # no work tree
+    assert agy.tracked(git_dir, "work/t", ["GEMINI.md", "AGENTS.md"]) == ["GEMINI.md"]
+    assert agy.tracked(git_dir, "trunk", ["GEMINI.md"]) == ["GEMINI.md"]
+    assert agy.tracked(git_dir, "no/such", ["GEMINI.md"]) == []
+    assert gitcmd.hardened(git_dir, "fetch", "ssh://example.invalid/x").returncode != 0
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize(("role", "tracked", "change", "paused"), [

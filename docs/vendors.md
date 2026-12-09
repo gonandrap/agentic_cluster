@@ -337,7 +337,9 @@ named under "Never").
   remove one the tree's commit tracked at composition (it then reaches the next turn's rules
   and the review's diff, as any source change does); any other change pauses, and the pause
   holds until the file is restored. A rule file above the tree's root (the user's own
-  directories) is not watched. The host rewrites the files before every turn and pauses
+  directories) is not watched. Which rule files are tracked is read once, at composition, from
+  the clone's git dir with a hardened git that runs no program the repository names; it still
+  reads the clone's `.git/config` and refs, which a session can write (G10, open). The host rewrites the files before every turn and pauses
   the order when a turn changed them or put a link on their way. A change made and undone
   within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
   writes and reads them by descriptors from the tree down, never following a link, and kills
