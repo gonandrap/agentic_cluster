@@ -821,6 +821,7 @@ class Host:
         kills its tool command itself and records the turn)"""
         self._record_tree(child)
         self.interrupted = True
+        self.note(f"stopping the turn: {len(self.tree)} process(es) of its tree seen")
         try:
             child.send_signal(self.adapter(self._spec).stop_signal)
         except OSError:
@@ -839,7 +840,7 @@ class Host:
                            turn_start=self.child_start)
         if killed:
             self.note(f"killed the turn's processes {killed}")
-        elif self.tree:
+        else:
             self.note(f"nothing of the turn's tree killed (cli alive: {alive}, started "
                       f"{self.child_start!r}): {sorted(self.tree.items())[:20]}")
         if child is not None:
