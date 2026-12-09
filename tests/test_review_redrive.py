@@ -8,6 +8,7 @@ recovers by itself; `cluster doctor`, `inbox` and `status` name the stall"""
 import json
 
 import pytest
+from queue_fix import pr_number
 from supfix import ORDER, SupWorld, make
 
 from cluster import commands_apply as ca
@@ -486,7 +487,8 @@ def test_the_queue_tick_takes_the_re_drive_settings():
 
 
 def _views_of(fake_gh, number: int) -> int:
-    return len([c for c in fake_gh.calls() if c["argv"][:3] == ["pr", "view", str(number)]])
+    return len([c for c in fake_gh.calls() if c["argv"][:2] == ["pr", "view"]
+                and pr_number(c["argv"]) == number])
 
 
 def test_queued_prs_ci_is_polled_while_the_taken_pr_waits_on_review(conn, cli, fake_claude,
@@ -518,3 +520,54 @@ def test_queued_prs_ci_is_polled_while_the_taken_pr_waits_on_review(conn, cli, f
     assert _views_of(fake_gh, second) == reads
     _verdict(w, rev, first)
     w.until(lambda: _integrated(w, tids[0]))
+
+
+# -- a reviewer that is waiting legitimately is not woken (bounded)
+
+
+def test_an_idle_reviewer_the_roster_reports_busy_is_not_woken_until_the_ceiling(
+        conn, cli, fake_claude, fake_gh, tmp_path):
+    """Its turn ended but its process is busy (the CLI is still working for it): never woken
+    while so, until `BUSY_CEILING_S` of its idle clock, so a hung process cannot hide"""
+    w = make(conn, cli, fake_claude, fake_gh, tmp_path, reviewer_idle_s=300)
+    lead, tid = _setup(w)
+    number, rev = _assigned(w, tid)
+    _idle_with_work(w, rev)
+    w.claude.set_state(w.session(rev)["short_id"], "working", status="busy")
+    w.tick()
+    idle_from = w.now
+    for _ in range(6):  # 30 minutes: far past `reviewer_idle_s`
+        w.tick(advance=300)
+    assert _redrives(w) == []
+    assert w.session(rev)["state"] == "idle"
+    w.until(lambda: len(_redrives(w)) == 1, rounds=10, green=False, advance=600)
+    [r] = _redrives(w)
+    assert (r["action"], r["reason"], r["session_id"]) == ("woken", "idle", rev)
+    assert w.now - idle_from >= redrive.BUSY_CEILING_S
+
+
+def test_an_idle_reviewer_waiting_on_a_background_task_is_not_woken(conn, cli, fake_claude,
+                                                                    fake_gh, tmp_path):
+    """Its turn ended with a background command running: the CLI wakes it when the command
+    ends (a task notification), so the re-drive waits for that; after it, the normal rule"""
+    w = make(conn, cli, fake_claude, fake_gh, tmp_path, reviewer_idle_s=300)
+    lead, tid = _setup(w)
+    number, rev = _assigned(w, tid)
+    short = w.session(rev)["short_id"]
+    w.claude.tool(short, "Read", {"file_path": "a.txt"})
+    call = w.claude.bash(short, "true", background=True)
+    assert not call.blocked, call.reason
+    w.end_turn(rev)
+    # the roster no longer says busy: only the transcript tells it waits
+    w.claude.set_state(short, "done", status="idle")
+    w.tick()
+    assert w.session(rev)["state"] == "idle"
+    for _ in range(6):
+        w.tick(advance=300)
+    assert _redrives(w) == []
+    w.claude.finish_background(short)  # the task notification: the wake turn
+    w.end_turn(rev)
+    w.claude.set_state(short, "done", status="idle")
+    w.until(lambda: len(_redrives(w)) == 1, rounds=10, green=False, advance=200)
+    [r] = _redrives(w)
+    assert (r["action"], r["reason"]) == ("woken", "idle")

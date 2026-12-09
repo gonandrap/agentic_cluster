@@ -27,7 +27,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
-from . import CONTRACT, db, graph, leadview, orderwait, prices, subagents, telemetry
+from . import CONTRACT, db, graph, leadview, orderwait, phases, prices, subagents, telemetry
 from .errors import VerbError
 
 #: Cluster roles as the listing names them
@@ -250,6 +250,7 @@ def _times(conn: sqlite3.Connection, o: sqlite3.Row, sessions: list[sqlite3.Row]
         "waiting_on_orders_s": waited, "ready_for_main_s": round(ready_s, 1),
         "working_s": round(max(0.0, wall - sum(b - a for a, b in idle)), 1),
         "_waiting": _union([*paused, *ready, *wait_spans]),
+        "_wait_spans": wait_spans,
     }
 
 
@@ -454,6 +455,22 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
     evs = _cluster_events(conn, oid)
     times = _times(conn, o, rows, evs, now)
     waiting = times.pop("_waiting")
+    wait_spans = times.pop("_wait_spans")
+    # the phases read the events in their own monotone view; every field above reads them raw,
+    # as before (`reconciliation.vs_cost_fields` reports any difference)
+    mono = phases.monotone(evs)
+    mono_end = phases.end_of(mono)
+    phase_end = (mono_end if mono_end is not None
+                 else times["ended_at"] if times["ended_at"] is not None else now)
+    order_evs = telemetry.order_events(conn, oid)
+    phase_obj = phases.partition(
+        pushed=times["pushed_at"], end=phase_end,
+        released=times["released_at"], open_=times["ended_at"] is None, evs=mono,
+        pauses=pause_spans(mono, now), waits=wait_spans,
+        reviews=telemetry.reviews_of(conn, oid), cost_times=times,
+        ci_internal=phases.internal_ci_windows(order_evs, phase_end),
+        episodes=phases.flag_episodes(order_evs, phase_end, times["ended_at"] is None),
+        session_events=phases.has_session_events(order_evs))
     sub_state = subagents.load(conn, oid)
 
     roles: dict[str, dict[str, Any]] = {}
@@ -561,6 +578,7 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
                                   0.0 if lead is None else float(lead["usage"]["api_calls"]),
                                   None if lead is None else lead["usd"], table),
         "prices_as_of": table.describe()["as_of"],
+        "phases": phase_obj,
     }
 
 
@@ -635,7 +653,8 @@ def listing(conn: sqlite3.Connection, since: str, until: str | None = None,
     client_r = leadview.reconcile(client, table, projects, [c["order_id"] for c in costs])
     return {"ok": True, "contract": CONTRACT, "since": lo, "until": hi, "project": project,
             "prices": table.describe(), "orders": costs,
-            "reconciliation": {"cluster": cluster, "client_lead": client_r}}
+            "reconciliation": {"cluster": cluster, "client_lead": client_r},
+            "phase_aggregates": phases.aggregate(costs)}
 
 
 def _calls_tokens(u: dict[str, Any]) -> dict[str, Any]:

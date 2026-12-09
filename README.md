@@ -41,7 +41,8 @@ cluster report --order <order_id>      # review telemetry: per PR, per round (--
                                        # usage by role, the client-side project lead's
                                        # (`client_lead`, docs/client.md "Lead cost") and
                                        # estimated list-price dollars (src/cluster/prices.toml)
-cluster doctor                         # read-only: schema, indexes, version, loop tick ages
+cluster doctor                         # read-only: schema, indexes, version, loop tick ages,
+                                       # GitHub reads of final PRs in the last hour (--json: gh_reads)
 cluster client inbox                   # questions for you, ready PRs, failures
 cluster ui                             # the local status page
 cluster client answer <qid> 'wait'     # e.g. a `ci_not_reported` question: wait or skip-check

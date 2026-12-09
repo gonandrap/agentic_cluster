@@ -88,8 +88,8 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
-| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"), and `cost` (the order's cost object, 2.5 "Order cost"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (sum over its failed reviews of verdict -> next review start); per round and order those summed, and the first-pass rate; `--help` defines each. Additive, read-only: `--orders --since <iso\|duration> [--until <iso\|duration>] [--project p]` lists every order pushed in [since, until) as `{ok, since, until, project, prices, orders: [cost object], reconciliation}` (2.5 "Order cost"); without `--json` a table, one row per order. `--since`/`--until`/`--project` without `--orders`, `--orders` without `--since`, an unreadable time or `--until` before `--since` are `bad_args`. |
-| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
+| `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"), and `cost` (the order's cost object, 2.5 "Order cost"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (the review repair: sum over its failed reviews of verdict -> next review start), all three gross (paused time included, their meaning unchanged), and, additive, the review time and review repair net of paused time with the paused part apart; per round and order those summed, and the first-pass rate; `cost.phases` splits the order's life into phases net of pauses, the CI repair of the PR to the default branch among them (2.5 "Order phases"); `--help` defines each. Additive, read-only: `--orders --since <iso\|duration> [--until <iso\|duration>] [--project p]` lists every order pushed in [since, until) as `{ok, since, until, project, prices, orders: [cost object], reconciliation}` (2.5 "Order cost"); without `--json` a table, one row per order. `--since`/`--until`/`--project` without `--orders`, `--orders` without `--since`, an unreadable time or `--until` before `--since` are `bad_args`. Additive: `phase_aggregates` (2.5 "Order phases"), printed after the table. |
+| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `owner_waits` (orders in `ready_for_main` whose PR to the default branch waits on the owner's merge, not a stall nor a problem: `{order_id, project, title, main_pr, url, since, minutes}`, `since` when it entered the state, `minutes` unpaused; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), additive `gh_reads` (the supervisor's GitHub reads of the last hour by state and trigger) and `final_read_failing` (orders whose read of the PR to the default branch has failed in a row for an hour: `{order_id, pr, state, since, fails, error}`, a problem line each until a read answers; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
 | `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `review_stuck` (`pr, head_sha, redrives, minutes`) or `turn_error` (`redrives, error`) (3.10), a stalled session's row with `minutes` (silent that long, unpaused time only), `stalls` (as `doctor`'s), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` and `stall_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
@@ -157,7 +157,9 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `guard_unknown` | additive (3.2): `count, since, detail`: the push guard could not read the clone's git config (its `git` killed or timed out) `count` ticks in a row, `Config.guard_unknown_after` (default 5); once per streak; nothing held, nothing let through |
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`, `worker_idle`, additive `review_stuck`, `turn_error`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr`; `worker_idle` (3.11, once per idle turn of a running task's worker); `review_stuck` (3.10, once per PR head past its re-drives): also `pr, head_sha, redrives, why`; `turn_error` (3.10, once per session past its error re-drives): also `redrives, error`. `minutes` counts unpaused time only |
+| `stall_cleared` | additive: the end of a `blocked` / `stalled` flag episode (`sessions._watch`): `session_id, role, task_id, reason, since` (the flag's `stalled` event time), `last_seen` (last seen flagged), `until` (first seen not), `why` (`activity`, `unblocked`, `session_gone`, `not_live`, `resting`, `usage_limit`, `lead_waiting`, `superseded`, `restart`, `order_paused`), `end_estimated` (a restarted supervisor guessed the end: the report keeps its time apart, never in blocked / stalled). Read only by the report; changes no decision; consumers that do not know it ignore it |
 | `review_redrive` | additive (3.10 "Review re-drive"): `task_id, pr, head_sha, session_id` (the reviewer that would not act), `action` (`woken`: mailed its assignment; `respawned`: ended, a fresh reviewer spawned), `reason` (`resumed`: idle since before the order's last resume; `api_error`; `usage_limit` (one whose reset passed); `idle`; `ended`, `lost`: gone without a verdict), `detail, redrives` (the count for this head, this one included) |
+| `final_read_failing` | additive (3.10 "Reading the PR to `main`"): `pr, state, since, fails, error`: the supervisor's read of the PR to the default branch has failed in a row for an hour (`queue.READ_FAIL_REPORT_S`); once per streak; `cluster doctor` lists the order under `final_read_failing` with a problem line until a read answers |
 | `order_wait` | `phase` (`started`, `ended`), `since, edges, on` (the holding edge ids and the orders they point at); `until, waited_s, paused_s, reason` on `ended` (`until`: when the last holding edge stopped holding, its drop or its target's merge, so a merge during a pause ends the wait then; `waited_s` unpaused time only) (`ready for main`, `left finishing for <state>`): an order held at `finishing` by other orders (2.5, 3.9), recorded by the merge queue once per wait |
 | `cleaned` | `removed` (list of `sessions`, `worktrees`, `clone`, `branches`, `prs`, `trust`) |
 
@@ -287,6 +289,8 @@ never estimated. A PR object also carries:
 | `review_rounds` | verdicts given on it (its applied `review` commands, so older orders count too) |
 | `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` a reported usage (below) or null when none was counted. `started_at`: when that review started, the reviewer session's spawn for the PR (its row's `created_at`, else the `reviewed` event's `started_at`, else the session's first event; null when none, or when later than the verdict); `verdict_at`: when the `review` verb ran; `duration_s` = verdict_at - started_at |
 | `ci_red_repairs` | its moves to `repair` with reason `ci_red` |
+| `ci_red_repair_time_s`, `ci_red_repair_time_net_s`, `ci_red_repair_time_paused_s`, `ci_red_repairs_open`, `ci_red_repair_spans` | additive: those repairs timed. Each runs from the task's move to `repair` (`ci_red`: the queue sends it back to its worker) to its next move to `in_queue` (the repaired head pushed and delivered, CI pending again: `repaired`); one with no later push runs to the task's end (`failed`, `cancelled`) or the order's end / now and is `open` (counted in `ci_red_repairs_open`). Gross, then split by the order's pauses (`orderwait.pauses`): net + paused = gross. `ci_red_repair_spans`: `[{task_id, since, until, outcome, open}]`. A per-PR figure: in `cost.phases` only the part that falls in `work` is `work.ci_repair_internal_s`. `totals` sums the four numbers over the task PRs |
+| `review_blocked_s`, `review_blocked_episodes`, `review_stalled_s`, `review_stalled_episodes`, `review_active_s`, `review_episodes_end_unknown` | additive (a SUM per review, not the phase's union; flags with no known end are counted in `review_episodes_end_unknown`, never timed): `review_time_net_s` split by its reviewers' flag episodes ("Order phases", sub-parts): the seconds of each review (start -> verdict, the order's pauses taken out: the pause wins) its reviewer session was flagged `blocked` / `stalled`, the episodes that gave it a second, and the rest (`active`); summed over its reviews, and per round and order over the reviewed PRs. Null when a review's start is unknown, or, with `review_sessions_reason: no_session_events`, when the order has no `session` event (its sessions' history is not in the store), never 0 |
 | `redrives` | additive: its `review_redrive` events, each a reviewer that would not act woken or replaced by code (3.10 "Review re-drive"); never a review round, which only a verdict makes |
 | `opened_at` | the row's creation (`delivered`) |
 | `first_review_at` | kept for compatibility, meaning unchanged: the first verdict (= `first_verdict_at`) |
@@ -296,6 +300,8 @@ never estimated. A PR object also carries:
 | `review_time_s` | the sum over its reviews of verdict_at - started_at |
 | `wait_before_review_s` | opened_at -> first_review_started_at |
 | `repair_time_s` | the sum over its failed reviews followed by another review of the next review's started_at - the failed verdict_at (0 when none failed) |
+| `review_time_net_s`, `review_time_paused_s` | additive: `review_time_s` split into the part the order was not paused (net) and the part it was (`orderwait.pauses`, as on main): net + paused = `review_time_s`; null when it is. A per-PR figure: PRs reviewed at once each count the same seconds, unlike `cost.phases` |
+| `repair_time_net_s`, `repair_time_paused_s` | additive: the same split of `repair_time_s` (the review repair). Rule against `cost.phases`: this PR's fail -> next review counts here whatever else the order did; in the phases, a second the order was also repairing a red PR to the default branch is `ci_repair` (CI repair wins), so the two can differ. The CI-red repair of the PR to the default branch is an order-level figure: `cost.phases.ci_repair` |
 
 The three durations are seconds, null when a time they need is null (all null with no review).
 
@@ -465,6 +471,7 @@ as gaps, never as backfilled numbers. Fields:
 | `known_gaps` | sorted reasons, below |
 | `lead_spend` | the cluster lead's spend `waiting` (paused, held in place, waiting on other orders, at `ready_for_main`) versus `working` (`{api_calls, input, cache_read, cache_write, output, usd, usd_complete}` each), `unplaced` (`{api_calls, usd}`: lead calls with no time to place them, e.g. counted before `counted` existed), `estimated: true`, `method`. Each counted chunk of a lead transcript (a `session` event's `counted`) is spread evenly over `calls_first_at`..`calls_last_at` (else placed at the event's time), each lead subagent file over its first..last call; the share inside waiting time is `waiting`. A chunk's dollars: at its model's prices when the session ran one model, else its share by calls of the session's dollars |
 | `prices_as_of` | the price table's date |
+| `phases` | additive: the order's life split into phases, net of pauses ("Order phases", below) |
 
 `known_gaps`: `session_without_transcript` (a session with no counted usage), `pre_feature_session`
 (counted before per-model counts: tokens kept, not priced), `model_unpriced`, `cache_write_unsplit`
@@ -479,6 +486,112 @@ but nothing was attributed to the order), `lead_transcript_missing`,
 `lead_turns_unattributed_in_project` (the project lead has turns naming no order: some may be
 this order's), `lead_calls_uncounted` (past the client's id bound), `order_still_running`,
 `no_usage_measured`.
+
+**Order phases** (additive; `src/cluster/phases.py`; `cost.phases`). Every second from the
+order's push to its end (now while it runs, `open: true`) is in exactly one phase, the first rule
+that matches winning: `held` (push -> release); `waiting_on_orders` (a wait on other orders,
+`orderwait`); then by state, `paused` counting as the state it paused: `waiting_for_merge`
+(`ready_for_main`), `finishing`, and inside `starting`/`running`: `ci_repair` (the PR to the default
+branch turned red, `finishing -> running` with reason `ci_red`, until the order's next move to
+`finishing`, i.e. the lead's `complete` putting the repaired head back in CI, or its end),
+`review` (a review under way on any of its PRs: reviewer spawn -> verdict), `review_repair` (a
+failed verdict -> that PR's next review start), `work` (the rest). CI repair wins over a review or
+a review repair under way at the same second, so a PR's `repair_time_net_s` can exceed the
+order's `review_repair`. Each phase is `{net_s, paused_s}`: its seconds the order was not paused
+and those it was (pauses and holds in place: `ordercost.pause_spans`, the derivation the order
+cost's `paused_*_s` use, run on the phases' event view below). Fields besides the phases:
+`basis`, `open`, `wall_s`, `paused_s` (every paused second, = the sum of the phases' `paused_s`
+plus any unplaced), `paused_usage_limit_s`, `paused_other_s`, `ci_repairs` (times the PR to the
+default branch turned red), `ci_repairs_completed` (those followed by a move back to
+`finishing`), `ci_repair_spans` (`[{since, until, net_s, paused_s, outcome}]`, outcome `repaired`,
+`open`, or the end state when the order ended first, e.g. `cancelled`; a span is clamped to the
+order's life, never reversed), `ci_unattributed_moves` (moves from `finishing` back to `running`
+naming no reason: not attributed to CI, their span `unplaced_s`), `review_repairs`, `complete`
+(no null phase and no unattributed move), and `reconciliation`.
+
+`reconciliation`: `{identity, sum_s, unplaced_s, difference_s, balanced}`: the phases' `net_s` +
+`paused_s` + `unplaced_s` = `wall_s` (within 1 s of rounding); and `vs_cost_fields` (each of
+`wall_s`, `held_before_release_s` (held net + paused), `paused_s` (against `paused_usage_limit_s` +
+`paused_other_s`), `waiting_on_orders_s`, `ready_for_main_s` (`waiting_for_merge` net) and
+`working_s` (`work` + `review` + `review_repair` + `ci_repair` + `finishing` net) as `{phases,
+cost, difference_s}`) with `agrees_with_cost_fields` (every difference within 1 s).
+
+Event times: the phases read the order's `cluster_state` events in commit order with each time
+raised to the one committed before it when it is earlier (the queue stamps a move with its
+tick's start; other writes use the clock), so no phase is negative. Only the phases read that
+view. The order cost's older fields, `orderwait.pauses` / `unpaused` / `last_unpaused` and
+everything the supervisor decides read the raw times exactly as before, so on skewed events the
+net phases and those gross fields can disagree slightly: `vs_cost_fields` reports each
+difference (for example `wall_s` 700 against 650 when the merge event was stamped 50 s before
+the move it follows) and `agrees_with_cost_fields` is false. Whether the legacy path should handle
+skew too is a separate change, not this one.
+
+What the store does not have is null with a reason, never 0, and its seconds are `unplaced_s`:
+`{net_s: null, paused_s: null, reason}` with reason `no_state_events` (no `cluster_state` event:
+every state-derived phase) or `review_start_unknown` (a review whose start is unknown: `work`,
+`review`, `review_repair`). Cost: one sort of the span boundaries, then one pass.
+
+**Sub-parts** (additive; not phases). Two phases carry a breakdown of their own `net_s`, computed
+in the same pass: a sub-part never moves a second from one phase to another, never exceeds its
+phase's `net_s`, and leaves every phase's `net_s`/`paused_s`, the identity and every other field
+as they were. A paused second is in no sub-part (the pause wins); a sub-part of a null phase is
+null.
+
+- `work.ci_repair_internal_s`: the `work` seconds in which an internal task PR's CI-red repair
+  was under way. A repair: the task's `task_state` move to `repair` with reason `ci_red` (the
+  queue sends it back to its worker) -> its next move to `in_queue` (the repaired head pushed
+  and delivered: CI pending again), or, with no later push, -> its end state (`failed`,
+  `cancelled`) or the order's end / now (`open`). `work.ci_repairs_internal` counts the repairs
+  (= `totals.ci_red_repairs`), `work.ci_repairs_internal_open` those open. Seconds of a repair
+  that fall in another phase (a review of another PR under way, a pause) stay there: the PR's own
+  `ci_red_repair_time_*_s` count the whole repair. The final PR's CI repair stays the
+  `ci_repair` phase; the report's CI repair time is the two added.
+- `work` and `review`: `blocked_s`, `stalled_s` (with `blocked_episodes`, `stalled_episodes`: the
+  episodes that gave the phase at least one second) and `active_s` = `net_s` - `blocked_s` -
+  `stalled_s`. The seconds a session of the phase's roles (`review`: reviewers; `work`: workers
+  and integrators; a lead's flags are not counted) was in a flag episode for `blocked` (the roster
+  said `blocked` for `BLOCKED_WINDOW_S`) or `stalled` (`working` with no hook activity for
+  `STALL_S`); blocked wins over stalled at the same second. An **episode** is read from the
+  `stalled` events (`sessions._watch`, reasons `blocked` / `stalled`, `surfaced: true` re-reports
+  left out; the other reasons, such as `review_stuck` or `worker_idle`, are not flags of a running
+  turn) and their `stall_cleared` events (the events table): a flag with its clear (the same
+  session, `since` = the flag's time) runs flag -> the clear's `until`. A clear with
+  `end_estimated` (a restarted supervisor guessed the end) is never added to `blocked_s` /
+  `stalled_s` nor taken from `active_s`: it is counted in `episodes_end_estimated` and its
+  seconds (the same union, the pause winning) reported apart as `end_estimated_s`. Without a clear (events from before `stall_cleared`): per
+  session, sorted by time (a few seconds out of order are read in time order), consecutive flags
+  for the same reason each at most `EPISODE_GAP_S` = 180 s after the one before are one episode,
+  first -> last (the old once-a-minute `blocked` loop: 66 s apart on the live case). A SINGLE flag
+  with no clear has an unknown end: it is counted in `episodes_end_unknown`
+  (`episodes_end_unknown_reason: episode_end_unknown`), its time is null and left out of
+  `blocked_s` / `stalled_s`, never stretched to a verdict or to now. Except an open episode: on an
+  open order, the newest flag of a session still live (no `session` event ended it), with no
+  clear yet, runs to now and is `open`. The detection delay before the first flag
+  (`BLOCKED_WINDOW_S`, `STALL_S`) is not counted. With no `session` event at all for the order
+  (orders from before they were recorded) these are null with `sessions_reason:
+  no_session_events`, never 0.
+- **Union vs sum.** A phase's `blocked_s` / `stalled_s` is a UNION over its sessions: a second in
+  which two reviewers are blocked counts once, and never more than the phase's `net_s`. The
+  per-PR `review_blocked_s` (and `review_stalled_s`, `review_active_s`) and their `totals` are a
+  SUM per review and per PR: the same second counts once per review it falls in. They agree when
+  reviews do not overlap; otherwise the totals can exceed `cost.phases.review.blocked_s`.
+
+The report prints a phase whose session was flagged as "active (+ blocked, stalled)", and the CI
+repair time as the final PR's plus the task PRs'.
+
+Field names: `review_time_s`, `repair_time_s` and the order cost's time fields keep their meaning
+and values (gross: `status`, the golden report test and these docs read them); the net figures
+are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration of the contract.
+
+`report --orders` adds `phase_aggregates: {basis, overall, projects: {<project>}}`: per block
+`orders` and `open_orders` (open orders are included, measured to now), per phase (and `paused`)
+the NET seconds `{orders, total_s, mean_s, median_s, excluded_null}` (an order whose figure is
+null is left out of that phase and counted in `excluded_null`), and `ci_repairs`, their sum.
+Additive: `subparts: {work: {ci_repair_internal, blocked, stalled, active, ci_repairs_internal,
+ci_repairs_internal_open, blocked_episodes, stalled_episodes, episodes_end_unknown, end_estimated,
+episodes_end_estimated}, review: {blocked, stalled, active, blocked_episodes, stalled_episodes,
+episodes_end_unknown, end_estimated, episodes_end_estimated}}`, each time figure in the same `{orders, total_s, mean_s,
+median_s, excluded_null}` form and each count a sum.
 
 `report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
 `overall`, `store` (every cluster-session call of the listed orders, own transcripts and
@@ -521,7 +634,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5; additive, 3.10: a review's re-drives `queue/<order_id>/redrive/<pr>` `{sha, n, at, since, session_id, why, escalated_at, minutes, total}`, a queued PR's last CI read `queue/<order_id>/ci_poll/<pr>`, a session's error re-drives `supervisor/<session_id>/redrive` `{turn, n, at, error, told}`; additive, 2.5 "Subagents of cluster sessions": an order's subagent counter `subagents/<order_id>` and its counted ids `subagents/<order_id>/seen/<v>`) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5; additive, 3.10: a review's re-drives `queue/<order_id>/redrive/<pr>` `{sha, n, at, since, session_id, why, escalated_at, minutes, total}`, a queued PR's last CI read `queue/<order_id>/ci_poll/<pr>`, the taken PR's last read while its review is pending `queue/<order_id>/review_read` `{run, pr, task_id, at, head, task_head, base, review}`, a replacement reviewer owed `owed` in the re-drive record, a session's error re-drives `supervisor/<session_id>/redrive` `{turn, n, at, error, told}`; additive, 2.5 "Subagents of cluster sessions": an order's subagent counter `subagents/<order_id>` and its counted ids `subagents/<order_id>/seen/<v>`) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`, `vendor` (version 2, default `claude`); index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -573,7 +686,27 @@ wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-sec
 question it asked is open or a task of its order is not terminal; a lead blocked mid-turn is
 flagged as any session; a worker resting after its PR merged, 3.11, is never flagged, nudged,
 resumed after an interruption or woken by mail): reconcile sets `stalled_at` and emits one
-`stalled` event;
+`stalled` event. A `blocked` stall emits one event per continuous episode: hook activity clears
+`stalled_at`, but the episode it was told for goes on while the roster keeps saying `blocked` or
+stops saying so for less than `sessions.BLOCKED_QUIET_S` (5 minutes); only after a longer clear
+can a new block emit a new event (**fact, live use:** a session blocked on a prompt emitted one
+about every 66 s, 68 in all). The episode is the supervisor process's memory (the caller's
+`blocked_since` map): a restart may emit one more. Each `blocked` / `stalled` episode ends with
+one `stall_cleared` event (read only by the report; no decision reads it or the separate
+`episodes` map that records it): on hook activity, the roster no longer saying `blocked` (its end
+is when it was first seen not saying so), the session ending or no longer live, its replacement,
+the order ending or pausing, a usage limit, a lead waiting on others. An episode ended because
+its session is no longer observed (ended, replaced, not live, resting, its order paused or
+ended) ends when its condition was last seen true, or at the session's recorded end (its move
+to a terminal state, else `stopped_at`) when that is later and not after now, never at the
+tick. A restarted supervisor, at its first tick for a listed session whose newest flag has no
+clear, carries the episode on if the condition still holds, else writes the clear with the best
+known end and `end_estimated: true` (blocked: its last re-flag, `stalled_at`; silent: the first
+`session` event of it after the flag, else its last hook activity, else its end; never before
+the flag nor after the session's end or now); once per process, a session no longer listed
+(it ended while the supervisor was down) whose newest flag since the store's first
+`stall_cleared` has no clear gets one at its recorded end, `end_estimated: true`. The `episodes`
+map drops every key of a session once it is gone;
 the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
 event (`surfaced: true`) for the client. Every one of these minutes is unpaused time
 (`orderwait.unpaused`): time the order spent paused or held in place is nobody's silence, and a
@@ -1034,19 +1167,36 @@ to the idle reviewer: the resume wakes only the lead and the idle workers of `ru
 tasks, and a reviewer's task is `in_queue`. Now, at each take of a PR whose review is `assigned`
 (the queue runs only for orders `running` or `finishing`, not held in place), its reviewer is:
 `spawning` or `working`: acting, never disturbed (one a pause stopped mid-turn is resumed by the
-`unpause` stage); `parked`: it waits on its answer; `ended` or `lost` with no verdict: re-driven at
-once; `idle` with no verdict for this head: re-driven when the order is not limited (a hold, or a
-usage limit before its reset) and no mail is on its way to it, on the idle clock of 3.11
+`unpause` stage); `parked`: it waits on its answer. Otherwise nothing is re-driven while the order
+is limited (a hold, or a usage limit before its reset; checked before any other rule, since a
+start would be refused and a re-drive spent for nothing). Then: `ended` or `lost` with no
+verdict: re-driven at once; `idle` with no verdict for this head: re-driven when no mail is on its
+way to it, on the idle clock of 3.11
 (`reopen._idle_s`, unpaused time since the latest of its turn's end, its last re-drive and the
 order's last resume): at once when it has been idle since before the order's last resume (the
 first re-drive after any resume, the usage limit's reset, the guard's return or the client's
 `resume`, happens on the resume's first queue tick); 60 s after a turn that ended on an API error;
 after `reviewer_idle_s` (supervisor `Config`, default 15 minutes) for a turn that ended with plain
 text and no `review` verb. A turn that ended on the usage limit after the last resume is the limit
-itself: the queue waits for the pause the `redrive` stage brings (3.2), never re-drives into it.
+itself: the queue waits for the pause the `redrive` stage brings (3.2), never re-drives into it,
+until its reset passes; a usage-limit turn with no reset time (none in the transcript, or one that
+does not parse) is treated as passed once the order is not limited, and the reviewer is re-driven
+on the plain idle rule (`reviewer_idle_s`). (The `redrive` stage pauses the order only for a
+session with a Claude id; one without could otherwise wait on such a turn forever.)
+**Not woken while it waits legitimately**: an idle reviewer whose idle clock ran out is left alone
+while the roster (read on the same supervisor tick, `roster.Row.status`) reports its process
+`busy`, or while its transcript has a background tool call (`run_in_background: true`) that no
+task notification has answered yet (`transcript.background_pending`, the last MiB; the CLI wakes
+it when the call ends: fact, probe B). Bounded: once its idle clock reaches
+`redrive.BUSY_CEILING_S` (60 minutes) neither guard holds, and it is re-driven as any idle
+reviewer, so a hung process cannot hide forever. (**Fact, live data:** working reviewers were
+never silent more than 1.1 minutes; the 15-minute threshold stays.)
 How: a reviewer that made no API call (no context worth keeping: nothing read) or cannot be
 resumed (no Claude id, ended, lost) is ended and a **fresh** reviewer spawned for the same head
-(`respawned`; an ended reviewer is not a loss, so the `RESPAWN_CAP` of losses is untouched); one
+(`respawned`; an ended reviewer is not a loss, so the `RESPAWN_CAP` of losses is untouched). The
+replacement is recorded as owed (`owed` in the re-drive record) when the old reviewer is
+detached, and counted (its `review_redrive` event, its count) only once a new reviewer started:
+a start refused now is retried by the next take and counted then, never spent for nothing; one
 that worked is **woken** with its assignment by mail, which the `mail` stage delivers by guarded
 resume (`woken`). Both write inside one transaction that re-reads the PR still `assigned` to that
 reviewer (and the assignment of a fresh one is a compare-and-set on the state read), so a verdict
@@ -1068,6 +1218,29 @@ other queued PRs (at most 5 a tick, each once a minute: `queue/<order_id>/ci_pol
 only their display `ci_state`, for the head recorded; never `verified_sha` or `ci_deadline`, and
 no decision reads `ci_state`, so the merge order and the merge rules are unchanged.
 
+**Reads of the taken PR while its review is pending** (`queue._take_due`). **Fact (live use):**
+every take ran `gh pr view` on the taken PR, so a PR waiting on its review (an escalated one
+included, which waits on a human) was read once per 2 s tick, uncounted. While the PR's review
+is `assigned` the take reads it only: when the take began (`entered`), after a supervisor restart
+(`restart`), when the clock went back past the last read (`clock`), on a verdict (`verdict`: the
+review left `assigned`), when the review otherwise moved (`review-changed`: its reviewer, its
+re-drive count or its escalation changed by something other than this queue's own re-drive, such
+as the client's `resume`), when this tick's fetch shows the task branch or the integration branch
+moved (`head-moved`: a push to the PR, noticed on the next tick; or a sync owed), on a client
+command for the order (`feedback`, `sync`, `resume`) or an answer to one of its questions
+(`signal`), and otherwise once per `queue.REVIEW_POLL_S` (30 s, `interval`), backing off to
+`queue.REVIEW_POLL_ESCALATED_S` (300 s) once the review is escalated. A tick that does not read
+runs the review step on the head last read: the verdict and the re-drives come from the store
+and the sessions, not from GitHub, so a verdict is acted on by the next tick (which reads the PR
+first, then merges). What waits for the interval: a check that turns red on the same head, or a
+close or merge of the PR by hand, is seen within 30 s (300 s escalated). Any take that is not
+waiting on a review reads every tick as before (`not-pending`; `intent` while an intent is under
+way; `synced` for the read after an `update-branch`). The record is meta
+`queue/<order_id>/review_read` (`run, pr, task_id, at, head, task_head, base, review`; no schema
+change). These reads are counted in `gh_reads` under state `take`; the queued PRs' CI reads above
+under `queued` (`interval`), and a `ci_timeout`-paused PR's re-check under `ci_timeout`
+(`interval`).
+
 **Stalls** (`src/cluster/stalls.py`, read only). An order `running` or `finishing`, not paused nor
 held in place, is stalled when nothing moved for the client's `stall_minutes` (default 30) of
 unpaused time. Progress: the latest of its release, its last event of a kind that records work
@@ -1078,6 +1251,20 @@ on (`waiting_on`, oldest first, each with `since` and unpaused `minutes`): `revi
 session_id, session_state, redrives, escalated`), `idle_session` (a lead, or the worker or
 integrator of a `running`/`repair` task, idle), `question` (open or claimed, its `owner`), `ci` (an
 open PR with CI pending since its last update), `order` (held at `finishing` by another order).
+An order whose only waits are `order` and `ci` is not stalled: the progress it waits on is
+another order's merge or a running CI, and `cluster doctor` already lists the first under
+`order_waits`. It is a stall again, with `held_by` (additive: one line each, also in `detail`)
+naming why, when such a wait is impossible or past its bound: a `ci` wait pending longer (unpaused)
+than the order's `ci_timeout_min`; an `order` wait on an order that is `failed` or `cancelled`, or
+that is itself stalled by these same rules (followed through the chain, a cycle cut). Beside
+such a wait, the order's own lead idle (`idle_session`, role `lead`) is not a further wait: the
+lead has nothing to do until the other order merges or the CI ends. A worker or integrator idle
+is never excused: `waiting_on` lists them only for `running`/`repair` tasks, which should be
+worked whatever the order waits on. Any other wait alongside them (those, a review, a question)
+reports the stall as before. An order with no `order`/`ci` wait and only its lead idle (in
+`finishing`, no PR to the default branch, nothing holding it) is still a stall. An order in
+`ready_for_main` waits on its owner's merge and is never a stall: `cluster doctor` lists it
+under `owner_waits` with its age.
 `cluster doctor` lists them under `stalls` with one problem line each, `cluster inbox` under
 `stalls`, `cluster status` on the cluster as `stalled`.
 
@@ -1111,6 +1298,74 @@ limits (256 and 65536 characters). The supervisor polls the PR for the user's me
 never merges or closes it. Every `gh` and `git` call has a timeout and a retry budget below the
 queue lease; a failure inside a tick is a `queue_error` event, told to the lead once, never a
 crash.
+
+**Reading the PR to `main`** (`queue._final_due`). The tick's own git work (fetch, the
+merge-tree conflict check, `main` moved) runs every tick; `gh pr view` of the PR to `main` does
+not. In `ready_for_main` it is read on the first tick after any of: the fetched `main` SHA
+changed since the last read; the order entered the state from another one (its latest
+`cluster_state` event whose `to` differs from its `from`: a hold or resume in place does not
+restart the hour); this supervisor process has not read it yet (after a restart: one read per
+waiting order, never "nothing changed"); a client `feedback` (any kind) or `sync` command for
+the order was recorded or applied since the last read; the wall clock went back past the last
+read. Otherwise once per `ready_poll_s` (default 60 s) during the order's first
+`ready_slow_after_s` (default 1 hour) in the state, then once per `ready_poll_slow_s` (default
+5 minutes): a close without a merge is seen within that interval.
+
+A merge always moves `main`, but GitHub may still answer OPEN for a while. So a read made for a
+`main` move that still finds the PR open is followed by a burst of reads at 5, 15, 30 and 60 s
+after the move (`queue.BURST_S`, fixed); a new move restarts the burst. Reads made for moves and
+bursts are at least `queue.MOVE_GAP_S` (5 s) apart and at most `queue.BURST_BUDGET` (60) per
+order in any rolling hour (`queue.BURST_WINDOW_S`), whether a move restarted the burst or not.
+With the budget spent a move or a burst step reads nothing: it is counted once as `skipped` in
+`gh_reads`, and the order falls back to the plain interval. The order does nothing about an
+unread move meanwhile (no re-sync). A merge is therefore seen on the next tick when GitHub
+already reports it, within 60 s of the move when GitHub lags up to that long (budget left),
+and otherwise at the next interval read: within `ready_poll_s` (60 s; `ready_poll_slow_s`,
+300 s, after the first hour), or at once on the client's `feedback merged`, whose command
+still triggers an immediate read. With the budget spent and GitHub still lagging at that
+interval read, the merge can wait one further interval. Worst case per order in
+`ready_for_main`: 60 move and burst reads an hour plus the interval's (60 in the first hour,
+12 after): 120 reads an hour, however often `main` moves (tested with `main` moving every
+20 s for an hour), plus one read per client `feedback` or `sync` command, which are outside
+the cap. The cap applies to `ready_for_main` only: in `finishing` a `main` move triggers a
+read with no budget check and the re-sync push adds a `head-moved` read, so reads there are
+bounded by the 30 s cadence plus one or two per `main` move, uncapped (with `main` moving
+every 6 s, about 1,200 reads an hour).
+
+In `finishing` there is one view per read (the read before the `main` sync is reused after it),
+and while the last read found CI pending or a `ci_timeout` pause, it is read again at most once
+per `finish_poll_s` (default 30 s), at once when `main` or the cluster branch head moved (the
+cluster pushed), on entering the state, after a restart and on a client command; any other
+`finishing` wait (the PR not caught up with the branch) reads every tick as before. The intervals
+are supervisor `Config` keys; each must be a positive number (0, a negative, a non-number:
+`bad_args`, never a per-tick poll).
+
+The record is meta `queue/<order_id>/final_read` (`run, state, entered, since, at, main, head,
+pending, detail, burst, moved_at, burst_reads, skipped_main, fails, retry_at, failing_since,
+error, reported`; no schema change), deleted when the order reaches a terminal state. Its times are the stored wall-clock
+`now` of the tick (the supervisor keeps no in-memory timer for these reads); a stored time in
+the future (the clock went back) causes a read, never a wait. A failed read (`gh` error or
+timeout, after `ghcmd`'s own retries of a transient failure: 2, 4, 8, 16 s within its 600 s
+budget, or any other exception in the read) is a `queue_error` as before, for that order only
+(a non-`gh` error is recorded as one naming its exception type and message; no traceback is
+kept), and never counts as a read: the record keeps what the last answered read saw, so its trigger
+fires again. The next try is the next tick, then 4, 8, 16 ... s apart, never longer than the
+state's interval for any number of failures (the exponent and the stored count are capped);
+until a read answers, the order makes no move on what it may have missed (no re-sync of a
+moved `main`). After an hour of failed reads in a row (`queue.READ_FAIL_REPORT_S`) one
+`final_read_failing` event is recorded and `cluster doctor` lists the order under
+`final_read_failing` with a problem line until a read answers. In the supervisor's unthreaded
+queue an exception in one order's tick never stops the other orders' ticks (it is still
+reported as the stage's error). Every read of the PR to `main` (these, the red watch's and the
+`feedback merged` check) is counted per minute in meta `supervisor/gh_reads` (`ghreads`):
+`cluster doctor --json` reports the last hour as `gh_reads: {window_s, total, failed,
+skipped, by: [{state, trigger, reads, failed, skipped}]}` (additive; `skipped`: reads a spent
+burst budget did not make), the triggers being `entered`, `restart`,
+`clock`, `default-branch-moved`, `burst`, `head-moved`, `signal`, `interval`, `not-pending` and
+`feedback`. The same key also counts, additive, the internal queue's reads (3.10 "Reads of the
+taken PR while its review is pending"): state `take` (triggers `entered`, `restart`, `clock`,
+`verdict`, `review-changed`, `head-moved`, `signal`, `interval`, `not-pending`, `intent`,
+`synced`), `queued` and `ci_timeout` (`interval`).
 
 ### 3.11 Resting workers and reopen
 

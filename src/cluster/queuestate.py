@@ -22,6 +22,13 @@ keys, one JSON value each:
                                      head (`redrive`)
     queue/<order_id>/ci_poll/<pr>    when a queued PR's checks were last read while the taken
                                      PR waited on its review (display `ci_state` only)
+    queue/<order_id>/review_read     {run, pr, task_id, at, head, task_head, base, review}: the
+                                     taken PR's last read while its review is pending
+                                     (`queue._take_due`)
+    queue/<order_id>/final_read      {run, state, entered, since, at, main, head, pending,
+                                     detail, fails, retry_at}: the last read of the PR to the
+                                     default branch in `finishing` / `ready_for_main`, what it
+                                     saw, and a failed read's retry (`queue._final_due`)
 
 An intent is committed before every external action and cleared once the action is verified
 against GitHub or git; each tick first re-reads both, so a crash anywhere is finished by the
@@ -134,6 +141,16 @@ class Ctx:
     #: how many re-drives one PR head gets before it is escalated (`redrive`)
     reviewer_idle_s: float = 900.0
     review_redrives: int = 3
+    #: The Claude session ids the roster reported `busy` on the supervisor's tick: an idle
+    #: reviewer among them is not re-driven (`redrive.check`)
+    busy_sessions: frozenset[str] = frozenset()
+    #: Seconds between two reads of the PR to the default branch while the order waits in
+    #: `ready_for_main` (`ready_poll_s` during its first `ready_slow_after_s` there,
+    #: `ready_poll_slow_s` after), and while its CI is pending in `finishing` (`queue`)
+    ready_poll_s: float = 60.0
+    ready_poll_slow_s: float = 300.0
+    ready_slow_after_s: float = 3600.0
+    finish_poll_s: float = 30.0
     #: `now` is the tick's start: True when it came from the wall clock (not a caller's fixed
     #: time), so `stamp()` reads the clock again
     live_clock: bool = False

@@ -53,16 +53,22 @@ The PR to the default branch (`finishing`): every task terminal and the graph's 
 merged; the default branch merged in (`mainsync`); the PR created once (or adopted, its title
 and body updated) from the lead's summary; its CI on the exact head: green -> `ready_for_main`,
 red -> `running` with the lead told, timeout -> waits, the lead told once. Back in `running`
-(`ci_red`) its required checks are still read every tick: all green on the PR's head, which is
-the integration head, the lead is told once per head to cancel the tasks that need no change
-and complete again; nothing moves by code. In `ready_for_main`
-the queue watches it: the user's merge -> `merged` (and every other open cluster of the project
-syncs), closed -> `cancelled`, the default branch moved -> `finishing` (re-sync, re-verify) at
-most once per `resync_interval` unless the PR now conflicts. The cluster never merges it, never
-pushes to or edits the default branch, never edits a PR's base, never closes it (`ghcmd`).
+(`ci_red`) its required checks are still read, once per `red_watch_s`: all green on the PR's
+head, which is the integration head, the lead is told once per head to cancel the tasks that
+need no change and complete again; nothing moves by code. In `ready_for_main` the queue
+watches it: the user's merge -> `merged` (and every other open cluster of the project syncs),
+closed -> `cancelled`, the default branch moved -> `finishing` (re-sync, re-verify) at most
+once per `resync_interval` unless the PR now conflicts. GitHub is asked about the PR only when
+`_final_due` says so (the default branch moved, then a burst at 5, 15, 30 and 60 s while the
+PR still reads open; the state was entered; a restart; a client command; or the interval: 60 s
+for the first hour in `ready_for_main`, 300 s after, 30 s while CI is pending or timed out in
+`finishing`); every read is counted in `ghreads`. The cluster never merges
+it, never pushes to or edits the default branch, never edits a PR's base, never closes it
+(`ghcmd`).
 """
 
 import json
+import math
 import sqlite3
 import uuid
 from typing import Any
@@ -71,6 +77,7 @@ from . import (
     db,
     events,
     ghcmd,
+    ghreads,
     gitcmd,
     graph,
     interrupt,
@@ -97,6 +104,38 @@ RESYNC_INTERVAL_S = 600.0
 RED_WATCH_S = 60.0
 #: How often a PR paused on `ci_timeout` is re-read for new CI activity
 PAUSE_RECHECK_S = 60.0
+#: Seconds between two reads of the PR to the default branch while the order waits in
+#: `ready_for_main` with nothing changing: `READY_POLL_S` during its first `READY_SLOW_AFTER_S`
+#: in that state, `READY_POLL_SLOW_S` after (`_final_due`)
+READY_POLL_S, READY_POLL_SLOW_S, READY_SLOW_AFTER_S = 60.0, 300.0, 3600.0
+#: Seconds between two reads of the PR to the default branch while its CI is pending in
+#: `finishing`
+FINISH_POLL_S = 30.0
+#: This process's run: a throttle record written by another supervisor process (before a
+#: restart) is never trusted to mean "nothing changed"
+RUN = uuid.uuid4().hex
+#: The fields `ready_for_main` reads: enough to see a merge or a close
+SETTLE_FIELDS = "number,state,url,mergeCommit,headRefOid"
+#: In `ready_for_main`, a read whose PR was still open after a default-branch move is followed
+#: by a burst at these seconds after the move (GitHub may report a merge late); a new move
+#: restarts it. Reads asked for by moves and bursts are at least `MOVE_GAP_S` apart and at most
+#: `BURST_BUDGET` per order in any rolling `BURST_WINDOW_S`; with the budget spent a move or a
+#: burst step reads nothing (counted as `skipped` in `ghreads`) and the order falls back to
+#: the interval. Worst case per order IN `ready_for_main`: BURST_BUDGET (60) + the interval's
+#: (60 in the first hour, 12 after) = 120 reads an hour, however often the default branch
+#: moves, plus one read per client `feedback` or `sync` command (outside the cap). The cap
+#: does not apply in `finishing`: there a move reads with no budget check and the re-sync push
+#: adds a `head-moved` read, so reads are the 30 s cadence plus one or two per move, uncapped
+MOVE_GAP_S = 5.0
+BURST_S = (5.0, 15.0, 30.0, 60.0)
+BURST_BUDGET = 60
+BURST_WINDOW_S = 3600.0
+#: A failed read's back-off: the exponent's cap (the wait is capped at the state's interval
+#: anyway), the stored failure count's cap, and how long a read fails in a row before one
+#: `final_read_failing` event and a `cluster doctor` problem line name the order
+BACKOFF_EXP_MAX = 30
+FAILS_CAP = 1_000_000
+READ_FAIL_REPORT_S = 3600.0
 #: GitHub's limits on a pull request's title and body, in characters
 TITLE_MAX, BODY_MAX = 256, 65536
 #: How many queue-made sync merges a reviewed head may carry
@@ -239,17 +278,37 @@ def _ci_skip_marker(ctx: Ctx, sha: str) -> str | None:
     return found.group(0) if found else None
 
 
+def check_poll(name: str, value: Any) -> float:
+    """A read interval in seconds: a finite number above 0, else `bad_args`. Never clamped to
+    0, so no setting turns a throttled read into one per tick"""
+    if (isinstance(value, bool) or not isinstance(value, int | float)
+            or not math.isfinite(value) or value <= 0):
+        raise VerbError("bad_args", detail=f"{name} must be a positive number of seconds, "
+                        f"not {value!r}")
+    return float(value)
+
+
 def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
          home: Any = None, now: float | None = None, owner: str | None = None,
          live_clock: bool | None = None, red_watch_s: float = RED_WATCH_S,
          reviewer_idle_s: float = redrive.REVIEWER_IDLE_S,
-         review_redrives: int = redrive.REDRIVES) -> TickResult:
+         review_redrives: int = redrive.REDRIVES, ready_poll_s: float = READY_POLL_S,
+         ready_poll_slow_s: float = READY_POLL_SLOW_S,
+         ready_slow_after_s: float = READY_SLOW_AFTER_S,
+         finish_poll_s: float = FINISH_POLL_S,
+         busy_sessions: frozenset[str] = frozenset()) -> TickResult:
     """One step of the order's queue, sync and PR to the default branch. `live_clock`: `now`
     is the wall clock's (default: when no `now` is given), so a merge is stamped when it
     lands; False keeps a caller's fixed time. `red_watch_s`: the least time between two reads
     of a red final PR's checks while the order is back in `running` (`_red_watch`).
     `reviewer_idle_s`, `review_redrives`: when an assigned reviewer that will not act is
-    re-driven, and how often per PR head (`redrive`)"""
+    re-driven, and how often per PR head (`redrive`). `ready_poll_s`, `ready_poll_slow_s`,
+    `ready_slow_after_s`, `finish_poll_s`: the read intervals of the PR to the default branch
+    (`_final_due`), each positive (`check_poll`). `busy_sessions`: the Claude session ids the
+    roster reports `busy` (an idle reviewer among them is not re-driven)"""
+    polls = {n: check_poll(n, v) for n, v in (
+        ("ready_poll_s", ready_poll_s), ("ready_poll_slow_s", ready_poll_slow_s),
+        ("ready_slow_after_s", ready_slow_after_s), ("finish_poll_s", finish_poll_s))}
     live = now is None if live_clock is None else live_clock
     ts = db.now() if now is None else now
     owner = owner or uuid.uuid4().hex
@@ -275,7 +334,8 @@ def tick(conn: sqlite3.Connection, order_id: str, *, sessions: Sessions,
                   result=result, live_clock=live,
                   resync_interval_s=RESYNC_INTERVAL_S if interval is None else float(interval),
                   red_watch_s=red_watch_s, reviewer_idle_s=reviewer_idle_s,
-                  review_redrives=review_redrives)
+                  review_redrives=review_redrives, busy_sessions=frozenset(busy_sessions),
+                  **polls)
         try:
             _run(ctx)
             qs.clear_error(ctx)
@@ -473,7 +533,12 @@ def _paused(ctx: Ctx, task: sqlite3.Row) -> bool:
     if ctx.now - float(pause.get("checked", 0)) < PAUSE_RECHECK_S:
         ctx.wait(task["task_id"], why)
         return True
-    view = ghcmd.view(ctx.repo, number)
+    try:
+        view = ghcmd.view(ctx.repo, number)
+    except Exception:
+        ghreads.note(ctx.conn, "ci_timeout", "interval", False, ctx.now)
+        raise
+    ghreads.note(ctx.conn, "ci_timeout", "interval", True, ctx.now)
     if view.get("headRefOid") == pause.get("sha") and _rollup_sig(view) == pause.get("sig"):
         qs.store(ctx.conn, k, {**pause, "checked": ctx.now})
         ctx.wait(task["task_id"], why)
@@ -551,7 +616,11 @@ def _check_review_head(ctx: Ctx, number: int, head: str) -> None:
 
 def _take(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any]) -> None:
     tid, number = task["task_id"], int(cur["pr"])
-    view = ghcmd.view(ctx.repo, number)
+    trigger = _take_due(ctx, task, cur, number)
+    if trigger is None:  # the review is pending and nothing it depends on changed
+        _review_wait(ctx, task, number)
+        return
+    view = _take_view(ctx, number, trigger)
     problems = _belongs(ctx, task, view, _pr_row(ctx, number))
     if problems:  # before anything else: a merged PR of another branch is not this task's
         _refuse(ctx, task, number, problems)
@@ -579,7 +648,7 @@ def _take(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any]) -> None:
     if not qs.contains(ctx, base_sha, head):
         if not _sync(ctx, task, cur, number, base_sha):
             return
-        view = ghcmd.view(ctx.repo, number)
+        view = _take_view(ctx, number, "synced")
         head = view["headRefOid"]
         if not qs.contains(ctx, base_sha, head):
             ctx.wait(tid, "update-branch in progress")
@@ -595,10 +664,129 @@ def _take(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any]) -> None:
     # 3. the review verdict
     if not _review(ctx, task, number, head):
         if (_pr_row(ctx, number) or {"review_state": None})["review_state"] == "assigned":
+            _note_review_read(ctx, task, number, head, base_sha)
             _poll_others(ctx, number)  # held up in review: the queued PRs' CI stays current
         return
     # 4. merge
     _merge(ctx, task, cur, number, head)
+
+
+# -- reads of the taken PR while its review is pending -------------------------------------------
+
+#: Seconds between two reads of the taken PR while its review is pending with nothing changing:
+#: `REVIEW_POLL_S` while the review is assigned, `REVIEW_POLL_ESCALATED_S` once it is escalated
+#: (nothing changes until a human acts; their command reads at once: `_review_signalled`)
+REVIEW_POLL_S, REVIEW_POLL_ESCALATED_S = 30.0, 300.0
+#: The `ghreads` state of a read of the taken PR
+TAKE_STATE = "take"
+
+
+def _review_key(ctx: Ctx) -> str:
+    return qs.key(ctx.order_id, "review_read")
+
+
+def _review_sig(ctx: Ctx, number: int, head: str | None) -> list[Any] | None:
+    """What a change of means the review moved: its state, its reviewer, its re-drive count
+    and whether it is escalated (None when the PR has no row)"""
+    row = _pr_row(ctx, number)
+    if row is None:
+        return None
+    rec = redrive.record(ctx.conn, ctx.order_id, number, head) if head else {}
+    return [row["review_state"], row["reviewer_session_id"], int(rec.get("n") or 0),
+            bool(rec.get("escalated_at"))]
+
+
+def _task_head(ctx: Ctx, task: sqlite3.Row) -> str | None:
+    """The task branch's head as this tick's fetch left it: a push to the PR shows here"""
+    return qs.rev(ctx, f"refs/remotes/origin/{_task_branch(ctx, task)}")
+
+
+def _review_signalled(ctx: Ctx, since: float) -> bool:
+    """A client command for the order (`feedback`, `sync`, `resume`) or an answer to one of
+    its questions after `since`: the review may have moved, read at once"""
+    if ctx.conn.execute(
+            "SELECT 1 FROM commands WHERE order_id = ? AND verb IN ('feedback', 'sync',"
+            " 'resume') AND COALESCE(applied_at, created_at) > ? LIMIT 1",
+            (ctx.order_id, since)).fetchone() is not None:
+        return True
+    return ctx.conn.execute("SELECT 1 FROM questions WHERE order_id = ? AND answered_at > ?"
+                            " LIMIT 1", (ctx.order_id, since)).fetchone() is not None
+
+
+def _take_due(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], number: int) -> str | None:
+    """Why the taken PR is read now (the `ghreads` trigger), or None: its review is pending
+    and nothing changed since the last read. Read every tick, as before, while no review is
+    pending (`not-pending`) or an intent is under way (`intent`); while one is pending, read
+    when the take began (`entered`), after a restart (`restart`), when the clock went back
+    (`clock`), on a verdict (`verdict`: the review left `assigned`), when the review otherwise
+    moved (`review-changed`: a reviewer replaced or the re-drives reset by others), when the
+    fetched task branch or integration branch moved (`head-moved`: a push to the PR, or a sync
+    owed), on a client command or answer (`signal`), and once the interval elapsed (`interval`:
+    `REVIEW_POLL_S`, `REVIEW_POLL_ESCALATED_S` once escalated)"""
+    rec = qs.get(ctx.conn, _review_key(ctx)) or {}
+    row = _pr_row(ctx, number)
+    pending = row is not None and row["review_state"] == "assigned"
+    if not rec or rec.get("pr") != number or rec.get("task_id") != task["task_id"]:
+        return "entered" if pending else "not-pending"
+    if cur.get("intent"):
+        return "intent"
+    if not pending:
+        return "verdict"
+    if rec.get("run") != RUN:
+        return "restart"
+    since_read = _ago(ctx, rec.get("at"))
+    if since_read is None:
+        return "clock"
+    if _review_sig(ctx, number, rec.get("head")) != rec.get("review"):
+        return "review-changed"
+    if (_task_head(ctx, task) != rec.get("task_head")
+            or qs.rev(ctx, qs.cluster_ref(ctx)) != rec.get("base")):
+        return "head-moved"
+    if _review_signalled(ctx, float(rec["at"])):
+        return "signal"
+    sig = rec.get("review") or []
+    escalated = len(sig) > 3 and bool(sig[3])
+    if since_read >= (REVIEW_POLL_ESCALATED_S if escalated else REVIEW_POLL_S):
+        return "interval"
+    return None
+
+
+def _take_view(ctx: Ctx, number: int, trigger: str) -> dict[str, Any]:
+    """`gh pr view` of the taken PR, counted (`ghreads`, state `take`); a failure is raised"""
+    try:
+        view = ghcmd.view(ctx.repo, number)
+    except Exception:
+        ghreads.note(ctx.conn, TAKE_STATE, trigger, False, ctx.now)
+        raise
+    ghreads.note(ctx.conn, TAKE_STATE, trigger, True, ctx.now)
+    if qs.get(ctx.conn, _review_key(ctx)) is not None:
+        qs.store(ctx.conn, _review_key(ctx), None)  # rewritten if the review still waits
+    return view
+
+
+def _note_review_read(ctx: Ctx, task: sqlite3.Row, number: int, head: str,
+                      base_sha: str) -> None:
+    """The take read the PR and stopped at its pending review: what it saw, so later ticks
+    read again only when `_take_due` says so"""
+    qs.store(ctx.conn, _review_key(ctx), {
+        "run": RUN, "pr": number, "task_id": task["task_id"], "at": ctx.now, "head": head,
+        "task_head": _task_head(ctx, task), "base": base_sha,
+        "review": _review_sig(ctx, number, head)})
+
+
+def _review_wait(ctx: Ctx, task: sqlite3.Row, number: int) -> None:
+    """A tick that does not read the PR: the review step on the head last read (the verdict
+    and the re-drives come from the store and the sessions, not from GitHub), the queued PRs'
+    CI as before. A re-drive this step makes is not a change to read for; a verdict that
+    landed is acted on by the next tick, which reads the PR first"""
+    rec = qs.get(ctx.conn, _review_key(ctx)) or {}
+    head = str(rec["head"])
+    if _review(ctx, task, number, head):
+        return  # the verdict just landed: the next tick reads the PR (`verdict`) and merges
+    if (_pr_row(ctx, number) or {"review_state": None})["review_state"] == "assigned":
+        qs.store(ctx.conn, _review_key(ctx),
+                 {**rec, "review": _review_sig(ctx, number, head)})
+        _poll_others(ctx, number)
 
 
 #: Seconds between two reads of a queued PR's checks while the taken PR waits on its review,
@@ -631,7 +819,9 @@ def _poll_others(ctx: Ctx, taken: int) -> None:
         try:
             view = ghcmd.view(ctx.repo, int(r["number"]))
         except ghcmd.GhError:
+            ghreads.note(ctx.conn, "queued", "interval", False, ctx.now)
             continue
+        ghreads.note(ctx.conn, "queued", "interval", True, ctx.now)
         state, _failing, _waiting = ghcmd.required_checks(view.get("statusCheckRollup"),
                                                            required)
         with db.write(ctx.conn):
@@ -923,7 +1113,8 @@ def _review(ctx: Ctx, task: sqlite3.Row, number: int, head: str) -> bool:
     if state == "assigned" and row["reviewer_session_id"] is not None:
         # a reviewer that will not act is re-driven by code, bounded per head (`redrive`)
         d = redrive.check(ctx.conn, ctx.order(), row, head, ctx.now,
-                          idle_after=ctx.reviewer_idle_s, bound=ctx.review_redrives)
+                          idle_after=ctx.reviewer_idle_s, bound=ctx.review_redrives,
+                          busy=ctx.busy_sessions)
         if d.action in ("act", "wait", "escalated"):
             ctx.wait(task["task_id"], d.why if d.action != "escalated" else
                      f"review stuck after {d.redrives} re-drives: the lead and client told")
@@ -943,26 +1134,44 @@ def _review(ctx: Ctx, task: sqlite3.Row, number: int, head: str) -> bool:
             ctx.did(f"PR #{number}: reviewer {d.session_id} woken ({d.why}, re-drive {n})")
             ctx.wait(task["task_id"], "waiting for the review verdict")
             return False
-        # fresh: the reviewer is detached (only if no verdict landed), then a new one spawned
+        # fresh: the reviewer is detached (only if no verdict landed) and the replacement owed
+        # recorded, then a new one spawned; the re-drive is counted once one started (a start
+        # refused now is retried by the next take, and counted when it starts)
         with db.write(ctx.conn):
             if not _still_assigned(ctx, number, d.session_id):
                 return False
-            n = redrive.bump(ctx.conn, ctx.order_id, row, head, d, "respawned", ctx.now)
+            redrive.owe(ctx.conn, ctx.order_id, row, head, d)
             ctx.conn.execute("UPDATE prs SET reviewer_session_id = NULL, updated_at = ? WHERE"
                              " order_id = ? AND number = ? AND review_state = 'assigned' AND"
                              " reviewer_session_id = ?",
                              (ctx.now, ctx.order_id, number, d.session_id))
-        ctx.did(f"PR #{number}: reviewer {d.session_id} replaced ({d.why}, re-drive {n})")
-        return _assign(ctx, task, number, head, from_state="assigned")
+        done = _assign(ctx, task, number, head, from_state="assigned")
+        _count_owed(ctx, row, number, head)
+        return done
     if state == "assigned" or state == "none":
-        return _assign(ctx, task, number, head, from_state=state,
+        done = _assign(ctx, task, number, head, from_state=state,
                        prior=row["reviewer_session_id"])
+        if state == "assigned":
+            _count_owed(ctx, row, number, head)
+        return done
     if state == "fail":
         _repair(ctx, task, number, "review_fail",
                 f"PR #{number} failed review:\n{row['review_notes'] or '(no notes)'}\nFix it on "
                 f"your branch, push, then `cluster delivered --pr {number}`.")
         return False
     return state == "pass"
+
+
+def _count_owed(ctx: Ctx, row: sqlite3.Row, number: int, head: str) -> None:
+    """A replacement owed at `head` (`redrive.owe`) is counted once a reviewer started for it"""
+    with db.write(ctx.conn):
+        cur = _pr_row(ctx, number)
+        if cur is None or cur["review_state"] != "assigned" or not cur["reviewer_session_id"]:
+            return
+        got = redrive.pay(ctx.conn, ctx.order_id, row, head, ctx.now)
+    if got is not None:
+        sid, why, n = got
+        ctx.did(f"PR #{number}: reviewer {sid} replaced ({why}, re-drive {n})")
 
 
 def _still_assigned(ctx: Ctx, number: int, sid: str | None) -> bool:
@@ -1410,16 +1619,28 @@ def _finish(ctx: Ctx) -> None:
         ctx.wait(ctx.order_id, why)
         return
     orderwait.finish(conn, ctx.order_id, ctx.now, "ready for main")
-    if ctx.order()["main_pr"] is not None and _main_pr_settled(ctx):
+    known = ctx.order()["main_pr"]
+    # one read of the PR per tick at most, and while its CI is pending one per
+    # `finish_poll_s` (`_final_due`); the read before the sync is reused after it
+    view = None if known is None else _final_view(ctx, "finishing", int(known))
+    if view is not None and _main_pr_settled(ctx, view):
         return
+    if view is None and _read_owed(ctx):
+        return  # nothing acts on what a failed read may have missed (as before the throttle)
     if mainsync.sync_main(ctx, force=True) not in ("current", "synced"):
         return
     number = _main_pr(ctx)
     if number is None:
         return
-    view = ghcmd.view(ctx.repo, number)
-    if _main_pr_settled(ctx, view):
-        return
+    if view is None:
+        view = _final_view(ctx, "finishing", number, first=known is None)
+        if view is None:  # CI pending and no read due: the last read's wait stands
+            rec = qs.get(conn, _final_key(ctx)) or {}
+            ctx.wait(ctx.order_id, rec.get("detail") or "CI pending on the PR to "
+                     f"{ctx.default_branch}")
+            return
+        if _main_pr_settled(ctx, view):
+            return
     title, body = _main_pr_text(ctx)
     if view.get("title") != title or (view.get("body") or "").strip() != body.strip():
         ghcmd.run(["pr", "edit", str(number), f"--title={title}",
@@ -1434,8 +1655,10 @@ def _finish(ctx: Ctx) -> None:
     if pause:
         if (view.get("headRefOid") == pause.get("sha")
                 and _rollup_sig(view) == pause.get("sig")):
-            ctx.wait(ctx.order_id, f"CI timed out on {qs.short(pause.get('sha'))}; waiting for "
-                     "new CI activity")
+            why = (f"CI timed out on {qs.short(pause.get('sha'))}; waiting for new CI "
+                   "activity")
+            _final_pending(ctx, why)  # re-read per `finish_poll_s`, as pending CI is
+            ctx.wait(ctx.order_id, why)
             return
         with db.write(conn):
             qs.put(conn, qs.key(ctx.order_id, f"ci_timeout/{number}"), None)
@@ -1445,6 +1668,7 @@ def _finish(ctx: Ctx) -> None:
         row = _pr_row(ctx, number) or row
     state, detail = _ci_state(ctx, number, view, row)
     if state == "pending":
+        _final_pending(ctx, detail)
         ctx.wait(ctx.order_id, detail)
         return
     if state == "timeout":
@@ -1453,6 +1677,7 @@ def _finish(ctx: Ctx) -> None:
         qs.tell_once(ctx, f"ci_timeout/{number}",
                      f"PR #{number} to {ctx.default_branch}: CI timed out ({detail}). It waits "
                      "for new CI activity; nothing was sent back to work.")
+        _final_pending(ctx, detail)
         ctx.wait(ctx.order_id, detail)
         return
     if state == "red":
@@ -1537,7 +1762,7 @@ def _red_watch(ctx: Ctx) -> None:
     watch = {**watch, "polled_at": ctx.now}
     if not _store_watch(ctx, k, watch, create=False):
         return  # completed or ended since it was read: the watch is gone, stays gone
-    view = ghcmd.view(ctx.repo, number)
+    view = _counted_view(ctx, "running", "interval", number, ghcmd.PR_FIELDS)
     head = view.get("headRefOid")
     if view.get("state") != "OPEN" or not head or head != local:
         return
@@ -1565,6 +1790,263 @@ def _red_watch(ctx: Ctx) -> None:
         qs.put(conn, k, {**cur, "told": head})
         qs.tell(conn, ctx.order_id, body, ctx.now)
     ctx.did(f"PR #{number} to {ctx.default_branch}: green again on {qs.short(head)}, lead told")
+
+
+# -- reads of the PR to the default branch --------------------------------------------------------
+
+
+def _final_key(ctx: Ctx) -> str:
+    return machines.FINAL_READ_KEY.format(order_id=ctx.order_id)
+
+
+def _entered_at(ctx: Ctx, state: str) -> float | None:
+    """When the order last entered `state` from a different state (its latest `cluster_state`
+    event that changed the state; one whose `to` equals its `from`, as a hold or a resume in
+    place may write, does not restart the clock), None if unknown"""
+    for row in ctx.conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND"
+                                " type = 'cluster_state' ORDER BY id DESC LIMIT 200",
+                                (ctx.order_id,)):
+        try:
+            p = json.loads(row["payload"])
+            frm, to = p.get("from"), p.get("to")
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if frm == to:
+            continue
+        return float(row["ts"]) if to == state else None
+    return None
+
+
+def _signalled(ctx: Ctx, since: float) -> bool:
+    """A client command that may mean the PR changed (`feedback` of any kind, `sync`) was
+    recorded or applied for the order after `since`"""
+    return ctx.conn.execute(
+        "SELECT 1 FROM commands WHERE order_id = ? AND verb IN ('feedback', 'sync') AND"
+        " COALESCE(applied_at, created_at) > ? LIMIT 1", (ctx.order_id, since)).fetchone() \
+        is not None
+
+
+def _interval(ctx: Ctx, state: str, rec: dict[str, Any]) -> float:
+    if state == "finishing":
+        return ctx.finish_poll_s
+    since = rec.get("since")
+    if since is not None and ctx.now - float(since) >= ctx.ready_slow_after_s:
+        return ctx.ready_poll_slow_s
+    return ctx.ready_poll_s
+
+
+def _backoff(fails: int, cap: float) -> float:
+    """The wait before retry `fails` (1: the next tick): `ghcmd.BACKOFF_S` doubled per failure,
+    the exponent capped so it stays finite for any count, never more than `cap`"""
+    return min(cap, ghcmd.BACKOFF_S * 2.0 ** min(max(fails, 1) - 1, BACKOFF_EXP_MAX))
+
+
+def _ago(ctx: Ctx, ts: Any) -> float | None:
+    """Seconds since the stored wall-clock time `ts`; None when unknown or in the future (the
+    clock went back): callers then read rather than wait"""
+    if ts is None:
+        return None
+    age = ctx.now - float(ts)
+    return None if age < 0 else age
+
+
+def _move_gap_ok(ctx: Ctx, rec: dict[str, Any]) -> bool:
+    """No read for a default-branch move or a burst in the last `MOVE_GAP_S`"""
+    age = _ago(ctx, rec.get("moved_at"))
+    return age is None or age >= MOVE_GAP_S
+
+
+def _burst_reads(ctx: Ctx, rec: dict[str, Any]) -> list[float]:
+    """The times of the order's move and burst reads in the last `BURST_WINDOW_S` (a time in
+    the future, the clock gone back, is dropped)"""
+    out = []
+    for t in rec.get("burst_reads") or []:
+        age = _ago(ctx, t)
+        if age is not None and age < BURST_WINDOW_S:
+            out.append(float(t))
+    return out
+
+
+def _budget_left(ctx: Ctx, rec: dict[str, Any]) -> bool:
+    return len(_burst_reads(ctx, rec)) < BURST_BUDGET
+
+
+def _skip(ctx: Ctx, state: str, trigger: str, change: dict[str, Any]) -> None:
+    """A move or burst read the spent budget does not make: counted (`ghreads` `skipped`),
+    once per move (`skipped_main`) or per burst, recorded in the read record"""
+    k = _final_key(ctx)
+    qs.store(ctx.conn, k, {**(qs.get(ctx.conn, k) or {}), **change})
+    ghreads.note(ctx.conn, state, trigger, True, ctx.now, skipped=True)
+
+
+def _final_due(ctx: Ctx, state: str, number: int, *, main: str | None,
+               head: str | None) -> str | None:
+    """Why the PR to the default branch is read now (the trigger), or None: not now.
+
+    A failed read is retried once its back-off passed (`_final_view`). Otherwise it is read
+    when the order entered `state` from another state since the last read (or none was made
+    in it), when this supervisor process has not read it yet (a restart never assumes nothing
+    changed), when the wall clock went back past the last read, when the fetched default
+    branch moved since the last read (a merge always moves it; in `ready_for_main` at most one
+    such read per `MOVE_GAP_S`, then a burst at `BURST_S` after it, which a new move
+    restarts; both within `BURST_BUDGET` per `BURST_WINDOW_S`, `_skip` beyond it), in
+    `finishing` when the integration branch head moved (the cluster pushed),
+    when a client command arrived for the order (`_signalled`), in `finishing` whenever the
+    last read found neither pending CI nor a `ci_timeout` pause (every tick, as before), and
+    once the state's interval elapsed"""
+    rec = qs.get(ctx.conn, _final_key(ctx)) or {}
+    fails = int(rec.get("fails") or 0)
+    if fails:
+        wait = float(rec.get("retry_at") or 0.0) - ctx.now
+        # a retry further off than any back-off can be: the clock went back, retry now
+        if 0 < wait <= _interval(ctx, state, rec):
+            return None
+    if (rec.get("state") != state or rec.get("pr") != number
+            or rec.get("entered") != _entered_at(ctx, state) or rec.get("at") is None):
+        return "entered"
+    if rec.get("run") != RUN:
+        return "restart"
+    since_read = _ago(ctx, rec["at"])
+    if since_read is None:
+        return "clock"
+    moved = main is not None and rec.get("main") != main
+    if moved and state != "ready_for_main":
+        return "default-branch-moved"
+    if moved and _budget_left(ctx, rec):
+        if not _move_gap_ok(ctx, rec):
+            return None  # read once the gap passed; `_ready_step` holds the re-sync till then
+        return "default-branch-moved"
+    if moved and rec.get("skipped_main") != main:  # spent: the interval reads it
+        _skip(ctx, state, "default-branch-moved", {"skipped_main": main, "burst": None})
+    if state == "finishing" and head != rec.get("head"):
+        return "head-moved"
+    if _signalled(ctx, float(rec["at"])):
+        return "signal"
+    if state == "finishing" and not rec.get("pending"):
+        return "not-pending"
+    burst = rec.get("burst") or {}
+    n = int(burst.get("n") or 0)
+    if state == "ready_for_main" and burst and n < len(BURST_S) and _move_gap_ok(ctx, rec):
+        age = _ago(ctx, burst.get("at"))
+        if age is None or age >= BURST_S[n]:
+            if _budget_left(ctx, rec):
+                return "burst"
+            _skip(ctx, state, "burst", {"burst": None})  # the rest of the burst too
+    if since_read >= _interval(ctx, state, rec):
+        return "interval"
+    return None
+
+
+def _counted_view(ctx: Ctx, state: str, trigger: str, number: int,
+                  fields: str) -> dict[str, Any]:
+    """`gh pr view`, counted (`ghreads`) as a read or a failed one; a failure is raised"""
+    try:
+        view = ghcmd.view(ctx.repo, number, fields)
+    except Exception:
+        ghreads.note(ctx.conn, state, trigger, False, ctx.now)
+        raise
+    ghreads.note(ctx.conn, state, trigger, True, ctx.now)
+    return view
+
+
+def _read_failed(ctx: Ctx, state: str, number: int, error: str) -> None:
+    """Record a failed read: the count (capped), the retry's time (`_backoff`), since when it
+    fails; once it has failed for `READ_FAIL_REPORT_S` in a row, one `final_read_failing`
+    event (and `cluster doctor`'s problem line until a read answers). What the last answered
+    read saw is kept, so the trigger that asked for this read fires again"""
+    k = _final_key(ctx)
+    rec = qs.get(ctx.conn, k) or {}
+    fails = min(int(rec.get("fails") or 0) + 1, FAILS_CAP)
+    since = rec.get("failing_since")
+    if since is None or _ago(ctx, since) is None:
+        since = ctx.now
+    rec = {**rec, "fails": fails, "failing_since": since, "error": error[:300],
+           "retry_at": ctx.now + _backoff(fails, _interval(ctx, state, rec))}
+    report = not rec.get("reported") and ctx.now - float(since) >= READ_FAIL_REPORT_S
+    with db.write(ctx.conn):
+        if report:
+            rec["reported"] = True
+            events.append_for_order(ctx.conn, "final_read_failing", ctx.order_id, ts=ctx.now,
+                                    pr=number, state=state, since=since, fails=fails,
+                                    error=error[:300])
+        qs.put(ctx.conn, k, rec)
+
+
+def _final_view(ctx: Ctx, state: str, number: int, *, fields: str = ghcmd.PR_FIELDS,
+                first: bool = False) -> dict[str, Any] | None:
+    """The PR read now if `_final_due` (or `first`: a PR just created or adopted) says so,
+    else None. The record is written only by a read that answered; a failed one (any
+    exception, not only `gh`'s) is recorded by `_read_failed` and goes up to `tick`'s
+    handling as a `GhError` (`queue_error`, the lead told once), never past it"""
+    main = qs.rev(ctx, qs.default_ref(ctx))
+    head = qs.rev(ctx, qs.cluster_ref(ctx))
+    trigger = _final_due(ctx, state, number, main=main, head=head) or (
+        "entered" if first else None)
+    if trigger is None:
+        return None
+    k = _final_key(ctx)
+    try:
+        view = _counted_view(ctx, state, trigger, number, fields)
+    except Exception as exc:
+        _read_failed(ctx, state, number, str(exc))
+        if isinstance(exc, ghcmd.GhError):
+            raise
+        raise ghcmd.GhError(["pr", "view", str(number)], 1, "",
+                            f"reading the PR failed: {type(exc).__name__}: {exc}") from exc
+    rec = qs.get(ctx.conn, k) or {}
+    entered = _entered_at(ctx, state)
+    same = (rec.get("state") == state and rec.get("pr") == number
+            and rec.get("entered") == entered and rec.get("since") is not None)
+    since = rec["since"] if same else (ctx.now if entered is None else entered)
+    if _ago(ctx, since) is None:
+        since = ctx.now  # the clock went back past the state's start: count from now
+    burst, moved_at = (rec.get("burst") if same else None), (rec.get("moved_at") if same else None)
+    spent = _burst_reads(ctx, rec)
+    if trigger in ("default-branch-moved", "burst") and state == "ready_for_main":
+        spent.append(ctx.now)
+    if trigger == "default-branch-moved" and state == "ready_for_main":
+        burst, moved_at = {"at": ctx.now, "n": 0}, ctx.now  # a new move restarts the burst
+    elif trigger == "burst" and burst:
+        age = _ago(ctx, burst.get("at"))
+        n = len(BURST_S) if age is None else sum(1 for b in BURST_S if age >= b)
+        burst, moved_at = {**burst, "n": max(n, int(burst.get("n") or 0) + 1)}, ctx.now
+    qs.store(ctx.conn, k, {
+        "run": RUN, "state": state, "pr": number, "entered": entered, "since": since,
+        "at": ctx.now, "main": main, "head": head, "pending": False, "detail": None,
+        "burst": burst, "moved_at": moved_at, "burst_reads": spent})
+    return view
+
+
+def _read_owed(ctx: Ctx) -> bool:
+    """The last read failed and its retry waits out its back-off: the order waits too (as it
+    did when every tick's failed read stopped the step), told why"""
+    rec = qs.get(ctx.conn, _final_key(ctx)) or {}
+    if not int(rec.get("fails") or 0):
+        return False
+    due = float(rec.get("retry_at") or ctx.now)
+    ctx.wait(ctx.order_id, f"reading the PR to {ctx.default_branch} failed "
+             f"{rec['fails']} time(s); retrying in {max(0, int(due - ctx.now))} s")
+    return True
+
+
+def _move_unread(ctx: Ctx, main: str | None) -> bool:
+    """The default branch moved since the last answered read, which waits out `MOVE_GAP_S`:
+    nothing acts on the move until the PR is read (it may be the user's merge)"""
+    rec = qs.get(ctx.conn, _final_key(ctx)) or {}
+    if not rec or main is None or rec.get("main") == main:
+        return False
+    ctx.wait(ctx.order_id, f"{ctx.default_branch} moved; reading the PR to it within "
+             f"{int(MOVE_GAP_S)} s")
+    return True
+
+
+def _final_pending(ctx: Ctx, detail: str) -> None:
+    """The read found CI pending (or a `ci_timeout` pause): `finishing` reads again only per
+    `finish_poll_s`, a head move or a signal; the wait shown meanwhile is this one"""
+    k = _final_key(ctx)
+    rec = qs.get(ctx.conn, k)
+    if rec and rec.get("state") == "finishing":
+        qs.store(ctx.conn, k, {**rec, "pending": True, "detail": detail})
 
 
 def _main_pr_settled(ctx: Ctx, view: dict[str, Any] | None = None) -> bool:
@@ -1597,7 +2079,16 @@ def _main_pr_settled(ctx: Ctx, view: dict[str, Any] | None = None) -> bool:
 
 
 def _ready_step(ctx: Ctx) -> None:
-    if _main_pr_settled(ctx):
+    """The PR is read from GitHub only when `_final_due` says so (the default branch moved,
+    the order just entered the state or a supervisor restarted, a client command arrived, or
+    the interval elapsed); the default branch's own watch (fetch, merge-tree) runs every tick"""
+    view = _final_view(ctx, "ready_for_main", int(ctx.order()["main_pr"]),
+                       fields=SETTLE_FIELDS)
+    if view is not None and _main_pr_settled(ctx, view):
+        return
+    if view is None and _read_owed(ctx):
+        return  # a moved default branch may be the user's merge: never re-synced unread
+    if view is None and _move_unread(ctx, qs.rev(ctx, qs.default_ref(ctx))):
         return
     main_sha = qs.rev(ctx, qs.default_ref(ctx))
     cluster_sha = qs.rev(ctx, qs.cluster_ref(ctx))

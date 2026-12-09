@@ -21,6 +21,7 @@ from queue_fix import (
     contains,
     default_branch_violations,
     parents,
+    pr_number,
     qs,
     world,
 )
@@ -357,7 +358,8 @@ def test_a_run_that_appears_after_a_skip_and_fails_blocks_the_pr(conn, tmp_path,
     w.tick()
     assert w.pr_row(one)["review_state"] == "assigned"  # green on `ci` alone: in review
     w.gh.set_checks(head, {"ci": "SUCCESS", "docs": "FAILURE"})
-    w.tick()
+    # while the review is pending, the same head's checks are read once per interval
+    w.tick(advance=queue.REVIEW_POLL_S)
     assert (w.task("t-00000001")["state"], w.task("t-00000001")["reason"]) == (
         "repair", "ci_red")
     assert "docs" in w.messages("s-w00000001")[-1]
@@ -879,7 +881,8 @@ def test_a_red_final_pr_gone_green_while_running_wakes_the_lead_once(w):
 
 
 def _final_views(w, number):
-    return len([c for c in w.gh.calls() if c["argv"][:3] == ["pr", "view", str(number)]])
+    return len([c for c in w.gh.calls() if c["argv"][:2] == ["pr", "view"]
+                and pr_number(c["argv"]) == number])
 
 
 def _red_final_pr(w):

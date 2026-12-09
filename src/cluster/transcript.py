@@ -275,3 +275,51 @@ def usage(path: Path | str, from_offset: int = 0, *, last_message_id: str | None
             _int(split.get("ephemeral_1h_input_tokens")) if isinstance(split, dict) else None,
             _timestamp(obj)))
     return Usage(offset, offset + end + 1, turns, last)
+
+
+#: How much of a transcript's end `background_pending` reads
+BACKGROUND_TAIL_BYTES = 1024 * 1024
+
+
+def background_pending(path: Path | str | None, *,
+                       tail_bytes: int = BACKGROUND_TAIL_BYTES) -> int:
+    """Background tool calls (`run_in_background: true`) in the last `tail_bytes` of the
+    transcript at `path` that no task notification has answered yet. Each launch whose tool
+    result is not an error counts one; each task-notification turn after it answers the oldest
+    (the notification carries the CLI's task id, not the tool-use id, so they are matched by
+    count). A notification with no launch before it in the window is ignored. 0 when the file
+    is missing or unreadable"""
+    if not path:
+        return 0
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - tail_bytes))
+            data = f.read()
+    except OSError:
+        return 0
+    launched: list[str] = []
+    for line in data.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        msg = obj.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if obj.get("type") == "assistant" and isinstance(content, list):
+            for b in content:
+                if (isinstance(b, dict) and b.get("type") == "tool_use"
+                        and isinstance(b.get("input"), dict)
+                        and b["input"].get("run_in_background") is True):
+                    launched.append(str(b.get("id") or ""))
+        elif obj.get("type") == "user":
+            if isinstance(content, list):
+                for b in content:
+                    if (isinstance(b, dict) and b.get("type") == "tool_result"
+                            and b.get("is_error") and b.get("tool_use_id") in launched):
+                        launched.remove(b["tool_use_id"])  # refused: it never started
+            if _prompt_kind(obj) == "notification" and launched:
+                launched.pop(0)
+    return len(launched)
