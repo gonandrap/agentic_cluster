@@ -2,7 +2,8 @@
 
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
-age_s, loop, down, detail}, processes, order_waits, stalls, gh_reads, final_read_failing,
+age_s, loop, down, detail}, processes, order_waits, stalls, owner_waits, gh_reads,
+final_read_failing,
 problems}`. The store's content is never written: it is opened read-only (`mode=ro`), never
 created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
 does may create its `-wal` / `-shm` companion files when absent; the database itself is
@@ -38,6 +39,9 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   the last hour (`{window_s, total, failed, by: [{state, trigger, reads, failed}]}`; triggers
   in `ghreads`: `interval`, `default-branch-moved`, `entered`, `restart`, `signal`,
   `head-moved`, `not-pending`, `feedback`); null without a readable store.
+- `owner_waits` (additive): orders in `ready_for_main`, their PR to the default branch waiting
+  on the owner's merge (not a stall, not a problem): `{order_id, project, title, main_pr, url,
+  since, minutes}` (`stalls.owner_waits`); null without a readable store.
 - `final_read_failing` (additive): orders whose read of the PR to the default branch has
   failed in a row for an hour or longer (`queue.READ_FAIL_REPORT_S`): `{order_id, pr, state,
   since, fails, error}`, a problem line each until a read answers; null without a store.
@@ -118,6 +122,7 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems += _guard_unknown(out, path)
     out["order_waits"] = None
     out["stalls"] = None
+    out["owner_waits"] = None
     out["gh_reads"] = None
     out["final_read_failing"] = None
     if out["db_exists"] and out["schema_version"]:
@@ -255,11 +260,13 @@ def _stalls(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> 
     conn.row_factory = sqlite3.Row
     try:
         found = stalls.stalls(conn, stalls.threshold_s(loop), now=ts)
+        owners = stalls.owner_waits(conn, ts)
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         return [f"stalls unreadable: {type(exc).__name__}: {exc}"]
     finally:
         conn.close()
     out["stalls"] = found
+    out["owner_waits"] = owners
     return [f"stalled: {s['detail']}" for s in found]
 
 
