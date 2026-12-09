@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster ui`: the local, read-only status page (design 5)
 
 Two routes, GET only: `/api/status` (the snapshot JSON, `snapshot.snapshot`) and `/` (one

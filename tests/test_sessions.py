@@ -114,7 +114,7 @@ def test_spawn_starts_the_lead_with_the_composed_flags_and_records_it(conn, made
     command = f"cluster hook --home {os.environ['CLUSTER_HOME']} --session {row['session_id']}"
     wait = harness.swap_wait(os.environ["CLUSTER_HOME"])  # waits out an upgrade's swap
     assert settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].startswith(
-        wait + command + " ")
+        wait + f"{harness.ALLOW_ENV}={harness.ALLOW_EXIT} " + command + " ")
     assert fake_claude.hook_payload(row["short_id"])["agent_type"] == "cluster-lead"
     assert [e["state"] for e in session_events(conn, row["session_id"])] == ["spawning"]
 

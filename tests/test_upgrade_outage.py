@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -14,7 +15,18 @@ from pathlib import Path
 
 import pytest
 from gitfix import new_cluster
-from test_upgrade import CLI, NEW, OLD, SUP, URL, FakeHost, _busy, fake_tool_dir, run
+from test_upgrade import (
+    CLI,
+    NEW,
+    OLD,
+    SUP,
+    URL,
+    FakeHost,
+    _bump_schema_on_new_start,
+    _busy,
+    fake_tool_dir,
+    run,
+)
 
 from cluster import adapter, doctor, harness, roster, schema, sessions, trust, units, upgrade
 from cluster.cli import main
@@ -479,7 +491,7 @@ def _linked(tmp_path: Path, cluster_home: Path) -> tuple[Path, Path]:
     junk = cluster_home / "versions" / ("c" * 40)
     fake_tool_dir(junk / "tools", junk / "bin", "c" * 40)
     link = tmp_path / "bin" / "cluster"
-    link.parent.mkdir()
+    link.parent.mkdir(parents=True)
     entry = old / "tools" / upgrade.TOOL_NAME / "bin" / "cluster"
     link.symlink_to(entry)
     return link, entry
@@ -598,3 +610,151 @@ def test_a_spawn_cut_short_by_the_stop_is_adopted_after_the_restart_not_doubled(
     starts = [c for c in fake_claude.calls() if "--bg" in c["argv"]
               and "--resume" not in c["argv"]]
     assert len(starts) == 1 and len(fake_claude.rows()) == 1
+
+
+# -- review round 3: unknowns refuse, the restore, the staged build's lifetime
+
+
+def test_a_store_whose_schema_cannot_be_read_is_a_possible_change(store, cluster_home,
+                                                                  monkeypatch):
+    def unreadable(_root):
+        raise sqlite3.DatabaseError("file is not a database")
+
+    monkeypatch.setattr(upgrade, "store_version", unreadable)
+    host = FakeHost()
+    r = run(host, cluster_home)
+    assert not r["ok"] and r["failed"]["step"] == "schema"
+    assert "store's schema version could not be read" in r["failed"]["detail"]
+    assert host.side_effects() == [] and host.all_up() and host.commit == OLD
+    # told: it goes ahead
+    monkeypatch.setattr(upgrade, "store_version", lambda _root: schema.SCHEMA_VERSION)
+    calls = iter([unreadable, None])
+
+    def first_unreadable(root):
+        fn = next(calls, None)
+        if fn is not None:
+            return fn(root)
+        return schema.SCHEMA_VERSION
+
+    monkeypatch.setattr(upgrade, "store_version", first_unreadable)
+    host = FakeHost()
+    assert run(host, cluster_home, allow_schema_change=True)["ok"] and host.commit == NEW
+
+
+def test_a_staged_build_that_cannot_report_its_schema_is_a_possible_change(store,
+                                                                          cluster_home):
+    host = FakeHost()
+    host.target_schema = None
+    r = run(host, cluster_home)
+    assert not r["ok"] and r["failed"]["step"] == "schema"
+    assert "staged build did not report its schema version" in r["failed"]["detail"]
+    assert "--allow-schema-change" in r["failed"]["detail"]
+    assert host.side_effects() == [] and host.commit == OLD
+    for opts in ({"allow_schema_change": True}, {"wait_quiet_min": 1}):
+        host = FakeHost()
+        host.target_schema = None
+        r = run(host, cluster_home, **opts)
+        assert r["ok"] and host.commit == NEW, (opts, r)
+
+
+def test_an_unreadable_process_of_this_user_refuses_like_a_claude_in_a_unit(
+        store, cluster_home, proc_table):
+    _proc(proc_table, 500, ["claude", "daemon", "run"], "app.slice/cluster-supervisor.service")
+    (proc_table / "500" / "cmdline").chmod(0)
+    try:
+        if os.access(proc_table / "500" / "cmdline", os.R_OK):
+            pytest.skip("running as a user who reads anything")
+        found, unreadable = units.scan_claude()
+        assert found == [] and unreadable == [500]
+        for dry in (False, True):
+            host = FakeHost()
+            r = run(host, cluster_home, dry_run=dry)
+            assert not r["ok"] and r["failed"]["step"] == "sessions_in_unit"
+            assert "1 process(es) of this user could not be read (pid 500)" in (
+                r["failed"]["detail"])
+            assert host.side_effects() == []
+        assert doctor.doctor(vendors=False)["proc_unreadable"] == [500]
+        host = FakeHost()
+        assert run(host, cluster_home, allow_kill_sessions=True)["ok"]
+    finally:
+        (proc_table / "500" / "cmdline").chmod(0o644)
+
+
+def test_a_rollback_under_allow_schema_change_restores_the_store_with_the_old_version(
+        store, cluster_home):
+    """The new code migrated the store and its verify failed: told the schema may change,
+    the upgrade goes back to the previous code and the copy from before the install"""
+    host = FakeHost()
+    host.no_tick = True
+    _bump_schema_on_new_start(host, store)
+    r = run(host, cluster_home, allow_schema_change=True)
+    assert not r["ok"] and r["failed"]["step"] == "verify"
+    assert r["rolled_back"] and r["rollback"]["ok"], r
+    assert r["rollback"]["restored"] == r["backup"]
+    assert host.commit == OLD and host.all_up()
+    assert "restored" in [s["step"] for s in r["steps"]]
+    # the cluster works on it: the old code's version, every order still there
+    assert upgrade.store_version(cluster_home) == schema.SCHEMA_VERSION
+    assert store.execute("SELECT count(*) FROM orders").fetchone()[0] >= 1
+    found = doctor.doctor(vendors=False)
+    assert found["schema_version"] == found["schema_expected"]
+    assert not any("schema" in p for p in found["problems"])
+    assert any("restored from" in n for n in r["notes"])
+
+
+def test_a_failed_upgrade_removes_its_staged_build(store, cluster_home, tmp_path):
+    link, old_entry = _linked(tmp_path, cluster_home)
+    host = LinkHost(link)
+    host.no_tick = True
+    r = _run_linked(host, link, cluster_home, settle_s=30)
+    assert r["rolled_back"] and os.readlink(link) == str(old_entry)
+    assert not (cluster_home / "versions" / NEW).exists()
+    assert any(s["step"] == "stage_removed" for s in r["steps"])
+    # refused before anything stopped: the build goes too
+    host = LinkHost(link)
+    host.target_schema = schema.SCHEMA_VERSION + 1
+    r = _run_linked(host, link, cluster_home)
+    assert r["failed"]["step"] == "schema" and not (cluster_home / "versions" / NEW).exists()
+
+
+def test_a_version_a_process_still_runs_from_is_kept(store, cluster_home, tmp_path,
+                                                     proc_table):
+    link, _ = _linked(tmp_path, cluster_home)
+    junk = cluster_home / "versions" / ("c" * 40)
+    _proc(proc_table, 600, [sys.executable, str(junk / "tools" / "x" / "bin" / "cluster"), "ui"],
+          "app.slice/session.scope")
+    host = LinkHost(link)
+    r = _run_linked(host, link, cluster_home)
+    assert r["ok"] and junk.is_dir()
+    assert any(f"kept {junk}: pid 600" in n for n in r["notes"])
+
+
+def test_the_report_says_when_the_live_install_predates_the_hook_protocol(
+        store, cluster_home, tmp_path, monkeypatch):
+    import test_upgrade
+
+    monkeypatch.setattr(test_upgrade, "PRE_PROTOCOL", {OLD})
+    link, old_entry = _linked(tmp_path, cluster_home)
+    host = LinkHost(link)
+    r = _run_linked(host, link, cluster_home)
+    assert r["ok"] and r["hook_protocol"] is True
+    # a rollback to the older install
+    link2, _ = _linked(tmp_path / "again", cluster_home / "h2")
+    host = LinkHost(link2)
+    host.no_tick = True
+    r = _run_linked(host, link2, cluster_home / "h2", settle_s=30)
+    assert r["rolled_back"] and r["hook_protocol"] is False
+    assert any("predates the explicit-allow hook protocol" in n for n in r["notes"])
+    assert "predates" in upgrade.render(r)
+
+
+def test_doctor_counts_the_calls_an_older_install_answered(cluster_home):
+    import time as time_
+
+    run_dir = cluster_home / "run"
+    run_dir.mkdir(parents=True)
+    now = int(time_.time())
+    (run_dir / harness.FALLBACK_FILE).write_text(f"{now - 90000}\n{now - 60}\n{now}\n")
+    found = doctor.doctor(vendors=False)
+    assert found["hook_fallback"] == {"last_day": 2, "last": float(now)}
+    assert any("2 PreToolUse call(s) in the last day" in p for p in found["problems"])

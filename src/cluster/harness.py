@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Harness bundles (design 3.6): manifest validation, the role overlay, and composing one
 per-session settings file plus the launch flags for a role (3.4).
 
@@ -666,8 +667,9 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
         if value is not None:
             command += f" --{flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
-                                "command": wait + (fail_closed(command)
-                                                   if event == "PreToolUse" else command)}]}]
+                                "command": wait + (
+                                    fail_closed(command, cluster_bin, cluster_home)
+                                    if event == "PreToolUse" else command)}]}]
             for event in HOOK_EVENTS}
 
 
@@ -693,26 +695,55 @@ def swap_wait(cluster_home: str) -> str:
             f' 2>/dev/null)" ] && [ "$_w" -lt {steps} ]; do sleep 0.25; _w=$((_w+1)); done; ')
 
 
-#: The exit code a PreToolUse `cluster hook --allow-exit ALLOW_EXIT` gives for an allow, and
-#: only for an explicit one (`hook.main`): not 0, which any process that ends without deciding
-#: also gives (a function cut short returns None, and `sys.exit(None)` is 0)
+#: The exit code a PreToolUse hook gives for an allow when its command sets
+#: `ALLOW_ENV=ALLOW_EXIT`, and only for an explicit one (`hook.main`): not 0, which any
+#: process that ends without deciding also gives (a function cut short returns None, and
+#: `sys.exit(None)` is 0). An environment variable, not an argument: code from before this
+#: protocol drops every inherited `CLUSTER_*` name when the identity flags are given, so it
+#: is never handed something it would refuse as malformed
 ALLOW_EXIT = 42
-
-#: What the PreToolUse command appends: `ALLOW_EXIT` becomes 0 (allow) and 2 stays 2 (refuse),
-#: stdout untouched; any other exit becomes 2 with one line on stderr: 0 (the hook ended
-#: without deciding), 1 (an import failed), 126/127 (the `cluster` binary removed or not
-#: executable mid-life, which Claude Code would treat as a non-blocking error and run the tool
-#: unguarded). PostToolUse/Stop stay fail-open
-FAIL_CLOSED = (f'; c=$?; [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
-               ' echo "cluster hook could not run or decide (exit $c): tool call refused;'
-               ' retry it in a few seconds (a cluster upgrade may be replacing the hook)" >&2;'
-               ' exit 2')
+ALLOW_ENV = "CLUSTER_HOOK_ALLOW_EXIT"
+#: The first line of every module of a package that speaks the protocol
+#: (`tests/test_guard_truncation.py` holds each to it). A prefix of such a module, however
+#: short, that still imports has it; no module of an older package has it
+PROTOCOL_HEADER = "# cluster hook protocol 1"
+#: `$CLUSTER_HOME/run/hook-fallback`: one line (epoch seconds) per PreToolUse an older
+#: package answered; `cluster doctor` reports the last day's
+FALLBACK_FILE = "hook-fallback"
 
 
-def fail_closed(command: str) -> str:
-    """The PreToolUse form of a hook command: allows only on `ALLOW_EXIT`, fails closed on
-    anything else"""
-    return f"{command} --allow-exit {ALLOW_EXIT}" + FAIL_CLOSED
+def fail_closed(command: str, cluster_bin: str = "cluster",
+                cluster_home: str | None = None) -> str:
+    """The PreToolUse form of a hook command. `ALLOW_EXIT` becomes 0 (allow) and 2 stays 2
+    (refuse), stdout untouched. Exit 0 is an allow only on positive proof that a complete
+    package from before the protocol answered (`_PRE_PROTOCOL`): the package directory
+    beside the entry point `cluster_bin` resolves to has `cli.py` and `hook.py` and no module
+    whose line is `PROTOCOL_HEADER`, which no install of this code, complete or cut short, can
+    show while it imports (`uv tool install` empties the package directory before it fills
+    it, so one install never mixes versions). That allow is loud: a stderr line and a
+    `FALLBACK_FILE` line. Anything else becomes 2 with one line on stderr: 0 from this
+    code (it ended without deciding), 1 (an import failed), 126/127 (the binary removed or
+    not executable mid-life, which Claude Code would treat as a non-blocking error and run
+    the tool unguarded). PostToolUse/Stop stay fail-open"""
+    record = ""
+    if cluster_home is not None:
+        run_dir = _quote(f"{cluster_home.rstrip('/')}/run")
+        record = (f' mkdir -p {run_dir} 2>/dev/null; date +%s >>'
+                  f' {run_dir}/{FALLBACK_FILE} 2>/dev/null;')
+    pre = (f'_p=$(readlink -f "$(command -v {_quote(cluster_bin)})") &&'
+           ' _d=$(dirname "$(dirname "$_p")") &&'
+           ' for _k in "$_d"/lib/python*/site-packages/cluster; do :; done &&'
+           ' [ -f "$_k/cli.py" ] && [ -f "$_k/hook.py" ] &&'
+           f' ! grep -rqx --include="*.py" {_quote(PROTOCOL_HEADER)} "$_k"')
+    return (f"{ALLOW_ENV}={ALLOW_EXIT} {command}"
+            f'; c=$?; [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
+            f' if [ "$c" -eq 0 ] && {pre}; then'
+            ' echo "cluster hook: answered by an install from before the explicit-allow'
+            ' protocol: its exit 0 taken as allow (run cluster upgrade)" >&2;'
+            f'{record} exit 0; fi;'
+            ' echo "cluster hook could not run or decide (exit $c): tool call refused;'
+            ' retry it in a few seconds (a cluster upgrade may be replacing the hook)" >&2;'
+            ' exit 2')
 
 
 def _quote(word: str) -> str:

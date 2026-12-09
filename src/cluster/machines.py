@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The state machines (design 2.4) and the one transition function each
 
 Every state change is a compare-and-set `UPDATE ... SET state=:to WHERE key=:id AND

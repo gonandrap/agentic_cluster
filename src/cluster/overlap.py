@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """File overlap: which live tasks touch the same paths (design 3.9), as code, never a model
 
 A task's touched paths are the `touched_paths` rows the hook records, plus what its worktree

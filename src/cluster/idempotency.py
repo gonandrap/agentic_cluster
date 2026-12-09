@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Idempotency keys (design 2): `--command-id` for mutating verbs, `--order-id` for push
 
 The key is stored with `args_hash`, the sha256 of the canonical JSON of the arguments (a brief

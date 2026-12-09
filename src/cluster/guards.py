@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The PreToolUse guard (design 3.7, 6): what a cluster session may not do, decided from the tool
 call and the hook's own environment, before any database is touched.
 

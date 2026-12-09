@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The two pre-push hooks, the guard around them, and the supervisor's push (design 3.7)
 
 `hooks/session/pre-push` is every clone's pinned `core.hooksPath`: a push from a clone or its

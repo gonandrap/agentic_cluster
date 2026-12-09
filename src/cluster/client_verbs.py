@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Argument parsing and output for the client verbs this step implements (design 2.1)
 
 Each verb prints one object, `{ok, ...}` or `{ok: false, error, ...}`, carrying `"contract": 1`;

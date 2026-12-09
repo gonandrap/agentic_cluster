@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Every `gh` call the merge queue makes, through one thin wrapper (design 3.10)
 
 - argv only, never a shell; `--repo <owner/name>` is always added here and may not be passed in;

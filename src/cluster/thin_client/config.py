@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The client's own configuration: `$CLUSTER_HOME/client.toml` (design 4)
 
 The cap lives here, never in the cluster. Every key is optional; the table of keys, types and

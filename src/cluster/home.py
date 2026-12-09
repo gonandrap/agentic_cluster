@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Where the cluster keeps its state: `$CLUSTER_HOME`, default `~/.cluster` (design 2, 3.1)"""
 
 import os

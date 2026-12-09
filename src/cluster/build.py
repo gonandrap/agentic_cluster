@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Which code is installed: the package's version and the git commit it came from.
 
 Store-free on purpose (the thin client and `procs` import it): only `importlib.metadata`.

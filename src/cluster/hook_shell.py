@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """A small POSIX-shell lexer for the PreToolUse guard (design 3.7)
 
 It does what the guard needs and no more: split a Bash tool command into simple commands at

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Connections and the write discipline (design 2): WAL, busy_timeout 5000 ms, BEGIN IMMEDIATE
 
 SQLite's busy wait does not queue writers: under load one of many can starve past

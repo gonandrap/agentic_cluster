@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Notices to the user, through a pluggable notifier: stdout plus an optional `notify_cmd`
 
 Each channel of a notice is delivered at most once: the outbox records which channels are done,

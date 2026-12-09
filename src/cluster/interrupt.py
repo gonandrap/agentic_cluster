@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """A child that did not finish, and this process's own stop request
 
 A `git` or `gh` killed by a signal (the service manager stopping the unit, an OOM kill, a

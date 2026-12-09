@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The cluster's own clone of a project and its integration branch (design 3.3)
 
 At `starting`, `setup_clone` makes `$CLUSTER_HOME/clusters/<id>/clone`, pushes the default

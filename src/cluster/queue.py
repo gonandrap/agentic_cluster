@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The merge queue, the default-branch sync and the PR to the default branch (design 3.10)
 
 `tick(conn, order_id, sessions=...)` is one step of one order's queue, for the supervisor's

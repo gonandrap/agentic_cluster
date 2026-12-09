@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Session CLIs ("vendors", docs/vendors.md): the interface the core calls a session's CLI
 through, and the registry it picks one from by `orders.vendor` / `sessions.vendor`
 

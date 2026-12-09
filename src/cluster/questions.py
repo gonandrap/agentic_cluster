@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Questions and their escalation (design 2.4, 3.8)
 
 A question climbs an owner chain: the asker's parent session, that session's parent, ...,

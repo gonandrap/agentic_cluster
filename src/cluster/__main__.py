@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 import sys
 
 from .cli import main

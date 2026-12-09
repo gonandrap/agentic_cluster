@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The client's own state: `$CLUSTER_HOME/client/state.json`, written atomically
 
 One JSON object, read and rewritten under an exclusive `flock` on `client/state.lock`, then

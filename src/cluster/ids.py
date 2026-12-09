@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Ids and the branch names built from them (design 3.1)
 
 `k-`, `t-`, `q-`, `e-`, `s-` + 8 hex. No branch name may contain the project's default branch

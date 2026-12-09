@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """What the supervisor tells a session when it starts one, all built from the store and git
 (design 2.4 "Lost lead", 3.2 "Reconcile and restart", 3.4)
 

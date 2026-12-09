@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The Claude Code background roster, `claude agents --json --all`, read once and normalised
 (design 3.2, 3.4; step 6, `docs/probes/2026-12-04-step6-real-cli.md`)
 

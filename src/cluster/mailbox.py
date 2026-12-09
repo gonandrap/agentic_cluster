@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Messages between a lead and its own workers, and from the client to a lead (design 2.1,
 2.2, 3.4)
 

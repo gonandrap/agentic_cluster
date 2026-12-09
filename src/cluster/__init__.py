@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """cluster: one order, one cluster of Claude Code background sessions (docs/design.md)"""
 
 __version__ = "0.1.0"

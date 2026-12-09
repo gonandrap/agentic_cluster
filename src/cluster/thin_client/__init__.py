@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster client`: the thin client (design 4, build step 13)
 
     cluster client run [--once]          the loop: events, notices, PR polling, releases

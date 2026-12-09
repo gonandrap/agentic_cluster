@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Where the `cluster` executable is: store-free (the unit generator and the thin client use it)"""
 
 import os

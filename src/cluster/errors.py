@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Errors a verb returns as `{ok: false, error, ...}` (design 2)"""
 
 from typing import Any

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The `cluster` command: every verb the design names, as a stub until its build step lands"""
 
 import importlib

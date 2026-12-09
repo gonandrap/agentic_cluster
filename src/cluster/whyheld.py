@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Why an order looks stuck: a pause and its lifter, a held order's wait, the client loop
 
 `status` and `inbox` read these (additive fields, contract 1):

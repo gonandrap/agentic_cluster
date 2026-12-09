@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Estimated dollars from token counts per model (design 2.5 "Estimated dollars")
 
 The table is `prices.toml` next to this module (list prices, dated, with its source), replaced

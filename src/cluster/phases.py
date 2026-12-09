@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """An order's lifetime split into phases, each net of paused time (design 2.5 "Order phases")
 
 `partition(...)` places every second from the order's push to its end (now while it runs) in

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """How often the supervisor read the PR to the default branch from GitHub, by reason
 
 Every read of an order's final PR (`gh pr view`) made by the merge queue in `finishing`,

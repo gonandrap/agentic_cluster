@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Stalled orders: live orders with no progress for a while, and what each waits on
 
 An order is **stalled** when it is `running` or `finishing`, not paused (nor held in place by a

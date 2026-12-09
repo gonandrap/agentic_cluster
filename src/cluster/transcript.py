@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Usage read from a session transcript, incrementally (design 3.4 "Usage", 3.5)
 
 Definitions (3.4): an API call is a distinct assistant `message.id`; a call's reads are

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Re-driving sessions that will not act by themselves (design 3.10 "Review re-drive", 3.2)
 
 A session whose turn ended with nothing done waits for a message that nobody sends: a reviewer

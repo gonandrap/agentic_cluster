@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The UI's JSON: `status` (design 2.5) plus what the page needs to answer "what is each
 cluster doing right now, and what is blocked on me", read in one snapshot
 

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The event log and its cursor (design 2.3, 3.1)
 
 Events are appended in the same transaction as the change they report. A consumer's cursor is

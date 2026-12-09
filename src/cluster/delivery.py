@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster delivered` (worker, integrator) and `cluster review` (reviewer), design 2.2, 3.10
 
 `delivered --pr <n>` reads the PR through `gh pr view` before any write: it must be open, based

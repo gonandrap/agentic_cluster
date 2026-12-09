@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Sessions: starting, resuming, stopping and observing the Claude Code background sessions a
 cluster runs (design 3.2, 3.4, 2.4 "Session"; build step 8)
 

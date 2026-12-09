@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster wait [--timeout N]`: the command a session leaves running in the background so
 that its end wakes the session (design 3.4; **fact, probes B and step 6:** a finished
 background command starts a wake turn with nobody attached)

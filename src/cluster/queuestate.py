@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """What the merge queue keeps between ticks, and the seams it shares with `mainsync` (design 3.10)
 
 The schema is frozen, so the queue's own bookkeeping lives in `meta` under `queue/<id>/...`

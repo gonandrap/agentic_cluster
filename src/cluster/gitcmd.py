@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Running `git` for the supervisor: a clean environment, errors as `GitError`
 
 A git killed by a signal (or, with a `timeout`, after it) raises `GitError` even with

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The thin client's loop (design 4): events in, notices out, releases under the cap
 
 Each tick, in order:

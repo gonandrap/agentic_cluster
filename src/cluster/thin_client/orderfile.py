@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The order file: one order, serialized, for `cluster client push <file>`
 
 TOML (`.toml`) or JSON (`.json`), one table; every key, its type and the `cluster push` flag it

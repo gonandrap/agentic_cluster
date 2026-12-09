@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The client-side project lead's usage, as `status` and `report` show it (design 2.5)
 
 The thin client's loop reads the project lead's transcripts into its own `client/state.json`

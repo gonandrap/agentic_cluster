@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The judgment seam: who answers a question the cluster could not answer itself
 
 The chain is worker -> lead -> client (design 3.8). At the client a `Judge` decides: answer it

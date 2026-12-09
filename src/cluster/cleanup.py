@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Cleanup of a finished cluster (design 2.4, "Cleanup")
 
 `merged` and `cancelled`: stop and remove sessions, close open PRs based on the integration

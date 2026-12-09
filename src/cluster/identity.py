@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Who is calling a session verb (design 2.2, 3.7)
 
 A session cannot be trusted to state its own role. PreToolUse writes a `verb_calls` record

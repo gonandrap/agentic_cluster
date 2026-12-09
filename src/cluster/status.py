@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`status` (design 2.5): what the client, the lead and the UI read
 
 Never settings, env, prompts or transcript text.

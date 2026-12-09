@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Review-efficiency telemetry per PR and per round of an order (design 2.5, `cluster report`)
 
 Everything here is derived from what the store already keeps; nothing is written. Finished

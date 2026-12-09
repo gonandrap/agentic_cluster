@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Workspace trust: the cluster's only write outside `$CLUSTER_HOME` (design 3.3)
 
 **Fact (probes, A):** `claude --bg` refuses an untrusted git directory. Before a session starts

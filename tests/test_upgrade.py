@@ -14,7 +14,7 @@ import pytest
 import rows
 
 from cluster import commands_apply as ca
-from cluster import db, doctor, procs, schema, units, upgrade
+from cluster import db, doctor, harness, procs, schema, units, upgrade
 from cluster.cli import main
 
 OLD = "a" * 40
@@ -62,7 +62,7 @@ class FakeHost:
         self.marker_seen: dict[str, bool] = {}
         self.home: Path | None = None
         #: the schema version the staged build's interpreter reports
-        self.target_schema = schema.SCHEMA_VERSION
+        self.target_schema: int | None = schema.SCHEMA_VERSION
         #: a stage writes a uv tool directory on disk (an entry point, `direct_url.json`),
         #: each entry point a script printing its commit: `cluster_bin` can be flipped to it
         self.real_stage = False
@@ -139,6 +139,8 @@ class FakeHost:
             return 0, "", ""
         if argv[0].endswith("/bin/python"):
             assert "/versions/" in argv[0] and "schema.SCHEMA_VERSION" in argv[-1]
+            if self.target_schema is None:
+                return 1, "", "ModuleNotFoundError: No module named 'cluster'"
             return 0, f"{self.target_schema}\n", ""
         if argv[0] == "uv":
             assert argv[:4] == ["uv", "tool", "install", "--force"]
@@ -191,12 +193,21 @@ class FakeHost:
 FULL = {NEW[:9]: NEW}
 
 
+#: commits staged as packages from before the explicit-allow hook protocol
+PRE_PROTOCOL: set[str] = set()
+
+
 def fake_tool_dir(tools: Path, bin_dir: Path, commit: str) -> None:
     """What `uv tool install` writes: the package's env with its entry point and
-    `direct_url.json`, and the entry point's symlink in the bin directory"""
+    `direct_url.json`, and the entry point's symlink in the bin directory; the package's
+    `hook.py` starts with the protocol header unless the commit is in `PRE_PROTOCOL`"""
     env = tools / upgrade.TOOL_NAME
-    info = env / "lib" / "python3.12" / "site-packages" / "agentic_cluster-0.1.0.dist-info"
+    site = env / "lib" / "python3.12" / "site-packages"
+    info = site / "agentic_cluster-0.1.0.dist-info"
     info.mkdir(parents=True)
+    (site / "cluster").mkdir()
+    (site / "cluster" / "hook.py").write_text(
+        ("" if commit in PRE_PROTOCOL else harness.PROTOCOL_HEADER + "\n") + '"""hook"""\n')
     (info / "direct_url.json").write_text(json.dumps(
         {"url": URL, "vcs_info": {"vcs": "git", "commit_id": commit}}))
     entry = env / "bin" / "cluster"

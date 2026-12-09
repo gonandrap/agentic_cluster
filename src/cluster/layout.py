@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Where a cluster's git trees live under `$CLUSTER_HOME`, and the names checked on the way in
 (design 3.1)
 

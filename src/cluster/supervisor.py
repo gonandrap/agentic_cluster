@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The supervisor: the cluster's loop (design 3.2; build step 9)
 
 `cluster supervisor run` is one foreground process per cluster home (`flock` on

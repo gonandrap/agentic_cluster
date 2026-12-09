@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Who may call which session verb (design 2.2): the one table the hook's guard and the verbs
 themselves both read"""
 

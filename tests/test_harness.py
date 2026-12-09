@@ -343,7 +343,7 @@ def test_compose_invariants(role):
         command = (f"cluster hook --home {CLUSTER_HOME} --session {c.session_id} --role {role}"
                    f" --branch {c.branch} --user-home {c.home} --config-dir {c.home}/.claude")
         if event == "PreToolUse":  # allows on ALLOW_EXIT only, fails closed otherwise
-            command = harness.fail_closed(command)
+            command = harness.fail_closed(command, "cluster", CLUSTER_HOME)
         command = harness.swap_wait(CLUSTER_HOME) + command  # waits out an upgrade's swap
         assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
@@ -467,7 +467,7 @@ def _hook_logger(tmp_path: Path) -> tuple[str, Path]:
         "        'tool': event.get('tool_name'), 'session': os.environ.get('CLUSTER_SESSION'),\n"
         "        'role': os.environ.get('CLUSTER_ROLE')}) + '\\n')\n"
         "a = sys.argv\n"
-        "sys.exit(int(a[a.index('--allow-exit') + 1]) if '--allow-exit' in a else 0)\n")
+        "sys.exit(int(os.environ.get('CLUSTER_HOOK_ALLOW_EXIT', '0')))\n")
     script.chmod(0o755)
     return str(script), log
 

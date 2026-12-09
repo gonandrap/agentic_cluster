@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The lead's verbs (design 2.2): tasks, edges, completion
 
 Each runs inside the verb's write transaction (session_verbs.apply), with the caller already

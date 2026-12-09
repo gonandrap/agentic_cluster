@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The UI's only door into the store: a read-only connection (design 5)
 
 The UI process never writes: the file is opened with SQLite's `mode=ro` URI and `query_only`

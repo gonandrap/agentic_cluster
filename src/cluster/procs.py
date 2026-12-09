@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Which long-running cluster processes run, and from which install
 
 `cluster supervisor run`, `cluster client run` and `cluster ui` each write

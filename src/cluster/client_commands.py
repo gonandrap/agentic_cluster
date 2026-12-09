@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Client verbs that change state after `push` (design 2.1)
 
 `answer` is mode S: validated and applied in its own transaction. `feedback`, `cancel`,

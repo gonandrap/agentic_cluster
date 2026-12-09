@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster upgrade [--to <sha|branch>] [--wait-quiet MIN] [--allow-kill-sessions]
 [--allow-schema-change] [--dry-run] [--json]`
 
@@ -61,13 +62,21 @@ through the outage (design 3.2 "Upgrading while sessions work"). Steps:
 Before step 6 (the install) the store is copied with SQLite's backup API to
 `$CLUSTER_HOME/store-before-upgrade-<from commit>.db` (`backup` in the report). The new code
 migrates the store on its first open; the previous code refuses a store newer than it
-(`schema_too_new`). So when the store's schema version (read before the install: from then on
-any `cluster` verb runs the new code) went up during the upgrade, a rollback
-is refused (`rollback.refused = "schema_moved"`, `rolled_back` false): the new code stays
-installed and its units running, and the report says so with the commands that go back by hand
-(stop the units, restore the copy, reinstall, start). Restoring the copy automatically is not
-done: between its start and the failed verify the new supervisor may have spawned sessions,
-merged or pushed, which the copy would not know.
+(`schema_too_new`). A commit that raises the schema, or one whose schema (or the store's)
+cannot be read, runs only with `--wait-quiet` or `--allow-schema-change`; then, when the
+store's schema version (read before the install: from then on any `cluster` verb runs the new
+code) went up and the verify fails, the rollback switches back to the previous code and then
+restores the copy (`restored` step, `rollback.restored`; what the new code wrote since its
+start is lost, and the report says so). Without a copy or without either flag, a rollback is
+refused (`rollback.refused = "schema_moved"`, `rolled_back` false): the new code stays
+installed and its units running, and the report says so with the commands that go back by
+hand (stop the units, restore the copy, reinstall, start).
+
+A failed upgrade removes its staged build (unless it is live, or a process runs from it);
+a verified one removes every version but the live and the previous one, keeping (and
+naming) any a process still runs from. `hook_protocol` says whether the install left live
+speaks the explicit-allow hook protocol; a note says what it means when it does not.
+Unreadable processes of this user count as possible `claude` processes in a unit.
 
 SIGINT, SIGTERM and SIGHUP (Ctrl-C, `kill`, a dropped terminal) and any unexpected error
 inside the stopped window end the same way: the recovery above runs, with those signals
@@ -357,6 +366,8 @@ class Upgrade:
     staged_entry: Path | None = None
     #: What `cluster_bin` (a symlink) pointed at before the flip: the rollback is one rename
     flipped_from: str | None = None
+    #: This user's processes the cgroup check could not read
+    unreadable: list[int] = field(default_factory=list)
 
     def step(self, name: str, **fields: Any) -> None:
         self.steps.append({"step": name, **fields})
@@ -517,28 +528,46 @@ class Upgrade:
         new code migrates the store, a hook of a session that works through the outage among
         them, after which every process still on the old code refuses the store
         (`schema_too_new`) and the previous commit can no longer be rolled back to"""
-        now_v, to_v = store_version(self.root), self.target_schema()
-        if now_v is None or to_v is None or to_v <= now_v:
+        if self.staged_dir is None:
             return
-        self.step("schema_change", store=now_v, target=to_v)
+        unknown = []
+        now_v: int | None = None
+        if home.db_path(self.root).is_file():
+            try:
+                now_v = store_version(self.root)
+            except sqlite3.Error as exc:
+                unknown.append(f"the store's schema version could not be read ({exc})")
+            if now_v is None and not unknown:
+                unknown.append("the store records no schema version")
+        to_v = self.target_schema()
+        if to_v is None:
+            unknown.append("the staged build did not report its schema version")
+        if not unknown and (now_v is None or to_v is None or to_v <= now_v):
+            return
+        self.step("schema_change", store=now_v, target=to_v, unknown=unknown)
         if self.opts.wait_quiet_min is None and not self.opts.allow_schema_change:
-            raise Failed("schema", f"the target commit raises the store schema from {now_v} to"
-                         f" {to_v}: hooks of sessions working through the outage would migrate"
-                         " it, and a failed upgrade could not roll back. Run it with"
+            why = ("; ".join(unknown) + ": it may raise the store schema" if unknown else
+                   f"the target commit raises the store schema from {now_v} to {to_v}")
+            raise Failed("schema", f"{why}: hooks of sessions working through the outage would"
+                         " migrate it, and a failed upgrade could not roll back. Run it with"
                          " --wait-quiet MINUTES (no session acting) or --allow-schema-change")
 
     def check_cgroups(self, names: Sequence[str]) -> list[dict[str, Any]]:
         """The `claude` processes inside a unit about to stop: refused unless
         `--allow-kill-sessions`, before anything stops (and in `--dry-run`)"""
-        found = units.claude_in_units(tuple(names))
-        if found and not self.opts.allow_kill_sessions:
-            raise Failed("sessions_in_unit", "; ".join(units.describe_in_unit(p) for p in found)
+        found, unreadable = units.scan_claude(tuple(names))
+        self.unreadable = unreadable
+        parts = [units.describe_in_unit(p) for p in found]
+        if unreadable:
+            parts.append(units.describe_unreadable(unreadable))
+        if parts and not self.opts.allow_kill_sessions:
+            raise Failed("sessions_in_unit", "; ".join(parts)
                          + ". Let their sessions finish and end that process (the next"
                          " `claude --bg` starts the daemon in a scope of its own), or pass"
                          " --allow-kill-sessions to stop the units anyway")
-        if found:
-            self.notes.append("--allow-kill-sessions: stopping the units kills "
-                              + ", ".join(f"claude {p['role']} pid {p['pid']}" for p in found))
+        if parts:
+            self.notes.append("--allow-kill-sessions: stopping the units anyway: "
+                              + "; ".join(parts))
         return found
 
     def flip(self, target: str) -> None:
@@ -550,13 +579,47 @@ class Upgrade:
     def cleanup(self) -> None:
         """Remove every staged version but the live one and the one before it"""
         keep = [Path(t) for t in (_link_target(self.cluster_bin), self.flipped_from) if t]
-        removed = []
+        removed, busy = [], {}
         for d in sorted((self.root / VERSIONS_NAME).glob("*")):
-            if not any(k.is_relative_to(d) for k in keep):
-                shutil.rmtree(d, ignore_errors=True)
-                removed.append(d.name)
+            if any(k.is_relative_to(d) for k in keep):
+                continue
+            pids = units.pids_under(d)
+            if pids:  # a process still runs from it (a `cluster ui` run by hand, a verb)
+                busy[d.name] = pids
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            removed.append(d.name)
         if removed:
             self.step("cleaned", versions=removed)
+        for name, pids in busy.items():
+            self.notes.append(f"kept {self.root / VERSIONS_NAME / name}: pid"
+                              f" {', '.join(map(str, pids))} still runs from it")
+
+    def drop_stage(self) -> None:
+        """A failed upgrade's staged build goes, unless it is live (a refused rollback) or a
+        process runs from it"""
+        d = self.staged_dir
+        if d is None or not d.exists():
+            return
+        live = _link_target(self.cluster_bin)
+        if live is not None and Path(live).is_relative_to(d):
+            return
+        pids = units.pids_under(d)
+        if pids:
+            self.notes.append(f"kept {d}: pid {', '.join(map(str, pids))} still runs from it")
+            return
+        shutil.rmtree(d, ignore_errors=True)
+        self.step("stage_removed", path=str(d))
+
+    def note_protocol(self, report: dict[str, Any]) -> None:
+        """Whether the install now live speaks the explicit-allow hook protocol; when it
+        does not, say what that means for sessions composed by newer code"""
+        found = installed_protocol(self.cluster_bin)
+        report["hook_protocol"] = found
+        if found is False:
+            self.notes.append("the installed commit predates the explicit-allow hook protocol:"
+                              " sessions composed by newer code fall back to its exit codes"
+                              " (a stderr line on each call; `cluster doctor` counts them)")
 
     def install_commit(self, url: str, sha: str) -> None:
         """The staged build made live: `cluster_bin` flipped to its entry point (one rename,
@@ -680,18 +743,21 @@ class Upgrade:
                 report["interrupted"] = str(exc)
                 report["failed"] = {"step": "interrupted", "detail": f"{exc} received"}
                 self._recover(report, url, rollback=self.install in ("in_flight", "done"))
+                self.drop_stage()
                 return report
             except Failed as exc:
                 report["failed"] = {"step": exc.step, "detail": exc.detail}
                 rollback = self.install in ("in_flight", "done") or (
                     self.install == "verified" and exc.step in ("start", "verify"))
                 self._recover(report, url, rollback=rollback)
+                self.drop_stage()
                 return report
             except Exception as exc:  # noqa: BLE001 - whatever it is, the units come back
                 traceback.print_exc()
                 report["failed"] = {"step": "internal",
                                     "detail": f"{type(exc).__name__}: {str(exc)[:300]}"}
                 self._recover(report, url, rollback=self.install in ("in_flight", "done"))
+                self.drop_stage()
                 return report
             finally:
                 # from the first unit's SIGTERM to the supervisor's first tick on the new code;
@@ -748,6 +814,7 @@ class Upgrade:
             self.install_commit(url, sha)
             self.check_commit(sha)
             self.install = "verified"
+            self.note_protocol(report)
         started_at = self.runner.now()
         for u in self.starting:
             self.start(u)
@@ -833,11 +900,19 @@ class Upgrade:
         with _signals_ignored():
             out: dict[str, Any] = {"ok": True, "to": self.commit} if rollback else {}
             broken = False
-            now_v = store_version(self.root) if rollback else None
+            try:
+                now_v = store_version(self.root) if rollback else None
+            except sqlite3.Error:
+                now_v = None
+            restore = False
             if (rollback and self.schema_before is not None and now_v is not None
                     and now_v > self.schema_before):
-                self._refuse_rollback(report, url, self.schema_before, now_v)
-                rollback = False
+                if self.backup is not None and (self.opts.allow_schema_change
+                                                or self.opts.wait_quiet_min is not None):
+                    restore = True  # asked for: the copy goes back with the previous code
+                else:
+                    self._refuse_rollback(report, url, self.schema_before, now_v)
+                    rollback = False
             if rollback:
                 try:
                     for u in [u for u in reversed(self.starting) if u in self.started]:
@@ -855,7 +930,22 @@ class Upgrade:
                             raise Failed("install", f"switching back: {exc}") from exc
                     else:
                         self.install_commit(url, self.commit)
+                    # after the previous code is live: a hook still on the new code
+                    # would migrate the copy again; meanwhile the old code refuses the
+                    # migrated store (schema_too_new), so a PreToolUse fails closed
+                    if restore and self.backup is not None:
+                        try:
+                            restore_store(self.root, self.backup)
+                        except sqlite3.Error as exc:
+                            raise Failed("rollback", f"restoring {self.backup}: {exc}") from exc
+                        self.step("restored", path=str(self.backup), schema=self.schema_before)
+                        self.notes.append(f"the store was restored from {self.backup} (schema"
+                                          f" {self.schema_before}): what the new code wrote"
+                                          " since its start is not in it")
                     self.check_commit(self.commit)
+                    self.note_protocol(report)
+                    if restore:
+                        out["restored"] = str(self.backup)
                 except Failed as exc:
                     out = {"ok": False, "to": self.commit,
                            "failed": {"step": exc.step, "detail": exc.detail}}
@@ -922,6 +1012,36 @@ def point(link: str, target: str) -> None:
     except OSError:
         os.unlink(tmp)
         raise
+
+
+def restore_store(root: Path, backup: Path) -> None:
+    """Copy `backup` over the live store with SQLite's backup API (one transaction: readers
+    see the old store or the copy)"""
+    src = sqlite3.connect(f"{backup.as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        dest = sqlite3.connect(home.db_path(root), timeout=30.0)
+        try:
+            src.backup(dest)
+        finally:
+            dest.close()
+    finally:
+        src.close()
+
+
+def installed_protocol(cluster_bin: str) -> bool | None:
+    """Does the package `cluster_bin` runs speak the explicit-allow hook protocol (its
+    `hook.py` starts with `harness.PROTOCOL_HEADER`)? None when that package is not found"""
+    try:
+        env = Path(os.path.realpath(cluster_bin)).parent.parent
+    except OSError:
+        return None
+    for f in env.glob("lib/python*/site-packages/cluster/hook.py"):
+        try:
+            with open(f) as fh:
+                return fh.readline().rstrip("\n") == harness.PROTOCOL_HEADER
+        except OSError:
+            return None
+    return None
 
 
 def staged_commit(tool_dir: Path) -> str | None:
@@ -1008,6 +1128,7 @@ def upgrade(opts: Options, runner: Runner | None = None, *, cluster_bin: str | N
         try:
             report = u.run()
         except Failed as exc:  # before anything was stopped
+            u.drop_stage()
             return {"ok": False, "error": "upgrade_failed", "contract": CONTRACT,
                     "failed": {"step": exc.step, "detail": exc.detail}, "steps": u.steps,
                     "notes": u.notes, "rolled_back": False, "down": []}

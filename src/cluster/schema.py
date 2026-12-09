@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The store's schema, frozen in build step 3 (design 3.1)
 
 Later steps add no tables or columns without a spec change. JSON columns: `depends_on,

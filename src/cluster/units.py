@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The systemd user units of the long-running cluster processes (README "Services")
 
 `cluster supervisor unit`, `cluster client unit` and `cluster ui unit` print one each; the
@@ -162,6 +163,13 @@ def _is_claude(arg0: str) -> bool:
     return os.path.basename(arg0) == "claude" or "/claude/versions/" in arg0
 
 
+def describe_unreadable(pids: list[int]) -> str:
+    if pids == [0]:
+        return "the process table could not be read: a claude process may run inside a unit"
+    return (f"{len(pids)} process(es) of this user could not be read (pid"
+            f" {', '.join(map(str, pids[:5]))}): any may be a claude process inside a unit")
+
+
 def describe_in_unit(p: dict[str, object]) -> str:
     return (f"claude {p['role']} pid {p['pid']} runs inside {p['unit']}.service: its next stop"
             " (an upgrade, a restart) kills it"
@@ -172,12 +180,28 @@ def claude_in_units(names: tuple[str, ...] = tuple(KINDS)) -> list[dict[str, obj
     """Every `claude` process (the Claude Code daemon, its pty hosts, sessions) whose cgroup
     is one of the cluster units `names`: `{pid, unit, role}` (`daemon` or `session`). Each
     dies when that unit stops, and with the daemon every session it hosts"""
-    root = PROC_ROOT
+    return scan_claude(names)[0]
+
+
+def _pids() -> list[Path]:
+    """The process directories of `PROC_ROOT`; OSError when the table cannot be listed"""
+    return sorted((p for p in PROC_ROOT.iterdir() if p.name.isdigit()),
+                  key=lambda p: int(p.name))
+
+
+def scan_claude(names: tuple[str, ...] = tuple(KINDS)
+                ) -> tuple[list[dict[str, object]], list[int]]:
+    """(`claude_in_units`, the pids of this user's processes whose command line or cgroup
+    could not be read: any of them could be a `claude` inside a unit). A process gone since
+    the listing is neither. A process table that cannot be listed is one unreadable entry,
+    pid 0"""
     found: list[dict[str, object]] = []
+    unreadable: list[int] = []
     try:
-        pids = sorted((p for p in root.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+        pids = _pids()
     except OSError:
-        return found
+        return found, [0]
+    uid = os.getuid()
     for proc in pids:
         try:
             argv = [a.decode(errors="replace")
@@ -185,13 +209,44 @@ def claude_in_units(names: tuple[str, ...] = tuple(KINDS)) -> list[dict[str, obj
             if not argv or not _is_claude(argv[0]):
                 continue
             unit = own_unit((proc / "cgroup").read_text())
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # gone since the listing
         except OSError:
-            continue  # gone since the listing, or not ours to read
+            try:
+                if proc.stat().st_uid == uid:
+                    unreadable.append(int(proc.name))
+            except OSError:
+                pass  # gone, or another user's: never ours to stop
+            continue
         if unit is None or unit not in names:
             continue
         role = "daemon" if any(a in _DAEMON_ARGS for a in argv[1:3]) else "session"
         found.append({"pid": int(proc.name), "unit": unit, "role": role})
-    return found
+    return found, unreadable
+
+
+def pids_under(path: Path) -> list[int]:
+    """Live processes running from `path`: its executable, its working directory or an
+    argument under it (a Python entry point is an argument of its interpreter)"""
+    prefix = str(path).rstrip("/") + "/"
+    hits = []
+    try:
+        pids = _pids()
+    except OSError:
+        return hits
+    for proc in pids:
+        try:
+            seen = [os.readlink(proc / "exe"), os.readlink(proc / "cwd")]
+        except OSError:
+            seen = []
+        try:
+            seen += [a.decode(errors="replace")
+                     for a in (proc / "cmdline").read_bytes().split(b"\0")]
+        except OSError:
+            pass
+        if any(s == prefix.rstrip("/") or s.startswith(prefix) for s in seen):
+            hits.append(int(proc.name))
+    return hits
 
 
 def unit_text(name: str, home: Path | None = None, exe: str | None = None,

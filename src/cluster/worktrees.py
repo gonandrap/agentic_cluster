@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Task worktrees (design 3.3, "Worktree base")
 
 Per task, after a fetch: `git -C clone worktree add -b work/<id>/<task_id> wt/<task_id>

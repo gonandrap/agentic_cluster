@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster hook`: the one hook every cluster session runs (design 3.7)
 
 Registered by the settings file (`harness.hook_entries`) for PreToolUse with no matcher,
@@ -93,11 +94,12 @@ def identity_env(argv: Sequence[str], environ: Mapping[str, str]
     return rest, env
 
 
-#: `--allow-exit <code>` (the PreToolUse command `harness.hook_entries` composes): the exit code
-#: that means allow. The shell around it (`harness.FAIL_CLOSED`) allows on that code only, so a
-#: process that ends without deciding (a function or module cut short while an upgrade replaces
-#: the package returns None, and `sys.exit(None)` is 0) is refused
-ALLOW_FLAG = "--allow-exit"
+#: `CLUSTER_HOOK_ALLOW_EXIT=<code>` (`harness.ALLOW_ENV`, set by the PreToolUse command
+#: `harness.hook_entries` composes): the exit code that means allow. The shell around it
+#: (`harness.fail_closed`) allows on that code, so a process that ends without deciding (a
+#: function or module cut short while an upgrade replaces the package returns None, and
+#: `sys.exit(None)` is 0) is refused
+ALLOW_ENV = "CLUSTER_HOOK_ALLOW_EXIT"
 MID_UPGRADE = ("cluster: refused (no decision): the hook ended without deciding; the cluster"
                " is being upgraded or its install is broken: retry in a few seconds")
 
@@ -117,18 +119,16 @@ def complete() -> bool:
 
 
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster hook [--home --session --role --branch] [--allow-exit N] [<event>]`: the
-    payload on stdin. With `--allow-exit`, an allow is that code, and only after the decision
-    returned exactly 0 with every loaded module complete; anything else exits 2"""
+    """`cluster hook [--home --session --role --branch] [<event>]`: the payload on stdin.
+    With `CLUSTER_HOOK_ALLOW_EXIT=N` in the environment, an allow is N, and only after the
+    decision returned exactly 0 with every loaded module complete; anything else exits 2"""
     allow_exit: int | None = None
-    if ALLOW_FLAG in argv:
-        at = argv.index(ALLOW_FLAG)
+    if ALLOW_ENV in os.environ:  # read before `identity_env` drops the CLUSTER_* names
         try:
-            allow_exit = int(argv[at + 1])
-        except (IndexError, ValueError):
-            print(f"cluster: refused (malformed): {ALLOW_FLAG} needs a code", file=sys.stderr)
+            allow_exit = int(os.environ[ALLOW_ENV])
+        except ValueError:
+            print(f"cluster: refused (malformed): {ALLOW_ENV} is not a code", file=sys.stderr)
             return 2
-        argv = argv[:at] + argv[at + 2:]
     try:
         raw = sys.stdin.read()
     except Exception as e:  # noqa: BLE001 - fail closed, whatever the event

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The session verbs (design 2.2): what lead, worker, integrator and reviewer sessions call
 
 Every call is authenticated from its hook record (`identity.authenticate`): never from an

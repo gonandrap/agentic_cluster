@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Workers outlive their merge; the lead reopens a merged task with its own worker (design 3.11)
 
 A worker whose PR merged into the integration branch is not ended any more: its task is

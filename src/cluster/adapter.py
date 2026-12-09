@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """How the supervisor starts sessions: one place for the flags it passes (`Runtime`), the
 merge queue's session seam (`SessionsAdapter`, `queuestate.Sessions`), and what a start that
 failed for a reason outside the session means for its order (`note_start_failure`).

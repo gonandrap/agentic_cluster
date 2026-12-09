@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Claude Code (`claude`), the default vendor: today's behaviour behind the `Vendor` interface
 
 Every method calls the code that did the job before vendors existed (`sessions`, `roster`,

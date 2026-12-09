@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The CLI boundary: one printed object per verb and distinct exit codes (design 2)
 
 | Exit | Meaning | Printed |

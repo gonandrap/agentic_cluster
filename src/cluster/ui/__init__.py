@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster ui` (design 5, build step 14): a local, read-only page over the `status` data
 
 `GET /api/status` is the JSON (a superset of `cluster status --json`, one snapshot); `GET /`

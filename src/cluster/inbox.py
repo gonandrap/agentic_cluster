@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster inbox` (design 2.1, build step 13): what waits on the client, read from the store
 
 Client-owned open questions; orders `ready_for_main` (oldest pushed first, the order to merge

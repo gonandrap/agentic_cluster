@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The supervisor's half of the mode-A client verbs (design 2 "Modes", 2.1, 2.4), and `purge`
 
 A mode-A verb was validated against the order's projected state when it was recorded

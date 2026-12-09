@@ -154,15 +154,18 @@ failure from the switch on goes back to the previous commit (one rename back to 
 tree: no network) and starts the units again; the report says both. Before the
 new code starts, a copy of the store is written with SQLite's backup API
 (`$CLUSTER_HOME/store-before-upgrade-<from>.db`, `backup` in the report). When the new code moved
-the store to a newer schema (it migrates on its first open) and the verify then fails, the
-rollback is refused, as the previous commit would refuse that store (`schema_too_new`): the new
-code stays installed and running, the report prints `ROLLBACK REFUSED` with the commands that go
-back by hand (stop the units, restore the copy, reinstall, start), and nothing is restored
-automatically, because what the new supervisor did meanwhile is not in the copy.
+the store to a newer schema (it migrates on its first open; such a commit, or one whose
+schema cannot be read on either side, runs only with `--wait-quiet` or `--allow-schema-change`)
+and the verify then fails, the rollback switches back to the previous code and restores the
+copy; what the new code wrote meanwhile is lost, and the report says so. Without a copy, the
+rollback is refused (`ROLLBACK REFUSED`, with the commands that go back by hand). A failed
+upgrade removes its staged build.
 The report gives the outage (`outage_s`, `outage: N s`): from the first unit's SIGTERM to the
 supervisor's first tick on the new code. A session hook allows a tool call only on an explicit
 allow: a hook that ends without deciding (a module cut short, a crash, a missing binary) refuses
-it, with a message to retry.
+it, with a message to retry. A session composed by this code whose hook is answered by an older
+install (a rollback, `--to` an older commit) keeps working on that install's own exit codes,
+with a stderr line on each call and a `cluster doctor` problem line counting them.
 
 It does not wait for a quiet moment: sessions are processes of the Claude Code daemon, not of the
 units, and work on through the outage (what each moment does to a session: docs/design.md 3.2

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """How the client reaches the cluster and GitHub: public verbs and `gh`, nothing else
 
 The client stands in for a future external client, so it never opens the store: every read
