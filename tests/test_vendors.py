@@ -29,11 +29,14 @@ def rejected(conn):
 # -- the registry and the Claude adapter
 
 
-def test_registry_runs_claude_only_and_knows_codex_and_agy():
+def test_registry_runs_claude_and_agy_and_knows_codex():
+    from cluster.vendors import agy
+
     assert vendors.KNOWN == ("claude", "codex", "agy")
-    assert vendors.names() == ("claude",)
+    assert vendors.names() == ("claude", "agy")
     assert vendors.get(None) is vendors.get("") is vendors.get("claude") is claude.VENDOR
-    for name in ("codex", "agy"):
+    assert vendors.get("agy") is agy.VENDOR
+    for name in ("codex",):
         with pytest.raises(vendors.UnknownVendor) as e:
             vendors.get(name)
         assert e.value.error == "unknown_vendor" and "not available yet" in e.value.fields[
@@ -41,14 +44,16 @@ def test_registry_runs_claude_only_and_knows_codex_and_agy():
         assert vendors.for_teardown({"vendor": name}) is None
     with pytest.raises(vendors.UnknownVendor) as e:
         vendors.get("aider")
-    assert e.value.fields["detail"] == "vendor must be one of claude"
+    assert e.value.fields["detail"] == "vendor must be one of claude, agy"
 
 
 def test_the_interface_holds_only_what_the_core_calls():
     members = {n for n in vars(vendors.Vendor) if not n.startswith("_")}
     assert members == {"name", "cli", "efforts", "check_model", "available", "version",
                        "compose", "trust", "untrust", "ensure_trusted", "start", "resume",
-                       "settings_carried", "stop", "remove", "roster", "classify"}
+                       "settings_carried", "stop", "remove", "roster", "classify",
+                       "doctor", "role_model", "background_wait", "live_resume",
+                       "guarded_dirs", "tree_roots", "login_files"}
 
 
 def test_claude_adapter_is_todays_behaviour(tmp_path):
@@ -103,14 +108,14 @@ def test_push_records_the_vendor_default_claude(cli, conn):
 
 
 def test_push_refuses_an_unknown_or_unavailable_vendor(cli, conn):
-    for name in ("aider", "codex", "agy"):
+    for name in ("aider", "codex"):
         code, out = push(cli, f"o-{name}", "--vendor", name)
         assert (code, out["error"]) == (1, "unknown_vendor"), out
         assert "claude" in out["detail"]
     code, out = push(cli, "o-blank", "--vendor", " ")
     assert (code, out["error"]) == (2, "bad_args")
     assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
-    assert rejected(conn) == ["unknown_vendor"] * 3 + ["bad_args"]
+    assert rejected(conn) == ["unknown_vendor"] * 2 + ["bad_args"]
     code, again = push(cli, "o-codex", "--vendor", "codex")  # stored: the retry replays it
     assert (code, again["error"], again["duplicate"]) == (1, "unknown_vendor", True)
 
@@ -223,7 +228,7 @@ def test_doctor_expects_every_versions_indexes_and_lists_vendors(tmp_path):
     lines = doctor.vendor_lines({"PATH": str(tmp_path)})
     assert [(v["name"], v["available"], v["cli"], v["found"]) for v in lines] == [
         ("claude", True, "claude", False), ("codex", False, "codex", False),
-        ("agy", False, "agy", False)]
+        ("agy", True, "agy", False)]
     text = doctor.render({**doctor.doctor(), "vendors": lines})
     assert "vendor      claude: claude not on PATH" in text
     assert "vendor      codex: not available yet" in text
@@ -243,8 +248,8 @@ def test_doctor_finds_every_known_cli_and_runs_only_an_available_one(tmp_path, m
     got = {v["name"]: (v["found"], v["path"], v["version"]) for v in lines}
     assert got == {"claude": (True, str(tmp_path / "claude"), "claude 9.9"),
                    "codex": (True, str(tmp_path / "codex"), None),
-                   "agy": (True, str(tmp_path / "agy"), None)}
-    assert ran.read_text().split() == ["claude"]
+                   "agy": (True, str(tmp_path / "agy"), None)}  # not an x.y.z version
+    assert set(ran.read_text().split()) == {"claude", "agy"}  # codex is never run
     assert "CLUSTER_SESSION" not in Path(f"{ran}.env").read_text()
     assert "(codex at " in doctor.render({**doctor.doctor(vendors=False), "vendors": lines})
     assert doctor.doctor(vendors=False)["vendors"] is None
@@ -264,17 +269,18 @@ def test_a_session_of_a_vendor_not_available_is_lost_not_resumed(conn):
     rows.order(conn, "o-1", "running", cluster_id="k-0000000a")
     rows.session(conn, "s-1", "working", role="lead")
     with db.write(conn):
-        conn.execute("UPDATE sessions SET vendor = 'agy', claude_session_id = 'x'")
+        conn.execute("UPDATE sessions SET vendor = 'codex', claude_session_id = 'x'")
     d = sessions.reconcile_one(conn, "s-1", [], pidless_since={}, blocked_since={})
     assert (d.action, d.reason) == ("lost", "unknown_vendor")
 
 
 def _abandoned_agy(conn):
-    """The review's example: an abandoned agy row on an install that cannot run agy"""
+    """The review's example: an abandoned row of a vendor this install cannot run (agy then;
+    codex now that agy is registered)"""
     rows.order(conn, "o-1", "running", cluster_id="k-0000000a")
     rows.session(conn, "s-1", "working", role="lead")
     with db.write(conn):
-        conn.execute("UPDATE sessions SET vendor = 'agy', claude_session_id = 'x',"
+        conn.execute("UPDATE sessions SET vendor = 'codex', claude_session_id = 'x',"
                      " short_id = 'abc', respawns = ?", (sessions.ABANDONED,))
 
 
