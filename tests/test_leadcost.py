@@ -277,6 +277,56 @@ def test_missing_and_rewritten_transcripts_do_not_fail(tmp_path, claude_home):
     assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 2
 
 
+def test_a_transcript_gone_after_being_read_to_its_end_lost_nothing(tmp_path, claude_home):
+    """Claude Code deletes old transcripts after its retention period: one read to its end
+    with every turn counted is not missing data"""
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("g1", 1) + prompt("bye", 50) + call("g2", 51))
+    old(path)
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    path.unlink()
+    rd(data, NOW + 100)
+    t = data["lead_usage"]["transcripts"][str(path)]
+    assert t["missing"] is True and t["gone_at"] == NOW + 100 and t["lost"] is None
+    lost = leadview.lost_data(data, "p")
+    assert lost is not None and lost["transcripts"] == []
+    rd(data, NOW + 200)  # found gone again: when it went is kept
+    assert t["gone_at"] == NOW + 100
+
+
+def test_a_transcript_gone_with_data_never_counted_keeps_the_period_it_could_cover(
+        tmp_path, claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("g1", 1) + prompt("o-1 again", 50)
+                    + call("g2", 51) + '{"type": "user", "partial')  # no newline yet
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data, NOW, settle_s=10**9)  # the last turn stays open: g2 not counted yet
+    path.unlink()
+    rd(data, NOW + 100, settle_s=10**9)
+    t = data["lead_usage"]["transcripts"][str(path)]
+    assert t["lost"] == {"from": T0 + 50, "until": NOW + 100}
+    lost = leadview.lost_data(data, "p")
+    assert lost is not None and lost["transcripts"] == [
+        {"session_id": SID, "from": T0 + 50, "until": NOW + 100}]
+
+
+def test_a_transcript_marked_missing_before_its_time_was_kept_is_dated_now(tmp_path,
+                                                                           claude_home):
+    gone = str(transcript_for(claude_home, SID2))
+    data = state_with(ORDERS, {"o-1": [(SID2, gone)]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    t = data["lead_usage"]["transcripts"][gone]
+    for k in ("gone_at", "lost"):  # as an older client left it
+        t.pop(k)
+    t.pop("size", None)
+    rd(data, NOW + 100)
+    assert t["lost"] == {"from": None, "until": NOW + 100}
+
+
 def test_a_turn_naming_no_order_of_several_projects_is_split_between_them(tmp_path,
                                                                            claude_home):
     path = transcript_for(claude_home, SID)
@@ -530,6 +580,22 @@ def test_past_the_id_bound_calls_are_not_counted(tmp_path, claude_home):
     rd(data)
     assert totals(data["lead_usage"]["orders"]["o-1"])["input"] == 5
     assert totals(data["lead_usage"]["uncounted"]["p"])["input"] == 6
+    # whose they could have been: the orders their turn named
+    assert data["lead_usage"]["uncounted"]["p"]["named"] == ["o-1"]
+    assert "named_unknown_until" not in data["lead_usage"]["uncounted"]["p"]
+
+
+def test_uncounted_calls_of_a_turn_naming_no_order_name_none(tmp_path, claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("n1", 1, inp=5) + prompt("just chatting", 10)
+                    + call("n2", 11, inp=6))
+    old(path)
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    data["_seen"] = leadcost.Seen(limit=1)
+    rd(data)
+    rec = data["lead_usage"]["uncounted"]["p"]
+    assert totals(rec)["input"] == 6 and rec["named"] == []
 
 
 REPO_ORDERS = {"o-1": {"project": "p", "cluster_id": "k-abc", "pr": None, "repo": "acme/shop"},
@@ -590,6 +656,9 @@ def test_a_line_longer_than_the_cap_is_skipped_never_stalls(tmp_path, claude_hom
     rd(data)
     assert totals(data["lead_usage"]["orders"]["o-1"])["input"] == 1 + 2 + 4 + 8
     assert t["skipped_lines"] == 2 and t["skipping"] is False
+    # when: both were met by the first read (nothing read before it: an unknown start), up to
+    # the file's mtime then
+    assert t["skipped_spans"] == [[None, NOW - 3600, 2]]
 
 
 def test_the_read_runs_outside_the_state_lock_and_writes_only_on_change(

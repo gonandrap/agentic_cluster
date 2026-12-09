@@ -511,6 +511,24 @@ def render_orders(r: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
+def _usd_part(p: dict[str, Any]) -> str:
+    """A project-total part's dollars: `-` (unpriced) when nothing in it could be priced,
+    marked partial when only some of it was"""
+    if p.get("usd") is None:
+        return "- (unpriced)"
+    return f"~{_usd(p['usd'])}" + (" (partial)" if p.get("usd_partial") else "")
+
+
+def _parts_sum(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Project-total parts' dollars summed, by the same rule (null when calls exist and none
+    is priced, partial when only some are)"""
+    calls = sum(float(p["usage"]["api_calls"]) for p in parts)
+    priced = sum(float(p["calls_priced"]) for p in parts)
+    usd = sum(float(p["usd"] or 0.0) for p in parts)
+    return {"usd": None if calls and not priced else usd,
+            "usd_partial": bool(priced and priced < calls)}
+
+
 def _project_total_lines(pt: dict[str, Any] | None) -> list[str]:
     """Per project, the lead usage tied to no order (all time), then the identity: the orders'
     totals + project-level leftovers = the reconciled total, per project and overall"""
@@ -526,15 +544,15 @@ def _project_total_lines(pt: dict[str, Any] | None) -> list[str]:
         out.append(f"{p}: lead usage not tied to an order (all time): {_n(u['api_calls'])}"
                    f" calls, input {_k(u['input'])}, cache read {_k(u['cache_read'])}, cache"
                    f" write {_k(u['cache_write'])}, output {_k(u['output'])},"
-                   f" ~{_usd(nt['usd'])}")
+                   f" {_usd_part(nt)}")
 
     def identity(name: str, b: dict[str, Any]) -> str:
         left = b["leftovers"]
-        others = sum(v["usd"] for k, v in left.items() if k != "lead_not_tied_to_an_order")
-        return (f"{name}: orders {_usd(b['orders']['usd'])} + lead not tied to an order"
-                f" {_usd(left['lead_not_tied_to_an_order']['usd'])} + other project-level"
-                f" {_usd(others)} = {_usd(b['sum_of_parts']['usd'])}; reconciled total"
-                f" {_usd(b['reconciled_total']['usd'])}"
+        other = _parts_sum([v for k, v in left.items() if k != "lead_not_tied_to_an_order"])
+        return (f"{name}: orders {_usd_part(b['orders'])} + lead not tied to an order"
+                f" {_usd_part(left['lead_not_tied_to_an_order'])} + other project-level"
+                f" {_usd_part(other)} = {_usd_part(b['sum_of_parts'])}; reconciled total"
+                f" {_usd_part(b['reconciled_total'])}"
                 + ("" if b["balanced"] else " (NOT BALANCED)"))
 
     out += [identity(p, b) for p, b in pt["projects"].items()]

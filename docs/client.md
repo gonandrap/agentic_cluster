@@ -189,7 +189,10 @@ model call (`src/cluster/thin_client/leadcost.py`):
   file that is no longer the one read (another inode, shorter than the position, or other bytes
   just before it) is read again from its start (`resets`); its calls already counted are skipped
   by id. A line longer than 32 MiB is skipped unparsed, streamed past, never held whole
-  (`skipped_lines`); a missing file is marked `missing`. None of these fails the loop or a report.
+  (`skipped_lines`, with when: `skipped_spans`); a missing file is marked `missing`, with when it was
+found gone and what it lost (`gone_at`, `lost`: null when it had been read to its end). Calls past
+the id bound keep the orders their turns named (`named`). `cluster report` makes each a gap only of
+the orders it could concern (design 2.5 "Order cost"). None of these fails the loop or a report.
 - **Lock and budget.** The transcripts are read outside the state's lock, on a snapshot, at most
   64 MiB and 5 s per tick (16 MiB per file; the next tick resumes where this one stopped). The lock
   is taken only to fold the spool and to write `lead_usage` and `lead_calls` back, and
@@ -265,10 +268,11 @@ project leads' sessions and usage ("Lead cost"): `lead_calls` (`{orders: {order_
 sessions: {session_id: {transcript, name, cwd, first, last, calls}}}}, projects: {project:
 {session_id: ...}}}`) and `lead_usage` (`{orders: {order_id: {project, by_model,
 subagent_by_model, sessions, last, pruned}}, other: {order_id: ...the same}, unattributed,
-ignored, uncounted: {project: {by_model, subagent_by_model, sessions, last}}, transcripts:
-{path: {session_id, projects, leads, offset, ino, tail, skipping, skipped_lines, open, carry,
-turns, subagents, held: {other: {order_id: counts}, ignored: {project: counts}}, missing,
-resets, mtime, pruned}}, seen_bytes, resume_at, read_at}`;
+ignored, uncounted: {project: {by_model, subagent_by_model, sessions, last}}, (`uncounted` also
+`named`, `named_unknown_until`, `named_overflow_until`), transcripts: {path: {session_id, projects,
+leads, offset, size, ino, tail, skipping, skipped_lines, skipped_spans, read_through, open, carry,
+turns, subagents, held: {other: {order_id: counts}, ignored: {project: counts}}, missing, gone_at,
+lost, resets, mtime, pruned}}, seen_bytes, resume_at, read_at}`;
 `by_model`: `{model: {input, output, cache_read, cache_write, cache_write_5m, cache_write_1h,
 cache_write_unsplit, api_units}}`, 720720 units per call). Sightings wait in `lead_calls.jsonl`
 (append only) until the loop folds them; the counted message ids are in `lead_seen.bin`. An order record also keeps its `cluster_id` (from its events). It is rewritten

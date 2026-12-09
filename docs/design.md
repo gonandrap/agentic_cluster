@@ -487,19 +487,30 @@ as gaps, never as backfilled numbers. Fields:
 | `subagents_lost` | bytes of a subagent file known and never read, then gone, truncated or replaced | yes |
 | `subagents_unreadable` | a subagent file never read, or a read error | yes |
 | `subagents_uncounted` | subagent calls past the per-order id bound | yes |
-| `skipped_lines` | over-long lines skipped in a subagent file or a project lead transcript | yes |
+| `skipped_lines` | over-long lines skipped in a subagent file of the order's sessions, or in a project lead transcript in a period overlapping the order's life (below) | yes |
 | `client_not_measured` | no client state: the client lead's share is unknown | yes |
 | `lead_not_sighted` | the client measured the lead but nothing was attributed to the order | yes |
-| `lead_transcript_missing` | a project lead transcript the client could not read | yes |
-| `lead_calls_uncounted` | project lead calls past the client's id bound | yes |
-| `order_still_running` | the order has not ended: its figures still grow | yes (until it ends: merged, cancelled or failed) |
+| `lead_transcript_missing` | a project lead transcript gone with data never counted, from a period overlapping the order's life (below); one gone after being read to its end lost nothing and is no gap | yes |
+| `lead_calls_uncounted` | project lead calls past the client's id bound whose turns named the order, or calls of unknown turns counted while the order lived (below) | yes |
+| `order_still_running` | the order has not ended: its figures still grow | yes, until it ends. A `cancelled` or `failed` order with everything counted is complete, like a merged one: its cost is final |
 | `no_usage_measured` | no call was measured for the order | no (`usd_total` is null) |
 
-`lead_transcript_missing`, `lead_calls_uncounted` and the project lead's `skipped_lines` come from
-project-wide, all-time client figures: they mark every order of the project while they last,
-because what they lost may name the order. The project lead's turns naming no order are not a gap
-(the former `lead_turns_unattributed_in_project` is gone): they are no order's by definition, and
-`report --orders` reports them once per project.
+What the client lost of a project lead's transcripts is a gap only of the orders it could concern
+(`leadview.lost_gaps`), never of every order of the project for good (Claude Code deletes old
+transcripts after its retention period). An order's life, for this, runs from its push to the
+later of its end (now while it runs) and the client's last counted lead call naming it. A
+transcript found gone (`gone_at`) after being read to its end with no open turn lost nothing; one
+gone with unread bytes or an uncounted open turn lost the period from the last line read (the open
+turn's start when earlier) to the time it was found gone (`lost: {from, until}`; `from` null when
+unknown). Over-long lines skipped in a lead transcript keep the period they were written in
+(`skipped_spans`: after the last line read before them, up to the file's mtime). Calls past the id
+bound keep the orders their turns named (`named`: a turn naming none is no order's). A gap whose
+period overlaps the order's life, or whose calls named it, stays; an unknown start counts as
+overlapping every order pushed before its end, and data a client marked before it kept these
+fields counts up to the time it is next read. So an order is never complete when the lost data
+could name it, and orders pushed after it are not marked. The project lead's turns naming no order
+are not a gap (the former `lead_turns_unattributed_in_project` is gone): they are no order's by
+definition, and `report --orders` reports them once per project.
 
 **Order phases** (additive; `src/cluster/phases.py`; `cost.phases`). Every second from the
 order's push to its end (now while it runs, `open: true`) is in exactly one phase, the first rule
@@ -630,8 +641,10 @@ project-level part no listed order holds, each `{usage, usd}`: `lead_not_tied_to
 `ignored`, `uncounted`), `sum_of_parts` (orders + leftovers), `reconciled_total` (rebuilt apart
 from the cost objects: every cluster session of the listed orders straight from the store, own
 transcript and subagents, plus every client-lead call of the project), `difference_usd` and
-`balanced` (tokens equal exactly, calls within rounding, dollars within a cent). Dollars are the
-priced part on both sides. The text listing prints one "lead usage not tied to an order" line per
+`balanced` (tokens, calls and calls priced equal on both sides, dollars within a cent, or null on
+both). Each part is `{usage, usd, calls_priced, usd_partial}`: `usd` the priced part, null (never 0)
+when the part has calls and none could be priced, `usd_partial` when only some were; the text
+listing shows `- (unpriced)` and `(partial)`. The text listing prints one "lead usage not tied to an order" line per
 project and the identity per project and overall. `report --order`'s `client_lead_project` adds
 `scope: "all_time"`.
 

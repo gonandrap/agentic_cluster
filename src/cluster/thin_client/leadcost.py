@@ -57,7 +57,10 @@ idle for `settle_seconds`. Every call is counted at most once across all transcr
 `message.id` (`Seen`: a fork or a resumed session copies earlier messages, ids included, into a
 new file). A file that is not the one read before (another inode, shorter, or other bytes just
 before the offset) is read again from its start (`resets`): its copied calls are skipped by id.
-A line longer than `MAX_LINE` is skipped (`skipped_lines`); a missing file is marked `missing`.
+A line longer than `MAX_LINE` is skipped (`skipped_lines`, the period it was written in:
+`skipped_spans`); a missing file is marked `missing`, with when it was found gone and the period
+of data it took uncounted (`_gone`: `gone_at`, `lost`). Calls past the id bound keep the orders
+their turns named (`_named`). The report makes each a gap only of the orders it could concern.
 Cache reads of a long-lived lead are large on every call: they are its real cost and are kept,
 apart, as everywhere.
 """
@@ -613,7 +616,7 @@ def _advance(path: Path, cur: dict[str, Any], budget: int
             capped = capped and end < st.st_size
             cur.update(offset=end, ino=st.st_ino, tail=_tail(f, end), skipping=skipping,
                        skipped_lines=int(cur.get("skipped_lines") or 0) + skipped,
-                       mtime=st.st_mtime, missing=False)
+                       mtime=st.st_mtime, missing=False, size=st.st_size)
     except OSError:
         cur["missing"] = True
         return None
@@ -654,6 +657,25 @@ def _bucket(acc: dict[str, Any], model: str, counts: dict[str, int], i: int, k: 
             m[name] = int(m.get(name) or 0) + n
 
 
+#: Order ids an `uncounted` record keeps; past it the record names none (`named_overflow`)
+MAX_NAMED = 1000
+
+
+def _named(rec: dict[str, Any], orders: list[str], now: float) -> None:
+    """An `uncounted` record's `named`: the orders its calls' turns named (a turn naming none
+    is no order's). A record from before `named` keeps `named_unknown_until`: its earlier calls
+    could be any order's up to then"""
+    if "named" not in rec:
+        rec["named"] = []
+        if rec.get("by_model"):
+            rec["named_unknown_until"] = float(rec.get("last") or now)
+    named = set(rec["named"]) | set(orders)
+    if len(named) > MAX_NAMED:
+        rec["named_overflow_until"] = now
+        named = set(rec["named"])
+    rec["named"] = sorted(named)
+
+
 def _emit(ctx: _Ctx, t: dict[str, Any], orders: list[str],
           calls: Iterable[tuple[str, str, dict[str, int]]], sub: bool) -> None:
     """Count each call not counted before (by id, across every transcript). Every call read
@@ -678,6 +700,8 @@ def _emit(ctx: _Ctx, t: dict[str, Any], orders: list[str],
         targets: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
         if taken == "full":
             targets = [(ctx.usage["uncounted"].setdefault(p, {}), None) for p in projects]
+            for rec, _ in targets:  # whose they could have been (`_named`)
+                _named(rec, orders, ctx.now)
         elif orders:
             for oid in orders:
                 project = _project_of(ctx.data, oid)
@@ -814,19 +838,70 @@ def _feed(ctx: _Ctx, t: dict[str, Any], obj: dict[str, Any], pats: list[Alias]) 
 
 def _read_main(ctx: _Ctx, path: str, t: dict[str, Any], pats: list[Alias], settle_s: float,
                budget: int) -> int:
+    if t.get("skipped_lines") and "skipped_spans" not in t:
+        # skipped before their times were kept: some time up to now
+        t["skipped_spans"] = [[None, ctx.now, int(t["skipped_lines"])]]
+    before = int(t.get("skipped_lines") or 0)
+    after_ts = t.get("read_through")
     got = _advance(Path(path), t, budget)
     if got is None:
+        _gone(ctx, t)
         return 0
+    t.pop("gone_at", None)
+    t.pop("lost", None)
     lines, capped, mtime, used, replaced = got
     if replaced:  # another file now: its turns start afresh (ids already counted skip)
         t.update(open=None, carry=None)
     for _start, line in lines:
         obj = _obj(line)
         if obj is not None:
+            ts = _ts(obj)
+            if ts is not None:
+                t["read_through"] = max(float(t.get("read_through") or ts), ts)
             _feed(ctx, t, obj, pats)
+    if int(t.get("skipped_lines") or 0) > before:
+        # a skipped line was written after the last line read before it, by the file's mtime
+        _span(t, after_ts, mtime, int(t["skipped_lines"]) - before)
     if not capped and ctx.now - mtime >= settle_s:
         _close(ctx, t, None, pats)  # idle: count the open turn; a continuation keeps its orders
     return used
+
+
+#: Skipped-line periods kept per transcript; past it the oldest two merge
+MAX_SPANS = 32
+
+
+def _span(t: dict[str, Any], start: float | None, end: float, n: int) -> None:
+    spans = t.setdefault("skipped_spans", [])
+    spans.append([start, end, n])
+    while len(spans) > MAX_SPANS:
+        a, b = spans[0], spans[1]
+        spans[:2] = [[None if a[0] is None or b[0] is None else min(a[0], b[0]),
+                      max(a[1], b[1]), a[2] + b[2]]]
+
+
+def _gone(ctx: _Ctx, t: dict[str, Any]) -> None:
+    """A transcript found gone (`missing`): when, and whether it took data never counted
+    (`lost`: the period it could cover, from the last line read (an open turn's start when
+    earlier), or null when unknown, to the time it was found gone). Read to its end, with no
+    open turn: nothing was lost (Claude Code deletes old transcripts after its retention
+    period)"""
+    if t.get("gone_at") is not None:
+        return
+    t["gone_at"] = ctx.now
+    size = t.get("size")
+    turn = t.get("open")
+    unread = (size is None or int(size) > int(t.get("offset") or 0) or bool(t.get("skipping"))
+              or (turn is not None and bool(turn.get("calls"))))
+    if not unread:
+        t["lost"] = None
+        return
+    # bytes past the offset come after the last line read; an open turn's calls from its start
+    start = t.get("read_through")
+    if turn is not None and turn.get("calls"):
+        start = None if turn.get("start") is None or start is None else min(
+            float(start), float(turn["start"]))
+    t["lost"] = {"from": start if size is not None else None, "until": ctx.now}
 
 
 _AGENT = re.compile(r"agent[-_ ]?[Ii]d[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_-]{6,64})")

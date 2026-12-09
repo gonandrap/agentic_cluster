@@ -422,11 +422,11 @@ def _price_gaps(p: dict[str, Any]) -> list[str]:
         ["cache_write_unsplit"] if p["unsplit"] else [])
 
 
-def _client_part(client: dict[str, Any], oid: str, project: str, table: prices.Table
-                 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """The client lead's block and its coverage contributor"""
+def _client_part(client: dict[str, Any], oid: str, project: str, table: prices.Table,
+                 life: tuple[float, float]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """The client lead's block and its coverage contributor. `life`: the order's push to its
+    end (now while it runs)"""
     block = leadview.order_block(client, oid, table)
-    proj = leadview.project_block(client, project, table)
     if block is None:
         return None, {"kind": "client_lead", "status": "missing", "estimated": True,
                       "gaps": ["client_not_measured"]}
@@ -434,14 +434,14 @@ def _client_part(client: dict[str, Any], oid: str, project: str, table: prices.T
     if not block["usage"]["api_calls"]:
         gaps.append("lead_not_sighted")
     # the lead's turns naming no order are a project figure (`report --orders`'
-    # `reconciliation.projects`), never a gap of each order: they are no order's by definition
-    if proj is not None:
-        if proj["missing_transcripts"]:
-            gaps.append("lead_transcript_missing")
-        if proj["skipped_lines"]:
-            gaps.append("skipped_lines")
-        if proj["uncounted"]["api_calls"]:
-            gaps.append("lead_calls_uncounted")
+    # `reconciliation.projects`), never a gap of each order: they are no order's by definition.
+    # What the client lost (a transcript gone with unread data, over-long lines skipped, calls
+    # past the id bound) is a gap only of the orders it could concern: lost while the order
+    # lived (its push to the later of its end and the lead's last call naming it), or calls
+    # whose turns named it
+    last = leadview.order_last(client, oid)
+    hi = life[1] if last is None else max(life[1], last)
+    gaps += leadview.lost_gaps(leadview.lost_data(client, project), oid, life[0], hi)
     priced = _priced(block["by_model"], table)
     status = "missing" if "lead_not_sighted" in gaps else ("partial" if gaps else "measured")
     return block, {"kind": "client_lead", "status": status, "estimated": True,
@@ -507,7 +507,9 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
         _merge_models(models, part["own_by_model"])
         _merge_models(models, None if part["sub"] is None else part["sub"]["by_model"])
 
-    block, client_c = _client_part(client, oid, o["project"], table)
+    block, client_c = _client_part(
+        client, oid, o["project"], table,
+        (times["pushed_at"], times["ended_at"] if times["ended_at"] is not None else now))
     contributors.append(client_c)
     client_usage = None if block is None else block["usage"]
     client_priced = _priced(None if block is None else block["by_model"], table)
@@ -670,24 +672,32 @@ TOTAL_KEYS = ("input", "cache_read", "cache_write", "output", "api_calls")
 USD_TOLERANCE = 0.01
 
 
-def _part(usage: dict[str, Any] | None, usd: float | None) -> dict[str, Any]:
-    return {"usage": {k: _num(float((usage or {}).get(k) or 0)) for k in TOTAL_KEYS},
-            "usd": round(usd or 0.0, 4)}
+def _part(usage: dict[str, Any] | None, usd: float | None, calls_priced: float
+          ) -> dict[str, Any]:
+    """A part of a project total: its usage, its calls priced and their dollars. Null, never
+    0, when it has calls and none could be priced; `usd_partial` when only some were"""
+    u = {k: _num(float((usage or {}).get(k) or 0)) for k in TOTAL_KEYS}
+    calls = float(u["api_calls"])
+    priced = min(float(calls_priced), calls)
+    return {"usage": u, "usd": None if calls and not priced else round(usd or 0.0, 4),
+            "calls_priced": _num(priced), "usd_partial": bool(priced and priced < calls)}
 
 
 def _parts_add(parts: Iterable[dict[str, Any]]) -> dict[str, Any]:
     usage: dict[str, Any] = dict.fromkeys(TOTAL_KEYS, 0.0)
-    usd = 0.0
+    usd = priced = 0.0
     for p in parts:
         for k in TOTAL_KEYS:
             usage[k] += float(p["usage"][k])
-        usd += float(p["usd"])
-    return _part(usage, usd)
+        usd += float(p["usd"] or 0.0)
+        priced += float(p["calls_priced"])
+    return _part(usage, usd, priced)
 
 
 def _client_part_of(bm: dict[str, dict[str, Any]], table: prices.Table) -> dict[str, Any]:
     """A client bucket (exact counts per model) as a total part: its usage and priced dollars"""
-    return _part(leadview.usage_of(bm), _priced(leadview.shown(bm), table)["usd"])
+    pr = _priced(leadview.shown(bm), table)
+    return _part(leadview.usage_of(bm), pr["usd"], pr["calls_priced"])
 
 
 def _project_totals(conn: sqlite3.Connection, costs: list[dict[str, Any]],
@@ -698,8 +708,9 @@ def _project_totals(conn: sqlite3.Connection, costs: list[dict[str, Any]],
     ignored and uncounted calls) against the reconciled total, rebuilt apart from the cost
     objects: every cluster session of the listed orders straight from the store (own
     transcript and subagents) plus every client-lead call of the project. Dollars are the
-    priced part on both sides (an unpriced call is counted in calls and tokens, $0 on both);
-    `balanced` when tokens agree exactly, calls within rounding and dollars within a cent.
+    priced part on both sides (`_part`: null when nothing in a part is priced, `usd_partial`
+    when only some is); `balanced` when tokens agree exactly, calls and calls priced within
+    rounding and dollars within a cent.
     Mixed periods, stated in `period`: the orders pushed in the window, the client lead all
     time (its buckets are not dated)"""
     def cluster_side(oids: list[str]) -> dict[str, Any]:
@@ -709,25 +720,28 @@ def _project_totals(conn: sqlite3.Connection, costs: list[dict[str, Any]],
             for row in conn.execute("SELECT * FROM sessions WHERE order_id = ?", (oid,)):
                 stored = json.loads(row["usage"]) if row["usage"] else {}
                 bm = stored.get("by_model") if isinstance(stored, dict) else None
-                out.append(_part(telemetry.session_usage(row["usage"]),
-                                 _priced(bm if isinstance(bm, dict) else None, table)["usd"]))
+                own = _priced(bm if isinstance(bm, dict) else None, table)
+                out.append(_part(telemetry.session_usage(row["usage"]), own["usd"],
+                                 own["calls_priced"]))
                 view = subagents.session_view(state, row)
                 if view is not None:
-                    out.append(_part(telemetry.models_usage(view["by_model"]),
-                                     _priced(view["by_model"], table)["usd"]))
+                    sub = _priced(view["by_model"], table)
+                    out.append(_part(telemetry.models_usage(view["by_model"]), sub["usd"],
+                                     sub["calls_priced"]))
         return _parts_add(out)
 
     read_at = (client.get("lead_usage") or {}).get("read_at") if isinstance(
         client.get("lead_usage"), dict) else None
 
     def block(mine: list[dict[str, Any]], p: str | None) -> dict[str, Any]:
-        orders = _parts_add(_part(c["tokens_by_class"], c["usd_total"]) for c in mine)
+        orders = _parts_add(_part(c["tokens_by_class"], c["usd_total"],
+                                  c["coverage"]["calls_priced"]) for c in mine)
         orders["orders"] = len(mine)
         orders["orders_usd_complete"] = sum(1 for c in mine if c["usd_complete"])
         parts = leadview.project_parts(client, p, [c["order_id"] for c in mine])
         if parts is None:
-            left = {k: _part(None, 0.0) for k in leadview.LEFTOVERS}
-            client_whole = _part(None, 0.0)
+            left = {k: _part(None, 0.0, 0) for k in leadview.LEFTOVERS}
+            client_whole = _part(None, 0.0, 0)
         else:
             left = {k: _client_part_of(parts[k], table) for k in leadview.LEFTOVERS}
             client_whole = _parts_add(_client_part_of(bm, table) for bm in parts.values())
@@ -760,17 +774,25 @@ def _project_totals(conn: sqlite3.Connection, costs: list[dict[str, Any]],
 
 def _balance(orders: dict[str, Any], left: dict[str, dict[str, Any]],
              total: dict[str, Any]) -> dict[str, Any]:
-    """The identity: orders + leftovers = the reconciled total"""
+    """The identity: orders + leftovers = the reconciled total. `difference_usd` null when
+    either side has no priced dollars; `balanced` needs the same tokens, calls and calls
+    priced on both sides, and dollars within `USD_TOLERANCE` (or null on both)"""
     summed = _parts_add([orders, *left.values()])
-    diff = round(summed["usd"] - total["usd"], 4)
+    a, b = summed["usd"], total["usd"]
+    diff = None if a is None or b is None else round(a - b, 4)
+
+    def near(x: Any, y: Any) -> bool:
+        return abs(float(x) - float(y)) < 0.01
+
     return {"orders": orders, "lead_not_tied_to_an_order": left["lead_not_tied_to_an_order"],
             "leftovers": left, "sum_of_parts": summed, "reconciled_total": total,
             "difference_usd": diff,
             "balanced": (all(summed["usage"][k] == total["usage"][k]
                              for k in TOTAL_KEYS if k != "api_calls")
-                         and abs(float(summed["usage"]["api_calls"])
-                                 - float(total["usage"]["api_calls"])) < 0.01
-                         and abs(diff) <= USD_TOLERANCE)}
+                         and near(summed["usage"]["api_calls"], total["usage"]["api_calls"])
+                         and near(summed["calls_priced"], total["calls_priced"])
+                         and (abs(diff) <= USD_TOLERANCE if diff is not None
+                              else a is None and b is None))}
 
 
 def _calls_tokens(u: dict[str, Any]) -> dict[str, Any]:

@@ -26,7 +26,9 @@ on the order, the same part as `subagent_usage`, as their own line), `project_bl
 `subagents` (`{attributed, unattributed, estimated_usd}`) and `scope: "all_time"`, `reconcile`
 (`report --orders`: the buckets against `lead_usage.read`, the client's count of every distinct
 call read), and `project_parts` (`report --orders`' project totals: the buckets split into the
-listed orders' part and the project-level leftovers).
+listed orders' part and the project-level leftovers), and `lost_data` / `lost_gaps` (what the
+client lost, each with the period it could cover, and the gaps it puts on one order: only those
+it could concern).
 """
 
 import json
@@ -177,6 +179,77 @@ def project_block(state: dict[str, Any], project: str,
             "read_at": lu.get("read_at"),
             # the client's buckets are not dated: every figure above covers all time
             "scope": "all_time"}
+
+
+def lost_data(state: dict[str, Any], project: str) -> dict[str, Any] | None:
+    """What the client lost of `project`'s lead transcripts, each with the period it could
+    cover (`from` null: unknown start): `transcripts` (gone with data never counted:
+    `{session_id, from, until}`; one gone after being read to its end lost nothing and is
+    not here; one marked missing before the client kept that, up to `read_at`), `skipped`
+    (over-long lines: `{session_id, from, until, lines}`), `uncounted` (calls past the id
+    bound: `{named, unknown_until}`, the orders their turns named, and up to when calls of
+    unknown turns could be any order's). Null when not measured"""
+    lu = _measured(state)
+    if lu is None:
+        return None
+    read_at = lu.get("read_at")
+    gone: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for t in (lu.get("transcripts") or {}).values():
+        if project not in (t.get("leads") or []):
+            continue
+        sid = t.get("session_id")
+        if t.get("missing"):
+            if "gone_at" not in t:  # marked before the client kept when and what
+                gone.append({"session_id": sid, "from": None, "until": read_at})
+            elif t.get("lost"):
+                gone.append({"session_id": sid, **t["lost"]})
+        spans = t.get("skipped_spans")
+        if spans is None and t.get("skipped_lines"):
+            spans = [[None, read_at, int(t["skipped_lines"])]]
+        for a, b, n in spans or []:
+            skipped.append({"session_id": sid, "from": a, "until": b, "lines": n})
+    rec = (lu.get("uncounted") or {}).get(project) or {}
+    unknown = None
+    if rec.get("by_model"):
+        if "named" not in rec:
+            unknown = rec.get("last") or read_at
+        else:
+            ends = [x for x in (rec.get("named_unknown_until"),
+                                rec.get("named_overflow_until")) if x is not None]
+            unknown = max(ends) if ends else None
+    return {"transcripts": gone, "skipped": skipped,
+            "uncounted": {"named": sorted(rec.get("named") or []) if rec.get("by_model")
+                          else [], "unknown_until": unknown}}
+
+
+def order_last(state: dict[str, Any], order_id: str) -> float | None:
+    """When the client last counted a lead call naming the order (null: never)"""
+    lu = _measured(state)
+    rec = ((lu or {}).get("orders") or {}).get(order_id) or {}
+    return None if rec.get("last") is None else float(rec["last"])
+
+
+def _overlaps(start: float | None, until: float | None, lo: float, hi: float) -> bool:
+    return (start is None or float(start) <= hi) and (until is None or float(until) >= lo)
+
+
+def lost_gaps(lost: dict[str, Any] | None, order_id: str, lo: float, hi: float) -> list[str]:
+    """The gaps `lost` (`lost_data`) puts on an order whose life is `lo`..`hi`: only what
+    could concern it, i.e. lost in a period overlapping its life, or calls whose turns
+    named it"""
+    if lost is None:
+        return []
+    out = []
+    if any(_overlaps(x["from"], x["until"], lo, hi) for x in lost["transcripts"]):
+        out.append("lead_transcript_missing")
+    if any(_overlaps(x["from"], x["until"], lo, hi) for x in lost["skipped"]):
+        out.append("skipped_lines")
+    u = lost["uncounted"]
+    if order_id in u["named"] or (u["unknown_until"] is not None
+                                  and float(u["unknown_until"]) >= lo):
+        out.append("lead_calls_uncounted")
+    return out
 
 
 #: The client's buckets, as the reconciliation names them

@@ -941,6 +941,153 @@ def test_an_open_order_is_incomplete_until_it_ends(conn, tmp_path, cli, cluster_
     assert c["known_gaps"] == [] and c["usd_complete"] is True
 
 
+MYSTERY = "mystery-model-9"  # a model the price table does not list
+
+
+@pytest.mark.parametrize("calls,shown,partial", [
+    (((MYSTERY, _c(inp=7)),), "- (unpriced)", False),
+    (((MYSTERY, _c(inp=7)), (OPUS, _c(inp=9))), "(partial)", True)])
+def test_unpriced_lead_usage_is_null_or_partial_never_zero(conn, tmp_path, cli, cluster_home,
+                                                            capsys, calls, shown, partial):
+    _measured_order(conn, tmp_path)
+    _client_state(cluster_home, {
+        "read_at": f.T0, "transcripts": {},
+        "orders": {"o-1": {"project": "p", "by_model": _bucket((OPUS, _c())),
+                           "sessions": ["lead-1"]}},
+        "unattributed": {"p": {"by_model": _bucket(*calls)}}})
+    code, out = cli("report", "--orders", "--since", f.iso(0))
+    assert code == 0, out
+    b = out["reconciliation"]["projects"]["projects"]["p"]
+    nt = b["lead_not_tied_to_an_order"]
+    if partial:
+        assert nt["usd"] == pytest.approx(_usd((OPUS, _c(inp=9)))) and nt["usd_partial"]
+        assert nt["calls_priced"] == 1
+    else:
+        assert nt["usd"] is None and nt["usd_partial"] is False and nt["calls_priced"] == 0
+    assert nt["estimated_usd"] is None and nt["unpriced_models"] == [MYSTERY]
+    for side in ("sum_of_parts", "reconciled_total"):
+        assert b[side]["usd_partial"] is True  # the orders are priced, this part is not
+    assert b["balanced"] is True and b["difference_usd"] == pytest.approx(0, abs=1e-3)
+    capsys.readouterr()
+    assert main(["report", "--orders", "--since", f.iso(0)]) == 0
+    text = capsys.readouterr().out
+    [line] = [ln for ln in text.splitlines() if "lead usage not tied to an order" in ln]
+    assert line.endswith(shown) and ("$0.00" not in line or partial)
+    [ident] = [ln for ln in text.splitlines() if ln.startswith("p: orders")]
+    assert "(partial)" in ident and "NOT BALANCED" not in ident
+
+
+def test_a_part_with_nothing_priced_balances_only_against_null():
+    orders = ordercost._part({"api_calls": 2, "input": 4}, None, 0)
+    assert orders["usd"] is None and orders["usd_partial"] is False
+    empty = {k: ordercost._part(None, 0.0, 0) for k in leadview.LEFTOVERS}
+    same = ordercost._balance(orders, empty, ordercost._part({"api_calls": 2, "input": 4},
+                                                             None, 0))
+    assert same["balanced"] is True and same["difference_usd"] is None
+    priced = ordercost._balance(orders, empty, ordercost._part({"api_calls": 2, "input": 4},
+                                                               0.5, 2))
+    assert priced["balanced"] is False and priced["difference_usd"] is None
+
+
+def _lost_state(home: Path, *, transcript: dict[str, Any] | None = None,
+                uncounted: dict[str, Any] | None = None, last: float | None = None) -> None:
+    """A client state where o-1's lead counted calls, with what the client lost"""
+    rec: dict[str, Any] = {"project": "p", "by_model": _bucket((OPUS, _c())),
+                           "sessions": ["lead-1"]}
+    if last is not None:
+        rec["last"] = last
+    _client_state(home, {
+        "read_at": f.T0 + 5000, "orders": {"o-1": rec},
+        "transcripts": {} if transcript is None else {"/lead-1.jsonl": {
+            "session_id": "lead-1", "leads": ["p"], "projects": ["p"], **transcript}},
+        **({} if uncounted is None else {"uncounted": {"p": uncounted}})})
+
+
+def _ended_order(conn, tmp_path) -> None:
+    """o-1 pushed at T0 + 1000, merged at T0 + 2000"""
+    _measured_order(conn, tmp_path)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET created_at = ?, released_at = ? WHERE order_id = 'o-1'",
+                     (f.T0 + 1000, f.T0 + 1010))
+    f.ev(conn, "cluster_state", 2000, **{"from": "running", "to": "merged", "reason": "merged"})
+
+
+@pytest.mark.parametrize("transcript,gap", [
+    # gone after being read to its end: nothing lost, whatever the order
+    ({"missing": True, "gone_at": f.T0 + 1500, "lost": None}, False),
+    # gone with unread data from a period inside the order's life
+    ({"missing": True, "gone_at": f.T0 + 1500, "lost": {"from": f.T0 + 1400,
+                                                        "until": f.T0 + 1500}}, True),
+    # ... from a period before it was pushed, or after it ended
+    ({"missing": True, "gone_at": f.T0 + 900, "lost": {"from": f.T0 + 100,
+                                                       "until": f.T0 + 900}}, False),
+    ({"missing": True, "gone_at": f.T0 + 3000, "lost": {"from": f.T0 + 2500,
+                                                        "until": f.T0 + 3000}}, False),
+    # ... from an unknown start up to after its push: it could name it
+    ({"missing": True, "gone_at": f.T0 + 3000, "lost": {"from": None,
+                                                        "until": f.T0 + 3000}}, True),
+    # marked missing before the client kept when: could be any order up to its read
+    ({"missing": True}, True)])
+def test_a_gone_transcript_is_a_gap_only_of_the_orders_its_lost_data_could_name(
+        conn, tmp_path, cli, cluster_home, transcript, gap):
+    _ended_order(conn, tmp_path)
+    _lost_state(cluster_home, transcript=transcript)
+    c = _report(cli)["cost"]
+    assert ("lead_transcript_missing" in c["known_gaps"]) is gap
+    assert c["usd_complete"] is (not gap)
+
+
+def test_the_lead_naming_an_order_after_it_ended_extends_its_life(conn, tmp_path, cli,
+                                                                  cluster_home):
+    _ended_order(conn, tmp_path)
+    lost = {"missing": True, "gone_at": f.T0 + 3000,
+            "lost": {"from": f.T0 + 2500, "until": f.T0 + 3000}}
+    _lost_state(cluster_home, transcript=lost, last=f.T0 + 2600)
+    assert "lead_transcript_missing" in _report(cli)["cost"]["known_gaps"]
+
+
+@pytest.mark.parametrize("transcript,gap", [
+    ({"skipped_lines": 2, "skipped_spans": [[f.T0 + 100, f.T0 + 900, 2]]}, False),
+    ({"skipped_lines": 2, "skipped_spans": [[f.T0 + 100, f.T0 + 900, 1],
+                                            [f.T0 + 1500, f.T0 + 1600, 1]]}, True),
+    ({"skipped_lines": 1, "skipped_spans": [[None, f.T0 + 900, 1]]}, False),
+    ({"skipped_lines": 1}, True)])  # skipped before their times were kept: up to the read
+def test_skipped_lead_lines_are_a_gap_only_of_the_orders_alive_then(conn, tmp_path, cli,
+                                                                    cluster_home,
+                                                                    transcript, gap):
+    _ended_order(conn, tmp_path)
+    _lost_state(cluster_home, transcript=transcript)
+    c = _report(cli)["cost"]
+    assert ("skipped_lines" in c["known_gaps"]) is gap and c["usd_complete"] is (not gap)
+
+
+@pytest.mark.parametrize("uncounted,gap", [
+    ({"named": ["o-2"]}, False),  # calls of turns naming another order
+    ({"named": []}, False),  # of turns naming none: no order's
+    ({"named": ["o-1"]}, True),
+    ({}, True),  # counted before `named` was kept, the last one after its push
+    ({"last": f.T0 + 900}, False),  # ... the last one before its push
+    ({"named": [], "named_unknown_until": f.T0 + 1200}, True)])
+def test_uncounted_lead_calls_are_a_gap_only_of_the_orders_they_could_name(
+        conn, tmp_path, cli, cluster_home, uncounted, gap):
+    _ended_order(conn, tmp_path)
+    _lost_state(cluster_home, uncounted={"by_model": _bucket((OPUS, _c())),
+                                         "last": f.T0 + 4000, **uncounted})
+    c = _report(cli)["cost"]
+    assert ("lead_calls_uncounted" in c["known_gaps"]) is gap
+    assert c["usd_complete"] is (not gap)
+
+
+@pytest.mark.parametrize("end", ["cancelled", "failed"])
+def test_a_cancelled_or_failed_order_with_everything_counted_is_complete(
+        conn, tmp_path, cli, cluster_home, end):
+    """Its cost is final: nothing more will be spent on it"""
+    _measured_order(conn, tmp_path, state=end)
+    _lost_state(cluster_home)
+    c = _report(cli)["cost"]
+    assert c["known_gaps"] == [] and c["usd_complete"] is True
+
+
 def test_moving_lead_usage_off_the_orders_loses_nothing(three, cli, cluster_home, capsys):
     """Per project and overall: the listed orders' totals + the lead usage tied to no order +
     the other project-level leftovers = the reconciled total, rebuilt from the store and the
