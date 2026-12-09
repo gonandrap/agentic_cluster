@@ -11,3 +11,4 @@ test_cmd = "make test"
 model = "claude-sonnet-5"
 effort = "medium"
 brief = "Add a badge with the number of saved carts next to the cart icon in the header."
+# vendor = "claude"  # the CLI the sessions run on (default claude; docs/vendors.md)

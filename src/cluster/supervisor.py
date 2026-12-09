@@ -118,6 +118,7 @@ from . import (
     sessions,
     subagents,
     units,
+    vendors,
     waitverb,
     worktrees,
 )
@@ -640,7 +641,7 @@ class Supervisor:
 
     def _read_roster(self) -> list[roster.Row]:
         if self._roster is None:
-            self._roster = roster.read(env=self.rt.env)
+            self._roster = sessions.read_roster(self.rt.env)
         return self._roster
 
     def stage_reconcile(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
@@ -770,17 +771,21 @@ class Supervisor:
     def _gone(self, row: sqlite3.Row) -> bool:
         """Stop and remove whatever the CLI still runs for a lost session row (its short id,
         its exact name, its Claude session id): a lead marked lost without a stop
-        (`settings_not_carried`) may still run. True once the roster lists none of it alive"""
-        env = self.rt.env
+        (`settings_not_carried`) may still run. True once the roster lists none of it alive; a
+        vendor this install has no adapter for runs nothing here: True"""
+        v = vendors.for_teardown(row)
+        if v is None:
+            return True
+        env = os.environ if self.rt.env is None else self.rt.env
 
         def mine(entries: list[roster.Row]) -> list[roster.Row]:
             return [e for e in entries if e.short_id == row["short_id"] or e.name == row["name"]
                     or (row["claude_session_id"] and e.session_id == row["claude_session_id"])]
 
-        for e in mine(roster.list_all(env)):
-            if sessions.stop_process(e.short_id, env):
-                sessions.remove_process(e.short_id, env)
-        return not any(e.alive for e in mine(roster.list_all(env)))
+        for e in mine(v.roster(env)):
+            if v.stop(e.short_id, env, sessions.STOP_WAIT_S):
+                v.remove(e.short_id, env)
+        return not any(e.alive for e in mine(v.roster(env)))
 
     def _respawns(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
         return qs.get(conn, _key(task_id, "respawns")) or {"count": 0, "handled": []}
@@ -1409,15 +1414,24 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
     rows = live_sessions(conn, order_id=order_id)
     stopped: list[str] = []
     remaining: list[dict[str, Any]] = []
-    listed = roster.list_all(env)
+    base = os.environ if env is None else env
+    listed: dict[str, list[roster.Row]] = {}  # per vendor, read once
+
+    def listing(v: vendors.Vendor) -> list[roster.Row]:
+        if v.name not in listed:
+            listed[v.name] = v.roster(base)
+        return listed[v.name]
+
     for row in rows:
         sid = row["session_id"]
+        v = vendors.for_teardown(row)  # none: nothing of that vendor runs here
         try:
             if row["short_id"]:
                 sessions.stop(conn, sid, env=env)
             else:
-                for entry in roster.by_name(listed, row["name"]):
-                    if not sessions.stop_process(entry.short_id, env):
+                for entry in roster.by_name(listing(v) if v else [], row["name"]):
+                    assert v is not None
+                    if not v.stop(entry.short_id, base, sessions.STOP_WAIT_S):
                         raise sessions.StopFailed(f"session {entry.short_id} would not stop",
                                                   session_id=sid)
                 with db.write(conn):
@@ -1427,10 +1441,11 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
         except Exception as exc:  # noqa: BLE001 - reported per session, the rest still stop
             remaining.append({"session_id": sid, "order_id": row["order_id"],
                               "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
-    after = roster.list_all(env)
+    listed.clear()  # read again, after the stops
     for row in rows:
-        if row["session_id"] in stopped and any(
-                e.alive for e in roster.by_name(after, row["name"])):
+        v = vendors.for_teardown(row)
+        if v is not None and row["session_id"] in stopped and any(
+                e.alive for e in roster.by_name(listing(v), row["name"])):
             stopped.remove(row["session_id"])
             remaining.append({"session_id": row["session_id"], "order_id": row["order_id"],
                               "error": "still running"})

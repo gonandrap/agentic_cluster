@@ -11,6 +11,8 @@ from . import CONTRACT, db, graph, leadview, machines, prices, stalls, telemetry
 from . import questions as qmod
 from .errors import VerbError
 
+#: `vendors.DEFAULT`, not imported: the status path loads no adapter
+DEFAULT_VENDOR = "claude"
 #: The client's cap counts these (design 2.4); `ready_for_main` runs nothing
 LIVE = ("starting", "running", "paused", "finishing")
 OPEN_QUESTIONS = ("open", "claimed")
@@ -20,8 +22,15 @@ def _json(value: str | None) -> Any:
     return None if value is None else json.loads(value)
 
 
+def vendor_of(row: sqlite3.Row) -> str:
+    """The row's vendor; `claude` for a store from before schema 2 (the UI reads a store
+    read-only, without migrating it)"""
+    return row["vendor"] if "vendor" in row.keys() else DEFAULT_VENDOR
+
+
 def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": row["session_id"], "role": row["role"], "state": row["state"],
+            "vendor": vendor_of(row),
             "start_context": row["start_context"], "last_wake_calls": row["last_wake_calls"],
             "last_wake_reads": row["last_wake_reads"], "usage": _json(row["usage"]),
             **(extra or {})}
@@ -62,6 +71,7 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
            for p in conn.execute("SELECT * FROM prs WHERE order_id = ? ORDER BY number", (oid,))]
     out = {"order_id": oid, "cluster_id": o["cluster_id"], "title": o["title"],
            "state": o["state"], "reason": o["reason"], "main_pr": o["main_pr"],
+           "vendor": vendor_of(o),
            "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
            "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"], "answers": answered}
     # additive: the client-side project lead's usage for this order (null: not measured) and

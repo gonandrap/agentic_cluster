@@ -211,7 +211,8 @@ def _finished(conn: sqlite3.Connection, project: str, now: float) -> list[dict[s
         " ORDER BY updated_at DESC, rowid DESC LIMIT ?",
         (project, *terminal, now - FINISHED_WINDOW_S, FINISHED_MAX))
     return [{"order_id": r["order_id"], "cluster_id": r["cluster_id"],
-             "title": _clip(r["title"], TITLE_MAX), "state": r["state"], "reason": r["reason"],
+             "vendor": status.vendor_of(r), "title": _clip(r["title"], TITLE_MAX),
+             "state": r["state"], "reason": r["reason"],
              "main_pr": r["main_pr"], "updated_at": r["updated_at"],
              "main_pr_url": _main_pr_url(conn, r["order_id"], r["main_pr"], {})}
             for r in rows.fetchall()]

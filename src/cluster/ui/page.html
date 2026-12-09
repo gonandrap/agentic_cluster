@@ -196,7 +196,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
       if (s.stalled_at !== null && s.state !== "ended" && s.state !== "lost") flags.push(badge("stalled"));
       if (s.waiting_since !== null) flags.push(el("span", {cls: "muted", text: " waiting"}));
       return el("tr", null,
-        td(s.role), td([badge(s.state), " ", flags]), td(rel(s.last_activity)),
+        td(s.role), td(s.vendor || "claude"), td([badge(s.state), " ", flags]), td(rel(s.last_activity)),
         td(s.task_id ? [el("code", {text: s.task_id}), " ", s.task_title || ""] : el("span", {cls: "muted", text: "–"}), "wrap"),
         td(el("code", {text: s.session_id})),
         td(el("span", {cls: over ? "over" : null, title: "start context / target (tokens)",
@@ -208,7 +208,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
         td(String(s.respawns || 0)));
     });
   }
-  var SESSION_HEAD = ["role", "state", "last activity", "task", "session", "start ctx / target",
+  var SESSION_HEAD = ["role", "vendor", "state", "last activity", "task", "session", "start ctx / target",
                       "last wake", "wake tokens in / cr / cw / out", "respawns"];
 
   function taskRows(tasks) {
@@ -255,6 +255,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
          stalled ? [" ", badge("stalled")] : null, mine ? [" ", badge("failed", "question for you")] : null),
       el("div", {cls: "meta"},
         el("span", null, el("code", {text: c.order_id})),
+        el("span", {title: "the CLI the order's sessions run"}, "vendor ", c.vendor || "claude"),
         el("span", null, "age ", rel(c.created_at)),
         el("span", null, el("code", {text: c.branch})),
         el("span", null, "PR to ", c.default_branch, ": ",
@@ -348,8 +349,8 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     started.forEach(function (c) { sec.appendChild(clusterView(c, name)); });
     add(sec, graphView(p.graph));
     if (p.finished.length) add(sec, [el("h4", {text: "finished (failed until purged; others for a day)"}),
-      table(["order", "title", "state", "reason", "PR to main", "when"], p.finished.map(function (f) {
-        return el("tr", null, td(el("code", {text: f.order_id})), td(f.title, "wrap"), td(badge(f.state)),
+      table(["order", "vendor", "title", "state", "reason", "PR to main", "when"], p.finished.map(function (f) {
+        return el("tr", null, td(el("code", {text: f.order_id})), td(f.vendor || "claude"), td(f.title, "wrap"), td(badge(f.state)),
           td(f.reason || ""), td(prLink(f.main_pr, f.main_pr_url)), td(rel(f.updated_at)));
       }))]);
     return sec;

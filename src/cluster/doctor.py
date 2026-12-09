@@ -3,7 +3,7 @@
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
 age_s, loop, down, detail}, processes, order_waits, stalls, owner_waits, gh_reads,
-final_read_failing,
+final_read_failing, vendors: [{name, available, cli, found, path, version}],
 problems}`. The store's content is never written: it is opened read-only (`mode=ro`), never
 created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
 does may create its `-wal` / `-shm` companion files when absent; the database itself is
@@ -45,6 +45,11 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 - `final_read_failing` (additive): orders whose read of the PR to the default branch has
   failed in a row for an hour or longer (`queue.READ_FAIL_REPORT_S`): `{order_id, pr, state,
   since, fails, error}`, a problem line each until a read answers; null without a store.
+- `vendors` (additive): one line per known vendor (`vendors.KNOWN`): `available` (this
+  install runs it), `cli` (its command), `found`/`path` (on `PATH`, and where), `version`
+  (the `--version` line, only for an available vendor found on `PATH`, run with the scrubbed
+  environment and a 3 s timeout; a vendor not available yet is never executed). Null with
+  `--no-vendors` (`cluster upgrade`'s polls).
 - `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
   newer schema, missing indexes, no or unreadable tick, an order waiting on another order
   past `wait_minutes`: which order, its PR, and that the PR's merge clears it; a stall and
@@ -54,8 +59,11 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 """
 
 import json
+import os
 import re
+import shutil
 import sqlite3
+from collections.abc import Mapping
 from typing import Any
 
 from . import (
@@ -77,9 +85,9 @@ _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
 
 
 def expected_indexes() -> list[str]:
-    """Every index the schema version and its additive indexes create"""
-    names = [m.group(1) for sql in schema.MIGRATIONS[schema.SCHEMA_VERSION]
-             if (m := _INDEX.match(sql.strip()))]
+    """Every index the schema's migrations and its additive indexes create"""
+    names = [m.group(1) for v in range(1, schema.SCHEMA_VERSION + 1)
+             for sql in schema.MIGRATIONS[v] if (m := _INDEX.match(sql.strip()))]
     return sorted({*names, *schema.ADDITIVE_INDEXES})
 
 
@@ -87,7 +95,7 @@ def _age(ts: float | None, now: float) -> float | None:
     return None if ts is None else round(max(0.0, now - ts), 1)
 
 
-def doctor(now: float | None = None) -> dict[str, Any]:
+def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
     ts = db.now() if now is None else now
     root = home.cluster_home()
     path = home.db_path(root)
@@ -117,6 +125,7 @@ def doctor(now: float | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
     problems += _processes(out, version, commit)
+    out["vendors"] = vendor_lines(os.environ) if vendors else None
     out["guard_unknown"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _guard_unknown(out, path)
@@ -131,6 +140,26 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems += _gh_reads(out, path, ts)
         problems += _read_failing(out, path)
     out["problems"] = problems
+    return out
+
+
+def vendor_lines(env: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Per known vendor (docs/vendors.md): whether this install can run it, its CLI, whether
+    `PATH` has it and where. The `--version` line only for a vendor this install runs, through
+    the scrubbed environment every CLI call gets and a short timeout; a CLI not available yet
+    is never executed. Never a problem: an install uses the vendors its orders name"""
+    from . import sessions, vendors
+
+    clean = sessions._base_env(env)  # noqa: SLF001 - the one scrub of every CLI call
+    out: list[dict[str, Any]] = []
+    for name in vendors.KNOWN:
+        cli = vendors.CLI[name]
+        path = shutil.which(cli, path=env.get("PATH", ""))
+        line: dict[str, Any] = {"name": name, "available": vendors.enabled(name), "cli": cli,
+                                "found": path is not None, "path": path, "version": None}
+        if line["available"] and path is not None:
+            line["version"] = vendors.get(name).version(clean)
+        out.append(line)
     return out
 
 
@@ -344,19 +373,26 @@ def render(r: dict[str, Any]) -> str:
     lines += [f"process     {p['kind']} pid {p['pid']}"
               f" ({procs.short(p['commit'], p['version'])})" + (" STALE" if p["stale"] else "")
               for p in r.get("processes") or []]
+    lines += [f"vendor      {v['name']}: " + (
+        f"{v['cli']} {v['version'] or '(no version)'}" if v["available"] and v["found"]
+        else f"{v['cli']} not on PATH" if v["available"]
+        else "not available yet" + (f" ({v['cli']} at {v['path']})" if v["found"] else ""))
+        for v in r.get("vendors") or []]
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)
 
 
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster doctor [--json]`"""
+    """`cluster doctor [--json] [--no-vendors]`"""
     as_json = "--json" in argv
-    rest = [a for a in argv if a != "--json"]
+    with_vendors = "--no-vendors" not in argv
+    rest = [a for a in argv if a not in ("--json", "--no-vendors")]
     if rest in (["-h"], ["--help"]):
         print(__doc__)
         return 0
     if rest:
         boundary.emit({"ok": False, "error": "bad_args",
-                       "detail": f"cluster doctor takes only --json, not {rest[0]!r}"}, as_json)
+                       "detail": f"cluster doctor takes only --json and --no-vendors, not"
+                                 f" {rest[0]!r}"}, as_json)
         return boundary.BAD_ARGS
-    return boundary.guarded(doctor, as_json, render)
+    return boundary.guarded(lambda: doctor(vendors=with_vendors), as_json, render)
