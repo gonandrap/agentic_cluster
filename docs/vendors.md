@@ -332,14 +332,14 @@ named under "Never").
   files is found in them before or after a turn (D81). A sibling host's file is accepted by the
   hash its `spec.json` records; that file is in the host directories, which the guard alone
   protects from an agy session (it has no sandbox). `GEMINI.md` and `AGENTS.md` between the cwd
-  and the tree's root, which agy loads as rules, are held to a baseline kept in the host
-  directory: a change between turns pauses; after a turn a worker or integrator may edit or
-  remove one the tree's commit tracked at composition (it then reaches the next turn's rules
-  and the review's diff, as any source change does); any other change pauses, and the pause
-  holds until the file is restored. A rule file above the tree's root (the user's own
-  directories) is not watched. Which rule files are tracked is read once, at composition, from
-  the clone's git dir with a hardened git that runs no program the repository names; it still
-  reads the clone's `.git/config` and refs, which a session can write (G10, open). The host rewrites the files before every turn and pauses
+  and the tree's root, which agy loads as rules (D86): a worker's own task worktree is not
+  checked (a change there reaches only its own later turns, still under the hook); on every
+  other tree (the clone, for the lead, reviewers, integrator) they are held to a baseline kept in
+  the host directory, and any change before or after a turn pauses, named. The supervisor's own
+  refresh of the clone moves the baseline; any other change, including the user's edit of the
+  clone, holds the pause until the file is restored. Restoring it during the pause clears it at
+  the retry. A rule file above the tree's root (the user's own directories) is not watched. The
+  host runs no git for this. The host rewrites the files before every turn and pauses
   the order when a turn changed them or put a link on their way. A change made and undone
   within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
   writes and reads them by descriptors from the tree down, never following a link, and kills

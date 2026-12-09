@@ -590,6 +590,35 @@ def kill_groups(groups: dict[int, str], *, turn_start: Any,
     return out
 
 
+def rebaseline_rules(home: Path | str, cluster_id: str, tree: Path | str) -> list[str]:
+    """After the supervisor itself changed `tree` (the lead's clone detached at a new
+    integration head): each of the cluster's host directories whose session reads rule files
+    in that tree takes their hashes now as its baseline (`rules.json`; D86). The host
+    directories it updated"""
+    from . import layout
+
+    real = os.path.realpath(str(tree))
+    out = []
+    try:
+        dirs = sorted(layout.hosts_cluster_dir(home, cluster_id).iterdir())
+    except OSError:
+        return []
+    for d in dirs:
+        if d.is_symlink() or not d.is_dir():
+            continue
+        spec = read_json(d / "spec.json")
+        names, root = spec.get("rule_files"), spec.get("tree_files")
+        if not names or not isinstance(root, str):
+            continue
+        base = os.path.dirname(os.path.normpath(root))
+        if base != real:
+            continue
+        write_json(d / RULES, rule_hashes(base, str(spec.get("cwd") or base),
+                                          [n for n in names if isinstance(n, str)]))
+        out.append(d.name)
+    return out
+
+
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 1 \
         else None
@@ -931,33 +960,16 @@ class Host:
             write_json(path, data)
         return {k: v for k, v in data.items() if isinstance(k, str)}
 
-    def rules_drifted(self) -> list[str]:
-        """Before a turn: the rule files that differ from the baseline (changed between turns,
-        by a process a turn left or another session of the tree): each is tampering"""
+    def rules_changed(self) -> list[str]:
+        """Before and after a turn: the rule files that differ from the baseline (changed by
+        the turn, between turns by a process a turn left, or by another session of the tree):
+        each is tampering. The baseline moves only by `rebaseline_rules` (the supervisor
+        updated the tree); none for a session whose adapter names no rule files (a worker in
+        its own task worktree: D86)"""
         if self._watched() is None:
             return []
         base, now = self._rule_base(), self._rule_now()
         return sorted(p for p in set(base) | set(now) if base.get(p) != now.get(p))
-
-    def rules_changed(self) -> list[str]:
-        """After a turn: the rule files that differ from the baseline and are not a
-        working-tree edit an editing role may make. A pusher (worker, integrator) may change or
-        remove a regular file that the tree's commit tracked when the session was composed
-        (`tracked_rules`, from the supervisor; the host runs no git); anything else (created,
-        untracked, a link, by a lead or a reviewer) is tampering. With none, the baseline
-        becomes what is there now"""
-        if self._watched() is None:
-            return []
-        base, now = self._rule_base(), self._rule_now()
-        changed = sorted(p for p in set(base) | set(now) if base.get(p) != now.get(p))
-        editor = self._spec.get("role") in ("worker", "integrator")
-        tracked = set(self._spec.get("tracked_rules") or ())
-        out = [p for p in changed
-               if not (editor and p in tracked and now.get(p) != UNREADABLE
-                       and base.get(p) not in (None, UNREADABLE))]
-        if changed and not out:
-            write_json(self.dir / RULES, now)
-        return out
 
     # -- the loop
 
@@ -1181,7 +1193,7 @@ class Host:
             self.note(f"the CLI's files were not refreshed: {e}")
         # before the turn nothing is removed silently: an unexpected file where the CLI
         # loads its customization pauses the order, named (D81)
-        extra = self.unexpected_entries() + self.rules_drifted()
+        extra = self.unexpected_entries() + self.rules_changed()
         if extra:
             self.update(status="busy", failure=None, turn_started_at=time.time())
             self._failed(spec, self.st.get("vendor_session_id"), FILES_CHANGED,

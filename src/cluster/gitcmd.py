@@ -37,34 +37,6 @@ def env() -> dict[str, str]:
     return out
 
 
-#: `hardened`'s deadline
-HARDENED_TIMEOUT_S = 10
-
-
-def hardened(git_dir: Path | str, *args: str, timeout: float = HARDENED_TIMEOUT_S
-             ) -> subprocess.CompletedProcess[bytes]:
-    """`git --git-dir=<git_dir> <args>`, the repository given, never discovered from a tree
-    (a `.git` pointer a session can write), and no work tree (`--bare`). No program the repository's
-    configuration names may run: no fsmonitor, no hooks, no replace objects, no lazy fetch, no
-    transport, ssh or askpass; no global or system configuration; a minimal environment and
-    no stdin. The repository's own config is still read (G10: the clone's `.git/config` stays
-    writable to a session). `GIT_NO_LAZY_FETCH` needs git 2.44+; an older git ignores it and
-    `protocol.allow=never` still refuses every transport"""
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.devnull, "LC_ALL": "C",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-           "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_PAGER": "cat",
-           "GIT_NO_LAZY_FETCH": "1", "GIT_PROTOCOL_FROM_USER": "0"}
-    config = ("core.fsmonitor=false", f"core.hooksPath={os.devnull}",
-              "core.untrackedCache=false", "protocol.allow=never", "core.sshCommand=",
-              "core.askPass=")
-    argv = ["git", "--no-optional-locks", "--no-pager"]
-    for item in config:
-        argv += ["-c", item]
-    return subprocess.run([*argv, "--bare", f"--git-dir={git_dir}", *args], cwd=str(git_dir),
-                          capture_output=True, timeout=timeout, env=env,
-                          stdin=subprocess.DEVNULL)
-
-
 def run(*args: str, cwd: Path | str | None = None, check: bool = True,
         config: Sequence[str] = (), timeout: float | None = None
         ) -> subprocess.CompletedProcess[str]:

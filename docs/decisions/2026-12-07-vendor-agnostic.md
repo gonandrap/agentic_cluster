@@ -874,22 +874,8 @@ content whose hash that host's `spec.json` records (`file_hashes`, written by th
 Anything else is `vendor_files_changed` (the pause); before a turn the path is named and
 nothing is removed. A role's agent file is never accepted by its name alone. (c) `GEMINI.md` and
 `AGENTS.md`, which agy loads as rules from every directory between the turn's cwd and the
-tree's root, are held to a trusted baseline: taken by the supervisor when it composes the
-session (`rule_baseline`), kept in the host directory (`rules.json`) and moved only after a
-turn passes its end check. Any difference before a turn pauses (a change between turns, by a
-process a turn left or another session of the tree). After a turn a difference pauses, except a
-change or removal of a regular file the tree's commit tracked at composition, by a role that
-edits (worker, integrator): an ordinary working-tree edit, reviewed with the rest of the diff.
-(d) The host runs no git: "tracked" is `tracked_rules`, computed by the supervisor at
-composition with `gitcmd.hardened`: the clone's git dir from the cluster layout, given and
-never found from the tree, no work tree; the commit the session's branch names, then `ls-tree
-<commit> -- <paths>`; no system or global configuration, fsmonitor, hooks, replace objects,
-lazy fetch, transports, ssh or askpass, a minimal environment, no stdin. The clone's own
-`.git/config` is still read (G10, supervisor-side git hardening, open). Turned down: forbidding any
-change (a repository may keep its own AGENTS.md current), trusting tracked files for every role
-(a lead or reviewer edits nothing), asking the worktree's index from the host (it runs code the
-session wrote) and accepting `cluster-<role>.md` for every role (a session could plant another
-role's prompt). Residual in docs/vendors.md section 4.
+tree's root: see D86 (it supersedes the "tracked by git" rule first taken here). Turned down:
+accepting `cluster-<role>.md` for every role (a session could plant another role's prompt). Residual in docs/vendors.md section 4.
 
 **D82. The agy hook wrapper forwards one decision object only, run by `/bin/sh` by name**
 (PR #54, B3; refines D78). agy fails open on any hook output that is not a decision. The
@@ -925,3 +911,20 @@ tree (`kill_groups`): never its own group, an ancestor's or a spared one, only a
 started no earlier than the turn and is still that process or gone (a pid is not reused while
 its group has members). Residual: a process that leaves its group (`setsid`) between two
 snapshots escapes.
+
+**D86. Rule files without git: a worker's own worktree unchecked, every other tree held to a
+baseline the supervisor moves** (orchestrator decision after two security reviews of the
+hardened git helper; supersedes D81(c)-(d)). The host runs no git at all for GEMINI.md and
+AGENTS.md: repository configuration a session can write reached git through per-protocol
+keys, promisor remotes and upload-pack settings faster than a helper could be hardened, so
+`gitcmd.hardened` and "tracked at composition" are gone. (a) A worker's rule files in its own
+task worktree are not checked (`rule_files` is empty in its spec): they change only its own
+later instructions, and the hook still guards every call. (b) Every other agy session (lead
+and reviewer on the clone, integrator) holds its tree's rule files to a baseline taken at
+composition (`rule_baseline`), kept in the host directory (`rules.json`): any difference before
+or after a turn is `vendor_files_changed`, naming the path. (c) The baseline moves only when
+the supervisor itself changes the tree: `refresh_lead_checkout` and `queuestate.refresh_lead`
+call `host.rebaseline_rules` after detaching the clone at a new integration head, which rewrites
+`rules.json` in every host directory of the cluster whose tree is that clone. Turned down:
+re-baselining on a HEAD commit id (the host would read it from files the session writes, or need
+the supervisor to write it into every spec anyway).

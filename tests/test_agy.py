@@ -432,58 +432,18 @@ def _git(tree: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(tree), *args], check=True, capture_output=True)
 
 
-@pytest.mark.parametrize("where", ["clone", "worktree"])
-def test_the_hardened_git_runs_no_program_the_repository_names(tmp_path, where):
-    """`gitcmd.hardened` (agy's tracked rule files): a `core.fsmonitor`, `core.sshCommand`,
-    hook or alias a session wrote in the clone's or a worktree's config never runs; the
-    repository is the clone's git dir, given, never found from the tree"""
-    from cluster import gitcmd
-
-    clone = tmp_path / "clone"
-    clone.mkdir()
-    _git(clone, "init", "-q", "-b", "trunk")
-    (clone / "GEMINI.md").write_text("r")
-    _git(clone, "add", "GEMINI.md")
-    _git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "r")
-    _git(clone, "branch", "work/t")
-    wt = tmp_path / "wt"
-    _git(clone, "worktree", "add", "-q", str(wt), "work/t")
-    target = clone if where == "clone" else wt
-    marker = tmp_path / "ran"
-    cmd = f"touch {marker}; false"
-    if where == "worktree":
-        _git(clone, "config", "extensions.worktreeConfig", "true")
-    scope = ["--worktree"] if where == "worktree" else []
-    for key, value in (("core.fsmonitor", cmd), ("core.sshCommand", cmd),
-                       ("alias.ls-tree", f"!{cmd}"), ("alias.rev-parse", f"!{cmd}"),
-                       ("core.pager", cmd)):
-        _git(target, "config", *scope, key, value)
-    hooks = clone / ".git" / "hooks"
-    (hooks / "post-checkout").write_text(f"#!/bin/sh\n{cmd}\n")
-    (hooks / "post-checkout").chmod(0o755)
-    (target / "GEMINI.md").write_text("changed")
-    subprocess.run(["git", "-C", str(target), "status"], capture_output=True)
-    assert marker.exists()  # a plain git runs the session's program
-    marker.unlink()
-    git_dir = str(clone / ".git")
-    assert gitcmd.hardened(git_dir, "status", "--porcelain").returncode != 0  # no work tree
-    assert agy.tracked(git_dir, "work/t", ["GEMINI.md", "AGENTS.md"]) == ["GEMINI.md"]
-    assert agy.tracked(git_dir, "trunk", ["GEMINI.md"]) == ["GEMINI.md"]
-    assert agy.tracked(git_dir, "no/such", ["GEMINI.md"]) == []
-    assert gitcmd.hardened(git_dir, "fetch", "ssh://example.invalid/x").returncode != 0
-    assert not marker.exists()
-
-
 @pytest.mark.parametrize(("role", "tracked", "change", "paused"), [
-    ("lead", True, "edit", True),       # no editing role
-    ("worker", False, "create", True),  # a new instruction file: untracked
-    ("worker", True, "edit", False),    # a normal edit of a tracked file
-    ("worker", True, "remove", False),
-    ("worker", True, "link", True),     # replaced by a link
+    ("lead", True, "edit", True),        # the clone: any change pauses
+    ("lead", False, "create", True),
+    ("lead", True, "remove", True),
+    ("worker", False, "create", False),  # its own task worktree: not checked
+    ("worker", True, "edit", False),
+    ("worker", True, "link", False),
 ])
 def test_a_rule_file_changed_by_a_turn(conn, made, fake_agy, role, tracked, change, paused):
-    """GEMINI.md / AGENTS.md, which agy loads as rules: a turn's change pauses unless an
-    editing role edits or removes a file git tracks (B2, D81)"""
+    """GEMINI.md / AGENTS.md, which agy loads as rules (no git asked, D86): on the clone any
+    change pauses; a worker's own task worktree is not checked (they change only its own later
+    instructions, and the hook still guards every call)"""
     tree = made.path
     task = "t-0000000b"
     if role == "worker":
@@ -494,9 +454,8 @@ def test_a_rule_file_changed_by_a_turn(conn, made, fake_agy, role, tracked, chan
                          " branch, created_at, updated_at) VALUES (?, 'o-1', 'work', 'x', 'x',"
                          " 'running', ?, 1, 1)", (task, f"work/{CID}/{task}"))
         tree = worktrees.add_task_worktree(conn, "o-1", task, config=tree.parent / "c.json")
-    name = tree / "GEMINI.md"
     if tracked:
-        name.write_text("rules\n")
+        (tree / "GEMINI.md").write_text("rules\n")
         _git(tree, "add", "GEMINI.md")
         _git(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "rules")
     row = sessions.spawn(conn, "o-1", role, task if role == "worker" else None, prompt="go")
@@ -509,10 +468,31 @@ def test_a_rule_file_changed_by_a_turn(conn, made, fake_agy, role, tracked, chan
     wait_for(lambda: state(row).get("status") == "idle" or state(row).get("failure"))
     failure = state(row).get("failure") or {}
     assert (failure.get("code") == host.FILES_CHANGED) is paused, failure
-    if not paused:  # the edit became the baseline: the next turn runs
+    if paused:
+        assert "GEMINI.md" in failure["detail"]
+    else:  # and the next turn runs
         sessions.resume(conn, row["session_id"], "again")
         s = idle_after(conn, row, 3)
         assert s.get("failure") is None
+
+
+def test_the_supervisors_refresh_of_the_clone_moves_the_baseline(conn, made, fake_agy,
+                                                                 tmp_path):
+    """The supervisor detaches the clone at a new integration head that changes a tracked
+    AGENTS.md: the lead's host takes the new hashes (`rebaseline_rules`), no pause (D86)"""
+    from gitfix import commit_to
+
+    bare = tmp_path / "remote.git"
+    commit_to(bare, f"cluster/{CID}", "AGENTS.md", "v1\n")
+    clones.refresh_lead_checkout(made.path, CID)
+    row = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, row, 1)
+    commit_to(bare, f"cluster/{CID}", "AGENTS.md", "v2\n")
+    clones.refresh_lead_checkout(made.path, CID)
+    assert (made.path / "AGENTS.md").read_text() == "v2\n"
+    sessions.resume(conn, row["session_id"], "next")
+    s = idle_after(conn, row, 2)
+    assert s.get("failure") is None and len(fake_agy.calls()) == 2
 
 
 def _snapshot(target: Path) -> Any:

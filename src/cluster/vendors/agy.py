@@ -20,12 +20,11 @@ import json
 import os
 import re
 import shlex
-import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import gitcmd, harness, host, layout
+from .. import harness, host
 from . import HookContext, HookReply, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (agy 1.5.25)
@@ -252,28 +251,6 @@ def tree_root(cwd: str) -> str:
     return f"{os.path.realpath(cwd)}/{AGENTS_DIR}"
 
 
-def tracked(git_dir: str, branch: str, paths: Iterable[str]) -> list[str]:
-    """Those of `paths` (relative to the tree's root) that `branch`'s commit in the clone's
-    repository `git_dir` (from the cluster layout, never found from the tree) tracks, by
-    `gitcmd.hardened`; [] when the branch does not resolve"""
-    paths = sorted(paths)
-    if not paths or not branch or branch.startswith("-"):
-        return []
-    try:
-        rev = gitcmd.hardened(git_dir, "rev-parse", "--verify", "--quiet",
-                              f"refs/heads/{branch}^{{commit}}")
-        commit = rev.stdout.decode("ascii", "replace").strip()
-        if rev.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
-            return []
-        p = gitcmd.hardened(git_dir, "ls-tree", "-z", "--full-tree", "--name-only", commit,
-                            "--", *paths)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if p.returncode != 0:
-        return []
-    return sorted(x for x in p.stdout.decode("utf-8", "replace").split("\0") if x)
-
-
 class Agy(hosted.Hosted):
     name = "agy"
     cli = "agy"
@@ -323,15 +300,14 @@ class Agy(hosted.Hosted):
                             tree_files=root, log=str(d / "agy.log"), tools=tools)
         files = {f"{root}/hooks.json": hooks_json(ctx.cluster_bin),
                  f"{root}/agents/cluster-{role}.md": agent_file(role, agent.prompt, tools)}
-        # what the host checks without trusting the tree (D81): the files' hashes (a sibling
-        # host of the tree accepts them by these), the rule files now, and those the tree's
-        # commit tracks (the host runs no git)
+        # what the host checks without trusting the tree (D81, D86): the files' hashes (a
+        # sibling host of the tree accepts them by these) and the rule files' baseline. A
+        # worker's rule files in its own task worktree are not checked: they change only its
+        # own later instructions, and the hook still guards every call
         base = os.path.dirname(root)
         spec["file_hashes"] = {p: host.sha256_text(t) for p, t in files.items()}
-        spec["rule_baseline"] = host.rule_hashes(base, ctx.cwd, RULE_FILES)
-        spec["tracked_rules"] = tracked(
-            str(layout.clone_dir(ctx.cluster_id, Path(ctx.cluster_home)) / ".git"),
-            ctx.branch, spec["rule_baseline"]) if ctx.cluster_id else []
+        spec["rule_files"] = [] if role == "worker" else list(RULE_FILES)
+        spec["rule_baseline"] = host.rule_hashes(base, ctx.cwd, spec["rule_files"])
         return hosted.HostedComposed(spec, [], {}, ctx.settings_path, host_dir=str(d),
                                      files=files)
 
@@ -346,7 +322,8 @@ class Agy(hosted.Hosted):
         return (os.path.dirname(str(root)), CUSTOMIZATION_ROOTS) if root else None
 
     def rule_files(self, spec: Mapping[str, Any]) -> tuple[str, ...]:
-        return RULE_FILES
+        names = spec.get("rule_files")
+        return tuple(n for n in names if isinstance(n, str)) if isinstance(names, list) else ()
 
     def turn_argv(self, spec: Mapping[str, Any], vendor_session_id: str | None) -> list[str]:
         effort = spec.get("effort")
