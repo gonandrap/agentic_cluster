@@ -68,6 +68,14 @@ phase, every figure net of paused time with the paused part apart:
   finishing       the PR to the default branch: sync, create, CI on its head
   waiting on orders   held at finishing by other orders
   waiting for merge   ready_for_main, the human merge
+  sub-parts (not phases: inside one, never moving a second between phases):
+    work.ci_repair_internal_s   work seconds a task PR's CI-red repair was under way
+                    (task -> repair, ci_red -> back in_queue with the repaired head, or its
+                    end: open); the table's CI repair time adds it to the final PR's
+    work/review blocked_s, stalled_s   seconds a worker/integrator (work) or reviewer
+                    (review) session was flagged blocked or stalled; one episode = its
+                    flag events at most 180 s apart; active_s = net - blocked - stalled;
+                    shown as "active (+ blocked)"; null when no session events are stored
   net phases + paused + unplaced = wall (reconciliation); a phase the store cannot place
   (events from before they existed) is null with a reason, its time unplaced, never 0; a
   move back to running naming no reason is counted (unattributed), its time unplaced.
@@ -220,6 +228,26 @@ DUR_NOTE = ("  wait: opened -> first review started; review time: sum over its r
             " taken out")
 
 
+def _ci_cell(p: dict[str, Any]) -> str:
+    """A PR's CI-red repairs: the count, and their net time when there were any (`*`: one
+    still open)"""
+    n = p["ci_red_repairs"]
+    if not n or p.get("ci_red_repair_time_net_s") is None:
+        return str(n)
+    return (f"{n} ({_dur(p['ci_red_repair_time_net_s'])}"
+            + ("*" if p.get("ci_red_repairs_open") else "") + ")")
+
+
+def _with_blocked(net: float | None, part: dict[str, Any]) -> str:
+    """A net figure as `active (+ blocked, stalled)` when a session was flagged in it"""
+    blk, stl = part.get("blocked_s"), part.get("stalled_s")
+    if not blk and not stl:
+        return _dur(net)
+    extra = ", ".join(x for x in (f"{_dur(blk)} blocked" if blk else "",
+                                  f"{_dur(stl)} stalled" if stl else "") if x)
+    return f"{_dur(part.get('active_s'))} (+ {extra})"
+
+
 def _dur_cells(x: dict[str, Any]) -> list[str]:
     return [_dur(x["wait_before_review_s"]), _dur(x["review_time_s"]),
             _dur(x["repair_time_s"]), _dur(x.get("review_time_net_s")),
@@ -262,7 +290,7 @@ def render(r: dict[str, Any]) -> str:
         pr_rows.append([
             f"#{p['number']}" + (" main" if p["main"] else ""), _n(p["task_id"]), p["state"],
             _t(p["opened_at"]), str(p["review_rounds"]), _verdicts(reviews),
-            str(p["ci_red_repairs"]), _t(p["first_review_started_at"]),
+            _ci_cell(p), _t(p["first_review_started_at"]),
             _t(p["first_verdict_at"]), _t(p["merged_at"]),
             *_dur_cells(p), *_usage_cells(_review_usage(reviews))])
     out += ["PRs (verdicts: verdict(findings), oldest first; review start: the first review's"
@@ -292,8 +320,11 @@ def render(r: dict[str, Any]) -> str:
     out += _table(["round", "role", *USAGE_HEAD], usage_rows)
     out += ["", f"Totals: {t['rounds']} rounds, {t['prs']} PRs, {t['review_rounds']} reviews,"
             f" first pass {_rate(t['first_pass_rate'], t['first_pass_prs'], t['reviewed_prs'])},"
-            f" {t['ci_red_repairs']} CI-red repairs of task PRs (the PR to the default"
-            " branch's: Phases, CI repair)"
+            f" {t['ci_red_repairs']} CI-red repairs of task PRs"
+            + (f" (net {_dur(t['ci_red_repair_time_net_s'])}"
+               + (f", {t['ci_red_repairs_open']} open" if t.get("ci_red_repairs_open") else "")
+               + ")" if t.get("ci_red_repairs") and "ci_red_repair_time_net_s" in t else "")
+            + " (the PR to the default branch's: Phases, CI repair)"
             + (f", {t['redrives']} review re-drives" if t.get("redrives") else ""),
             f"  wait {_dur(t['wait_before_review_s'])}, review time"
             f" {_dur(t['review_time_s'])}, repair {_dur(t['repair_time_s'])}"
@@ -301,7 +332,12 @@ def render(r: dict[str, Any]) -> str:
             f"  net of pauses: review time {_dur(t.get('review_time_net_s'))} (paused"
             f" {_dur(t.get('review_time_paused_s'))}), review repair"
             f" {_dur(t.get('repair_time_net_s'))} (paused"
-            f" {_dur(t.get('repair_time_paused_s'))})",
+            f" {_dur(t.get('repair_time_paused_s'))})"
+            + (f"; review time active {_dur(t['review_active_s'])} (+"
+               f" {_dur(t['review_blocked_s'])} blocked"
+               + (f", {_dur(t['review_stalled_s'])} stalled" if t.get("review_stalled_s")
+                  else "") + ")"
+               if t.get("review_blocked_s") or t.get("review_stalled_s") else ""),
             f"  sessions: {_by_role(t['sessions'])}",
             f"  waited on other orders: {_dur(r['waited_on_orders_s'])}"
             f" ({len(r['order_waits'])} ended wait{'' if len(r['order_waits']) == 1 else 's'}"
@@ -369,6 +405,11 @@ PHASE_LABELS = {"held": "held", "work": "work", "review": "review",
                 "waiting_for_merge": "waiting for merge"}
 
 
+#: How the report names each sub-part (`phases.SUBPARTS`)
+SUBPART_LABELS = {"ci_repair_internal": "CI repair of task PRs", "blocked": "blocked",
+                  "stalled": "stalled", "active": "active"}
+
+
 def _phase_lines(ph: dict[str, Any] | None) -> list[str]:
     """The order's phases (net of pauses, the paused part apart) and their reconciliation"""
     if ph is None:
@@ -376,7 +417,8 @@ def _phase_lines(ph: dict[str, Any] | None) -> list[str]:
     rows = []
     for k, label in PHASE_LABELS.items():
         v = ph[k]
-        rows.append([label, _dur(v["net_s"]), _dur(v["paused_s"]), v.get("reason") or ""])
+        rows.append([label, _with_blocked(v["net_s"], v), _dur(v["paused_s"]),
+                     v.get("reason") or ""])
     rows.append(["paused (all)", "", _dur(ph["paused_s"]), ""])
     rc = ph["reconciliation"]
     if rc["unplaced_s"]:
@@ -392,6 +434,18 @@ def _phase_lines(ph: dict[str, Any] | None) -> list[str]:
                + f"; review repairs: {ph['review_repairs']}"
                + (f"; unattributed moves back to running: {ph['ci_unattributed_moves']}"
                   if ph.get("ci_unattributed_moves") else ""))
+    work = ph["work"]
+    if work.get("ci_repairs_internal"):
+        inner = work.get("ci_repair_internal_s")
+        fin = ph["ci_repair"]["net_s"]
+        out.append(f"  CI repair time: PR to the default branch {_dur(fin)} + task PRs"
+                   f" {_dur(inner)} ({work['ci_repairs_internal']} red"
+                   + (f", {work['ci_repairs_internal_open']} open"
+                      if work.get("ci_repairs_internal_open") else "")
+                   + ", inside work) = "
+                   + _dur(None if fin is None or inner is None else fin + inner))
+    if work.get("sessions_reason"):
+        out.append("  blocked/stalled sessions: unknown (no session events stored)")
     out.append(f"  reconciliation: net + paused + unplaced = {_dur(rc['sum_s'])}, wall"
                f" {_dur(ph['wall_s'])}" + ("" if rc["balanced"] else " (NOT BALANCED)"))
     if rc.get("agrees_with_cost_fields") is False:
@@ -448,6 +502,12 @@ def _aggregate_lines(ag: dict[str, Any] | None) -> list[str]:
             v = block[k]
             rows.append([scope, label, str(v["orders"]), _dur(v["median_s"]),
                          _dur(v["mean_s"]), _dur(v["total_s"]), str(v["excluded_null"])])
+        for ph, parts in (block.get("subparts") or {}).items():
+            for k, v in parts.items():
+                if isinstance(v, dict) and v["total_s"]:
+                    rows.append([scope, f"  {PHASE_LABELS[ph]}: {SUBPART_LABELS[k]}",
+                                 str(v["orders"]), _dur(v["median_s"]), _dur(v["mean_s"]),
+                                 _dur(v["total_s"]), str(v["excluded_null"])])
     return ["", "Phases over the orders (NET of paused time; an order with a null figure is"
             " excluded from it and counted)",
             *_table(["scope", "phase", "orders", "median", "mean", "total", "excluded"], rows)]

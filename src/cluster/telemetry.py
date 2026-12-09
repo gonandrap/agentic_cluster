@@ -25,7 +25,10 @@ orders (merged, cleaned up) keep their rows and events, so they report the same 
   first_review_started_at - opened_at; `repair_time_s` = the sum over its failed reviews
   followed by another review of the next review's started_at - the failed verdict_at (0 when
   none failed; null with no review).
-- **CI-red repairs**: `task_state` moves to `repair` with reason `ci_red` for that PR.
+- **CI-red repairs**: `task_state` moves to `repair` with reason `ci_red` for that PR; additive,
+  timed (`CI_REPAIR_TIMES`, `phases.internal_ci_windows`).
+- **Blocked / stalled reviewers** (additive, `REVIEW_PARTS`): each review's net time split by
+  its reviewer's flag episodes (`phases.flag_episodes`).
 - **Re-drives** (`redrives`): `review_redrive` events for that PR, each a reviewer that would
   not act woken or replaced by code (`redrive`); never a review round, which only a verdict
   makes. The order's `totals` sum them over its PRs.
@@ -69,7 +72,7 @@ import sqlite3
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from . import db, orderwait, prices, subagents
+from . import db, orderwait, phases, prices, subagents
 
 #: The usage counts reported. `input` is the uncached input; `cache_read` the cache hits;
 #: `cache_write` the cache misses written, split by lifetime when the transcript said
@@ -123,11 +126,16 @@ def _rate(passed: int, reviewed: int) -> float | None:
 
 def _events(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
     types = ("cluster_state", "task_state", "integrated", "merged", "pr_state",
-             "ready_for_main", "session", "reviewed", "review_redrive")
+             "ready_for_main", "session", "reviewed", "review_redrive", "stalled")
     return [{"id": r["id"], "ts": r["ts"], "type": r["type"], **json.loads(r["payload"])}
             for r in conn.execute(
                 f"SELECT id, ts, type, payload FROM events WHERE order_id = ? AND type IN"
                 f" ({', '.join('?' for _ in types)}) ORDER BY id", (order_id, *types))]
+
+
+def order_events(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
+    """The order's events this module reads (`_events`), for `phases`' sub-parts"""
+    return _events(conn, order_id)
 
 
 def _review_start(sid: str, number: int, verdict_at: float, s: sqlite3.Row | None,
@@ -253,12 +261,61 @@ def _durations(reviews: list[dict[str, Any]], opened_at: float | None,
             "repair_time_paused_s": None if repair is None else round(rep_paused, 3)}
 
 
+#: Additive sub-parts of a review's net time (`review_time_net_s`), per review (without the
+#: `review_` prefix) and summed per PR, round and order: the seconds its reviewer session was in
+#: a `blocked` or `stalled` flag episode (`phases.flag_episodes`) inside the review and outside
+#: the order's pauses (the pause wins), the episodes that gave it a second, and the rest
+#: (`active`). Null when the review's start is unknown, or with `no_session_events` (the order
+#: has no `session` event: its sessions' history is not in the store), never 0
+REVIEW_PARTS = ("review_blocked_s", "review_blocked_episodes", "review_stalled_s",
+                "review_stalled_episodes", "review_active_s")
+#: Additive: the CI-red repairs of a PR timed (`phases.internal_ci_windows`: its task's move
+#: to `repair`, `ci_red` -> its next move to `in_queue`, or its end / the order's end: `open`),
+#: gross and split by the order's pauses; summed per order over its task PRs
+CI_REPAIR_TIMES = ("ci_red_repair_time_s", "ci_red_repair_time_net_s",
+                   "ci_red_repair_time_paused_s", "ci_red_repairs_open")
+
+
+def _review_parts(r: dict[str, Any], eps: Sequence[dict[str, Any]], known: bool,
+                  paused: Sequence[Span]) -> dict[str, Any]:
+    """One review's blocked / stalled / active seconds (`REVIEW_PARTS`, unprefixed)"""
+    keys = [k.removeprefix("review_") for k in REVIEW_PARTS]
+    if r["started_at"] is None or not known:
+        return dict.fromkeys(keys)
+    a0, b0 = float(r["started_at"]), float(r["verdict_at"])
+    acc = {"blocked": [0.0, 0], "stalled": [0.0, 0]}
+    for e in eps:
+        a, b = max(a0, float(e["since"])), min(b0, float(e["until"]))
+        if b <= a:
+            continue
+        secs = (b - a) - _paused_in(a, b, paused)
+        if secs > 0:
+            acc[e["reason"]][0] += secs
+            acc[e["reason"]][1] += 1
+    net = max(0.0, (b0 - a0) - _paused_in(a0, b0, paused))
+    blk = min(acc["blocked"][0], net)
+    stl = min(acc["stalled"][0], net - blk)
+    return {"blocked_s": round(blk, 3), "blocked_episodes": acc["blocked"][1],
+            "stalled_s": round(stl, 3), "stalled_episodes": acc["stalled"][1],
+            "active_s": round(max(0.0, net - blk - stl), 3)}
+
+
+def _ci_repair_times(wins: Sequence[dict[str, Any]], paused: Sequence[Span]
+                     ) -> dict[str, Any]:
+    gross = sum(float(w["until"]) - float(w["since"]) for w in wins)
+    p = sum(_paused_in(float(w["since"]), float(w["until"]), paused) for w in wins)
+    return {"ci_red_repair_time_s": round(gross, 3),
+            "ci_red_repair_time_net_s": round(max(0.0, gross - p), 3),
+            "ci_red_repair_time_paused_s": round(p, 3),
+            "ci_red_repairs_open": sum(1 for w in wins if w["open"])}
+
+
 def _sum_durations(prs: Iterable[dict[str, Any]]) -> dict[str, float | None]:
     """Each duration summed over the PRs reviewed at least once; null when one's is null or
     none was reviewed"""
     reviewed = [p for p in prs if p["reviews"]]
     out: dict[str, float | None] = {}
-    for k in DURATIONS:
+    for k in DURATIONS + REVIEW_PARTS:
         vals = [p[k] for p in reviewed]
         out[k] = None if not vals or None in vals else round(sum(vals), 3)
     return out
@@ -266,13 +323,26 @@ def _sum_durations(prs: Iterable[dict[str, Any]]) -> dict[str, float | None]:
 
 def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
         reviews: list[dict[str, Any]], evs: list[dict[str, Any]],
-        paused: Sequence[Span] = ()) -> dict[str, Any]:
+        paused: Sequence[Span] = (), wins: Sequence[dict[str, Any]] = (),
+        eps: Sequence[dict[str, Any]] = (), known: bool = False) -> dict[str, Any]:
     number = p["number"]
     ci_red = sum(1 for e in evs if e["type"] == "task_state" and e.get("to") == "repair"
                  and e.get("reason") == "ci_red" and e.get("pr") == number)
     redrives = sum(1 for e in evs if e["type"] == "review_redrive" and e.get("pr") == number)
     first = reviews[0] if reviews else None
+    mine = [w for w in wins if w["pr"] == number]
+    each = [_review_parts(r, [e for e in eps if e["session_id"] == r["reviewer_session_id"]],
+                          known, paused) for r in reviews]
+    parts: dict[str, Any] = {}
+    for k in REVIEW_PARTS:
+        vals = [x[k.removeprefix("review_")] for x in each]
+        parts[k] = None if not vals or None in vals else round(sum(vals), 3)
+    if reviews and not known:
+        parts["review_sessions_reason"] = "no_session_events"
     return {"review_rounds": len(reviews), "reviews": reviews, "ci_red_repairs": ci_red,
+            **_ci_repair_times(mine, paused),
+            "ci_red_repair_spans": [{k: w[k] for k in ("task_id", "since", "until", "outcome",
+                                                       "open")} for w in mine],
             "redrives": redrives,
             "opened_at": p["created_at"],
             # kept for compatibility: the first verdict, as it always was
@@ -280,7 +350,7 @@ def _pr(conn: sqlite3.Connection, order_id: str, p: sqlite3.Row,
             "first_review_started_at": None if first is None else first["started_at"],
             "first_verdict_at": None if first is None else first["verdict_at"],
             "merged_at": _merged_at(conn, order_id, number, evs),
-            **_durations(reviews, p["created_at"], paused)}
+            **_durations(reviews, p["created_at"], paused), **parts}
 
 
 def _round_starts(order: sqlite3.Row, evs: list[dict[str, Any]]
@@ -423,7 +493,8 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
     caller's read); `table`: the price table (default `prices.load()`); `now`: where a pause
     still on ends (default the clock)"""
     oid = order["order_id"]
-    paused = orderwait.pauses(conn, oid, db.now() if now is None else now)
+    now = db.now() if now is None else now
+    paused = orderwait.pauses(conn, oid, now)
     session_rows = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                                 (oid,)).fetchall()
     sessions = {s["session_id"]: s for s in session_rows}
@@ -431,7 +502,15 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
     reviews = _reviews(conn, oid, sessions, evs)
     pr_rows = conn.execute("SELECT * FROM prs WHERE order_id = ? ORDER BY number",
                            (oid,)).fetchall()
-    prs = {p["number"]: _pr(conn, oid, p, reviews.get(p["number"], []), evs, paused)
+    # where an open CI-red repair or flag episode ends: the order's end, else now
+    ended = phases.end_of(phases.monotone(
+        [(float(e["ts"]), e) for e in evs if e["type"] == "cluster_state"]))
+    until = now if ended is None else ended
+    wins = phases.internal_ci_windows(evs, until)
+    eps = phases.flag_episodes(evs, until)
+    known = phases.has_session_events(evs)
+    prs = {p["number"]: _pr(conn, oid, p, reviews.get(p["number"], []), evs, paused, wins,
+                            eps, known)
            for p in pr_rows}
     internal = [p["number"] for p in pr_rows
                 if p["number"] != order["main_pr"] and p["base"] != order["default_branch"]]
@@ -480,6 +559,7 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
               "first_pass_rate": _rate(passed_all, len(reviewed_all)),
               **_sum_durations(prs[n] for n in internal),
               "ci_red_repairs": sum(prs[n]["ci_red_repairs"] for n in internal),
+              **{k: round(sum(prs[n][k] for n in internal), 3) for k in CI_REPAIR_TIMES},
               "redrives": sum(prs[n]["redrives"] for n in internal),
               "sessions": sessions_by_role, "usage": usage_by_role,
               "usage_total": total(usage_by_role.values()),

@@ -288,6 +288,8 @@ never estimated. A PR object also carries:
 | `review_rounds` | verdicts given on it (its applied `review` commands, so older orders count too) |
 | `reviews` | `[{round, verdict, findings, reviewer_session_id, started_at, verdict_at, duration_s, reviewer_usage}]`, oldest first; `findings` null when not given, `reviewer_usage` a reported usage (below) or null when none was counted. `started_at`: when that review started, the reviewer session's spawn for the PR (its row's `created_at`, else the `reviewed` event's `started_at`, else the session's first event; null when none, or when later than the verdict); `verdict_at`: when the `review` verb ran; `duration_s` = verdict_at - started_at |
 | `ci_red_repairs` | its moves to `repair` with reason `ci_red` |
+| `ci_red_repair_time_s`, `ci_red_repair_time_net_s`, `ci_red_repair_time_paused_s`, `ci_red_repairs_open`, `ci_red_repair_spans` | additive: those repairs timed. Each runs from the task's move to `repair` (`ci_red`: the queue sends it back to its worker) to its next move to `in_queue` (the repaired head pushed and delivered, CI pending again: `repaired`); one with no later push runs to the task's end (`failed`, `cancelled`) or the order's end / now and is `open` (counted in `ci_red_repairs_open`). Gross, then split by the order's pauses (`orderwait.pauses`): net + paused = gross. `ci_red_repair_spans`: `[{task_id, since, until, outcome, open}]`. A per-PR figure: in `cost.phases` only the part that falls in `work` is `work.ci_repair_internal_s`. `totals` sums the four numbers over the task PRs |
+| `review_blocked_s`, `review_blocked_episodes`, `review_stalled_s`, `review_stalled_episodes`, `review_active_s` | additive: `review_time_net_s` split by its reviewers' flag episodes ("Order phases", sub-parts): the seconds of each review (start -> verdict, the order's pauses taken out: the pause wins) its reviewer session was flagged `blocked` / `stalled`, the episodes that gave it a second, and the rest (`active`); summed over its reviews, and per round and order over the reviewed PRs. Null when a review's start is unknown, or, with `review_sessions_reason: no_session_events`, when the order has no `session` event (its sessions' history is not in the store), never 0 |
 | `redrives` | additive: its `review_redrive` events, each a reviewer that would not act woken or replaced by code (3.10 "Review re-drive"); never a review round, which only a verdict makes |
 | `opened_at` | the row's creation (`delivered`) |
 | `first_review_at` | kept for compatibility, meaning unchanged: the first verdict (= `first_verdict_at`) |
@@ -528,6 +530,45 @@ What the store does not have is null with a reason, never 0, and its seconds are
 every state-derived phase) or `review_start_unknown` (a review whose start is unknown: `work`,
 `review`, `review_repair`). Cost: one sort of the span boundaries, then one pass.
 
+**Sub-parts** (additive; not phases). Two phases carry a breakdown of their own `net_s`, computed
+in the same pass: a sub-part never moves a second from one phase to another, never exceeds its
+phase's `net_s`, and leaves every phase's `net_s`/`paused_s`, the identity and every other field
+as they were. A paused second is in no sub-part (the pause wins); a sub-part of a null phase is
+null.
+
+- `work.ci_repair_internal_s`: the `work` seconds in which an internal task PR's CI-red repair
+  was under way. A repair: the task's `task_state` move to `repair` with reason `ci_red` (the
+  queue sends it back to its worker) -> its next move to `in_queue` (the repaired head pushed
+  and delivered: CI pending again), or, with no later push, -> its end state (`failed`,
+  `cancelled`) or the order's end / now (`open`). `work.ci_repairs_internal` counts the repairs
+  (= `totals.ci_red_repairs`), `work.ci_repairs_internal_open` those open. Seconds of a repair
+  that fall in another phase (a review of another PR under way, a pause) stay there: the PR's own
+  `ci_red_repair_time_*_s` count the whole repair. The final PR's CI repair stays the
+  `ci_repair` phase; the report's CI repair time is the two added.
+- `work` and `review`: `blocked_s`, `stalled_s` (with `blocked_episodes`, `stalled_episodes`: the
+  episodes that gave the phase at least one second) and `active_s` = `net_s` - `blocked_s` -
+  `stalled_s`. The seconds a session of the phase's roles (`review`: reviewers; `work`: workers
+  and integrators; a lead's flags are not counted) was in a flag episode for `blocked` (the roster
+  said `blocked` for `BLOCKED_WINDOW_S`) or `stalled` (`working` with no hook activity for
+  `STALL_S`); blocked wins over stalled at the same second. An **episode** is read from the
+  `stalled` events (`sessions._watch`, reasons `blocked` / `stalled`; the other reasons, such as
+  `review_stuck` or `worker_idle`, are not flags of a running turn): per session, sorted by time
+  (events a few seconds out of order are read in time order), consecutive events for the same
+  reason each at most `EPISODE_GAP_S` = 180 s after the one before, with nothing clearing the flag
+  in between, are one episode. A run of two or more events (the roster's `blocked` loop: the
+  session's hooks keep firing while it waits on a prompt, so it is re-flagged about once a
+  minute, 66 s apart on the live case) covers its first event -> its last. A single event is a
+  flag held until cleared: -> the first clear after it, the session's next flag, or the order's
+  end / now (`open`). What clears a flag: a `session` event of the session other than a usage
+  count (a state move, a resume), a `review_redrive` naming it (woken or replaced), its verdict
+  (`reviewed`), or its replacement (another session of the same role and task spawned). The
+  detection window before the first event is not counted. With no `session` event at all for the
+  order (orders from before they were recorded) these are null with `sessions_reason:
+  no_session_events`, never 0.
+
+The report prints a phase whose session was flagged as "active (+ blocked, stalled)", and the CI
+repair time as the final PR's plus the task PRs'.
+
 Field names: `review_time_s`, `repair_time_s` and the order cost's time fields keep their meaning
 and values (gross: `status`, the golden report test and these docs read them); the net figures
 are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration of the contract.
@@ -536,6 +577,10 @@ are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration o
 `orders` and `open_orders` (open orders are included, measured to now), per phase (and `paused`)
 the NET seconds `{orders, total_s, mean_s, median_s, excluded_null}` (an order whose figure is
 null is left out of that phase and counted in `excluded_null`), and `ci_repairs`, their sum.
+Additive: `subparts: {work: {ci_repair_internal, blocked, stalled, active, ci_repairs_internal,
+ci_repairs_internal_open, blocked_episodes, stalled_episodes}, review: {blocked, stalled, active,
+blocked_episodes, stalled_episodes}}`, each time figure in the same `{orders, total_s, mean_s,
+median_s, excluded_null}` form and each count a sum.
 
 `report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
 `overall`, `store` (every cluster-session call of the listed orders, own transcripts and
