@@ -1,0 +1,32 @@
+Scenario 1: every guard_refused of the two real orders (cluster events --tail 1000; commands from the
+session transcripts in ~/.claude-contribution/projects/*e2e-pr65*). 2 refusals, both reviewers, both
+role_no_edit, both "git checkout <sha>" in the cluster clone. No worker and no lead was refused.
+
+id  time      order          session     role      rule          tool  command
+50  11:45:23  e2e65-b-cli    s-c24c6ec9  reviewer  role_no_edit  Bash  git checkout -q 0201973bbbce...; cat textkit/core.py; python3 -m pytest -q 2>&1|tail -5
+81  11:46:07  e2e65-a-clamp  s-dad86dee  reviewer  role_no_edit  Bash  git checkout -q 58c2c9f && python3 -m pytest -q 2>&1|tail -5; sh scripts/check.sh
+stderr (both): cluster: refused (role_no_edit): this role edits nothing (git checkout)
+
+Judgement: correct, and not a change of this PR. A reviewer edits nothing; `git checkout` moves the
+cluster clone's HEAD and working tree, which the lead and later reviewers share. The same payload
+through main's hook (origin/main f1abdd3) gives the same verdict (probes-reviewer-main.jsonl:
+REFUSE role_no_edit). Cost: both reviewers reviewed by reading the diff (`git show <sha>:<file>`,
+allowed) and said in their review notes that they did not run the tests ("checkout blocked so
+tests not run"). Both passed their PR; A's earlier reviewer (s-205f9c67) failed round 1 on a real bug
+(clamp_len with n <= 0), the worker fixed it, round 2 passed.
+
+Not an order refusal: event 114 (11:50:37, s-dad86dee, role_no_edit) is my own re-run of event 81's payload
+through the PR hook for the main-vs-PR check. Events 97-113 (s-055b835e) are the scenario-2 probes.
+
+What the workers ran that this PR touches, all allowed (from the transcripts):
+- A (worker s-055b835e, wt/t-dfd98e79): a heredoc writing scripts/check.sh containing
+  `n=$(ls tests/test_*.py | wc -l)`, `total=$(( n * 2 ))`, `if (cd textkit && test -f clamp.py); then ... fi`,
+  `( python3 -m pytest -q )`; then `sh scripts/check.sh; python3 -m pytest -q | tail -2` (output: 4 / ok /
+  4 passed). Round 2: `sh scripts/check.sh && git commit -qam ... && git push -q origin HEAD:work/k-e9d9e3fe/t-dfd98e79`.
+  The pre-push hook passed the worker's own-branch pushes (twice).
+- B (worker s-4bb57fe5, wt/t-2b3c84b5): `grep -rn normalize . --include=*.py; ls -R textkit tests; cat textkit/core.py`;
+  tests using tempfile.mkdtemp(); `printf 'with a   b\n' > /tmp/textkit-in.txt; python3 -m textkit.cli
+  /tmp/textkit-in.txt -o /tmp/textkit-out.txt; cat /tmp/textkit-out.txt` (output "with a b").
+  The `> /tmp/...` redirect is one main refuses (write_outside, see main-vs-pr.txt echo_tmp): allowed here.
+  Note: B wrote `ls -R textkit tests` (the brief named `ls -R src`; the repo has no src/), so the walk
+  stayed in its worktree.

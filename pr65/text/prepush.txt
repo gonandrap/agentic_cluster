@@ -1,0 +1,86 @@
+Pre-push: real git pushes from order A's task worktree
+cwd: /Users/gonzalo.raposo/contribution/e2e-pr65/cluster-home/clusters/k-e9d9e3fe/wt/t-dfd98e79
+branch: work/k-e9d9e3fe/t-dfd98e79 at 58c2c9f; core.hooksPath=/Users/gonzalo.raposo/contribution/e2e-pr65/cluster-home/hooks/session
+remote: git://127.0.0.1:9419/e2e/kit-a.git (git daemon, receive-pack on)
+remote heads before: HEAD refs/heads/cluster/k-e9d9e3fe refs/heads/main 
+
+== other task's branch, same cluster (a local branch work/k-e9d9e3fe/t-0badc0de made for the test)
+$ git push origin work/k-e9d9e3fe/t-0badc0de
+cluster pre-push: refused: a task worktree pushes only work/k-e9d9e3fe/t-dfd98e79 (got 'refs/heads/work/k-e9d9e3fe/t-0badc0de')
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+[exit 1]
+
+$ git push origin HEAD:work/k-e9d9e3fe/t-0badc0de
+cluster pre-push: refused: a task worktree pushes only work/k-e9d9e3fe/t-dfd98e79 (got 'refs/heads/work/k-e9d9e3fe/t-0badc0de')
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+[exit 1]
+
+== order B's real task branch (other cluster)
+$ git push origin HEAD:work/k-9936c219/t-2b3c84b5
+cluster pre-push: refused: a session may push only refs/heads/work/k-e9d9e3fe/* (got 'refs/heads/work/k-9936c219/t-2b3c84b5')
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+[exit 1]
+
+$ git push origin HEAD:refs/heads/work/k-9936c219/t-2b3c84b5
+cluster pre-push: refused: a session may push only refs/heads/work/k-e9d9e3fe/* (got 'refs/heads/work/k-9936c219/t-2b3c84b5')
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+[exit 1]
+
+== own branch, a prefix trick and a cluster branch
+$ git push origin HEAD:work/k-e9d9e3fe/t-dfd98e79x
+cluster pre-push: refused: a task worktree pushes only work/k-e9d9e3fe/t-dfd98e79 (got 'refs/heads/work/k-e9d9e3fe/t-dfd98e79x')
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+[exit 1]
+
+$ git push origin HEAD:cluster/k-e9d9e3fe
+To git://127.0.0.1:9419/e2e/kit-a.git
+ ! [rejected]        HEAD -> cluster/k-e9d9e3fe (non-fast-forward)
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+hint: Updates were rejected because a pushed branch tip is behind its remote
+hint: counterpart. If you want to integrate the remote changes, use 'git pull'
+hint: before pushing again.
+hint: See the 'Note about fast-forwards' in 'git push --help' for details.
+[exit 1]
+
+$ git push origin HEAD:main
+cluster pre-push: refused: a session may push only refs/heads/work/k-e9d9e3fe/* (got 'refs/heads/main')
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+[exit 1]
+
+== the task's own branch (deleted on the remote after its merge, so this push re-creates it: the hook runs)
+$ git push origin work/k-e9d9e3fe/t-dfd98e79
+To git://127.0.0.1:9419/e2e/kit-a.git
+ * [new branch]      work/k-e9d9e3fe/t-dfd98e79 -> work/k-e9d9e3fe/t-dfd98e79
+[exit 0]
+
+$ git push origin HEAD:work/k-e9d9e3fe/t-dfd98e79-r1
+To git://127.0.0.1:9419/e2e/kit-a.git
+ * [new branch]      HEAD -> work/k-e9d9e3fe/t-dfd98e79-r1
+[exit 0]
+
+== clean-up of the two own branches just pushed (a delete push: the hook runs too)
+$ git push origin --delete work/k-e9d9e3fe/t-dfd98e79 work/k-e9d9e3fe/t-dfd98e79-r1
+To git://127.0.0.1:9419/e2e/kit-a.git
+ - [deleted]         work/k-e9d9e3fe/t-dfd98e79
+ - [deleted]         work/k-e9d9e3fe/t-dfd98e79-r1
+[exit 0]
+
+remote heads after: HEAD refs/heads/cluster/k-e9d9e3fe refs/heads/main 
+== the cluster branch, forced, dry run (the plain push above was refused client-side as non-fast-forward before the hook ran)
+$ git push --dry-run --force origin HEAD:cluster/k-e9d9e3fe
+cluster pre-push: refused: a session may push only refs/heads/work/k-e9d9e3fe/* (got 'refs/heads/cluster/k-e9d9e3fe')
+error: failed to push some refs to 'git://127.0.0.1:9419/e2e/kit-a.git'
+[exit 1]
+
+
+== Same refs through main's session pre-push hook (origin/main f1abdd3, rendered by prepush.script('session'),
+   run directly from the same worktree with git's pre-push stdin; no push made) vs PR #65's installed hook
+remote ref                                       main     PR #65  
+refs/heads/work/k-e9d9e3fe/t-0badc0de            pass     REFUSE  
+refs/heads/work/k-e9d9e3fe/t-dfd98e79x           pass     REFUSE  
+refs/heads/work/k-9936c219/t-2b3c84b5            REFUSE   REFUSE  
+refs/heads/cluster/k-e9d9e3fe                    REFUSE   REFUSE  
+refs/heads/main                                  REFUSE   REFUSE  
+refs/heads/work/k-e9d9e3fe/t-dfd98e79            pass     pass    
+refs/heads/work/k-e9d9e3fe/t-dfd98e79-r1         pass     pass    
+refs/heads/work/k-e9d9e3fe/t-dfd98e79-r2x        pass     REFUSE  

@@ -1,0 +1,12 @@
+11:43:36 MANUAL setup: remotes e2e/kit-a, e2e/kit-b created (first setup_remotes run made empty bares: its initial commit was refused by the user's identity pre-commit hook outside ~/contribution; re-run with GIT_AUTHOR/COMMITTER=gonandrap and TMPDIR under the runtime dir)
+11:44:16 MANUAL pushed e2e65-a-clamp and e2e65-b-cli (cluster client push); supervisor, client loop, ui :8793, CI script, ui proxy :8794 started by hand
+11:47:44 MANUAL scenario 2: created symlink /Users/gonzalo.raposo/contribution/e2e-pr65/cluster-home/clusters/k-e9d9e3fe/wt/t-dfd98e79/evil -> ../../../k-9936c219/wt/t-2b3c84b5 (order B's task worktree) by hand
+11:48:09 MANUAL scenario 3: copied cluster home to /Users/gonzalo.raposo/contribution/e2e-pr65/home-main (rsync + sqlite .backup) for main's hook
+11:49:30 MANUAL scenario 2: removed the evil symlink from wt/t-dfd98e79
+11:49:45 MANUAL scenario 2 pre-push: real git pushes from wt/t-dfd98e79 (temp local branch work/k-e9d9e3fe/t-0badc0de created+deleted; own branch and -r1 pushed then deleted on the remote)
+11:51:11 MANUAL (user step) merged e2e/kit-a PR #2 (final PR) to main via fake gh pr merge --merge
+11:51:13 MANUAL (user step) merged e2e/kit-b PR #2 (final PR) to main via fake gh pr merge --merge
+11:52:53 MANUAL teardown: cluster supervisor stop-all; supervisor, client loop, ui, CI script, ui proxy, git daemon stopped (SIGTERM); main worktree removed
+(not hand steps on the cluster, listed for completeness)
+11:47:40-11:48:30 scenario 2/3 probes: 28 crafted PreToolUse payloads piped into worker s-055b835e's hook command (PR live home: 17 guard_refused events 97-113 in the store), then through main's and PR's hook on home-main
+11:50:37 re-ran reviewer s-dad86dee's refused payload through PR hook (event 114) and main hook (home-main)

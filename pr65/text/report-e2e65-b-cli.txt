@@ -1,0 +1,57 @@
+order e2e65-b-cli (merged): Add a normalize CLI to textkit
+
+PRs (verdicts: verdict(findings), oldest first; review start: the first review's reviewer spawn; usage: its reviewers')
+pr       task        state   opened       reviews  verdicts  ci_red  review start  1st verdict  merged       wait  review time  repair  review net  repair net  calls  input  cache read  cache write  write 5m  write 1h  output  hit
+#1       t-2b3c84b5  merged  12-09 19:44  1        pass(0)   0       12-09 19:45   12-09 19:45  12-09 19:45  8s    23s          0s      23s         0s          6      12     31k         3k           0         3k        778     91%
+#2 main  -           merged  12-09 19:45  0        -         0       -             -            12-09 19:51  -     -            -       -           -           -      -      -           -            -         -         -       -
+  wait: opened -> first review started; review time: sum over its reviews of verdict - review start; repair: sum over its failed reviews of verdict -> next review start (review repair); review net, repair net: the same with paused time taken out
+
+Rounds (times: summed over the round's reviewed PRs)
+round  kind   started      ready        sessions                    prs  reviews  first pass  wait  review time  repair  review net  repair net
+1      build  12-09 19:44  12-09 19:46  lead=1 reviewer=1 worker=1  1    1        1/1 100%    8s    23s          0s      23s         0s
+
+Usage by round and role (input: uncached; hit: cache read / (read + write + input))
+round  role      calls  input  cache read  cache write  write 5m  write 1h  output  hit
+1      lead      12     29     118k        8k           0         8k        1k      93%
+1      reviewer  6      12     31k         3k           0         3k        778     91%
+1      worker    4      8      37k         5k           0         5k        1k      89%
+1      all       22     49     187k        16k          0         16k       4k      92%
+order  lead      12     29     118k        8k           0         8k        1k      93%
+order  reviewer  6      12     31k         3k           0         3k        778     91%
+order  worker    4      8      37k         5k           0         5k        1k      89%
+order  all       22     49     187k        16k          0         16k       4k      92%
+
+Totals: 1 rounds, 1 PRs, 1 reviews, first pass 1/1 100%, 0 CI-red repairs of task PRs (the PR to the default branch's: Phases, CI repair)
+  wait 8s, review time 23s, repair 0s (summed over the reviewed PRs)
+  net of pauses: review time 23s (paused 0s), review repair 0s (paused 0s)
+  sessions: lead=1 reviewer=1 worker=1
+  waited on other orders: 0s (0 ended waits)
+  client lead: 0 calls, input 0, cache read 0, cache write 0, output 0, hit -; subagents 0 calls; 0 session(s); ~$0.00
+  order total with client lead: 22 calls, ~$0.12 (cluster alone ~$0.12; list prices, an estimate)
+  project lead (all orders): attributed 0 calls ~$0.00, unattributed 0 calls ~$0.00, total 0 calls ~$0.00
+
+Sessions (resume writes: cache write of the first call after each resume)
+session     role      resumes  resume writes  calls  input  cache read  cache write  write 5m  write 1h  output  hit
+s-9e567fa0  lead      0        none           12     29     118k        8k           0         8k        1k      93%
+s-4bb57fe5  worker    0        none           4      8      37k         5k           0         5k        1k      89%
+s-c24c6ec9  reviewer  0        none           6      12     31k         3k           0         3k        778     91%
+
+Cost (list prices as of 2026-11-03; an estimate)
+  total ~$0.12 (INCOMPLETE: a gap below may hide dollars); lead $0.06, workers $0.04, reviewers $0.02, integrator $0.00, client_lead $0.00
+  coverage: sessions 3/3, calls priced 22/22
+  gaps: lead_not_sighted
+  time: wall 6m, held before release 1s, paused (usage limit) 0s, paused (other) 0s, waiting on orders 0s, ready for main 4m, working 1m
+  cluster lead while waiting: 0 calls ~$0.00; while working: 12 calls ~$0.06; unplaced 0 calls (estimated)
+Phases (net of pauses; each second of push -> end in one phase)
+  phase              net  paused  null because
+  held               1s   0s
+  work               1m   0s
+  review             23s  0s
+  review repair      0s   0s
+  CI repair          0s   0s
+  finishing          33s  0s
+  waiting on orders  0s   0s
+  waiting for merge  4m   0s
+  paused (all)            0s
+  CI repairs (PR to the default branch red): 0 (0 back to finishing); review repairs: 0
+  reconciliation: net + paused + unplaced = 6m, wall 6m
