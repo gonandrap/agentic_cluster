@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Claude Code (`claude`), the default vendor: today's behaviour behind the `Vendor` interface
 
 Every method calls the code that did the job before vendors existed (`sessions`, `roster`,
@@ -122,3 +123,7 @@ class Claude(Vendor):
 
 
 VENDOR = Claude()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

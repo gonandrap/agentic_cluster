@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster delivered` (worker, integrator) and `cluster review` (reviewer), design 2.2, 3.10
 
 `delivered --pr <n>` reads the PR through `gh pr view` before any write: it must be open, based
@@ -155,3 +156,7 @@ def review(conn: sqlite3.Connection, caller: Caller, number: int, verdict: str, 
                             started_at=None if started is None else started["created_at"])
     return {"ok": True, "contract": CONTRACT, "pr": number, "review_state": verdict,
             "round": round_, "next": "end your turn"}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

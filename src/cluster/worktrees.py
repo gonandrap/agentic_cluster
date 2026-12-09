@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Task worktrees (design 3.3, "Worktree base")
 
 Per task, after a fetch: `git -C clone worktree add -b work/<id>/<task_id> wt/<task_id>
@@ -118,3 +119,7 @@ def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, 
         shutil.rmtree(path)
         removed = True
     return removed
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

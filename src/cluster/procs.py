@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Which long-running cluster processes run, and from which install
 
 `cluster supervisor run`, `cluster client run` and `cluster ui` each write
@@ -149,3 +150,7 @@ def stale(proc: dict[str, Any], version: str, commit: str | None) -> bool:
 
 def short(commit: str | None, version: str | None) -> str:
     return commit[:12] if commit else str(version)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The UI's only door into the store: a read-only connection (design 5)
 
 The UI process never writes: the file is opened with SQLite's `mode=ro` URI and `query_only`
@@ -34,3 +35,7 @@ def open_readonly(path: Path) -> sqlite3.Connection | None:
         conn.close()
         return None
     return conn
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

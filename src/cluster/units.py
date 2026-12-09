@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The systemd user units of the long-running cluster processes (README "Services")
 
 `cluster supervisor unit`, `cluster client unit` and `cluster ui unit` print one each; the
@@ -19,6 +20,9 @@ SIGTERM at once, and died mid-step.
 """
 
 import os
+import re
+import secrets
+import shutil
 from pathlib import Path
 
 from . import layout
@@ -57,6 +61,194 @@ KINDS = {
 }
 
 
+#: The first stderr line of a `systemd-run` that never ran the command (as Jarvis OS
+#: `systemd_units`): the command is then run once without a scope
+_SCOPE_FAILED = re.compile(
+    r"^(Failed to (connect to (user scope )?bus|create bus connection|start transient scope unit"
+    r"|find executable|wait until scope unit|request name)|systemd-run: )", re.MULTILINE)
+CGROUP_FILE = "/proc/self/cgroup"
+
+
+def own_unit(text: str | None = None) -> str | None:
+    """The cluster unit (`SUPERVISOR`, `CLIENT`, `UI`) this process runs in, from its cgroup
+    (`/proc/self/cgroup`, or `text`); None outside them"""
+    if text is None:
+        try:
+            with open(CGROUP_FILE) as f:
+                text = f.read()
+        except OSError:
+            return None
+    lines = [ln for ln in text.splitlines() if ln]
+    parts = lines[-1].rsplit(":", 1)[-1].split("/") if lines else []
+    return next((u for u in KINDS if f"{u}.service" in parts), None)
+
+
+def scope_prefix() -> tuple[list[str], str | None]:
+    """(`systemd-run --user --scope ... --`, None) when this process runs inside a cluster
+    unit and `systemd-run` exists; ([], None) outside the units; ([], the unit) inside one
+    with no `systemd-run` (the caller must say so: `note_unscoped`). A `claude --bg` call
+    that finds no Claude Code daemon starts one as its own descendant, in the caller's
+    cgroup: in a cluster unit, the unit's next stop (`KillMode=mixed`: SIGKILL to what is left
+    once the main process exits) kills the daemon and every session it hosts. In a scope of
+    its own the daemon outlives any restart of the unit (design 3.2 "Upgrading while
+    sessions work")"""
+    unit = own_unit()
+    if unit is None:
+        return [], None
+    exe = shutil.which("systemd-run")
+    if exe is None:
+        return [], unit
+    return [exe, "--user", "--scope", "--collect", "--quiet",
+            f"--unit=cluster-claude-{secrets.token_hex(4)}", "--"], None
+
+
+def scope_failed(returncode: int, stderr: str) -> bool:
+    """Did `systemd-run` fail before running the command? (then it never ran)"""
+    return returncode != 0 and bool(_SCOPE_FAILED.search(stderr or ""))
+
+
+#: `$CLUSTER_HOME/run/claude-unscoped.json`: the last `claude --bg` that ran inside a cluster
+#: unit without a scope of its own; removed by the next one that got its scope
+UNSCOPED_FILE = "claude-unscoped.json"
+
+
+def _unscoped_path(home: Path | None = None) -> Path:
+    return layout.home_dir(home) / "run" / UNSCOPED_FILE
+
+
+def note_unscoped(unit: str, reason: str, home: Path | None = None) -> None:
+    """Never raising: the record `cluster doctor` reports (the caller adds the
+    `claude_unscoped` event: this module stays store-free). A daemon this call starts lives
+    in `unit` and dies with its next stop"""
+    import json
+    import time
+
+    path = _unscoped_path(home)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}")
+        tmp.write_text(json.dumps({"ts": time.time(), "unit": unit, "reason": reason[:300]}))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def note_scoped(home: Path | None = None) -> None:
+    """A `--bg` call got its scope: an earlier unscoped record no longer describes the
+    calls this unit makes"""
+    try:
+        _unscoped_path(home).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def unscoped_record(home: Path | None = None) -> dict[str, object] | None:
+    import json
+
+    try:
+        found = json.loads(_unscoped_path(home).read_text())
+    except (OSError, ValueError):
+        return None
+    return found if isinstance(found, dict) else None
+
+
+#: Where `claude_in_units` reads the process table (tests point it at a fake one)
+PROC_ROOT = Path("/proc")
+_DAEMON_ARGS = ("daemon", "bg-pty-host", "bg-spare", "--bg-pty-host", "--bg-spare")
+
+
+def _is_claude(arg0: str) -> bool:
+    """`claude ...` (the daemon, its pty hosts and spares) or a session, whose argv[0] is
+    the versioned binary (`.../claude/versions/<version>`)"""
+    return os.path.basename(arg0) == "claude" or "/claude/versions/" in arg0
+
+
+def describe_unreadable(pids: list[int]) -> str:
+    if pids == [0]:
+        return "the process table could not be read: a claude process may run inside a unit"
+    return (f"{len(pids)} process(es) of this user could not be read (pid"
+            f" {', '.join(map(str, pids[:5]))}): any may be a claude process inside a unit")
+
+
+def describe_in_unit(p: dict[str, object]) -> str:
+    return (f"claude {p['role']} pid {p['pid']} runs inside {p['unit']}.service: its next stop"
+            " (an upgrade, a restart) kills it"
+            + (" and every session it hosts" if p["role"] == "daemon" else ""))
+
+
+def claude_in_units(names: tuple[str, ...] = tuple(KINDS)) -> list[dict[str, object]]:
+    """Every `claude` process (the Claude Code daemon, its pty hosts, sessions) whose cgroup
+    is one of the cluster units `names`: `{pid, unit, role}` (`daemon` or `session`). Each
+    dies when that unit stops, and with the daemon every session it hosts"""
+    return scan_claude(names)[0]
+
+
+def _pids() -> list[Path]:
+    """The process directories of `PROC_ROOT`; OSError when the table cannot be listed"""
+    return sorted((p for p in PROC_ROOT.iterdir() if p.name.isdigit()),
+                  key=lambda p: int(p.name))
+
+
+def scan_claude(names: tuple[str, ...] = tuple(KINDS)
+                ) -> tuple[list[dict[str, object]], list[int]]:
+    """(`claude_in_units`, the pids of this user's processes whose command line or cgroup
+    could not be read: any of them could be a `claude` inside a unit). A process gone since
+    the listing is neither. A process table that cannot be listed is one unreadable entry,
+    pid 0"""
+    found: list[dict[str, object]] = []
+    unreadable: list[int] = []
+    try:
+        pids = _pids()
+    except OSError:
+        return found, [0]
+    uid = os.getuid()
+    for proc in pids:
+        try:
+            argv = [a.decode(errors="replace")
+                    for a in (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")]
+            if not argv or not _is_claude(argv[0]):
+                continue
+            unit = own_unit((proc / "cgroup").read_text())
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # gone since the listing
+        except OSError:
+            try:
+                if proc.stat().st_uid == uid:
+                    unreadable.append(int(proc.name))
+            except OSError:
+                pass  # gone, or another user's: never ours to stop
+            continue
+        if unit is None or unit not in names:
+            continue
+        role = "daemon" if any(a in _DAEMON_ARGS for a in argv[1:3]) else "session"
+        found.append({"pid": int(proc.name), "unit": unit, "role": role})
+    return found, unreadable
+
+
+def pids_under(path: Path) -> list[int]:
+    """Live processes running from `path`: its executable, its working directory or an
+    argument under it (a Python entry point is an argument of its interpreter)"""
+    prefix = str(path).rstrip("/") + "/"
+    hits = []
+    try:
+        pids = _pids()
+    except OSError:
+        return hits
+    for proc in pids:
+        try:
+            seen = [os.readlink(proc / "exe"), os.readlink(proc / "cwd")]
+        except OSError:
+            seen = []
+        try:
+            seen += [a.decode(errors="replace")
+                     for a in (proc / "cmdline").read_bytes().split(b"\0")]
+        except OSError:
+            pass
+        if any(s == prefix.rstrip("/") or s.startswith(prefix) for s in seen):
+            hits.append(int(proc.name))
+    return hits
+
+
 def unit_text(name: str, home: Path | None = None, exe: str | None = None,
               path: str | None = None) -> str:
     """The user unit `name` (`SUPERVISOR`, `CLIENT` or `UI`) for this cluster home"""
@@ -70,3 +262,7 @@ def unit_text(name: str, home: Path | None = None, exe: str | None = None,
     return head + "\n" + _COMMON.format(
         home=resolved, path=search, exe=exe or resolve_cluster_bin(None), command=command,
         kill_mode=kill_mode, timeout=TIMEOUT_STOP_S[name])
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
