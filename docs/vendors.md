@@ -176,7 +176,7 @@ when the hook does not run at all (killed, not started):
 | `run_command`, `write_file`, `edit_file` | asks; gate 2 decides: fail-closed |
 | `read_file` outside the workspace | asks (ask rule); gate 2 decides: fail-closed |
 | `read_file` inside the workspace | runs unasked; the per-turn check pauses the order after the turn |
-| URL reads and fetches, MCP, unsandboxed commands | denied by the deny rules |
+| URL reads and fetches, MCP, unsandboxed commands | denied by the deny rules (not shown on the real CLI: 4.6) |
 | the tools of no rule kind (`search_web`, browser, sub-agents, `send_message`, `schedule`, `manage_task`, ...) | runs unasked (seen for `search_web`); the per-turn check pauses the order after the turn |
 
 With the hook working, the hook denies every tool by name except the shell, the file tools,
@@ -245,7 +245,8 @@ CONTRADICTED or UNKNOWN. The probe rows were checked once by hand.
 | A hook deny fails the call with `tool call denied by pre-tool hook: <reason>`, unasked | smoke |
 | `force_ask` gives a permission request; a rejected request does not run, workspace reads included | smoke; probe |
 | `run_command` and `write_file` argument keys | smoke |
-| With the hook failing, a read outside the workspace still asks; a URL read is denied by the deny rule; `search_web` runs unasked | smoke |
+| With the hook failing, a read outside the workspace still asks; `search_web` runs unasked | smoke |
+| With the hook failing and `read_url(*)` denied, a URL read does not run | UNKNOWN: the model made no URL call and replied refused |
 | Permission rules have eight kinds and no catch-all (the rule pattern in the binary) | probe |
 | `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
 | Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
@@ -253,8 +254,8 @@ CONTRADICTED or UNKNOWN. The probe rows were checked once by hand.
 | `--sandbox` refuses shell writes into the session's own tree, with `--add-dir` too | probe (so it is not used: V29) |
 | The shapes of an auth failure and of a usage limit | UNKNOWN: not provoked |
 
-agy 1.5.27's tool list, as its `init` event names it: `ask_custom_permission`, `ask_permission`,
-`ask_question`, `browser_*` (15 tools), `call_mcp_tool`, `capture_browser_console_logs`,
+agy 1.5.27's tool list, as the `init` event of its stream-json mode names it: `ask_custom_permission`, `ask_permission`,
+`ask_question`, `browser_*` (16 tools, `browser_subagent` included), `call_mcp_tool`, `capture_browser_console_logs`,
 `capture_browser_screenshot`, `click_browser_pixel`, `command_status`, `define_subagent`,
 `delete_knowledge`, `execute_browser_javascript`, `find_by_name`, `finish`, `generate_image`,
 `grep_search`, `invoke_subagent`, `list_browser_pages`, `list_dir`, `list_permissions`,
