@@ -23,7 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import db, events, ghcmd, gitcmd, layout, machines, prepush, trust
+from . import db, events, ghcmd, gitcmd, layout, machines, prepush, vendors
 from .errors import VerbError
 from .orders import order_row
 
@@ -121,7 +121,9 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
         for ref in local:
             gitcmd.run("branch", "-q", "-D", ref.removeprefix("refs/heads/"), cwd=clone)
         removed["branches"] += [r.removeprefix("refs/heads/") for r in local]
-    removed["trust"] = trust.untrust(conn, order_id, config=config, home=home)
+    v = vendors.for_teardown(order)  # none: nothing of that vendor was trusted here
+    if v is not None:
+        removed["trust"] = v.untrust(conn, order_id, config=config, home=home)
     removed["clone"] = _remove_dir(cluster_id, home)
     anything = any(removed.values())
     with db.write(conn):

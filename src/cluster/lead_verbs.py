@@ -17,9 +17,8 @@ import re
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, client_commands, events, graph, ids, machines, mailbox, questions
+from . import CONTRACT, client_commands, events, graph, ids, machines, mailbox, questions, vendors
 from .errors import VerbError
-from .harness import EFFORTS
 from .identity import Caller
 from .orders import order_row
 
@@ -51,8 +50,12 @@ def task_new(conn: sqlite3.Connection, caller: Caller, *, title: str, brief: str
         raise VerbError("bad_args", detail=f"a title is 1..{MAX_TITLE} characters")
     if not brief or len(brief.encode()) > MAX_BRIEF:
         raise VerbError("bad_args", detail="a brief is 1 byte to 64 KiB")
-    if effort is not None and effort not in EFFORTS:
-        raise VerbError("bad_args", detail=f"--effort is one of {', '.join(EFFORTS)}")
+    if effort is not None:
+        found = conn.execute("SELECT vendor FROM orders WHERE order_id = ?",
+                             (caller.order_id,)).fetchone()
+        efforts = vendors.get(found["vendor"] if found else None).efforts
+        if effort not in efforts:
+            raise VerbError("bad_args", detail=f"--effort is one of {', '.join(efforts)}")
     order = _running_order(conn, caller)
 
     def taken(tid: str) -> bool:

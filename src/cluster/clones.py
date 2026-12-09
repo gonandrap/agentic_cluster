@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import gitcmd, harness, layout, prepush, trust
+from . import gitcmd, harness, layout, prepush, vendors
 from .errors import VerbError
 from .orders import order_row
 
@@ -237,6 +237,6 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
                   check=False).returncode == 0:
         gitcmd.run("branch", "-q", "-D", default_branch, cwd=clone)
     install_roles(clone)
-    trust.trust_dirs(conn, order_id, [clone], config=config, home=home)
+    vendors.of(order).trust(conn, order_id, [clone], config=config, home=home)
     return Clone(order_id, cluster_id, default_branch, clone, branch, head, found,
                  guard.tampered)
