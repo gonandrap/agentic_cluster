@@ -123,7 +123,7 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
         removed["branches"] += [r.removeprefix("refs/heads/") for r in local]
     v = vendors.for_teardown(order)  # none: nothing of that vendor was trusted here
     if v is not None:
-        removed["trust"] = v.untrust(conn, order_id, config=config, home=home)
+        removed["trust"] = v.untrust(conn, order_id, trust_store=config, home=home)
     removed["clone"] = _remove_dir(cluster_id, home)
     anything = any(removed.values())
     with db.write(conn):

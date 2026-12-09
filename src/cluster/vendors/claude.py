@@ -18,7 +18,7 @@ from . import Vendor
 if TYPE_CHECKING:
     import sqlite3
 
-VERSION_TIMEOUT_S = 10.0
+VERSION_TIMEOUT_S = 3.0
 
 
 class Claude(Vendor):
@@ -47,24 +47,26 @@ class Claude(Vendor):
                 ctx: harness.SessionContext) -> harness.Composed:
         return harness.compose(bundle, role, ctx)
 
+    # the trust store is Claude's `~/.claude.json` (`trust.py` resolves None to it)
+
     def trust(self, conn: "sqlite3.Connection", order_id: str, dirs: Sequence[Path | str], *,
-              config: Path | None = None, home: Path | None = None) -> list[str]:
+              trust_store: Path | None = None, home: Path | None = None) -> list[str]:
         from .. import trust
 
-        return trust.trust_dirs(conn, order_id, dirs, config=config, home=home)
+        return trust.trust_dirs(conn, order_id, dirs, config=trust_store, home=home)
 
     def untrust(self, conn: "sqlite3.Connection", order_id: str,
-                dirs: Sequence[Path | str] | None = None, *, config: Path | None = None,
+                dirs: Sequence[Path | str] | None = None, *, trust_store: Path | None = None,
                 home: Path | None = None) -> list[str]:
         from .. import trust
 
-        return trust.untrust(conn, order_id, dirs, config=config, home=home)
+        return trust.untrust(conn, order_id, dirs, config=trust_store, home=home)
 
     def ensure_trusted(self, conn: "sqlite3.Connection", order_id: str, *,
-                       config: Path | None = None, home: Path | None = None) -> list[str]:
+                       trust_store: Path | None = None, home: Path | None = None) -> list[str]:
         from .. import trust
 
-        return trust.ensure_trusted(conn, order_id, config=config, home=home)
+        return trust.ensure_trusted(conn, order_id, config=trust_store, home=home)
 
     def start(self, name: str, composed: harness.Composed, prompt: str, *, cwd: str,
               env: Mapping[str, str]) -> str:

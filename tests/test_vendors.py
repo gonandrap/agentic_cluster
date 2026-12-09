@@ -122,6 +122,42 @@ def test_push_refuses_an_effort_the_vendor_does_not_take(cli, conn):
     assert rejected(conn) == ["bad_effort"]
 
 
+def test_one_effort_rule_and_message_for_push_task_new_and_spawn(cli, conn):
+    """Review of #64: one helper, one message, wherever an effort is checked"""
+    from cluster import lead_verbs, status
+    from cluster.errors import VerbError
+    from cluster.identity import Caller
+
+    want = vendors.effort_refusal(vendors.get("claude"), "turbo")
+    assert want == f"claude takes effort {', '.join(vendors.get('claude').efforts)}"
+    assert vendors.effort_refusal(vendors.get("claude"), None) is None
+    assert vendors.effort_refusal(vendors.get("claude"), "max") is None
+    _, out = push(cli, "o-1", "--effort", "turbo")
+    assert (out["error"], out["detail"]) == ("bad_effort", want)
+    rows.order(conn, "o-2", "running", cluster_id="k-0000000a")
+    lead = Caller(role="lead", session_id="s-1", order_id="o-2")
+    with pytest.raises(VerbError) as task:
+        lead_verbs.task_new(conn, lead, title="t", brief="b", depends_on=[], model=None,
+                            effort="turbo", now=1.0)
+    with pytest.raises(VerbError) as spawn:
+        sessions.spawn(conn, "o-2", "lead", effort="turbo")
+    assert task.value.payload()["detail"] == spawn.value.payload()["detail"] == want
+    assert status.DEFAULT_VENDOR == vendors.DEFAULT
+
+
+def test_a_blank_or_unknown_vendor_is_refused_alike_by_client_and_cli(cli, conn, tmp_path):
+    """Review of #64: the same detail from the order file and from the CLI; an unknown
+    vendor's refusal names it, as `UnknownVendor` does"""
+    with pytest.raises(orderfile.OrderFileError) as client:
+        _order(tmp_path, vendor=" ")
+    _, out = push(cli, "o-1", "--vendor", " ")
+    assert out["detail"] == str(client.value)
+    _, out = push(cli, "o-3", "--vendor", "codex")
+    assert (out["error"], out["vendor"]) == ("unknown_vendor", "codex")
+    _, again = push(cli, "o-3", "--vendor", "codex")
+    assert again["vendor"] == "codex" and again["duplicate"]
+
+
 def test_push_hash_without_vendor_is_unchanged(cli, conn):
     """An old push replayed hashes as before: the hash of the arguments as they were before
     `vendor` existed, key for key"""
@@ -185,11 +221,33 @@ def test_doctor_expects_every_versions_indexes_and_lists_vendors(tmp_path):
     assert "orders_project_state" in doctor.expected_indexes()
     assert "commands_order_verb" in doctor.expected_indexes()
     lines = doctor.vendor_lines({"PATH": str(tmp_path)})
-    assert [(v["name"], v["available"], v["found"]) for v in lines] == [
-        ("claude", True, False), ("codex", False, None), ("agy", False, None)]
+    assert [(v["name"], v["available"], v["cli"], v["found"]) for v in lines] == [
+        ("claude", True, "claude", False), ("codex", False, "codex", False),
+        ("agy", False, "agy", False)]
     text = doctor.render({**doctor.doctor(), "vendors": lines})
     assert "vendor      claude: claude not on PATH" in text
     assert "vendor      codex: not available yet" in text
+    assert vendors.CLI["claude"] == vendors.get("claude").cli
+
+
+def test_doctor_finds_every_known_cli_and_runs_only_an_available_one(tmp_path, monkeypatch):
+    """Review of #64: `cli`/`found` for every known vendor; `--version` only for one this
+    install runs, scrubbed; a CLI not available yet is never executed"""
+    ran = tmp_path / "ran"
+    for name in ("claude", "codex", "agy"):
+        exe = tmp_path / name
+        exe.write_text(f"#!/bin/sh\necho {name} >> {ran}\nenv >> {ran}.env\n"
+                       f"echo '{name} 9.9'\n")
+        exe.chmod(0o755)
+    lines = doctor.vendor_lines({"PATH": str(tmp_path), "CLUSTER_SESSION": "s-x"})
+    got = {v["name"]: (v["found"], v["path"], v["version"]) for v in lines}
+    assert got == {"claude": (True, str(tmp_path / "claude"), "claude 9.9"),
+                   "codex": (True, str(tmp_path / "codex"), None),
+                   "agy": (True, str(tmp_path / "agy"), None)}
+    assert ran.read_text().split() == ["claude"]
+    assert "CLUSTER_SESSION" not in Path(f"{ran}.env").read_text()
+    assert "(codex at " in doctor.render({**doctor.doctor(vendors=False), "vendors": lines})
+    assert doctor.doctor(vendors=False)["vendors"] is None
 
 
 # -- sessions
