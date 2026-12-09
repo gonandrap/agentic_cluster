@@ -343,9 +343,11 @@ named under "Never").
   the order when a turn changed them or put a link on their way. A change made and undone
   within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
   writes and reads them by descriptors from the tree down, never following a link, and kills
-  what each turn left running (the descendants its snapshots saw, under `kill_tree`'s checks);
-  a process that forked away between two snapshots (one a second) is not seen and could
-  still change the files between turns.
+  what each turn left running: the descendants its snapshots saw (under `kill_tree`'s checks)
+  and the whole process group each of them leads (a tool command runs in its own session, so
+  a process it orphaned at once, `(sleep N &)`, is reached through that group; D85). A process
+  that both forked away between two snapshots (one a second) and left its group (`setsid`,
+  `nohup setsid`) is not seen and could still change the files between turns.
 - The pause for a changed hooks file is the environment-failure pause, which retries after
   its backoff; the files are rewritten before that retry's turn.
 - Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`.

@@ -576,15 +576,5 @@ def test_a_stop_mid_turn_kills_a_background_child_of_the_tool_command(
     _stop_leaves_none(conn, fake_agy, tmp_path, "sleep 3181 & wait", "3181", 1)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "should fix: a tool command that orphans a process at once (`(sleep N &)`, allowed by the "
-        "guard) is reparented to init before the host's one-second tree snapshot sees it, so a "
-        "stop leaves it running past the session (the IsDaemon refusal does not cover the shell "
-        "forms); the host could kill by the tool command's session/process group, or the guard "
-        "refuse detaching forms"
-    ),
-)
 def test_a_stop_mid_turn_kills_a_process_the_tool_command_orphaned(conn, made, fake_agy, tmp_path):
     _stop_leaves_none(conn, fake_agy, tmp_path, "(sleep 31920 &) ; sleep 31921", "3192", 2)

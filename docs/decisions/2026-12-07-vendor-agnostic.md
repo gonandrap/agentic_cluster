@@ -915,3 +915,13 @@ turn. A host that exits between the look and the post is composed again (`_resum
 when the resumed turn's Stop hook lands before the resume marks the row working, the host has
 not yet written the turn's end: `_ended_meanwhile` waits up to `ENDED_SETTLE_S` (3 s) for it,
 only when a Stop since the resume was recorded, instead of leaving the row working forever.
+
+**D85. A turn's process groups are killed with its tree** (PR #54, B5). Each turn's CLI runs
+in its own session (`start_new_session`), and agy and Codex run each tool command in its own
+session too, so a process a tool command orphans at once is reparented to init before a
+snapshot sees it. Each snapshot now also records which of the turn's processes lead their own
+process group; on a stop and at every agy turn end the host SIGKILLs those groups as well as the
+tree (`kill_groups`): never its own group, an ancestor's or a spared one, only a leader that
+started no earlier than the turn and is still that process or gone (a pid is not reused while
+its group has members). Residual: a process that leaves its group (`setsid`) between two
+snapshots escapes.

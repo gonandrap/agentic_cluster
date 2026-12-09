@@ -548,6 +548,48 @@ def kill_tree(tree: dict[int, str], *, cli_pid: int | None, cli_alive: bool,
     return killed
 
 
+def group_leaders(tree: dict[int, str]) -> dict[int, str]:
+    """The processes of a snapshot that lead their own process group (a tool command the CLI
+    ran in its own session), with their start: `kill_groups` takes the whole group, members a
+    snapshot never saw included (one orphaned at once, `(sleep N &)`)"""
+    out = {}
+    for pid, start in tree.items():
+        try:
+            if os.getpgid(pid) == pid:
+                out[pid] = start
+        except OSError:
+            continue
+    return out
+
+
+def kill_groups(groups: dict[int, str], *, turn_start: Any,
+                spared: tuple[int, ...] = ()) -> list[int]:
+    """SIGKILL each recorded group a turn's process led (B5): never this process's group, an
+    ancestor's, or one in `spared`; only one whose leader started no earlier than the turn, and
+    whose leader is still that process or gone (a pid is not reused while its group has
+    members, so a gone leader's live group is still the same group; a pid reused since is a
+    live process of another start, and is skipped). A member that left the group (`setsid`)
+    is not reached (docs/vendors.md section 4). The groups signalled"""
+    floor = lstart_epoch(turn_start)
+    if floor is None:
+        return []
+    me = protected() | set(spared)
+    out = []
+    for g, start in sorted(groups.items()):
+        began = lstart_epoch(start)
+        if g <= 1 or g in me or began is None or began < floor:
+            continue
+        now = proc_start(g)
+        if now is not None and now != start:
+            continue
+        try:
+            os.killpg(g, signal.SIGKILL)
+            out.append(g)
+        except OSError:
+            pass
+    return out
+
+
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 1 \
         else None
@@ -703,6 +745,8 @@ class Host:
         self.st: dict[str, Any] = {}
         self.st_lock = threading.Lock()
         self.tree: dict[int, str] = {}  # the running turn's descendants (`tree_snapshot`)
+        #: the process groups its descendants lead, with the leader's start (`kill_groups`)
+        self.groups: dict[int, str] = {}
         self.child_start: str | None = None  # the running turn's CLI start (`proc_start`)
         self.interrupted = False
         self.lock_ino: int | None = None
@@ -1034,6 +1078,7 @@ class Host:
         found = tree_snapshot(child.pid)
         live = {p: t for p, t in self.tree.items() if p in found}
         self.tree = {**live, **found}
+        self.groups.update(group_leaders(found))
 
     def _interrupt(self, child: subprocess.Popen[bytes]) -> None:
         """Snapshot the tree, then the adapter's stop signal to the CLI (Codex: SIGINT, so it
@@ -1054,9 +1099,14 @@ class Host:
         alive = child is not None and child.poll() is None
         if alive:
             assert child is not None
-            self.tree = {**self.tree, **tree_snapshot(child.pid)}
+            found = tree_snapshot(child.pid)
+            self.tree = {**self.tree, **found}
+            self.groups.update(group_leaders(found))
         killed = kill_tree(self.tree, cli_pid=child.pid if child else None, cli_alive=alive,
                            turn_start=self.child_start)
+        groups = kill_groups(self.groups, turn_start=self.child_start)
+        if groups:
+            self.note(f"killed the turn's process groups {groups}")
         if killed:
             self.note(f"killed the turn's processes {killed}")
         else:
@@ -1175,7 +1225,7 @@ class Host:
                 self.child = subprocess.Popen(argv, cwd=spec.get("cwd") or None, env=env,
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                               stderr=err, start_new_session=True)
-                self.tree, self.interrupted = {}, False
+                self.tree, self.groups, self.interrupted = {}, {}, False
             except OSError as e:
                 failure, rc = f"{argv[0]}: {e.strerror or e}", 127
             except RuntimeError:
