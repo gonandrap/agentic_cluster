@@ -592,6 +592,52 @@ def kill_groups(groups: dict[int, str], *, turn_start: Any,
     return out
 
 
+def remove_composed(directory: Path) -> list[str]:
+    """A hosted session removed (its host stopped or dead): the files its host composed in the
+    tree (`spec.json` `file_hashes`) are deleted, by descriptors from the tree down (no link
+    followed), BEFORE its spec goes, so no other host of the tree ever sees one of them with no
+    spec accounting for it (D91). Kept: a file another live host of the tree also composed
+    (the shared `hooks.json`), and one whose content is no longer what this host composed
+    (tampering: the tree's other hosts report it). The paths deleted"""
+    spec = read_json(directory / "spec.json")
+    hashes, tree_files = spec.get("file_hashes"), spec.get("tree_files")
+    if not isinstance(hashes, dict) or not isinstance(tree_files, str):
+        return []
+    base = os.path.dirname(os.path.normpath(tree_files))
+    shared: set[str] = set()
+    try:
+        siblings = sorted(directory.parent.iterdir())
+    except OSError:
+        siblings = []
+    for d in siblings:
+        if d == directory or d.is_symlink() or not d.is_dir() or (d / "removed").exists():
+            continue
+        theirs = read_json(d / "spec.json").get("file_hashes")
+        if isinstance(theirs, dict):
+            shared.update(os.path.normpath(p) for p in theirs if isinstance(p, str))
+    out = []
+    for name, digest in sorted(hashes.items()):
+        if not isinstance(name, str) or not isinstance(digest, str):
+            continue
+        path = os.path.normpath(name)
+        if path in shared or not path.startswith(base + "/"):
+            continue
+        rel = os.path.relpath(path, base)
+        try:
+            if hashlib.sha256(read_beneath(base, rel, RULE_LIMIT + 1)).hexdigest() != digest:
+                continue
+            folder, leaf = os.path.split(rel)
+            fd = open_dir(base, folder, create=False)
+            try:
+                os.unlink(leaf, dir_fd=fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        out.append(path)
+    return out
+
+
 def accept_rules(home: Path | str, cluster_id: str, session_ids: Iterable[str]
                  ) -> dict[str, list[str]]:
     """The client's resume of an order paused for `vendor_files_changed` (D88): each named

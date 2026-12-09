@@ -962,3 +962,13 @@ for Codex that was the CLI's rollout, whose format usage is not read from (usage
 an agy reviewer stopped after its verdict had none at all (never counted). The supervisor now
 records `<host dir>/transcript.jsonl` when it composes a hosted session (a start and a full
 resume), before any hook can run; the hook's "only when none" rule then keeps it.
+
+**D91. A removed hosted session takes its composed files out of the shared tree** (PR #54,
+N1, e2e blocker). The lead's host accepts a sibling's file only by the hash the sibling's
+`spec.json` records; a reviewer's remove deleted its spec and left `cluster-reviewer.md` in
+the clone, so the lead paused after every review and every resume paused again. `remove` (the
+one path an ended, lost or dead session goes through, its host killed included) now deletes,
+by descriptors from the tree down, each file its host composed, before the spec: never a file
+another live host of the tree also composed (the shared `hooks.json`), and never one whose
+content is no longer what it composed (left for the other hosts' check to report). A checking
+host meets only "spec and file", "spec, no file" or "neither". Codex composes nothing in a tree.

@@ -359,7 +359,9 @@ named under "Never").
 - The pause for a changed hooks file is lifted only by the user's `resume` (the supervisor
   lifts a usage-limit pause by itself, not this one); the files are rewritten before the next
   turn.
-- Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`.
+- Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`;
+  each has its own agent file there, which its `remove` deletes (before its spec) unless
+  its content changed (D91).
 - The CLI updates itself: `AGY_CLI_DISABLE_AUTO_UPDATE=1` is set on every turn, yet the CLI
   still ran its update check during the build (`updater/update_status.json` written) and the
   binary went from 1.5.25 to 1.5.26 the same day; who replaced it was not established.

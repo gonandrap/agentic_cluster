@@ -425,6 +425,8 @@ class Hosted(Vendor):
             return True
         if not self.stop(ref, short_id, env, STOP_GRACE_S):
             return False
+        # its files in a shared tree go before its spec, which is what accounts for them (D91)
+        host.remove_composed(d)
         for child in d.iterdir():
             if child.name == "transcript.jsonl":
                 continue  # usage is counted after a remove (`count_final_usage`)

@@ -541,6 +541,44 @@ def test_a_supervisor_update_of_a_rule_file_pauses_until_the_clients_resume(
     assert len(fake_agy.calls()) == 2
 
 
+def _reviewer(conn, made):
+    task = "t-0000000b"
+    with db.write(conn):
+        conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state, branch,"
+                     " created_at, updated_at) VALUES (?, 'o-1', 'work', 'x', 'x', 'running',"
+                     " ?, 1, 1)", (task, f"work/{CID}/{task}"))
+    return sessions.spawn(conn, "o-1", "reviewer", task, prompt="review")
+
+
+@pytest.mark.parametrize("how", ["ended", "host_killed", "tampered"])
+def test_a_removed_reviewer_takes_its_agent_file_out_of_the_shared_clone(conn, made, fake_agy,
+                                                                         how):
+    """N1, D91: the reviewer's `cluster-reviewer.md` goes with it (before its spec), the shared
+    hooks.json stays, and the lead's next turn runs with no pause. A file no longer what the
+    reviewer's host composed is left for the lead's check to report"""
+    lead = sessions.spawn(conn, "o-1", "lead", prompt="go")
+    idle_after(conn, lead, 1)
+    rev = _reviewer(conn, made)
+    idle_after(conn, rev, 1)
+    mine = made.path / ".agents" / "agents" / "cluster-reviewer.md"
+    assert mine.is_file()
+    if how == "host_killed":
+        os.kill(state(rev)["pid"], signal.SIGKILL)
+        wait_for(lambda: not host.running(hdir(rev)))
+    if how == "tampered":
+        mine.write_text("tampered")
+    sessions.stop(conn, rev["session_id"], end=True, remove=True)
+    assert (made.path / ".agents" / "hooks.json").is_file()
+    assert mine.exists() is (how == "tampered")
+    sessions.resume(conn, lead["session_id"], "next")
+    if how == "tampered":
+        wait_for(lambda: (state(lead).get("failure") or {}).get("code") == host.FILES_CHANGED)
+        assert "cluster-reviewer.md" in state(lead)["failure"]["detail"]
+    else:
+        s = idle_after(conn, lead, 2)
+        assert s.get("failure") is None
+
+
 def _snapshot(target: Path) -> Any:
     """The copied `.agents` files at a link's target (a host dir's own files change)"""
     if target.is_dir():
