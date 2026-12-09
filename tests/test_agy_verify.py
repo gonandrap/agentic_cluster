@@ -440,16 +440,6 @@ def test_a_shell_command_on_the_agy_files_home_or_hooks_is_a_deny(hook, command)
 AGY_ROOTS = (".agent", "_agents", "_agent")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BLOCKER: agy loads hooks.json (and per its docs mcp_config.json, rules, skills, plugins) "
-        "from `.agent/`, `_agents/` and `_agent/` as well as `.agents/` (real agy 1.5.26: all "
-        "four hooks ran for one call). The guard's vendor_config covers `.agents` only, so a "
-        "session can install a hook that runs unguarded code in every later turn of every "
-        "session in the tree"
-    ),
-)
 @pytest.mark.parametrize("root", AGY_ROOTS)
 @pytest.mark.parametrize("via", ["write_file", "shell"])
 def test_writing_an_alternative_agy_customization_root_is_a_deny(hook, root, via):

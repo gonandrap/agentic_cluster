@@ -358,3 +358,33 @@ def test_a_mention_scan_over_its_size_is_refused(g, monkeypatch):
     monkeypatch.setattr(guards, "MAX_SCAN", 100)
     assert g.bash("python3 -c \"print('" + "x" * 200 + "')\"") == "over_budget"
     assert g.bash("python3 -c \"print('x')\"") is None
+
+
+# -- agy's four customization roots (B1): each one, any spelling, by every writer
+
+
+@pytest.mark.parametrize("root", [".agents", ".agent", "_agents", "_agent", ".AGENT", "_Agents",
+                                  "_AGENT"])
+@pytest.mark.parametrize("name", ["hooks.json", "mcp_config.json", "rules/r.md",
+                                  "skills/s/SKILL.md", "plugins/p", "agents/x.md"])
+def test_every_agy_customization_root_is_vendor_config(g, root, name):
+    assert g.tool("Write", file_path=f"{{wt}}/{root}/{name}", content="x") == "vendor_config"
+    assert g.bash(f"echo x > {root}/{name}") == "vendor_config"
+    assert g.bash(f"mkdir -p {root}") == "vendor_config"
+
+
+def test_an_agy_root_by_nfd_link_or_interpreter_is_refused(g):
+    import unicodedata
+
+    (g.wt / "lnk").symlink_to(g.wt / "_agent")
+    assert g.bash("echo x > lnk/hooks.json") == "vendor_config"
+    nfd = unicodedata.normalize("NFD", "_agént")  # not a root: only the exact names
+    assert g.bash(f"echo x > {nfd}/hooks.json") is None
+    assert g.bash("python3 -c \"open('_agents/hooks.json','w').write('x')\"") == "vendor_config"
+    assert g.bash("cp /tmp/h .agent/hooks.json") == "vendor_config"
+
+
+def test_names_that_merely_contain_agent_stay_allowed(g):
+    assert g.bash("echo x > user_agent.py") is None
+    assert g.bash("echo x > src/agents/x.py") is None
+    assert g.bash("echo x > my.agent.md") is None

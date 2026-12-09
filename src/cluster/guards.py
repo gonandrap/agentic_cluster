@@ -48,7 +48,8 @@ Refused, for every tool call of every cluster session (subagents included):
   home's Claude configuration (`~/.claude.json`, `~/.claude/**`) and git's global
   configuration (`~/.gitconfig`, `~/.config/git/**`, `$XDG_CONFIG_HOME/git/**`,
   `/etc/gitconfig`). The other coding CLIs' configuration, whatever the order's vendor:
-  `.codex`, `.agents` and `AGENTS.override.md` anywhere. Paths resolve against the working directory
+  `.codex`, agy's four customization roots (`.agents`, `.agent`, `_agents`, `_agent`) and
+  `AGENTS.override.md` anywhere. Paths resolve against the working directory
   the line has reached by `cd` (options skipped; CDPATH, `-` or an expansion make it
   unknown), through symlinks on disk; an `ln` (or `cp -s|-l`) whose source is guarded is
   refused, since the link would be. A write whose target holds an unknown expansion, or a
@@ -230,7 +231,8 @@ RULES: dict[str, str] = {
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
     "claude_child": "an unharnessed claude session" + _CLI_HINT,
-    "vendor_config": "a coding CLI's configuration (.codex, .agents, AGENTS.override.md)",
+    "vendor_config": "a coding CLI's configuration (.codex, .agents, .agent, _agents, _agent,"
+                     " AGENTS.override.md)",
     "vendor_home": "a coding CLI's home (~/.codex, ~/.gemini, $CODEX_HOME): never read or "
                    "written",
     "vendor_child": "an unharnessed codex or agy session" + _CLI_HINT,
@@ -590,7 +592,10 @@ def _gemini_login(p: str, gemini: str) -> bool:
 
 #: Other coding CLIs' per-tree configuration (a directory: any component; a file: the last)
 #: (docs/vendors.md 3.3); their homes are `Context.vendor_homes`
-VENDOR_DIRS = frozenset({".codex", ".agents"})
+#: agy loads hooks.json, mcp_config.json, rules, skills, plugins and agents from four
+#: in-tree roots (real agy 1.5.26 ran a hook from each of them for one call)
+AGY_ROOTS = (".agents", ".agent", "_agents", "_agent")
+VENDOR_DIRS = frozenset({".codex", *AGY_ROOTS})
 VENDOR_FILES = frozenset({"AGENTS.override.md", "agents.override.md"})
 #: A Codex home's transcripts and logs (guarded as `~/.claude/projects`)
 CODEX_TRANSCRIPTS = ("sessions", "archived_sessions", "history.jsonl", "log")
@@ -959,7 +964,8 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"\.codex\b[^\n]{0,40}?\bauth\.json|oauth_creds\.json|"
                                r"google_accounts\.json|mcp-oauth-tokens\.json|"
                                r"\.credentials\.json", re.I)),
-    ("vendor_config", re.compile(r"(?<!\w)\.(codex|agents)\b|AGENTS\.override\.md", re.I)),
+    ("vendor_config", re.compile(r"(?<!\w)(\.codex|[._]agents?)\b|AGENTS\.override\.md",
+                                 re.I)),
     ("vendor_home", re.compile(r"(?<!\w)\.gemini\b", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
@@ -996,7 +1002,7 @@ def _codex_home_ref(raw: str) -> bool:
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
 _GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
-                            r"\.config/(git|gh)\b|\.git-credentials|\.codex\b|\.agents\b|"
+                            r"\.config/(git|gh)\b|\.git-credentials|\.codex\b|(?<!\w)[._]agents?\b|"
                             r"\.gemini\b|AGENTS\.override\.md", re.I)
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
@@ -1008,7 +1014,7 @@ _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|sym
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
-                            r"\.ssh|\.netrc|projects|\.codex|\.agents|\.gemini|"
+                            r"\.ssh|\.netrc|projects|\.codex|(?<!\w)[._]agents?\b|\.gemini|"
                             r"AGENTS\.override\.md", re.I)
 
 
