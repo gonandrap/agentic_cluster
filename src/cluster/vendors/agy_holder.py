@@ -191,12 +191,25 @@ class Holder:
             raise Failure(_error_code(msg["error"]), f"{method}: {json.dumps(msg['error'])}")
         return msg.get("result") or {}
 
+    def roots_check(self) -> None:
+        """agy's customization roots must not be in the tree: at start, before every prompt
+        and at the end of every turn (a tracked one can arrive by checkout or merge, which no
+        hook sees). One is `vendor_files_in_tree`: the holder ends and the order pauses. A
+        repository that tracks one is refused, with no allowance"""
+        roots = {r.casefold() for r in agy.CUSTOMIZATION_ROOTS}
+        try:
+            names = os.listdir(self.spec["cwd"])
+        except OSError as e:
+            raise Failure("start_failed", f"the tree cannot be listed: {e}") from None
+        found = sorted(n for n in names if n.casefold() in roots)  # folded: as macOS finds it
+        if found:
+            raise Failure("vendor_files_in_tree", f"agy would load {found} from the tree; "
+                          "a repository that tracks one cannot run on agy")
+
     def setup(self) -> None:
         s = self.spec
         tree = Path(s["cwd"])
-        found = [r for r in agy.CUSTOMIZATION_ROOTS if os.path.lexists(tree / r)]
-        if found:
-            raise Failure("vendor_files_in_tree", f"agy would load {found} from the tree")
+        self.roots_check()
         g = agy.gemini_dir(self.d)
         (g / "config").mkdir(parents=True, exist_ok=True)
         (g / "antigravity-cli").mkdir(parents=True, exist_ok=True)
@@ -274,6 +287,7 @@ class Holder:
 
     def prompt(self, text: str) -> None:
         assert self.acp is not None
+        self.roots_check()
         if not self.pending:
             self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None}
             self.save(status="busy")
@@ -386,6 +400,10 @@ class Holder:
                       "cache_read_input_tokens": u.get("cachedReadTokens", 0),
                       "cache_creation_input_tokens": u.get("cachedWriteTokens", 0)}}})
         failure = t["failure"] or self.check(t)
+        try:
+            self.roots_check()
+        except Failure as e:
+            failure = failure or (e.code, e.detail)
         self.turn = {}
         if failure is not None and not self.stopping:
             self.save(failure={"code": failure[0], "detail": failure[1], "at": time.time()})
@@ -491,6 +509,8 @@ def main(_verb: str, argv: list[str]) -> int:
     except Failure as e:
         holder.save(failure={"code": e.code, "detail": e.detail, "at": time.time()})
         print(f"agy-holder: {e}", file=sys.stderr)
+        if e.code == "vendor_files_in_tree":
+            holder.pause(e.code, e.detail)
     except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
         holder.save(failure={"code": "start_failed", "detail": f"{type(e).__name__}: {e}",
                              "at": time.time()})

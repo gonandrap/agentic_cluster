@@ -5,8 +5,8 @@ runs on it.
 
 agy has no daemon, so each session has one thin holder process (`cluster agy-holder <dir>`,
 `agy_holder.py`) that runs one `agy acp` and speaks ACP to it. Everything the cluster keeps for
-an agy session is in its session directory `<CLUSTER_HOME>.agy/<cluster_id>/<session_id>/`,
-outside every tree and outside the cluster home:
+an agy session is in its session directory `<CLUSTER_HOME>/agy/<cluster_id>/<session_id>/`:
+outside every tree, inside the cluster home (which the guard refuses every session):
 
     launch.json   what the holder runs: identity, tree, model, effort, role prompt (written here)
     state.json    what the holder reports: pid, conversation id, busy/idle, a failure
@@ -17,7 +17,7 @@ outside every tree and outside the cluster home:
     gemini/       agy's `--gemini-dir`: `config/hooks.json` (the cluster's hook),
                   `antigravity-cli/settings.json` (permission rules), agy's conversations
 
-The canonical transcript is `<CLUSTER_HOME>.agy/<cluster_id>/transcripts/<session_id>.jsonl`,
+The canonical transcript is `<CLUSTER_HOME>/agy/<cluster_id>/transcripts/<session_id>.jsonl`,
 kept when the session is removed.
 
 The two gates: the hook (`cluster agy-hook`) answers every tool call `deny` or `force_ask`,
@@ -89,8 +89,7 @@ STOP_GRACE_S = 20.0
 def agy_root(cluster_home: str | Path | None = None) -> Path:
     from .. import layout
 
-    h = layout.home_dir(Path(cluster_home) if cluster_home else None)
-    return h.with_name(h.name + ".agy")
+    return layout.home_dir(Path(cluster_home) if cluster_home else None) / "agy"
 
 
 def session_dir(cluster_home: str | Path, cluster_id: str, session_id: str) -> Path:

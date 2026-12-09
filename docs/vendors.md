@@ -70,8 +70,9 @@ translation and the hook; `agy_holder.py` is the holder. The facts they rest on 
 
 agy has no daemon. `agy acp` is its long-lived mode: the Agent Client Protocol, JSON-RPC over
 stdio. Each session has one holder process, `cluster agy-holder <dir>`, that runs one `agy acp` and
-speaks ACP to it. Its directory `<dir>` is `<CLUSTER_HOME>.agy/<cluster_id>/<session_id>/`, outside
-every tree and outside the cluster home:
+speaks ACP to it. Its directory `<dir>` is `<CLUSTER_HOME>/agy/<cluster_id>/<session_id>/`:
+outside every tree, and inside the cluster home, which the guard refuses every session (reads and
+writes; a session never needs its own gemini dir through a tool):
 
 | File | What |
 |---|---|
@@ -83,7 +84,7 @@ every tree and outside the cluster home:
 | `hooks.log` | per tool call the PreToolUse hook saw: its id, tool and the hook's decision |
 | `gemini/` | agy's `--gemini-dir`: `config/hooks.json`, `antigravity-cli/settings.json`, agy's conversations |
 
-The canonical transcript is `<CLUSTER_HOME>.agy/<cluster_id>/transcripts/<session_id>.jsonl`. It is
+The canonical transcript is `<CLUSTER_HOME>/agy/<cluster_id>/transcripts/<session_id>.jsonl`. It is
 kept when the session is removed.
 
 The holder:
@@ -91,7 +92,10 @@ The holder:
 - **Start.**
   - It takes the lock. If another holder holds it, it exits.
   - It refuses a tree with agy's customization roots (`.agents`, `.agent`, `_agents`, `_agent`):
-    `vendor_files_in_tree`.
+    `vendor_files_in_tree`. It checks again before every prompt and at the end of every turn,
+    since a tracked one can arrive by a checkout or a merge that no hook sees; then the holder
+    ends and the order pauses. A repository that tracks one cannot run on agy: there is no
+    allowance.
   - It writes the hook and the permission rules into the gemini dir. Then it spawns `agy acp
     --gemini-dir <dir>/gemini` in the tree, in its own process group, with
     `AGY_CLI_DISABLE_AUTO_UPDATE=1`.

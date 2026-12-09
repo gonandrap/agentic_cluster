@@ -334,3 +334,39 @@ def test_a_denied_call_that_ran_and_printed_the_marker_fails_the_turn(cluster_ho
     assert res["exit_code"] == 1 and marker in res["output"]  # the hook denied it; it ran
     r.end_turn()
     assert r.state["failure"]["code"] == "agy_unguarded_tool_call"
+
+
+def test_a_customization_root_that_appears_ends_the_session_at_the_turn_end(cluster_home,
+                                                                           fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    (Path(r.spec["cwd"]) / ".agents").mkdir()  # as a checkout would bring it, no hook sees it
+    n = int(r.state.get("turns") or 0)
+    fake_agy.end_turn(r.conv, {})
+    r.wait(lambda: int(r.state.get("turns") or 0) > n and "failure" in r.state)
+    assert r.state["failure"]["code"] == "vendor_files_in_tree"
+
+
+def test_a_customization_root_is_checked_before_every_prompt(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    r.end_turn()
+    prompts = len(fake_agy.calls("session/prompt"))
+    (Path(r.spec["cwd"]) / "_Agent").mkdir()
+    agy.post(r.d, "next")
+    r.wait(lambda: not agy.alive(r.d))
+    assert len(fake_agy.calls("session/prompt")) == prompts
+    assert r.state["failure"]["code"] == "vendor_files_in_tree"
+
+
+def test_the_agy_state_is_in_the_cluster_home_and_no_session_reaches_it(cluster_home):
+    s = spec(cluster_home)
+    root = agy.agy_root(cluster_home)
+    assert root.parent == Path(cluster_home).resolve()
+    other = root / CID / "s-0000bbbb"
+    # (the file tools' reads of it are refused by the agy guard rules, with the vendor)
+    for tool, args in (("write_file", {"Path": f"{s['dir']}/gemini/config/hooks.json",
+                                       "Content": "{}"}),
+                       ("run_command", {"CommandLine": f"cat {other}/launch.json"}),
+                       ("run_command", {"CommandLine": f"grep -r x {root}"})):
+        assert agy.permission(s, tool, args) is not None, (tool, args)
