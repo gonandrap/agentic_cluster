@@ -42,8 +42,11 @@ Refused, for every tool call of every cluster session (subagents included):
   read; an MCP call naming a guarded path.
 - Writes, through Edit/Write/MultiEdit/NotebookEdit or Bash (a redirection, `tee`, `cp`, `mv`,
   `rm`, `ln`, `sed -i`, `dd of=`, `chmod`...): anywhere outside the session's write area,
-  which is a worker's or integrator's own worktree plus `/tmp`-like directories (the lead and
-  the reviewer: only those). Inside it, `.git` and everything under it, `.claude` itself,
+  which is a worker's or integrator's own worktree plus the temp directories (the lead and
+  the reviewer: only those): `/tmp`, `/var/tmp`, `/dev/shm`, each also by its real path
+  (`/private/tmp` on macOS), and on macOS the per-user temp directory the platform names
+  (`/var/folders/<x>/<y>/T`, from `confstr`, never from `$TMPDIR`; only a directory of that
+  shape owned by the user). Inside it, `.git` and everything under it, `.claude` itself,
   `.claude/settings*`, `.claude/agents/cluster-*` and `.mcp.json`. Named for the reader: the
   home's Claude configuration (`~/.claude.json`, `~/.claude/**`) and git's global
   configuration (`~/.gitconfig`, `~/.config/git/**`, `$XDG_CONFIG_HOME/git/**`,
@@ -109,11 +112,14 @@ the supervisor as sole merger and (where the plan allows) a ruleset on `main` ar
 layers.
 """
 
+import functools
 import os
 import posixpath
 import re
+import stat
+import sys
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import roleverbs
@@ -181,7 +187,7 @@ RULES: dict[str, str] = {
     "git_dir": "writing inside .git",
     "pinned_hooks": "the cluster's pinned hooks",
     "cluster_home": "the cluster home outside the session's own area",
-    "write_outside": "a write outside the session's worktree and /tmp",
+    "write_outside": "a write outside the session's worktree and the temp directories",
     "path_unreadable": "a write whose target the guard cannot read, on a line naming a "
                        "guarded path",
     "transcripts": "the transcripts directory",
@@ -227,7 +233,13 @@ class Decision:
     verb: str | None = None
 
 
+#: The temp directories every session may write in, beside a worker's or integrator's worktree.
+#: A write is checked by its literal path and again by its real path, so the area holds each
+#: root and its real path (`temp_roots`): on macOS `/tmp` is a link to `/private/tmp`.
 TMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+#: `_CS_DARWIN_USER_TEMP_DIR` from <unistd.h>, which `os.confstr_names` does not list
+_CS_DARWIN_USER_TEMP_DIR = 65537
+_DARWIN_FOLDERS = "/private/var/folders"
 _DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/fd",
             "/proc/self/fd")
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/nix", "/snap")
@@ -245,7 +257,7 @@ class Context:
     task_id: str | None
     own: tuple[str, ...]          # where the session may read in the cluster home
     transcripts: tuple[str, ...]
-    write_area: tuple[str, ...] = TMP_ROOTS
+    write_area: tuple[str, ...] = field(default_factory=lambda: _tmp_area())
     claude_dirs: tuple[str, ...] = ()
     git_config_dirs: tuple[str, ...] = ()
     cdpath: bool = False
@@ -260,6 +272,60 @@ class Context:
 def _norm(path: str) -> str:
     p = posixpath.normpath(path)
     return "/" + p.lstrip("/") if p.startswith("//") else p
+
+
+def checked_user_temp(given: str, folders: str = _DARWIN_FOLDERS, uid: int | None = None
+                      ) -> str | None:
+    """`given` (normalized) when it is a per-user temp directory: its real path is
+    `<folders>/<x>/<y>/T`, a directory (not a link) owned by `uid` (this process's user) that
+    no one else may write in; otherwise None. The directory is the user's, so a session could
+    replace it with a link: the check runs on the real path, and a link anywhere else fails it"""
+    if not given.startswith("/"):
+        return None
+    real = os.path.realpath(given)
+    parts = real[len(folders) + 1:].split("/") if real.startswith(folders + "/") else []
+    if len(parts) != 3 or not all(parts) or parts[2] != "T":
+        return None
+    try:
+        st = os.lstat(real)
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o022
+            or st.st_uid != (os.getuid() if uid is None else uid)):
+        return None
+    return _norm(given)
+
+
+@functools.cache
+def _user_temp() -> str | None:
+    """macOS's per-user temp directory (`/var/folders/<x>/<y>/T`, what `$TMPDIR` normally
+    names), asked of the platform: `confstr` derives it from the user id, never from the
+    environment, so a session that sets `TMPDIR` (the hook inherits its environment) cannot
+    move it. None on any other platform, or when it is not a directory of the expected shape
+    owned by this user"""
+    if sys.platform != "darwin":
+        return None
+    try:
+        given = os.confstr(_CS_DARWIN_USER_TEMP_DIR)
+    except (ValueError, OSError):
+        return None
+    return checked_user_temp(given) if given else None
+
+
+@functools.cache
+def temp_roots(roots: tuple[str, ...], user_temp: str | None) -> tuple[str, ...]:
+    """Each temp root and its real path, resolved the way a write is (`_tool_path_rule`,
+    `_word_rule`): a write is checked literally and again through symlinks, so `/tmp/x`,
+    whose real path is `/private/tmp/x` on macOS, must be inside the area both ways. A link
+    planted inside a root still resolves outside it and is refused"""
+    out: list[str] = []
+    for r in (*roots, *((user_temp,) if user_temp else ())):
+        out += [_norm(r), os.path.realpath(r)]
+    return tuple(dict.fromkeys(out))
+
+
+def _tmp_area() -> tuple[str, ...]:
+    return temp_roots(TMP_ROOTS, _user_temp())
 
 
 def context(env: Mapping[str, str], cwd: Any = None) -> Context:
@@ -283,15 +349,16 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         cluster_id, task_id = parts[1], None
     ch = _norm(home_dir)
     base = f"{ch}/clusters/{cluster_id}"
+    tmp = _tmp_area()
     if role in PUSHERS:
         own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
-        write_area = (own[0], *TMP_ROOTS)
+        write_area = (own[0], *tmp)
     elif role == "lead":
         own = (f"{base}/clone",)
-        write_area = TMP_ROOTS
+        write_area = tmp
     else:
         own = (f"{base}/clone", f"{base}/wt")
-        write_area = TMP_ROOTS
+        write_area = tmp
     # the user's home and Claude's config dir come from the hook command line (compose:
     # `--user-home`, `--config-dir`); what the process inherited only adds guarded dirs
     inherited = _norm(env.get("HOME") or os.path.expanduser("~"))
