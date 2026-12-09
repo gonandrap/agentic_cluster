@@ -487,29 +487,45 @@ as gaps, never as backfilled numbers. Fields:
 | `subagents_lost` | bytes of a subagent file known and never read, then gone, truncated or replaced | yes |
 | `subagents_unreadable` | a subagent file never read, or a read error | yes |
 | `subagents_uncounted` | subagent calls past the per-order id bound | yes |
-| `skipped_lines` | over-long lines skipped in a subagent file of the order's sessions, or in a project lead transcript in a period overlapping the order's life (below) | yes |
+| `skipped_lines` | over-long lines skipped in a subagent file of the order's sessions, in a project lead transcript in a period overlapping the order's life, or in a lead subagent file spawned by a turn naming the order (below) | yes |
 | `client_not_measured` | no client state: the client lead's share is unknown | yes |
 | `lead_not_sighted` | the client measured the lead but nothing was attributed to the order | yes |
-| `lead_transcript_missing` | a project lead transcript gone with data never counted, from a period overlapping the order's life (below); one gone after being read to its end lost nothing and is no gap | yes |
+| `lead_transcript_missing` | a project lead transcript gone with data possibly never counted, from a period overlapping the order's life (below); one seen read to its end and quiet for a day before it went lost nothing and is no gap | yes |
 | `lead_calls_uncounted` | project lead calls past the client's id bound whose turns named the order, or calls of unknown turns counted while the order lived (below) | yes |
+| `lead_subagents_lost` | a project lead subagent file gone with data possibly never counted, spawned by a turn naming the order (by time when that turn is not known) (below) | yes |
 | `order_still_running` | the order has not ended: its figures still grow | yes, until it ends. A `cancelled` or `failed` order with everything counted is complete, like a merged one: its cost is final |
 | `no_usage_measured` | no call was measured for the order | no (`usd_total` is null) |
 
-What the client lost of a project lead's transcripts is a gap only of the orders it could concern
-(`leadview.lost_gaps`), never of every order of the project for good (Claude Code deletes old
-transcripts after its retention period). An order's life, for this, runs from its push to the
-later of its end (now while it runs) and the client's last counted lead call naming it. A
-transcript found gone (`gone_at`) after being read to its end with no open turn lost nothing; one
-gone with unread bytes or an uncounted open turn lost the period from the last line read (the open
-turn's start when earlier) to the time it was found gone (`lost: {from, until}`; `from` null when
-unknown). Over-long lines skipped in a lead transcript keep the period they were written in
-(`skipped_spans`: after the last line read before them, up to the file's mtime). Calls past the id
-bound keep the orders their turns named (`named`: a turn naming none is no order's). A gap whose
-period overlaps the order's life, or whose calls named it, stays; an unknown start counts as
-overlapping every order pushed before its end, and data a client marked before it kept these
-fields counts up to the time it is next read. So an order is never complete when the lost data
-could name it, and orders pushed after it are not marked. The project lead's turns naming no order
-are not a gap (the former `lead_turns_unattributed_in_project` is gone): they are no order's by
+What the client lost of a project lead's transcripts and their subagent files is a gap only of the
+orders it could concern (`leadview.lost_gaps`), never of every order of the project for good.
+
+- A file found gone (`gone_at`) counts as read to its end only when the last read that saw it had
+  read it to its end, with no open turn, and it had then been unmodified for `GONE_QUIET_S` (one
+  day: `quiet`). Claude Code's retention (`cleanupPeriodDays`, whole days) deletes only files idle
+  that long. A file gone otherwise may have grown after the last read: the data it possibly took
+  covers the period from that read's view of it (its mtime then; the last line read when bytes
+  were left unread; an open turn's start when earlier) to the time it was found gone
+  (`lost_periods: [{from, until}]`, `from` null when unknown). With the loop polling every minute
+  that period is normally short. The one loss no rule can see: a file seen quiet for a day,
+  appended to, then deleted before the next read.
+- Over-long lines skipped in a lead transcript keep the period they were written in
+  (`skipped_spans`: after the last line read before them, up to the file's mtime).
+- A lead subagent file gone with data possibly uncounted (`lead_subagents_lost`), or with
+  over-long lines skipped (`skipped_lines`), concerns exactly the orders of the turn that spawned
+  it, by time only when that turn was not known yet.
+- Calls past the id bound keep the orders their turns named (`named`: a turn naming none is no
+  order's).
+
+A period concerns an order when it overlaps the order's life: from its push to the later of its
+end (now while it runs) and the client's last counted lead call naming it, widened by `SKEW_S`
+(5 minutes) on both sides for clock skew between the client and the store, and after the end by
+the client's `lead_settle_minutes` (recorded as `lead_usage.settle_s`; 10 minutes when absent),
+the time a lead usually takes to wrap up an order. Lead turns naming an order later than that
+tail are counted when read, but cannot be detected when lost. An unknown start counts as
+overlapping every order pushed before its end; data a client marked before it kept these fields
+counts up to the time it is next read. So an order is never complete when lost data could name
+it, and orders pushed after the loss are not marked. The project lead's turns naming no order are
+not a gap (the former `lead_turns_unattributed_in_project` is gone): they are no order's by
 definition, and `report --orders` reports them once per project.
 
 **Order phases** (additive; `src/cluster/phases.py`; `cost.phases`). Every second from the

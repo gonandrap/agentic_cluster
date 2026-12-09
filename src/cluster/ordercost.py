@@ -63,6 +63,7 @@ GAPS = {
     "lead_not_sighted": "the client lead was never seen working on this order",
     "lead_transcript_missing": "a project lead transcript the client could not read",
     "lead_calls_uncounted": "project lead calls past the client's id bound",
+    "lead_subagents_lost": "a project lead subagent file gone with data possibly never counted",
     "order_still_running": "the order has not ended: its figures still grow",
     "no_usage_measured": "no call was measured for the order",
 }

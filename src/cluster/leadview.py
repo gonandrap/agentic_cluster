@@ -181,34 +181,53 @@ def project_block(state: dict[str, Any], project: str,
             "scope": "all_time"}
 
 
+#: Seconds the window an order can be concerned by is widened on both sides: the client's and
+#: the store's clocks need not agree
+SKEW_S = 300.0
+#: The tail after an order's end in which lead turns may still name it, when the client did not
+#: record its own settle time (`thin_client.leadcost.DEFAULT_SETTLE_S`, not imported)
+DEFAULT_TAIL_S = 600.0
+
+
 def lost_data(state: dict[str, Any], project: str) -> dict[str, Any] | None:
     """What the client lost of `project`'s lead transcripts, each with the period it could
-    cover (`from` null: unknown start): `transcripts` (gone with data never counted:
-    `{session_id, from, until}`; one gone after being read to its end lost nothing and is
-    not here; one marked missing before the client kept that, up to `read_at`), `skipped`
-    (over-long lines: `{session_id, from, until, lines}`), `uncounted` (calls past the id
-    bound: `{named, unknown_until}`, the orders their turns named, and up to when calls of
-    unknown turns could be any order's). Null when not measured"""
+    cover (`from` null: unknown start): `transcripts` (files gone with data possibly never
+    counted, `{session_id, from, until}`; one seen read to its end and quiet for a day before
+    it went lost nothing and is not here; one marked missing before the client kept that, up
+    to `read_at`), `skipped` (over-long lines: `{session_id, from, until, lines}`),
+    `subagents` (lead subagent files gone with data possibly never counted, `{session_id,
+    orders, from, until}`, `orders` those of the turn that spawned it, null when not known),
+    `subagent_skipped` (`{session_id, orders, lines}`), `uncounted` (calls past the id bound:
+    `{named, unknown_until}`), and `tail_s` (the client's settle time: how long after an
+    order's end lead turns are taken to still name it). Null when not measured"""
     lu = _measured(state)
     if lu is None:
         return None
     read_at = lu.get("read_at")
     gone: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    subs: list[dict[str, Any]] = []
+    sub_skipped: list[dict[str, Any]] = []
     for t in (lu.get("transcripts") or {}).values():
         if project not in (t.get("leads") or []):
             continue
         sid = t.get("session_id")
-        if t.get("missing"):
-            if "gone_at" not in t:  # marked before the client kept when and what
-                gone.append({"session_id": sid, "from": None, "until": read_at})
-            elif t.get("lost"):
-                gone.append({"session_id": sid, **t["lost"]})
+        if t.get("missing") and "gone_at" not in t:  # marked before the client kept when
+            gone.append({"session_id": sid, "from": None, "until": read_at})
+        for x in t.get("lost_periods") or []:
+            gone.append({"session_id": sid, "from": x.get("from"), "until": x.get("until")})
         spans = t.get("skipped_spans")
         if spans is None and t.get("skipped_lines"):
             spans = [[None, read_at, int(t["skipped_lines"])]]
         for a, b, n in spans or []:
             skipped.append({"session_id": sid, "from": a, "until": b, "lines": n})
+        for cur in (t.get("subagents") or {}).values():
+            for x in cur.get("lost_periods") or []:
+                subs.append({"session_id": sid, "orders": x.get("orders"),
+                             "from": x.get("from"), "until": x.get("until")})
+            if cur.get("skipped_lines"):
+                sub_skipped.append({"session_id": sid, "orders": cur.get("orders"),
+                                    "lines": int(cur["skipped_lines"])})
     rec = (lu.get("uncounted") or {}).get(project) or {}
     unknown = None
     if rec.get("by_model"):
@@ -218,9 +237,12 @@ def lost_data(state: dict[str, Any], project: str) -> dict[str, Any] | None:
             ends = [x for x in (rec.get("named_unknown_until"),
                                 rec.get("named_overflow_until")) if x is not None]
             unknown = max(ends) if ends else None
-    return {"transcripts": gone, "skipped": skipped,
+    tail = lu.get("settle_s")
+    return {"transcripts": gone, "skipped": skipped, "subagents": subs,
+            "subagent_skipped": sub_skipped,
             "uncounted": {"named": sorted(rec.get("named") or []) if rec.get("by_model")
-                          else [], "unknown_until": unknown}}
+                          else [], "unknown_until": unknown},
+            "tail_s": DEFAULT_TAIL_S if tail is None else float(tail)}
 
 
 def order_last(state: dict[str, Any], order_id: str) -> float | None:
@@ -235,15 +257,29 @@ def _overlaps(start: float | None, until: float | None, lo: float, hi: float) ->
 
 
 def lost_gaps(lost: dict[str, Any] | None, order_id: str, lo: float, hi: float) -> list[str]:
-    """The gaps `lost` (`lost_data`) puts on an order whose life is `lo`..`hi`: only what
-    could concern it, i.e. lost in a period overlapping its life, or calls whose turns
-    named it"""
+    """The gaps `lost` (`lost_data`) puts on an order whose life is `lo`..`hi` (its push to
+    its end or the lead's last counted call naming it): only what could concern it. A period
+    counts when it overlaps the order's life, widened by `SKEW_S` before and by the tail
+    (`tail_s`) plus `SKEW_S` after; a subagent file whose spawning turn is known concerns
+    exactly that turn's orders; calls past the id bound concern the orders their turns
+    named. Lead turns naming an order later than the tail are counted when read, but cannot
+    be detected when lost"""
     if lost is None:
         return []
+    lo, hi = lo - SKEW_S, hi + float(lost.get("tail_s") or 0.0) + SKEW_S
+
+    def concerns(x: dict[str, Any]) -> bool:
+        if x.get("orders") is not None:
+            return order_id in x["orders"]
+        return _overlaps(x.get("from"), x.get("until"), lo, hi)
+
     out = []
-    if any(_overlaps(x["from"], x["until"], lo, hi) for x in lost["transcripts"]):
+    if any(concerns(x) for x in lost["transcripts"]):
         out.append("lead_transcript_missing")
-    if any(_overlaps(x["from"], x["until"], lo, hi) for x in lost["skipped"]):
+    if any(concerns(x) for x in lost["subagents"]):
+        out.append("lead_subagents_lost")
+    if (any(concerns(x) for x in lost["skipped"])
+            or any(order_id in (x.get("orders") or []) for x in lost["subagent_skipped"])):
         out.append("skipped_lines")
     u = lost["uncounted"]
     if order_id in u["named"] or (u["unknown_until"] is not None

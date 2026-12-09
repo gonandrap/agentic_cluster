@@ -190,7 +190,9 @@ model call (`src/cluster/thin_client/leadcost.py`):
   just before it) is read again from its start (`resets`); its calls already counted are skipped
   by id. A line longer than 32 MiB is skipped unparsed, streamed past, never held whole
   (`skipped_lines`, with when: `skipped_spans`); a missing file is marked `missing`, with when it was
-found gone and what it lost (`gone_at`, `lost`: null when it had been read to its end). Calls past
+found gone and the period of data it may have taken uncounted (`gone_at`, `lost_periods`; none
+when the last read had read it to its end and seen it unmodified for a day: `quiet`), lead
+subagent files likewise, with the orders of their spawning turn. Calls past
 the id bound keep the orders their turns named (`named`). `cluster report` makes each a gap only of
 the orders it could concern (design 2.5 "Order cost"). None of these fails the loop or a report.
 - **Lock and budget.** The transcripts are read outside the state's lock, on a snapshot, at most
@@ -272,7 +274,8 @@ ignored, uncounted: {project: {by_model, subagent_by_model, sessions, last}}, (`
 `named`, `named_unknown_until`, `named_overflow_until`), transcripts: {path: {session_id, projects,
 leads, offset, size, ino, tail, skipping, skipped_lines, skipped_spans, read_through, open, carry,
 turns, subagents, held: {other: {order_id: counts}, ignored: {project: counts}}, missing, gone_at,
-lost, resets, mtime, pruned}}, seen_bytes, resume_at, read_at}`;
+lost_periods, quiet, resets, mtime, pruned}}, seen_bytes, resume_at, read_at, settle_s}` (a
+subagent cursor also keeps `size, read_through, missing, gone_at, lost_periods, quiet`);
 `by_model`: `{model: {input, output, cache_read, cache_write, cache_write_5m, cache_write_1h,
 cache_write_unsplit, api_units}}`, 720720 units per call). Sightings wait in `lead_calls.jsonl`
 (append only) until the loop folds them; the counted message ids are in `lead_seen.bin`. An order record also keeps its `cluster_id` (from its events). It is rewritten

@@ -1012,22 +1012,26 @@ def _ended_order(conn, tmp_path) -> None:
     f.ev(conn, "cluster_state", 2000, **{"from": "running", "to": "merged", "reason": "merged"})
 
 
+#: o-1 lives from T0 + 1000 to T0 + 2000 (`_ended_order`); with the default tail (600 s) and
+#: the clock-skew margin (300 s) a lost period concerns it when it overlaps T0 + 700..2900
+GONE = {"missing": True, "gone_at": f.T0 + 3000}
+
+
+def _lp(a: float | None, b: float) -> dict[str, Any]:
+    return {**GONE, "lost_periods": [{"from": None if a is None else f.T0 + a,
+                                      "until": f.T0 + b}]}
+
+
 @pytest.mark.parametrize("transcript,gap", [
-    # gone after being read to its end: nothing lost, whatever the order
-    ({"missing": True, "gone_at": f.T0 + 1500, "lost": None}, False),
-    # gone with unread data from a period inside the order's life
-    ({"missing": True, "gone_at": f.T0 + 1500, "lost": {"from": f.T0 + 1400,
-                                                        "until": f.T0 + 1500}}, True),
-    # ... from a period before it was pushed, or after it ended
-    ({"missing": True, "gone_at": f.T0 + 900, "lost": {"from": f.T0 + 100,
-                                                       "until": f.T0 + 900}}, False),
-    ({"missing": True, "gone_at": f.T0 + 3000, "lost": {"from": f.T0 + 2500,
-                                                        "until": f.T0 + 3000}}, False),
-    # ... from an unknown start up to after its push: it could name it
-    ({"missing": True, "gone_at": f.T0 + 3000, "lost": {"from": None,
-                                                        "until": f.T0 + 3000}}, True),
-    # marked missing before the client kept when: could be any order up to its read
-    ({"missing": True}, True)])
+    (GONE, False),  # gone after being seen read to its end and quiet: nothing lost
+    (_lp(1400, 1500), True),  # data possibly lost while the order lived
+    (_lp(100, 600), False),  # before it was pushed
+    (_lp(100, 800), True),  # ... but within the clock-skew margin of its push
+    (_lp(2100, 2120), True),  # 2 minutes after its merge: lead turns may still name it
+    (_lp(4000, 4500), False),  # long after its end
+    (_lp(None, 3000), True),  # an unknown start, gone after its push: could name it
+    (_lp(None, 600), False),  # ... gone before its push
+    ({"missing": True}, True)])  # marked missing by an older client: up to its read
 def test_a_gone_transcript_is_a_gap_only_of_the_orders_its_lost_data_could_name(
         conn, tmp_path, cli, cluster_home, transcript, gap):
     _ended_order(conn, tmp_path)
@@ -1040,21 +1044,46 @@ def test_a_gone_transcript_is_a_gap_only_of_the_orders_its_lost_data_could_name(
 def test_the_lead_naming_an_order_after_it_ended_extends_its_life(conn, tmp_path, cli,
                                                                   cluster_home):
     _ended_order(conn, tmp_path)
-    lost = {"missing": True, "gone_at": f.T0 + 3000,
-            "lost": {"from": f.T0 + 2500, "until": f.T0 + 3000}}
-    _lost_state(cluster_home, transcript=lost, last=f.T0 + 2600)
+    _lost_state(cluster_home, transcript=_lp(4000, 4500))
+    assert "lead_transcript_missing" not in _report(cli)["cost"]["known_gaps"]
+    _lost_state(cluster_home, transcript=_lp(4000, 4500), last=f.T0 + 3500)
     assert "lead_transcript_missing" in _report(cli)["cost"]["known_gaps"]
 
 
+def _lead_sub(orders: list[str] | None, a: float | None, b: float,
+              **more: Any) -> dict[str, Any]:
+    return {"subagents": {"agent-x.jsonl": {
+        "orders": orders, "offset": 10, "missing": True, "gone_at": f.T0 + b,
+        "lost_periods": [{"from": None if a is None else f.T0 + a, "until": f.T0 + b,
+                          "orders": orders}], **more}}}
+
+
 @pytest.mark.parametrize("transcript,gap", [
-    ({"skipped_lines": 2, "skipped_spans": [[f.T0 + 100, f.T0 + 900, 2]]}, False),
-    ({"skipped_lines": 2, "skipped_spans": [[f.T0 + 100, f.T0 + 900, 1],
+    (_lead_sub(["o-1"], None, 9000), True),  # its spawning turn named the order
+    (_lead_sub(["o-2"], None, 9000), False),  # ... another order
+    (_lead_sub([], None, 9000), False),  # ... none: no order's
+    (_lead_sub(None, 1500, 1600), True),  # spawning turn not known: by time
+    (_lead_sub(None, 4000, 4500), False)])
+def test_a_lost_lead_subagent_file_is_a_gap_of_the_orders_it_could_concern(
+        conn, tmp_path, cli, cluster_home, transcript, gap):
+    _ended_order(conn, tmp_path)
+    _lost_state(cluster_home, transcript=transcript)
+    c = _report(cli)["cost"]
+    assert ("lead_subagents_lost" in c["known_gaps"]) is gap
+    assert c["usd_complete"] is (not gap)
+
+
+@pytest.mark.parametrize("transcript,gap", [
+    ({"skipped_lines": 2, "skipped_spans": [[f.T0 + 100, f.T0 + 600, 2]]}, False),
+    ({"skipped_lines": 2, "skipped_spans": [[f.T0 + 100, f.T0 + 600, 1],
                                             [f.T0 + 1500, f.T0 + 1600, 1]]}, True),
-    ({"skipped_lines": 1, "skipped_spans": [[None, f.T0 + 900, 1]]}, False),
-    ({"skipped_lines": 1}, True)])  # skipped before their times were kept: up to the read
-def test_skipped_lead_lines_are_a_gap_only_of_the_orders_alive_then(conn, tmp_path, cli,
-                                                                    cluster_home,
-                                                                    transcript, gap):
+    ({"skipped_lines": 1, "skipped_spans": [[f.T0 + 100, f.T0 + 800, 1]]}, True),  # skew
+    ({"skipped_lines": 1, "skipped_spans": [[None, f.T0 + 600, 1]]}, False),
+    ({"skipped_lines": 1}, True),  # skipped before their times were kept: up to the read
+    ({"subagents": {"agent-x.jsonl": {"orders": ["o-1"], "skipped_lines": 1}}}, True),
+    ({"subagents": {"agent-x.jsonl": {"orders": ["o-2"], "skipped_lines": 1}}}, False)])
+def test_skipped_lead_lines_are_a_gap_only_of_the_orders_they_could_concern(
+        conn, tmp_path, cli, cluster_home, transcript, gap):
     _ended_order(conn, tmp_path)
     _lost_state(cluster_home, transcript=transcript)
     c = _report(cli)["cost"]
@@ -1066,7 +1095,8 @@ def test_skipped_lead_lines_are_a_gap_only_of_the_orders_alive_then(conn, tmp_pa
     ({"named": []}, False),  # of turns naming none: no order's
     ({"named": ["o-1"]}, True),
     ({}, True),  # counted before `named` was kept, the last one after its push
-    ({"last": f.T0 + 900}, False),  # ... the last one before its push
+    ({"last": f.T0 + 600}, False),  # ... the last one before its push
+    ({"last": f.T0 + 900}, True),  # ... within the clock-skew margin of it
     ({"named": [], "named_unknown_until": f.T0 + 1200}, True)])
 def test_uncounted_lead_calls_are_a_gap_only_of_the_orders_they_could_name(
         conn, tmp_path, cli, cluster_home, uncounted, gap):

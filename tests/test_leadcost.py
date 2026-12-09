@@ -277,27 +277,56 @@ def test_missing_and_rewritten_transcripts_do_not_fail(tmp_path, claude_home):
     assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 2
 
 
-def test_a_transcript_gone_after_being_read_to_its_end_lost_nothing(tmp_path, claude_home):
-    """Claude Code deletes old transcripts after its retention period: one read to its end
-    with every turn counted is not missing data"""
+def _gaps(data: dict[str, Any], oid: str, lo: float, hi: float) -> list[str]:
+    """The lost-data gaps the report would put on `oid`, living `lo`..`hi`"""
+    return leadview.lost_gaps(leadview.lost_data(data, "p"), oid, lo, hi)
+
+
+def test_a_transcript_quiet_for_a_day_then_deleted_lost_nothing(tmp_path, claude_home):
+    """Claude Code deletes old transcripts after its retention period (whole days): one seen
+    read to its end and unmodified for `GONE_QUIET_S` is not missing data"""
     path = transcript_for(claude_home, SID)
     path.write_text(prompt("o-1", 0) + call("g1", 1) + prompt("bye", 50) + call("g2", 51))
-    old(path)
+    old(path, leadcost.GONE_QUIET_S + 60)
     data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
     fold_lines(data, tmp_path)
     rd(data)
+    t = data["lead_usage"]["transcripts"][str(path)]
+    assert t["quiet"] is True
     path.unlink()
     rd(data, NOW + 100)
-    t = data["lead_usage"]["transcripts"][str(path)]
-    assert t["missing"] is True and t["gone_at"] == NOW + 100 and t["lost"] is None
-    lost = leadview.lost_data(data, "p")
-    assert lost is not None and lost["transcripts"] == []
+    assert t["missing"] is True and t["gone_at"] == NOW + 100 and "lost_periods" not in t
+    assert leadview.lost_data(data, "p")["transcripts"] == []  # type: ignore[index]
+    assert _gaps(data, "o-1", T0, NOW) == []
     rd(data, NOW + 200)  # found gone again: when it went is kept
     assert t["gone_at"] == NOW + 100
 
 
-def test_a_transcript_gone_with_data_never_counted_keeps_the_period_it_could_cover(
-        tmp_path, claude_home):
+def test_lines_appended_after_the_last_read_then_deleted_are_possibly_lost(tmp_path,
+                                                                           claude_home):
+    """Read to its end is no proof: a turn naming o-1 appended after the read and deleted
+    before the next one was never counted"""
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("o-1", 0) + call("g1", 1))
+    old(path)  # quiet for an hour: not the day it takes
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    t = data["lead_usage"]["transcripts"][str(path)]
+    assert t["offset"] == t["size"] and "quiet" not in t
+    with open(path, "a") as fh:
+        fh.write(prompt("o-1 again", 10_010) + call("g2", 10_011))
+    os.utime(path, (NOW + 10, NOW + 10))
+    path.unlink()
+    rd(data, NOW + 60)
+    assert t["lost_periods"] == [{"from": NOW - 3600, "until": NOW + 60}]
+    assert totals(data["lead_usage"]["orders"]["o-1"])["api_calls"] == 1  # g2 never counted
+    assert _gaps(data, "o-1", NOW - 100, NOW + 30) == ["lead_transcript_missing"]
+    # an order that ended (plus the tail and the skew margin) before that period: untouched
+    assert _gaps(data, "o-1", T0, NOW - 3600 - 600 - 300 - 1) == []
+
+
+def test_a_transcript_growing_when_deleted_lost_from_its_open_turn(tmp_path, claude_home):
     path = transcript_for(claude_home, SID)
     path.write_text(prompt("o-1", 0) + call("g1", 1) + prompt("o-1 again", 50)
                     + call("g2", 51) + '{"type": "user", "partial')  # no newline yet
@@ -307,24 +336,105 @@ def test_a_transcript_gone_with_data_never_counted_keeps_the_period_it_could_cov
     path.unlink()
     rd(data, NOW + 100, settle_s=10**9)
     t = data["lead_usage"]["transcripts"][str(path)]
-    assert t["lost"] == {"from": T0 + 50, "until": NOW + 100}
-    lost = leadview.lost_data(data, "p")
-    assert lost is not None and lost["transcripts"] == [
-        {"session_id": SID, "from": T0 + 50, "until": NOW + 100}]
+    assert t["lost_periods"] == [{"from": T0 + 50, "until": NOW + 100}]
+    assert _gaps(data, "o-1", T0, T0 + 100) == ["lead_transcript_missing"]
+    assert _gaps(data, "o-1", NOW + 1000, NOW + 2000) == []  # pushed after it went
 
 
-def test_a_transcript_marked_missing_before_its_time_was_kept_is_dated_now(tmp_path,
-                                                                           claude_home):
+def test_a_transcript_marked_missing_by_an_older_client_is_dated_now(tmp_path, claude_home):
     gone = str(transcript_for(claude_home, SID2))
     data = state_with(ORDERS, {"o-1": [(SID2, gone)]})
     fold_lines(data, tmp_path)
     rd(data)
     t = data["lead_usage"]["transcripts"][gone]
-    for k in ("gone_at", "lost"):  # as an older client left it
-        t.pop(k)
-    t.pop("size", None)
+    for k in ("gone_at", "lost_periods", "size", "quiet"):  # as an older client left it
+        t.pop(k, None)
+    assert _gaps(data, "o-1", T0, T0 + 1) == ["lead_transcript_missing"]  # up to its read
     rd(data, NOW + 100)
-    assert t["lost"] == {"from": None, "until": NOW + 100}
+    assert t["lost_periods"] == [{"from": None, "until": NOW + 100}]
+    assert _gaps(data, "o-1", NOW + 1000, NOW + 2000) == []
+
+
+def test_a_lead_subagent_file_lost_mid_read_is_a_gap_of_its_turns_orders(tmp_path,
+                                                                         claude_home):
+    path = transcript_for(claude_home, SID)
+    path.write_text(prompt("verify the final PR of o-2", 0)
+                    + call("c1", 1, command="spawn a reviewer")
+                    + result("done", 500, extra={"agentId": "abc123def"})
+                    + prompt("now o-1", 600) + call("c2", 601))
+    sub = path.with_suffix("") / "subagents" / "agent-abc123def.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text(prompt("review PR 12", 2) + call("s1", 3, inp=100))
+    old(path)
+    data = state_with(ORDERS, {"o-2": [(SID, str(path))], "o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    rd(data)
+    cur = data["lead_usage"]["transcripts"][str(path)]["subagents"][sub.name]
+    assert cur["orders"] == ["o-2"]
+    with open(sub, "a") as fh:  # it goes on, and is deleted before the next read
+        fh.write(call("s2", 4, inp=200))
+    sub.unlink()
+    rd(data, NOW + 60)
+    assert cur["missing"] is True and cur["lost_periods"][0]["orders"] == ["o-2"]
+    assert _gaps(data, "o-2", T0, NOW) == ["lead_subagents_lost"]
+    assert _gaps(data, "o-1", T0, NOW) == []  # the spawning turn named only o-2
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_no_read_append_delete_sequence_leaves_an_unread_order_line_undetected(
+        tmp_path, claude_home, seed):
+    """Any sequence of appends (turns naming o-1 or none), reads, deletions and time passing:
+    whenever a call of a turn naming o-1 was never counted, o-1 (alive throughout) gets
+    `lead_transcript_missing`. The one sequence the quiet rule cannot see is excluded, as
+    documented: a file seen read to its end and quiet for `GONE_QUIET_S`, appended to, then
+    deleted before the next read (Claude Code's retention deletes only files idle that long)"""
+    import random
+    rnd = random.Random(seed)
+    path = transcript_for(claude_home, SID)
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    now, written, n = NOW, 0, 0
+    appended_since_quiet = False
+    for _ in range(30):
+        op = rnd.choice(["append", "append", "poll", "poll", "delete", "wait"])
+        t = data.get("lead_usage", {}).get("transcripts", {}).get(str(path), {})
+        if op == "append":
+            n += 1
+            named = rnd.random() < 0.6
+            with open(path, "a") as fh:
+                fh.write(prompt("work on o-1" if named else "chat", now - T0)
+                         + call(f"m{seed}-{n}", now - T0 + 1, inp=1))
+            os.utime(path, (now, now))
+            written += named
+            appended_since_quiet = bool(t.get("quiet"))
+        elif op == "poll":
+            rd(data, now, settle_s=rnd.choice([0, 10**9]))
+            appended_since_quiet = False
+        elif op == "delete" and path.exists():
+            if appended_since_quiet:
+                continue  # the documented blind spot
+            path.unlink()
+        elif op == "wait":
+            now += rnd.choice([5, 60, 3600, 2 * leadcost.GONE_QUIET_S])
+    now += 1
+    rd(data, now, settle_s=0)  # a last read settles what is still there
+    counted = totals(data["lead_usage"]["orders"].get("o-1", {}))["api_calls"]
+    assert counted <= written
+    if counted < written:
+        assert "lead_transcript_missing" in _gaps(data, "o-1", T0, now)
+
+
+def test_the_property_sequences_do_lose_lines(tmp_path, claude_home):
+    """The generator above reaches real losses (not a vacuous property): a fixed sequence"""
+    path = transcript_for(claude_home, SID)
+    data = state_with(ORDERS, {"o-1": [(SID, str(path))]})
+    fold_lines(data, tmp_path)
+    path.write_text(prompt("work on o-1", 0) + call("q1", 1, inp=1))
+    os.utime(path, (NOW, NOW))
+    path.unlink()
+    rd(data, NOW + 60, settle_s=0)
+    assert data["lead_usage"]["orders"].get("o-1") is None
+    assert _gaps(data, "o-1", T0, NOW + 60) == ["lead_transcript_missing"]
 
 
 def test_a_turn_naming_no_order_of_several_projects_is_split_between_them(tmp_path,
