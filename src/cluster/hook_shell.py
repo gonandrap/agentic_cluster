@@ -37,6 +37,12 @@ _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.S)
 #: The start of an array assignment, `NAME=(` / `NAME+=(`
 _ARRAY = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=")
+#: A word so far that ends where an assignment value, or one of its `:` elements, starts
+_VALUE_ELEMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=(?:.*:)?", re.S)
+#: What may follow a `~` that names the home directory
+_TILDE_END = frozenset({"", "/", " ", "\t", "\n", ";", "&", "|", ")", ":", "<", ">"})
+#: In an array's body: an element that starts with zsh's `=prog` or a `~name`
+_ARRAY_ZSH = re.compile(r"(?:^|[\s(:])(?:=[\w./(-]|~(?![/\s:)]|$|[+-](?:[/\s:)]|$)))")
 _ANSI = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b",
          "f": "\f", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 MAX_NESTED = 64
@@ -134,6 +140,12 @@ class _Lexer:
         self.buf.append(text)
         self.quoted_in_word = self.quoted_in_word or quoted
 
+    def value_element(self) -> bool:
+        """At the start of an assignment value or of one of its `:`-separated elements
+        (`X=`, `X+=`, `a[1]=`, `PATH=a:`): zsh applies `~` and `=` expansion there, in a
+        prefix assignment as in a typeset-family argument"""
+        return self.started and bool(_VALUE_ELEMENT.fullmatch("".join(self.buf)))
+
     def end_word(self) -> None:
         if not self.started:
             return
@@ -203,19 +215,26 @@ class _Lexer:
                 self.dollar(in_dq=False)
             elif c == "`":
                 self.backtick()
-            elif c == "~" and (not self.started or (self.buf and self.buf[-1].endswith("="))):
+            elif c == "~" and (not self.started or (self.buf and self.buf[-1].endswith("="))
+                               or self.value_element()):
                 nxt = s[self.i + 1] if self.i + 1 < n else ""
-                if nxt in ("", "/", " ", "\t", "\n", ";", "&", "|", ")", ":"):
+                after = s[self.i + 2] if self.i + 2 < n else ""
+                if nxt in _TILDE_END:
                     self.add(self.vars.get("HOME", OPAQUE))
+                elif nxt in "+-" and after in _TILDE_END:
+                    self.add(OPAQUE)  # `~+` / `~-`: the working directory, the previous one
+                    self.i += 1
                 else:
-                    self.add(OPAQUE)  # ~user
-                    while self.i + 1 < n and re.match(r"[\w.-]", s[self.i + 1]):
-                        self.i += 1
+                    # `~name`: another user's home, or a zsh named directory (`d=...; ~d`),
+                    # `~+1` a directory stack entry, `~$x` one named after expansion
+                    raise ZshSyntax("`~name` (another user's home or a zsh named directory)")
                 self.i += 1
             elif c in ";&|()<>":
                 self.operator()
-            elif c == "=" and not self.started and re.match(r"=[\w./(-]", s[self.i:]):
-                raise ZshSyntax("`=prog` at a word's start (zsh's program path expansion)")
+            elif c == "=" and (not self.started or self.value_element()) and re.match(
+                    r"=[\w./(-]", s[self.i:]):
+                raise ZshSyntax("`=prog` at a word's or an assignment value's start (zsh's "
+                                "program path expansion)")
             else:
                 self.add(c)
                 self.glob_in_word = self.glob_in_word or c in "*?["
@@ -292,6 +311,8 @@ class _Lexer:
             self.nest(sub)
         if ZSH_DOLLAR.search(body):
             raise ZshSyntax("a zsh expansion in an array")
+        if _ARRAY_ZSH.search(re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", "", body)):
+            raise ZshSyntax("`=prog` or `~name` in an array")
         self.add(OPAQUE)
         self.i = end + 1
 
@@ -432,7 +453,8 @@ class _Lexer:
                 raise ParseError(f"here-document not closed by {delim!r}")
             body = "\n".join(lines)
             cmd.heredocs.append(body)
-            if expand and ZSH_DOLLAR.search(body):
+            # `\$[` is a literal `$[` in an unquoted here-document; `\\$[` is not
+            if expand and ZSH_DOLLAR.search(re.sub(r"\\.", "", body, flags=re.S)):
                 raise ZshSyntax("a zsh expansion in a here-document")
             if expand:
                 for sub in substitutions(body):
@@ -521,8 +543,126 @@ def unstable_names(src: str, seeded: frozenset[str] = frozenset()) -> frozenset[
     return frozenset(out)
 
 
+def brace_expansion(raw: str) -> bool:
+    """Whether a word's source holds a brace expansion the shell performs: an unquoted `{`
+    with an unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`); `${x,,}` and gh's
+    placeholders (`{owner}`) are none. One pass over the text"""
+    frames: list[list[bool]] = []  # [after a `$`, holds a separator]
+    i, n = 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            end = raw.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and raw[i] != '"':
+                i += 2 if raw[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "{":
+            frames.append([i > 0 and raw[i - 1] == "$", False])
+        elif c == "}" and frames:
+            param, sep = frames.pop()
+            if sep and not param:
+                return True
+        elif frames and (c == "," or (c == "." and raw.startswith("..", i))):
+            frames[-1][1] = True
+        i += 1
+    return False
+
+
+_RANGE = re.compile(r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?|([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?")
+
+
+class _TooMany(Exception):
+    pass
+
+
+def _range(inner: str, limit: int) -> list[str] | None:
+    m = _RANGE.fullmatch(inner)
+    if not m:
+        return None
+    if m.group(1) is not None:
+        a, b = int(m.group(1)), int(m.group(2))
+        width = max(len(m.group(1)), len(m.group(2))) if re.match(
+            r"-?0\d", m.group(1)) or re.match(r"-?0\d", m.group(2)) else 0
+        step_text = m.group(3)
+    else:
+        a, b, width, step_text = ord(m.group(4)), ord(m.group(5)), 0, m.group(6)
+    step = abs(int(step_text or 1)) or 1
+    if abs(b - a) // step + 1 > limit:
+        raise _TooMany
+    seq = range(a, b + 1, step) if a <= b else range(a, b - 1, -step)
+    if m.group(1) is None:
+        return [chr(x) for x in seq]
+    return [str(x).zfill(width) if width else str(x) for x in seq]
+
+
+def _first_brace(t: str, limit: int) -> tuple[int, int, list[str]] | None:
+    i = 0
+    while True:
+        i = t.find("{", i)
+        if i < 0:
+            return None
+        if i > 0 and t[i - 1] == "$":
+            i += 1
+            continue
+        depth, cuts, j = 0, [], i
+        while j < len(t):
+            c = t[j]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif c == "," and depth == 1:
+                cuts.append(j)
+            j += 1
+        if j >= len(t):
+            return None
+        if cuts:
+            bounds = [i, *cuts, j]
+            return i, j, [t[bounds[k] + 1:bounds[k + 1]] for k in range(len(bounds) - 1)]
+        alts = _range(t[i + 1:j], limit)
+        if alts is not None:
+            return i, j, alts
+        i += 1
+
+
+def brace_words(text: str, limit: int = 256) -> list[str] | None:
+    """The words a brace expansion makes of `text`, as bash and zsh do (`x{a,b}` as `xa`
+    `xb`, nested, `{1..3}` and `{a..c}` ranges); None past `limit` words or 1024 characters"""
+    if len(text) > 1024:
+        return None
+    out: list[str] = []
+    todo = [text]
+    try:
+        while todo:
+            t = todo.pop()
+            m = _first_brace(t, limit)
+            if m is None:
+                out.append(t)
+            else:
+                s, e, alts = m
+                todo.extend(t[:s] + a + t[e + 1:] for a in reversed(alts))
+            if len(out) + len(todo) > limit:
+                return None
+    except _TooMany:
+        return None
+    return out
+
+
 def expand_braces(text: str, limit: int = 64) -> list[str]:
-    """`a{b,c}d` as `abd`, `acd` (one level at a time, at most `limit` results)"""
+    """`a{b,c}d` as `abd`, `acd`, for reading a word as paths (at most `limit` results)"""
+    words = brace_words(text, limit)
+    if words is not None:
+        return words
     out, todo = [], [text]
     while todo and len(out) + len(todo) <= limit:
         t = todo.pop()
