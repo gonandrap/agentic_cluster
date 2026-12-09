@@ -2,7 +2,7 @@
 woken only for an item that concerns it and that it did not cause, at most every
 `lead_wake_floor_s`, and after `lead_wake_tries` wakes that left its cursor still only with the
 standard delay (F6); a hosted session whose Stop was lost is ended by reconcile (F14); a
-vendor whose hook self-test fails pauses only its own orders (F16, D39 amended)"""
+vendor whose hook self-test fails pauses only its own orders (F16, D59)"""
 
 import json
 import sys

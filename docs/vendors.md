@@ -1,7 +1,6 @@
 # Vendors: sessions on Claude Code, Codex and Antigravity
 
-Status: design for the build on branch `worktree-vendor-agnostic`. The decisions and their reasons
-are in [decisions/2026-12-07-vendor-agnostic.md](decisions/2026-12-07-vendor-agnostic.md).
+The decisions and their reasons are in [decisions/vendor-agnostic.md](decisions/vendor-agnostic.md).
 `docs/design.md` stays the source of truth for the contract and the Claude behaviour; this document
 specifies what changes.
 
@@ -93,7 +92,7 @@ the supervisor, survives the supervisor like the Claude daemon does).
   then all that keeps a session from it. So nothing in it decides anything: the adapter sends the host its launch on stdin (`host run <dir>
   --stdin`: the composed spec, the CLI's files, the vendor session id from the store), the host
   keeps it in memory and rewrites `config.toml` and `hooks.json` before every turn. A host
-  without a launch exits. `spec.json` is for show only (D47).
+  without a launch exits. `spec.json` decides nothing for its own host (D47).
 - Loop: take the next message; run one CLI turn (`start` argv for the first, `resume` argv after);
   read the CLI's JSON event stream; record the vendor session id from its first event; append
   canonical transcript entries with usage; at the turn's end run the canonical `Stop` (or
@@ -110,31 +109,33 @@ the supervisor, survives the supervisor like the Claude daemon does).
   turn; SIGTERM would orphan it), waits `CHILD_GRACE_S`, then SIGKILLs, pid by pid, what is left
   of the tree, then the CLI's own group. A SIGINT stop has no terminal event: it is recorded as
   a stop, never a failure; stdout is read to its end in every path.
-  `remove`: delete the host directory. `roster`: one `RosterRow` per host directory, `pid`
+  `remove`: stop the host, delete the files it composed in a shared tree (D91), then the host
+  directory except `transcript.jsonl`, leaving a `removed` marker (D89). `roster`: one `RosterRow` per host directory, `pid`
   present only while the host is live.
 - A crashed host is not restarted by anything but the supervisor: reconcile's existing path for
   a session with no pid resumes it, with no restart window (`self_restarts` false, D31). A
   resume of an idle host does not stop it first (`host_between_turns`).
 - Liveness: a host is live exactly while it holds `host.lock` (`flock`, probed without
   blocking). A pid from `state.json` is signalled only when the lock is held, the pid leads its
-  group, started when recorded (`ps -o lstart=`) and runs `host run <this directory>` (D48). A
-  turn a dead host left running is killed (SIGKILL) only after the same checks plus: it runs
-  the CLI, its command line carries the session's own markers (the host directory, in the
-  `-c shell_environment_policy.set.CLUSTER_HOST_DIR=...` override, and its `-C <cwd>`), and
-  its parent is init or this directory's verified host (D49). Then only the processes that
+  group, started when recorded (D83) and its command line holds `host`, `run` and this
+  directory (D48). A turn a dead host left running (no host holds the lock) is killed (SIGKILL)
+  only when the recorded CLI is above pid 1, not ours, started when recorded, runs the CLI, its
+  command line carries the session's own markers (Codex: the host directory, in the
+  `-c shell_environment_policy.set.CLUSTER_HOST_DIR=...` override, and its `-C <cwd>`; agy:
+  `--log-file <host dir>/agy.log`), and its parent is init or this directory's verified host
+  (D71). Then only the processes that
   are its descendants at that moment, by parent chain (a snapshot taken then, never a record),
   each by its pid, and only when it is the same process, started no earlier than the turn and
   is not the caller, its group or an ancestor; then the CLI's own live group. A CLI that is
   gone, or runs on unverified, means nothing is killed: its tool commands are left running and
   the log says so (D71). A recorded group id is never signalled. A host stopping its own turn
-  uses its in-memory snapshot. `remove` keeps
-  `transcript.jsonl` and leaves a `REMOVED` marker (D37).
-- Timeouts: a turn with no output on stdout or stderr for `turn_idle_timeout_min` minutes (the
-  bundle's `vendors.<name>.turn_idle_timeout_min`, else `CLUSTER_TURN_IDLE_TIMEOUT_MIN`, else 30)
-  is killed with its tree and fails as `turn_timeout`. A stop waits `CHILD_GRACE_S` after the
+  uses its in-memory snapshot.
+- Timeouts: a turn with no output on stdout or stderr for the idle timeout (minutes:
+  `CLUSTER_TURN_IDLE_TIMEOUT_MIN` in the host's environment, else the bundle's
+  `vendors.<name>.turn_idle_timeout_min`, else 30) is killed with its tree and fails as `turn_timeout`. A stop waits `CHILD_GRACE_S` after the
   adapter's stop signal, then SIGKILLs the tree and the CLI's group (D50, D62).
 - The turn's end: the host runs the canonical Stop with backoff while the store is locked;
-  reconcile ends a turn whose end was still lost (F14, D57).
+  reconcile ends a turn whose end was still lost (D57).
 - Failure in a turn: the adapter maps the stream's error or the CLI's stderr to `usage_limit`
   (with the reset time when the text has one) or `auth_failed`; the host writes the canonical
   transcript entry that `sessions.turn_usage_limit` reads and reports `StopFailure`, so the order
@@ -155,15 +156,16 @@ the stdin payload to the canonical one, runs today's logic, and translates the r
 | Tool names | canonical | shell tools (`shell`, `exec_command`, ...) to `Bash`; `apply_patch` to one `Write` (`Add File`) or `Edit` per patch header path (D38); `view_image` to `Read`; `mcp__*` | as the hook sees them (not the init event's list): `run_command` to `Bash`; `read_file` to `Read`; `write_file` to `Write`; `edit_file` to `Edit`; `manage_task` `list`/`status`/`kill` and `update_steps` harmless; every other tool refused, MCP included |
 
 **Unmapped tools are refused** for Codex and `agy`, except a short per-vendor list of tools that
-neither write nor run anything (plan and todo tools, read-only search inside the tree). Sub-agent
-tools (`spawn_agent`, `invoke_subagent`), browser tools and web tools are refused. A payload the
+neither write nor run anything (Codex: the plan and todo tools, the goal and clock tools; agy:
+`update_steps` and `manage_task` list/status/kill) (D11). Codex MCP tools go to the guard as
+`mcp__*`, as on Claude. Sub-agent tools (`spawn_agent`, `invoke_subagent`), browser tools and web
+tools are refused. A payload the
 adapter cannot read (an `apply_patch` with no parseable path) is refused.
 
 `guards.py` additionally protects, for every order whatever its vendor: `.codex/`, `.agents/`,
-`AGENTS.override.md` (written); `~/.codex`, `~/.gemini`, the user's resolved Codex home (named
+`.agent/`, `_agents/`, `_agent/`, `AGENTS.override.md` (written; D42); `~/.codex`, `~/.gemini`, the user's resolved Codex home (named
 on the hook command, D45) and the `$CODEX_HOME` of the hook's own environment, each by its
-given and its real path: never read and never written, by any tool (`vendor_home`; D54
-reverses D46); a shell word expanding `$CODEX_HOME` is refused as the home is; the session
+given and its real path: never read and never written, by any tool (`vendor_home`; D54); a shell word expanding `$CODEX_HOME` is refused as the home is; the session
 host directories (no read, no write); and refuses `codex` and `agy` as child programs, as it
 refuses `claude`, and `apply_patch`/`applypatch` as a program anywhere on a line
 (`apply_patch_shell`). Whatever the vendor, the guard also refuses the zsh-only constructs that
@@ -216,7 +218,7 @@ rewrites it before every turn (each turn is a new process); the hook itself runs
 sandbox, as the user.
 
 A Codex shell call is a patch only in two plain forms: the argv `[apply_patch|applypatch,
-<patch>]`, or a script that is wholly one `apply_patch <<TAG` heredoc (D44). Every other shell
+<patch>]`, or a script that is wholly one `apply_patch <<TAG` heredoc (D51). Every other shell
 call naming `apply_patch` (after a `cd`, through a pipe, `$(...)`, `xargs`, a variable) is
 refused with a message telling the model to use the patch tool or the plain form (D51). Patch
 headers are read as Codex reads them: lines split on `\n` only, trimmed of Unicode
@@ -299,7 +301,7 @@ named under "Never").
   wakes that leave its read cursor still, only on design 3.4's `lead_unread_s` delay until the
   cursor moves (D56).
 - `mid_turn_mail`: Codex true (probed: PostToolUse `additionalContext` reaches the model;
-  D65 reverses D34), so mail to a working Codex session goes with its next tool call's
+  D65), so mail to a working Codex session goes with its next tool call's
   PostToolUse, as for Claude. `agy` false: its mail waits for the turn end, then goes by
   resume.
 - The Codex lead's prompt says to end the turn and, once woken, run `cluster wait --timeout 10`
@@ -340,7 +342,7 @@ named under "Never").
   files is found in them before or after a turn (D81). A sibling host's file is accepted by the
   hash its `spec.json` records; that file is in the host directories, which the guard alone
   protects from an agy session (it has no sandbox). `GEMINI.md` and `AGENTS.md` between the cwd
-  and the tree's root, which agy loads as rules (D86): a worker's own task worktree is not
+  and the tree's root, which agy loads as rules (D88): a worker's own task worktree is not
   checked (a change there reaches only its own later turns, still under the hook); on every
   other tree (the clone, for the lead, reviewers, integrator) they are held to a baseline kept in
   the host directory, and any change before or after a turn pauses, named, whoever made it:
@@ -355,7 +357,7 @@ named under "Never").
   writes and reads them by descriptors from the tree down, never following a link, and kills
   what each turn left running: the descendants its snapshots saw (under `kill_tree`'s checks)
   and the whole process group each of them leads (a tool command runs in its own session, so
-  a process it orphaned at once, `(sleep N &)`, is reached through that group; D85). A process
+  a process it orphaned at once, `(sleep N &)`, is reached through that group; D62). A process
   that both forked away between two snapshots (one a second) and left its group (`setsid`,
   `nohup setsid`) is not seen and could still change the files between turns.
 - The pause for a changed hooks file is lifted only by the user's `resume` (the supervisor
@@ -367,8 +369,8 @@ named under "Never").
   each has its own agent file there, which its `remove` deletes (before its spec) unless
   its content changed (D91).
 - The CLI updates itself: `AGY_CLI_DISABLE_AUTO_UPDATE=1` is set on every turn, yet the CLI
-  still runs its updater in cluster turns. Seen twice: 1.5.25 to 1.5.26 during the build, and
-  in the e2e run (2026-12-08) 1.5.26 to 1.5.27 four seconds into a lead's first turn
+  still runs its updater in cluster turns: seen updating from 1.5.25 to 1.5.26, and from 1.5.26
+  to 1.5.27 four seconds into a lead's first turn (2026-12-08)
   (`last_check.timestamp` at the turn's start, `update_status.json` "Update successful", the
   binary replaced; later turns log "Last check was less than 15 minutes ago"). So the CLI the
   cluster runs can change under it between turns. After any version change, rerun
@@ -414,7 +416,7 @@ named under "Never").
   and its parent is init or the session's verified host. Sessions sharing one tree (the lead
   and reviewers in the clone) could still name each other's orphaned CLI by a forged
   `state.json`. A session runs as the user and can signal the user's processes by itself
-  anyway; the aim is only that the cluster is never the tool for it (D49). Where an init
+  anyway; the aim is only that the cluster is never the tool for it (D71). Where an init
   subreaper (not pid 1) adopts orphans (some Linux sessions), such a turn is not killed: it
   runs on until its own end.
 - A host that dies (SIGKILL, a crash) while its CLI also dies leaves the turn's tool commands
@@ -427,14 +429,13 @@ named under "Never").
 - Claude: unchanged behaviour, covered by the existing suite.
 - `agy` 1.5.25/1.5.26 (2026-12-08, the user's login, scratch trees): the facts in agy.py's
   ASSUMPTIONS block were probed one by one (evidence files named there), and
-  `scripts/probes/vendor_smoke.py agy` checks them again (all CONFIRMED on 1.5.26: see the
-  decision log D74-D79). The adapter was driven through the real session host (a worker in a
-  task worktree): an edit and a commit, a stop mid-turn (which left the tool command running:
-  fixed, D74), a resume of the same conversation; in an earlier run the hook refused the
-  model's `git push origin HEAD:trunk` (`push_other_branch`) and a write outside the tree
-  (that run's scratch was under the Claude config dir, so the rule was `claude_config`); in the
-  later run the model declined both by itself, so the hook was not reached. Not probed: the usage-limit and login-failure
-  texts as a turn prints them, a hook timeout, whether agy re-reads `hooks.json` mid-turn.
+  `scripts/probes/vendor_smoke.py agy` checks them again (all CONFIRMED on 1.5.26; decisions
+  D74 to D79). The adapter was driven through the real session host (a worker in a task
+  worktree): an edit and a commit, a stop mid-turn (the host kills the tool command agy leaves
+  behind, D62), a resume of the same conversation, and the hook refusing the model's
+  `git push origin HEAD:trunk` (`push_other_branch`) and a write outside the tree. Not probed:
+  the usage-limit and login-failure texts as a turn prints them, a hook timeout, whether agy
+  re-reads `hooks.json` mid-turn.
 - Codex: codex-cli 0.174.0 probed on the build machine (2026-12-08, scratch `CODEX_HOME`,
   tiny turns). Verified: payload shapes (shell calls as `Bash {command}`, `apply_patch
   {command}`, `tool_response` a string), a shell call's `cwd` being the command's, cumulative
@@ -443,17 +444,17 @@ named under "Never").
   `additionalContext` reaching the model, the writable roots a worktree commit needs
   (`[<clone>/.git/worktrees/<name>, <cluster home>]` commits; the clone's git reads work with
   `[<cluster home>]` alone; `[<cluster home>]` fails a commit in the clone, which no clone role
-  makes). The adapter is also tested against a fake that follows those facts. Before a real
-  order: run
-  `scripts/probes/vendor_smoke.py codex` and read its report. The `*` matcher is a gate: if it
-  does not match, no hook runs at all. Unverified and checked there: the raw key of the shell
+  makes). The adapter is also tested against a fake that follows those facts (D43).
+  `scripts/probes/vendor_smoke.py codex` was run against 0.174.0; run it again after a CLI
+  update and read its report. The `*` matcher is a gate: if it does not match, no hook runs at
+  all. Checked by the smoke script, not by the test suite: the raw key of the shell
   command (`cmd` or `command`), PreToolUse firing for `exec_command`, `write_stdin`,
   `apply_patch` and MCP tools, `apply_patch` input as a plain string, `cd X && apply_patch`
   interception and an `apply_patch` program on PATH, lenient patch headers, `CODEX_HOME` kept
   out of the shell, the untrusted project's `.codex/config.toml` ignored, flags before
   `resume`, and two writable roots in the override.
 - Codex usage: verified cumulative per thread with reasoning inside `output_tokens`; the
-  host records the per-turn difference from the stored totals (D63, supersedes D58).
+  host records the per-turn difference from the stored totals (D63).
 - Codex direct tool mode (D70), codex-cli 0.174.0, 2026-12-08, through the adapter's own
   composed config and hook command (scratch homes, tiny turns): a normal shell call passes
   the rollout cross-check and runs; a `tty: true` call is refused and the model is told the
@@ -464,15 +465,3 @@ named under "Never").
   `tty` seen in the rollout, `write_stdin` firing no hook and feeding a `tty` process) all
   came back CONFIRMED. `model_catalog_json` passes `--strict-config`; a missing catalog file,
   one that is not JSON, or one with no model exits 1 before the thread starts.
-
-## 6. Build phases
-
-1. Plumbing: the `vendor` option end to end, schema 2, the registry, the Claude adapter behind the
-   protocol with no behaviour change. Non-Claude names are refused until their adapter lands.
-2. The session host, the hosted base, hook translation, the Codex adapter, a fake `codex`.
-3. The `agy` adapter, a fake `agy`, a smoke run on the real CLI.
-4. Doctor, docs (`design.md`, `client.md`, README), examples. (The guards for vendor paths
-   came in phase 2, with Codex enabled: D42.)
-
-Each phase: one subagent implements, a second tests it independently, a third reviews the diff;
-findings are fixed before the next phase starts.

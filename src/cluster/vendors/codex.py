@@ -1,11 +1,12 @@
-"""OpenAI Codex CLI (`codex`) behind the session host (docs/vendors.md 3.4, decisions D7, D12)
+"""OpenAI Codex CLI (`codex`) behind the session host (docs/vendors.md 3.4, decisions D12, D43)
 
-Built from the documentation and source of rust-v0.174.0 without running the CLI: every fact
-about Codex this adapter relies on is in the ASSUMPTIONS block below (constants and the small
-functions right after it), so a smoke run (`scripts/probes/vendor_smoke.py codex`) can correct
-them in one place. Everything else is the cluster's own: one `CODEX_HOME` per session under its
-host directory (`config.toml`, `hooks.json`, `auth.json`), the hook translation to the
-canonical payload, and the usage mapping.
+Built from the documentation and source of rust-v0.174.0 and checked against codex-cli 0.174.0
+(docs/vendors.md 5): every fact about Codex this adapter relies on is in the ASSUMPTIONS block
+below (constants and the small functions right after it), so a smoke run
+(`scripts/probes/vendor_smoke.py codex`) can correct them in one place. Everything else is the
+cluster's own: one `CODEX_HOME` per session under its host directory (`config.toml`,
+`hooks.json`, `auth.json`), the hook translation to the canonical payload, and the usage
+mapping.
 """
 
 import json
@@ -25,7 +26,7 @@ from .. import harness, layout
 from . import CWD_IS_THE_COMMANDS, REFUSAL_TOOL, HookContext, HookReply, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (rust-v0.174.0)
-# Unverified on a real CLI; `scripts/probes/vendor_smoke.py codex` checks each.
+# `scripts/probes/vendor_smoke.py codex` checks each on a real CLI.
 
 #: `codex --version` prints `codex-cli X.Y.Z`
 VERSION_PREFIX = "codex-cli "
@@ -582,7 +583,7 @@ class Codex(hosted.Hosted):
     enabled = True
     efforts = EFFORTS
     background_wait = False
-    #: PostToolUse `additionalContext` reaches the model (probed, 0.174.0; reverses D34)
+    #: PostToolUse `additionalContext` reaches the model (probed, 0.174.0; D65)
     mid_turn_mail = True
     child_programs = ("codex",)
     tracked_refused = TRACKED_REFUSED

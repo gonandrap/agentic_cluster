@@ -1,5 +1,5 @@
-"""Google Antigravity CLI (`agy`) behind the session host (docs/vendors.md 3.4, decisions D7,
-D73-D79)
+"""Google Antigravity CLI (`agy`) behind the session host (docs/vendors.md 3.4, decisions D13,
+D74-D77, D79, D82)
 
 Every fact about agy this adapter relies on is in the ASSUMPTIONS block below, each with the
 probe that showed it (agy 1.5.25, 2026-12-08, scratch trees under the job's `agy3/`; earlier
@@ -36,7 +36,7 @@ VERSION_TEXT = re.compile(r"\d+\.\d+\.\d+")
 EFFORTS = harness.VENDOR_EFFORTS["agy"]
 #: The CLI updates itself unless this is set (agy changelog; set on every turn)
 NO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
-#: One headless turn (D73): `--output-format stream-json`; tools run without a prompt under
+#: One headless turn (D74): `--output-format stream-json`; tools run without a prompt under
 #: `--dangerously-skip-permissions` (permission_mode `always-proceed` in the init event) and
 #: the PreToolUse hook still fires and its deny blocks (agy3/p2, p5). The message comes on
 #: stdin, never in the argv (ps shows an argv to every local user): `--input-format
@@ -221,7 +221,7 @@ def hook_command(cluster_bin: str, event: str) -> str:
     """`cluster hook --vendor agy <event>`, run so that agy always gets exit 0 and a JSON
     decision: the hook's stdout only when it exited 0 and printed exactly one allow or deny
     object on one line, else the wrapper's deny (agy fails OPEN on a hook error and on any
-    output that is not a decision; D78, D82). Run by `/bin/sh` by name, whatever shell agy
+    output that is not a decision; D82). Run by `/bin/sh` by name, whatever shell agy
     hands the command to (fish, nu: the user's `$SHELL`); the script holds no single quote,
     so its one quoted word reads the same there. No identity flags: the tree's file is shared;
     the identity is the turn's environment"""
@@ -311,7 +311,7 @@ class Agy(hosted.Hosted):
                             tree_files=root, log=str(d / "agy.log"), tools=tools)
         files = {f"{root}/hooks.json": hooks_json(ctx.cluster_bin),
                  f"{root}/agents/cluster-{role}.md": agent_file(role, agent.prompt, tools)}
-        # what the host checks without trusting the tree (D81, D86): the files' hashes (a
+        # what the host checks without trusting the tree (D81, D88): the files' hashes (a
         # sibling host of the tree accepts them by these) and the rule files' baseline. A
         # worker's rule files in its own task worktree are not checked: they change only its
         # own later instructions, and the hook still guards every call

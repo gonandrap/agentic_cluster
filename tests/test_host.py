@@ -339,7 +339,7 @@ def test_a_refused_tool_call_never_runs_and_an_allowed_one_does(conn, made, fake
 
 def test_mail_to_a_working_session_goes_mid_turn(conn, made, fake_codex, cluster_bin):
     """R9 (probed): PostToolUse `additionalContext` reaches the Codex model, so mail to a
-    working session goes with the next tool call's PostToolUse, as for Claude (reverses D34)"""
+    working session goes with the next tool call's PostToolUse, as for Claude (D65)"""
     fake_codex.queue(tools=[{"tool_name": "Bash", "tool_input": {"command": "sleep 2"}}])
     row = sessions.spawn(conn, "o-1", "lead", prompt="go", cluster_bin=cluster_bin)
     wait_for(lambda: state(row).get("status") == "busy")

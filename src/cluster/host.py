@@ -20,10 +20,11 @@ D61), holds:
 - `host.lock`   held for the host's life: a second host for the directory exits, and a host is
                 live exactly while its lock is held (`running`)
 
-The directory lies inside the session's sandbox (D36), so nothing in it is trusted for anything
-that decides security: the spec, the CLI's own files (`config.toml`, `hooks.json`) and the
-vendor session id come on stdin from the adapter (`--stdin`, the "launch"), are kept in memory,
-and the CLI's files are rewritten from memory (atomically) before every turn.
+The directory lies outside the Codex sandbox's writable roots (D61), but an agy session has no
+sandbox (D75), so nothing in it is trusted for anything that decides security: the spec, the
+CLI's own files (`config.toml`, `hooks.json`) and the vendor session id come on stdin from the
+adapter (`--stdin`, the "launch"), are kept in memory, and the CLI's files are rewritten from
+memory (atomically) before every turn.
 
 The loop: take the next message (deleted as it is taken: an interrupted turn is continued by
 reconcile's "You were interrupted", never replayed; an empty one is skipped); run one CLI turn
@@ -103,7 +104,7 @@ TREE_TRIES = 5
 STOP_RETRY_S = (0.2, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 #: `inbox/bad/`: entries that could not be read
 BAD = "bad"
-#: The rule files' trusted hashes, kept across turns (D81)
+#: The rule files' trusted hashes, kept across turns (D88)
 RULES = "rules.json"
 #: The rule files as a `vendor_files_changed` pause found them (`accept_rules`, D88)
 RULES_PENDING = "rules-pending.json"
@@ -737,7 +738,7 @@ def kill_child(directory: Path, cli: str, markers: tuple[str, ...],
     then its whole live group when it leads it and that group is neither ours nor one in
     `spared` (the supervisor's), else the pid alone; a recorded group id is never signalled.
     A CLI that is gone leaves its tool commands running: they are orphans no record may
-    name (D71 reverses that part of D69), and are logged. True when anything was killed.
+    name (D71), and are logged. True when anything was killed.
     Only called with no host running for the directory"""
     say = note or (lambda _text: None)
     if not holding_lock and running(directory):
@@ -1000,7 +1001,7 @@ class Host:
                 out.append(p)
         return out
 
-    # -- the rule files: a baseline kept in this directory across turns (D81)
+    # -- the rule files: a baseline kept in this directory across turns (D88)
 
     def _rule_now(self) -> dict[str, str | None]:
         watched = self._watched()
@@ -1029,7 +1030,7 @@ class Host:
         each is tampering, whoever made it (the supervisor's own update of the tree too). The
         baseline moves only by `accept_rules`, at the client's resume of the paused order;
         none for a session whose adapter names no rule files (a worker in its own task
-        worktree: D86)"""
+        worktree: D88)"""
         if self._watched() is None:
             return []
         base, now = self._rule_base(), self._rule_now()

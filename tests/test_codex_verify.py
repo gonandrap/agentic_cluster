@@ -5,7 +5,7 @@ host and the supervisor on the fake `codex`.
 Guard and hook side: shell `apply_patch`, patch headers, the command's own `cwd` (R2), the hosts
 tree and the session's Codex home, the other CLIs' homes, direct tool mode (D70), the hook
 deadline (F26, F27). Host and supervisor side: the kill checks of a recorded turn against a
-forged record (D69), the wake rule over many ticks and across two orders (F6), mid-turn mail for
+forged record (D71), the wake rule over many ticks and across two orders (F6), mid-turn mail for
 Codex, the worktree pointer checks (F28) and the AGENTS.md chain (R9).
 
 Portable: no `/proc`, no `/home`. A defect found while testing is marked `xfail(strict=True)`
@@ -548,7 +548,7 @@ def test_deeply_nested_json_is_refused_not_crashed(code_hook):
     assert p.returncode == 2
 
 
-# -- D69/F30: a forged record never makes the cluster signal an unrelated process
+# -- D71/F30: a forged record never makes the cluster signal an unrelated process
 
 
 def _gone(pid: int) -> bool:

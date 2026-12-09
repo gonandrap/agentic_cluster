@@ -465,7 +465,7 @@ def _git(tree: Path, *args: str) -> None:
     ("worker", True, "link", False),
 ])
 def test_a_rule_file_changed_by_a_turn(conn, made, fake_agy, role, tracked, change, paused):
-    """GEMINI.md / AGENTS.md, which agy loads as rules (no git asked, D86): on the clone any
+    """GEMINI.md / AGENTS.md, which agy loads as rules (no git asked, D88): on the clone any
     change pauses; a worker's own task worktree is not checked (they change only its own later
     instructions, and the hook still guards every call)"""
     tree = made.path

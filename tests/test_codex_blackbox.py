@@ -259,7 +259,7 @@ def test_a_payload_without_an_event_name_is_still_checked(hook):
     assert p.returncode == 2, p.stderr
 
 
-# -- guard parity: the other CLIs' homes against `~/.claude` (D42, D45, D46)
+# -- guard parity: the other CLIs' homes against `~/.claude` (D42, D45, D54)
 
 
 @pytest.fixture

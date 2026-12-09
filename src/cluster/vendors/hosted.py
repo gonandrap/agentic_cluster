@@ -15,7 +15,7 @@ What the base does, the same for every hosted CLI:
   in the directory is read back (D47).
 - `stop`: SIGTERM to the verified live host's process group (`host.live_pid`), SIGKILL after
   `STOP_GRACE_S`, then wait until the pid is gone; then the turn a dead host left running, only
-  as this session's orphan (`host.kill_child`, `child_markers`, D49). `remove`: stop, then
+  as this session's orphan (`host.kill_child`, `child_markers`, D71). `remove`: stop, then
   delete the directory but its transcript (usage is counted after a remove), leaving a
   `removed` mark.
 - `roster`: one canonical row per host directory under `$CLUSTER_HOME.hosts/clusters/*/`.

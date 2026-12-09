@@ -471,7 +471,7 @@ PARITY = [
      "echo x > ~/.codex/config.toml", "vendor_home"),
     ("bash write", "echo x > ~/.claude/x.json", "claude_config",
      "echo x > ~/.gemini/settings.json", "vendor_home"),
-    # reads: `~/.claude` allowed; the other CLIs' homes refused by default (F9, reverses D46)
+    # reads: `~/.claude` allowed; the other CLIs' homes refused by default (F9, D54)
     ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.codex/config.toml",
      "vendor_home"),
     ("bash read", "cat ~/.claude/settings.json", None, "cat ~/.gemini/settings.json",
@@ -763,7 +763,7 @@ def _mail_world(conn, cluster_home, role="worker"):
 
 def test_post_tool_use_hands_mail_to_a_codex_session(conn, cluster_home):
     """R9 (probed): Codex's PostToolUse `additionalContext` reaches the model, so mail goes
-    mid-turn as for Claude (reverses D34). The payload is the real one: `Bash {command}`, the
+    mid-turn as for Claude (D65). The payload is the real one: `Bash {command}`, the
     tool's output a string"""
     wt = _mail_world(conn, cluster_home)
     payload = {"hook_event_name": "PostToolUse", "session_id": "th-1", "cwd": str(wt),

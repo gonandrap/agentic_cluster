@@ -71,7 +71,7 @@ def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,
     refused, each in that vendor's protocol (Claude and Codex: exit 0 and 2). Claude's result
     is the top level (as before); every other vendor's is under `vendors.<name>`. A vendor that
     fails is named under `failed.<name>` (its `case`, `expected`, `exit`, `stderr`, `detail`):
-    only its orders wait (D39 as amended). VerbError `hook_selftest_failed` (the first
+    only its orders wait (D59). VerbError `hook_selftest_failed` (the first
     failure's fields) when every vendor fails: nothing can start"""
     from . import vendors
 

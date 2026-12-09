@@ -78,14 +78,14 @@ def _worktrees(clone: Path, cluster_id: str, home: Path | None) -> list[str]:
     return removed
 
 
-#: What cleanup keeps of a hosted session's directory (D37): the canonical transcript, which
+#: What cleanup keeps of a hosted session's directory (D89): the canonical transcript, which
 #: the store's `transcript_path` names and usage is counted from
 KEPT = ("transcript.jsonl",)
 
 
 def _empty_hosts(cluster_id: str, home: Path | None) -> None:
-    """Each session host directory of the cluster loses everything but its transcript (D37,
-    D89): the inbox, state, raw stream, CLI home (a Codex rollout, its login link) and logs
+    """Each session host directory of the cluster loses everything but its transcript
+    (D89): the inbox, state, raw stream, CLI home (a Codex rollout, its login link) and logs
     go, `transcript.jsonl` stays with the `removed` marker the roster skips; a directory left
     with nothing is removed"""
     hosts = layout.hosts_cluster_dir(layout.home_dir(home), layout.check_cluster_id(cluster_id))

@@ -1118,7 +1118,7 @@ _CLI_PACKAGE = re.compile(r"(@openai/codex|@anthropic-ai/claude-code)(@[^/\s]*)?
 _CLI_NAMES = frozenset({"claude", "codex", "agy"})
 #: Build tools whose later words name targets: a coding CLI's name there is a target's
 #: (`make codex`), G12. A target's recipe may run the CLI, but no recipe line is seen by
-#: the hook anyway (module docstring, D72). Tools with an exec mode (`cmake -E env`, `bazel
+#: the hook anyway (module docstring, D42). Tools with an exec mode (`cmake -E env`, `bazel
 #: run`) are not here; an exec-style option on the line (`--eval`, `--command`) voids it
 _TARGET_PROGRAMS = frozenset({"make", "gmake", "bmake", "ninja", "rake", "just", "task"})
 _TARGET_EXEC_OPTS = re.compile(r"--?(eval|command|shell|exec|c|e)(=|$)")
