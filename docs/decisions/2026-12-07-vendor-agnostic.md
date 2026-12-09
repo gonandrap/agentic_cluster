@@ -868,15 +868,26 @@ reviewed so far was a bypass).
 and `agents/` from `.agents/`, `.agent/`, `_agents/` and `_agent/` (real agy 1.5.26 ran a hook
 from each for one call). (a) The guard's `vendor_config` covers all four (any case, through
 links, every tool, every vendor). (b) The host lists the four roots by descriptors (no link
-followed) before and after every turn: anything but the files it writes, the directories
-leading to them and the other roles' agent files of a shared tree is `vendor_files_changed`
-(the pause); before a turn nothing is removed, the path is named. (c) `GEMINI.md` and
+followed) before and after every turn. Expected there: its own composed files and the
+directories leading to them, and a file a sibling host of the same tree composed, only with the
+content whose hash that host's `spec.json` records (`file_hashes`, written by the supervisor).
+Anything else is `vendor_files_changed` (the pause); before a turn the path is named and
+nothing is removed. A role's agent file is never accepted by its name alone. (c) `GEMINI.md` and
 `AGENTS.md`, which agy loads as rules from every directory between the turn's cwd and the
-tree's root, are hashed at the turn's start and compared at its end. A change pauses, except a
-change or removal of a regular file git tracks by a role that edits (worker, integrator): that
-is an ordinary working-tree edit, reviewed with the rest of the diff. Turned down: forbidding
-any change (a repository may keep its own AGENTS.md current) and trusting tracked files for
-every role (a lead or reviewer edits nothing). Residual in docs/vendors.md section 4.
+tree's root, are held to a trusted baseline: taken by the supervisor when it composes the
+session (`rule_baseline`), kept in the host directory (`rules.json`) and moved only after a
+turn passes its end check. Any difference before a turn pauses (a change between turns, by a
+process a turn left or another session of the tree). After a turn a difference pauses, except a
+change or removal of a regular file the tree's commit tracked at composition, by a role that
+edits (worker, integrator): an ordinary working-tree edit, reviewed with the rest of the diff.
+(d) The host runs no git: "tracked" is `tracked_rules`, computed by the supervisor at
+composition with `gitcmd.hardened` (`git ls-tree HEAD`; no system or global configuration,
+`core.fsmonitor=false`, hooks off, no replace objects, a minimal environment, no stdin), since
+the tree's index and configuration are the session's to write. Turned down: forbidding any
+change (a repository may keep its own AGENTS.md current), trusting tracked files for every role
+(a lead or reviewer edits nothing), asking the worktree's index from the host (it runs code the
+session wrote) and accepting `cluster-<role>.md` for every role (a session could plant another
+role's prompt). Residual in docs/vendors.md section 4.
 
 **D82. The agy hook wrapper forwards one decision object only, run by `/bin/sh` by name**
 (PR #54, B3; refines D78). agy fails open on any hook output that is not a decision. The

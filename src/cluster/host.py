@@ -63,6 +63,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import IO, Any
 
@@ -102,6 +103,8 @@ TREE_TRIES = 5
 STOP_RETRY_S = (0.2, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 #: `inbox/bad/`: entries that could not be read
 BAD = "bad"
+#: The rule files' trusted hashes, kept across turns (D81)
+RULES = "rules.json"
 
 
 def host_dir(home: Path, cluster_id: str, session_id: str) -> Path:
@@ -212,14 +215,41 @@ LIST_LIMIT = 2000
 RULE_LIMIT = 4 * 1024 * 1024
 
 
-def _git_tracks(tree: str, rel: str) -> bool:
-    """git's index of the tree lists `rel` (a tracked file)"""
-    try:
-        p = subprocess.run(["git", "-C", tree, "ls-files", "--error-unmatch", "--", rel],
-                           capture_output=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return p.returncode == 0
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+#: A rule file's hash when it is a link or anything but a regular file
+UNREADABLE = "unreadable"
+
+
+def rule_dirs(base: str, cwd: str) -> list[str]:
+    """The directories from `cwd` up to `base`, relative to `base` ("" is `base`)"""
+    rel = os.path.relpath(os.path.realpath(cwd), base)
+    dirs = [""] if rel == "." or rel.startswith("..") else [rel]
+    while dirs[-1]:
+        dirs.append(os.path.dirname(dirs[-1]))
+    return dirs
+
+
+def rule_hashes(base: str, cwd: str, names: Iterable[str]) -> dict[str, str | None]:
+    """Each rule file `names` in every directory from `cwd` up to `base` (relative to `base`):
+    its hash, None when absent, `UNREADABLE` for a link or anything but a regular file. Read by
+    descriptors from `base` down, no link followed"""
+    found: dict[str, str | None] = {}
+    for d in rule_dirs(base, cwd):
+        for n in names:
+            p = f"{d}/{n}" if d else n
+            try:
+                data = read_beneath(base, p, RULE_LIMIT + 1)
+            except FileNotFoundError:
+                found[p] = None
+                continue
+            except OSError:
+                found[p] = UNREADABLE
+                continue
+            found[p] = hashlib.sha256(data).hexdigest()
+    return found
 
 
 def list_beneath(base: str, rel: str, limit: int = LIST_LIMIT) -> list[str]:
@@ -761,82 +791,128 @@ class Host:
         watched = adapter.watched_roots(self._spec)
         return (adapter, os.path.normpath(watched[0]), watched[1]) if watched else None
 
+    def _expected(self, base: str) -> tuple[set[str], dict[str, str]]:
+        """(directories, {file: hash}) that may be under the watched roots: this host's
+        composed files (and the directories leading to them), then the files a sibling host of
+        the same tree composed, by the hash its spec records (`file_hashes`, written by the
+        supervisor); a sibling's file of the same path as one of ours is ours"""
+        dirs: set[str] = set()
+        files: dict[str, str] = {}
+        own: set[str] = set()
+
+        def add(rel: str, digest: str | None) -> None:
+            parts = rel.split("/")
+            dirs.update("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
+            if digest is not None and rel not in own:
+                files.setdefault(rel, digest)
+
+        for name in self.files:
+            where = self._beneath(name)
+            if where is not None and os.path.normpath(where[0]) == base:
+                own.add(where[1])
+                add(where[1], None)
+        try:
+            siblings = sorted(self.dir.parent.iterdir())
+        except OSError:
+            siblings = []
+        for d in siblings:
+            if d == self.dir or d.is_symlink() or not d.is_dir():
+                continue
+            hashes = read_json(d / "spec.json").get("file_hashes")
+            if not isinstance(hashes, dict):
+                continue
+            for name, digest in hashes.items():
+                if not isinstance(name, str) or not isinstance(digest, str):
+                    continue
+                path = os.path.normpath(name)
+                if path.startswith(base + "/"):
+                    add(os.path.relpath(path, base), digest)
+        return dirs, files
+
     def unexpected_entries(self) -> list[str]:
         """Entries under the adapter's watched roots (agy: the four roots it loads
-        customization from) other than the composed files, the directories leading to them
-        and what the tree's other sessions' hosts write: each is tampering (D81). Walked by
-        descriptors, no link followed; a link or a non-directory root is itself listed"""
+        customization from) other than this host's composed files and the directories leading
+        to them, and a sibling host's file with the content its spec records: each is
+        tampering (D81). Walked by descriptors, no link followed; a link or a non-directory
+        root is itself listed"""
         watched = self._watched()
         if watched is None:
             return []
-        adapter, base, roots = watched
-        expected = set(adapter.expected_entries(self._spec))
-        for name in self.files:
-            where = self._beneath(name)
-            if where is None or os.path.normpath(where[0]) != base:
-                continue
-            parts = where[1].split("/")
-            expected.add(where[1])
-            expected.update("/".join(parts[:i]) + "/" for i in range(2, len(parts)))
+        _adapter, base, roots = watched
+        dirs, theirs = self._expected(base)
+        ours = {w[1] for w in map(self._beneath, self.files) if w is not None}
         out = []
         for root in roots:
             for p in list_beneath(base, root):
-                if p in expected:
-                    continue
-                parent, _, name = p.rstrip("/").rpartition("/")
-                inflight = re.fullmatch(r"\.(.+)\.[0-9]+\.tmp", name)
-                if inflight and not p.endswith("/") and f"{parent}/{inflight[1]}" in expected:
-                    continue  # another host of the tree writing its file (`write_beneath`)
+                if p.endswith("/"):
+                    if p in dirs:
+                        continue
+                elif p in ours:
+                    continue  # its content: `files_changed`
+                elif p in theirs:
+                    try:
+                        if hashlib.sha256(read_beneath(base, p, RULE_LIMIT + 1)
+                                          ).hexdigest() == theirs[p]:
+                            continue
+                    except OSError:
+                        pass
+                else:
+                    parent, _, name = p.rpartition("/")
+                    inflight = re.fullmatch(r"\.(.+)\.[0-9]+\.tmp", name)
+                    if inflight and f"{parent}/{inflight[1]}" in ours | set(theirs):
+                        continue  # a host of the tree writing its file (`write_beneath`)
                 out.append(p)
         return out
 
-    def rule_snapshot(self) -> dict[str, str | None]:
-        """The adapter's rule files (agy: GEMINI.md, AGENTS.md) in every directory from the
-        turn's cwd up to the tree's root: each one's hash, None when absent, "unreadable" for a
-        link or anything but a regular file"""
+    # -- the rule files: a baseline kept in this directory across turns (D81)
+
+    def _rule_now(self) -> dict[str, str | None]:
         watched = self._watched()
         if watched is None:
             return {}
         adapter, base, _roots = watched
-        names = adapter.rule_files(self._spec)
-        rel = os.path.relpath(os.path.realpath(str(self._spec.get("cwd") or base)), base)
-        dirs = [""] if rel == "." or rel.startswith("..") else [rel]
-        while dirs[-1]:
-            dirs.append(os.path.dirname(dirs[-1]))
-        found: dict[str, str | None] = {}
-        for d in dirs:
-            for n in names:
-                p = f"{d}/{n}" if d else n
-                try:
-                    data = read_beneath(base, p, RULE_LIMIT + 1)
-                except FileNotFoundError:
-                    found[p] = None
-                    continue
-                except OSError:
-                    found[p] = "unreadable"
-                    continue
-                found[p] = hashlib.sha256(data).hexdigest()
-        return found
+        return rule_hashes(base, str(self._spec.get("cwd") or base),
+                           adapter.rule_files(self._spec))
 
-    def rules_changed(self, before: dict[str, str | None]) -> list[str]:
-        """The rule files the turn changed that are not a working-tree edit an editing role
-        may make: a pusher (worker, integrator) may change or remove a regular file git
-        tracks, as any source file (D81); anything else (created, untracked, a link, by a
-        lead or a reviewer) is tampering"""
-        after = self.rule_snapshot()
-        changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
-        if not changed:
+    def _rule_base(self) -> dict[str, str | None]:
+        """The trusted baseline: `rules.json` here, else the one the supervisor took when it
+        composed the session (`rule_baseline`), else what is there now (kept from then on)"""
+        path = self.dir / RULES
+        if path.exists():
+            data = read_json(path)
+        else:
+            data = self._spec.get("rule_baseline")
+            if not isinstance(data, dict):
+                data = self._rule_now()
+            write_json(path, data)
+        return {k: v for k, v in data.items() if isinstance(k, str)}
+
+    def rules_drifted(self) -> list[str]:
+        """Before a turn: the rule files that differ from the baseline (changed between turns,
+        by a process a turn left or another session of the tree): each is tampering"""
+        if self._watched() is None:
             return []
-        watched = self._watched()
-        assert watched is not None
-        base = watched[1]
+        base, now = self._rule_base(), self._rule_now()
+        return sorted(p for p in set(base) | set(now) if base.get(p) != now.get(p))
+
+    def rules_changed(self) -> list[str]:
+        """After a turn: the rule files that differ from the baseline and are not a
+        working-tree edit an editing role may make. A pusher (worker, integrator) may change or
+        remove a regular file that the tree's commit tracked when the session was composed
+        (`tracked_rules`, from the supervisor; the host runs no git); anything else (created,
+        untracked, a link, by a lead or a reviewer) is tampering. With none, the baseline
+        becomes what is there now"""
+        if self._watched() is None:
+            return []
+        base, now = self._rule_base(), self._rule_now()
+        changed = sorted(p for p in set(base) | set(now) if base.get(p) != now.get(p))
         editor = self._spec.get("role") in ("worker", "integrator")
-        out = []
-        for p in changed:
-            ok = (editor and after.get(p) != "unreadable" and before.get(p) not in (
-                None, "unreadable") and _git_tracks(base, p))
-            if not ok:
-                out.append(p)
+        tracked = set(self._spec.get("tracked_rules") or ())
+        out = [p for p in changed
+               if not (editor and p in tracked and now.get(p) != UNREADABLE
+                       and base.get(p) not in (None, UNREADABLE))]
+        if changed and not out:
+            write_json(self.dir / RULES, now)
         return out
 
     # -- the loop
@@ -1055,7 +1131,7 @@ class Host:
             self.note(f"the CLI's files were not refreshed: {e}")
         # before the turn nothing is removed silently: an unexpected file where the CLI
         # loads its customization pauses the order, named (D81)
-        extra = self.unexpected_entries()
+        extra = self.unexpected_entries() + self.rules_drifted()
         if extra:
             self.update(status="busy", failure=None, turn_started_at=time.time())
             self._failed(spec, self.st.get("vendor_session_id"), FILES_CHANGED,
@@ -1071,7 +1147,6 @@ class Host:
             self._failed(spec, self.st.get("vendor_session_id"), FILES_CHANGED,
                          f"the session's {adapter.name} files could not be written: {e}", None)
             return
-        rules = self.rule_snapshot()
         state = self.update(status="busy", failure=None, turn_started_at=time.time(),
                             turns=int(self.st.get("turns") or 0) + 1)
         vsid = state.get("vendor_session_id")
@@ -1155,7 +1230,7 @@ class Host:
                                                   "model": spec.get("model") or adapter.name,
                                                   "content": [{"type": "text", "text": said}],
                                                   "usage": usage}})
-        changed = self.files_changed() + self.rules_changed(rules)
+        changed = self.files_changed() + self.rules_changed()
         if changed:  # whatever else the turn did: the session touched its own guard
             self.note(f"{FILES_CHANGED}: {changed}")
             self._failed(spec, vsid, FILES_CHANGED, "the session changed the files the"

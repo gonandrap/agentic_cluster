@@ -37,6 +37,25 @@ def env() -> dict[str, str]:
     return out
 
 
+#: `hardened`'s deadline
+HARDENED_TIMEOUT_S = 10
+
+
+def hardened(cwd: Path | str, *args: str, timeout: float = HARDENED_TIMEOUT_S
+             ) -> subprocess.CompletedProcess[bytes]:
+    """`git -C cwd <args>` where the repository is one a session can write: no repository
+    -controlled program may run (no fsmonitor, no hooks, no replace objects, no global or
+    system configuration), a minimal environment, no stdin (as `hook.py`'s status)"""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.devnull, "LC_ALL": "C",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_PAGER": "cat"}
+    return subprocess.run(
+        ["git", "--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false",
+         "-c", f"core.hooksPath={os.devnull}", "-c", "core.untrackedCache=false",
+         "-C", str(cwd), *args],
+        capture_output=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+
+
 def run(*args: str, cwd: Path | str | None = None, check: bool = True,
         config: Sequence[str] = (), timeout: float | None = None
         ) -> subprocess.CompletedProcess[str]:

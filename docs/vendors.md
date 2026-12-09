@@ -328,12 +328,16 @@ named under "Never").
   refuses every read or write of `~/.gemini`.
 - The session's own hooks file is in its writable tree. agy loads customization from four
   roots, `.agents/`, `.agent/`, `_agents/`, `_agent/`: the guard refuses any write to each (any
-  case, real path), and the host pauses the order when anything but its own files is found in
-  them before or after a turn (D81). `GEMINI.md` and `AGENTS.md` between the cwd and the tree's
-  root, which agy loads as rules, are compared around each turn: a worker or integrator may
-  edit or remove one git tracks (it then reaches the next turn's rules and the review's diff,
-  as any source change does); any other change pauses. A rule file above the tree's root
-  (the user's own directories) is not watched. The host rewrites the files before every turn and pauses
+  case, real path), and the host pauses the order when anything but the tree's hosts' composed
+  files is found in them before or after a turn (D81). A sibling host's file is accepted by the
+  hash its `spec.json` records; that file is in the host directories, which the guard alone
+  protects from an agy session (it has no sandbox). `GEMINI.md` and `AGENTS.md` between the cwd
+  and the tree's root, which agy loads as rules, are held to a baseline kept in the host
+  directory: a change between turns pauses; after a turn a worker or integrator may edit or
+  remove one the tree's commit tracked at composition (it then reaches the next turn's rules
+  and the review's diff, as any source change does); any other change pauses, and the pause
+  holds until the file is restored. A rule file above the tree's root (the user's own
+  directories) is not watched. The host rewrites the files before every turn and pauses
   the order when a turn changed them or put a link on their way. A change made and undone
   within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
   writes and reads them by descriptors from the tree down, never following a link, and kills

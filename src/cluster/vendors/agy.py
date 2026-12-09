@@ -20,11 +20,12 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import harness
+from .. import gitcmd, harness, host
 from . import HookContext, HookReply, hosted
 
 # ---------------------------------------------------------------- ASSUMPTIONS (agy 1.5.25)
@@ -251,6 +252,22 @@ def tree_root(cwd: str) -> str:
     return f"{os.path.realpath(cwd)}/{AGENTS_DIR}"
 
 
+def tracked(base: str, paths: Iterable[str]) -> list[str]:
+    """Those of `paths` (relative to the tree `base`) that the tree's checked-out commit
+    tracks, by `gitcmd.hardened` (no repository-controlled program runs)"""
+    paths = sorted(paths)
+    if not paths:
+        return []
+    try:
+        p = gitcmd.hardened(base, "ls-tree", "-z", "--full-tree", "--name-only", "HEAD",
+                            "--", *paths)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if p.returncode != 0:
+        return []
+    return sorted(x for x in p.stdout.decode("utf-8", "replace").split("\0") if x)
+
+
 class Agy(hosted.Hosted):
     name = "agy"
     cli = "agy"
@@ -300,6 +317,13 @@ class Agy(hosted.Hosted):
                             tree_files=root, log=str(d / "agy.log"), tools=tools)
         files = {f"{root}/hooks.json": hooks_json(ctx.cluster_bin),
                  f"{root}/agents/cluster-{role}.md": agent_file(role, agent.prompt, tools)}
+        # what the host checks without trusting the tree (D81): the files' hashes (a sibling
+        # host of the tree accepts them by these), the rule files now, and those the tree's
+        # commit tracks (the host runs no git)
+        base = os.path.dirname(root)
+        spec["file_hashes"] = {p: host.sha256_text(t) for p, t in files.items()}
+        spec["rule_baseline"] = host.rule_hashes(base, ctx.cwd, RULE_FILES)
+        spec["tracked_rules"] = tracked(base, spec["rule_baseline"])
         return hosted.HostedComposed(spec, [], {}, ctx.settings_path, host_dir=str(d),
                                      files=files)
 
@@ -312,12 +336,6 @@ class Agy(hosted.Hosted):
     def watched_roots(self, spec: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
         root = spec.get("tree_files")
         return (os.path.dirname(str(root)), CUSTOMIZATION_ROOTS) if root else None
-
-    def expected_entries(self, spec: Mapping[str, Any]) -> frozenset[str]:
-        """Every role's agent file: the sessions sharing a tree (a lead and a reviewer in
-        the clone) each write their own"""
-        return frozenset({f"{AGENT_FILES}/", HOOKS_FILE,
-                          *(f"{AGENT_FILES}/cluster-{r}.md" for r in harness.ROLES)})
 
     def rule_files(self, spec: Mapping[str, Any]) -> tuple[str, ...]:
         return RULE_FILES

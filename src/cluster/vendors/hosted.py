@@ -130,14 +130,9 @@ class Hosted(Vendor):
 
     def watched_roots(self, spec: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
         """(the tree, the directories in it the CLI loads its customization from): anything
-        there but the composed files (`expected_entries`) is tampering, before and after
+        there but the composed files of the tree's hosts is tampering, before and after
         every turn (D81). None: nothing watched"""
         return None
-
-    def expected_entries(self, spec: Mapping[str, Any]) -> frozenset[str]:
-        """Paths under the watched roots, relative to the tree, that other sessions' hosts
-        of the same tree write (a directory with a trailing `/`)"""
-        return frozenset()
 
     def rule_files(self, spec: Mapping[str, Any]) -> tuple[str, ...]:
         """File names the CLI loads as instructions from any directory between the turn's
