@@ -119,8 +119,8 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
     waited = sum(float(w.get("waited_s") or 0.0) for w in ended)
     if waiting is not None:
         waited += float(waiting["waited_s"])
-    return {"ok": True, "contract": CONTRACT, "order_id": order_id, "title": o["title"],
-            "state": o["state"], "pause": whyheld.pause(conn, o),
+    out = {"ok": True, "contract": CONTRACT, "order_id": order_id, "title": o["title"],
+            "state": o["state"],
             "main_pr": o["main_pr"], "prs": prs, "rounds": tel["rounds"],
             "totals": tel["totals"], "waiting": waiting, "order_waits": ended,
             "waited_on_orders_s": round(waited, 1),
@@ -132,6 +132,11 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
                           "usage": telemetry.session_usage(s["usage"]),
                           "subagents": tel["subagents"].get(s["session_id"]),
                           **tel["sessions"][s["session_id"]]} for s in srows]}
+    # additive: only on a paused order (held in place or `paused`), what holds it (D92)
+    paused = whyheld.pause(conn, o)
+    if paused is not None:
+        out["pause"] = paused
+    return out
 
 
 # -- the human-readable form
