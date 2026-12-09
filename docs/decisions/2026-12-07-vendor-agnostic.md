@@ -906,3 +906,12 @@ nothing. On Linux the host takes `/proc/stat`'s fixed `btime` plus the process's
 in lstart's form; macOS keeps `ps`. Also: on Linux `/tmp` is a write area that covered a
 cluster home made under it; a temporary root of the write area never covers the cluster home
 or `<cluster home>.hosts` now (only a write-area place inside them counts there).
+
+**D84. A live host is never stopped by a resume; a turn's end seen early is waited for**
+(PR #54, B4). `sessions.resume` of a hosted session whose host holds its lock posts the
+message to the inbox, idle or mid-turn; the store's state is not asked, since it can read idle
+while the host runs a turn that took a message before the row moved, and a stop then killed that
+turn. A host that exits between the look and the post is composed again (`_resume_full`). And
+when the resumed turn's Stop hook lands before the resume marks the row working, the host has
+not yet written the turn's end: `_ended_meanwhile` waits up to `ENDED_SETTLE_S` (3 s) for it,
+only when a Stop since the resume was recorded, instead of leaving the row working forever.

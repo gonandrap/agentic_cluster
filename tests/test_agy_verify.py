@@ -522,17 +522,6 @@ def test_two_messages_in_the_inbox_of_an_idle_host_both_reach_the_cli(conn, made
     assert state(row).get("failure") is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=sessions.StartFailed,
-    reason=(
-        "should fix: a message for an agy session whose host is mid-turn while the store says "
-        "idle (a race: resume's `_ended_meanwhile` reads the host idle just before it takes the "
-        "message, and only a hook moves the row to working again) makes sessions.resume "
-        "STOP the host, killing the turn, then fail with start_failed 'the session host is "
-        "gone'; a live host between or within turns should take it in its inbox"
-    ),
-)
 def test_a_message_while_the_host_is_mid_turn_queues_and_never_kills_the_turn(conn, made, fake_agy):
     row = sessions.spawn(conn, "o-1", "lead", prompt="go")
     idle_after(conn, row, 1)
@@ -565,9 +554,17 @@ def _stop_leaves_none(conn, fake_agy, tmp_path, command: str, mark: str, count: 
         wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child"))
         before = {x.split()[0] for x in _marked(f"sleep {mark}")}
         assert sessions.stop(conn, row["session_id"], wait=20)["stopped_at"] is not None
-        wait_for(
-            lambda: not ({x.split()[0] for x in _marked(f"sleep {mark}")} & before), timeout=10
-        )
+        try:
+            wait_for(
+                lambda: not ({x.split()[0] for x in _marked(f"sleep {mark}")} & before),
+                timeout=10,
+            )
+        except AssertionError:
+            log = hdir(row) / "host.log"
+            raise AssertionError(
+                f"left running: {_marked(f'sleep {mark}')}\n"
+                + (log.read_text() if log.exists() else "(no host.log)")
+            ) from None
     finally:
         for line in _marked(f"sleep {mark}"):
             os.kill(int(line.split()[0]), signal.SIGKILL)

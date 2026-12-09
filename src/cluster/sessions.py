@@ -764,9 +764,12 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         raise ResumeRefused(f"saved options lack --settings {row['settings_path']}",
                             session_id=session_id, reason="settings_not_carried")
     # 3. a process, or no process without our stop: stop it first and wait for the pid. A
-    # host idle between turns is not a turn: it takes the message as it is
-    idle_host = v.host_between_turns and entry.alive and entry.status == "idle"
-    if (entry.alive or row["stopped_at"] is None) and not idle_host:
+    # live host (its lock held), idle or mid-turn, is never stopped: the message waits in its
+    # inbox for the turn's end. The store's state is not asked: it can say idle while the
+    # host runs a turn (a turn that took a message before the row moved), and a stop then
+    # killed that turn
+    live_host = v.host_between_turns and entry.alive
+    if (entry.alive or row["stopped_at"] is None) and not live_host:
         if not v.stop(ref, entry.short_id, base, stop_wait):
             raise StopFailed(f"session {entry.short_id} would not stop", session_id=session_id)
         with db.write(conn):
@@ -774,7 +777,13 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
                          (db.now(), session_id))
     # 4. bare resume; a different short id is a copy
     since = time.time()
-    got, said = v.resume(ref, cid, message, cwd=row["cwd"], env=base)
+    try:
+        got, said = v.resume(ref, cid, message, cwd=row["cwd"], env=base)
+    except StartFailed:
+        if not live_host:
+            raise
+        # the host exited between the look and the post: composed again, as for a host gone
+        return _resume_full(conn, row, order, message, cluster_bin, base, home, stop_wait)
     if got != entry.short_id:
         _drop_copy(conn, session_id, got, "forked", base, stop_wait, said, home)
     resumed = _resumed(conn, session_id, entry.short_id)
@@ -800,6 +809,10 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     return _ended_meanwhile(conn, _resumed(conn, sid, entry.short_id), v, ref, base, since)
 
 
+#: How long a resume waits for a host whose turn's Stop hook it already saw to say so
+ENDED_SETTLE_S = 3.0
+
+
 def _ended_meanwhile(conn: sqlite3.Connection, row: sqlite3.Row, v: vendors.Vendor,
                      ref: vendors.Ref, base: Mapping[str, str], since: float) -> sqlite3.Row:
     """A hosted turn can start and end before the resume marks the row `working`: its turn
@@ -810,12 +823,21 @@ def _ended_meanwhile(conn: sqlite3.Connection, row: sqlite3.Row, v: vendors.Vend
     second before a resume, would end the new turn's row while that turn runs)"""
     if not v.host_between_turns or row["state"] != "working":
         return row
-    entry = roster.by_short(v.roster(ref.home, base), row["short_id"] or "")
-    raw = entry.raw if entry is not None else {}
-    started, ended = raw.get("turn_started_at"), raw.get("turn_ended_at")
-    if not (entry is not None and entry.alive and entry.status == "idle"
-            and isinstance(started, int | float) and isinstance(ended, int | float)
-            and started >= since and ended >= started):
+    # a turn end stamped since the resume (its Stop hook ran before the row moved to working)
+    # while the host has not yet written the turn's end: the host settles in moments
+    hooked = isinstance(row["last_turn_at"], int | float) and row["last_turn_at"] >= since
+    settle = time.monotonic() + (ENDED_SETTLE_S if hooked else 0.0)
+    while True:
+        entry = roster.by_short(v.roster(ref.home, base), row["short_id"] or "")
+        raw = entry.raw if entry is not None else {}
+        started, ended = raw.get("turn_started_at"), raw.get("turn_ended_at")
+        done = (entry is not None and entry.alive and entry.status == "idle"
+                and isinstance(started, int | float) and isinstance(ended, int | float)
+                and started >= since and ended >= started)
+        if done or time.monotonic() >= settle:
+            break
+        time.sleep(0.05)
+    if not done:
         return row
     with db.write(conn):
         now = db.now()

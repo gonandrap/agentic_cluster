@@ -204,7 +204,10 @@ def test_a_live_host_with_a_forged_pid_is_not_signalled(conn, made, fake_codex):
 def test_a_resume_after_a_killed_host_kills_its_turn_first(conn, made, fake_codex):  # noqa: F811
     fake_codex.queue(hang=True)
     row = sessions.spawn(conn, "o-1", "lead", prompt="hang")
-    wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child"))
+    # the fake has taken its hanging turn and said so (a kill before that leaves the hang
+    # queued, and the fake dies writing to the dead host: the next turn would hang instead)
+    wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child")
+             and state(row).get("vendor_session_id"))
     pid, child = state(row)["pid"], state(row)["child"]["pid"]
     os.kill(pid, signal.SIGKILL)
     wait_for(lambda: not host.running(hdir(row)))
