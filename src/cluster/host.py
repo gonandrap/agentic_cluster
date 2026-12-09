@@ -1088,7 +1088,11 @@ class Host:
         """Snapshot the turn's descendants, in memory only: a record on disk could be forged,
         and only this host, from its own memory, kills by a snapshot (D71)"""
         found = tree_snapshot(child.pid)
-        live = {p: t for p, t in self.tree.items() if p in found}
+        # a process seen before stays while it is that process, a descendant now or not: a
+        # look while the CLI exits finds no children (reparented), and must not erase them
+        older = [p for p in self.tree if p not in found]
+        now = proc_starts(older)
+        live = {p: t for p, t in self.tree.items() if p in older and now.get(p) == t}
         self.tree = {**live, **found}
         self.groups.update(group_leaders(found))
 

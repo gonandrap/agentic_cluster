@@ -459,7 +459,7 @@ def test_a_turn_that_started_before_the_resume_does_not_end_it(monkeypatch, star
                        status="idle", state="", kind="background",
                        raw={"turn_started_at": started, "turn_ended_at": started + 0.05})
     v = SimpleNamespace(host_between_turns=True, roster=lambda _home, _env: [entry])
-    row = {"state": "working", "short_id": "abc", "session_id": "s-00000001"}
+    row = {"state": "working", "short_id": "abc", "session_id": "s-00000001", "last_turn_at": None}
     writes = []
 
     def write(_conn):
