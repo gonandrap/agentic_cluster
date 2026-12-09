@@ -642,18 +642,3 @@ def brace_expansion(raw: str) -> bool:
             frames[-1][1] = True
         i += 1
     return False
-
-
-def expand_braces(text: str, limit: int = 64) -> list[str]:
-    """`a{b,c}d` as `abd`, `acd` (one level at a time, at most `limit` results): the variants
-    a word is read as paths in, a superset of the shell's (a quoted brace is expanded too)"""
-    out, todo = [], [text]
-    while todo and len(out) + len(todo) <= limit:
-        t = todo.pop()
-        m = re.search(r"\{([^{}]*,[^{}]*)\}", t)
-        if not m:
-            out.append(t)
-            continue
-        for part in m.group(1).split(","):
-            todo.append(t[:m.start()] + part + t[m.end():])
-    return out + todo

@@ -165,7 +165,6 @@ from .hook_shell import (
     substitutions,
     unstable_names,
 )
-from .hook_shell import expand_braces as _braces
 
 ROLES = ("lead", "worker", "reviewer", "integrator")
 PUSHERS = ("worker", "integrator")
@@ -808,7 +807,7 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
     """The rule a shell word breaks when read as a path (relative to `cwd`)"""
     if not text or "\n" in text or len(text) > 4096:
         return None
-    for variant in (_braces(text) if "{" in text else [text]):
+    for variant in [text]:
         p = _resolve(variant, cwd)
         if glob and any(ch in p for ch in "*?["):
             rule = _glob_rule(p, ctx, cwd, write)
@@ -973,8 +972,9 @@ _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "gtar", "zip", "7z", "
 _PATH_ONLY = frozenset({"cp", "mv", "mkdir", "touch", "rm", "rmdir", "ls", "cat", "tac", "head",
                         "tail", "less", "more", "wc", "stat", "file", "du", "tree", "ln",
                         "chmod", "diff", "cmp", "basename", "dirname", "realpath"})
-#: Most words one brace word may make before it is refused as unreadable
+#: Most words one brace word may make, and most nested groups, before it is refused
 MAX_BRACE_PATHS = 1024
+MAX_BRACE_DEPTH = 8
 _SEQUENCE = re.compile(
     r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?|([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?")
 
@@ -1051,24 +1051,19 @@ def _brace_paths(w: Word, home: str) -> list[str] | None:
     when the guard cannot make them exactly"""
     if w.opaque or any(c in w.raw for c in "'\"\\$`"):
         return None
+    depth = 0
+    for c in w.raw:
+        depth += (c == "{") - (c == "}")
+        if depth < 0 or depth > MAX_BRACE_DEPTH:
+            return None
+    if depth:
+        return None  # an unbalanced `{`: read alike by bash and zsh only in simple cases
     try:
         made = _expand_exact(w.raw)
     except _TooMany:
         return None
     out = [_tilde(v, home) for v in made if v]
     return None if any(v is None for v in out) else [v for v in out if v is not None]
-
-
-def _brace_variants(w: Word, home: str) -> list[str] | None:
-    """Every word a brace word may make, for refusing checks: exact when it can be, else a
-    superset (quoted braces expanded too), `~` read in each; None past MAX_BRACE_PATHS"""
-    exact = _brace_paths(w, home)
-    if exact is not None:
-        return exact
-    made = _braces(w.text, MAX_BRACE_PATHS + 1)
-    if len(made) > MAX_BRACE_PATHS:
-        return None
-    return [v if t is None else t for v in made for t in [_tilde(v, home)]]
 
 
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
@@ -1643,12 +1638,12 @@ class _Checker:
                 continue
             texts = [w.text]
             if k != first and brace_expansion(w.raw):
-                # each word the brace makes, `~` read after the brace step as the shells do
-                variants = _brace_variants(w, ctx.home)
-                if variants is None:
-                    return Refusal("program_unreadable",
-                                   f"a brace expansion too large to read ({w.raw[:40]})"), cwd
-                texts = variants
+                # each word the brace makes, `~` read after the brace step as the shells do;
+                # one the guard cannot make exactly is never judged by an approximation
+                texts = _brace_paths(w, ctx.home) or []
+                if not texts:
+                    return Refusal("path_unreadable", "a brace expansion the guard cannot "
+                                   f"read exactly ({w.raw[:40]})"), cwd
             for t in texts:
                 for text in (t, *([t.split("=", 1)[1]] if "=" in t else [])):
                     rule = _word_rule(text, ctx, cwd, write=False,
@@ -1658,6 +1653,18 @@ class _Checker:
         for r in cmd.redirects:
             if r.op == "<<<":
                 continue
+            if brace_expansion(r.target.raw):
+                # zsh writes to every word a brace makes (multios); bash refuses the redirection.
+                # Each word it makes is judged first, so a guarded target gets its own rule
+                for p in _brace_paths(r.target, ctx.home) or []:
+                    target = Word(p, p, r.target.glob)
+                    refusal = (self.write_target(target, cwd) if r.op in WRITE_REDIRECTS
+                               else None)
+                    rule = _word_rule(p, ctx, cwd, write=False, glob=r.target.glob)
+                    if refusal or rule:
+                        return refusal or Refusal(rule or ""), cwd
+                return Refusal("path_unreadable", f"a brace expansion in a redirection "
+                               f"({r.target.raw[:40]})"), cwd
             if r.op in WRITE_REDIRECTS:
                 refusal = self.write_target(r.target, cwd)
                 if refusal:
@@ -1667,7 +1674,7 @@ class _Checker:
                 return Refusal(rule), cwd
         for w in words:
             # refusing only: a brace word in every variant it can make (a superset)
-            for t in (_braces(w.text) if brace_expansion(w.raw) else [w.text]):
+            for t in ((_brace_paths(w, ctx.home) or []) if brace_expansion(w.raw) else [w.text]):
                 if _abbrev_of(t, ("--no-verify",)) and t.startswith("--no-v"):
                     return Refusal("no_verify"), cwd
                 if "@anthropic-ai/claude-code" in t:

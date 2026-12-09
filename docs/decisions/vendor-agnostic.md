@@ -130,32 +130,35 @@ and their substitutions are checked as commands.
 
 **V18. A brace expansion is judged only where the guard makes it exactly.** Whether a word
 holds one is read from its source as the shell quotes it, in one pass: an unquoted `{` with an
-unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`, a later group after an unbalanced `{`
-too). A quoted or escaped brace or comma, gh's own `{owner}`, `${x,,}`, awk's `'{print $1}'` and
-find's `{}` are none. Emulating the shell where it cannot be done exactly is where guard and
-shell disagree, so the guard expands a brace only from plain source (no quote, escape, `$` or
-backquote): balanced groups, `,` lists, `a..b[..step]` sequences (numbers, zero-padded, or
-letters), a `{` with no valid group read as literal, at most 1,024 words. `~` is read in each
-word after the brace step, as bash and zsh do (`{~/x,y}` is `$HOME/x` and `y`); `~name`, `~+`
-and `~-` there are not read. Then:
+unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`). A quoted or escaped brace or comma,
+gh's own `{owner}`, `${x,,}`, awk's `'{print $1}'` and find's `{}` are none. Emulating the shell
+where it cannot be done exactly is where guard and shell disagree. The guard expands a brace
+only from plain source: no quote, escape, `$` or backquote, balanced braces nested at most 8
+deep. It handles `,` lists and `a..b[..step]` sequences (numbers, zero-padded, or letters),
+reads a group with neither as literal, and makes at most 1,024 words. `~` is read in each word
+after the brace step, as bash and zsh do (`{~/x,y}` is `$HOME/x` and `y`). `~name`, `~+` and
+`~-` there are not read. A brace it cannot make exactly is never judged by an approximation.
+Then:
 - In the program word, and in any word a wrapper or runner takes for a program, a brace is
   refused (`program_unreadable`). In what a shell `-c`, `eval` or `env -S` runs, it is refused
   too (`generated_code`).
-- Every word is read as a path in each word its brace can make, for any program. When it
-  cannot be made exactly, a superset is used (quoted braces expanded too). So
+- Every word is read as a path in each word its brace makes, for any program. So
   `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
-  refused (`credentials`).
+  refused (`credentials`). A word whose brace the guard cannot make exactly is refused for any
+  program (`path_unreadable`): `cat {~/.ssh/id_ed25519,"x,y"}`, `cat {$HOME/x,y}`,
+  `cp f {a\,b}`, `cat {x{a,b}`.
+- A brace in a redirection target is refused: zsh writes to every word it makes (multios), and
+  bash refuses the redirection.
 - A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
   are replaced by the words the brace makes, and each is judged as if written plainly: option,
-  read and write alike (`rm {-rf,/}` is `rm -rf /`). Such an operand that cannot be expanded
-  exactly is refused (`path_unreadable`), whether it is read or written (`cat {$HOME/x,y}`,
-  `cp f {a\,b}`).
+  read and write alike (`rm {-rf,/}` is `rm -rf /`).
 - Elsewhere a brace word is a word the guard cannot read, as `$x` is. Its text keeps only the
   literal part before the first `{` (`--no-{verify,x}` is `--no-` and something unknown).
   Every check that needs a readable word then applies: git's and gh's verbs, push refs
   (`push_unreadable`), `security`'s command, option words. Refusing checks also try every
-  variant (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's verdict:
-  `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are judged as above.
+  word the brace makes (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's
+  verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
+  judged as above.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use

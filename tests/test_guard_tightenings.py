@@ -728,7 +728,8 @@ def test_a_brace_the_shell_does_not_expand_or_an_argument_one_is_not_refused(w, 
 def test_a_brace_argument_is_read_as_paths_in_every_variant(w):
     assert w.bash("cp src/a.py {x,/etc/passwd}") == "write_outside"
     assert w.bash("cp src/a.py {a,{b,/etc/passwd}}") == "write_outside"
-    assert w.bash("cp src/a.py {{,/etc/passwd}") is None  # `{` and `{/etc/passwd`, here
+    assert w.bash("cp src/a.py {{,/etc/passwd}") == "path_unreadable"  # unbalanced
+    assert w.bash("cp f '{a,'/etc/passwd}") is None  # quoted: one literal word, in the tree
 
 
 # -- review round 2 of #65: an arithmetic body is not shell source
@@ -788,7 +789,7 @@ def test_a_brace_word_of_a_path_only_program_is_read_as_its_paths(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "cp src/a.py {x,/etc/passwd}", "rm -{r,f} /", "cp f '{a,'/etc/passwd}",
+    "cp src/a.py {x,/etc/passwd}", "rm -{r,f} /",
     "cp f {a,$HOME/.claude/settings.json}", "cp f /etc/x{1..3}", "touch {a,{b,/etc/x}}"])
 def test_a_brace_word_of_a_path_only_program_that_cannot_be_read_exactly_is_refused(w, command):
     assert w.bash(command) is not None, command
@@ -825,4 +826,35 @@ def test_a_path_through_a_brace_is_read_as_the_shell_makes_it(w, command):
     "touch src/f{1..3}.txt", "cat {src/a,src/b}.py", "cp {src,tests}/x.py src/",
     "ls ~/{src,tests}", "echo {1..100}"])
 def test_an_everyday_path_through_a_brace_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+# -- security review of 55afd75: a brace the guard cannot make exactly is never approximated
+
+
+_INEXACT = ['{a,"b,c"}', "{a,'b'}", "{a,\\b}", "{a,$y}", "{a,`y`}", "{x{a,b}", "{a,b",
+            "{{{{{{{{{a,b}}}}}}}}}", "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}",
+            "{~root/x,y}", "{~+/x,y}"]
+
+
+@pytest.mark.parametrize("word", _INEXACT)
+@pytest.mark.parametrize("program", ["cat", "cp", "grep -h .", "git diff --no-index"])
+def test_a_brace_the_guard_cannot_make_exactly_is_refused_in_any_argument(w, program, word):
+    if word == "{a,b":
+        pytest.skip("no brace expansion: an unbalanced `{` with no group is literal")
+    assert w.bash(f"{program} {word} src/") == "path_unreadable", (program, word)
+
+
+@pytest.mark.parametrize("command", [
+    'cat {~/.ssh/id_ed25519,"x,y"}', "cat {~/.claude/.cred{entials.json,x},y}",
+    "echo hi > {~/.claude/settings.json,x}", "cat < {~/.ssh/id_ed25519,x}",
+    "echo hi > {a,b}"])
+def test_a_brace_read_or_written_the_guard_cannot_make_exactly_is_refused(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "cat {a,{b,c}}.py", "touch src/f{01..10}.txt", "ls src/{a..c}", "echo {a,b}{c,d}",
+    "mkdir -p src/{a,b}/{c,d}"])
+def test_nesting_and_sequences_are_made_exactly(w, command):
     assert w.bash(command) is None, command
