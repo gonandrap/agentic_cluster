@@ -126,7 +126,8 @@ def _rate(passed: int, reviewed: int) -> float | None:
 
 def _events(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
     types = ("cluster_state", "task_state", "integrated", "merged", "pr_state",
-             "ready_for_main", "session", "reviewed", "review_redrive", "stalled")
+             "ready_for_main", "session", "reviewed", "review_redrive", "stalled",
+             "stall_cleared")
     return [{"id": r["id"], "ts": r["ts"], "type": r["type"], **json.loads(r["payload"])}
             for r in conn.execute(
                 f"SELECT id, ts, type, payload FROM events WHERE order_id = ? AND type IN"
@@ -265,10 +266,13 @@ def _durations(reviews: list[dict[str, Any]], opened_at: float | None,
 #: `review_` prefix) and summed per PR, round and order: the seconds its reviewer session was in
 #: a `blocked` or `stalled` flag episode (`phases.flag_episodes`) inside the review and outside
 #: the order's pauses (the pause wins), the episodes that gave it a second, and the rest
-#: (`active`). Null when the review's start is unknown, or with `no_session_events` (the order
-#: has no `session` event: its sessions' history is not in the store), never 0
+#: (`active`); `episodes_end_unknown`: flags inside the review whose end is not known (old
+#: data: a single flag with no `stall_cleared`), counted, never timed. Null when the review's
+#: start is unknown, or with `no_session_events` (the order has no `session` event: its
+#: sessions' history is not in the store), never 0. A SUM over the reviews and PRs: two
+#: reviewers blocked at once count twice here, once in `cost.phases.review.blocked_s` (a union)
 REVIEW_PARTS = ("review_blocked_s", "review_blocked_episodes", "review_stalled_s",
-                "review_stalled_episodes", "review_active_s")
+                "review_stalled_episodes", "review_active_s", "review_episodes_end_unknown")
 #: Additive: the CI-red repairs of a PR timed (`phases.internal_ci_windows`: its task's move
 #: to `repair`, `ci_red` -> its next move to `in_queue`, or its end / the order's end: `open`),
 #: gross and split by the order's pauses; summed per order over its task PRs
@@ -284,7 +288,11 @@ def _review_parts(r: dict[str, Any], eps: Sequence[dict[str, Any]], known: bool,
         return dict.fromkeys(keys)
     a0, b0 = float(r["started_at"]), float(r["verdict_at"])
     acc = {"blocked": [0.0, 0], "stalled": [0.0, 0]}
+    unknown = 0
     for e in eps:
+        if e["until"] is None:
+            unknown += a0 <= float(e["since"]) <= b0
+            continue
         a, b = max(a0, float(e["since"])), min(b0, float(e["until"]))
         if b <= a:
             continue
@@ -297,7 +305,7 @@ def _review_parts(r: dict[str, Any], eps: Sequence[dict[str, Any]], known: bool,
     stl = min(acc["stalled"][0], net - blk)
     return {"blocked_s": round(blk, 3), "blocked_episodes": acc["blocked"][1],
             "stalled_s": round(stl, 3), "stalled_episodes": acc["stalled"][1],
-            "active_s": round(max(0.0, net - blk - stl), 3)}
+            "active_s": round(max(0.0, net - blk - stl), 3), "episodes_end_unknown": unknown}
 
 
 def _ci_repair_times(wins: Sequence[dict[str, Any]], paused: Sequence[Span]
@@ -507,7 +515,7 @@ def order_telemetry(conn: sqlite3.Connection, order: sqlite3.Row,
         [(float(e["ts"]), e) for e in evs if e["type"] == "cluster_state"]))
     until = now if ended is None else ended
     wins = phases.internal_ci_windows(evs, until)
-    eps = phases.flag_episodes(evs, until)
+    eps = phases.flag_episodes(evs, until, ended is None)
     known = phases.has_session_events(evs)
     prs = {p["number"]: _pr(conn, oid, p, reviews.get(p["number"], []), evs, paused, wins,
                             eps, known)

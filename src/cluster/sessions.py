@@ -61,6 +61,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -911,7 +912,8 @@ def reconcile_one(conn: sqlite3.Connection, session_id: str, rows: Sequence[rost
                   spawn_timeout: float = SPAWN_TIMEOUT_S, stall_after: float = STALL_S,
                   blocked_window: float = BLOCKED_WINDOW_S, cluster_bin: str = "cluster",
                   env: Mapping[str, str] | None = None, config: Path | None = None,
-                  home: Path | None = None) -> Decision:
+                  home: Path | None = None,
+                  episodes: MutableMapping[str, float] | None = None) -> Decision:
     """Decide one session against a roster read (`roster.read`) and act (design 3.2):
 
     - abandoned: stop and remove what is listed for it; `lost` once nothing is;
@@ -929,11 +931,16 @@ def reconcile_one(conn: sqlite3.Connection, session_id: str, rows: Sequence[rost
     `pidless_since` and `blocked_since` (session id: when first seen so) are the caller's,
     kept between ticks; nothing here persists them. A restarted supervisor starts them empty,
     so it waits one more window, never forever. A `RosterError` or `VerbError` is caught and
-    returned as `error` for this row."""
+    returned as `error` for this row.
+
+    `episodes` (the caller's, kept between ticks; None: not recorded) records each flag
+    episode's `stalled` event so its end is written as one `stall_cleared` event (for the
+    report): nothing here decides anything from it, nor from that event."""
     try:
         return _reconcile(conn, session_id, rows, pidless_since, blocked_since,
                           db.now() if now is None else now, restart_window, spawn_timeout,
-                          stall_after, blocked_window, cluster_bin, env, config, home)
+                          stall_after, blocked_window, cluster_bin, env, config, home,
+                          episodes)
     except roster.RosterError as e:
         return Decision(session_id, "error", _state_of(conn, session_id), f"roster_error: {e}")
     except VerbError as e:
@@ -950,10 +957,13 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
                pidless: MutableMapping[str, float], blocked: MutableMapping[str, float],
                ts: float, restart_window: float, spawn_timeout: float, stall_after: float,
                blocked_window: float, cluster_bin: str, env: Mapping[str, str] | None,
-               config: Path | None, home: Path | None) -> Decision:
+               config: Path | None, home: Path | None,
+               marks: MutableMapping[str, float] | None = None) -> Decision:
     row = session_row(conn, sid)
+    _resume_episodes(conn, row, rows, marks, ts)
     if row["state"] in TERMINAL or row["respawns"] == ABANDONED:
         pidless.pop(sid, None)
+        _end_episodes(conn, row, marks, blocked, ts, "session_gone")
         _forget_blocked(blocked, sid)
     if row["state"] in TERMINAL:
         return Decision(sid, "none", row["state"])
@@ -967,7 +977,9 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     copies = [r.short_id for r in roster.by_name(rows, row["name"]) if r.session_id != cid]
     if entry is not None and entry.alive:
         pidless.pop(sid, None)
-        return _watch(conn, row, entry, ts, blocked, stall_after, blocked_window, copies)
+        return _watch(conn, row, entry, ts, blocked, stall_after, blocked_window, copies,
+                      marks)
+    _end_episodes(conn, row, marks, blocked, ts, "not_live")
     _forget_blocked(blocked, sid)
     if row["stopped_at"] is not None or row["state"] in ("idle", "parked"):
         return Decision(sid, "keep", row["state"], copies=copies)
@@ -1032,7 +1044,7 @@ def lead_waits_on_others(conn: sqlite3.Connection, row: sqlite3.Row, now: float)
 
 def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: float,
            blocked: MutableMapping[str, float], stall_after: float, blocked_window: float,
-           copies: list[str]) -> Decision:
+           copies: list[str], marks: MutableMapping[str, float] | None = None) -> Decision:
     """A live session: `blocked` when the roster has said so for `blocked_window`, `stalled`
     when `working` with no hook activity for `stall_after` (a lead in an unfinished `cluster
     wait` excepted); each sets `stalled_at` and emits one `stalled` event (`reason` names
@@ -1044,6 +1056,7 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     from .reopen import resting
 
     if resting(conn, row):  # kept for a reopen after its merge: not live work, never flagged
+        _end_episodes(conn, row, marks, blocked, ts, "resting")
         _forget_blocked(blocked, sid)
         if row["stalled_at"] is not None:
             with db.write(conn):
@@ -1055,20 +1068,27 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     if entry.state == "blocked":
         hit = turn_usage_limit(row["transcript_path"])
         if hit is not None:
+            _end_blocked(conn, row, marks, blocked, ts, "usage_limit")
             _forget_blocked(blocked, sid)
             return Decision(sid, "error", row["state"], UsageLimit.code, copies, detail=hit)
     if entry.state == "blocked" and lead_waits_on_others(conn, row, ts):
+        _end_blocked(conn, row, marks, blocked, ts, "lead_waiting")
         _forget_blocked(blocked, sid)
     elif entry.state == "blocked":
         cleared = blocked.pop(sid + _CLEARED, None)
         if cleared is not None and ts - cleared >= BLOCKED_QUIET_S:
-            _forget_blocked(blocked, sid)  # cleared long enough: a new episode
+            # cleared long enough: a new episode
+            _end_blocked(conn, row, marks, blocked, ts, "unblocked", until=cleared)
+            _forget_blocked(blocked, sid)
         since = blocked.setdefault(sid, ts)
         if ts - since >= blocked_window:
             reason, minutes = "blocked", int((ts - since) // 60)
+        if marks is not None and sid + _FLAG in marks:  # its record: still seen blocked now
+            marks[sid + _SEEN] = ts
     elif sid in blocked:
         cleared = blocked.setdefault(sid + _CLEARED, ts)
         if ts - cleared >= BLOCKED_QUIET_S:
+            _end_blocked(conn, row, marks, blocked, ts, "unblocked", until=cleared)
             _forget_blocked(blocked, sid)
     waiting = row["role"] == "lead" and row["waiting_since"] is not None
     if reason is None and row["state"] == "working" and not waiting \
@@ -1079,6 +1099,10 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
         if quiet >= stall_after:
             reason, minutes = "stalled", int(quiet // 60)
     flagged = row["stalled_at"] is not None and row["stalled_at"] >= activity
+    if not flagged and marks is not None and sid + _STALL in marks:
+        # hook activity after a `stalled` flag: that episode ended at the activity
+        _end_stall(conn, row, marks, ts, "activity",
+                   until=max(float(activity), marks[sid + _STALL]))
     if reason is None:
         if row["stalled_at"] is not None and not flagged:
             with db.write(conn):
@@ -1093,12 +1117,20 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
         with db.write(conn):
             cur = conn.execute("UPDATE sessions SET stalled_at = ? WHERE session_id = ?"
                                " AND stalled_at IS ?", (ts, sid, row["stalled_at"]))
-            if cur.rowcount == 1 and not told:
+            emitted = cur.rowcount == 1 and not told
+            if emitted:
                 events.append_for_order(conn, "stalled", row["order_id"], ts=ts,
                                         session_id=sid, minutes=minutes, reason=reason,
                                         role=row["role"], task_id=row["task_id"])
         if reason == "blocked" and cur.rowcount == 1:
             blocked[sid + _TOLD] = ts
+        if emitted and marks is not None:  # the episode's record; never a decision
+            if reason == "blocked":
+                # one carried over a restart (`_resume_episodes`): this new event follows it
+                _end_blocked(conn, row, marks, blocked, ts, "superseded", until=ts)
+                marks[sid + _FLAG] = marks[sid + _SEEN] = ts
+            else:
+                marks[sid + _STALL] = ts
     return Decision(sid, reason, row["state"], reason, copies)
 
 
@@ -1114,6 +1146,133 @@ def _forget_blocked(blocked: MutableMapping[str, float], sid: str) -> None:
     """The session's blocked episode is over: its keys go"""
     for k in (sid, sid + _CLEARED, sid + _TOLD):
         blocked.pop(k, None)
+
+
+#: Suffixes of the `episodes` keys (`reconcile_one`), which only record an episode for its
+#: `stall_cleared` event and are never read by a decision: a `blocked` episode's `stalled`
+#: event time and when it was last seen blocked; a `stalled` (silent) episode's event time;
+#: the session first seen by this process (`_resume_episodes`)
+_FLAG, _SEEN, _STALL, _PROC = "#flag", "#seen", "#stall", "#proc"
+#: The `stalled` reasons whose episodes end with a `stall_cleared` event
+EPISODE_REASONS = ("blocked", "stalled")
+Marks = MutableMapping[str, float] | None
+
+
+def _cleared(conn: sqlite3.Connection, row: sqlite3.Row, ts: float, *, reason: str,
+             since: float, last_seen: float, until: float, why: str,
+             estimated: bool = False) -> None:
+    """One `stall_cleared` event: the end of the flag episode whose `stalled` event (reason
+    `reason`) was written at `since`. Additive and read only by the report (`phases`): it
+    changes no decision"""
+    until = max(since, until)
+    fields = dict(session_id=row["session_id"], role=row["role"], task_id=row["task_id"],
+                  reason=reason, since=since, last_seen=min(max(since, last_seen), until),
+                  until=until, why=why, end_estimated=estimated)
+    if conn.in_transaction:
+        events.append_for_order(conn, "stall_cleared", row["order_id"], ts=ts, **fields)
+    else:
+        with db.write(conn):
+            events.append_for_order(conn, "stall_cleared", row["order_id"], ts=ts, **fields)
+
+
+def _end_blocked(conn: sqlite3.Connection, row: sqlite3.Row, marks: Marks,
+                 blocked: Mapping[str, float], ts: float, why: str,
+                 until: float | None = None) -> None:
+    """The `blocked` episode recorded for the session ends: its `stall_cleared`, ending at
+    `until`, else when the roster was first seen not saying `blocked` (`blocked`'s cleared
+    key), else now"""
+    if marks is None:
+        return
+    sid = row["session_id"]
+    flag = marks.pop(sid + _FLAG, None)
+    seen = marks.pop(sid + _SEEN, None)
+    if flag is None:
+        return
+    end = until if until is not None else blocked.get(sid + _CLEARED, ts)
+    _cleared(conn, row, ts, reason="blocked", since=flag,
+             last_seen=flag if seen is None else seen, until=end, why=why)
+
+
+def _end_stall(conn: sqlite3.Connection, row: sqlite3.Row, marks: Marks, ts: float, why: str,
+               until: float | None = None) -> None:
+    """The `stalled` (silent) episode recorded for the session ends at `until` (else now)"""
+    flag = None if marks is None else marks.pop(row["session_id"] + _STALL, None)
+    if flag is not None:
+        end = ts if until is None else until
+        _cleared(conn, row, ts, reason="stalled", since=flag, last_seen=end, until=end,
+                 why=why)
+
+
+def _end_episodes(conn: sqlite3.Connection, row: sqlite3.Row, marks: Marks,
+                  blocked: Mapping[str, float], ts: float, why: str) -> None:
+    """Both episodes of the session end now (it ended, is not live, is resting)"""
+    _end_blocked(conn, row, marks, blocked, ts, why)
+    _end_stall(conn, row, marks, ts, why)
+
+
+def _resume_episodes(conn: sqlite3.Connection, row: sqlite3.Row, rows: Sequence[roster.Row],
+                     blocked: Marks, ts: float) -> None:
+    """Once per session and process (a restarted supervisor has lost its episodes): the
+    session's newest `blocked`/`stalled` event with no `stall_cleared` is carried on when its
+    condition still holds (roster `blocked`; still flagged silent), else ended now with the
+    best known end and `end_estimated: true` (blocked: its last re-flag, `stalled_at`;
+    silent: its last hook activity). Writes only `stall_cleared`; no decision reads this"""
+    sid = row["session_id"]
+    if blocked is None or sid + _PROC in blocked:
+        return
+    blocked[sid + _PROC] = ts
+    if not row["order_id"]:
+        return
+    flag: dict[str, Any] | None = None
+    for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND type ="
+                          " 'stalled' ORDER BY id DESC", (row["order_id"],)):
+        p = json.loads(r["payload"])
+        if p.get("session_id") == sid and p.get("reason") in EPISODE_REASONS \
+                and not p.get("surfaced"):
+            flag = {**p, "ts": float(r["ts"])}
+            break
+    if flag is None:
+        return
+    for r in conn.execute("SELECT payload FROM events WHERE order_id = ? AND type ="
+                          " 'stall_cleared'", (row["order_id"],)):
+        p = json.loads(r["payload"])
+        if p.get("session_id") == sid and p.get("since") == flag["ts"]:
+            return
+    cid = row["claude_session_id"]
+    entry = roster.by_id(rows, cid) if cid else None
+    alive = entry is not None and entry.alive and row["state"] not in TERMINAL
+    activity = float(row["last_hook_at"] or row["created_at"])
+    if flag["reason"] == "blocked":
+        if alive and entry is not None and entry.state == "blocked":
+            blocked[sid + _FLAG], blocked[sid + _SEEN] = flag["ts"], ts
+            return
+        end = max(flag["ts"], float(row["stalled_at"] or flag["ts"]))
+    else:
+        if alive and row["stalled_at"] is not None and row["stalled_at"] >= activity:
+            blocked[sid + _STALL] = flag["ts"]
+            return
+        end = max(flag["ts"], activity)
+    _cleared(conn, row, ts, reason=flag["reason"], since=flag["ts"], last_seen=end, until=end,
+             why="restart", estimated=True)
+
+
+def end_gone_episodes(conn: sqlite3.Connection, marks: MutableMapping[str, float],
+                      live: set[str], ts: float,
+                      paused: AbstractSet[str] = frozenset()) -> None:
+    """Episodes recorded in `marks` (`reconcile_one`'s `episodes`) for sessions not in `live`
+    end now: one `stall_cleared` each, `order_paused` for those in `paused` (their order is
+    paused, held or usage-limited), else `session_gone` (the session ended, its order ended).
+    The supervisor calls it on each reconcile pass. Writes events only; decides nothing"""
+    sids = {k.rsplit("#", 1)[0] for k in marks if k.endswith((_FLAG, _STALL))}
+    for sid in sorted(sids - live):
+        why = "order_paused" if sid in paused else "session_gone"
+        try:
+            row = session_row(conn, sid)
+        except VerbError:
+            for k in (_FLAG, _SEEN, _STALL):
+                marks.pop(sid + k, None)
+            continue
+        _end_episodes(conn, row, marks, {}, ts, why)
 
 
 def _reconcile_unrecorded(conn: sqlite3.Connection, row: sqlite3.Row,

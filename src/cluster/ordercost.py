@@ -469,7 +469,7 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
         pauses=pause_spans(mono, now), waits=wait_spans,
         reviews=telemetry.reviews_of(conn, oid), cost_times=times,
         ci_internal=phases.internal_ci_windows(order_evs, phase_end),
-        episodes=phases.flag_episodes(order_evs, phase_end),
+        episodes=phases.flag_episodes(order_evs, phase_end, times["ended_at"] is None),
         session_events=phases.has_session_events(order_evs))
     sub_state = subagents.load(conn, oid)
 

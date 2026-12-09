@@ -58,7 +58,6 @@ when the order has no `session` event at all (its sessions' history is not in th
 Cost: one sort of the span boundaries, then one pass (`OPS` counts the pass's steps).
 """
 
-import bisect
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -90,9 +89,9 @@ PHASE_ROLES = {"review": ("reviewer",), "work": ("worker", "integrator")}
 #: The phases with sub-parts, and the sub-part fields each carries
 SUBPARTS = {"work": ("ci_repair_internal_s", "ci_repairs_internal", "ci_repairs_internal_open",
                      "blocked_s", "blocked_episodes", "stalled_s", "stalled_episodes",
-                     "active_s"),
+                     "active_s", "episodes_end_unknown"),
             "review": ("blocked_s", "blocked_episodes", "stalled_s", "stalled_episodes",
-                       "active_s")}
+                       "active_s", "episodes_end_unknown")}
 
 Span = tuple[float, float]
 Events = Sequence[tuple[float, dict[str, Any]]]
@@ -234,81 +233,89 @@ def has_session_events(evs: Sequence[Mapping[str, Any]]) -> bool:
     return any(e["type"] == "session" for e in evs)
 
 
-def flag_episodes(evs: Sequence[Mapping[str, Any]], end: float) -> list[dict[str, Any]]:
+def flag_episodes(evs: Sequence[Mapping[str, Any]], end: float,
+                  open_: bool = False) -> list[dict[str, Any]]:
     """Each episode a session was flagged `blocked` or `stalled` (`sessions._watch`), from the
-    order's events as `telemetry._events` reads them (`stalled`, `session`, `review_redrive`,
-    `reviewed`). Per session, its flag events sorted by time (events a few seconds out of
-    order are read in time order); consecutive ones for the same reason, each at most
-    `EPISODE_GAP_S` after the one before and nothing clearing the flag in between, are ONE
-    episode. What clears a flag: a `session` event of that session other than a usage count (a
-    state move, a resume), a `review_redrive` naming it (woken or replaced), its own verdict
-    (`reviewed`), or its replacement (another session of the same role and task spawned).
+    order's events as `telemetry._events` reads them (`stalled`, `stall_cleared`, `session`).
+    A `stalled` event re-reported for the client (`surfaced: true`) is not a new flag.
 
-    - A run of two or more events (the roster's once-a-minute `blocked` loop) spans its first
-      event -> its last: the events show the session flagged throughout, and nothing after.
-    - A single event is a flag held until cleared: the event -> the first clear after it, the
-      session's next flag, or `end` (then `open`).
+    - A flag with its `stall_cleared` (the same session, `since` = the flag's time): the
+      episode runs from the flag to the clear's `until` (`source: clear`; `end_estimated`
+      when the supervisor restarted mid-episode and guessed the end).
+    - Without one (events written before `stall_cleared` existed): consecutive flags of one
+      session for one reason, each at most `EPISODE_GAP_S` after the one before (the roster's
+      once-a-minute `blocked` loop of old), are one episode from the first to the last
+      (`source: run`).
+    - A single flag without a clear has an unknown end (`until: null`, `source: unknown`):
+      counted, never timed (never extended to a verdict or to now). Except an open episode:
+      on an open order (`open_`), the newest flag of a session still live (no `session` event
+      ending it since), not yet cleared, runs to `end` (now) and is `open` (`source: open`).
 
-    The detection window before the first event (`BLOCKED_WINDOW_S`, `STALL_S`) is not
-    counted. `[{session_id, role, task_id, reason, since, until, events, open}]`, by `since`"""
+    Events a few seconds out of order are read in time order. The detection delay before a
+    flag is not counted. `[{session_id, role, task_id, reason, since, until, events, open,
+    source, end_estimated}]`, by `since`"""
     flags: dict[str, list[tuple[float, str]]] = {}
-    clears: dict[str, list[float]] = {}
+    cleared: dict[tuple[str, float], Mapping[str, Any]] = {}
     who: dict[str, tuple[Any, Any]] = {}
-    spawns: dict[tuple[Any, Any], list[tuple[float, str]]] = {}
+    ended: dict[str, float] = {}  # session id -> when its last session event ended it
     for e in evs:
         ts, typ = float(e["ts"]), e["type"]
         sid = e.get("session_id")
+        if not isinstance(sid, str):
+            continue
         if typ == "stalled":
-            if isinstance(sid, str) and e.get("reason") in FLAG_REASONS:
+            if e.get("reason") in FLAG_REASONS and not e.get("surfaced"):
                 flags.setdefault(sid, []).append((ts, str(e["reason"])))
                 who.setdefault(sid, (e.get("role"), e.get("task_id")))
-        elif typ == "session" and isinstance(sid, str):
+        elif typ == "stall_cleared" and isinstance(e.get("since"), int | float):
+            cleared[(sid, float(e["since"]))] = e
+        elif typ == "session":
             who[sid] = (e.get("role"), e.get("task_id"))
-            if e.get("state") == "spawning":
-                spawns.setdefault(who[sid], []).append((ts, sid))
-            elif "usage" not in e:
-                clears.setdefault(sid, []).append(ts)
-        elif typ == "review_redrive" and isinstance(sid, str):
-            clears.setdefault(sid, []).append(ts)
-        elif typ == "reviewed" and isinstance(e.get("reviewer_session_id"), str):
-            clears.setdefault(e["reviewer_session_id"], []).append(ts)
+            if e.get("state") in ("ended", "lost"):
+                ended[sid] = ts
+            else:
+                ended.pop(sid, None)
     out: list[dict[str, Any]] = []
     for sid, fl in flags.items():
         fl.sort()
-        role, task = who.get(sid, (None, None))
-        cl = sorted([*clears.get(sid, ()),
-                     *(t for t, other in spawns.get((role, task), ()) if other != sid)])
-        base = {"session_id": sid, "role": role, "task_id": task}
-        cur: dict[str, Any] | None = None
+        base = {"session_id": sid, "role": who[sid][0], "task_id": who[sid][1]}
+        live = open_ and sid not in ended
+        run: list[tuple[float, str]] = []
         for ts, reason in fl:
-            if cur is not None:
-                i = bisect.bisect_left(cl, cur["last"])
-                cleared = i < len(cl) and cl[i] <= ts
-                if reason == cur["reason"] and ts - cur["last"] <= EPISODE_GAP_S \
-                        and not cleared:
-                    cur["last"], cur["events"] = ts, cur["events"] + 1
-                    continue
-                out.append({**base, **_episode_end(cur, cl, ts, end)})
-            cur = {"reason": reason, "since": ts, "last": ts, "events": 1}
-        if cur is not None:
-            out.append({**base, **_episode_end(cur, cl, None, end)})
+            c = cleared.get((sid, ts))
+            if c is not None:
+                if run:
+                    out.append(_run_episode(base, run, False, end))
+                    run = []
+                out.append({**base, "reason": reason, "since": ts,
+                            "until": max(ts, float(c.get("until") or ts)), "events": 1,
+                            "open": False, "source": "clear",
+                            "end_estimated": bool(c.get("end_estimated"))})
+                continue
+            if run and (reason != run[-1][1] or ts - run[-1][0] > EPISODE_GAP_S):
+                out.append(_run_episode(base, run, False, end))
+                run = []
+            run.append((ts, reason))
+        if run:
+            out.append(_run_episode(base, run, live, end))
     out.sort(key=lambda x: (x["since"], x["session_id"]))
     return out
 
 
-def _episode_end(c: Mapping[str, Any], clears: Sequence[float], nxt: float | None,
-                 end: float) -> dict[str, Any]:
-    """An episode's `{reason, since, until, events, open}` (`flag_episodes`): a run ends at
-    its last event; a single held flag at the first clear after it, the next flag (`nxt`) or
-    `end` (open)"""
-    if c["events"] > 1:
-        until, open_ = c["last"], False
+def _run_episode(base: Mapping[str, Any], run: Sequence[tuple[float, str]],
+                 open_live: bool, end: float) -> dict[str, Any]:
+    """An episode of clear-less flags (`flag_episodes`): two or more, first -> last; one, the
+    newest of a live session on an open order (`open_live`), to `end`; else end unknown"""
+    first, reason = run[0]
+    ep = {**base, "reason": reason, "since": first, "events": len(run), "open": False,
+          "end_estimated": False}
+    if len(run) > 1:
+        ep.update(until=run[-1][0], source="run")
+    elif open_live:
+        ep.update(until=max(first, end), open=True, source="open")
     else:
-        i = bisect.bisect_left(clears, c["last"])
-        cands = [x for x in (clears[i] if i < len(clears) else None, nxt) if x is not None]
-        until, open_ = (min(cands), False) if cands else (max(c["last"], end), True)
-    return {"reason": c["reason"], "since": c["since"], "until": max(c["since"], until),
-            "events": c["events"], "open": open_}
+        ep.update(until=None, source="unknown")
+    return ep
 
 
 def partition(*, pushed: float, end: float, released: float | None, open_: bool,
@@ -366,7 +373,17 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
     for k in flag_kinds:
         ph_k, reason_k = k.split("/")
         add(k, [(float(x["since"]), float(x["until"])) for x in episodes
-                if x["reason"] == reason_k and x["role"] in PHASE_ROLES[ph_k]], "index")
+                if x["reason"] == reason_k and x["role"] in PHASE_ROLES[ph_k]
+                and x["until"] is not None], "index")
+    # an episode whose end is unknown is not timed: counted in the phase its flag fell in
+    for x in episodes:
+        if x["until"] is None:
+            for ph_k, roles in PHASE_ROLES.items():
+                if x["role"] in roles:
+                    t = min(max(float(x["since"]), pushed), end)
+                    deltas.setdefault(t, []).append(("mark", 0, ph_k))
+    marks: list[str] = []
+    unknown_eps = dict.fromkeys(PHASE_ROLES, 0)
     for a, _, s in segs:
         deltas.setdefault(a, []).append(("state", 0, s))
     if held_until is not None:
@@ -387,6 +404,9 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
             OPS[0] += 1
             if kind == "state":
                 state = tag
+                continue
+            if kind == "mark":
+                marks.append(tag)
                 continue
             on[kind] += d
             if kind == "win" and d > 0:
@@ -426,6 +446,11 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
             ph = "work"
         cell = unplaced if ph is None or ph in nulls else acc[ph]
         cell[paused] += width
+        if marks:
+            for m in marks:
+                if m == ph:
+                    unknown_eps[m] += 1
+            marks.clear()
         if not paused and ph in PHASE_ROLES and ph not in nulls:
             if ph == "work" and on["ci_int"]:
                 ci_int_s += width
@@ -456,7 +481,7 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
                            ci_repairs_internal_open=sum(1 for w in ci_internal if w["open"]))
         if not session_events:
             out[ph].update(blocked_s=None, blocked_episodes=None, stalled_s=None,
-                           stalled_episodes=None, active_s=None,
+                           stalled_episodes=None, active_s=None, episodes_end_unknown=None,
                            sessions_reason="no_session_events")
             continue
         b, s = sub[f"{ph}/blocked"], sub[f"{ph}/stalled"]
@@ -464,7 +489,10 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
         blk = min(_r(b[0]), net)
         stl = min(_r(s[0]), round(net - blk, 1))
         out[ph].update(blocked_s=blk, blocked_episodes=b[1], stalled_s=stl,
-                       stalled_episodes=s[1], active_s=_r(net - blk - stl))
+                       stalled_episodes=s[1], active_s=_r(net - blk - stl),
+                       episodes_end_unknown=unknown_eps[ph])
+        if unknown_eps[ph]:
+            out[ph]["episodes_end_unknown_reason"] = "episode_end_unknown"
     if "work" not in nulls:
         out["work"]["ci_repair_internal_s"] = min(out["work"]["ci_repair_internal_s"],
                                                   out["work"]["net_s"])

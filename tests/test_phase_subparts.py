@@ -3,6 +3,7 @@ repairs of internal task PRs timed inside `work`, and the time a reviewer (in `r
 worker (in `work`) was flagged blocked or stalled. Additive: no phase's net/paused value and no
 existing field moves. Hand-written event sequences only (`costfix`)"""
 
+import json
 import random
 from typing import Any
 
@@ -151,11 +152,11 @@ def _ev(t: float, typ: str, **kw: Any) -> dict[str, Any]:
 
 
 def _part(evs: list[dict[str, Any]], *, end: float = 10_000.0, reviews=None, pauses=(),
-          states=RUN) -> dict[str, Any]:
+          states=RUN, open_: bool = False) -> dict[str, Any]:
     ph = phases.partition(pushed=0.0, end=end, released=10.0, open_=False, evs=states,
                           pauses=pauses, waits=[], reviews=reviews or {},
                           ci_internal=phases.internal_ci_windows(evs, end),
-                          episodes=phases.flag_episodes(evs, end),
+                          episodes=phases.flag_episodes(evs, end, open_),
                           session_events=phases.has_session_events(evs))
     _balanced(ph)
     _sub_ok(ph)
@@ -192,28 +193,82 @@ def test_an_order_pause_inside_a_blocked_episode_wins_and_is_not_counted_twice()
     assert rev["active_s"] == 0 and rev["blocked_episodes"] == 1
 
 
-def test_a_session_replaced_mid_episode_ends_its_episode_there():
-    """A single held flag lasts until cleared: here the reviewer's replacement (a re-drive
-    spawning a fresh reviewer for the same task). The replacement's own flags are its own"""
-    evs = [SPAWN_R, _ev(1100.0, "stalled", session_id="s-r", role="reviewer", task_id="t-1",
-                        reason="stalled"),
-           _ev(1400.0, "review_redrive", session_id="s-r", pr=1, action="fresh"),
-           _ev(1400.0, "session", session_id="s-r2", role="reviewer", task_id="t-1",
-               state="spawning"),
-           *_loop("s-r2", "reviewer", 1600.0, 3, gap=50.0)]
-    eps = phases.flag_episodes(evs, 10_000.0)
-    assert [(e["session_id"], e["reason"], e["since"], e["until"], e["open"]) for e in eps] \
-        == [("s-r", "stalled", 1100.0, 1400.0, False),
-            ("s-r2", "blocked", 1600.0, 1700.0, False)]
-    rev = _part(evs, reviews=REVIEW)["review"]
-    assert (rev["stalled_s"], rev["stalled_episodes"]) == (300.0, 1)
-    assert (rev["blocked_s"], rev["blocked_episodes"]) == (100.0, 1)
-    # the replacement mid-run: the old session's flags after it are a new episode
-    evs2 = [SPAWN_R, *_loop("s-r", "reviewer", 1000.0, 3),
-            _ev(1150.0, "session", session_id="s-r3", role="reviewer", task_id="t-1",
-                state="spawning"), *_loop("s-r", "reviewer", 1198.0, 2)]
-    eps2 = phases.flag_episodes(evs2, 10_000.0)
-    assert [(e["since"], e["until"]) for e in eps2] == [(1000.0, 1132.0), (1198.0, 1264.0)]
+def _clr(sid: str, role: str, since: float, until: float, reason: str = "blocked",
+         estimated: bool = False, why: str = "unblocked") -> dict[str, Any]:
+    return _ev(until + 1, "stall_cleared", session_id=sid, role=role, task_id="t-1",
+               reason=reason, since=since, last_seen=until, until=until, why=why,
+               end_estimated=estimated)
+
+
+def _one(sid: str, role: str, t: float, reason: str = "blocked") -> dict[str, Any]:
+    return _ev(t, "stalled", session_id=sid, role=role, task_id="t-1", reason=reason,
+               minutes=0)
+
+
+LONG = {1: [{"started_at": 1000.0, "verdict_at": 5661.0, "verdict": "pass"}]}
+
+
+def test_a_flag_with_its_clear_counts_flag_to_clear_never_to_the_verdict():
+    """Blocked 300 s (one `stalled` event, PR 59), then active until the verdict at 5661"""
+    evs = [SPAWN_R, _one("s-r", "reviewer", 1200.0), _clr("s-r", "reviewer", 1200.0, 1500.0)]
+    [ep] = phases.flag_episodes(evs, 10_000.0)
+    assert (ep["since"], ep["until"], ep["source"], ep["open"]) == (1200.0, 1500.0, "clear",
+                                                                      False)
+    rev = _part(evs, reviews=LONG)["review"]
+    assert (rev["blocked_s"], rev["blocked_episodes"]) == (300.0, 1)
+    assert rev["active_s"] == 4661 - 300 and rev["episodes_end_unknown"] == 0
+
+
+def test_a_stalled_flag_cleared_seconds_later_counts_seconds():
+    evs = [SPAWN_R, _one("s-r", "reviewer", 1300.0, "stalled"),
+           _clr("s-r", "reviewer", 1300.0, 1307.0, "stalled", why="activity")]
+    rev = _part(evs, reviews=LONG)["review"]
+    assert (rev["stalled_s"], rev["stalled_episodes"], rev["blocked_s"]) == (7.0, 1, 0.0)
+
+
+def test_two_cleared_episodes_400_s_apart_are_two_episodes_not_one_span():
+    evs = [SPAWN_R, _one("s-r", "reviewer", 1200.0), _clr("s-r", "reviewer", 1200.0, 1500.0),
+           _one("s-r", "reviewer", 1900.0), _clr("s-r", "reviewer", 1900.0, 2100.0)]
+    assert len(phases.flag_episodes(evs, 10_000.0)) == 2
+    rev = _part(evs, reviews=LONG)["review"]
+    assert (rev["blocked_s"], rev["blocked_episodes"]) == (500.0, 2)  # not 900
+
+
+def test_a_single_old_flag_without_a_clear_is_counted_but_never_timed():
+    """Its end is unknown: null with a reason, out of blocked_s, never stretched to the
+    verdict or to now, whether the order is open or not"""
+    evs = [SPAWN_R, _one("s-r", "reviewer", 1200.0)]
+    for open_ in (False, True):
+        [ep] = phases.flag_episodes([*evs, _ev(1300.0, "session", session_id="s-r",
+                                                role="reviewer", task_id="t-1",
+                                                state="ended")], 10_000.0, open_)
+        assert (ep["until"], ep["source"], ep["open"]) == (None, "unknown", False)
+    rev = _part(evs, reviews=LONG)["review"]
+    assert (rev["blocked_s"], rev["blocked_episodes"], rev["active_s"]) == (0.0, 0, 4661.0)
+    assert rev["episodes_end_unknown"] == 1
+    assert rev["episodes_end_unknown_reason"] == "episode_end_unknown"
+
+
+def test_an_open_episode_of_a_live_session_on_an_open_order_runs_to_now():
+    evs = [SPAWN_R, _one("s-r", "reviewer", 1200.0)]
+    [ep] = phases.flag_episodes(evs, 3000.0, True)
+    assert (ep["until"], ep["open"], ep["source"]) == (3000.0, True, "open")
+    # an older flag of the same session (not its newest) is not open
+    eps = phases.flag_episodes([*evs, _one("s-r", "reviewer", 2000.0, "stalled")], 3000.0, True)
+    assert [(e["source"], e["until"]) for e in eps] == [("unknown", None), ("open", 3000.0)]
+
+
+def test_a_restart_estimated_clear_is_used_and_marked():
+    evs = [SPAWN_R, _one("s-r", "reviewer", 1200.0),
+           _clr("s-r", "reviewer", 1200.0, 1800.0, estimated=True, why="restart")]
+    [ep] = phases.flag_episodes(evs, 10_000.0)
+    assert (ep["until"], ep["end_estimated"]) == (1800.0, True)
+
+
+def test_a_surfaced_re_report_is_not_a_second_flag():
+    evs = [SPAWN_R, _one("s-r", "reviewer", 1200.0), _clr("s-r", "reviewer", 1200.0, 1500.0),
+           {**_one("s-r", "reviewer", 1260.0), "surfaced": True}]
+    assert len(phases.flag_episodes(evs, 10_000.0)) == 1
 
 
 def test_flag_events_a_few_seconds_out_of_order_are_still_one_episode():
@@ -229,24 +284,22 @@ def test_flag_events_a_few_seconds_out_of_order_are_still_one_episode():
     assert eps[0]["events"] == 10
 
 
-def test_a_gap_past_the_bound_or_another_reason_starts_a_new_episode():
+def test_old_flag_runs_past_the_bound_or_of_another_reason_are_new_episodes():
     evs = [SPAWN_R, *_loop("s-r", "reviewer", 1000.0, 3),
            *_loop("s-r", "reviewer", 1132.0 + phases.EPISODE_GAP_S + 1, 2)]
-    assert len(phases.flag_episodes(evs, 10_000.0)) == 2
-    # a single flag held to the end of the order: open
-    [ep] = phases.flag_episodes([SPAWN_R, *_loop("s-r", "reviewer", 1000.0, 1)], 3000.0)
-    assert (ep["until"], ep["open"]) == (3000.0, True)
+    assert [e["source"] for e in phases.flag_episodes(evs, 10_000.0)] == ["run", "run"]
+    evs2 = [SPAWN_R, *_loop("s-r", "reviewer", 1000.0, 3),
+            *_loop("s-r", "reviewer", 1180.0, 3, reason="stalled")]
+    assert len(phases.flag_episodes(evs2, 10_000.0)) == 2
 
 
-def test_a_workers_flags_are_split_out_of_work_and_a_usage_count_does_not_clear_them():
+def test_a_workers_cleared_flag_is_split_out_of_work():
     evs = [_ev(20.0, "session", session_id="s-w", role="worker", task_id="t-1",
                state="spawning"),
-           _ev(500.0, "stalled", session_id="s-w", role="worker", task_id="t-1",
-               reason="stalled"),
+           _one("s-w", "worker", 500.0, "stalled"),
            _ev(600.0, "session", session_id="s-w", role="worker", task_id="t-1",
                state="working", usage={"api_calls": 1}),
-           _ev(900.0, "session", session_id="s-w", role="worker", task_id="t-1",
-               state="idle")]
+           _clr("s-w", "worker", 500.0, 900.0, "stalled", why="activity")]
     work = _part(evs, end=2000.0)["work"]
     assert (work["stalled_s"], work["stalled_episodes"]) == (400.0, 1)
     assert work["active_s"] == work["net_s"] - 400
@@ -370,6 +423,17 @@ def _random_extras(conn, rng: random.Random, oid: str, now: float) -> None:
             if rng.random() < 0.1:
                 f.ev(conn, "session", t, order_id=oid, session_id=sid, role=role, task_id=task,
                      state=rng.choice(["idle", "working"]))
+        if rng.random() < 0.6:  # flags of PR 59 on: one event, then its clear
+            a = rng.uniform(0, now)
+            _flag(conn, sid, role, task, a, rng.choice(["blocked", "stalled"]), oid=oid)
+            reason = conn.execute("SELECT payload FROM events WHERE type = 'stalled'"
+                                  " ORDER BY id DESC LIMIT 1").fetchone()["payload"]
+            b = a + rng.uniform(0, 3000)
+            f.ev(conn, "stall_cleared", b + rng.uniform(0, 60), order_id=oid,
+                 session_id=sid, role=role, task_id=task,
+                 reason=json.loads(reason)["reason"], since=T0 + a, last_seen=T0 + b,
+                 until=T0 + b,
+                 why="unblocked", end_estimated=rng.random() < 0.2)
     for k in range(rng.randint(0, 3)):
         a = rng.uniform(0, now)
         _task(conn, f"t-{k}", 30 + k, a, "in_queue", "repair", "ci_red", oid=oid)
@@ -393,8 +457,8 @@ def test_sub_parts_never_move_an_existing_field_and_stay_inside_their_phase(conn
     def strip(ph: dict[str, Any]) -> dict[str, Any]:
         out = dict(ph)
         for k, fields in phases.SUBPARTS.items():
-            out[k] = {x: y for x, y in ph[k].items()
-                      if x not in fields and x != "sessions_reason"}
+            out[k] = {x: y for x, y in ph[k].items() if x not in fields
+                      and x not in ("sessions_reason", "episodes_end_unknown_reason")}
         return out
 
     assert strip(plain) == strip(rich)
