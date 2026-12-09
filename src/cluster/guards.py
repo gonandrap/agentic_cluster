@@ -187,6 +187,10 @@ RULES: dict[str, str] = {
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
     "claude_child": "an unharnessed claude session",
+    "agy_child": "an unharnessed agy session",
+    "vendor_dir": "a session CLI's own state (the cluster's agy directory, ~/.gemini)",
+    "vendor_config": "a session CLI's customization in the tree (.agents, .agent, _agents, "
+                     "_agent)",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -249,6 +253,12 @@ class Context:
     claude_dirs: tuple[str, ...] = ()
     git_config_dirs: tuple[str, ...] = ()
     cdpath: bool = False
+    #: A session CLI's own state, read and written by no session (agy: `<home>.agy`,
+    #: `~/.gemini`); from `CLUSTER_VENDOR_DIRS` (`:`-separated absolute paths)
+    vendor_dirs: tuple[str, ...] = ()
+    #: Directory names, at any depth, a session writes nothing under (agy's customization
+    #: roots); from `CLUSTER_VENDOR_ROOTS` (`:`-separated names)
+    vendor_roots: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -306,12 +316,17 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     if env.get("XDG_CONFIG_HOME", "").startswith("/"):
         git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
+    vendor_dirs = tuple(_norm(d) for d in env.get("CLUSTER_VENDOR_DIRS", "").split(":")
+                        if d.startswith("/"))
+    vendor_roots = tuple(r for r in env.get("CLUSTER_VENDOR_ROOTS", "").split(":")
+                         if r and "/" not in r)
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
         transcripts=tuple(dict.fromkeys(d + "/projects" for d in claude_dirs)),
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
-        git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")))
+        git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
+        vendor_dirs=vendor_dirs, vendor_roots=vendor_roots)
 
 
 # -- paths
@@ -335,8 +350,12 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
             return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
+    if any(_under(p, d) for d in ctx.vendor_dirs):
+        return "vendor_dir"
     if write:
         comps = p.split("/")
+        if ctx.vendor_roots and any(c in ctx.vendor_roots for c in comps):
+            return "vendor_config"
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
             if c == ".claude":
@@ -562,7 +581,7 @@ _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more
 _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", "scp", "rgrep",
                         "fd", "fdfind", "du", "tree", "cpio", "bsdtar"})
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
-_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
+_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "jarvis", "cluster", "send-pack",
                                "receive-pack", "upload-pack"})
 _GIT_ENV = re.compile(r"(GIT_CONFIG_(COUNT|KEY_\w*|VALUE_\w*|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)"
                       r"|GIT_CONFIG|GIT_DIR|GIT_WORK_TREE|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH"
@@ -1006,6 +1025,10 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
+        if prog == "agy":
+            if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
+                return None, cwd
+            return Refusal("agy_child"), cwd
         if prog == "cluster":
             self.cluster_calls.append((depth, Command(words, cmd.redirects, cmd.heredocs),
                                        wrapped or tail_opaque))
@@ -1781,6 +1804,8 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 p = _norm(value if value.startswith("/") else f"{ctx.cwd}/{value}")
                 if _credentials(p, ctx) or _credentials(os.path.realpath(p), ctx):
                     return Decision(Refusal("credentials", tool_name))
+                if any(_under(q, d) for q in (p, os.path.realpath(p)) for d in ctx.vendor_dirs):
+                    return Decision(Refusal("vendor_dir", tool_name))
                 # a glob reaches whatever lies under its literal prefix; Grep and Glob
                 # recurse, so a directory above the transcripts reaches them too
                 cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
