@@ -839,6 +839,9 @@ class Host:
                            turn_start=self.child_start)
         if killed:
             self.note(f"killed the turn's processes {killed}")
+        elif self.tree:
+            self.note(f"nothing of the turn's tree killed (cli alive: {alive}, started "
+                      f"{self.child_start!r}): {sorted(self.tree.items())[:20]}")
         if child is not None:
             try:
                 os.killpg(child.pid, signal.SIGKILL)  # the CLI leads its own group
