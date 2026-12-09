@@ -546,3 +546,17 @@ def test_reconcile_staleness(conn, cluster_home):
     assert snap(cluster_home)["reconcile_stale"] is True
     set_as_of(conn, time.time())
     assert store.open_readonly(cluster_home / "cluster.db") is not None
+
+
+def test_the_page_shows_the_vendor_of_each_order_and_session(conn, cluster_home):
+    """D-a: `/api/status` carries `vendor` on the order and on each session; the page shows
+    both"""
+    build_rich(conn)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET vendor = 'codex' WHERE order_id = 'o-run'")
+        conn.execute("UPDATE sessions SET vendor = 'codex' WHERE order_id = 'o-run'")
+    c = snap(cluster_home)["projects"]["p"]["clusters"][1]
+    assert c["vendor"] == "codex" and c["sessions"][0]["vendor"] == "codex"
+    html = server.page_html().decode()
+    assert '"vendor ", c.vendor' in html and "td(s.vendor" in html
+    assert '["role", "vendor", "state"' in html
