@@ -969,6 +969,108 @@ _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more
 _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "gtar", "zip", "7z", "7za", "7zr",
                         "rsync", "scp", "rgrep", "fd", "fdfind", "du", "tree", "cpio", "pax",
                         "bsdtar"})
+#: Programs whose operands are only paths: a brace word there is read as its paths
+_PATH_ONLY = frozenset({"cp", "mv", "mkdir", "touch", "rm", "rmdir", "ls", "cat", "tac", "head",
+                        "tail", "less", "more", "wc", "stat", "file", "du", "tree", "ln",
+                        "chmod", "diff", "cmp", "basename", "dirname", "realpath"})
+#: Most words one brace word may make before it is refused as unreadable
+MAX_BRACE_PATHS = 1024
+_SEQUENCE = re.compile(
+    r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?|([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?")
+
+
+class _TooMany(Exception):
+    pass
+
+
+def _group_end(text: str, i: int) -> int | None:
+    depth = 0
+    for j in range(i, len(text)):
+        depth += (text[j] == "{") - (text[j] == "}")
+        if depth == 0:
+            return j
+    return None
+
+
+def _alternatives(inner: str, limit: int) -> list[str] | None:
+    """What one `{...}` group stands for: its top-level `,` parts, or a `a..b[..step]`
+    sequence; None when it is literal (`{a}`, `{}`)"""
+    parts, depth, last = [], 0, 0
+    for k, c in enumerate(inner):
+        depth += (c == "{") - (c == "}")
+        if c == "," and depth == 0:
+            parts.append(inner[last:k])
+            last = k + 1
+    if parts:
+        return [*parts, inner[last:]]
+    m = _SEQUENCE.fullmatch(inner)
+    if not m:
+        return None
+    step = abs(int(m.group(3) or m.group(6) or 1)) or 1
+    if m.group(1) is not None:
+        a, b = int(m.group(1)), int(m.group(2))
+        if abs(b - a) // step >= limit:
+            raise _TooMany
+        width = max(len(m.group(1)), len(m.group(2))) if re.match(
+            r"-?0\d", m.group(1)) or re.match(r"-?0\d", m.group(2)) else 0
+        nums = range(a, b + (1 if b >= a else -1), step if b >= a else -step)
+        return [str(n).zfill(width) if n >= 0 else "-" + str(-n).zfill(width - 1)
+                for n in nums]
+    a, b = ord(m.group(4)), ord(m.group(5))
+    return [chr(c) for c in range(a, b + (1 if b >= a else -1), step if b >= a else -step)]
+
+
+def _expand_exact(text: str, limit: int = MAX_BRACE_PATHS) -> list[str]:
+    """Brace expansion of plain source (no quote, escape, `$` or backquote), as bash does it:
+    a `{` with no valid group is literal and the scan goes on after it"""
+    i = text.find("{")
+    while i >= 0:
+        j = _group_end(text, i)
+        alts = _alternatives(text[i + 1:j], limit) if j is not None else None
+        if j is not None and alts is not None:
+            out: list[str] = []
+            for a in alts:
+                out += _expand_exact(text[:i] + a + text[j + 1:], limit)
+                if len(out) > limit:
+                    raise _TooMany
+            return out
+        i = text.find("{", i + 1)
+    return [text]
+
+
+def _tilde(v: str, home: str) -> str | None:
+    """`~` read after the brace step, as the shells do: `~` and `~/...` are the home; any
+    other `~word` (`~root`, `~+`) is not read (None)"""
+    if not v.startswith("~"):
+        return v
+    return home + v[1:] if v == "~" or v.startswith("~/") else None
+
+
+def _brace_paths(w: Word, home: str) -> list[str] | None:
+    """The words a brace word makes, exactly as the shell makes them, `~` read in each; None
+    when the guard cannot make them exactly"""
+    if w.opaque or any(c in w.raw for c in "'\"\\$`"):
+        return None
+    try:
+        made = _expand_exact(w.raw)
+    except _TooMany:
+        return None
+    out = [_tilde(v, home) for v in made if v]
+    return None if any(v is None for v in out) else [v for v in out if v is not None]
+
+
+def _brace_variants(w: Word, home: str) -> list[str] | None:
+    """Every word a brace word may make, for refusing checks: exact when it can be, else a
+    superset (quoted braces expanded too), `~` read in each; None past MAX_BRACE_PATHS"""
+    exact = _brace_paths(w, home)
+    if exact is not None:
+        return exact
+    made = _braces(w.text, MAX_BRACE_PATHS + 1)
+    if len(made) > MAX_BRACE_PATHS:
+        return None
+    return [v if t is None else t for v in made for t in [_tilde(v, home)]]
+
+
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
                                "receive-pack", "upload-pack", "security"})
@@ -1539,10 +1641,20 @@ class _Checker:
         for k, w in enumerate(words):
             if k == first and "/" not in w.text:
                 continue
-            for text in (w.text, *([w.text.split("=", 1)[1]] if "=" in w.text else [])):
-                rule = _word_rule(text, ctx, cwd, write=False, glob=w.glob)
-                if rule:
-                    return Refusal(rule), cwd
+            texts = [w.text]
+            if k != first and brace_expansion(w.raw):
+                # each word the brace makes, `~` read after the brace step as the shells do
+                variants = _brace_variants(w, ctx.home)
+                if variants is None:
+                    return Refusal("program_unreadable",
+                                   f"a brace expansion too large to read ({w.raw[:40]})"), cwd
+                texts = variants
+            for t in texts:
+                for text in (t, *([t.split("=", 1)[1]] if "=" in t else [])):
+                    rule = _word_rule(text, ctx, cwd, write=False,
+                                      glob=w.glob or any(c in text for c in "*?["))
+                    if rule:
+                        return Refusal(rule), cwd
         for r in cmd.redirects:
             if r.op == "<<<":
                 continue
@@ -1554,12 +1666,33 @@ class _Checker:
             if rule:
                 return Refusal(rule), cwd
         for w in words:
-            if _abbrev_of(w.text, ("--no-verify",)) and w.text.startswith("--no-v"):
-                return Refusal("no_verify"), cwd
-            if "@anthropic-ai/claude-code" in w.text:
-                return Refusal("claude_child"), cwd
+            # refusing only: a brace word in every variant it can make (a superset)
+            for t in (_braces(w.text) if brace_expansion(w.raw) else [w.text]):
+                if _abbrev_of(t, ("--no-verify",)) and t.startswith("--no-v"):
+                    return Refusal("no_verify"), cwd
+                if "@anthropic-ai/claude-code" in t:
+                    return Refusal("claude_child"), cwd
         if not words or listing:
             return None, cwd
+        if first is not None:
+            # a brace word is a word the guard cannot read, as `$x` is: every check that needs
+            # a readable word refuses it. A path-only program's operands are the exception:
+            # there the brace is expanded exactly, and the words it makes are judged as if
+            # written plainly; one the guard cannot expand exactly is refused
+            path_only = words[first].text in _PATH_ONLY
+            made: list[Word] = []
+            for w in words[first + 1:]:
+                if not brace_expansion(w.raw):
+                    made.append(w)
+                elif not path_only:
+                    made.append(Word(w.text.split("{", 1)[0] + OPAQUE, w.raw, w.glob))
+                else:
+                    paths = _brace_paths(w, ctx.home)
+                    if paths is None:
+                        return Refusal("path_unreadable", "a brace expansion the guard cannot "
+                                       f"expand exactly in a path argument ({w.raw[:40]})"), cwd
+                    made += [Word(p, p, w.glob) for p in paths]
+            words = [*words[:first + 1], *made]
         return self.program(words, cmd, cwd, depth, wrapped=False, tail_opaque=False)
 
     def assignments(self, words: list[Word], cwd: str, depth: int
@@ -1647,6 +1780,10 @@ class _Checker:
             while j < len(args):
                 t = args[j].text
                 if t in ("-S", "--split-string") or t.startswith(("-S", "--split-string=")):
+                    if any(w.opaque or brace_expansion(w.raw) or brace_expansion(w.text)
+                           for w in args[j:]):
+                        return Refusal("generated_code",
+                                       "env -S with a word the guard cannot read"), cwd
                     s = args[j + 1].text if t in ("-S", "--split-string") and j + 1 < len(
                         args) else t.split("=", 1)[1] if "=" in t else t[2:]
                     return self.text(s + " " + " ".join(w.text for w in args[j + 2:]), cwd,
@@ -1775,14 +1912,6 @@ class _Checker:
                     refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                     if refusal:
                         return refusal
-                continue
-            if brace_expansion(w.raw):
-                # read like an unreadable word: it may make a program (`uv run {g,x}it push`);
-                # on a line naming a guarded action it is refused, never expanded and judged
-                rest = " ".join(x.raw for x in args[j:])
-                if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
-                    return Refusal("program_unreadable",
-                                   f"a brace expansion that may make a program ({w.raw})")
                 continue
             if (_guarded_program(w.text) or _ruled_program(w.text)
                     or (not w.opaque and _fold(w.text) in _DATA)):

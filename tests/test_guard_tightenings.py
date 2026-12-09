@@ -761,3 +761,68 @@ def test_the_zsh_dollar_bracket_arithmetic_stays_refused(w):
     assert w.bash("echo $[1+2]") == "zsh_syntax"
     assert w.bash("echo $(( 1 + $[2] ))") == "zsh_syntax"
     assert w.bash("echo $(( 1 + ${(e)x} ))") == "zsh_syntax"
+
+
+# -- security review of 66945ff: a brace word is an unreadable word, like `$x`
+
+
+@pytest.mark.parametrize("command", [
+    "git push origin HEAD:{main,x}", "git push origin {HEAD:main,}",
+    "git commit --no-{verify,x} -m m",
+    "git -{c,C} core.hooksPath=/dev/null commit -m m",
+    "git {-c,core.hooksPath=/dev/null} commit -m m", "gh pr merge --{admin,auto} 1",
+    "security find-{generic,internet}-password -s x", 'env -S "git {push,origin,HEAD:main}"',
+    "env -S git {push,origin,HEAD:main}", "env -S 'git push' {origin,HEAD:main}",
+    "env -S git push $x", "cp x ~/.claude/{settings.json,y}", "cat ~/.claude/{.credentials.json,x}",
+    "sudo cp f.{txt,bak} /etc"])
+def test_a_brace_word_is_read_as_a_word_the_guard_cannot_read(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "cp f.{txt,bak}", "mkdir -p src/{a,b}", "touch {a,b}.py", "ls *.{py,md}",
+    "rm -f build/{a,b}.o", "echo {a,b}", "cp src/a.py{,.bak}", "mv src/{a,b}.py",
+    "cat src/{a,b}.py", "cp src/{a,b}.py src/c/"])
+def test_a_brace_word_of_a_path_only_program_is_read_as_its_paths(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "cp src/a.py {x,/etc/passwd}", "rm -{r,f} /", "cp f '{a,'/etc/passwd}",
+    "cp f {a,$HOME/.claude/settings.json}", "cp f /etc/x{1..3}", "touch {a,{b,/etc/x}}"])
+def test_a_brace_word_of_a_path_only_program_that_cannot_be_read_exactly_is_refused(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("brace,same", [
+    ("git commit -{n,q} -m m", "git commit -$x -m m"), ("git add src/{a,b}.py", "git add $x"),
+    ("git diff -- src/{a,b}.py", "git diff -- $x"), ("echo {a,b}", "echo $x"),
+    ("git push origin {HEAD:main,}", "git push origin $x")])
+def test_a_brace_word_gets_the_verdict_of_a_word_the_guard_cannot_read(w, brace, same):
+    assert w.bash(brace) == w.bash(same), (brace, same)
+
+
+# -- review round 3 of #65: a path through a brace, `~` read after the brace step as the shells do
+
+
+@pytest.mark.parametrize("command", [
+    "cat {~/.claude/.credentials.json,x}", "cp {~/.claude/.credentials.json,/tmp/c}",
+    "grep -h . {~/.claude/.credentials.json,/dev/null}",
+    "cat {~/.claude/projects/p/s.jsonl,x}", "cat {x,~/.claude/.credentials.json}",
+    "head -c 99 {~/.claude/.credentials.json,x}",
+    "git diff --no-index {~/.claude/.credentials.json,x}",
+    "cat ~/.claude/{.credentials.json,x}", "cat {$HOME/.claude/.credentials.json,x}",
+    "cat {{x,~/.claude/.credentials.json},y}", "cat {~/.claude/.cred,x}entials.json",
+    "rm {-rf,/}", "cat {~root/x,y}", "cp f {~+/x,y}", "cat {a,'b'}/x", "cp f /etc/x{1..3}",
+    "touch /etc/x{01..3}", "cp f {a\\,/etc/passwd,b}"])
+def test_a_path_through_a_brace_is_read_as_the_shell_makes_it(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "mkdir -p src/{a,b}", "cp f{,.bak}", "for i in {1..5}; do echo $i; done",
+    "git add src/{a,b}.py", "awk '{print $1}' f", "find . -name x -exec echo {} \\;",
+    "touch src/f{1..3}.txt", "cat {src/a,src/b}.py", "cp {src,tests}/x.py src/",
+    "ls ~/{src,tests}", "echo {1..100}"])
+def test_an_everyday_path_through_a_brace_stays_allowed(w, command):
+    assert w.bash(command) is None, command

@@ -128,19 +128,34 @@ reads the arguments as git's and as gh's to find a push or a merge, and that gue
 main. `[[ ... ]]` is a test and a `for`/`select` list is a list of words: neither has a program,
 and their substitutions are checked as commands.
 
-**V18. A brace expansion is never judged by the words it makes.** Whether a word holds one is
-read from its source as the shell quotes it, in one pass: an unquoted `{` with an unquoted `,` or
-`..` before its `}` (`{a,b}`, `{1..3}`, a later group after an unbalanced `{` too). A quoted or
-escaped brace or comma, gh's own `{owner}` and `${x,,}` are none. The guard does not emulate the
-expansion to decide what runs: emulating the shell is where guard and shell disagree. So:
-- it is refused in the program word, in any word a wrapper or runner takes for a program
-  (`env`, `command`, `exec`, `xargs`, `find -exec`...), in gh's words and git's subcommand
-  (`program_unreadable`, `gh_unreadable`, `git_unreadable`), and anywhere in what a shell `-c`
-  or `eval` runs (`generated_code`);
-- in an unknown program's arguments it is read like an unreadable word: refused on a line naming
-  a guarded action (`uv run {g,x}it push`), allowed otherwise (`uv run pytest tests/{a,b}.py`);
-- as a path argument (`cp a.py{,.bak}`, `mkdir -p src/{a,b}`), each variant is read as a path,
-  as on main, with quoted braces expanded too (a superset of the shell's).
+**V18. A brace expansion is judged only where the guard makes it exactly.** Whether a word
+holds one is read from its source as the shell quotes it, in one pass: an unquoted `{` with an
+unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`, a later group after an unbalanced `{`
+too). A quoted or escaped brace or comma, gh's own `{owner}`, `${x,,}`, awk's `'{print $1}'` and
+find's `{}` are none. Emulating the shell where it cannot be done exactly is where guard and
+shell disagree, so the guard expands a brace only from plain source (no quote, escape, `$` or
+backquote): balanced groups, `,` lists, `a..b[..step]` sequences (numbers, zero-padded, or
+letters), a `{` with no valid group read as literal, at most 1,024 words. `~` is read in each
+word after the brace step, as bash and zsh do (`{~/x,y}` is `$HOME/x` and `y`); `~name`, `~+`
+and `~-` there are not read. Then:
+- In the program word, and in any word a wrapper or runner takes for a program, a brace is
+  refused (`program_unreadable`). In what a shell `-c`, `eval` or `env -S` runs, it is refused
+  too (`generated_code`).
+- Every word is read as a path in each word its brace can make, for any program. When it
+  cannot be made exactly, a superset is used (quoted braces expanded too). So
+  `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
+  refused (`credentials`).
+- A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
+  are replaced by the words the brace makes, and each is judged as if written plainly: option,
+  read and write alike (`rm {-rf,/}` is `rm -rf /`). Such an operand that cannot be expanded
+  exactly is refused (`path_unreadable`), whether it is read or written (`cat {$HOME/x,y}`,
+  `cp f {a\,b}`).
+- Elsewhere a brace word is a word the guard cannot read, as `$x` is. Its text keeps only the
+  literal part before the first `{` (`--no-{verify,x}` is `--no-` and something unknown).
+  Every check that needs a readable word then applies: git's and gh's verbs, push refs
+  (`push_unreadable`), `security`'s command, option words. Refusing checks also try every
+  variant (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's verdict:
+  `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are judged as above.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
