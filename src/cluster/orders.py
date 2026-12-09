@@ -120,12 +120,12 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
     if a.order_id in a.depends_on:
         return "cycle", "an order cannot depend on itself"
     if not a.vendor:
-        return "bad_args", "vendor is empty"
+        return "bad_args", "vendor must be a non-empty string"  # as the order file says
     if not vendors.enabled(a.vendor):
         return "unknown_vendor", vendors.refusal(a.vendor)
-    efforts = vendors.get(a.vendor).efforts
-    if a.effort is not None and a.effort not in efforts:
-        return "bad_effort", f"{a.vendor} takes effort {', '.join(efforts)}"
+    why = vendors.effort_refusal(vendors.get(a.vendor), a.effort)
+    if why:
+        return "bad_effort", why
     return None
 
 
@@ -153,7 +153,8 @@ def rejection_key(order_id: str) -> str:
 
 def _store_rejection(conn: sqlite3.Connection, a: PushArgs, digest: str, reason: str,
                      detail: str, ts: float) -> VerbError:
-    refusal = VerbError(reason, order_id=a.order_id, detail=detail)
+    extra = {"vendor": a.vendor} if reason == "unknown_vendor" else {}  # as UnknownVendor
+    refusal = VerbError(reason, order_id=a.order_id, detail=detail, **extra)
     events.append(conn, "rejected", project=a.project or None, order_id=a.order_id or None,
                   reason=reason, ts=ts)
     idempotency.record_command(conn, command_id=rejection_key(a.order_id), verb="push",

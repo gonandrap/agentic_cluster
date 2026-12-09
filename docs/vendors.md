@@ -18,7 +18,7 @@ that names no vendor.
 | Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` and `agy` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
 | `task new --effort`, a session's start | the effort is checked against the order's vendor (`bad_args`, as before) |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
-| `cluster doctor` | per known vendor: whether this install can run it, the CLI found on `PATH`, its `--version` line |
+| `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls) |
 | Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place |
 
 The contract number stays 1: the flag is optional and its default is today's behaviour.
@@ -39,7 +39,7 @@ The interface holds only what the core calls and Claude does now:
 | `efforts`, `check_model(m)` | what `effort` and `model` may be | `harness.EFFORTS`, `sessions.MODEL_NAME` |
 | `available(env)`, `version(env)` | CLI on `PATH`; its version line (`doctor`) | `shutil.which`, `claude --version` |
 | `compose(bundle, role, ctx)` | the session's settings file, launch flags and environment | `harness.compose` |
-| `trust`, `untrust`, `ensure_trusted` | the CLI's trust store | `trust.py` |
+| `trust`, `untrust`, `ensure_trusted` | the CLI's trust store, passed as a neutral `trust_store` the adapter resolves (None: the CLI's default) | `trust.py`; the store is `~/.claude.json` |
 | `start(name, composed, prompt, cwd, env)` | start a session; its short id | `claude --bg -n ...` |
 | `resume(session_id, message, cwd, env, name, full)` | bare resume, or with the full launch set for a session the roster lost | `claude --bg --resume` |
 | `settings_carried(short_id, settings_path, env)` | resume guard 2 | the saved `respawnFlags` |

@@ -486,7 +486,7 @@ def _guard(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
             events.append_for_order(conn, "guard_refused", order["order_id"],
                                     session_id=row["session_id"], tool=None,
                                     rule="guard_repaired", tampered=guard.tampered)
-    vendors.of(order).ensure_trusted(conn, order["order_id"], config=config, home=home)
+    vendors.of(order).ensure_trusted(conn, order["order_id"], trust_store=config, home=home)
 
 
 def spawn_argv(name: str, composed: harness.Composed, prompt_arg: str) -> list[str]:
@@ -531,8 +531,9 @@ def spawn(conn: sqlite3.Connection, order_id: str, role: str, task_id: str | Non
         raise VerbError("bad_args", detail="the lead has no task; every other role has one")
     order = order_row(conn, order_id)
     v = vendors.of(order)
-    if effort is not None and effort not in v.efforts:
-        raise VerbError("bad_args", detail=f"effort must be one of {', '.join(v.efforts)}")
+    why = vendors.effort_refusal(v, effort)
+    if why:
+        raise VerbError("bad_args", detail=why)
     if model is not None and not v.check_model(model):
         raise VerbError("bad_args", detail=f"bad model name {model!r}")
     if order["state"] in machines.CLUSTER.terminal:

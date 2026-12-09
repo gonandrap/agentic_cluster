@@ -86,7 +86,7 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
             gitcmd.run("worktree", "add", "-q", "--no-track", "-b", branch, str(path), base,
                        cwd=clone)
     clones.tracked_settings(path)
-    vendors.of(order_row(conn, order_id)).trust(conn, order_id, [path], config=config,
+    vendors.of(order_row(conn, order_id)).trust(conn, order_id, [path], trust_store=config,
                                                 home=home)
     return path
 
@@ -100,7 +100,7 @@ def remove_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, 
     clone = layout.clone_dir(cluster_id, home)
     path = layout.task_worktree(cluster_id, task_id, home)
     v = vendors.for_teardown(order)  # none: nothing of that vendor was trusted here
-    removed = bool(v.untrust(conn, order_id, [path], config=config, home=home)) if v else False
+    removed = bool(v.untrust(conn, order_id, [path], trust_store=config, home=home)) if v else False
     if (clone / ".git").is_dir():
         if str(path.resolve()) in _registered(clone):
             gitcmd.run("worktree", "remove", "--force", str(path), cwd=clone)

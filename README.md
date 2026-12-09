@@ -118,7 +118,14 @@ the installed copy came from, or `--repo`); checks `cluster doctor` reports that
 the supervisor then the client loop, restarts `cluster-ui` when it runs as a unit; then checks
 the supervisor ticked, the units are active, doctor's schema and indexes, no service on the old
 commit, and that no order became `failed`, paused or held. A failure from the install on
-reinstalls the previous commit and starts the units again; the report says both. Only units
+reinstalls the previous commit and starts the units again; the report says both. Before the
+new code starts, a copy of the store is written with SQLite's backup API
+(`$CLUSTER_HOME/store-before-upgrade-<from>.db`, `backup` in the report). When the new code moved
+the store to a newer schema (it migrates on its first open) and the verify then fails, the
+rollback is refused, as the previous commit would refuse that store (`schema_too_new`): the new
+code stays installed and running, the report prints `ROLLBACK REFUSED` with the commands that go
+back by hand (stop the units, restore the copy, reinstall, start), and nothing is restored
+automatically, because what the new supervisor did meanwhile is not in the copy. Only units
 active before are stopped and started. A `cluster ui` run by hand is not restarted: the report and
 `cluster doctor` name it while it runs the old code. Exit 0 when done (or nothing to do), 1 with
 `upgrade_failed` and the failed step.

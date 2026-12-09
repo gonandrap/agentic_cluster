@@ -50,13 +50,10 @@ def task_new(conn: sqlite3.Connection, caller: Caller, *, title: str, brief: str
         raise VerbError("bad_args", detail=f"a title is 1..{MAX_TITLE} characters")
     if not brief or len(brief.encode()) > MAX_BRIEF:
         raise VerbError("bad_args", detail="a brief is 1 byte to 64 KiB")
-    if effort is not None:
-        found = conn.execute("SELECT vendor FROM orders WHERE order_id = ?",
-                             (caller.order_id,)).fetchone()
-        efforts = vendors.get(found["vendor"] if found else None).efforts
-        if effort not in efforts:
-            raise VerbError("bad_args", detail=f"--effort is one of {', '.join(efforts)}")
     order = _running_order(conn, caller)
+    why = vendors.effort_refusal(vendors.of(order), effort)
+    if why:
+        raise VerbError("bad_args", detail=why)
 
     def taken(tid: str) -> bool:
         return conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (tid,)).fetchone() is not None

@@ -237,6 +237,6 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
                   check=False).returncode == 0:
         gitcmd.run("branch", "-q", "-D", default_branch, cwd=clone)
     install_roles(clone)
-    vendors.of(order).trust(conn, order_id, [clone], config=config, home=home)
+    vendors.of(order).trust(conn, order_id, [clone], trust_store=config, home=home)
     return Clone(order_id, cluster_id, default_branch, clone, branch, head, found,
                  guard.tampered)
