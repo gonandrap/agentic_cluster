@@ -68,6 +68,10 @@ class Event:
     value: Any = None
 
 
+#: The empty directory a turn's zsh takes as its `ZDOTDIR` (`Hosted.shell_env`)
+ZDOTDIR = "zdotdir"
+
+
 @dataclass(frozen=True)
 class HostedComposed(harness.Composed):
     """What a hosted session's composition writes: the spec (as `settings`, at `settings_path`
@@ -116,6 +120,21 @@ class Hosted(Vendor):
     @abstractmethod
     def parse_event(self, obj: Mapping[str, Any]) -> Iterable[Event]:
         """The host's facts in one JSON event of the CLI's stream"""
+
+    @staticmethod
+    def shell_env(spec: Mapping[str, Any]) -> dict[str, str]:
+        """`ZDOTDIR` at an empty directory the host owns (`<host dir>/zdotdir`, D87): a zsh the
+        CLI starts for a tool command reads no `.zshenv` or `.zshrc` of the user's (which could
+        run anything before the command the hook saw). A directory found with anything in it
+        is moved aside (`zdotdir.bad-<time>`), never emptied, and a fresh one made"""
+        d = Path(str(spec["host_dir"])) / ZDOTDIR
+        try:
+            if d.is_symlink() or (d.exists() and (not d.is_dir() or any(d.iterdir()))):
+                os.replace(d, d.with_name(f"{ZDOTDIR}.bad-{time.time_ns()}"))
+            d.mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+        return {"ZDOTDIR": str(d)}
 
     def stdin_text(self, text: str) -> str:
         """What the turn's stdin carries for the message (the message itself; agy: one

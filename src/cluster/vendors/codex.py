@@ -662,7 +662,7 @@ class Codex(hosted.Hosted):
         return (marker, f" -C {cwd} ") if cwd else (marker,)
 
     def turn_env(self, spec: Mapping[str, Any], base: Mapping[str, str]) -> dict[str, str]:
-        return {**base, "CODEX_HOME": str(spec["codex_home"])}
+        return {**base, "CODEX_HOME": str(spec["codex_home"]), **self.shell_env(spec)}
 
     def prepare_host(self, spec: Mapping[str, Any], env: Mapping[str, str]) -> None:
         """`auth.json`: a link to the user's login, unless `CODEX_API_KEY` is set (D12)"""

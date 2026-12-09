@@ -657,3 +657,27 @@ def test_a_deny_with_its_reason_passes_the_wrapper(tmp_path):
     p = subprocess.run(["/bin/sh", "-c", agy.hook_command(str(hook), "PreToolUse")],
                        input="{}", capture_output=True, text=True, timeout=30)
     assert json.loads(p.stdout) == {"decision": "deny", "reason": 'no {push} "here"'}
+
+
+@pytest.mark.parametrize("name", ["agy", "codex"])
+def test_a_turn_runs_with_an_empty_zdotdir_the_host_owns(tmp_path, name):
+    """B6, D87: a zsh a tool command runs reads none of the user's startup files; a
+    directory a session filled is moved aside, never emptied"""
+    spec = {"host_dir": str(tmp_path / "h"), "cluster_home": "/ch", "session_id": "s-1",
+            "role": "lead", "branch": "cluster/k", "user_home": "/u",
+            "codex_home": str(tmp_path / "h" / "codex-home")}
+    (tmp_path / "h").mkdir()
+    v = vendors.get(name)
+    env = v.turn_env(spec, {"PATH": "/bin", "ZDOTDIR": "/u"})  # type: ignore[attr-defined]
+    z = tmp_path / "h" / "zdotdir"
+    assert env["ZDOTDIR"] == str(z) and z.is_dir() and list(z.iterdir()) == []
+    (z / ".zshenv").write_text("echo planted")
+    v.turn_env(spec, {"PATH": "/bin"})  # type: ignore[attr-defined]
+    assert list(z.iterdir()) == []
+    [aside] = tmp_path.joinpath("h").glob("zdotdir.bad-*")
+    assert (aside / ".zshenv").read_text() == "echo planted"
+
+
+def test_a_claude_session_gets_no_zdotdir():
+    """B6: Claude sessions are not hosted and keep their environment (goldens unchanged)"""
+    assert not isinstance(vendors.get("claude"), hosted.Hosted)

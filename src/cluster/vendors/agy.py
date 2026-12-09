@@ -350,6 +350,7 @@ class Agy(hosted.Hosted):
                     "CLUSTER_USER_HOME": str(spec["user_home"])})
         if spec.get("user_gemini_home"):
             env["CLUSTER_VENDOR_HOME"] = str(spec["user_gemini_home"])
+        env.update(self.shell_env(spec))
         return env
 
     def parse_event(self, obj: Mapping[str, Any]) -> Iterable[hosted.Event]:

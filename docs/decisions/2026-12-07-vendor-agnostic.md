@@ -928,3 +928,12 @@ call `host.rebaseline_rules` after detaching the clone at a new integration head
 `rules.json` in every host directory of the cluster whose tree is that clone. Turned down:
 re-baselining on a HEAD commit id (the host would read it from files the session writes, or need
 the supervisor to write it into every spec anyway).
+
+**D87. A hosted turn's zsh reads no user startup file** (PR #54, B6). agy and Codex run tool
+commands with the user's login shell; zsh reads `$ZDOTDIR/.zshenv` (default `~/.zshenv`)
+before the command the hook saw, so anything there ran unchecked. Every agy and Codex turn
+gets `ZDOTDIR=<host dir>/zdotdir`, an empty directory the host owns; one found with anything
+in it is moved aside (`zdotdir.bad-<time>`), never emptied, and a fresh one made. Claude
+sessions are unchanged (not hosted; their goldens are byte-identical). Variables such as
+`ANTIGRAVITY_CSRF_TOKEN` are not set by the cluster, so nothing is scrubbed: one in the user's
+environment passes through (docs/vendors.md section 4). `/etc/zshenv` stays a residual.

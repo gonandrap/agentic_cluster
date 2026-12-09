@@ -323,6 +323,12 @@ named under "Never").
   whether every tool of a future CLI version fires the hook is not known.
 - The shell is the user's login shell (`/bin/zsh -c` on macOS): the guard refuses zsh-only
   syntax (D72); each call is a fresh shell in the session's tree (`cd` does not carry over).
+  agy and Codex turns run with `ZDOTDIR` at an empty directory in the host directory (D87), so
+  zsh reads none of the user's `.zshenv`; `/etc/zshenv` (system-wide) is still read, and a
+  non-zsh login shell reads its own files (bash `BASH_ENV` is not set by the cluster).
+- Variables the user's environment carries reach the CLI and its tool commands as they are:
+  the cluster sets no `ANTIGRAVITY_*` variable (an `ANTIGRAVITY_CSRF_TOKEN` exported by an
+  editor the supervisor was started from would pass through to agy and its shell).
 - `agy` loads the user's global rules, `~/.gemini/AGENTS.md`, plugins and global hooks
   (`~/.gemini/config/hooks.json`): `user_memory: exclude` is not enforced for it. The guard
   refuses every read or write of `~/.gemini`.
