@@ -47,6 +47,16 @@ through the outage (design 3.2 "Upgrading while sessions work"). Steps:
    install that fails leaves the units stopped (never started on a broken install) and says
    so with the commands to run.
 
+Before step 6 the store is copied with SQLite's backup API to
+`$CLUSTER_HOME/store-before-upgrade-<from commit>.db` (`backup` in the report). The new code
+migrates the store on its first open; the previous code refuses a store newer than it
+(`schema_too_new`). So when the store's schema version went up during the upgrade, a rollback
+is refused (`rollback.refused = "schema_moved"`, `rolled_back` false): the new code stays
+installed and its units running, and the report says so with the commands that go back by hand
+(stop the units, restore the copy, reinstall, start). Restoring the copy automatically is not
+done: between its start and the failed verify the new supervisor may have spawned sessions,
+merged or pushed, which the copy would not know.
+
 SIGINT, SIGTERM and SIGHUP (Ctrl-C, `kill`, a dropped terminal) and any unexpected error
 inside the stopped window end the same way: the recovery above runs, with those signals
 ignored until it is done, and the report names the signal (`interrupted`).
@@ -77,7 +87,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, NoReturn, Protocol
 
-from . import CONTRACT, boundary, harness, home, units
+from . import CONTRACT, boundary, harness, home, schema, units
 from . import commands_apply as capply
 from .build import installed, source_url
 from .errors import VerbError
@@ -229,6 +239,35 @@ def busy_sessions(root: Path, now: float) -> list[dict[str, Any]]:
                     and now - float(r["waiting_since"]) < STALE_WAIT_S)]
 
 
+def store_version(root: Path) -> int | None:
+    """The store's schema version (None without a store)"""
+    conn = _ro(root)
+    if conn is None:
+        return None
+    try:
+        return schema.version(conn)
+    finally:
+        conn.close()
+
+
+def backup_store(root: Path, name: str) -> Path | None:
+    """A consistent copy of the store (SQLite's backup API) at `root/name`; None without one"""
+    path = home.db_path(root)
+    if not path.is_file():
+        return None
+    dest = root / name
+    src = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        out = sqlite3.connect(dest)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+    finally:
+        src.close()
+    return dest
+
+
 def order_states(root: Path) -> dict[str, dict[str, Any]]:
     """Every order: `{state, paused}` (`paused`: the pause or hold reason, or None)"""
     conn = _ro(root)
@@ -287,6 +326,9 @@ class Upgrade:
     #: unit -> when it was sent SIGTERM; unit -> seconds it was down (SIGTERM to its start)
     down_since: dict[str, float] = field(default_factory=dict)
     outage: dict[str, float] = field(default_factory=dict)
+    #: The store's schema version before the new code started, and the copy made then
+    schema_before: int | None = None
+    backup: Path | None = None
 
     def step(self, name: str, **fields: Any) -> None:
         self.steps.append({"step": name, **fields})
@@ -298,7 +340,11 @@ class Upgrade:
     # -- reads
 
     def doctor(self) -> dict[str, Any]:
-        code, out, err = self.call([self.cluster_bin, "doctor", "--json"])
+        # `--no-vendors`: a poll forks no vendor CLI; an installed commit from before the
+        # flag refuses it (`bad_args`, exit 2) and is asked again without it
+        code, out, err = self.call([self.cluster_bin, "doctor", "--json", "--no-vendors"])
+        if code == 2 and "bad_args" in out:
+            code, out, err = self.call([self.cluster_bin, "doctor", "--json"])
         try:
             found = json.loads(out.strip().splitlines()[-1]) if out.strip() else None
         except ValueError:
@@ -449,7 +495,7 @@ class Upgrade:
             self.runner.sleep(self.opts.poll_s)
 
     def run(self) -> dict[str, Any]:
-        report: dict[str, Any] = {"ok": False, "contract": CONTRACT,
+        report: dict[str, Any] = {"ok": False, "contract": CONTRACT, "backup": None,
                                   "dry_run": self.opts.dry_run, "from": self.commit,
                                   "to": None, "steps": self.steps, "notes": self.notes,
                                   "rolled_back": False, "down": []}
@@ -571,6 +617,11 @@ class Upgrade:
             self.install_commit(url, sha)
             self.check_commit(sha)
             self.install = "verified"
+            self.schema_before = store_version(self.root)
+            self.backup = backup_store(self.root,
+                                       f"store-before-upgrade-{(self.commit or 'unknown')[:12]}.db")
+            if self.backup is not None:
+                self.step("backed_up", path=str(self.backup), schema=self.schema_before)
         started_at = self.runner.now()
         for u in self.starting:
             self.start(u)
@@ -623,6 +674,28 @@ class Upgrade:
         self.step("verified", supervisor_tick=(found.get("supervisor") or {}).get("last_tick"))
         return after
 
+    def _refuse_rollback(self, report: dict[str, Any], url: str, was: int, now: int) -> None:
+        """The store moved to a schema the previous code refuses: no rollback. The new code
+        stays installed; its units are started again by the caller (`bring_back`)"""
+        detail = (f"the store moved from schema {was} to {now} under the new code, and the"
+                  f" previous commit refuses it (schema_too_new): rollback refused, the new code"
+                  f" stays installed and running")
+        report["rolled_back"] = False
+        report["rollback"] = {"ok": False, "to": self.commit, "refused": "schema_moved",
+                              "detail": detail,
+                              "backup": str(self.backup) if self.backup else None}
+        units_ = [u for u in self.starting]
+        self.notes.append(f"ROLLBACK REFUSED: {detail}")
+        if self.backup is not None:
+            db_file = home.db_path(self.root)
+            steps = [f"systemctl --user stop {' '.join(reversed(units_))}" if units_ else "",
+                     f"cp {self.backup} {db_file}",
+                     f"uv tool install --force git+{url}@{self.commit}",
+                     f"systemctl --user start {' '.join(units_)}" if units_ else ""]
+            self.notes.append("to go back by hand (what the new code did since its start is"
+                              " not in the copy: check its sessions and PRs first): "
+                              + " && ".join(s for s in steps if s))
+
     def _recover(self, report: dict[str, Any], url: str, *, rollback: bool) -> None:
         """Every way out of the stopped window: a working commit installed (the previous one
         when the new one is not known good), then every unit the upgrade stopped started
@@ -630,6 +703,11 @@ class Upgrade:
         with _signals_ignored():
             out: dict[str, Any] = {"ok": True, "to": self.commit} if rollback else {}
             broken = False
+            now_v = store_version(self.root) if rollback else None
+            if (rollback and self.schema_before is not None and now_v is not None
+                    and now_v > self.schema_before):
+                self._refuse_rollback(report, url, self.schema_before, now_v)
+                rollback = False
             if rollback:
                 try:
                     for u in [u for u in reversed(self.starting) if u in self.started]:
@@ -755,6 +833,7 @@ def upgrade(opts: Options, runner: Runner | None = None, *, cluster_bin: str | N
             return {"ok": False, "error": "upgrade_failed", "contract": CONTRACT,
                     "failed": {"step": exc.step, "detail": exc.detail}, "steps": u.steps,
                     "notes": u.notes, "rolled_back": False, "down": []}
+        report["backup"] = str(u.backup) if u.backup is not None else None
         if not report["ok"]:
             report["error"] = "upgrade_failed"
         return report
@@ -779,6 +858,10 @@ def render(r: dict[str, Any]) -> str:
     for c in (r.get("after") or {}).get("changed", []):
         lines.append(f"  order {c['order_id']}: {c['before']['state']} ->"
                      f" {c['after']['state']}")
+    if (r.get("rollback") or {}).get("refused"):
+        lines.append(f"  ROLLBACK REFUSED: {r['rollback']['detail']}")
+    if r.get("backup"):
+        lines.append(f"  store copy: {r['backup']}")
     lines += [f"  note: {n}" for n in r.get("notes", [])]
     return "\n".join(lines)
 

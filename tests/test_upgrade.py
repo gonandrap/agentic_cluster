@@ -4,6 +4,7 @@ doctor` call goes to `FakeHost`; nothing real runs), and doctor's long-running p
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -48,6 +49,7 @@ class FakeHost:
         self.linger: dict[str, float] = {}
         self.exits_at: dict[str, float] = {}
         self.unstoppable: set[str] = set()
+        self.no_flag: set[str] = set()  # commits whose doctor refuses `--no-vendors`
         self.keeps_old: set[str] = set()
         self.pid = {u: 100 + i for i, u in enumerate((SUP, CLI, UI))}
         self.runs = {u: commit for u in self.units}  # the commit each unit's process runs
@@ -142,7 +144,11 @@ class FakeHost:
         if argv[0] == "git":
             assert argv[1:3] == ["ls-remote", URL]
             return 0, f"{NEW}\trefs/heads/main\n", ""
-        if argv[1:] == ["doctor", "--json"]:
+        if argv[1:3] == ["doctor", "--json"]:
+            if argv[3:] not in ([], ["--no-vendors"]):
+                raise AssertionError(argv)
+            if argv[3:] and self.commit in self.no_flag:  # a commit from before the flag
+                return 2, json.dumps({"ok": False, "error": "bad_args"}) + "\n", ""
             self.hook("doctor")
             procs_ = [{"kind": KIND[u], "pid": self.pid[u], "commit": self.runs[u],
                        "version": "0.1.0", "started_at": 1, "stale": self.runs[u] != self.commit}
@@ -233,7 +239,8 @@ def test_upgrade_stops_client_then_supervisor_installs_and_starts_them_back(stor
     assert r["after"]["changed"] == []
     assert [s["step"] for s in r["steps"]] == [
         "recorded", "staged", "stopping", "stopped", "stopped", "installed", "version",
-        "started", "started", "verified"]
+        "backed_up", "started", "started", "verified"]
+    assert r["backup"] == str(cluster_home / f"store-before-upgrade-{OLD[:12]}.db")
     assert host.staged == [NEW] and host.marker_seen == {NEW: True}
     assert not (cluster_home / "upgrade.swap").exists()
     assert not (cluster_home / "upgrade-stage").exists()
@@ -364,6 +371,73 @@ def test_a_supervisor_that_never_ticks_after_its_start_is_rolled_back(store, clu
     assert r["rollback"]["ok"] and host.commit == OLD
     kills = host.ran("systemctl", "--user", "kill")
     assert [k[-1] for k in kills] == [CLI, SUP, CLI, SUP]  # the new ones stopped gracefully
+
+
+def _bump_schema_on_new_start(host: FakeHost, conn) -> None:
+    """The new supervisor's first open migrates the store one version up"""
+    real_run = host.run
+
+    def run_(argv, timeout=None):
+        out = real_run(argv, timeout)
+        if list(argv)[:3] == ["systemctl", "--user", "start"] and argv[-1] == SUP and (
+                host.commit == NEW):
+            with db.write(conn):
+                conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                             (str(schema.SCHEMA_VERSION + 1),))
+        return out
+
+    host.run = run_  # type: ignore[method-assign]
+
+
+def test_a_failed_verify_after_a_schema_bump_refuses_the_rollback(store, cluster_home):
+    """Review of #64: the previous code refuses a migrated store, so no rollback; the new
+    code stays installed and running, the report says so with the way back by hand, and a
+    copy of the store from before the new code started is there"""
+    host = FakeHost()
+    host.no_tick = True
+    _bump_schema_on_new_start(host, store)
+    r = run(host, cluster_home)
+    assert not r["ok"] and r["failed"]["step"] == "verify"
+    assert r["rolled_back"] is False
+    assert r["rollback"]["refused"] == "schema_moved"
+    assert host.commit == NEW and host.all_up()
+    assert [c[-1] for c in host.ran("uv")] == [f"git+{URL}@{NEW}"]  # nothing reinstalled
+    backup = Path(r["backup"])
+    assert backup == cluster_home / f"store-before-upgrade-{OLD[:12]}.db"
+    copy = sqlite3.connect(backup)
+    try:
+        assert schema.version(copy) == schema.SCHEMA_VERSION
+        assert copy.execute("SELECT count(*) FROM orders").fetchone()[0] == 2
+    finally:
+        copy.close()
+    text = upgrade.render(r)
+    assert "ROLLBACK REFUSED" in text and "rolled back" not in text.lower().replace(
+        "rolled_back", "")
+    assert any(f"cp {backup} " in n and f"git+{URL}@{OLD}" in n for n in r["notes"])
+
+
+def test_a_failed_verify_without_a_schema_bump_still_rolls_back_and_keeps_a_copy(
+        store, cluster_home):
+    host = FakeHost()
+    host.no_tick = True
+    r = run(host, cluster_home)
+    assert r["rolled_back"] and r["rollback"] == {"ok": True, "to": OLD}
+    assert host.commit == OLD
+    assert Path(r["backup"]).is_file()
+
+
+def test_upgrade_polls_doctor_without_vendors_and_falls_back_on_an_older_commit(
+        store, cluster_home):
+    """Review of #64: a poll forks no vendor CLI; a commit from before `--no-vendors` is
+    asked again without it, so a rollback to it still verifies"""
+    host = FakeHost()
+    host.no_flag.add(OLD)
+    host.fail_install.add(NEW)
+    r = run(host, cluster_home)
+    assert r["rollback"] == {"ok": True, "to": OLD}
+    doctors = [c for c in host.calls if c[1:2] == ["doctor"]]
+    assert doctors[0] == ["/opt/bin/cluster", "doctor", "--json", "--no-vendors"]
+    assert ["/opt/bin/cluster", "doctor", "--json"] in doctors
 
 
 def test_an_order_newly_held_after_the_start_is_rolled_back(store, cluster_home):

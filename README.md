@@ -31,6 +31,8 @@ cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
 systemctl --user enable --now cluster-supervisor   # or: cluster supervisor run (foreground)
 
 # push: validate the order file, push it (it lands held) and let the client release it
+# (an order file may name `vendor`, the CLI its sessions run on: only `claude`, the default,
+# runs today; docs/vendors.md)
 cluster client push examples/orders/feature.toml
 cluster client run                     # releases held orders, shows questions and ready PRs
 
@@ -117,8 +119,15 @@ then `cluster-supervisor` by SIGTERM to each main process (`systemctl --user kil
 the supervisor then the client loop, restarts `cluster-ui` when it runs as a unit; then checks
 the supervisor ticked, the units are active, doctor's schema and indexes, no service on the old
 commit, and that no order became `failed`, paused or held. A failure from the install on
-reinstalls the previous commit and starts the units again; the report says both. The report
-gives the supervisor's downtime (`outage_s`, `supervisor down: N s`): stop, swap and start.
+reinstalls the previous commit and starts the units again; the report says both. Before the
+new code starts, a copy of the store is written with SQLite's backup API
+(`$CLUSTER_HOME/store-before-upgrade-<from>.db`, `backup` in the report). When the new code moved
+the store to a newer schema (it migrates on its first open) and the verify then fails, the
+rollback is refused, as the previous commit would refuse that store (`schema_too_new`): the new
+code stays installed and running, the report prints `ROLLBACK REFUSED` with the commands that go
+back by hand (stop the units, restore the copy, reinstall, start), and nothing is restored
+automatically, because what the new supervisor did meanwhile is not in the copy.
+The report gives the supervisor's downtime (`outage_s`, `supervisor down: N s`): stop, swap and start.
 
 It does not wait for a quiet moment: sessions are processes of the Claude Code daemon, not of the
 units, and work on through the outage (what each moment does to a session: docs/design.md 3.2

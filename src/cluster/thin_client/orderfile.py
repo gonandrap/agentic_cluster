@@ -5,7 +5,8 @@ becomes are in docs/client.md ("The order file"). Required: `kind` (`feature`, `
 `investigation`, `review`), `project`, `repo`, `default_branch`, `title`, one of `brief` and
 `brief_file`, and one of `ci_checks` and `test_cmd`. Optional: `order_id` (default
 `<project>-<slug of title>-<8 hex of the file's content>`), `depends_on`, `ci_timeout_min`, `pr`
-(a review only), `bundle`, `model`, `effort`.
+(a review only), `bundle`, `model`, `effort`, `vendor` (the CLI the sessions run on; the cluster
+checks the name and the effort against it at push).
 
 The contract knows two kinds, `work` and `review`. A feature, a work order and an investigation
 are all `work` to the cluster; the client says which in the brief's first line, and an
@@ -31,7 +32,7 @@ HEADERS = {
 }
 KEYS = {"kind", "project", "repo", "default_branch", "title", "brief", "brief_file", "order_id",
         "depends_on", "ci_checks", "test_cmd", "ci_timeout_min", "pr", "bundle", "model",
-        "effort"}
+        "effort", "vendor"}
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_BRIEF_BYTES = 64 * 1024 - 512  # room for the kind header inside the cluster's 64 KiB
@@ -58,6 +59,7 @@ class Order:
     bundle: str | None = None
     model: str | None = None
     effort: str | None = None
+    vendor: str | None = None
 
     @property
     def contract_kind(self) -> str:
@@ -75,7 +77,7 @@ class Order:
                 *[("ci-check", check) for check in self.ci_checks],
                 ("test-cmd", self.test_cmd), ("ci-timeout", self.ci_timeout_min),
                 ("pr", self.pr), ("bundle", self.bundle), ("model", self.model),
-                ("effort", self.effort)]
+                ("effort", self.effort), ("vendor", self.vendor)]
 
 
 def _str(raw: dict[str, Any], key: str, required: bool = False) -> str | None:
@@ -159,7 +161,8 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Order:
                  default_branch=default_branch, title=title, brief=brief,
                  depends_on=depends_on, ci_checks=ci_checks, test_cmd=test_cmd,
                  ci_timeout_min=_int(raw, "ci_timeout_min"), pr=pr, bundle=bundle,
-                 model=_str(raw, "model"), effort=_str(raw, "effort"))
+                 model=_str(raw, "model"), effort=_str(raw, "effort"),
+                 vendor=_str(raw, "vendor"))
 
 
 def load(path: Path) -> Order:
