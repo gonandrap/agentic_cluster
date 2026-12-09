@@ -719,7 +719,43 @@ def test_a_session_the_roster_shows_blocked_is_reported(conn, idle_lead, fake_cl
     assert event["reason"] == "blocked"
     fake_claude.set_state(idle_lead["short_id"], "working")
     rec(conn, sid, roster.read(), blocked=blocked, now=1100.0)
+    assert sid in blocked  # the episode is kept through a short clear
+    rec(conn, sid, roster.read(), blocked=blocked, now=1100.0 + sessions.BLOCKED_QUIET_S)
     assert blocked == {}
+
+
+def test_one_blocked_event_per_continuous_episode_despite_hook_activity(conn, idle_lead,
+                                                                        fake_claude):
+    """Seen live: a session blocked on a prompt emitted a `blocked` stalled event about every
+    66 s (68 events): hook activity cleared `stalled_at` and each new block fired afresh. One
+    event per episode; a new one only after the roster stopped saying `blocked` for
+    `BLOCKED_QUIET_S`"""
+    sid = idle_lead["session_id"]
+    to_state(conn, sid, "working")
+    _stale(conn, sid, 0)
+    short = idle_lead["short_id"]
+    blocked: dict[str, float] = {}
+    now = 1000.0
+    for i in range(20):  # 20 minutes: hook activity, the roster flickering out of `blocked`
+        fake_claude.set_state(short, "working" if i % 3 == 2 else "blocked")
+        with db.write(conn):
+            conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?",
+                         (now, sid))
+        rec(conn, sid, roster.read(), blocked=blocked, now=now)
+        now += 66
+    assert len(session_events(conn, sid, "stalled")) == 1
+    # cleared for longer than the quiet period: a new block is a new episode
+    fake_claude.set_state(short, "working")
+    rec(conn, sid, roster.read(), blocked=blocked, now=now)
+    now += sessions.BLOCKED_QUIET_S + 1
+    with db.write(conn):  # it worked again after the prompt was answered
+        conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?", (now, sid))
+    rec(conn, sid, roster.read(), blocked=blocked, now=now)
+    fake_claude.set_state(short, "blocked")
+    for _ in range(3):
+        now += 61
+        rec(conn, sid, roster.read(), blocked=blocked, now=now)
+    assert len(session_events(conn, sid, "stalled")) == 2
 
 
 @pytest.mark.parametrize("waits_on", ["wait", "question", "task"])

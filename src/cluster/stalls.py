@@ -13,7 +13,10 @@ assigned to a reviewer session, its state and since when it is idle, and the re-
 far), `idle_session` (a lead, worker or integrator whose turn ended, idle since when), `question`
 (open or claimed, its owner, since when), `ci` (an open PR whose CI is pending, since its last
 update), `order` (held at `finishing` by another order: `graph.order_wait`). Every `since` comes
-with `minutes`, unpaused. `cluster doctor` (`stalls`, one problem line each), `cluster inbox`
+with `minutes`, unpaused. An order waiting only on `order` and `ci` is not stalled (another
+order's merge, a running CI) unless such a wait is impossible or past its bound (`_held_wrongly`:
+CI pending past the order's `ci_timeout_min`; a dependency failed, cancelled or itself stalled),
+then named in `held_by`. `cluster doctor` (`stalls`, one problem line each), `cluster inbox`
 (`stalls`) and `cluster status` (a stalled cluster's `stalled`) read this; nothing is written.
 """
 
@@ -132,10 +135,57 @@ def describe(w: dict[str, Any]) -> str:
     return str(w.get("detail") or f"another order{m}")
 
 
+#: Kinds of wait that are someone else's progress: an order waiting only on these is not
+#: stalled while each is possible and within its bound (`_held_wrongly`)
+OTHERS = ("order", "ci")
+#: Dependency order states that can never merge: a wait on one is impossible
+DEAD_ORDER = ("failed", "cancelled")
+
+
+def _held_wrongly(conn: sqlite3.Connection, order: sqlite3.Row, waits: list[dict[str, Any]],
+                  now: float, after_s: float, seen: set[str]) -> list[str] | None:
+    """For an order whose every wait is of a kind in `OTHERS`: None when each is legitimate
+    (the order is not stalled, it waits); else why not, one line each. A `ci` wait is over its
+    bound once its CI has been pending (unpaused) longer than the order's `ci_timeout_min`; an
+    `order` wait is impossible when an order it waits on is failed or cancelled, and stuck when
+    that order is itself stalled (`order_stall`). A wait whose kind is not in `OTHERS` is not
+    judged here: the caller reports the stall as before"""
+    if not waits or any(w["kind"] not in OTHERS for w in waits):
+        return [""]
+    why: list[str] = []
+    for w in waits:
+        if w["kind"] == "ci":
+            limit = int(order["ci_timeout_min"] or 0)
+            if w.get("minutes") is not None and limit and w["minutes"] > limit:
+                why.append(f"CI of PR #{w['pr']} pending {w['minutes']} min, past the order's "
+                           f"CI timeout of {limit} min")
+            continue
+        for on in w.get("on") or []:
+            dep = on.get("order_id")
+            if not dep:
+                continue
+            if on.get("state") in DEAD_ORDER:
+                why.append(f"it waits on order {dep}, which is {on['state']}")
+                continue
+            if dep in seen:
+                continue
+            row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (dep,)).fetchone()
+            if row is None:
+                why.append(f"it waits on order {dep}, which is gone")
+                continue
+            stall = order_stall(conn, row, now, after_s, _seen=seen)
+            if stall is not None:
+                why.append(f"it waits on order {dep}, which is itself stalled "
+                           f"({stall['minutes']} min)")
+    return why or None
+
+
 def order_stall(conn: sqlite3.Connection, order: sqlite3.Row, now: float,
-                after_s: float) -> dict[str, Any] | None:
+                after_s: float, *, _seen: set[str] | None = None) -> dict[str, Any] | None:
     """The order's stall `{order_id, project, title, state, since, minutes, waiting_on,
-    detail}`, or None (moving, paused, held in place, or not in `STATES`)"""
+    detail}`, or None (moving, paused, held in place, not in `STATES`, or waiting only on
+    other orders' merges and running CI that are possible and within bounds: `_held_wrongly`;
+    then `held_by` (additive) names what made such a wait a stall)"""
     if order["state"] not in STATES:
         return None
     oid = order["order_id"]
@@ -146,12 +196,21 @@ def order_stall(conn: sqlite3.Connection, order: sqlite3.Row, now: float,
     if quiet < after_s:
         return None
     waits = waiting_on(conn, order, now)
+    seen = {*(_seen or set()), oid}
+    held = _held_wrongly(conn, order, waits, now, after_s, seen)
+    if held is None:
+        return None  # it waits on other orders' merges or running CI: progress elsewhere
+    held = [h for h in held if h]
     detail = (f"order {oid} ({order['project']}) has made no progress for {int(quiet // 60)}"
               f" min (paused time excluded); waiting on: "
-              + ("; ".join(describe(w) for w in waits) if waits else "nothing recorded"))
-    return {"order_id": oid, "project": order["project"], "title": order["title"],
-            "state": order["state"], "since": since, "minutes": int(quiet // 60),
-            "waiting_on": waits, "detail": detail}
+              + ("; ".join(describe(w) for w in waits) if waits else "nothing recorded")
+              + ("" if not held else "; " + "; ".join(held)))
+    out = {"order_id": oid, "project": order["project"], "title": order["title"],
+           "state": order["state"], "since": since, "minutes": int(quiet // 60),
+           "waiting_on": waits, "detail": detail}
+    if held:
+        out["held_by"] = held
+    return out
 
 
 def stalls(conn: sqlite3.Connection, after_s: float, *, project: str | None = None,

@@ -358,7 +358,8 @@ def test_a_run_that_appears_after_a_skip_and_fails_blocks_the_pr(conn, tmp_path,
     w.tick()
     assert w.pr_row(one)["review_state"] == "assigned"  # green on `ci` alone: in review
     w.gh.set_checks(head, {"ci": "SUCCESS", "docs": "FAILURE"})
-    w.tick()
+    # while the review is pending, the same head's checks are read once per interval
+    w.tick(advance=queue.REVIEW_POLL_S)
     assert (w.task("t-00000001")["state"], w.task("t-00000001")["reason"]) == (
         "repair", "ci_red")
     assert "docs" in w.messages("s-w00000001")[-1]
