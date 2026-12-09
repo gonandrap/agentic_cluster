@@ -7,7 +7,7 @@ Later entries (from the build) are appended at the end.
 ## Needs your eye first
 
 - **D3**: the contract number stays 1 although `push` gains a flag.
-- **D7**: Codex is built from documentation only; the CLI is not installed here.
+- **D7** (superseded): Codex was first built from documentation only. `codex` was installed later and the adapter was verified against the real `codex-cli 0.174.0`; see D61 to D70.
 - **D10**: a hook timeout lets a tool call run on Codex and `agy`; accepted and documented.
 - **D12**: Codex login shared through a symlinked `auth.json`.
 - **D13**: `agy` runs with `toolPermission: "always-proceed"` and the user's global `~/.gemini`.
@@ -53,6 +53,11 @@ installing software on your machine was not asked for. The adapter follows rust-
 source; unverified points (the `apply_patch` hook payload, hook trust in `exec`, effort values,
 `auth.json` symlink behaviour, the stop signal) are listed in vendors.md section 5 and covered by
 a smoke script you can run once `codex` is installed. Codex is documented as experimental.
+
+*Superseded.* `codex` was installed during the build and this no longer holds. The adapter was
+probed and corrected against the real `codex-cli 0.174.0` (D61 to D67, D70), the smoke script
+`scripts/probes/vendor_smoke.py codex` was run against it, and two real orders ran end to end on
+it. What is still unverified for Codex is listed in vendors.md section 5.
 
 **D8. Today's Claude shapes are the canonical internal formats; adapters translate at the edge.**
 Why: `guards.py` (1,800 lines), `hook.py`, the supervisor and telemetry are the safety model and
