@@ -82,7 +82,7 @@ Claude only, that is the same single `claude agents` call as before.
 The PreToolUse guard (`guards.py`, `hook_shell.py`, `hook.py`) and the session pre-push hook.
 These hold for every vendor; nothing in them names one but Claude.
 
-**V12. Shell syntax only zsh reads is refused (`zsh_syntax`), in shell source only.** Claude Code
+**V16. Shell syntax only zsh reads is refused (`zsh_syntax`), in shell source only.** Claude Code
 runs Bash tool calls in zsh on macOS, and the guard reads them as POSIX sh: a parameter flag
 (`${(e)...}`), `$[...]`, `=prog`, a glob qualifier, `=(...)`, `>!`, zsh-only builtins, an
 assignment to a zsh special parameter or `set -o` with a zsh option would run what the guard did
@@ -92,7 +92,7 @@ hands over untouched (a Python regex `$[0-9]`, a JS template `${(a+1)}`). A `(` 
 command after reserved words only (`if (`, `while (`, `until (`, `! (`, `time (`, `{ (`, after
 `then`, `do`, `else`, `elif`) is a subshell, as both shells read it.
 
-**V13. git's and gh's verb must be a literal word.** `git $x`, `git p*`, `git {push,x}`, an
+**V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, `git {push,x}`, an
 expansion among git's options and an expansion before gh's command are refused (`git_unreadable`,
 `gh_unreadable`): the guard decides by the verb and cannot read one the shell makes up. For gh,
 both the group and its action are checked (`gh pr $x`, `gh pr m*`), and `gh api`'s method and a
@@ -101,7 +101,7 @@ git's subcommand is refused outright, with no per-variant expansion; only a plac
 neither a comma nor `..` (gh's own `{owner}`, `{repo}`, `{branch}`) stays allowed. A leading `~`
 counts; the `=~` of a `[[ ]]` does not.
 
-**V14. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
+**V18. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
 (`/private/tmp` is `/tmp`), then checked both as named and as they really are: a link never turns
 a guarded place into an allowed name, and a link to another task's tree is that tree. `$TMPDIR` is
@@ -110,7 +110,7 @@ one else) outside the session's places and the cluster home. A temporary root ne
 cluster home: one made under `/tmp` (Linux) keeps its trees apart. The test suite keeps pytest's
 temp root out of `/tmp` on Linux, so the tests see the same split as on macOS.
 
-**V15. A recursive reader that follows links has every link under its roots read by its real
+**V19. A recursive reader that follows links has every link under its roots read by its real
 path.** `grep -R`, `rg -L`, `find -L`, `ls -RL`, `du -L`, `tar -h`, `cp -L`, `rsync -L`, `zip`,
 `scp -r`: a link in the tree to the transcripts or a login is refused. Such a reader with a glob
 in a root is refused (`path_unreadable`: name the root explicitly); without the follow option a
@@ -118,34 +118,33 @@ glob root changes nothing. The walk skips only the real git directory of the ses
 of its cluster's clone, so a `.git` planted anywhere else is walked like any directory, all within
 the entry budget. `ls -R` is a recursive reader.
 
-**V16. The logins are a fixed list.** `~/.config/gh`, `~/.ssh`, `~/.git-credentials`, `~/.netrc`,
+**V20. The logins are a fixed list.** `~/.config/gh`, `~/.ssh`, `~/.git-credentials`, `~/.netrc`,
 git's `credentials`, each Claude dir's `.credentials.json`, a `.env` in a Claude dir and any
 `mcp-oauth-tokens.json`, read by any tool, also through a link.
 
-**V17. Case folding and NFC only where a match refuses.** macOS volumes take `.Claude` for
+**V21. Case folding and NFC only where a match refuses.** macOS volumes take `.Claude` for
 `.claude`, so guarded names, program names, the transcripts, the logins and the cluster home are
 compared folded. The session's own tree and its write area are compared exactly: folding there
 would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as the session's own.
 
-**V18. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
+**V22. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
 behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
 (`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
-unparsed line). A plain argument of a command that runs nothing it is given is a word: `grep -r
-claude src`, `rg claude`, `git log --grep=claude`. For pytest only the selection expression
-(`-k`, `-m`) is exempt, also behind `uv run`: every other word of the line is still read (`pytest
--p claude` and `xargs pytest -k x -- claude -p hi` are refused). Every pytest option's value,
-whatever the option is called (`--opt=v`, `-ov`, or the next word that is no option, which may
-also be a test id), and its text after a first `=` or `:`, is a write target under the ordinary
-path rules: `--junitxml=out.xml`, `--cov=src`, `--basetemp=tmp` pass, a value outside the tree or
-in a guarded place is refused. The `-k`/`-m` values are only exempt from the mention scan.
+unparsed line). A data program's argument is a word, as on main: `grep -r claude src`, `rg
+claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as on main (`pytest
+-k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
+allowance was tried and dropped, as each closed form of it opened another hole. `codex` and `agy`
+are not guarded names in this phase. When a later phase adds a vendor CLI as a guarded child
+program, its rule applies to command position, wrappers and runners, and unparsed code, not to
+plain arguments of a parsed command; that is decided in that phase, with its own tests.
 
-**V19. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
+**V23. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit and a count of links resolved and directory entries walked; the mention scan has a size.
 Over any of them the call is refused (`over_budget`). A watchdog thread, not SIGALRM, holds the
 hook's deadline (`guards.HOOK_DEADLINE_S`): it writes the refusal and exits 2 even when the
 decision is stuck in a system call no signal interrupts (a hung network mount).
 
-**V20. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
+**V24. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
 the worktree's own git dir by real path (`<clone>/.git/worktrees/<task>`) and lets it push only
 `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the `work/<cluster>/*`
 rule.

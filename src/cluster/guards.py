@@ -86,8 +86,8 @@ Refused, for every tool call of every cluster session (subagents included):
   `claude/versions/`, `@anthropic-ai/claude-code`, `$(which claude)`), `python -m
   jarvis|cluster`: as a program, behind a wrapper or a package runner, and anywhere in text the
   guard cannot parse (interpreter code, an unparsed line), where `claude` as a word counts
-  wherever it stands. A plain argument of a parsed command that runs nothing it is given (a
-  test runner's `-k claude`, a search pattern) is not running it.
+  wherever it stands. A data program's argument (`grep -r claude src`, `rg claude`) is a
+  word; behind an unknown program a later `claude` word is read as a run.
 - zsh-only syntax (zsh is the shell Claude Code runs on macOS): parameter flags (`${(e)...}`),
   `$[...]`, `=prog`, a glob qualifier or `=(...)`, `>!`, zsh-only builtins (`setopt`,
   `zmodload`, `autoload`, `repeat`...), assignments to zsh's special parameters, `set -o` with
@@ -822,11 +822,6 @@ _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "zip", "7z", "rsync", 
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
                                "receive-pack", "upload-pack"})
-#: Test runners that run nothing they are given: a CLI's name among their arguments is a
-#: word (`pytest -k claude`), also behind a runner (`uv run pytest -k claude`)
-_ARGS_ONLY = frozenset({"pytest", "py.test"})
-#: pytest's selection expressions: they name tests, never run a program
-_PYTEST_SELECT = ("-k", "-m", "--keyword", "--markers-expr")
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -1413,53 +1408,9 @@ class _Checker:
             return Refusal("push_plumbing"), cwd
         if prog == "gh":
             return self.gh(args), cwd
-        if prog in _ARGS_ONLY:
-            return self.test_runner(args, cmd, cwd, depth), cwd
         if prog in _DATA:
             return None, cwd
         return self.later_words(args, cmd, cwd, depth), cwd
-
-    def test_runner(self, args: list[Word], cmd: Command, cwd: str, depth: int
-                    ) -> Refusal | None:
-        """`pytest`: every option's value is a write target, whatever the option is called
-        (`--opt=v`, `-ov`, and the next word that is no option, which may also be a test id),
-        and so is its text after a first `=` or `:` (`-o cache_dir=p`, `--cov-report=xml:p`);
-        an in-tree value passes. A selection expression (`-k`, `-m`) runs nothing, so a CLI's
-        name there is a word (`pytest -k claude`). Every other word is read as any program's
-        (`pytest -p claude`, `pytest -- claude -p hi` stay refused)"""
-        for k, w in enumerate(args):
-            t = w.text
-            if t == "--":
-                break
-            if not t.startswith("-") or t == "-" or t.startswith(_PYTEST_SELECT):
-                continue
-            if t.startswith("--"):
-                values = [t.split("=", 1)[1]] if "=" in t else []
-            else:
-                values = [t[2:]] if len(t) > 2 else []
-            if not values and k + 1 < len(args) and not args[k + 1].text.startswith("-"):
-                values = [args[k + 1].text]
-            for v in values:
-                parts = {v, *(v.split(s, 1)[1] for s in "=:" if s in v)}
-                for part in sorted(parts):
-                    if part:
-                        refusal = self.write_target(Word(part, w.raw), cwd)
-                        if refusal:
-                            return refusal
-        rest: list[Word] = []
-        skip = False
-        for w in args:
-            if skip:
-                skip = False
-                continue
-            t = w.text
-            if t in _PYTEST_SELECT and not w.opaque:
-                skip = True
-                continue
-            if any(t.startswith(o) and len(t) > len(o) for o in _PYTEST_SELECT):
-                continue  # `-kclaude`, `-k=claude`, `--keyword=claude`
-            rest.append(w)
-        return self.later_words(rest, cmd, cwd, depth)
 
     def opaque_program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
                        tail_opaque: bool) -> Refusal | None:
@@ -1504,11 +1455,6 @@ class _Checker:
         (`uv run git push`, `strace git push`, `ssh host git push`); an argument holding a
         command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
         for j, w in enumerate(args):
-            if not w.opaque and _base(w) in _ARGS_ONLY:
-                # a test runner from here on (`uv run pytest -k claude`): its own rule reads
-                # every word after it (`test_runner`), the selection's value aside
-                refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
-                return refusal
             if w.opaque and OPAQUE in w.text:
                 rest = " ".join(x.raw for x in args[j:])
                 if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):

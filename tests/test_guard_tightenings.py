@@ -1,4 +1,4 @@
-"""The guard tightenings (decisions V12-V20): zsh-only syntax, git's and gh's verb as a
+"""The guard tightenings (decisions V16-V24): zsh-only syntax, git's and gh's verb as a
 literal word, real paths, link-following readers, deny-only case folding, the CLI rule for
 `claude`, the budgets and the hook's deadline. Each correction the review asked for has a
 test here that failed before it. Portable: no `/proc`, no `/home` on disk"""
@@ -185,10 +185,10 @@ def test_the_own_tree_by_its_exact_name_stays_writable():
 # -- the CLI rule: only `claude`, and only where it runs
 
 
-#: Review: mentions of `claude` as an argument of a parsed command are allowed
+#: Mentions of `claude` as an argument of a data program are allowed, as on main
 @pytest.mark.parametrize("command", [
-    "pytest -k claude", "uv run pytest -k claude", "grep -r claude src",
-    "git log --grep=claude", "rg claude", "python3 -m pytest -k claude",
+    "grep -r claude src", "git log --grep=claude", "rg claude",
+    "python3 -m pytest -k claude",
     "claude --version", "pip install claude-sdk", "cat CLAUDE.md"])
 def test_a_mention_of_claude_is_allowed(w, command):
     assert w.bash(command) is None, command
@@ -205,6 +205,12 @@ def test_a_mention_of_claude_is_allowed(w, command):
     "node -e \"require('child_process').execSync('timeout 9 claude -p hi')\""])
 def test_claude_run_in_command_position_behind_a_runner_or_in_code_is_refused(w, command):
     assert w.bash(command) == "claude_child", command
+
+
+@pytest.mark.parametrize("command", ["pytest -k claude", "uv run pytest -k claude"])
+def test_pytest_is_an_ordinary_program_as_on_main(w, command):
+    """No pytest-specific rule: a later `claude` word behind it is read as on main"""
+    assert w.bash(command) == "claude_child"
 
 
 # -- real paths
@@ -373,29 +379,6 @@ def test_the_hook_deadline_is_eight_seconds():
 
 
 @pytest.mark.parametrize("command", [
-    "xargs pytest -k x -- claude -p hi", "uv run pytest -k x tests claude -p hi",
-    "pytest -p claude", "pytest tests -- claude -p hi", "env pytest -k x claude",
-    "uv run pytest -k claude git push origin HEAD:main"])
-def test_a_test_runner_exempts_only_its_selection_expression(w, command):
-    assert w.bash(command) is not None, command
-
-
-@pytest.mark.parametrize("command", [
-    "pytest --basetemp=~/.claude/x", "pytest --junitxml ~/.claude/settings.json",
-    "pytest -o cache_dir=~/.claude/c", "pytest --cov-report=xml:/etc/x.xml",
-    f"uv run pytest --rootdir=../{OTHER}/r"])
-def test_a_test_runner_s_write_options_are_write_targets(w, command):
-    assert w.bash(command) is not None, command
-
-
-@pytest.mark.parametrize("command", [
-    "pytest -k 'claude and not slow'", "pytest -kclaude", "pytest -m slow tests",
-    "pytest --basetemp=/tmp/bt tests", "pytest --junitxml=out/r.xml"])
-def test_a_test_runner_s_everyday_forms_stay_allowed(w, command):
-    assert w.bash(command) is None, command
-
-
-@pytest.mark.parametrize("command", [
     "gh pr $x 1", "gh pr m* 1", "gh pr ${A} 1", "gh pr $(echo merge) 1", "gh api -X $M x",
     "gh api -X {GET,POST} repos/o/r/pulls", "gh api graph*"])
 def test_gh_s_group_and_action_must_be_plain_words(w, command):
@@ -433,21 +416,6 @@ def test_a_brace_expansion_in_a_gh_or_git_verb_is_refused(w, command):
 def test_gh_s_own_placeholders_stay_allowed(w):
     assert w.bash("gh api repos/{owner}/{repo}/branches/{branch}") is None
     assert w.bash("gh api 'repos/o/r/{a,b}'") is None  # quoted: no expansion
-
-
-@pytest.mark.parametrize("command", [
-    "pytest --anything=/etc/x", "pytest --foo ~/.claude/x tests",
-    "pytest --cov-report=xml:/etc/x.xml", "pytest -o cache_dir=/etc/c",
-    f"pytest --whatever=../{OTHER}/x"])
-def test_every_pytest_option_value_is_a_write_target(w, command):
-    """Second review: by the path rules, whatever the option is called"""
-    assert w.bash(command) is not None, command
-
-
-def test_in_tree_pytest_option_values_stay_allowed(w):
-    assert w.bash("pytest --junitxml=out.xml --cov=src --basetemp=tmp -p no:cacheprovider "
-                  "-q tests") is None
-    assert w.bash("pytest -x --tb=short -n 4 tests/test_a.py::test_b") is None
 
 
 def test_a_planted_git_directory_is_walked(w):
