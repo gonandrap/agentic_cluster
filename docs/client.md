@@ -308,6 +308,7 @@ TOML (`.toml`) or JSON (`.json`), one table. Examples: `examples/orders/`.
 | `pr` | review only | positive int | `--pr` |
 | `bundle` | no | `name@version` | `--bundle` |
 | `model`, `effort` | no | string | `--model`, `--effort` |
+| `vendor` | no | `claude` (default); `codex`, `agy` once their adapters land (docs/vendors.md) | `--vendor` (refused `unknown_vendor`; `effort` must be one the vendor takes, else `bad_effort`) |
 
 The contract has two kinds, `work` and `review`. A feature, a work order and an investigation are
 all `work` to the cluster; the brief's first line says which, and an investigation's names its

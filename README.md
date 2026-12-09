@@ -31,6 +31,8 @@ cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
 systemctl --user enable --now cluster-supervisor   # or: cluster supervisor run (foreground)
 
 # push: validate the order file, push it (it lands held) and let the client release it
+# (an order file may name `vendor`, the CLI its sessions run on: only `claude`, the default,
+# runs today; docs/vendors.md)
 cluster client push examples/orders/feature.toml
 cluster client run                     # releases held orders, shows questions and ready PRs
 
