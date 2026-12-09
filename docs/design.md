@@ -623,7 +623,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 
 | Table | Columns |
 |---|---|
-| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5; additive, 3.10: a review's re-drives `queue/<order_id>/redrive/<pr>` `{sha, n, at, since, session_id, why, escalated_at, minutes, total}`, a queued PR's last CI read `queue/<order_id>/ci_poll/<pr>`, a session's error re-drives `supervisor/<session_id>/redrive` `{turn, n, at, error, told}`; additive, 2.5 "Subagents of cluster sessions": an order's subagent counter `subagents/<order_id>` and its counted ids `subagents/<order_id>/seen/<v>`) |
+| `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5; additive, 3.10: a review's re-drives `queue/<order_id>/redrive/<pr>` `{sha, n, at, since, session_id, why, escalated_at, minutes, total}`, a queued PR's last CI read `queue/<order_id>/ci_poll/<pr>`, the taken PR's last read while its review is pending `queue/<order_id>/review_read` `{run, pr, task_id, at, head, task_head, base, review}`, a replacement reviewer owed `owed` in the re-drive record, a session's error re-drives `supervisor/<session_id>/redrive` `{turn, n, at, error, told}`; additive, 2.5 "Subagents of cluster sessions": an order's subagent counter `subagents/<order_id>` and its counted ids `subagents/<order_id>/seen/<v>`) |
 | `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`; index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
@@ -675,7 +675,12 @@ wait` (**fact, probes B:** such a session reads busy/working; seen over a 45-sec
 question it asked is open or a task of its order is not terminal; a lead blocked mid-turn is
 flagged as any session; a worker resting after its PR merged, 3.11, is never flagged, nudged,
 resumed after an interruption or woken by mail): reconcile sets `stalled_at` and emits one
-`stalled` event;
+`stalled` event. A `blocked` stall emits one event per continuous episode: hook activity clears
+`stalled_at`, but the episode it was told for goes on while the roster keeps saying `blocked` or
+stops saying so for less than `sessions.BLOCKED_QUIET_S` (5 minutes); only after a longer clear
+can a new block emit a new event (**fact, live use:** a session blocked on a prompt emitted one
+about every 66 s, 68 in all). The episode is the supervisor process's memory (the caller's
+`blocked_since` map): a restart may emit one more;
 the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
 event (`surfaced: true`) for the client. Every one of these minutes is unpaused time
 (`orderwait.unpaused`): time the order spent paused or held in place is nobody's silence, and a
@@ -1136,19 +1141,36 @@ to the idle reviewer: the resume wakes only the lead and the idle workers of `ru
 tasks, and a reviewer's task is `in_queue`. Now, at each take of a PR whose review is `assigned`
 (the queue runs only for orders `running` or `finishing`, not held in place), its reviewer is:
 `spawning` or `working`: acting, never disturbed (one a pause stopped mid-turn is resumed by the
-`unpause` stage); `parked`: it waits on its answer; `ended` or `lost` with no verdict: re-driven at
-once; `idle` with no verdict for this head: re-driven when the order is not limited (a hold, or a
-usage limit before its reset) and no mail is on its way to it, on the idle clock of 3.11
+`unpause` stage); `parked`: it waits on its answer. Otherwise nothing is re-driven while the order
+is limited (a hold, or a usage limit before its reset; checked before any other rule, since a
+start would be refused and a re-drive spent for nothing). Then: `ended` or `lost` with no
+verdict: re-driven at once; `idle` with no verdict for this head: re-driven when no mail is on its
+way to it, on the idle clock of 3.11
 (`reopen._idle_s`, unpaused time since the latest of its turn's end, its last re-drive and the
 order's last resume): at once when it has been idle since before the order's last resume (the
 first re-drive after any resume, the usage limit's reset, the guard's return or the client's
 `resume`, happens on the resume's first queue tick); 60 s after a turn that ended on an API error;
 after `reviewer_idle_s` (supervisor `Config`, default 15 minutes) for a turn that ended with plain
 text and no `review` verb. A turn that ended on the usage limit after the last resume is the limit
-itself: the queue waits for the pause the `redrive` stage brings (3.2), never re-drives into it.
+itself: the queue waits for the pause the `redrive` stage brings (3.2), never re-drives into it,
+until its reset passes; a usage-limit turn with no reset time (none in the transcript, or one that
+does not parse) is treated as passed once the order is not limited, and the reviewer is re-driven
+on the plain idle rule (`reviewer_idle_s`). (The `redrive` stage pauses the order only for a
+session with a Claude id; one without could otherwise wait on such a turn forever.)
+**Not woken while it waits legitimately**: an idle reviewer whose idle clock ran out is left alone
+while the roster (read on the same supervisor tick, `roster.Row.status`) reports its process
+`busy`, or while its transcript has a background tool call (`run_in_background: true`) that no
+task notification has answered yet (`transcript.background_pending`, the last MiB; the CLI wakes
+it when the call ends: fact, probe B). Bounded: once its idle clock reaches
+`redrive.BUSY_CEILING_S` (60 minutes) neither guard holds, and it is re-driven as any idle
+reviewer, so a hung process cannot hide forever. (**Fact, live data:** working reviewers were
+never silent more than 1.1 minutes; the 15-minute threshold stays.)
 How: a reviewer that made no API call (no context worth keeping: nothing read) or cannot be
 resumed (no Claude id, ended, lost) is ended and a **fresh** reviewer spawned for the same head
-(`respawned`; an ended reviewer is not a loss, so the `RESPAWN_CAP` of losses is untouched); one
+(`respawned`; an ended reviewer is not a loss, so the `RESPAWN_CAP` of losses is untouched). The
+replacement is recorded as owed (`owed` in the re-drive record) when the old reviewer is
+detached, and counted (its `review_redrive` event, its count) only once a new reviewer started:
+a start refused now is retried by the next take and counted then, never spent for nothing; one
 that worked is **woken** with its assignment by mail, which the `mail` stage delivers by guarded
 resume (`woken`). Both write inside one transaction that re-reads the PR still `assigned` to that
 reviewer (and the assignment of a fresh one is a compare-and-set on the state read), so a verdict
@@ -1170,6 +1192,29 @@ other queued PRs (at most 5 a tick, each once a minute: `queue/<order_id>/ci_pol
 only their display `ci_state`, for the head recorded; never `verified_sha` or `ci_deadline`, and
 no decision reads `ci_state`, so the merge order and the merge rules are unchanged.
 
+**Reads of the taken PR while its review is pending** (`queue._take_due`). **Fact (live use):**
+every take ran `gh pr view` on the taken PR, so a PR waiting on its review (an escalated one
+included, which waits on a human) was read once per 2 s tick, uncounted. While the PR's review
+is `assigned` the take reads it only: when the take began (`entered`), after a supervisor restart
+(`restart`), when the clock went back past the last read (`clock`), on a verdict (`verdict`: the
+review left `assigned`), when the review otherwise moved (`review-changed`: its reviewer, its
+re-drive count or its escalation changed by something other than this queue's own re-drive, such
+as the client's `resume`), when this tick's fetch shows the task branch or the integration branch
+moved (`head-moved`: a push to the PR, noticed on the next tick; or a sync owed), on a client
+command for the order (`feedback`, `sync`, `resume`) or an answer to one of its questions
+(`signal`), and otherwise once per `queue.REVIEW_POLL_S` (30 s, `interval`), backing off to
+`queue.REVIEW_POLL_ESCALATED_S` (300 s) once the review is escalated. A tick that does not read
+runs the review step on the head last read: the verdict and the re-drives come from the store
+and the sessions, not from GitHub, so a verdict is acted on by the next tick (which reads the PR
+first, then merges). What waits for the interval: a check that turns red on the same head, or a
+close or merge of the PR by hand, is seen within 30 s (300 s escalated). Any take that is not
+waiting on a review reads every tick as before (`not-pending`; `intent` while an intent is under
+way; `synced` for the read after an `update-branch`). The record is meta
+`queue/<order_id>/review_read` (`run, pr, task_id, at, head, task_head, base, review`; no schema
+change). These reads are counted in `gh_reads` under state `take`; the queued PRs' CI reads above
+under `queued` (`interval`), and a `ci_timeout`-paused PR's re-check under `ci_timeout`
+(`interval`).
+
 **Stalls** (`src/cluster/stalls.py`, read only). An order `running` or `finishing`, not paused nor
 held in place, is stalled when nothing moved for the client's `stall_minutes` (default 30) of
 unpaused time. Progress: the latest of its release, its last event of a kind that records work
@@ -1180,6 +1225,13 @@ on (`waiting_on`, oldest first, each with `since` and unpaused `minutes`): `revi
 session_id, session_state, redrives, escalated`), `idle_session` (a lead, or the worker or
 integrator of a `running`/`repair` task, idle), `question` (open or claimed, its `owner`), `ci` (an
 open PR with CI pending since its last update), `order` (held at `finishing` by another order).
+An order whose only waits are `order` and `ci` is not stalled: the progress it waits on is
+another order's merge or a running CI, and `cluster doctor` already lists the first under
+`order_waits`. It is a stall again, with `held_by` (additive: one line each, also in `detail`)
+naming why, when such a wait is impossible or past its bound: a `ci` wait pending longer (unpaused)
+than the order's `ci_timeout_min`; an `order` wait on an order that is `failed` or `cancelled`, or
+that is itself stalled by these same rules (followed through the chain, a cycle cut). Any other
+wait alongside them reports the stall as before.
 `cluster doctor` lists them under `stalls` with one problem line each, `cluster inbox` under
 `stalls`, `cluster status` on the cluster as `stalled`.
 
@@ -1277,7 +1329,10 @@ reported as the stage's error). Every read of the PR to `main` (these, the red w
 skipped, by: [{state, trigger, reads, failed, skipped}]}` (additive; `skipped`: reads a spent
 burst budget did not make), the triggers being `entered`, `restart`,
 `clock`, `default-branch-moved`, `burst`, `head-moved`, `signal`, `interval`, `not-pending` and
-`feedback`.
+`feedback`. The same key also counts, additive, the internal queue's reads (3.10 "Reads of the
+taken PR while its review is pending"): state `take` (triggers `entered`, `restart`, `clock`,
+`verdict`, `review-changed`, `head-moved`, `signal`, `interval`, `not-pending`, `intent`,
+`synced`), `queued` and `ci_timeout` (`interval`).
 
 ### 3.11 Resting workers and reopen
 

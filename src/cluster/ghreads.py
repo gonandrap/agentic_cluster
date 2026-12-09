@@ -18,6 +18,13 @@ branch head the cluster pushed changed), `signal` (a client command for the orde
 tick, as before), `feedback` (the `feedback merged` command's own check). A
 `default-branch-moved` or `burst` trigger the order's burst budget did not allow is counted
 as `skipped` under its trigger, never as a read.
+
+Additive: the internal queue's reads. State `take` (the taken PR, `queue._take_due`):
+`entered`, `restart`, `clock`, `verdict` (the review left `assigned`), `review-changed`,
+`head-moved` (the fetched task or integration branch moved), `signal` (a client command or an
+answer), `interval`, `not-pending` (no review pending: every tick), `intent`, `synced` (the read
+after an `update-branch`). State `queued` (the other queued PRs' CI while the taken one waits on
+its review) and `ci_timeout` (a paused PR's re-check): `interval`.
 """
 
 import json
