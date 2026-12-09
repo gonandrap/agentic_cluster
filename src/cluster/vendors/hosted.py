@@ -61,8 +61,9 @@ REMOVED = "removed"
 class Event:
     """One fact from a CLI's event stream, in the host's terms: `session` (the vendor session
     id), `usage` (the turn's canonical usage), `usage_total` (the thread's running totals, made
-    per turn by `Hosted.turn_usage`), `text` (the model's message), `end` (the turn completed),
-    `failure` (the turn failed: the CLI's text)"""
+    per turn by `Hosted.turn_usage`), `usage_step` (one model call's usage, in the totals'
+    fields: summed onto the last totals when the turn ends without them), `text` (the
+    model's message), `end` (the turn completed), `failure` (the turn failed: the CLI's text)"""
 
     kind: str
     value: Any = None
@@ -162,6 +163,11 @@ class Hosted(Vendor):
         """The CLI's files for the next turn, from the launch's (`files`): what the adapter
         re-reads before every turn (Codex: the tree's AGENTS.md chain)"""
         return dict(files)
+
+    def stopped_total(self, spec: Mapping[str, Any], vsid: str) -> dict[str, int] | None:
+        """The thread's running totals as the CLI recorded them so far, for a turn that ended
+        before its stream said them (stopped mid-turn); None: not known"""
+        return None
 
     def turn_usage(self, total: Mapping[str, int], previous: Mapping[str, int] | None
                    ) -> dict[str, int] | None:

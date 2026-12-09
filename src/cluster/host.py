@@ -1288,6 +1288,7 @@ class Host:
         env = adapter.turn_env(spec, os.environ)
         usage: dict[str, int] | None = None
         total: dict[str, int] | None = None
+        steps: dict[str, int] = {}  # the turn's model steps' usage, as far as it got (N4)
         said, failure, ended = "", "", False
         rc: int | None = None
         self.timed_out = False
@@ -1336,6 +1337,9 @@ class Host:
                             usage = value
                         elif kind == "usage_total" and isinstance(value, dict):
                             total = value
+                        elif kind == "usage_step" and isinstance(value, dict):
+                            for k, n in value.items():
+                                steps[k] = steps.get(k, 0) + n
                         elif kind == "text" and isinstance(value, str):
                             said = value
                         elif kind == "end":
@@ -1352,6 +1356,15 @@ class Host:
                     self._kill_turn()
         self.child = None
         self.update(child=None)
+        if total is None and usage is None and vsid:
+            # stopped (or crashed) before the CLI said the turn's total: what it had counted so
+            # far, so a hold's stop mid-turn does not lose the turn's calls (N4, D93)
+            last = self._last_total(vsid)
+            partial = ({k: (last or {}).get(k, 0) + n for k, n in steps.items()} if steps
+                       else adapter.stopped_total(spec, vsid))
+            if partial is not None and (last is None or any(
+                    partial.get(k, 0) > last.get(k, 0) for k in partial)):
+                total = partial
         if total is not None:
             usage = adapter.turn_usage(total, self._last_total(vsid))
             write_json(self.dir / TOTALS, {"thread": vsid, "totals": total})

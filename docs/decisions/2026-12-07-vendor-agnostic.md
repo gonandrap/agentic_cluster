@@ -983,3 +983,15 @@ you") show it; the resume result lists `changed_since_pause` when the files move
 client's resume that lifts this pause also clears the order's start-failure backoff record, so
 the lead is woken at the next tick rather than after `until` (300 s, doubling): the backoff
 exists to space out automatic retries, and this pause has none.
+
+**D93. A hosted turn stopped mid-way keeps the usage its CLI had counted** (PR #54, N4).
+Codex says a turn's usage only at `turn.completed` and agy only in `result`; a hold's stop at
+`ready_for_main` cut the turn before either, so its calls were never counted. When a turn
+ends with no total, the host takes what the CLI recorded so far: agy, the `step_update`
+`agent_response` steps' usage (`DONE`; e2e: their sum equals `result.usage`'s turn share)
+added to the thread's last totals; Codex, the last `token_count` (`info.total_token_usage`,
+the same running totals) in the thread's rollout under its `CODEX_HOME`, read from the end. It
+is recorded only when it is above the last totals (a turn stopped before its first model call
+adds no entry), and it becomes the thread's last totals, so the next turn's delta stays right.
+The row ends as a stopped Claude session's does: `working` with `stopped_at` (what an unpause
+or a reopen resumes); unchanged.

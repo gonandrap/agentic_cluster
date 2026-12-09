@@ -535,6 +535,12 @@ def exec_turn(argv: list[str]) -> int:
             p.communicate(timeout=10)
         with contextlib.suppress(ValueError):
             _running.remove(p)
+    # the model's calls are counted in the rollout as they happen (`token_count`, the thread's
+    # running total, as the real one): a turn stopped from here on has reported its usage
+    total = _usage(state, thread, turn)
+    _append(rollout, {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"), "type": "event_msg",
+                      "payload": {"type": "token_count",
+                                  "info": {"total_token_usage": total}}})
     if turn.get("hang"):
         while True:
             time.sleep(1)
@@ -545,7 +551,7 @@ def exec_turn(argv: list[str]) -> int:
         return 1
     _emit({"type": "item.completed", "item": {"id": "item_msg", "type": "agent_message",
                                               "text": turn.get("text", "done")}})
-    _emit({"type": "turn.completed", "usage": _usage(state, thread, turn)})
+    _emit({"type": "turn.completed", "usage": total})
     if turn.get("linger"):  # a CLI that keeps running after its turn completed
         while True:
             time.sleep(1)

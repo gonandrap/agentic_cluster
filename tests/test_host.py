@@ -148,6 +148,29 @@ def test_sigterm_mid_turn_stops_the_turn_and_the_host(conn, made, fake_codex):
         sessions.session_row(conn, row["session_id"])["state"] == "spawning"
 
 
+def test_a_turn_stopped_mid_way_keeps_the_usage_its_rollout_counted(conn, made, fake_codex):
+    """N4: Codex says a turn's usage only at `turn.completed`; a stop mid-turn (a hold at
+    `ready_for_main`) reads the last `token_count` of the thread's rollout instead, so the turn
+    is counted; the row ends as a stopped Claude session's (`working`, `stopped_at` set)"""
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    fake_codex.queue(hang=True, usage={"input_tokens": 500, "cached_input_tokens": 50,
+                                       "output_tokens": 9})
+    sessions.resume(conn, row["session_id"], "hang")
+    wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child"))
+    wait_for(lambda: any("token_count" in p.read_text() for p in
+                         (hdir(row) / "codex-home").rglob("rollout-*.jsonl")))
+    after = sessions.stop(conn, row["session_id"], wait=20)
+    assert after["stopped_at"] is not None and after["state"] == "working"
+    turns = [e for e in transcript(row) if e.get("type") == "assistant"]
+    assert len(turns) == 2
+    assert turns[1]["message"]["usage"] == {"input_tokens": 450, "cache_read_input_tokens": 50,
+                                            "cache_creation_input_tokens": 0,
+                                            "output_tokens": 9}
+    usage = json.loads(sessions.session_row(conn, row["session_id"])["usage"])
+    assert usage["api_calls"] == 2
+
+
 def test_a_turn_that_crashes_ends_as_a_failure_and_the_host_stays(conn, made, fake_codex):
     fake_codex.queue(crash=True)
     row = sessions.spawn(conn, "o-1", "lead", prompt="crash")

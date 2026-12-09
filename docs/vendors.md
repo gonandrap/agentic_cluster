@@ -97,7 +97,9 @@ the supervisor, survives the supervisor like the Claude daemon does).
 - Loop: take the next message; run one CLI turn (`start` argv for the first, `resume` argv after);
   read the CLI's JSON event stream; record the vendor session id from its first event; append
   canonical transcript entries with usage; at the turn's end run the canonical `Stop` (or
-  `StopFailure`) path, exactly what the Claude hook does; go `idle`; wait for the inbox.
+  `StopFailure`) path, exactly what the Claude hook does; go `idle`; wait for the inbox. A turn
+  stopped before the CLI said its usage keeps what the CLI had counted (agy: the model steps'
+  usage; Codex: the rollout's last `token_count`; D93).
 - `start`: write the first message, spawn the host. `resume` with a live host: write a message
   file (the canonical "bare resume"). `resume` with no host: a full resume (the session composed
   again) spawns a host that resumes the vendor session id from the store. `stop`: SIGTERM the

@@ -22,7 +22,8 @@ crash, no JSON, a timeout) lets it run (fail open, as the real CLI). An allowed 
 runs its `CommandLine` with /bin/sh in the tree, in its own session (a SIGTERM to the CLI
 leaves it running, as the real one: probed); an allowed `write_file`/`edit_file` writes the
 scripted `files`. PostToolUse hooks get `result`. Usage in `result.usage` is the conversation's
-running total. SIGTERM/SIGINT: exit at once (130).
+running total; each turn's model step comes first, a `step_update` `agent_response` with
+the turn's usage (so a hang has reported it). SIGTERM/SIGINT: exit at once (130).
 
 A turn (all keys optional): {"tools": [{"name", "args", "files": {path: text}}],
 "usage": {input_tokens, output_tokens, thinking_tokens, cache_read_tokens} (this turn's),
@@ -190,6 +191,12 @@ def turn(argv: list[str]) -> int:
            "init": {"model": opts.get("--model") or "gemini-fake", "cwd": cwd, "agent": agent,
                     "permission_mode": "always-proceed" if "--dangerously-skip-permissions"
                     in opts else "default", "tools": ["run_command", "write_to_file"]}})
+    # the model's step comes first and carries its usage (the real one: one `agent_response`
+    # step per model call, `DONE` with this step's usage; `result.usage` is the running total)
+    used = script.get("usage") or DEFAULT_USAGE
+    _emit({"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": 0, "state": "DONE",
+        "step_type": "agent_response", "usage": {**dict.fromkeys(FIELDS, 0), **used}}})
     step = 1
     for k, tool in enumerate(script.get("tools") or []):
         name, args = tool["name"], tool.get("args") or {}
@@ -233,7 +240,6 @@ def turn(argv: list[str]) -> int:
     if script.get("hang"):
         while True:
             time.sleep(0.2)
-    used = script.get("usage") or DEFAULT_USAGE
     conv["usage"] = {k: conv["usage"].get(k, 0) + int(used.get(k, 0)) for k in FIELDS}
     conv["turns"] += 1
     path.write_text(json.dumps(conv))

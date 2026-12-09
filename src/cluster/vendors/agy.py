@@ -148,11 +148,19 @@ def usage_totals(usage: Any) -> dict[str, int] | None:
 
 
 def parse_event(obj: Mapping[str, Any]) -> list[hosted.Event]:
-    """`init {conversation_id}`, `step_update` (deltas, ignored), `result {conversation_id,
+    """`init {conversation_id}`, `step_update` (a `DONE` `agent_response` step carries
+    that model call's usage; the rest ignored), `result {conversation_id,
     status: SUCCESS|ERROR, response, error, usage}` (agy-probe/run1, noauth.out)"""
     kind = obj.get("event")
     if kind == "init":
         return [hosted.Event("session", obj.get("conversation_id"))]
+    if kind == "step_update":  # a model call done: its own usage (the result sums them)
+        step = obj.get("step_update")
+        if (isinstance(step, dict) and step.get("state") == "DONE"
+                and step.get("step_type") == "agent_response"
+                and isinstance(step.get("usage"), dict)):
+            return [hosted.Event("usage_step", usage_totals(step["usage"]))]
+        return []
     if kind == "result":
         result = obj.get("result")
         if not isinstance(result, dict):

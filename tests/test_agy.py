@@ -292,6 +292,29 @@ def test_a_start_a_second_turn_a_stop_and_a_resume(conn, made, fake_agy):
     assert call["argv"][call["argv"].index("--conversation") + 1] == row["claude_session_id"]
 
 
+def test_an_agy_turn_stopped_mid_way_keeps_the_usage_its_steps_reported(conn, made,
+                                                                          fake_agy):
+    """N4: agy sends the running total only in `result`; a stop mid-turn adds the model
+    steps' usage (`step_update` `agent_response`) to the thread's last total, so the turn is
+    counted and the next turn's delta stays right"""
+    row = sessions.spawn(conn, "o-1", "lead", prompt="first")
+    idle_after(conn, row, 1)
+    fake_agy.queue(hang=True, usage={"input_tokens": 300, "output_tokens": 5,
+                                     "thinking_tokens": 2, "cache_read_tokens": 30})
+    sessions.resume(conn, row["session_id"], "hang")
+    wait_for(lambda: state(row).get("status") == "busy" and state(row).get("child"))
+    wait_for(lambda: "agent_response" in (hdir(row) / "stream.jsonl").read_text()
+             .split('"event": "init"')[-1])
+    after = sessions.stop(conn, row["session_id"], wait=20)
+    assert after["stopped_at"] is not None and after["state"] == "working"
+    turns = [e for e in transcript(row) if e.get("type") == "assistant"]
+    assert len(turns) == 2
+    assert turns[1]["message"]["usage"] == {"input_tokens": 300, "cache_read_input_tokens": 30,
+                                            "cache_creation_input_tokens": 0,
+                                            "output_tokens": 7}
+    assert json.loads(sessions.session_row(conn, row["session_id"])["usage"])["api_calls"] == 2
+
+
 def _sleepers(mark: str) -> list[str]:
     out = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True,
                          text=True).stdout

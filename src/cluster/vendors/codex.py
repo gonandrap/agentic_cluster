@@ -689,6 +689,37 @@ class Codex(hosted.Hosted):
                    ) -> dict[str, int] | None:
         return canonical_usage(turn_delta(total, previous))
 
+    def stopped_total(self, spec: Mapping[str, Any], vsid: str) -> dict[str, int] | None:
+        """The last `token_count` in the thread's rollout (`event_msg`, `info.
+        total_token_usage`: the same running totals `turn.completed.usage` carries, written
+        after each model call), read from the file's end (N4)"""
+        home = spec.get("codex_home")
+        if not isinstance(home, str) or not re.fullmatch(r"[0-9A-Za-z-]{1,64}", vsid):
+            return None
+        found = sorted(Path(home, ROLLOUT_DIR).glob(f"*/*/*/rollout-*-{vsid}.jsonl"),
+                       key=lambda p: p.stat().st_mtime if p.is_file() else 0)
+        if not found or found[-1].is_symlink():
+            return None
+        try:
+            with open(found[-1], "rb") as f:
+                f.seek(max(0, f.seek(0, os.SEEK_END) - ROLLOUT_MAX_BYTES))
+                lines = f.read().splitlines()
+        except OSError:
+            return None
+        for line in reversed(lines):
+            if b'"token_count"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            payload = obj.get("payload") if isinstance(obj, dict) else None
+            info = payload.get("info") if isinstance(payload, dict) else None
+            if (isinstance(payload, dict) and payload.get("type") == "token_count"
+                    and isinstance(info, dict)):
+                return usage_totals(info.get("total_token_usage"))
+        return None
+
     def turn_files(self, spec: Mapping[str, Any], files: Mapping[str, str]) -> dict[str, str]:
         """`config.toml` with `developer_instructions` made again: the role prompt and the
         tree's AGENTS.md chain as it is now"""
