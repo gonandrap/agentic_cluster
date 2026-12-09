@@ -611,15 +611,17 @@ def unstable_names(src: str, seeded: frozenset[str] = frozenset()) -> frozenset[
     return frozenset(out)
 
 
-def brace_expansion(raw: str) -> bool:
-    """Whether a word's source holds a brace expansion the shell performs: an unquoted `{`
-    with an unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`); `${x,,}` and gh's
-    placeholders (`{owner}`) are none. One pass over the text"""
-    frames: list[list[bool]] = []  # [after a `$`, holds a separator]
+def _brace_scan(raw: str):
+    """The unquoted, unescaped `{` and `}` of a word's source, with for each `{` whether an
+    unescaped, unquoted `$` right before it opens a parameter (`${x}`), and the unquoted `,` and
+    `..`. Quotes, escapes, `$(...)`, `$((...))` and backquotes are skipped: what is inside a
+    substitution is a command of its own, checked on its own. Yields (index, char, param)"""
     i, n = 0, len(raw)
+    escaped_at = -2  # index of the last character an escape consumed
     while i < n:
         c = raw[i]
         if c == "\\":
+            escaped_at = i + 1
             i += 2
             continue
         if c == "'":
@@ -632,13 +634,65 @@ def brace_expansion(raw: str) -> bool:
                 i += 2 if raw[i] == "\\" else 1
             i += 1
             continue
-        if c == "{":
-            frames.append([i > 0 and raw[i - 1] == "$", False])
-        elif c == "}" and frames:
-            param, sep = frames.pop()
-            if sep and not param:
-                return True
-        elif frames and (c == "," or (c == "." and raw.startswith("..", i))):
-            frames[-1][1] = True
+        if c == "`":
+            j = i + 1
+            while j < n and raw[j] != "`":
+                j += 2 if raw[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "$" and raw.startswith("(", i + 1):
+            depth, j = 0, i + 1
+            while j < n:
+                if raw[j] == "\\":
+                    j += 2
+                    continue
+                depth += (raw[j] == "(") - (raw[j] == ")")
+                if depth == 0:
+                    break
+                j += 1
+            i = j + 1
+            continue
+        if c in "{},.":
+            param = (c == "{" and i > 0 and raw[i - 1] == "$" and escaped_at != i - 1)
+            yield i, c, param
         i += 1
+
+
+def brace_expansion(raw: str) -> bool:
+    """Whether a word's source holds a brace expansion the shell performs: an unquoted `{`
+    with an unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`); `${x,,}` and gh's
+    placeholders (`{owner}`) are none, while `\\${a,b}` (a literal `$`) is one. One pass"""
+    frames: list[list[bool]] = []  # [opens a parameter, holds a separator]
+    last_dot = -2
+    for i, c, param in _brace_scan(raw):
+        if c == "{":
+            frames.append([param, False])
+        elif c == "}" and frames:
+            is_param, sep = frames.pop()
+            if sep and not is_param:
+                return True
+        elif frames and (c == "," or (c == "." and last_dot == i - 1)):
+            frames[-1][1] = True
+        if c == ".":
+            last_dot = i
+    return False
+
+
+def unproven_braces(raw: str) -> bool:
+    """A second, cruder reading for defense in depth: an unquoted, unescaped `{` that opens no
+    parameter and is not proven literal. Proven literal, as bash and zsh both read it: a `{`
+    with no unquoted `}` after it (`{a,b`), and a group holding no `,` and no `..` anywhere in
+    its source, quoted or not (`{}`, `{a}`, `{owner}`)"""
+    marks = list(_brace_scan(raw))
+    for k, (i, c, param) in enumerate(marks):
+        if c != "{" or param:
+            continue
+        depth = 0
+        for j, d, _ in marks[k:]:
+            depth += (d == "{") - (d == "}")
+            if depth == 0:
+                group = raw[i:j + 1]
+                if "," in group or ".." in group:
+                    return True
+                break
     return False

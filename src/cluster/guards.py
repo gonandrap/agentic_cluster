@@ -163,6 +163,7 @@ from .hook_shell import (
     brace_expansion,
     parse,
     substitutions,
+    unproven_braces,
     unstable_names,
 )
 
@@ -980,7 +981,8 @@ _SEQUENCE = re.compile(
 
 
 class _TooMany(Exception):
-    pass
+    """A brace the guard does not make exactly: too many words, or a form bash and zsh make
+    differently (a step, zero padding)"""
 
 
 def _group_end(text: str, i: int) -> int | None:
@@ -993,8 +995,8 @@ def _group_end(text: str, i: int) -> int | None:
 
 
 def _alternatives(inner: str, limit: int) -> list[str] | None:
-    """What one `{...}` group stands for: its top-level `,` parts, or a `a..b[..step]`
-    sequence; None when it is literal (`{a}`, `{}`)"""
+    """What one `{...}` group stands for: its top-level `,` parts, or an `a..b` sequence;
+    None when it is literal (`{a}`, `{}`)"""
     parts, depth, last = [], 0, 0
     for k, c in enumerate(inner):
         depth += (c == "{") - (c == "}")
@@ -1006,18 +1008,16 @@ def _alternatives(inner: str, limit: int) -> list[str] | None:
     m = _SEQUENCE.fullmatch(inner)
     if not m:
         return None
-    step = abs(int(m.group(3) or m.group(6) or 1)) or 1
+    if m.group(3) or m.group(6) or re.match(r"-?0\d", m.group(1) or "") or re.match(
+            r"-?0\d", m.group(2) or ""):
+        raise _TooMany  # bash 3.2 leaves `{1..5..2}` and `{01..03}` literal; zsh makes them
     if m.group(1) is not None:
         a, b = int(m.group(1)), int(m.group(2))
-        if abs(b - a) // step >= limit:
+        if abs(b - a) >= limit:
             raise _TooMany
-        width = max(len(m.group(1)), len(m.group(2))) if re.match(
-            r"-?0\d", m.group(1)) or re.match(r"-?0\d", m.group(2)) else 0
-        nums = range(a, b + (1 if b >= a else -1), step if b >= a else -step)
-        return [str(n).zfill(width) if n >= 0 else "-" + str(-n).zfill(width - 1)
-                for n in nums]
+        return [str(n) for n in range(a, b + (1 if b >= a else -1), 1 if b >= a else -1)]
     a, b = ord(m.group(4)), ord(m.group(5))
-    return [chr(c) for c in range(a, b + (1 if b >= a else -1), step if b >= a else -step)]
+    return [chr(c) for c in range(a, b + (1 if b >= a else -1), 1 if b >= a else -1)]
 
 
 def _expand_exact(text: str, limit: int = MAX_BRACE_PATHS) -> list[str]:
@@ -1629,6 +1629,11 @@ class _Checker:
         # every word, assignment value and redirection target, read as a path; a bare
         # program name is looked up on PATH, not in the working directory
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
+        # defense in depth: a `{` neither read as a brace expansion nor proven literal
+        for w in [*words, *(r.target for r in cmd.redirects)]:
+            if not brace_expansion(w.raw) and unproven_braces(w.raw):
+                return Refusal("path_unreadable", "a `{` the guard cannot read as literal or "
+                               f"as a brace expansion ({w.raw[:40]})"), cwd
         # a brace expansion is never judged by its words: in the program word it is refused
         # (and in any word a wrapper or runner takes for a program, `program`)
         if first is not None and not listing and brace_expansion(words[first].raw):

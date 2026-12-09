@@ -719,7 +719,7 @@ def test_a_brace_expansion_a_program_may_come_from_is_refused_whatever_precedes_
 
 
 @pytest.mark.parametrize("command", [
-    "env '{'git,push,origin,HEAD:main}", "echo {a','b}", "ls *.{py,md}",
+    "env '{'git,push,origin,HEAD:main}", "ls *.{py,md}",
     "git add src/{a,b}.py"])
 def test_a_brace_the_shell_does_not_expand_or_an_argument_one_is_not_refused(w, command):
     assert w.bash(command) is None, command
@@ -854,7 +854,36 @@ def test_a_brace_read_or_written_the_guard_cannot_make_exactly_is_refused(w, com
 
 
 @pytest.mark.parametrize("command", [
-    "cat {a,{b,c}}.py", "touch src/f{01..10}.txt", "ls src/{a..c}", "echo {a,b}{c,d}",
+    "cat {a,{b,c}}.py", "touch src/f{1..10}.txt", "ls src/{a..c}", "echo {a,b}{c,d}",
     "mkdir -p src/{a,b}/{c,d}"])
 def test_nesting_and_sequences_are_made_exactly(w, command):
+    assert w.bash(command) is None, command
+
+
+# -- security review of fb8dbeb: an escaped `$` opens no parameter; `{` proven literal or refused
+
+
+@pytest.mark.parametrize("raw,expands", [
+    ("\\${a,b}", True), ("\\$x{,/y}", True), ("$x{,/y}", True), ("${a,b}", False),
+    ("$(echo {a,b})", False), ("`echo {a,b}`", False), ("$((1)){i,j}", True),
+    ("${a:-{x,y}}", True), ("\\\\${a,b}", False)])
+def test_the_brace_test_reads_an_escaped_dollar_as_the_shells_do(raw, expands):
+    # bash 3.2 and zsh -f: `echo \${a,b}` prints `$a $b`, `echo \$x{,/y}` prints `$x $x/y`
+    assert guards._brace_expansion(raw) is expands, raw
+
+
+@pytest.mark.parametrize("command", [
+    "cat \\${a,/etc/passwd}", "cat \\$x{,/../../.ssh/id_ed25519}", "cat {a','b}",
+    "cat {a\\,b}", "cat ${a:-{~/.ssh/id_ed25519,x}}", "cat $(echo x){a,b}",
+    "echo hi > {a','b}", "cat {x,y}}", "touch src/f{01..10}.txt", "ls {1..5..2}"])
+def test_a_brace_neither_made_exactly_nor_proven_literal_is_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "find . -name x -exec rm {} \\;", "xargs -I{} cp {} /tmp/", "awk '{print $1}' f",
+    "jq '{a: .b}' f", 'python3 -c "d = {1, 2}"', "git log --format='%h {x}'",
+    "sed 's/{/x/' f", "echo {1..3}", "echo {", "echo {a,b", "gh api repos/{owner}/{repo}",
+    "echo $(echo {a,b})", "echo ${x}", 'echo "${x,,}"', "echo {a}", "echo {}"])
+def test_a_brace_proven_literal_or_in_quoted_program_text_stays_allowed(w, command):
     assert w.bash(command) is None, command

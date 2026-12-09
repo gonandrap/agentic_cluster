@@ -130,12 +130,20 @@ and their substitutions are checked as commands.
 
 **V18. A brace expansion is judged only where the guard makes it exactly.** Whether a word
 holds one is read from its source as the shell quotes it, in one pass: an unquoted `{` with an
-unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`). A quoted or escaped brace or comma,
-gh's own `{owner}`, `${x,,}`, awk's `'{print $1}'` and find's `{}` are none. Emulating the shell
+unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`). Only an unescaped, unquoted `$` right
+before a `{` opens a parameter (`${x,,}` is none, `\${a,b}` is one: bash and zsh print `$a $b`).
+What is inside `$(...)`, `$((...))` or backquotes is a command of its own, checked on its own.
+A quoted or escaped brace or comma, gh's own `{owner}`, awk's `'{print $1}'` and find's `{}` are
+none. As defense in depth, a word with an unquoted, unescaped `{` that is neither a brace
+expansion nor proven literal is refused (`path_unreadable`). Proven literal, as checked in bash
+3.2 and `zsh -f`: a `{` with no unquoted `}` after it (`{a,b`), and a group with no `,` and no
+`..` anywhere in its source, quoted or not (`{}`, `{a}`, `{owner}`). So `{a','b}` is refused
+though both shells print `{a,b}`. Emulating the shell
 where it cannot be done exactly is where guard and shell disagree. The guard expands a brace
 only from plain source: no quote, escape, `$` or backquote, balanced braces nested at most 8
-deep. It handles `,` lists and `a..b[..step]` sequences (numbers, zero-padded, or letters),
-reads a group with neither as literal, and makes at most 1,024 words. `~` is read in each word
+deep. It handles `,` lists and `a..b` sequences of numbers or letters, reads a group with
+neither as literal, and makes at most 1,024 words. A step (`{1..5..2}`) or zero padding
+(`{01..03}`) is refused: bash 3.2 leaves them literal and zsh makes them. `~` is read in each word
 after the brace step, as bash and zsh do (`{~/x,y}` is `$HOME/x` and `y`). `~name`, `~+` and
 `~-` there are not read. A brace it cannot make exactly is never judged by an approximation.
 Then:
