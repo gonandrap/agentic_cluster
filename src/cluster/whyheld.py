@@ -63,10 +63,13 @@ def pause(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any] | None
     else:
         lifted_by = "resume"
         detail = f"only `cluster resume {oid}` lifts it"
+    # what the pause found, as the failure recorded it (`vendor_files_changed`: the files)
+    lim = limit(conn, oid)
+    found = (lim.get("detail") or None) if lim and lim.get("code") == reason else None
     where = (f"held in place in `{order['state']}`" if in_place else "paused")
     return {"reason": reason, "since": since, "held_in_place": in_place,
-            "lifted_by": lifted_by, "until": until,
-            "detail": f"{where} ({reason}); {detail}"}
+            "lifted_by": lifted_by, "until": until, "found": found,
+            "detail": f"{where} ({reason}" + (f": {found}" if found else "") + f"); {detail}"}
 
 
 def _client_state() -> dict[str, Any]:

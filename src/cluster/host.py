@@ -592,6 +592,16 @@ def kill_groups(groups: dict[int, str], *, turn_start: Any,
     return out
 
 
+def found_changes(cluster: list[str], unexpected: list[str], rules: list[str]) -> str:
+    """What a `vendor_files_changed` pause found, each path said for what it is (N3): "changed
+    cluster file <path>" (one the host composed), "unexpected file <path>" (in a root the CLI
+    loads from), "changed rule file <path>" (GEMINI.md / AGENTS.md); "" when nothing"""
+    parts = ([f"changed cluster file {p}" for p in cluster]
+             + [f"unexpected file {p}" for p in unexpected]
+             + [f"changed rule file {p}" for p in rules])
+    return "; ".join(parts)
+
+
 def remove_composed(directory: Path) -> list[str]:
     """A hosted session removed (its host stopped or dead): the files its host composed in the
     tree (`spec.json` `file_hashes`) are deleted, by descriptors from the tree down (no link
@@ -908,7 +918,7 @@ class Host:
                 same = False
             if not same:
                 changed.append(name)
-        return changed + self.unexpected_entries()
+        return changed
 
     def _watched(self) -> tuple[Any, str, tuple[str, ...]] | None:
         if not self._spec:
@@ -1254,12 +1264,11 @@ class Host:
             self.note(f"the CLI's files were not refreshed: {e}")
         # before the turn nothing is removed silently: an unexpected file where the CLI
         # loads its customization pauses the order, named (D81)
-        extra = self.unexpected_entries() + self.rules_changed()
-        if extra:
+        found = found_changes([], self.unexpected_entries(), self.rules_changed())
+        if found:
             self.update(status="busy", failure=None, turn_started_at=time.time())
             self._failed(spec, self.st.get("vendor_session_id"), FILES_CHANGED,
-                         f"unexpected files where {adapter.name} loads its customization: "
-                         f"{', '.join(extra)[:300]}", None)
+                         f"before the turn: {found}", None)
             return
         try:
             self.write_files()  # whatever the session did to them since the last turn
@@ -1353,11 +1362,11 @@ class Host:
                                                   "model": spec.get("model") or adapter.name,
                                                   "content": [{"type": "text", "text": said}],
                                                   "usage": usage}})
-        changed = self.files_changed() + self.rules_changed()
-        if changed:  # whatever else the turn did: the session touched its own guard
-            self.note(f"{FILES_CHANGED}: {changed}")
-            self._failed(spec, vsid, FILES_CHANGED, "the session changed the files the"
-                         f" cluster wrote for its CLI: {', '.join(changed)[:300]}", rc)
+        found = found_changes(self.files_changed(), self.unexpected_entries(),
+                              self.rules_changed())
+        if found:  # whatever else the turn did: what loads into the CLI changed
+            self.note(f"{FILES_CHANGED}: {found}")
+            self._failed(spec, vsid, FILES_CHANGED, f"after the turn: {found}", rc)
             return
         if self.stopping:
             self.note("stopped mid-turn")

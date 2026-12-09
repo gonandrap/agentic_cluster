@@ -252,6 +252,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     var live = all.filter(function (s) { return s.state !== "ended" && s.state !== "lost"; }).length;
     d.appendChild(el("summary", null,
       el("h3", null, c.title + " ", badge(c.state), c.reason ? el("span", {cls: "muted", text: " " + c.reason}) : null,
+         c.pause ? el("span", {cls: "muted", text: " " + c.pause.detail}) : null,
          stalled ? [" ", badge("stalled")] : null, mine ? [" ", badge("failed", "question for you")] : null),
       el("div", {cls: "meta"},
         el("span", null, el("code", {text: c.order_id})),
@@ -324,7 +325,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     ready_for_main: function (n) { return ["PR ", prLink(n.main_pr, n.url), " to main is ready: review and merge it"]; },
     failed: function (n) { return ["failed" + (n.reason ? ": " + n.reason : "")]; },
     stalled: function (n) { return [n.role + " ", el("code", {text: n.session_id}), " stalled"]; },
-    paused: function () { return ["paused: resume or cancel"]; }
+    paused: function (n) { return [n.detail ? n.detail : "paused", ": resume or cancel"]; }
   };
   function needsView(items) {
     if (!items.length) return null;

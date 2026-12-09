@@ -34,7 +34,7 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from . import CONTRACT, db, graph, leadview, ordercost, orderwait, prices, telemetry
+from . import CONTRACT, db, graph, leadview, ordercost, orderwait, prices, telemetry, whyheld
 from .errors import VerbError
 
 #: `cluster report --help`: what the times and durations are
@@ -120,7 +120,8 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
     if waiting is not None:
         waited += float(waiting["waited_s"])
     return {"ok": True, "contract": CONTRACT, "order_id": order_id, "title": o["title"],
-            "state": o["state"], "main_pr": o["main_pr"], "prs": prs, "rounds": tel["rounds"],
+            "state": o["state"], "pause": whyheld.pause(conn, o),
+            "main_pr": o["main_pr"], "prs": prs, "rounds": tel["rounds"],
             "totals": tel["totals"], "waiting": waiting, "order_waits": ended,
             "waited_on_orders_s": round(waited, 1),
             "client_lead": lead,
@@ -289,7 +290,10 @@ def _by_role(d: dict[str, Any], fmt: Any = str) -> str:
 
 
 def render(r: dict[str, Any]) -> str:
-    out = [f"order {r['order_id']} ({r['state']}): {r['title']}", ""]
+    out = [f"order {r['order_id']} ({r['state']}): {r['title']}"]
+    if r.get("pause"):
+        out.append(r["pause"]["detail"])
+    out.append("")
     pr_rows = []
     for p in r["prs"]:
         reviews = p["reviews"]

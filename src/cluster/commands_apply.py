@@ -397,12 +397,17 @@ def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
         from . import redrive
 
         redrive.reset_on_resume(conn, oid)  # the client's resume: stuck reviews tried again
-        if pause_reason(conn, order) == FILES_CHANGED:
+        files_pause = pause_reason(conn, order) == FILES_CHANGED
+        if files_pause:
             moved = _accept_vendor_files(conn, order)
             if moved:  # changed since the pause named them: shown again, still paused
                 return {"order_id": oid, "state": order["state"], "paused": True,
                         "reason": FILES_CHANGED, "changed_since_pause": moved}
         row = resume_order(conn, order, "client_resume", now)
+        if files_pause:  # the user's act takes effect at once, not after the backoff (D92)
+            from .adapter import limit_key
+
+            qs.put(conn, limit_key(oid), None)
         return {"order_id": oid, "state": row["state"], **({"fuse": raised} if raised else {})}
     if verb == "sync":
         if order["state"] not in mainsync.SYNCABLE:

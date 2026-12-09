@@ -357,8 +357,10 @@ named under "Never").
   that both forked away between two snapshots (one a second) and left its group (`setsid`,
   `nohup setsid`) is not seen and could still change the files between turns.
 - The pause for a changed hooks file is lifted only by the user's `resume` (the supervisor
-  lifts a usage-limit pause by itself, not this one); the files are rewritten before the next
-  turn.
+  lifts a usage-limit pause by itself, not this one), which takes effect at the next tick; the
+  files are rewritten before the next turn. `cluster status`, `inbox`, `report` and the UI
+  name what the pause found ("unexpected file", "changed rule file", "changed cluster file",
+  with the path; D92).
 - Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`;
   each has its own agent file there, which its `remove` deletes (before its spec) unless
   its content changed (D91).

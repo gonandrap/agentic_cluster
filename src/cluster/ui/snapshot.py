@@ -244,8 +244,11 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
                 if s["stalled_at"] is not None and s["state"] not in ("ended", "lost"):
                     found.append((3, {**base, "kind": "stalled", "session_id": s["session_id"],
                                       "role": s["role"], "since": s["stalled_at"]}))
-            if c["state"] == "paused":
-                found.append((4, {**base, "kind": "paused", "since": c["paused_at"]}))
+            pause = c.get("pause")
+            if c["state"] == "paused" or pause:  # held in place too, with what it found
+                found.append((4, {**base, "kind": "paused",
+                                  "since": (pause or {}).get("since") or c["paused_at"],
+                                  "detail": (pause or {}).get("detail")}))
         for f in p["finished"]:
             if f["state"] == "failed":
                 found.append((2, {"project": name, "order_id": f["order_id"],

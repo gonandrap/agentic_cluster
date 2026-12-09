@@ -972,3 +972,14 @@ by descriptors from the tree down, each file its host composed, before the spec:
 another live host of the tree also composed (the shared `hooks.json`), and never one whose
 content is no longer what it composed (left for the other hosts' check to report). A checking
 host meets only "spec and file", "spec, no file" or "neither". Codex composes nothing in a tree.
+
+**D92. A `vendor_files_changed` pause says what it found, and the user's resume of it acts at
+once** (PR #54, N2, N3). The pause's detail names each path for what it is: "changed cluster
+file <path>" (a file the host composed), "unexpected file <path>" (in a root agy loads from),
+"changed rule file <path>" (GEMINI.md / AGENTS.md), prefixed "before the turn" or "after the
+turn". `whyheld.pause` carries it (`found`, and in `detail`), so `cluster status`, `inbox`,
+`report` (JSON `pause` and its text), `/api/status` and the UI (the order's line and "Needs
+you") show it; the resume result lists `changed_since_pause` when the files moved again. The
+client's resume that lifts this pause also clears the order's start-failure backoff record, so
+the lead is woken at the next tick rather than after `until` (300 s, doubling): the backoff
+exists to space out automatic retries, and this pause has none.
