@@ -172,16 +172,16 @@ class Agy(Vendor):
     # -- trust: agy's trust is its `--gemini-dir`, the cluster's own
 
     def trust(self, conn: "sqlite3.Connection", order_id: str, dirs: Sequence[Path | str], *,
-              config: Path | None = None, home: Path | None = None) -> list[str]:
+              trust_store: Path | None = None, home: Path | None = None) -> list[str]:
         return []
 
     def untrust(self, conn: "sqlite3.Connection", order_id: str,
-                dirs: Sequence[Path | str] | None = None, *, config: Path | None = None,
+                dirs: Sequence[Path | str] | None = None, *, trust_store: Path | None = None,
                 home: Path | None = None) -> list[str]:
         return []
 
     def ensure_trusted(self, conn: "sqlite3.Connection", order_id: str, *,
-                       config: Path | None = None, home: Path | None = None) -> list[str]:
+                       trust_store: Path | None = None, home: Path | None = None) -> list[str]:
         return []
 
     # -- the session's holder

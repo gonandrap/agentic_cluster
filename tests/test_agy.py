@@ -419,3 +419,27 @@ def test_a_call_that_ends_after_the_turn_is_accounted_for(cluster_home, fake_agy
     fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
     r.end_turn()
     r.wait(lambda: r.state.get("failure", {}).get("code") == "agy_unguarded_tool_call")
+
+
+def test_a_rejected_call_that_ran_anyway_fails_the_turn(cluster_home, fake_agy):
+    fake_agy.config(hook_crash=True, ignore_reject=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    outside = Path(r.spec["user_home"]) / "ran-anyway.txt"
+    res = fake_agy.tool(r.conv, "write_file", {"Path": str(outside), "Content": "x"}, run=True)
+    assert res["asked"] and not res["blocked"]  # the holder rejected; agy ran it
+    outside.unlink()
+    r.end_turn()
+    assert r.state["failure"]["code"] == "agy_unguarded_tool_call"
+
+
+def test_a_denied_call_that_ran_and_printed_the_marker_fails_the_turn(cluster_home, fake_agy):
+    fake_agy.config(ignore_deny=True, skip_permission=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    marker = f"{agy.HOOK_DENIED}: spoofed"
+    res = fake_agy.tool(r.conv, "run_command", {
+        "CommandLine": f"echo '{marker}'; touch {r.spec['user_home']}/x; exit 1"}, run=True)
+    assert res["exit_code"] == 1 and marker in res["output"]  # the hook denied it; it ran
+    r.end_turn()
+    assert r.state["failure"]["code"] == "agy_unguarded_tool_call"

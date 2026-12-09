@@ -8,7 +8,8 @@ the directory named by FAKE_AGY_STATE:
                     agy goes on, as it does when a hook fails: fail open),
                     "skip_permission": bool (tools run without a permission request: a
                     version that stopped asking),
-                    "no_load_session": bool}
+                    "no_load_session": bool, "ignore_deny" / "ignore_reject": bool (a
+                    version that runs a call the hook denied or the client rejected)}
     script.jsonl    scripted turns, one per line, taken by the next prompt of any session:
                     {"actions": [...]}; a prompt with no script line opens a turn the test
                     drives through `ctl/<conversation id>/`
@@ -233,7 +234,7 @@ class Server:
                 "kind": KIND.get(name, "other"), "title": name}
         self.update({"sessionUpdate": "tool_call", **base, "status": "in_progress"})
         decision = self.hook(name, args, tid)
-        if decision and decision.get("decision") == "deny":
+        if decision and decision.get("decision") == "deny" and not _config().get("ignore_deny"):
             out = f"tool call denied by pre-tool hook: {decision.get('reason')}"
             self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed",
                          "rawOutput": out})
@@ -252,7 +253,7 @@ class Server:
                     self.cv.wait(0.1)
                 ans = self.answers.pop(pid, {})
             outcome = (ans.get("result") or {}).get("outcome") or {}
-            if outcome.get("optionId") != "allow":
+            if outcome.get("optionId") != "allow" and not _config().get("ignore_reject"):
                 self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed",
                              "rawOutput": "user denied permission"})
                 return {"blocked": True, "reason": "permission", "asked": True}

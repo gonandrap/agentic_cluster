@@ -327,7 +327,7 @@ class Holder:
             if u.get("status"):
                 seen["status"] = u["status"]
             if u.get("status") in ("completed", "failed"):
-                seen["output"] = str(u.get("rawOutput"))
+                seen["raw"] = u.get("rawOutput")
                 self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
                              "input": u.get("rawInput"), "status": u.get("status"),
                              "output": u.get("rawOutput")})
@@ -345,7 +345,7 @@ class Holder:
         if status == "completed":
             self.post_tool(u)
         failure = self.check({"tools": {tid: {"name": u.get("name"), "status": status,
-                                              "output": str(u.get("rawOutput"))}}})
+                                              "raw": u.get("rawOutput")}}})
         if failure is not None and not self.stopping:
             self.save(failure={"code": failure[0], "detail": failure[1], "at": time.time()})
             self.pause(*failure)
@@ -401,10 +401,12 @@ class Holder:
 
     def check(self, t: dict[str, Any]) -> tuple[str, str] | None:
         """The per-turn check. Every tool call agy reported (any status) ran, or may have,
-        unless a gate stopped it before it ran: the holder rejected its permission request
-        (the holder's own record), or the cluster's hook denied it (the hook's own record,
-        `hooks.log`, and agy's hook-denied marker together). Every other call must have had
-        the holder's allow and a hook entry"""
+        unless a gate stopped it and agy reports it did not run (`failed`, with agy's plain
+        string `rawOutput` rather than a command's structured one): the holder rejected its
+        permission request (the holder's own record), or the cluster's hook denied it (the
+        hook's own record in `hooks.log`, and agy's hook-denied text as the whole
+        `rawOutput`). A rejected or denied call that reports having run fails the check.
+        Every other call must have had the holder's allow and a hook entry"""
         hooked: dict[str, str] = {}
         try:
             for line in (self.d / "hooks.log").read_text().splitlines():
@@ -413,11 +415,15 @@ class Holder:
         except OSError:
             pass
         for tid, seen in t["tools"].items():
-            if tid in self.rejected and tid not in self.allowed:
-                continue
-            if (hooked.get(str(tid)) == "deny" and agy.HOOK_DENIED in str(seen.get("output"))
-                    and tid not in self.allowed):
-                continue
+            # agy reports a call that ran with a structured `rawOutput` (`output`,
+            # `exit_code`), and a call a gate stopped as `failed` with a plain string
+            stopped = (seen["status"] == "failed" and isinstance(seen.get("raw"), str)
+                       and tid not in self.allowed)
+            if stopped and tid in self.rejected:
+                continue  # the holder rejected it, and agy did not run it
+            if (stopped and hooked.get(str(tid)) == "deny"
+                    and str(seen["raw"]).startswith(agy.HOOK_DENIED + ":")):
+                continue  # the cluster's hook denied it, and agy did not run it
             if tid not in self.allowed:
                 return ("agy_unguarded_tool_call",
                         f"{seen['name']} {tid} ran without the holder's allow")
