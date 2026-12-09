@@ -11,7 +11,7 @@ import costfix as f
 import pytest
 from test_phases import BUILD, _balanced, _cost, _pr, _random_order, _review, _states
 
-from cluster import db, phases
+from cluster import db, phases, telemetry
 from cluster.cli import main
 
 T0 = f.T0
@@ -258,11 +258,19 @@ def test_an_open_episode_of_a_live_session_on_an_open_order_runs_to_now():
     assert [(e["source"], e["until"]) for e in eps] == [("unknown", None), ("open", 3000.0)]
 
 
-def test_a_restart_estimated_clear_is_used_and_marked():
+def test_an_estimated_end_is_kept_apart_never_in_blocked_or_stalled():
+    """A restarted supervisor's guessed end: its seconds reported apart, not taken from
+    active; the per-PR review parts likewise"""
     evs = [SPAWN_R, _one("s-r", "reviewer", 1200.0),
            _clr("s-r", "reviewer", 1200.0, 1800.0, estimated=True, why="restart")]
     [ep] = phases.flag_episodes(evs, 10_000.0)
     assert (ep["until"], ep["end_estimated"]) == (1800.0, True)
+    rev = _part(evs, reviews=LONG)["review"]
+    assert (rev["blocked_s"], rev["blocked_episodes"], rev["active_s"]) == (0.0, 0, 4661.0)
+    assert (rev["end_estimated_s"], rev["episodes_end_estimated"]) == (600.0, 1)
+    parts = telemetry._review_parts(LONG[1][0], [ep], True, [])
+    assert (parts["blocked_s"], parts["active_s"]) == (0.0, 4661.0)
+    assert (parts["end_estimated_s"], parts["episodes_end_estimated"]) == (600.0, 1)
 
 
 def test_a_surfaced_re_report_is_not_a_second_flag():

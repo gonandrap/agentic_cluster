@@ -5,6 +5,7 @@ does not know it (the thin client, the UI, `cluster events`)"""
 
 import io
 import json
+import time
 from typing import Any
 
 import pytest
@@ -106,37 +107,77 @@ def test_a_stalled_episode_ends_at_the_hook_activity(conn, idle_lead, fake_claud
     assert eps == {f"{sid}#proc": pytest.approx(c["ts"], abs=5)}
 
 
-def test_the_session_ending_ends_its_episode(conn, idle_lead, fake_claude):  # noqa: F811
+def _flagged_in_the_past(conn, idle_lead, fake_claude, blocked, episodes):  # noqa: F811
+    """Blocked and flagged with real times (the session's recorded end is real time):
+    flagged at B + 61, last seen blocked at B + 127, B 1000 s ago"""
+    b = time.time() - 1000
+    sid = idle_lead["session_id"]
+    to_state(conn, sid, "working")
+    _stale(conn, sid, 0)
+    fake_claude.set_state(idle_lead["short_id"], "blocked")
+    for t in (b, b + 61, b + 127):
+        _rec(conn, sid, blocked=blocked, episodes=episodes, now=t)
+    return sid, b
+
+
+def _end_event(conn, sid: str) -> float:
+    row = sessions.session_row(conn, sid)
+    end = sessions.session_end(conn, row)
+    assert end is not None
+    return end
+
+
+def test_the_session_ending_ends_its_episode_at_its_end_not_the_tick(
+        conn, idle_lead, fake_claude):  # noqa: F811
     blocked, eps = {}, {}
-    sid = _blocked_until_flagged(conn, idle_lead, fake_claude, blocked, eps)
+    sid, b = _flagged_in_the_past(conn, idle_lead, fake_claude, blocked, eps)
     sessions.stop(conn, sid, end=True)
-    assert _rec(conn, sid, blocked=blocked, episodes=eps, now=1300.0).action == "none"
+    end = _end_event(conn, sid)
+    tick = time.time() + 300  # a tick up to 300 s later
+    assert _rec(conn, sid, blocked=blocked, episodes=eps, now=tick).action == "none"
     [c] = _evs(conn, "stall_cleared", sid)
-    assert (c["why"], c["until"], c["last_seen"]) == ("session_gone", 1300.0, 1061.0)
-    assert blocked == {}
+    assert (c["why"], c["until"], c["last_seen"]) == ("session_gone", end, b + 127)
+    assert c["until"] < tick and not c["end_estimated"]
+    assert blocked == {} and eps == {}  # every key of the gone session dropped
 
 
-def test_a_session_no_longer_live_ends_its_episode(conn, idle_lead, fake_claude):  # noqa: F811
+def test_a_session_no_longer_live_ends_its_episode_at_its_stop(conn, idle_lead, fake_claude):  # noqa: F811
     blocked, eps = {}, {}
-    sid = _blocked_until_flagged(conn, idle_lead, fake_claude, blocked, eps)
+    sid, _ = _flagged_in_the_past(conn, idle_lead, fake_claude, blocked, eps)
     sessions.stop(conn, sid)  # stopped (a pause, a wake's stop): no longer live
-    _rec(conn, sid, blocked=blocked, episodes=eps, now=1300.0)
+    stopped = float(sessions.session_row(conn, sid)["stopped_at"])
+    _rec(conn, sid, blocked=blocked, episodes=eps, now=time.time() + 300)
     [c] = _evs(conn, "stall_cleared", sid)
-    assert (c["why"], c["until"]) == ("not_live", 1300.0)
+    assert (c["why"], c["until"]) == ("not_live", stopped)
 
 
 @pytest.mark.parametrize("paused", [False, True])
-def test_a_replaced_session_or_a_paused_order_ends_the_episode_on_the_next_pass(
+def test_a_replaced_session_or_a_paused_order_ends_the_episode_when_last_seen(
         conn, idle_lead, fake_claude, paused):  # noqa: F811
-    """Replaced (re-driven fresh): the old session is no longer listed; paused: listed but
-    its order paused, held or limited"""
+    """Replaced (re-driven fresh) or its order ended: no longer listed; paused: listed but
+    its order paused, held or limited. Its end: last seen blocked (no recorded end here),
+    never the tick"""
     blocked, eps = {}, {}
-    sid = _blocked_until_flagged(conn, idle_lead, fake_claude, blocked, eps)
-    sessions.end_gone_episodes(conn, eps, set(), 1400.0, paused={sid} if paused else set())
+    sid, b = _flagged_in_the_past(conn, idle_lead, fake_claude, blocked, eps)
+    sessions.end_gone_episodes(conn, eps, set(), b + 400, paused={sid} if paused else set())
     [c] = _evs(conn, "stall_cleared", sid)
-    assert (c["why"], c["until"]) == ("order_paused" if paused else "session_gone", 1400.0)
-    sessions.end_gone_episodes(conn, eps, set(), 1500.0)
+    assert (c["why"], c["until"]) == ("order_paused" if paused else "session_gone", b + 127)
+    sessions.end_gone_episodes(conn, eps, set(), b + 500)
     assert len(_evs(conn, "stall_cleared", sid)) == 1  # once
+
+
+def test_the_episodes_map_does_not_grow_across_many_sessions(conn, idle_lead, fake_claude):  # noqa: F811
+    eps: dict[str, float] = {}
+    for n in range(200):  # sessions seen once each, then gone (rows deleted or ended)
+        eps[f"s-gone-{n}#proc"] = 1.0
+    sessions.end_gone_episodes(conn, eps, set(), 2000.0)
+    assert list(eps) == ["#boot"]
+    sid = idle_lead["session_id"]
+    _rec(conn, sid, blocked={}, episodes=eps)
+    assert f"{sid}#proc" in eps
+    sessions.stop(conn, sid, end=True)
+    _rec(conn, sid, blocked={}, episodes=eps)  # the session's last pass
+    assert list(eps) == ["#boot"]
 
 
 # -- 2. a supervisor restart mid-episode ---------------------------------------------------------
@@ -170,8 +211,52 @@ def test_a_restart_after_the_episode_ended_clears_it_with_an_estimated_end(
     _rec(conn, sid, blocked={}, episodes={}, now=3000.0)  # a restarted process, unblocked
     [c] = _evs(conn, "stall_cleared", sid)
     assert (c["why"], c["end_estimated"], c["since"]) == ("restart", True, 1061.0)
+    assert 1061.0 <= c["until"] <= 3000.0
     _rec(conn, sid, blocked={}, episodes={}, now=3100.0)  # another restart: still one
     assert len(_evs(conn, "stall_cleared", sid)) == 1
+
+
+def test_a_restart_estimates_a_silent_episodes_end_at_its_first_activity(
+        conn, idle_lead, fake_claude):  # noqa: F811
+    """Flag at F, the session acting from F + 10, its last hook at F + 6000, the restart at
+    F + 9000: about 10 s, not 5990 s"""
+    sid = idle_lead["session_id"]
+    to_state(conn, sid, "working")
+    _stale(conn, sid, 31)
+    d = _rec(conn, sid, blocked={}, episodes={})
+    assert (d.action, d.reason) == ("stalled", "stalled")
+    f0 = _evs(conn, "stalled", sid)[0]["ts"]
+    with db.write(conn):
+        events.append_for_order(conn, "session", "o-1", ts=f0 + 10, session_id=sid,
+                                role="lead", task_id=None, state="working",
+                                usage={"api_calls": 1})
+        conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?",
+                     (f0 + 6000, sid))
+    _rec(conn, sid, blocked={}, episodes={}, now=f0 + 9000)  # the restarted process
+    [c] = _evs(conn, "stall_cleared", sid)
+    assert (c["reason"], c["end_estimated"], c["until"]) == ("stalled", True, f0 + 10)
+
+
+def test_a_session_that_ended_while_the_supervisor_was_down_is_cleared_at_its_end(
+        conn, idle_lead, fake_claude):  # noqa: F811
+    blocked, eps = {}, {}
+    sid, b = _flagged_in_the_past(conn, idle_lead, fake_claude, blocked, eps)
+    fake_claude.set_state(idle_lead["short_id"], "working")  # episode 1 ends: a clear
+    _rec(conn, sid, blocked=blocked, episodes=eps, now=b + 200)
+    _rec(conn, sid, blocked=blocked, episodes=eps, now=b + 200 + sessions.BLOCKED_QUIET_S)
+    fake_claude.set_state(idle_lead["short_id"], "blocked")  # episode 2, then the crash
+    for t in (b + 600, b + 661, b + 700):
+        _rec(conn, sid, blocked=blocked, episodes=eps, now=t)
+    assert len(_evs(conn, "stalled", sid)) == 2 and len(_evs(conn, "stall_cleared", sid)) == 1
+    sessions.stop(conn, sid, end=True)  # while the supervisor is down
+    end = _end_event(conn, sid)
+    fresh: dict[str, float] = {}
+    sessions.end_gone_episodes(conn, fresh, set(), time.time() + 60)  # the new process
+    c = _evs(conn, "stall_cleared", sid)[-1]
+    assert (c["since"], c["until"], c["end_estimated"], c["why"]) == (
+        b + 661, end, True, "session_gone")
+    sessions.end_gone_episodes(conn, fresh, set(), time.time() + 120)
+    assert len(_evs(conn, "stall_cleared", sid)) == 2  # once
 
 
 # -- 3. on the supervisor ------------------------------------------------------------------------

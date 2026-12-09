@@ -157,7 +157,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `guard_unknown` | additive (3.2): `count, since, detail`: the push guard could not read the clone's git config (its `git` killed or timed out) `count` ticks in a row, `Config.guard_unknown_after` (default 5); once per streak; nothing held, nothing let through |
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`, `worker_idle`, additive `review_stuck`, `turn_error`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr`; `worker_idle` (3.11, once per idle turn of a running task's worker); `review_stuck` (3.10, once per PR head past its re-drives): also `pr, head_sha, redrives, why`; `turn_error` (3.10, once per session past its error re-drives): also `redrives, error`. `minutes` counts unpaused time only |
-| `stall_cleared` | additive: the end of a `blocked` / `stalled` flag episode (`sessions._watch`): `session_id, role, task_id, reason, since` (the flag's `stalled` event time), `last_seen` (last seen flagged), `until` (first seen not), `why` (`activity`, `unblocked`, `session_gone`, `not_live`, `resting`, `usage_limit`, `lead_waiting`, `superseded`, `restart`), `end_estimated` (a restarted supervisor guessed the end). Read only by the report; changes no decision; consumers that do not know it ignore it |
+| `stall_cleared` | additive: the end of a `blocked` / `stalled` flag episode (`sessions._watch`): `session_id, role, task_id, reason, since` (the flag's `stalled` event time), `last_seen` (last seen flagged), `until` (first seen not), `why` (`activity`, `unblocked`, `session_gone`, `not_live`, `resting`, `usage_limit`, `lead_waiting`, `superseded`, `restart`, `order_paused`), `end_estimated` (a restarted supervisor guessed the end: the report keeps its time apart, never in blocked / stalled). Read only by the report; changes no decision; consumers that do not know it ignore it |
 | `review_redrive` | additive (3.10 "Review re-drive"): `task_id, pr, head_sha, session_id` (the reviewer that would not act), `action` (`woken`: mailed its assignment; `respawned`: ended, a fresh reviewer spawned), `reason` (`resumed`: idle since before the order's last resume; `api_error`; `usage_limit` (one whose reset passed); `idle`; `ended`, `lost`: gone without a verdict), `detail, redrives` (the count for this head, this one included) |
 | `final_read_failing` | additive (3.10 "Reading the PR to `main`"): `pr, state, since, fails, error`: the supervisor's read of the PR to the default branch has failed in a row for an hour (`queue.READ_FAIL_REPORT_S`); once per streak; `cluster doctor` lists the order under `final_read_failing` with a problem line until a read answers |
 | `order_wait` | `phase` (`started`, `ended`), `since, edges, on` (the holding edge ids and the orders they point at); `until, waited_s, paused_s, reason` on `ended` (`until`: when the last holding edge stopped holding, its drop or its target's merge, so a merge during a pause ends the wait then; `waited_s` unpaused time only) (`ready for main`, `left finishing for <state>`): an order held at `finishing` by other orders (2.5, 3.9), recorded by the merge queue once per wait |
@@ -555,8 +555,10 @@ null.
   `stalled` events (`sessions._watch`, reasons `blocked` / `stalled`, `surfaced: true` re-reports
   left out; the other reasons, such as `review_stuck` or `worker_idle`, are not flags of a running
   turn) and their `stall_cleared` events (the events table): a flag with its clear (the same
-  session, `since` = the flag's time) runs flag -> the clear's `until` (`end_estimated` when a
-  restarted supervisor guessed it). Without a clear (events from before `stall_cleared`): per
+  session, `since` = the flag's time) runs flag -> the clear's `until`. A clear with
+  `end_estimated` (a restarted supervisor guessed the end) is never added to `blocked_s` /
+  `stalled_s` nor taken from `active_s`: it is counted in `episodes_end_estimated` and its
+  seconds (the same union, the pause winning) reported apart as `end_estimated_s`. Without a clear (events from before `stall_cleared`): per
   session, sorted by time (a few seconds out of order are read in time order), consecutive flags
   for the same reason each at most `EPISODE_GAP_S` = 180 s after the one before are one episode,
   first -> last (the old once-a-minute `blocked` loop: 66 s apart on the live case). A SINGLE flag
@@ -586,8 +588,9 @@ are new fields (`*_net_s`, `*_paused_s`, `phases`). Seconds, as every duration o
 the NET seconds `{orders, total_s, mean_s, median_s, excluded_null}` (an order whose figure is
 null is left out of that phase and counted in `excluded_null`), and `ci_repairs`, their sum.
 Additive: `subparts: {work: {ci_repair_internal, blocked, stalled, active, ci_repairs_internal,
-ci_repairs_internal_open, blocked_episodes, stalled_episodes, episodes_end_unknown}, review:
-{blocked, stalled, active, blocked_episodes, stalled_episodes, episodes_end_unknown}}`, each time figure in the same `{orders, total_s, mean_s,
+ci_repairs_internal_open, blocked_episodes, stalled_episodes, episodes_end_unknown, end_estimated,
+episodes_end_estimated}, review: {blocked, stalled, active, blocked_episodes, stalled_episodes,
+episodes_end_unknown, end_estimated, episodes_end_estimated}}`, each time figure in the same `{orders, total_s, mean_s,
 median_s, excluded_null}` form and each count a sum.
 
 `report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
@@ -692,9 +695,18 @@ about every 66 s, 68 in all). The episode is the supervisor process's memory (th
 one `stall_cleared` event (read only by the report; no decision reads it or the separate
 `episodes` map that records it): on hook activity, the roster no longer saying `blocked` (its end
 is when it was first seen not saying so), the session ending or no longer live, its replacement,
-the order ending or pausing, a usage limit, a lead waiting on others. A restarted supervisor, at
-its first tick for a session whose newest flag has no clear, carries the episode on if the
-condition still holds, else writes the clear with the best known end and `end_estimated: true`;
+the order ending or pausing, a usage limit, a lead waiting on others. An episode ended because
+its session is no longer observed (ended, replaced, not live, resting, its order paused or
+ended) ends when its condition was last seen true, or at the session's recorded end (its move
+to a terminal state, else `stopped_at`) when that is later and not after now, never at the
+tick. A restarted supervisor, at its first tick for a listed session whose newest flag has no
+clear, carries the episode on if the condition still holds, else writes the clear with the best
+known end and `end_estimated: true` (blocked: its last re-flag, `stalled_at`; silent: the first
+`session` event of it after the flag, else its last hook activity, else its end; never before
+the flag nor after the session's end or now); once per process, a session no longer listed
+(it ended while the supervisor was down) whose newest flag since the store's first
+`stall_cleared` has no clear gets one at its recorded end, `end_estimated: true`. The `episodes`
+map drops every key of a session once it is gone;
 the supervisor sends one nudge message and, still stalled 30 minutes later, a second `stalled`
 event (`surfaced: true`) for the client. Every one of these minutes is unpaused time
 (`orderwait.unpaused`): time the order spent paused or held in place is nobody's silence, and a

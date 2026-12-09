@@ -76,10 +76,12 @@ phase, every figure net of paused time with the paused part apart:
                     (review) session was flagged blocked or stalled: its flag -> its
                     stall_cleared (older data: flag events at most 180 s apart, first ->
                     last); a single flag with no clear is counted in episodes_end_unknown,
-                    never timed; the delay before the first flag is not counted; a union
-                    over sessions (the per-PR review_blocked_s is a sum per review);
-                    active_s = net - blocked - stalled; shown as "active (+ blocked)";
-                    null when no session events are stored
+                    never timed; one whose end a restarted supervisor estimated is in
+                    end_estimated_s / episodes_end_estimated, not in blocked or stalled
+                    (nor taken from active); the delay before the first flag is not
+                    counted; a union over sessions (the per-PR review_blocked_s is a sum
+                    per review); active_s = net - blocked - stalled; shown as
+                    "active (+ blocked)"; null when no session events are stored
   net phases + paused + unplaced = wall (reconciliation); a phase the store cannot place
   (events from before they existed) is null with a reason, its time unplaced, never 0; a
   move back to running naming no reason is counted (unattributed), its time unplaced.
@@ -411,7 +413,8 @@ PHASE_LABELS = {"held": "held", "work": "work", "review": "review",
 
 #: How the report names each sub-part (`phases.SUBPARTS`)
 SUBPART_LABELS = {"ci_repair_internal": "CI repair of task PRs", "blocked": "blocked",
-                  "stalled": "stalled", "active": "active"}
+                  "stalled": "stalled", "active": "active",
+                  "end_estimated": "estimated-end episodes"}
 
 
 def _phase_lines(ph: dict[str, Any] | None) -> list[str]:
@@ -455,6 +458,11 @@ def _phase_lines(ph: dict[str, Any] | None) -> list[str]:
         if n:
             out.append(f"  {PHASE_LABELS[name]}: {n} blocked/stalled episode(s) with no known"
                        " end, not timed")
+        n = ph[name].get("episodes_end_estimated")
+        if n:
+            out.append(f"  {PHASE_LABELS[name]}: {n} blocked/stalled episode(s) with an"
+                       f" estimated end ({_dur(ph[name]['end_estimated_s'])}), not in blocked"
+                       " or stalled")
     out.append(f"  reconciliation: net + paused + unplaced = {_dur(rc['sum_s'])}, wall"
                f" {_dur(ph['wall_s'])}" + ("" if rc["balanced"] else " (NOT BALANCED)"))
     if rc.get("agrees_with_cost_fields") is False:

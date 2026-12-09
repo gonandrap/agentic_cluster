@@ -89,9 +89,11 @@ PHASE_ROLES = {"review": ("reviewer",), "work": ("worker", "integrator")}
 #: The phases with sub-parts, and the sub-part fields each carries
 SUBPARTS = {"work": ("ci_repair_internal_s", "ci_repairs_internal", "ci_repairs_internal_open",
                      "blocked_s", "blocked_episodes", "stalled_s", "stalled_episodes",
-                     "active_s", "episodes_end_unknown"),
+                     "active_s", "episodes_end_unknown", "end_estimated_s",
+                     "episodes_end_estimated"),
             "review": ("blocked_s", "blocked_episodes", "stalled_s", "stalled_episodes",
-                       "active_s", "episodes_end_unknown")}
+                       "active_s", "episodes_end_unknown", "end_estimated_s",
+                       "episodes_end_estimated")}
 
 Span = tuple[float, float]
 Events = Sequence[tuple[float, dict[str, Any]]]
@@ -369,12 +371,14 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
     add("repair", rep)
     add("ci_int", ((float(w["since"]), float(w["until"])) for w in ci_internal))
     # flag episodes, by the phase whose roles they are and their reason: `<phase>/<reason>`
-    flag_kinds = [f"{ph}/{r}" for ph in PHASE_ROLES for r in FLAG_REASONS]
+    # (an episode whose end a restarted supervisor estimated: `<phase>/estimated`, apart)
+    flag_kinds = [f"{ph}/{r}" for ph in PHASE_ROLES for r in (*FLAG_REASONS, "estimated")]
     for k in flag_kinds:
         ph_k, reason_k = k.split("/")
         add(k, [(float(x["since"]), float(x["until"])) for x in episodes
-                if x["reason"] == reason_k and x["role"] in PHASE_ROLES[ph_k]
-                and x["until"] is not None], "index")
+                if x["role"] in PHASE_ROLES[ph_k] and x["until"] is not None
+                and (reason_k == "estimated") == bool(x.get("end_estimated"))
+                and reason_k in ("estimated", x["reason"])], "index")
     # an episode whose end is unknown is not timed: counted in the phase its flag fell in
     for x in episodes:
         if x["until"] is None:
@@ -454,6 +458,13 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
         if not paused and ph in PHASE_ROLES and ph not in nulls:
             if ph == "work" and on["ci_int"]:
                 ci_int_s += width
+            k = f"{ph}/estimated"  # apart: never in blocked/stalled, never taken from active
+            if on[k]:
+                sub[k][0] += width
+                if pending[k]:
+                    OPS[0] += len(pending[k])
+                    sub[k][1] += len(pending[k])
+                    pending[k].clear()
             for reason in FLAG_REASONS:  # blocked first: it wins over stalled
                 k = f"{ph}/{reason}"
                 if on[k]:
@@ -482,6 +493,7 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
         if not session_events:
             out[ph].update(blocked_s=None, blocked_episodes=None, stalled_s=None,
                            stalled_episodes=None, active_s=None, episodes_end_unknown=None,
+                           end_estimated_s=None, episodes_end_estimated=None,
                            sessions_reason="no_session_events")
             continue
         b, s = sub[f"{ph}/blocked"], sub[f"{ph}/stalled"]
@@ -490,7 +502,9 @@ def partition(*, pushed: float, end: float, released: float | None, open_: bool,
         stl = min(_r(s[0]), round(net - blk, 1))
         out[ph].update(blocked_s=blk, blocked_episodes=b[1], stalled_s=stl,
                        stalled_episodes=s[1], active_s=_r(net - blk - stl),
-                       episodes_end_unknown=unknown_eps[ph])
+                       episodes_end_unknown=unknown_eps[ph],
+                       end_estimated_s=min(_r(sub[f"{ph}/estimated"][0]), net),
+                       episodes_end_estimated=sub[f"{ph}/estimated"][1])
         if unknown_eps[ph]:
             out[ph]["episodes_end_unknown_reason"] = "episode_end_unknown"
     if "work" not in nulls:

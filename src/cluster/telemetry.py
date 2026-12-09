@@ -267,12 +267,15 @@ def _durations(reviews: list[dict[str, Any]], opened_at: float | None,
 #: a `blocked` or `stalled` flag episode (`phases.flag_episodes`) inside the review and outside
 #: the order's pauses (the pause wins), the episodes that gave it a second, and the rest
 #: (`active`); `episodes_end_unknown`: flags inside the review whose end is not known (old
-#: data: a single flag with no `stall_cleared`), counted, never timed. Null when the review's
+#: data: a single flag with no `stall_cleared`), counted, never timed; `end_estimated_s` /
+#: `episodes_end_estimated`: flags whose end a restarted supervisor estimated, timed apart
+#: and never in blocked / stalled (nor taken from active). Null when the review's
 #: start is unknown, or with `no_session_events` (the order has no `session` event: its
 #: sessions' history is not in the store), never 0. A SUM over the reviews and PRs: two
 #: reviewers blocked at once count twice here, once in `cost.phases.review.blocked_s` (a union)
 REVIEW_PARTS = ("review_blocked_s", "review_blocked_episodes", "review_stalled_s",
-                "review_stalled_episodes", "review_active_s", "review_episodes_end_unknown")
+                "review_stalled_episodes", "review_active_s", "review_episodes_end_unknown",
+                "review_end_estimated_s", "review_episodes_end_estimated")
 #: Additive: the CI-red repairs of a PR timed (`phases.internal_ci_windows`: its task's move
 #: to `repair`, `ci_red` -> its next move to `in_queue`, or its end / the order's end: `open`),
 #: gross and split by the order's pauses; summed per order over its task PRs
@@ -289,6 +292,7 @@ def _review_parts(r: dict[str, Any], eps: Sequence[dict[str, Any]], known: bool,
     a0, b0 = float(r["started_at"]), float(r["verdict_at"])
     acc = {"blocked": [0.0, 0], "stalled": [0.0, 0]}
     unknown = 0
+    est = [0.0, 0]  # ends a restarted supervisor estimated: apart, never blocked/stalled
     for e in eps:
         if e["until"] is None:
             unknown += a0 <= float(e["since"]) <= b0
@@ -298,14 +302,16 @@ def _review_parts(r: dict[str, Any], eps: Sequence[dict[str, Any]], known: bool,
             continue
         secs = (b - a) - _paused_in(a, b, paused)
         if secs > 0:
-            acc[e["reason"]][0] += secs
-            acc[e["reason"]][1] += 1
+            cell = est if e.get("end_estimated") else acc[e["reason"]]
+            cell[0] += secs
+            cell[1] += 1
     net = max(0.0, (b0 - a0) - _paused_in(a0, b0, paused))
     blk = min(acc["blocked"][0], net)
     stl = min(acc["stalled"][0], net - blk)
     return {"blocked_s": round(blk, 3), "blocked_episodes": acc["blocked"][1],
             "stalled_s": round(stl, 3), "stalled_episodes": acc["stalled"][1],
-            "active_s": round(max(0.0, net - blk - stl), 3), "episodes_end_unknown": unknown}
+            "active_s": round(max(0.0, net - blk - stl), 3), "episodes_end_unknown": unknown,
+            "end_estimated_s": round(min(est[0], net), 3), "episodes_end_estimated": est[1]}
 
 
 def _ci_repair_times(wins: Sequence[dict[str, Any]], paused: Sequence[Span]
