@@ -3,7 +3,7 @@
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
 age_s, loop, down, detail}, processes, order_waits, stalls, owner_waits, gh_reads,
-final_read_failing,
+final_read_failing, vendors: [{name, enabled, cli, found, version}],
 problems}`. The store's content is never written: it is opened read-only (`mode=ro`), never
 created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
 does may create its `-wal` / `-shm` companion files when absent; the database itself is
@@ -54,8 +54,10 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 """
 
 import json
+import os
 import re
 import sqlite3
+from collections.abc import Mapping
 from typing import Any
 
 from . import (
@@ -117,6 +119,7 @@ def doctor(now: float | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
     problems += _processes(out, version, commit)
+    out["vendors"] = vendor_lines(os.environ)
     out["guard_unknown"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _guard_unknown(out, path)
@@ -131,6 +134,22 @@ def doctor(now: float | None = None) -> dict[str, Any]:
         problems += _gh_reads(out, path, ts)
         problems += _read_failing(out, path)
     out["problems"] = problems
+    return out
+
+
+def vendor_lines(env: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Per registered vendor (docs/vendors.md section 2): enabled, its CLI, whether `PATH` has
+    it and its `--version` line. Never a problem: an install uses the vendors its orders name"""
+    from . import vendors
+
+    out = []
+    for name in vendors.KNOWN:
+        v = vendors.registered(name)
+        if v is None:
+            continue
+        found = v.available(env)
+        out.append({"name": name, "enabled": bool(v.enabled), "cli": v.cli, "found": found,
+                    "version": v.version(env) if found else None})
     return out
 
 
@@ -344,6 +363,10 @@ def render(r: dict[str, Any]) -> str:
     lines += [f"process     {p['kind']} pid {p['pid']}"
               f" ({procs.short(p['commit'], p['version'])})" + (" STALE" if p["stale"] else "")
               for p in r.get("processes") or []]
+    lines += [f"vendor      {v['name']}: " + (
+        f"{v['cli']} {v['version'] or '(no version)'}" if v["found"]
+        else f"{v['cli']} not on PATH") + ("" if v["enabled"] else " (disabled)")
+        for v in r.get("vendors") or []]
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)
 

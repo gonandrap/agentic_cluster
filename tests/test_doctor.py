@@ -118,3 +118,25 @@ def test_expected_indexes_cover_the_schema():
     names = doctor.expected_indexes()
     assert "orders_project_state" in names and "commands_order_verb" in names
     assert names == sorted(set(names))
+
+
+def test_doctor_names_each_vendor_its_cli_and_version(cli, cluster_home, tmp_path,
+                                                      monkeypatch, capsys):
+    """D-e: per registered vendor, text and --json (docs/vendors.md section 2)"""
+    from cluster import doctor
+
+    bin_ = tmp_path / "vbin"
+    bin_.mkdir()
+    codex = bin_ / "codex"
+    codex.write_text("#!/bin/sh\necho 'codex-cli 9.9.9'\n")
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    code, out = cli("doctor")
+    assert code == 0, out
+    by = {v["name"]: v for v in out["vendors"]}
+    assert by["codex"] == {"name": "codex", "enabled": True, "cli": "codex", "found": True,
+                           "version": "codex-cli 9.9.9"}
+    assert by["agy"]["found"] is False and by["agy"]["version"] is None
+    text = doctor.render(out)
+    assert "vendor      codex: codex codex-cli 9.9.9" in text
+    assert "vendor      agy: agy not on PATH" in text
