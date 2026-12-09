@@ -71,6 +71,30 @@ The order's repository must run its required checks on pull requests into `clust
 branches, with no path filter that skips some PRs: a required check that never starts on a PR is
 reported (`ci_not_reported`, after 5 minutes) and asked about, not merged past.
 
+## The cost report
+
+```bash
+cluster report --order <order_id> --json     # `cost`: one order's list-price figure
+cluster report --orders --since 7d [--until <t>] [--project <p>] [--json]
+```
+
+Each order has `usd_total`, `coverage`, `known_gaps`, `usd_complete` and `estimated`
+(docs/design.md 2.5 "Order cost" defines every field and gap).
+
+- `usd_complete`: nothing is missing. Every session that worked on the order (cluster lead,
+  workers, reviewers, integrator, their subagents) is counted and priced, and so are the project
+  lead's turns that name this order. It says nothing about the project lead's turns that name no
+  order (talking to you, checking status): those belong to no order, so they are reported once
+  per project, never as a gap of each order. An order not yet ended is incomplete
+  (`order_still_running`): its figure still grows.
+- `estimated`: some of it is apportioned or list-priced. A project-lead turn naming several
+  orders is split equally among them, so an order with a client-lead share is always
+  `estimated`, complete or not.
+- `report --orders` ends with, per project, the lead usage not tied to an order (all time: the
+  client's buckets are not dated) and the identity: orders' totals + lead usage not tied to an
+  order + other project-level leftovers = the reconciled project total, so moving usage off the
+  orders loses nothing (`reconciliation.projects` in `--json`).
+
 ## Running the supervisor
 
 ```
