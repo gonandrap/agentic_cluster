@@ -39,7 +39,8 @@ drops a dead process's `flock`). Steps:
 Before step 7 the store is copied with SQLite's backup API to
 `$CLUSTER_HOME/store-before-upgrade-<from commit>.db` (`backup` in the report). The new code
 migrates the store on its first open; the previous code refuses a store newer than it
-(`schema_too_new`). So when the store's schema version went up during the upgrade, a rollback
+(`schema_too_new`). So when the store's schema version (read before the install: from then on
+any `cluster` verb runs the new code) went up during the upgrade, a rollback
 is refused (`rollback.refused = "schema_moved"`, `rolled_back` false): the new code stays
 installed and its units running, and the report says so with the commands that go back by hand
 (stop the units, restore the copy, reinstall, start). Restoring the copy automatically is not
@@ -545,10 +546,12 @@ class Upgrade:
                              " and the wait ran out")
             self.runner.sleep(self.opts.poll_s)
         if not restart_only:
+            # before the install: from it on the new code is on PATH, and any `cluster` verb
+            # run then migrates the store
+            self.schema_before = store_version(self.root)
             self.install_commit(url, sha)
             self.check_commit(sha)
             self.install = "verified"
-            self.schema_before = store_version(self.root)
             self.backup = backup_store(self.root,
                                        f"store-before-upgrade-{(self.commit or 'unknown')[:12]}.db")
             if self.backup is not None:
