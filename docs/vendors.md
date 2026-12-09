@@ -427,9 +427,9 @@ named under "Never").
 ## 5. Verification state
 
 - Claude: unchanged behaviour, covered by the existing suite.
-- `agy` 1.5.25/1.5.26 (2026-12-08, the user's login, scratch trees): the facts in agy.py's
+- `agy` 1.5.25/1.5.26 (2026-12-08) and 1.5.27 (2026-12-09), the user's login, scratch trees: the facts in agy.py's
   ASSUMPTIONS block were probed one by one (evidence files named there), and
-  `scripts/probes/vendor_smoke.py agy` checks them again (all CONFIRMED on 1.5.26; decisions
+  `scripts/probes/vendor_smoke.py agy` checks them again (all CONFIRMED on 1.5.26; on 1.5.27: 19 CONFIRMED, none CONTRADICTED, 4 not provoked; decisions
   D74 to D79). The adapter was driven through the real session host (a worker in a task
   worktree): an edit and a commit, a stop mid-turn (the host kills the tool command agy leaves
   behind, D62), a resume of the same conversation, and the hook refusing the model's
