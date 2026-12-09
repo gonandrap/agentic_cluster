@@ -139,7 +139,9 @@ def doctor(now: float | None = None) -> dict[str, Any]:
 
 def vendor_lines(env: Mapping[str, str]) -> list[dict[str, Any]]:
     """Per registered vendor (docs/vendors.md section 2): enabled, its CLI, whether `PATH` has
-    it and its `--version` line. Never a problem: an install uses the vendors its orders name"""
+    it, its `--version` line, the version its adapter's assumptions were verified on and
+    whether the found one differs (a warning on the line). Never a problem: an install uses the
+    vendors its orders name"""
     from . import vendors
 
     out = []
@@ -148,8 +150,12 @@ def vendor_lines(env: Mapping[str, str]) -> list[dict[str, Any]]:
         if v is None:
             continue
         found = v.available(env)
+        version = v.version(env) if found else None
+        verified = v.verified_version
         out.append({"name": name, "enabled": bool(v.enabled), "cli": v.cli, "found": found,
-                    "version": v.version(env) if found else None})
+                    "version": version, "verified_on": verified,
+                    "version_mismatch": bool(verified and version
+                                             and verified not in version.split())})
     return out
 
 
@@ -365,7 +371,9 @@ def render(r: dict[str, Any]) -> str:
               for p in r.get("processes") or []]
     lines += [f"vendor      {v['name']}: " + (
         f"{v['cli']} {v['version'] or '(no version)'}" if v["found"]
-        else f"{v['cli']} not on PATH") + ("" if v["enabled"] else " (disabled)")
+        else f"{v['cli']} not on PATH") + ("" if v["enabled"] else " (disabled)") + (
+        f" (WARNING: assumptions verified on {v['verified_on']}; run"
+        f" scripts/probes/vendor_smoke.py {v['name']})" if v.get("version_mismatch") else "")
         for v in r.get("vendors") or []]
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)

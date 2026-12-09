@@ -135,8 +135,35 @@ def test_doctor_names_each_vendor_its_cli_and_version(cli, cluster_home, tmp_pat
     assert code == 0, out
     by = {v["name"]: v for v in out["vendors"]}
     assert by["codex"] == {"name": "codex", "enabled": True, "cli": "codex", "found": True,
-                           "version": "codex-cli 9.9.9"}
+                           "version": "codex-cli 9.9.9", "verified_on": None,
+                           "version_mismatch": False}
     assert by["agy"]["found"] is False and by["agy"]["version"] is None
     text = doctor.render(out)
     assert "vendor      codex: codex codex-cli 9.9.9" in text
     assert "vendor      agy: agy not on PATH" in text
+
+
+def test_doctor_warns_when_agy_is_not_the_version_its_assumptions_were_verified_on(
+        cli, tmp_path, monkeypatch):
+    """N5: agy updates itself despite `AGY_CLI_DISABLE_AUTO_UPDATE`; doctor names the version
+    found against the one the ASSUMPTIONS block was verified on"""
+    from cluster import doctor
+    from cluster.vendors import agy
+
+    bin_ = tmp_path / "vbin"
+    bin_.mkdir()
+    fake = bin_ / "agy"
+    fake.write_text("#!/bin/sh\necho 0.0.1\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    code, out = cli("doctor")
+    assert code == 0, out
+    [a] = [v for v in out["vendors"] if v["name"] == "agy"]
+    assert a["verified_on"] == agy.Agy.verified_version and a["version_mismatch"] is True
+    assert (f"agy 0.0.1 (WARNING: assumptions verified on {agy.Agy.verified_version}; run"
+            " scripts/probes/vendor_smoke.py agy)") in doctor.render(out)
+    fake.write_text(f"#!/bin/sh\necho {agy.Agy.verified_version}\n")
+    code, out = cli("doctor")
+    [a] = [v for v in out["vendors"] if v["name"] == "agy"]
+    assert a["version_mismatch"] is False
+    assert "WARNING" not in doctor.render(out)

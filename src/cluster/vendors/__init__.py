@@ -90,6 +90,9 @@ class Vendor(ABC):
     cli: str = ""
     #: Accepted at push and run; a registered but disabled adapter is refused like an unknown one
     enabled: bool = True
+    #: The CLI version the adapter's ASSUMPTIONS block was last verified on (`cluster doctor`
+    #: warns on another); None: not tracked
+    verified_version: str | None = None
     #: The `effort` values the CLI takes (decision D6)
     efforts: tuple[str, ...] = ()
     #: A background shell command ending wakes the session (the lead's `cluster wait`, 3.5)

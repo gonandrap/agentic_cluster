@@ -995,3 +995,14 @@ is recorded only when it is above the last totals (a turn stopped before its fir
 adds no entry), and it becomes the thread's last totals, so the next turn's delta stays right.
 The row ends as a stopped Claude session's does: `working` with `stopped_at` (what an unpause
 or a reopen resumes); unchanged.
+
+**D94. agy's self-update is a known weak point; doctor says when the CLI is not the version
+the adapter was verified on** (PR #54, N5). The e2e run showed agy updating itself inside a
+cluster turn despite `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The cluster does not stop it (it does
+not own the install). A vendor declares `verified_version` (agy: the ASSUMPTIONS block's,
+1.5.25); `cluster doctor`'s vendor line and `--json` (`verified_on`, `version_mismatch`) warn
+when the found version differs, with the advice to rerun `scripts/probes/vendor_smoke.py agy`.
+A warning, never a problem: doctor's exit status is unchanged. Also in this round: the UI's
+finished table shows the vendor; a session at `spawning` whose `stalled_at` is only the
+start's claim is not shown stalled; the host's stop log no longer says nothing was killed when
+the group kill killed the tool commands.

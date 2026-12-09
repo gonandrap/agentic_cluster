@@ -262,6 +262,9 @@ def tree_root(cwd: str) -> str:
 class Agy(hosted.Hosted):
     name = "agy"
     cli = "agy"
+    #: the ASSUMPTIONS block's version; it updates itself despite `NO_UPDATE` (docs/vendors.md
+    #: section 4): after a change, `scripts/probes/vendor_smoke.py agy`, then this
+    verified_version = "1.5.25"
     enabled = True
     efforts = EFFORTS
     background_wait = False

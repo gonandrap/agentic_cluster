@@ -367,8 +367,14 @@ named under "Never").
   each has its own agent file there, which its `remove` deletes (before its spec) unless
   its content changed (D91).
 - The CLI updates itself: `AGY_CLI_DISABLE_AUTO_UPDATE=1` is set on every turn, yet the CLI
-  still ran its update check during the build (`updater/update_status.json` written) and the
-  binary went from 1.5.25 to 1.5.26 the same day; who replaced it was not established.
+  still runs its updater in cluster turns. Seen twice: 1.5.25 to 1.5.26 during the build, and
+  in the e2e run (2026-12-08) 1.5.26 to 1.5.27 four seconds into a lead's first turn
+  (`last_check.timestamp` at the turn's start, `update_status.json` "Update successful", the
+  binary replaced; later turns log "Last check was less than 15 minutes ago"). So the CLI the
+  cluster runs can change under it between turns. After any version change, rerun
+  `scripts/probes/vendor_smoke.py agy` before trusting the adapter's ASSUMPTIONS block;
+  `cluster doctor` shows the version found and warns when it is not the one that block was
+  verified on (`Agy.verified_version`; D94).
 - No mail mid-turn (`mid_turn_mail` false): mail waits for the turn's end.
 - Codex: a login kept in `auth.json` is shared through a symlink; a token refresh may replace the
   link with a file, after which that session's login can go stale (`auth_failed` pauses the order).
