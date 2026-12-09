@@ -74,8 +74,10 @@ command after reserved words only (`if (`, `while (`, `until (`, `! (`, `time (`
 
 **V13. git's and gh's verb must be a literal word.** `git $x`, `git p*`, `git {push,x}`, an
 expansion among git's options and an expansion before gh's command are refused (`git_unreadable`,
-`gh_unreadable`): the guard decides by the verb and cannot read one the shell makes up. A leading
-`~` counts; the `=~` of a `[[ ]]` does not.
+`gh_unreadable`): the guard decides by the verb and cannot read one the shell makes up. For gh,
+both the group and its action are checked (`gh pr $x`, `gh pr m*`), and `gh api`'s method and a
+glob in its path too; `{owner}` in a `gh api` path is gh's own placeholder and stays allowed. A
+leading `~` counts; the `=~` of a `[[ ]]` does not.
 
 **V14. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
@@ -88,8 +90,10 @@ temp root out of `/tmp` on Linux, so the tests see the same split as on macOS.
 
 **V15. A recursive reader that follows links has every link under its roots read by its real
 path.** `grep -R`, `rg -L`, `find -L`, `ls -RL`, `du -L`, `tar -h`, `cp -L`, `rsync -L`, `zip`,
-`scp -r`: a link in the tree to the transcripts or a login is refused. `ls -R` is a recursive
-reader.
+`scp -r`: a link in the tree to the transcripts or a login is refused. A glob root is expanded
+and each match walked; the walk skips only the real git directory of the session's own places and
+of its cluster's clone, so a `.git` planted anywhere else is walked like any directory, all within
+the entry budget. `ls -R` is a recursive reader.
 
 **V16. The logins are a fixed list.** `~/.config/gh`, `~/.ssh`, `~/.git-credentials`, `~/.netrc`,
 git's `credentials`, each Claude dir's `.credentials.json`, a `.env` in a Claude dir and any
@@ -103,8 +107,12 @@ would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as t
 **V18. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
 behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
 (`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
-unparsed line). A plain argument of a command that runs nothing it is given is a word: `pytest -k
-claude` (also behind `uv run`), `grep -r claude src`, `rg claude`, `git log --grep=claude`.
+unparsed line). A plain argument of a command that runs nothing it is given is a word: `grep -r
+claude src`, `rg claude`, `git log --grep=claude`. For pytest only the selection expression
+(`-k`, `-m`) is exempt, also behind `uv run`: every other word of the line is still read (`pytest
+-p claude` and `xargs pytest -k x -- claude -p hi` are refused), and the options that write
+(`--basetemp`, `--junitxml`, `--rootdir`, `-o cache_dir=`, `--cov-report=...:path`) are write
+targets.
 
 **V19. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit and a count of links resolved and directory entries walked; the mention scan has a size.

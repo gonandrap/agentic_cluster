@@ -367,3 +367,63 @@ def test_a_hook_run_within_its_deadline_is_not_refused():
 
 def test_the_hook_deadline_is_eight_seconds():
     assert guards.HOOK_DEADLINE_S == 8.0
+
+
+# -- security review of the tightenings
+
+
+@pytest.mark.parametrize("command", [
+    "xargs pytest -k x -- claude -p hi", "uv run pytest -k x tests claude -p hi",
+    "pytest -p claude", "pytest tests -- claude -p hi", "env pytest -k x claude",
+    "uv run pytest -k claude git push origin HEAD:main"])
+def test_a_test_runner_exempts_only_its_selection_expression(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "pytest --basetemp=~/.claude/x", "pytest --junitxml ~/.claude/settings.json",
+    "pytest -o cache_dir=~/.claude/c", "pytest --cov-report=xml:/etc/x.xml",
+    f"uv run pytest --rootdir=../{OTHER}/r"])
+def test_a_test_runner_s_write_options_are_write_targets(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "pytest -k 'claude and not slow'", "pytest -kclaude", "pytest -m slow tests",
+    "pytest --basetemp=/tmp/bt tests", "pytest --junitxml=out/r.xml"])
+def test_a_test_runner_s_everyday_forms_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr $x 1", "gh pr m* 1", "gh pr ${A} 1", "gh pr $(echo merge) 1", "gh api -X $M x",
+    "gh api -X {GET,POST} repos/o/r/pulls", "gh api graph*"])
+def test_gh_s_group_and_action_must_be_plain_words(w, command):
+    assert w.bash(command) == "gh_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr view 3", "gh api repos/{owner}/{repo}/pulls", "gh pr list --author \"$U\""])
+def test_gh_everyday_forms_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_a_link_following_reader_with_a_glob_root_checks_each_match(w):
+    (w.wt / "src" / "uc").symlink_to(w.home / ".claude")
+    assert w.bash("grep -R token s*") is not None
+    assert w.bash("rg -L token ./sr?") is not None
+    (w.wt / "src" / "uc").unlink()
+    assert w.bash("grep -R token s*") is None
+
+
+def test_a_planted_git_directory_is_walked(w):
+    (w.wt / "src" / ".git").mkdir()
+    (w.wt / "src" / ".git" / "uc").symlink_to(w.home / ".claude")
+    assert w.bash("grep -R token .") is not None
+
+
+def test_the_own_clone_s_git_directory_is_not_walked(w):
+    clone = w.ch / "clusters" / CID / "clone"
+    (clone / ".git").mkdir()
+    (clone / ".git" / "uc").symlink_to(w.home / ".claude")
+    assert guards._own_git_dirs(w.ctx()) == {str((clone / ".git").resolve())}

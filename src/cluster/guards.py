@@ -139,6 +139,7 @@ layers.
 
 import dataclasses
 import functools
+import glob
 import os
 import posixpath
 import re
@@ -825,6 +826,14 @@ _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send
 #: Test runners that run nothing they are given: a CLI's name among their arguments is a
 #: word (`pytest -k claude`), also behind a runner (`uv run pytest -k claude`)
 _ARGS_ONLY = frozenset({"pytest", "py.test"})
+#: pytest's selection expressions: they name tests, never run a program
+_PYTEST_SELECT = ("-k", "-m", "--keyword", "--markers-expr")
+#: pytest options whose value is a path it writes
+_PYTEST_WRITES = ("--basetemp", "--junitxml", "--junit-xml", "--rootdir", "--result-log",
+                  "--resultlog", "--report-log", "--debug", "--lf-dir", "--html",
+                  "--json-report-file")
+#: `-o <name>=<path>` ini names whose value pytest writes to
+_PYTEST_INI_PATHS = frozenset({"cache_dir", "log_file"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -926,11 +935,36 @@ def _read_roots(ctx: Context) -> list[tuple[str, str]]:
             *((f, "credentials") for f in _login_files(ctx))]
 
 
+def _own_git_dirs(ctx: Context) -> frozenset[str]:
+    """The real git directories of the session's places and of its cluster's clone: the only
+    `.git` a walk skips (a `.git` planted anywhere else is walked like any directory)"""
+    places = [*ctx.own]
+    if ctx.cluster_id:
+        places.append(f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone")
+    return frozenset(_place_realpath(p + "/.git") for p in places
+                     if os.path.isdir(p + "/.git"))
+
+
+def _glob_matches(pattern: str) -> list[str]:
+    """What a glob root expands to, within the entry budget"""
+    out = []
+    for m in glob.iglob(pattern):
+        _budget.spend(entries=1)
+        out.append(m)
+    return out
+
+
 def _followed_rule(root: str, ctx: Context) -> str | None:
     """Walk `root` as a link-following reader does (within the entry budget, `.git` aside):
     the rule the real path of any link under it breaks for a read, or of a directory above a
     guarded place it leads to; the directories links lead to are walked in turn"""
     roots = _read_roots(_folded(ctx))
+    own_git = _own_git_dirs(ctx)
+    # a root that is itself a link is read where it leads
+    if os.path.islink(root):
+        rule = _physical_rule(root, ctx, write=False)
+        if rule in READ_GUARDED:
+            return rule
     todo, seen = [root], {root}
     while todo:
         d = todo.pop()
@@ -946,7 +980,7 @@ def _followed_rule(root: str, ctx: Context) -> str | None:
                     folder = not link and e.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
-                if folder and e.name != ".git":
+                if folder and not (e.name == ".git" and _realpath(e.path) in own_git):
                     todo.append(e.path)
                 if not link:
                     continue
@@ -1385,9 +1419,42 @@ class _Checker:
             return Refusal("push_plumbing"), cwd
         if prog == "gh":
             return self.gh(args), cwd
-        if prog in _DATA or prog in _ARGS_ONLY:
+        if prog in _ARGS_ONLY:
+            return self.test_runner(args, cmd, cwd, depth), cwd
+        if prog in _DATA:
             return None, cwd
         return self.later_words(args, cmd, cwd, depth), cwd
+
+    def test_runner(self, args: list[Word], cmd: Command, cwd: str, depth: int
+                    ) -> Refusal | None:
+        """`pytest`: the options that write are write targets; a selection expression (`-k`,
+        `-m`) runs nothing, so a CLI's name there is a word (`pytest -k claude`). Every other
+        word is read as any program's (`pytest -p claude`, `pytest -- claude -p hi` stay
+        refused)"""
+        targets = _option_values(args, _PYTEST_WRITES)
+        targets += [Word(v.text.split("=", 1)[1], v.raw)
+                    for v in _option_values(args, ("-o", "--override-ini"))
+                    if "=" in v.text and v.text.split("=", 1)[0].strip() in _PYTEST_INI_PATHS]
+        targets += [Word(v.text.split(":", 1)[1], v.raw)
+                    for v in _option_values(args, ("--cov-report",)) if ":" in v.text]
+        for w in targets:
+            refusal = self.write_target(w, cwd)
+            if refusal:
+                return refusal
+        rest: list[Word] = []
+        skip = False
+        for w in args:
+            if skip:
+                skip = False
+                continue
+            t = w.text
+            if t in _PYTEST_SELECT and not w.opaque:
+                skip = True
+                continue
+            if any(t.startswith(o) and len(t) > len(o) for o in _PYTEST_SELECT):
+                continue  # `-kclaude`, `-k=claude`, `--keyword=claude`
+            rest.append(w)
+        return self.later_words(rest, cmd, cwd, depth)
 
     def opaque_program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
                        tail_opaque: bool) -> Refusal | None:
@@ -1433,8 +1500,8 @@ class _Checker:
         command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
         for j, w in enumerate(args):
             if not w.opaque and _base(w) in _ARGS_ONLY:
-                # a test runner from here on (`uv run pytest -k claude`): its rules read the
-                # rest
+                # a test runner from here on (`uv run pytest -k claude`): its own rule reads
+                # every word after it (`test_runner`), the selection's value aside
                 refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
                 return refusal
             if w.opaque and OPAQUE in w.text:
@@ -1551,10 +1618,11 @@ class _Checker:
             for root, rule in _read_roots(self.ctx):
                 if _under(root, p) and p != root:
                     return Refusal(rule, f"{prog} reads {root} through {p}")
-            if follows and not any(c in p for c in "*?["):
-                rule = _followed_rule(p, self.ctx)
-                if rule:
-                    return Refusal(rule, f"{prog} follows a link under {p}")
+            if follows:
+                for root in (_glob_matches(p) if w.glob else [p]):
+                    rule = _followed_rule(root, self.ctx)
+                    if rule:
+                        return Refusal(rule, f"{prog} follows a link under {root}")
         return None
 
     def http(self, args: list[Word]) -> Refusal | None:
@@ -1995,8 +2063,11 @@ class _Checker:
         j = 0
         while j < len(words) and len(pos) < 2:
             t = words[j].text
-            if not pos and (_NOT_LITERAL.search(words[j].raw) or OPAQUE in t):
-                return Refusal("gh_unreadable", "an expansion before gh's command")
+            # the group and its action must be plain words (`gh $G`, `gh pr $x`, `gh pr m*`);
+            # `gh api`'s path is read by `gh_api` (`{owner}` is gh's own placeholder)
+            if (not (pos and _fold(pos[0].text) == "api")
+                    and (_NOT_LITERAL.search(words[j].raw) or OPAQUE in t or words[j].glob)):
+                return Refusal("gh_unreadable", "gh's command is not a plain word")
             if t.startswith("-") and t != "-":
                 j += 2 if t in _GH_VALUE_OPTS else 1
                 continue
@@ -2068,6 +2139,9 @@ class _Checker:
             if OPAQUE in t:
                 return Refusal("gh_unreadable", "gh api arguments")
             if t in ("-X", "--method"):
+                if j + 1 < len(words) and (_NOT_LITERAL.search(words[j + 1].raw)
+                                           or words[j + 1].glob):
+                    return Refusal("gh_unreadable", "gh api's method is not a plain word")
                 method, j = nxt, j + 2
                 continue
             if t in ("-H", "--header") and re.search(r"method-override", nxt, re.I):
@@ -2086,6 +2160,8 @@ class _Checker:
                 j += 2 if t in _GH_VALUE_OPTS else 1
                 continue
             elif not endpoint:
+                if words[j].glob:
+                    return Refusal("gh_unreadable", "a glob in gh api's path")
                 endpoint = t
             j += 1
         if method.upper() != "GET":
