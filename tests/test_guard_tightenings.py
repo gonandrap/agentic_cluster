@@ -1,4 +1,4 @@
-"""The guard tightenings (decisions V16-V24): zsh-only syntax, git's and gh's verb as a
+"""The guard tightenings (decisions V16-V25): zsh-only syntax, git's and gh's verb as a
 literal word, real paths, link-following readers, deny-only case folding, the CLI rule for
 `claude`, the budgets and the hook's deadline. Each correction the review asked for has a
 test here that failed before it. Portable: no `/proc`, no `/home` on disk"""
@@ -429,3 +429,270 @@ def test_the_own_clone_s_git_directory_is_not_walked(w):
     (clone / ".git").mkdir()
     (clone / ".git" / "uc").symlink_to(w.home / ".claude")
     assert guards._own_git_dirs(w.ctx()) == {str((clone / ".git").resolve())}
+
+
+# -- the owner's review of #65: each input below is the review's own, then its siblings
+
+
+BRACE_PROGRAM = [
+    "{git,push,origin,HEAD:main}", "env {git,push,origin,HEAD:main}",
+    "command {git,push,origin,HEAD:main}", "{claude,-p,hi}",
+    "exec {git,push,origin,HEAD:main}", "nice -n 5 {git,push,origin,HEAD:main}",
+    "env -- {git,push,origin,HEAD:main}", "echo x | xargs {git,push,origin,HEAD:main}",
+    "find . -exec {git,push,origin,HEAD:main} \\;", "uv run {git,push,origin,HEAD:main}",
+    "uv run {f..h}it push origin HEAD:main", "{f..h}it push origin HEAD:main",
+    "uv run {g,x}it push origin HEAD:main", "uv run {,git} push origin HEAD:main",
+    "bash -c {'git push origin HEAD:main',x}", "sh -c {'claude -p hi',x}",
+    "uv run {'git',push,origin,HEAD:main}", "{gi\\t,push,origin,HEAD:main}",
+    "env {\"git\",push,origin,HEAD:main}"]
+
+
+@pytest.mark.parametrize("command", BRACE_PROGRAM)
+def test_a_brace_expansion_reaching_a_program_word_is_refused(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "echo {a,b}", "mkdir -p src/{a,b}", "touch src/{a,b}.py", "ls {src,tests}",
+    "cp src/a.py{,.bak}", "echo ${x,,}", "gh api repos/{owner}/{repo}/pulls",
+    "for f in {1..3}; do echo $f; done", "uv run pytest tests/{a,b}.py"])
+def test_an_everyday_brace_expansion_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_the_brace_scan_is_linear():
+    start = time.monotonic()
+    assert not guards._brace_expansion("gh {" + "," * 200_000)
+    assert guards._brace_expansion("{" + "," * 200_000 + "}")
+    assert time.monotonic() - start < 1.0
+
+
+@pytest.mark.parametrize("command", [
+    "G==git; $G push origin HEAD:main", "local C==claude; $C -p hi", "export H==ls",
+    "typeset Y==git", "X=a:=git; $X push origin HEAD:main", "readonly R==git",
+    "a=(=git); $a push origin HEAD:main", "G+==git", "arr[1]==git"])
+def test_zsh_equals_expansion_in_an_assignment_value_is_refused(w, command):
+    assert w.bash(command) == "zsh_syntax", command
+
+
+@pytest.mark.parametrize("command", [
+    "x=a==b; echo $x", "X==; echo $X", "git log --format==%H -1", "PATH=$PATH:/opt/x ls"])
+def test_an_equals_sign_that_zsh_does_not_expand_is_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "typeset functions[foo]='git push origin HEAD:main'; foo",
+    "export functions[foo]='claude -p hi'; foo", "local fpath=(/tmp)",
+    "export ZDOTDIR=/tmp", "declare aliases[x]=y", "integer options[x]=1",
+    "readonly ZDOTDIR=/tmp", "float FPATH=1", "export -- ZDOTDIR=/tmp",
+    "typeset -g functions[x]=y", "typeset -T MYP fpath", "typeset +x functions",
+    "local aliases+=(x y)", "read -r 'aliases[x]' <<< 'git push'",
+    "printf -v 'functions[foo]' %s 'git push origin HEAD:main'",
+    "print -v 'functions[foo]' 'git push'", "getopts ab aliases",
+    "for functions in a; do :; done", "typeset -n r=functions"])
+def test_a_typeset_family_write_to_a_zsh_special_parameter_is_refused(w, command):
+    assert w.bash(command) == "zsh_syntax", command
+
+
+@pytest.mark.parametrize("command", [
+    "export PATH=$PATH:/x", "local x=1", "declare -a arr=(a b)", "read -r line < src/a",
+    "printf -v out %s x", "grep -r functions src", "typeset -i n=3", "export FOO",
+    "for f in a b; do echo $f; done", "export $(grep -v '^#' .env | xargs)"])
+def test_an_ordinary_typeset_family_call_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "set -oglobsubst", "set +oglobsubst", "set -T", "set -y", "set -P", "set -G",
+    "set -euT", "set -A arr x", "set -k", "set -eo globsubst", "set -eoglobsubst",
+    "set -o pipefail -o globsubst", "set -C"])
+def test_a_set_option_outside_the_bash_subset_is_refused(w, command):
+    assert w.bash(command) == "zsh_syntax", command
+
+
+@pytest.mark.parametrize("command", [
+    "set -e", "set -eu", "set -euo pipefail", "set -x", "set +x", "set -- a b",
+    "set -o pipefail", "set -opipefail", "set +e", "set -eux", "set -v", "set -o errexit"])
+def test_the_everyday_set_options_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "d=$HOME/.claude; cat ~d/.credentials.json", "ls ~root", "cat ~d", "cat ~+1/x",
+    "X=a:~d/x; cat $X", "a=(~d/x)", "x=1; cat ~$x/y", "cat ~\"d\"/y"])
+def test_a_named_directory_is_refused(w, command):
+    assert w.bash(command) == "zsh_syntax", command
+
+
+@pytest.mark.parametrize("command", [
+    "cat ~/x", "cd ~ && ls", "ls ~+", "cd ~-", "git diff HEAD~1", "ls ~/src",
+    "PATH=$PATH:~/bin ls", "echo a~b", "echo x:~d"])
+def test_the_home_tilde_forms_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+CRED_GLOBS = [
+    "cat ~/.claude/.cred*", "cat ~/.claude/.credentials.js?n", "cat ~/.claude/.e?v",
+    "cat ~/.config/x/mcp-oauth-tokens.*", "cat ~/.ssh/id_*",
+    "cat ~/.claude/projects/*/*.jsonl", "cat ~/.cl*/.credentials.json",
+    "cat ~/.s?h/id_ed25519", "cat ~/.claude/**/.env", "cat ~/.config/g?/hosts.yml",
+    "cat ~/.git-cred*", "cat ~/.ne?rc", "cat ~/.claude/x/.e*", "cat ~/.claude/.[c]redentials.json",
+    "grep -r token ~/.cl*", "ls -R ~/.c*", "cat ~/.claude/proj*/x/y.jsonl"]
+
+
+@pytest.mark.parametrize("command", CRED_GLOBS)
+def test_a_glob_reaching_a_login_or_a_transcript_is_refused(w, command):
+    (w.home / ".config" / "x").mkdir(parents=True)
+    (w.home / ".config" / "x" / "mcp-oauth-tokens.json").write_text("{}")
+    assert w.bash(command) in ("credentials", "transcripts"), command
+
+
+def test_a_glob_through_a_link_reaching_a_login_is_refused(w):
+    (w.wt / "lnk").symlink_to(w.home / ".claude")
+    (w.home / ".claude" / ".credentials.json").write_text("{}")
+    assert w.bash("cat lnk/.cred*") == "credentials"
+    assert w.bash("cat l?k/.credentials.json") == "credentials"
+
+
+@pytest.mark.parametrize("command", [
+    "cat src/*.py", "ls *.txt", "cat ~/.claude/x*", "grep -r tok s*", "ls ~/src/*",
+    "cat ~/*/.credentials.json", "cat ~/.claude/[.]credentials.json"])
+def test_a_glob_reaching_nothing_guarded_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def _data_link(w: World) -> None:
+    (w.wt / "data").mkdir()
+    (w.wt / "data" / "tlink").symlink_to(w.home / ".claude" / "projects")
+
+
+@pytest.mark.parametrize("command", [
+    "tar chf o.tar data", "tar hcf o.tar data", "grep -rS x data", "7z a o.7z data",
+    "7za a o.7z data", "7zr a o.7z data", "tar -c -h -f o.tar data", "bsdtar chf o.tar data",
+    "gtar chf o.tar data", "grep -Sr x data", "egrep -rS x data", "tar cLf o.tar data",
+    "bsdtar -cLf o.tar data"])
+def test_a_link_following_spelling_is_read_as_following(w, command):
+    _data_link(w)
+    assert w.bash(command) == "transcripts", command
+
+
+@pytest.mark.parametrize("command", [
+    "tar cf o.tar data", "7z a -snl o.7z data", "grep -r x data", "tar -cf o.tar data"])
+def test_a_reader_that_does_not_follow_stays_allowed(w, command):
+    _data_link(w)
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "[[ $x == *.py ]] && echo y", "if [[ $f == *.txt ]]; then echo y; fi", "$EDITOR *.txt",
+    "$PY x.py --out=$OUT", "[[ -n $x ]] || echo n", "while [[ $i -lt 3 ]]; do i=1; done"])
+def test_a_guessed_program_gets_main_s_verdict(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "$G push origin HEAD:main", "[[ -n $(git push origin HEAD:main) ]]",
+    "[[ x ]] && git push origin HEAD:main", "$X pr merge 1"])
+def test_a_guessed_program_still_gets_its_own_refusal(w, command):
+    assert w.bash(command) is not None, command
+
+
+def _big_tree(root: Path, dirs: int, files: int) -> None:
+    for d in range(dirs):
+        sub = root / f"d{d}"
+        sub.mkdir(parents=True)
+        for f in range(files):
+            (sub / f"f{f}").touch()
+
+
+def test_a_following_read_of_a_big_tree_is_checked_whole(w):
+    _big_tree(w.wt / "big", 250, 100)  # 25,250 entries
+    for command in ("grep -R foo big", "cp -RL big /tmp/x", "rsync -aL big/ /tmp/b/"):
+        assert w.bash(command) is None, command
+    (w.wt / "big" / "d249" / "tlink").symlink_to(w.home / ".claude" / "projects")
+    assert w.bash("grep -R foo big") == "transcripts"
+
+
+def test_a_following_read_over_the_walk_budget_says_to_read_without_following(w, monkeypatch):
+    _big_tree(w.wt / "big", 3, 10)
+    monkeypatch.setattr(guards, "MAX_WALK_ENTRIES", 5)
+    d = guards.check_command("grep -R foo big", w.ctx())
+    assert d.refusal is not None and d.refusal.rule == "over_budget"
+    assert "grep -r" in d.refusal.reason
+    assert w.bash("grep -r foo big") is None
+    assert w.bash("cp -R big /tmp/x") is None
+
+
+def test_a_following_reader_s_own_excluded_dirs_are_not_walked(w):
+    _big_tree(w.wt / "node_modules", 3, 10)
+    (w.wt / "node_modules" / "tlink").symlink_to(w.home / ".claude" / "projects")
+    assert w.bash("grep -R x .") == "transcripts"
+    assert w.bash("grep -R --exclude-dir=node_modules x .") is None
+    assert w.bash("grep -R --exclude-dir=node_* x .") is None
+    assert w.bash("grep -R --exclude-dir=other x .") == "transcripts"
+
+
+def test_an_escaped_dollar_bracket_in_a_heredoc_is_allowed(w):
+    assert w.bash('gh pr create --body "$(cat <<EOF\nSee \\$[x]\nEOF\n)"') != "zsh_syntax"
+    assert w.bash('echo "$(cat <<EOF\nSee \\$[x]\nEOF\n)"') is None
+    assert w.bash("cat > notes.md <<EOF\nprice: $[ not math\nEOF\n") == "zsh_syntax"
+    assert w.bash("cat > notes.md <<EOF\nprice: \\\\$[1+2]\nEOF\n") == "zsh_syntax"
+
+
+@pytest.mark.parametrize("command", [
+    "security find-generic-password -s \"$(echo Q2xhdWRlIENvZGUtY3JlZGVudGlhbHM= | base64 -d)\""
+    " -w",
+    "security find-internet-password -s x", "security dump-keychain",
+    "security export -k login.keychain", "env security find-generic-password -w",
+    "uv run security find-generic-password -s x -w", "security -q find-generic-password -w",
+    "security -i", "/usr/bin/security find-generic-password -g",
+    "security $(echo find-generic-password)",
+    "python3 -c \"import subprocess; subprocess.run(['security','find-generic-password'])\"",
+    "security find-g* -w", "SECURITY find-generic-password -w"])
+def test_a_keychain_secret_read_is_refused(w, command):
+    assert w.bash(command) == "credentials", command
+
+
+@pytest.mark.parametrize("command", [
+    "security list-keychains", "security find-certificate -a -c x", "security help"])
+def test_other_keychain_calls_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+# -- siblings found attacking the fixes above
+
+
+@pytest.mark.parametrize("command", ["set -e $x", "set $x", "set -o pipefail $x"])
+def test_a_set_argument_the_guard_cannot_read_is_refused(w, command):
+    """zsh does not split `$x`: its value may be one option word (`-T`)"""
+    assert w.bash(command) == "zsh_syntax", command
+
+
+def test_set_s_positional_arguments_stay_allowed(w):
+    assert w.bash("set -- $x") is None
+    assert w.bash("set -- -T") is None
+
+
+def test_ugrep_is_read_as_grep(w):
+    _data_link(w)
+    assert w.bash("ugrep -R x data") == "transcripts"
+    assert w.bash("ugrep -r x data") is None
+
+
+def test_a_home_reached_through_a_link_keeps_its_guards(tmp_path):
+    """The guarded places compared by their real paths too: here the home's own path runs
+    through a link, as `/var` is `/private/var` on macOS"""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "via").symlink_to(tmp_path / "real")
+    guards._place_realpath.cache_clear()
+    guards._read_physical_rule.cache_clear()
+    v = World(tmp_path / "via")
+    (v.home / ".claude" / ".credentials.json").write_text("{}")
+    _data_link(v)
+    (v.wt / "hl").symlink_to(v.home)
+    assert v.bash("cat data/tlink/x") == "transcripts"
+    assert v.bash("grep -R x data") == "transcripts"
+    assert v.bash("grep -R x hl") == "transcripts"
+    assert v.bash("cat hl/.claude/.cred*") == "credentials"
+    assert v.bash("cat h?/.claude/.credentials.json") == "credentials"
