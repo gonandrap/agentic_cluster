@@ -341,10 +341,10 @@ named under "Never").
   and the tree's root, which agy loads as rules (D86): a worker's own task worktree is not
   checked (a change there reaches only its own later turns, still under the hook); on every
   other tree (the clone, for the lead, reviewers, integrator) they are held to a baseline kept in
-  the host directory, and any change before or after a turn pauses, named. The supervisor's own
-  refresh of the clone moves the baseline; any other change, including the user's edit of the
-  clone, holds the pause until the file is restored. Restoring it during the pause clears it at
-  the retry. A rule file above the tree's root (the user's own directories) is not watched. The
+  the host directory, and any change before or after a turn pauses, named, whoever made it:
+  a merged task that edits a tracked AGENTS.md pauses the lead too (D88). Nothing lifts that
+  pause by itself; the user's `cluster resume` of the order accepts the files as they are then
+  (the hosts take them as their new baseline), so look at the named files before resuming. A rule file above the tree's root (the user's own directories) is not watched. The
   host runs no git for this. The host rewrites the files before every turn and pauses
   the order when a turn changed them or put a link on their way. A change made and undone
   within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
@@ -354,8 +354,9 @@ named under "Never").
   a process it orphaned at once, `(sleep N &)`, is reached through that group; D85). A process
   that both forked away between two snapshots (one a second) and left its group (`setsid`,
   `nohup setsid`) is not seen and could still change the files between turns.
-- The pause for a changed hooks file is the environment-failure pause, which retries after
-  its backoff; the files are rewritten before that retry's turn.
+- The pause for a changed hooks file is lifted only by the user's `resume` (the supervisor
+  lifts a usage-limit pause by itself, not this one); the files are rewritten before the next
+  turn.
 - Sessions in one tree (the lead and a reviewer in the clone) share `.agents/hooks.json`.
 - The CLI updates itself: `AGY_CLI_DISABLE_AUTO_UPDATE=1` is set on every turn, yet the CLI
   still ran its update check during the build (`updater/update_status.json` written) and the

@@ -590,32 +590,29 @@ def kill_groups(groups: dict[int, str], *, turn_start: Any,
     return out
 
 
-def rebaseline_rules(home: Path | str, cluster_id: str, tree: Path | str) -> list[str]:
-    """After the supervisor itself changed `tree` (the lead's clone detached at a new
-    integration head): each of the cluster's host directories whose session reads rule files
-    in that tree takes their hashes now as its baseline (`rules.json`; D86). The host
-    directories it updated"""
+def rebaseline_rules(home: Path | str, cluster_id: str, session_ids: Iterable[str]
+                     ) -> list[str]:
+    """The client's resume of an order paused for `vendor_files_changed` accepts what is now
+    in its sessions' trees: each named session's host directory whose spec reads rule files
+    takes their hashes now as its baseline (`rules.json`; D86). The only path that moves a
+    baseline: never the supervisor's own update of a tree, never an automatic retry. The
+    session ids it updated"""
     from . import layout
 
-    real = os.path.realpath(str(tree))
+    root = layout.hosts_cluster_dir(home, cluster_id)
     out = []
-    try:
-        dirs = sorted(layout.hosts_cluster_dir(home, cluster_id).iterdir())
-    except OSError:
-        return []
-    for d in dirs:
+    for sid in session_ids:
+        d = root / sid
         if d.is_symlink() or not d.is_dir():
             continue
         spec = read_json(d / "spec.json")
-        names, root = spec.get("rule_files"), spec.get("tree_files")
-        if not names or not isinstance(root, str):
+        names, tree_files = spec.get("rule_files"), spec.get("tree_files")
+        if not names or not isinstance(tree_files, str):
             continue
-        base = os.path.dirname(os.path.normpath(root))
-        if base != real:
-            continue
+        base = os.path.dirname(os.path.normpath(tree_files))
         write_json(d / RULES, rule_hashes(base, str(spec.get("cwd") or base),
                                           [n for n in names if isinstance(n, str)]))
-        out.append(d.name)
+        out.append(sid)
     return out
 
 
@@ -963,9 +960,10 @@ class Host:
     def rules_changed(self) -> list[str]:
         """Before and after a turn: the rule files that differ from the baseline (changed by
         the turn, between turns by a process a turn left, or by another session of the tree):
-        each is tampering. The baseline moves only by `rebaseline_rules` (the supervisor
-        updated the tree); none for a session whose adapter names no rule files (a worker in
-        its own task worktree: D86)"""
+        each is tampering, whoever made it (the supervisor's own update of the tree too). The
+        baseline moves only by `rebaseline_rules`, at the client's resume of the paused order;
+        none for a session whose adapter names no rule files (a worker in its own task
+        worktree: D86)"""
         if self._watched() is None:
             return []
         base, now = self._rule_base(), self._rule_now()
@@ -1125,7 +1123,7 @@ class Host:
             self.note(f"killed the turn's process groups {groups}")
         if killed:
             self.note(f"killed the turn's processes {killed}")
-        else:
+        elif self.tree:
             self.note(f"nothing of the turn's tree killed (cli alive: {alive}, started "
                       f"{self.child_start!r}): {sorted(self.tree.items())[:20]}")
         if child is not None:

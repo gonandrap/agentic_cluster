@@ -922,12 +922,7 @@ task worktree are not checked (`rule_files` is empty in its spec): they change o
 later instructions, and the hook still guards every call. (b) Every other agy session (lead
 and reviewer on the clone, integrator) holds its tree's rule files to a baseline taken at
 composition (`rule_baseline`), kept in the host directory (`rules.json`): any difference before
-or after a turn is `vendor_files_changed`, naming the path. (c) The baseline moves only when
-the supervisor itself changes the tree: `refresh_lead_checkout` and `queuestate.refresh_lead`
-call `host.rebaseline_rules` after detaching the clone at a new integration head, which rewrites
-`rules.json` in every host directory of the cluster whose tree is that clone. Turned down:
-re-baselining on a HEAD commit id (the host would read it from files the session writes, or need
-the supervisor to write it into every spec anyway).
+or after a turn is `vendor_files_changed`, naming the path. (c) How the baseline moves: D88.
 
 **D87. A hosted turn's zsh reads no user startup file** (PR #54, B6). agy and Codex run tool
 commands with the user's login shell; zsh reads `$ZDOTDIR/.zshenv` (default `~/.zshenv`)
@@ -937,3 +932,16 @@ in it is moved aside (`zdotdir.bad-<time>`), never emptied, and a fresh one made
 sessions are unchanged (not hosted; their goldens are byte-identical). Variables such as
 `ANTIGRAVITY_CSRF_TOKEN` are not set by the cluster, so nothing is scrubbed: one in the user's
 environment passes through (docs/vendors.md section 4). `/etc/zshenv` stays a residual.
+
+**D88. Only the client's resume accepts changed rule files** (orchestrator decision after a
+security review of D86's first form, which re-baselined when the supervisor detached the clone
+at a new integration head: that read the new baseline from disk, so a rule file a session had
+changed beside it was laundered in). The baseline is written once, at composition, and never
+moved by the host or the supervisor on their own. Any difference, a legitimate new integration
+head that changes a tracked GEMINI.md / AGENTS.md included, pauses the order with
+`vendor_files_changed`, naming the path. That pause is not one the supervisor lifts
+(`AUTO_RESUMED` is the usage limit and the hook self-test only; its backoff `until` does not
+resume a paused order). The client's `resume` of an order paused for it is the explicit act
+that accepts the files as they are: `commands_apply` rewrites `rules.json` for the order's live
+sessions (`host.rebaseline_rules`) before the order runs again. Cost: an integration that edits
+those files pauses the lead once per change.

@@ -214,9 +214,6 @@ def refresh_lead_checkout(clone: Path, cluster_id: str, home: Path | None = None
     sha = gitcmd.out("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=clone)
     tracked_settings(clone, sha, refused)
     gitcmd.run("checkout", "-q", "--force", "--detach", sha, cwd=clone)
-    from . import host  # the hosts' rule-file baselines follow the new tree (D86)
-
-    host.rebaseline_rules(layout.home_dir(home), cluster_id, clone)
     return sha, guard
 
 

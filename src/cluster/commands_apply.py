@@ -322,6 +322,21 @@ def pause_order(conn: sqlite3.Connection, order: sqlite3.Row, reason: str, now: 
 
 #: Pauses the supervisor lifts by itself (a usage limit's reset, the hook self-test passing)
 AUTO_RESUMED = ("usage_limit", "guard_unavailable")
+#: A hosted session found its CLI's files or rule files changed (`host.FILES_CHANGED`): only
+#: the client's resume lifts it, and that resume accepts the rule files as they are (D88)
+FILES_CHANGED = "vendor_files_changed"
+
+
+def _accept_vendor_files(conn: sqlite3.Connection, order: sqlite3.Row) -> None:
+    """The client's resume of an order paused for `vendor_files_changed`: its live hosted
+    sessions take the rule files now in their trees as their baseline (`host.rebaseline_rules`),
+    the one explicit act that accepts a changed GEMINI.md / AGENTS.md (D88)"""
+    from . import host, layout
+
+    sids = [r["session_id"] for r in conn.execute(
+        "SELECT session_id FROM sessions WHERE order_id = ? AND state NOT IN ('ended', 'lost')",
+        (order["order_id"],)).fetchall()]
+    host.rebaseline_rules(layout.home_dir(None), order["cluster_id"], sids)
 
 
 def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
@@ -380,6 +395,8 @@ def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
         from . import redrive
 
         redrive.reset_on_resume(conn, oid)  # the client's resume: stuck reviews tried again
+        if pause_reason(conn, order) == FILES_CHANGED:
+            _accept_vendor_files(conn, order)
         row = resume_order(conn, order, "client_resume", now)
         return {"order_id": oid, "state": row["state"], **({"fuse": raised} if raised else {})}
     if verb == "sync":

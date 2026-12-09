@@ -358,9 +358,6 @@ def refresh_lead(ctx: Ctx) -> None:
         return
     clones.tracked_settings(ctx.clone, sha)
     git("checkout", "-q", "--force", "--detach", sha, cwd=ctx.clone)
-    from . import host  # the hosts' rule-file baselines follow the new tree (D86)
-
-    host.rebaseline_rules(layout.home_dir(ctx.home), ctx.cluster_id, ctx.clone)
 
 
 def aux_worktree(ctx: Ctx, name: str, sha: str) -> Path:
