@@ -6,7 +6,7 @@ payload and its exit protocol, the transcript. The interface holds only what the
 and the Claude adapter does now; a later vendor adds the members it needs.
 
 **Registry.** `KNOWN` is every name the design knows; `REGISTERED` the ones this install can
-run. A known name without an adapter (`codex`, `agy`) is refused like an unknown one
+run. A known name without an adapter (`codex`) is refused like an unknown one
 (`unknown_vendor`), with a detail that says it is not available yet. Teardown paths use
 `for_teardown`, which never raises: a row whose vendor this install cannot run still ends.
 """
@@ -52,6 +52,22 @@ class Vendor(ABC):
     cli: str = ""
     #: The `effort` values the CLI takes
     efforts: tuple[str, ...] = ()
+    #: Whether a session can leave `cluster wait` running in the background and end its turn
+    #: (Claude). Without it (agy) the supervisor wakes an idle lead with waiting items at once
+    #: instead of after `lead_unread_s`
+    background_wait: bool = True
+    #: Whether a live, idle session takes a resume's message as it runs (agy's holder: an
+    #: inbox). False (Claude): a resume first stops the session's process
+    live_resume: bool = False
+
+    def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
+        """More of this vendor's `cluster doctor` line (agy: the self-test's verdict)"""
+        return {}
+
+    def role_model(self, bundle_model: str) -> str:
+        """The model a session of this vendor runs when neither the task nor the order names
+        one: the bundle's role model (Claude names), or the vendor's own default"""
+        return bundle_model
 
     @abstractmethod
     def check_model(self, model: str) -> bool:
@@ -134,8 +150,14 @@ def _claude() -> Vendor:
     return VENDOR
 
 
+def _agy() -> Vendor:
+    from .agy import VENDOR
+
+    return VENDOR
+
+
 #: The adapters this install has, by name (loaded on first use)
-REGISTERED = {"claude": _claude}
+REGISTERED = {"claude": _claude, "agy": _agy}
 
 
 def names() -> tuple[str, ...]:

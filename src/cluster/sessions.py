@@ -589,7 +589,7 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
-                     model or order["model"] or spec["model"],
+                     model or order["model"] or vendors.of(order).role_model(spec["model"]),
                      effort or order["effort"] or spec["effort"], order["vendor"], ts))
             except sqlite3.IntegrityError:
                 continue
@@ -719,7 +719,7 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         raise ResumeRefused(f"saved options lack --settings {row['settings_path']}",
                             session_id=session_id, reason="settings_not_carried")
     # 3. a process, or no process without our stop: stop it first and wait for the pid
-    if entry.alive or row["stopped_at"] is None:
+    if (entry.alive or row["stopped_at"] is None) and not v.live_resume:
         if not v.stop(entry.short_id, base, stop_wait):
             raise StopFailed(f"session {entry.short_id} would not stop", session_id=session_id)
         with db.write(conn):

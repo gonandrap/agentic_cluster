@@ -983,7 +983,7 @@ class Supervisor:
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
-                                                or s["created_at"]) >= self.config.lead_unread_s
+                                                or s["created_at"]) >= self._unread_s(o)
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
@@ -996,6 +996,12 @@ class Supervisor:
                 if got:
                     out[s["session_id"]] = got
         return out
+
+    def _unread_s(self, order: sqlite3.Row) -> float:
+        """How long an idle lead's waiting items wait before the supervisor wakes it: a vendor
+        without a background `cluster wait` (agy) is woken at once (docs/vendors.md)"""
+        v = vendors.for_teardown(order)
+        return self.config.lead_unread_s if v is None or v.background_wait else 0.0
 
     def stage_unpause(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Sessions a pause stopped mid-turn continue once their order runs again"""

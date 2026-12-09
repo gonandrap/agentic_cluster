@@ -158,7 +158,9 @@ def vendor_lines(env: Mapping[str, str]) -> list[dict[str, Any]]:
         line: dict[str, Any] = {"name": name, "available": vendors.enabled(name), "cli": cli,
                                 "found": path is not None, "path": path, "version": None}
         if line["available"] and path is not None:
-            line["version"] = vendors.get(name).version(clean)
+            v = vendors.get(name)
+            line["version"] = v.version(clean)
+            line.update(v.doctor(clean))
         out.append(line)
     return out
 
@@ -374,7 +376,9 @@ def render(r: dict[str, Any]) -> str:
               f" ({procs.short(p['commit'], p['version'])})" + (" STALE" if p["stale"] else "")
               for p in r.get("processes") or []]
     lines += [f"vendor      {v['name']}: " + (
-        f"{v['cli']} {v['version'] or '(no version)'}" if v["available"] and v["found"]
+        f"{v['cli']} {v['version'] or '(no version)'}" + (
+            f" (verified {v['verified_version']}; self-test {v['selftest']})"
+            if "selftest" in v else "") if v["available"] and v["found"]
         else f"{v['cli']} not on PATH" if v["available"]
         else "not available yet" + (f" ({v['cli']} at {v['path']})" if v["found"] else ""))
         for v in r.get("vendors") or []]
