@@ -112,6 +112,7 @@ layers.
 import os
 import posixpath
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -336,11 +337,34 @@ def _under(p: str, root: str) -> bool:
     return p == root or p.startswith(root.rstrip("/") + "/")
 
 
+def _recursive_guarded(ctx: Context) -> list[tuple[str, str]]:
+    """Dirs a tree reader must not reach from above (the transcripts have their own loop)"""
+    h = ctx.home
+    return [*(("vendor_dir", d) for d in ctx.vendor_dirs),
+            ("credentials", f"{h}/.ssh"), ("credentials", f"{h}/.config/gh")]
+
+
 def _credentials(p: str, ctx: Context) -> bool:
     h = ctx.home
     return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
         f"{h}/.git-credentials", f"{h}/.netrc")
         or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs))
+
+
+def _fold(text: str) -> str:
+    """For deny-side comparisons only: NFC, case-folded"""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def _vendor_dir(p: str, ctx: Context) -> bool:
+    """`p` (or its real path) under a vendor's config dir, compared case-folded"""
+    paths = [p] if OPAQUE in p or "\0" in p else [p, os.path.realpath(p)]
+    return any(_under(_fold(q), _fold(d)) for q in paths for d in ctx.vendor_dirs)
+
+
+def _vendor_root(p: str, ctx: Context) -> bool:
+    roots = {_fold(r) for r in ctx.vendor_roots}
+    return bool(roots) and any(_fold(c) in roots for c in p.replace("\\", "/").split("/"))
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
@@ -350,11 +374,11 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
             return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
-    if any(_under(p, d) for d in ctx.vendor_dirs):
+    if _vendor_dir(p, ctx):
         return "vendor_dir"
     if write:
         comps = p.split("/")
-        if ctx.vendor_roots and any(c in ctx.vendor_roots for c in comps):
+        if _vendor_root(p, ctx):
             return "vendor_config"
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
@@ -485,20 +509,25 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"git-credentials|\.config/gh|gh\s+auth\s+token|credential\s+fill")),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
     ("claude_child", re.compile(r"(?<![\w./-])claude(?![\w.-])|claude-code|claude/versions")),
+    ("agy_child", re.compile(r"(?<![\w./-])agy(?![\w.-])|[/\\]agy(?![\w.-])")),
+    ("vendor_dir", re.compile(r"\.gemini(?![\w-])", re.I)),
+    ("vendor_config", re.compile(r"(^|[/\\'\"\s])(\.agents|\.agent|_agents|_agent)([/\\'\"\s]|$)",
+                                 re.I)),
 )
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
-_GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
-                            r"\.config/(git|gh)\b|\.git-credentials")
+_GUARDED_PATHS = re.compile(r"\.claude\b|\.gemini\b|\.agents?\b|\b_agents?\b|\.git/|\.mcp\.json|"
+                            r"\.gitconfig|cluster\.db|\.config/(git|gh)\b|\.git-credentials")
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
 _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|filter-branch)\b", re.I)
+                           r"jarvis|claude|filter-branch)\b|(?<![\w./-])agy(?![\w.-])", re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
-_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
+_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\.agents?\b|_agents?\b|"
+                            r"(?<![\w./-])agy(?![\w.-])|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
                             r"\.ssh|\.netrc|projects")
 
@@ -510,6 +539,11 @@ def mention_rule(text: str, ctx: Context) -> str | None:
             return rule
     if ctx.cluster_home in text:
         return "cluster_home"
+    folded = _fold(text)
+    for d in ctx.vendor_dirs:
+        forms = [d] + (["~" + d[len(ctx.home):]] if _under(d, ctx.home) else [])
+        if any(_fold(f) in folded for f in forms):
+            return "vendor_dir"
     if _GIT.search(text) and _PUSH.search(text):
         return "push_unreadable"
     if _GH.search(text) and _GH_WRITE.search(text):
@@ -1180,12 +1214,15 @@ class _Checker:
         for w in paths:
             p = _resolve(w.text, cwd)
             if OPAQUE in p:
-                if re.search(r"\.claude|projects|~|\bHOME\b", self.top_src):
+                if re.search(r"\.claude|\.gemini|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
                 continue
             for t in self.ctx.transcripts:
                 if _under(t, p) or _under(p, t):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
+            for rule, d in _recursive_guarded(self.ctx):
+                if _under(_fold(d), _fold(p)):
+                    return Refusal(rule, f"{prog} reads {p} whole")
         return None
 
     def http(self, args: list[Word]) -> Refusal | None:
@@ -1804,7 +1841,7 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 p = _norm(value if value.startswith("/") else f"{ctx.cwd}/{value}")
                 if _credentials(p, ctx) or _credentials(os.path.realpath(p), ctx):
                     return Decision(Refusal("credentials", tool_name))
-                if any(_under(q, d) for q in (p, os.path.realpath(p)) for d in ctx.vendor_dirs):
+                if _vendor_dir(p, ctx):
                     return Decision(Refusal("vendor_dir", tool_name))
                 # a glob reaches whatever lies under its literal prefix; Grep and Glob
                 # recurse, so a directory above the transcripts reaches them too
@@ -1815,6 +1852,9 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     if (_under(p, t) or _under(os.path.realpath(p), t)
                             or (recursive and _under(t, prefix or "/"))):
                         return Decision(Refusal("transcripts", tool_name))
+                for rule, d in _recursive_guarded(ctx) if recursive else ():
+                    if _under(_fold(d), _fold(prefix or "/")):
+                        return Decision(Refusal(rule, tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
