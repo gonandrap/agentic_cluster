@@ -105,6 +105,8 @@ STOP_RETRY_S = (0.2, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 BAD = "bad"
 #: The rule files' trusted hashes, kept across turns (D81)
 RULES = "rules.json"
+#: The rule files as a `vendor_files_changed` pause found them (`accept_rules`, D88)
+RULES_PENDING = "rules-pending.json"
 
 
 def host_dir(home: Path, cluster_id: str, session_id: str) -> Path:
@@ -590,30 +592,38 @@ def kill_groups(groups: dict[int, str], *, turn_start: Any,
     return out
 
 
-def rebaseline_rules(home: Path | str, cluster_id: str, session_ids: Iterable[str]
-                     ) -> list[str]:
-    """The client's resume of an order paused for `vendor_files_changed` accepts what is now
-    in its sessions' trees: each named session's host directory whose spec reads rule files
-    takes their hashes now as its baseline (`rules.json`; D86). The only path that moves a
-    baseline: never the supervisor's own update of a tree, never an automatic retry. The
-    session ids it updated"""
+def accept_rules(home: Path | str, cluster_id: str, session_ids: Iterable[str]
+                 ) -> dict[str, list[str]]:
+    """The client's resume of an order paused for `vendor_files_changed` (D88): each named
+    session whose host recorded a pause on its rule files (`rules-pending.json`: the hashes it
+    found, the paths it named) takes those hashes as its baseline, only when the files still
+    hash the same now. A session that recorded nothing is left alone. Returns, per session
+    whose files changed since the pause, the paths that differ now (its record then names the
+    new state, for the next resume); {} when everything was accepted"""
     from . import layout
 
     root = layout.hosts_cluster_dir(home, cluster_id)
-    out = []
+    moved: dict[str, list[str]] = {}
     for sid in session_ids:
         d = root / sid
-        if d.is_symlink() or not d.is_dir():
+        if d.is_symlink() or not d.is_dir() or not (d / RULES_PENDING).is_file():
             continue
-        spec = read_json(d / "spec.json")
+        spec, pending = read_json(d / "spec.json"), read_json(d / RULES_PENDING)
         names, tree_files = spec.get("rule_files"), spec.get("tree_files")
-        if not names or not isinstance(tree_files, str):
+        seen = pending.get("rules")
+        if not names or not isinstance(tree_files, str) or not isinstance(seen, dict):
             continue
         base = os.path.dirname(os.path.normpath(tree_files))
-        write_json(d / RULES, rule_hashes(base, str(spec.get("cwd") or base),
-                                          [n for n in names if isinstance(n, str)]))
-        out.append(sid)
-    return out
+        now = rule_hashes(base, str(spec.get("cwd") or base),
+                          [n for n in names if isinstance(n, str)])
+        differ = sorted(p for p in set(seen) | set(now) if seen.get(p) != now.get(p))
+        if differ:
+            write_json(d / RULES_PENDING, {"rules": now, "changed": differ})
+            moved[sid] = differ
+            continue
+        write_json(d / RULES, seen)
+        (d / RULES_PENDING).unlink(missing_ok=True)
+    return moved
 
 
 def _int(value: Any) -> int | None:
@@ -961,13 +971,16 @@ class Host:
         """Before and after a turn: the rule files that differ from the baseline (changed by
         the turn, between turns by a process a turn left, or by another session of the tree):
         each is tampering, whoever made it (the supervisor's own update of the tree too). The
-        baseline moves only by `rebaseline_rules`, at the client's resume of the paused order;
+        baseline moves only by `accept_rules`, at the client's resume of the paused order;
         none for a session whose adapter names no rule files (a worker in its own task
         worktree: D86)"""
         if self._watched() is None:
             return []
         base, now = self._rule_base(), self._rule_now()
-        return sorted(p for p in set(base) | set(now) if base.get(p) != now.get(p))
+        changed = sorted(p for p in set(base) | set(now) if base.get(p) != now.get(p))
+        if changed:  # what the pause names, as it was then: the resume accepts only that
+            write_json(self.dir / RULES_PENDING, {"rules": now, "changed": changed})
+        return changed
 
     # -- the loop
 

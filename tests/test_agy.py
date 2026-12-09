@@ -515,9 +515,24 @@ def test_a_supervisor_update_of_a_rule_file_pauses_until_the_clients_resume(
     sup = Supervisor(Config(threaded_queue=False))
     sup.stage_limits(conn, time.time() + 10 ** 6)
     assert commands_apply.is_paused(conn, sessions.order_row(conn, "o-1"))
-    # the client's resume is the act that accepts the files now there
+    # another live session of the order that recorded no pause keeps its baseline
+    import rows
+
+    rows.session(conn, "s-other", "idle", role="reviewer", task_id=None)
+    other = hdir(row).parent / "s-other"
+    other.mkdir()
+    host.write_json(other / "spec.json", {"rule_files": ["AGENTS.md"],
+                                          "tree_files": str(made.path.resolve() / ".agents")})
+    host.write_json(other / host.RULES, {"AGENTS.md": "old"})
+    # changed after the pause named it: the resume shows it again and keeps the order paused
+    (made.path / "AGENTS.md").write_text("v3, after the pause\n")
     _client_resume(conn, "c-resume-1")
+    assert commands_apply.is_paused(conn, sessions.order_row(conn, "o-1"))
+    # unchanged since that resume showed it: the next resume accepts it
+    _client_resume(conn, "c-resume-2")
     assert not commands_apply.is_paused(conn, sessions.order_row(conn, "o-1"))
+    assert host.read_json(other / host.RULES) == {"AGENTS.md": "old"}
+    assert host.read_json(hdir(row) / host.RULES)["AGENTS.md"] is not None
     first = state(row)["failure"]["at"]
     sessions.resume(conn, row["session_id"], "again")
     # the paused attempt ran no turn: the accepted one is the second

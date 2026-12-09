@@ -942,6 +942,10 @@ head that changes a tracked GEMINI.md / AGENTS.md included, pauses the order wit
 `vendor_files_changed`, naming the path. That pause is not one the supervisor lifts
 (`AUTO_RESUMED` is the usage limit and the hook self-test only; its backoff `until` does not
 resume a paused order). The client's `resume` of an order paused for it is the explicit act
-that accepts the files as they are: `commands_apply` rewrites `rules.json` for the order's live
-sessions (`host.rebaseline_rules`) before the order runs again. Cost: an integration that edits
-those files pauses the lead once per change.
+that accepts what the pause named, and only that: at the pause the host records the hashes it
+found and the paths it named (`rules-pending.json` in its host directory). At the resume
+(`host.accept_rules`), each session that recorded one takes those hashes as its baseline only
+if the files still hash the same; a session that recorded nothing is left alone. If anything
+changed since, the order stays paused, the resume's result lists the paths
+(`changed_since_pause`) and the record is updated, so the next resume accepts that state. Cost:
+an integration that edits those files pauses the lead once per change.

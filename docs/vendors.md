@@ -343,8 +343,10 @@ named under "Never").
   other tree (the clone, for the lead, reviewers, integrator) they are held to a baseline kept in
   the host directory, and any change before or after a turn pauses, named, whoever made it:
   a merged task that edits a tracked AGENTS.md pauses the lead too (D88). Nothing lifts that
-  pause by itself; the user's `cluster resume` of the order accepts the files as they are then
-  (the hosts take them as their new baseline), so look at the named files before resuming. A rule file above the tree's root (the user's own directories) is not watched. The
+  pause by itself; the user's `cluster resume` of the order accepts the files as the pause
+  found them (the hosts that paused take those hashes as their new baseline), so look at the
+  named files before resuming. A file changed again since the pause keeps the order paused:
+  the resume lists it, and a further resume accepts that state. A rule file above the tree's root (the user's own directories) is not watched. The
   host runs no git for this. The host rewrites the files before every turn and pauses
   the order when a turn changed them or put a link on their way. A change made and undone
   within one turn is not seen, and agy may read the file again mid-turn (unknown). The host
