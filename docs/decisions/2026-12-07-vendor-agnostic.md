@@ -949,3 +949,9 @@ if the files still hash the same; a session that recorded nothing is left alone.
 changed since, the order stays paused, the resume's result lists the paths
 (`changed_since_pause`) and the record is updated, so the next resume accepts that state. Cost:
 an integration that edits those files pauses the lead once per change.
+
+**D89. Cleanup keeps each hosted session's transcript** (PR #54, D-d). Order cleanup deleted
+`<cluster home>.hosts/clusters/<cid>` whole, so the store's `transcript_path` named deleted
+files, against D37. It now empties each session's host directory but `transcript.jsonl` (the
+inbox, state, raw stream, logs and CLI home go, a Codex rollout and login link included) and
+leaves the `removed` marker the roster skips; a directory left with nothing is removed.

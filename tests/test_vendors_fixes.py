@@ -219,3 +219,24 @@ def test_task_new_effort_of_an_order_without_an_adapter_is_unknown_vendor(conn):
         lead_verbs.task_new(conn, caller, title="t", brief="b", depends_on=[], model=None,
                             effort="minimal", now=1.0)
     assert e.value.error == "bad_args" and "max" in e.value.fields["detail"]
+
+
+def test_cleanup_keeps_each_hosted_sessions_transcript(conn, cluster_home):
+    """D-d, D89: the store's `transcript_path` must still name a file after cleanup"""
+    from cluster import layout
+
+    _agy(conn)
+    hosts = layout.hosts_cluster_dir(layout.home_dir(None), "k-0000000a")
+    kept = hosts / "s-1"
+    (kept / "inbox").mkdir(parents=True)
+    (kept / "codex-home" / "sessions").mkdir(parents=True)
+    (kept / "transcript.jsonl").write_text('{"type": "user"}\n')
+    (kept / "stream.jsonl").write_text("raw")
+    (kept / "state.json").write_text("{}")
+    bare = hosts / "s-2"
+    bare.mkdir()
+    (bare / "host.log").write_text("x")
+    cleanup.cleanup(conn, "o-1", stop_sessions=sessions.stop_sessions_for(conn))
+    assert sorted(p.name for p in kept.iterdir()) == ["removed", "transcript.jsonl"]
+    assert (kept / "transcript.jsonl").read_text() == '{"type": "user"}\n'
+    assert not bare.exists()

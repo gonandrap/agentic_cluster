@@ -78,10 +78,40 @@ def _worktrees(clone: Path, cluster_id: str, home: Path | None) -> list[str]:
     return removed
 
 
-def _remove_dir(cluster_id: str, home: Path | None) -> bool:
+#: What cleanup keeps of a hosted session's directory (D37): the canonical transcript, which
+#: the store's `transcript_path` names and usage is counted from
+KEPT = ("transcript.jsonl",)
+
+
+def _empty_hosts(cluster_id: str, home: Path | None) -> None:
+    """Each session host directory of the cluster loses everything but its transcript (D37,
+    D89): the inbox, state, raw stream, CLI home (a Codex rollout, its login link) and logs
+    go, `transcript.jsonl` stays with the `removed` marker the roster skips; a directory left
+    with nothing is removed"""
     hosts = layout.hosts_cluster_dir(layout.home_dir(home), layout.check_cluster_id(cluster_id))
-    if hosts.exists():
-        shutil.rmtree(hosts)
+    if not hosts.is_dir() or hosts.is_symlink():
+        return
+    for d in sorted(hosts.iterdir()):
+        if d.is_symlink() or not d.is_dir():
+            d.unlink(missing_ok=True)
+            continue
+        for child in d.iterdir():
+            if child.name in KEPT and child.is_file() and not child.is_symlink():
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+        if any(d.iterdir()):
+            from .vendors.hosted import REMOVED
+
+            (d / REMOVED).write_text("")
+        else:
+            d.rmdir()
+
+
+def _remove_dir(cluster_id: str, home: Path | None) -> bool:
+    _empty_hosts(cluster_id, home)
     target = layout.cluster_dir(cluster_id, home)
     trash = target.with_name(f".trash-{cluster_id}")
     if target.exists():
