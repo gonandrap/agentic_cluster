@@ -430,3 +430,20 @@ terminals are cleaned at every turn's end: nothing runs between turns.
 **C13. `codex` is a guarded child CLI, and `.codex` a vendor root, for every session.** As for
 `claude` and `agy` (V23): refused in command position, behind wrappers and runners, and named
 in code the guard cannot read; a plain argument of a parsed command is allowed.
+
+**C14. A pusher's own git dir is writable in the profile; the layout names it, never the
+tree.** `:workspace` keeps the git dir of the directory Codex runs in read-only, so a worker
+could not commit in the first real order. The grant is the layout's
+`clone/.git/worktrees/<task>`: walked from the cluster home's real path with `lstat`, no link
+on it, and named exactly by the tree's gitfile, which is read as data. No git runs in the
+tree: its config could plant a program. Anything else is `codex_tree_tampered`, which pauses.
+The holder checks the grant again before every input and accept, and at every turn's end.
+That is detection only: the OS grant is fixed for the app-server's life. The guard's refusal
+to replace any component (`git_dir`, `cluster_home`, `write_outside`) is the prevention.
+Rejected: deriving the git dir with `git rev-parse` in the tree. The tree would choose the
+grant, and the holder would run git there with config the tree can plant (security review).
+
+**C15. The hook judges a call where Codex runs it.** On 0.174.0, every call carries an
+absolute `workdir`, and the hook's `cwd` follows it. The hook reads the call's `workdir` from
+the rollout and applies gate 2's `where`. With no call found, only the tree itself is allowed.
+Rejected: requiring the tree itself, which refused every legitimate call in the real order.

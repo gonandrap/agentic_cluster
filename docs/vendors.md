@@ -377,7 +377,29 @@ CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<se
   commands, and the permission profile `cluster` (the default one): `:workspace` (the tree
   writable), the cluster home writable (the store, the clone's git), `~/.codex` and the
   cluster's Codex state denied (an OS-level deny, even for an approved command), network on
-  (pushes).
+  (pushes), and a pusher's own git dir writable (below).
+- A pusher's git dir (worker, integrator). `:workspace` keeps the git dir of the directory
+  Codex runs in read-only, even under a writable parent. On 0.174.0, `git commit` in a
+  worktree then fails on `index.lock` (seen in the first real order, reproduced with `codex
+  sandbox`, no model turn). The profile names that one directory writable (`codex.own_git_dir`).
+  Nothing of it comes from the tree, and no git runs in it:
+  - the path is the cluster's layout: `clusters/<id>/clone/.git/worktrees/<task>`. It is built
+    from the cluster home's real path, taken once, and walked down with `lstat`. Every component
+    must be a real directory, never a link. The tree `clusters/<id>/wt/<task>` is built the same way;
+  - the tree's `.git` gitfile is read as data (O_NOFOLLOW, a regular file of at most 4 KiB). It
+    must name that directory exactly;
+  - the grant is outside the cluster's Codex state and `~/.codex`;
+  - anything else is `codex_tree_tampered` (pauses). No tree or no `.git`: no grant.
+
+  The holder checks the grant again before every input, before every accept, and at every
+  turn's end; a check that errors counts as a change. This is detection: the OS grant is fixed
+  when the profile is built, so between two checks a command already approved can still
+  write through a link swapped in. The prevention is the guard. On both gates, it refuses a
+  session replacing any component: the gitfile and anything in `.git` (`git_dir`), the clone's
+  `.git`, `.git/worktrees`, `wt` and `clusters` (`cluster_home`), and a link made there
+  (`write_outside`). Tests: test_codex.py (the guard's refusals, prevention), and
+  test_codex_holder.py (a swap mid-turn, in the last turn, or an unreadable component,
+  detection).
 - No `models_cache.json` (Codex never ran for the user): the session fails
   `codex_catalog_missing`, which pauses the order; `cluster doctor` shows it.
 - Start: the predecessor's app-server (a holder killed by SIGKILL leaves it) is ended first
@@ -426,7 +448,10 @@ call does not run.
   (the hook payload's `cwd`, the approval request's `cwd`: absolute, real paths on the probe),
   only when it is the directory the session's tree and the call's `workdir` (relative to the
   tree, or absolute) make, compared as real paths. Anything else is refused: no guess between
-  two directories.
+  two directories. On 0.174.0, Codex sends an absolute `workdir` on every call, and both `cwd`s
+  follow it. The hook reads the call's `workdir` from the rollout the holder names
+  (`state.json` `rollout`). With no call found, only the tree itself is allowed. A `workdir`
+  the model mistyped (seen in the real order) is judged where it points, and refused there.
 - A patch: every path of the patch item (absolute, as Codex resolves it; a relative one is
   declined), and a move's target, as a write.
 - Both gates guard with the same environment: the identity, and the guard inputs every
@@ -444,7 +469,8 @@ call does not run.
 - A failure, at any point: recorded once (the first wins, `state.json`), the app-server's group
   killed at once, the order paused (retried; `pause_pending` for the supervisor when the store
   refuses). The pausing failures: `codex_unguarded_tool_call`, `codex_hook_missing`,
-  `codex_unverified`, `codex_turn_failed`, `codex_malformed_request`, `codex_catalog_missing`.
+  `codex_unverified`, `codex_turn_failed`, `codex_malformed_request`, `codex_catalog_missing`,
+  `codex_tree_tampered`.
 
 ### 5.3 Usage and the transcript
 
@@ -496,4 +522,6 @@ runs on it. Any request other than a command approval fails it.
 | `turn/interrupt` ends a turn at once but leaves a command running; `thread/backgroundTerminals/clean` ends it; stdin EOF ends the app-server and its tools | probe |
 | An untrusted project's AGENTS.md, `.codex/config.toml`, `.codex/hooks.json` are not loaded | probe |
 | A permission profile's deny entries hold at OS level for an approved command | probe |
+| `:workspace` keeps the git dir of the directory Codex runs in read-only; a profile entry naming it `write` lifts that | real order, `codex sandbox` |
+| Every `exec_command` carries an absolute `workdir`; the hook's and the request's `cwd` are that directory | smoke, real order |
 | `thread/resume` in a new process keeps the context | probe, self-test |
