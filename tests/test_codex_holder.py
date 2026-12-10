@@ -6,6 +6,7 @@ input to a running process, a tool the cluster never allows, other requests)"""
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -438,3 +439,36 @@ def test_a_tree_whose_gitfile_names_another_dir_pauses_before_codex_starts(clust
     assert e.value.code == "codex_tree_tampered" and "codex_tree_tampered" in codex_holder.PAUSING
     assert fake_codex.calls() == []
 
+
+
+def _real_worktree(r: "Run") -> Path:
+    """The clone and the task's worktree, as the cluster makes them"""
+    genv = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    tree = Path(r.spec["cwd"])
+    tree.rmdir()
+    clone = Path(r.spec["cluster_home"]) / "clusters" / CID / "clone"
+    clone.mkdir(parents=True)
+    for argv in (["init", "-q", "-b", "main"],
+                 ["-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q",
+                  "--allow-empty", "-m", "i"],
+                 ["worktree", "add", "-q", "-b", "w", str(tree)]):
+        subprocess.run(["git", *argv], cwd=clone, env=genv, check=True)
+    return clone
+
+
+def test_a_grant_changed_after_start_fails_the_next_turn(cluster_home, fake_codex, tmp_path):
+    r = Run(cluster_home, fake_codex)
+    clone = _real_worktree(r)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id"))
+    r.end_turn()
+    # the git dir the profile grants is swapped for a link to its own content
+    gitdir = clone / ".git" / "worktrees" / TASK
+    moved = tmp_path / "moved"
+    gitdir.rename(moved)
+    gitdir.symlink_to(moved)
+    n = len(fake_codex.calls("turn/start"))
+    codex.deliver(r.d, "next", os.environ)
+    r.failed("codex_tree_tampered")
+    assert "codex_tree_tampered" in codex_holder.PAUSING
+    assert len(fake_codex.calls("turn/start")) == n

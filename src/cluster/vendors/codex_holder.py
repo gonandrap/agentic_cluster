@@ -180,6 +180,7 @@ class Holder(holder.Base):
         self.steering: dict[int, str] = {}  # turn/steer requests not answered yet: their text
         self.turn: dict[str, Any] = {}  # the running turn; {} between turns
         self.starting: int | None = None  # a turn/start not answered yet
+        self.grant: str | None = None  # the git dir the profile grants (`codex.own_git_dir`)
         # every approval the holder answered, by item id, for the session's life
         self.allowed: set[str] = set()
         self.declined: set[str] = set()
@@ -249,6 +250,7 @@ class Holder(holder.Base):
         home = codex.codex_home(self.d)
         try:
             codex.write_home(home, s, codex.hooks_json(s))
+            self.grant = codex.own_git_dir(s)  # the profile's: checked again every turn
         except holder.HolderError as e:
             raise Failure(e.code, e.detail) from None
         # the app-server of a holder that died (SIGKILL) may still run, with its background
@@ -349,8 +351,21 @@ class Holder(holder.Base):
             self.prompt(f.read_text())
             f.unlink(missing_ok=True)
 
+    def check_grant(self) -> None:
+        """The git dir the profile grants is still the one the cluster made, every component
+        a real directory (`codex.own_git_dir`): the grant lives as long as the app-server,
+        and a tree changed since is `codex_tree_tampered` before any more input"""
+        try:
+            now = codex.own_git_dir(self.spec)
+        except holder.HolderError as e:
+            raise Failure(e.code, e.detail) from None
+        if now != self.grant:
+            raise Failure("codex_tree_tampered",
+                          f"the granted git dir was {self.grant}, it is now {now}")
+
     def prompt(self, text: str) -> None:
         assert self.rpc is not None
+        self.check_grant()
         self.record({"type": "user", "message": {"role": "user", "content": text}})
         inp = [{"type": "text", "text": text, "text_elements": []}]
         if self.turn:
