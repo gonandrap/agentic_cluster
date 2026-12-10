@@ -128,12 +128,24 @@ The holder:
     group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`, in the supervisor's environment less the
     scrub list a `claude` session gets (`harness.SCRUB_ENV`: `BASH_ENV`, `ENV`, ...), and with
     `ZDOTDIR` an empty directory of the session's own: agy's shell is zsh, which then reads
-    none of the user's startup files. And zsh reads none at all: agy 1.5.27 runs its tool
-    commands as `zsh -c <command>` with `zsh` looked up on PATH, not `$SHELL` (probe:
-    `e2e-evidence-acp/fixes/shell-probe`, one turn), so `<session>/shell/zsh` is first on
-    agy's PATH: a wrapper (0500, hashed with the configuration) running the real zsh with `-f`.
-    The empty `ZDOTDIR` is the second line. Both are under the session directory
-    (`vendor_dir` to every session) and is made anew at each start without following a link
+    none of the user's startup files. agy 1.5.27 runs its tool commands as `zsh -c
+    <command>`, with `zsh` looked up on PATH, not `$SHELL` (probe:
+    `e2e-evidence-acp/fixes/shell-probe`, one turn). So no shell can be named by absolute
+    path, and no directory is put in front of PATH for a `zsh -f` wrapper: a directory owned
+    by the user agy runs as cannot be made unwritable to its sessions (`chmod` undoes it),
+    and a program planted there would run unguarded. PATH loses the entries a session may
+    write, or another session of the cluster may: `agy.safe_path` drops an entry when any of
+    these holds, by its spelling or its real path: empty or relative; under the cluster home
+    (every task's tree, any role); under a temp root (`guards.TMP_ROOTS`, `/private/tmp`,
+    `/var/folders`, `tempfile.gettempdir()`, `$TMPDIR`); a component from `/` down is
+    world-writable; this session's guard would let it write a file there. The user's tool dirs
+    (`~/.local/bin`, Homebrew) stay: the guard refuses writes there. Tests put their fake
+    tools in the repo's `tests/fakes`, outside every temp root; nothing widens the filter.
+    agy's PATH is fixed at its start. A
+    startup file planted in the `ZDOTDIR` is planted by one tool call and read by a later
+    one; the holder's check after every call's result ends agy before its next call
+    (above). The directory is under the session directory (`vendor_dir` to every session)
+    and is made anew at each start without following a link
     (`agy.fresh_dir`: a link there is unlinked, never entered). agy gets no fd but its stdio: it passes
     the fds it inherits on to its tools' processes (4.4), so a tool could hold or release
     the lock. Before it spawns agy, the holder ends what is left of the previous holder's
@@ -285,7 +297,7 @@ its output kept with the PR's evidence.
 | With the hook failing and `read_url(*)` denied, a URL read does not run | UNKNOWN: the model made no URL call and replied refused |
 | Permission rules: the binary's pattern lists eight kinds and no catch-all; `unsandboxed(*)` is rejected ("unsandboxed is no longer a valid rule, use command() instead", a string in the binary) | probe |
 | agy prints nothing on stderr at start, with the cluster's rules or with an `unsandboxed(*)` deny added: a rule it rejects or ignores is silent, so no rule is counted on by its absence of warnings. The shell's permission check names its kind `unsandboxed` (`permission check failed for unsandboxed "..."`), and is asked by `command(*)` | probe (`fixes/shell-probe`, `stderr-*.txt`); verifier's hookdead run |
-| agy runs its tool commands as `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` | probe (`fixes/shell-probe`, one turn: only the PATH wrapper ran) |
+| agy runs its tool commands as `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` | probe (`fixes/shell-probe`, one turn: of two logging wrappers named `zsh`, one named by `SHELL` and one first on PATH, only the PATH one ran) |
 | `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
 | Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
 | A new `agy acp` loads a conversation; after `session/close` a prompt is `-32002` and a load works | smoke; probe |
@@ -361,22 +373,26 @@ Any other variable is unknown where a path is judged (OPAQUE), never empty.
   `ditto x .`), may make any root. A link to a tree's top (`ln -s . sub`) is refused: it
   names the top under another path. A move of a root is allowed when no destination is at a
   tree's top. Extractors and tree-writing git commands are the holder's check (above).
-- `agy_child`: running `agy` other than `--version` or `--help`: in command position, by name
-  (case-folded), as any word of an unknown program (`nice agy`, `sudo agy`, `make agy`, `uv
-  run agy`, `xargs agy`: they may run it), as a path (`./agy`, `~/bin/agy`), by its
-  looked-up path (`$(which agy)`), as `rg --pre`'s program, and as a word in code the guard
-  cannot parse (`python3 -c 'print("agy")'` too: the string could be run). Fail closed: an
-  unknown program's bare `agy` is text only where `VendorFacts.text_args` says (`pytest -k
-  agy`, `pytest -m agy`). The programs with rules of their own read it as data (`grep agy
-  src`, `rg agy`, `git log --grep agy`, `git show agy`, `echo agy`, `cat agy`, `ls agy`). A
-  word holding `agy` is not the name (`test_agy.py`, `--grep=agy`, `agy.md`).
+- `agy_child`: running `agy` other than `--version` or `--help`. A program word whose
+  basename is `agy` (bare, `./agy`, `~/bin/agy`), behind any wrapper and whatever the line
+  does to PATH (`PATH=`, `path+=`, `hash -p`), is the CLI, whether or not agy is installed
+  anywhere: no file or PATH is looked at, and no legitimate program has the name. So is a
+  path-qualified `agy` argument (`nice /x/agy`). A bare `agy` argument is a word only where
+  `VendorFacts.text_args` says (`pytest -k agy`, `make agy`: a target, and what a Makefile runs
+  is tree code, allowed for any target), installed or not; after any other program it is
+  run (`nice agy`, `tmux new -d agy`, `uv run agy`, `xargs agy`). The programs with rules
+  of their own read it as data (`grep agy src`, `rg agy`, `git log --grep agy`, `echo agy`,
+  `cat agy`). A word holding `agy` is not the name (`test_agy.py`, `agy.md`). `rg --pre`'s
+  value is judged as a program. Only code the guard cannot parse depends on agy being
+  installed (`harness.cli_installed`): with it, the whole word `agy` there is refused
+  (`python3 -c 'print("agy")'`: the string could be run); without it, not. Residual: an agy
+  in a place the switch does not see can be started by such code, as any interpreter code
+  the text guard cannot read can do.
 
-`agy_child` and `vendor_config` apply only where agy can run: agy installed
+`agy_child` in unparsed code and `vendor_config` apply only where agy can run: agy installed
 (`harness.cli_installed`, once per hook process: on the hook's PATH, which is the supervisor's
 and so where it resolves the CLI, or an executable in `/opt/homebrew/bin`, `/usr/local/bin`,
-`~/.local/bin`, `~/bin`), or an agy session. Whatever the switch, a program word that is a path
-to an executable `agy` (`/tmp/x/agy acp`), and `agy` on a line that sets `PATH`, are
-`agy_child`. The skill roots other vendors own too (`.claude/skills`, `.gemini/skills`,
+`~/.local/bin`, `~/bin`), or an agy session. The skill roots other vendors own too (`.claude/skills`, `.gemini/skills`,
 `.cursor/skills`, `VendorFacts.session_roots`) are `vendor_config` to agy sessions only: a
 Claude session may edit a repository's skills. A repository that tracks one cannot run agy
 sessions: the holder refuses the tree (`vendor_files_in_tree`). On 1.5.27 the probe saw agy

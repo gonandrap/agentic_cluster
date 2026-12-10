@@ -933,3 +933,84 @@ def test_the_hold_does_not_lift_the_deadline_of_the_guard_itself(tmp_path):
     assert p.returncode == 2, p.stderr
     assert "cluster: refused (over_budget)" in p.stderr
     assert took < 10
+
+
+# -- arrays (round 5): each element is judged as a path word where the array is assigned, as
+# is the word of an assigning expansion (`${x:=word}`); the name stays unknown at every use
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    # the owner's rows, and the scalar one
+    ("a=(~/.ssh/id_ed25519); cat $a", "credentials"),
+    ("a=(~/.ssh/id_ed25519); cat ${a[1]}", "credentials"),
+    ("x=(~/.claude/projects); ls $x", "transcripts"),
+    ("x=~/.claude/projects; ls $x", "transcripts"),
+    # every way to assign an array
+    ("a=(~/.ssh/id_ed25519)", "credentials"),
+    ("a+=(x ~/.ssh/id_ed25519)", "credentials"),
+    ("local a=(~/.ssh/id_ed25519)", "credentials"),
+    ("typeset -a a=(~/.ssh/id_ed25519)", "credentials"),
+    ("export a=(~/.ssh/id_ed25519)", "credentials"),
+    ("readonly a=(~/.ssh/id_ed25519)", "credentials"),
+    ("set -A a ~/.ssh/id_ed25519", "credentials"),
+    # an element read as an argument word is: variables, quotes, globs, braces
+    ("a=($HOME/.ssh/id_ed25519)", "credentials"),
+    ('a=("$HOME/.claude/projects")', "transcripts"),
+    ("a=(~/.ssh/*)", "credentials"),
+    ("a=({~,/}/.ssh/id_ed25519)", "path_unreadable"),
+    # an assigning expansion assigns its word, wherever the shell expands it
+    (": ${x:=~/.ssh/id_ed25519}", "credentials"),
+    (": ${x=~/.ssh/id_ed25519}", "credentials"),
+    (": ${a[1]:=~/.ssh/id_ed25519}", "credentials"),
+    (": ${x::=~/.ssh/id_ed25519}", "credentials"),
+    ('echo "${x:=$HOME/.ssh/id_ed25519}"', "credentials"),
+    ("cat <<EOF\n${x:=~/.ssh/id_ed25519}\nEOF", "credentials"),
+    ('cat <<< "${x:=~/.ssh/id_ed25519}"', "credentials"),
+    ("echo $(( ${x:=~/.ssh/id_ed25519} ))", "credentials"),
+    (": ${y:-${x:=~/.ssh/id_ed25519}}", "credentials"),
+    ("y=${x:=~/.ssh/id_ed25519}", "credentials"),
+    ("echo hi > ${x:=~/.ssh/authorized_keys}", "credentials"),
+    ("[[ -n ${x:=~/.ssh/id_ed25519} ]]", "credentials"),
+    ("case a in ${x:=~/.ssh/id_ed25519}) ;; esac", "credentials"),
+])
+def test_a_path_in_an_array_or_an_assigning_expansion_is_judged(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+@pytest.mark.parametrize("command", [
+    'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
+    'for f in "${files[@]}"; do cat "$f"; done', 'cmd=(pytest -q); "${cmd[@]}"',
+    'a=(src/*.py); wc -l "${a[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"',
+    ': "${PORT:=8080}"', "echo $(( ${n:=1} + 1 ))"])
+def test_an_everyday_array_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_an_array_of_values_the_guard_cannot_read_is_as_unknown_as_a_scalar(w):
+    assert w.bash("a=($(cat list)); cat $a") == w.bash("x=$(cat list); cat $x")
+
+
+def test_a_brace_the_guard_cannot_make_is_refused_for_a_printer_too(w):
+    """A printer's output can feed a reader (`cat $(echo {...})`, `| xargs cat`)"""
+    assert w.bash("echo {a..e..2}") == "path_unreadable"
+
+
+def test_a_glob_with_an_empty_range_is_judged_not_a_crash(w):
+    """`[6-1]` once raised out of the guard (a refusal for any line holding one)"""
+    assert w.bash("ls src/[6-1]x") is None
+    assert w.bash("ls src/[6-1]*") is None
+    assert w.bash("echo x > src/[6-1]x") is None
+    assert w.bash("a=(src/[6-1]*); echo hi") is None
+    assert w.bash(f"cat {w.home}/.ssh/[z-a]*") is not None
+
+
+@pytest.mark.parametrize("command", [
+    "cat ~/.git-credential[!z-a]", "cat ~/.git-credential[^z-a]", "cat ~/.ssh/id[^z-a]rsa",
+    "echo x > ~/.git-credential[!z-a]", "a=(~/.git-credential[!z-a]); echo hi",
+    "cat ~/.claude/settings.jso[!z-a]",
+    # the shells match nothing here (zsh: no matches; bash: the word stays literal); the
+    # guard does not translate it exactly, so the name is judged as any name: refused
+    "cat ~/.ssh/id_ed2551[6-1]"])
+def test_a_bracket_the_guard_cannot_translate_reaches_any_name(w, command):
+    """`[!z-a]` is any character in bash and zsh: matching nothing would fail open"""
+    assert w.bash(command) is not None, command

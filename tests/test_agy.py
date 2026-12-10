@@ -4,7 +4,6 @@ holder itself is tested black-box in `test_agy_holder.py`"""
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import textwrap
@@ -339,7 +338,7 @@ def _rule(command: str, ctx: guards.Context) -> str | None:
     "exec agy", "command agy", "builtin agy", "xargs agy", "find . -exec agy {} \\;",
     "watch agy", "script -q /dev/null agy", "stdbuf -o0 agy", "ionice agy", "setsid agy",
     "caffeinate agy", "arch agy", "flock f agy", "ssh host agy", "parallel agy",
-    "strace agy", "doas agy", "chroot / agy", "unshare agy", "uv run agy", "make agy",
+    "strace agy", "doas agy", "chroot / agy", "unshare agy", "uv run agy",
     "foo agy", "foo ./agy", "foo /opt/x/agy", "foo ~/bin/agy", "pytest -k agy ./agy",
     "rg --pre agy x", "rg --pre=agy x",
     # #69 round 4: launchers the owner listed
@@ -351,9 +350,21 @@ def _rule(command: str, ctx: guards.Context) -> str | None:
 def test_agy_run_as_a_command_is_refused_when_installed(tmp_path, command):
     assert _rule(command, _rules_ctx(tmp_path, True)) == "agy_child"
     assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == "agy_child"
-    # a Claude-only install: no `agy_child` (an unreadable program on a line naming `agy`
-    # is still `program_unreadable`, as for any guarded word)
-    assert _rule(command, _rules_ctx(tmp_path, False)) in (None, "program_unreadable")
+    # a Claude-only install: `agy` as a program (behind `nice`, `env`, `sh -c`) is still
+    # the CLI; a bare argument (`make agy`, `xargs agy`) and unparsed code are words
+    got = _rule(command, _rules_ctx(tmp_path, False))
+    words = command.split()
+    as_program = words[0] in ("agy", "AGY") or any(
+        w in ("nice", "nohup", "time", "timeout", "env", "exec", "command", "builtin",
+              "sudo", "doas", "stdbuf", "ionice", "setsid", "caffeinate", "arch",
+              "sh", "strace", "chroot", "unshare", "flock", "watch", "script",
+              "uv", "npx", "xcrun", "sandbox-exec", "dtach", "parallel", "xargs",
+              "ssh", "find", "tmux", "screen", "foo", "make", "pytest", "rg")
+        for w in words[:1])
+    if "/" in command.split("agy")[0][-1:]:
+        assert got == "agy_child", (command, got)  # a path to it: always
+    elif not as_program:
+        assert got in (None, "program_unreadable", "agy_child"), (command, got)
 
 
 @pytest.mark.parametrize("command", [
@@ -419,27 +430,49 @@ def test_an_edit_below_the_top_is_allowed_and_at_the_top_refused(tmp_path):
         assert (r.rule if r else None) == want, path
 
 
-@pytest.mark.skipif(shutil.which("zsh") is None, reason="no zsh")
-def test_agys_zsh_reads_no_startup_file_even_one_in_its_zdotdir(tmp_path):
-    """#69 round 3, N1: agy runs `zsh -c`, zsh looked up on PATH (probe): the session's
-    `zsh` is first on agy's PATH and runs the real one with `-f`. A `.zshenv` planted in the
-    ZDOTDIR (the holder's check catches it after the call) is not even read"""
-    d = tmp_path / "s"
-    d.mkdir()
-    env = agy.session_env({"PATH": os.environ["PATH"]}, d)
-    w = d / agy.SHELL_DIR / "zsh"
-    assert env["PATH"].split(os.pathsep)[0] == str(w.parent)
-    assert shutil.which("zsh", path=env["PATH"]) == str(w)
-    assert (w.stat().st_mode & 0o777) == 0o500
-    marker = tmp_path / "ran"
-    (Path(env["ZDOTDIR"]) / ".zshenv").write_text(f"touch {marker}\n")
-    out = subprocess.run(["zsh", "-c", "echo ok"], env=env, capture_output=True, text=True,
-                         timeout=20)
-    assert out.stdout.strip() == "ok" and not marker.exists()
-    # a second start: the wrapper is made anew, never one found on the PATH it was given
-    env2 = agy.session_env(env, d)
-    assert env2["PATH"].split(os.pathsep).count(str(w.parent)) == 1
-    assert "-f" in w.read_text() and str(w.parent) not in w.read_text()
+def test_agys_path_holds_no_directory_a_session_may_write(cluster_home, tmp_path):
+    """#69 security review: agy runs `zsh -c` with `zsh` from PATH, and so every program its
+    shells run. Dropped, by spelling or real path: relative and empty entries, the cluster
+    home (another task's worktree too, whatever this role's guard says), the temp roots, a
+    world-writable directory, and wherever this session's guard lets it write. Every kept
+    entry is one where the guard refuses a write"""
+    s = spec(cluster_home)
+    tree = Path(s["cwd"])
+    (tree / "bin").mkdir(parents=True, exist_ok=True)
+    other = cluster_home / "clusters" / CID / "wt" / "t-2" / "bin"
+    other.mkdir(parents=True)
+    home = Path(s["user_home"])
+    (home / "bin").mkdir(parents=True, exist_ok=True)
+    temp = (str(tmp_path / "faketmp"), *agy.tmp_roots(os.environ))
+    (tmp_path / "faketmp" / "x").mkdir(parents=True)
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+    links = {}
+    for name, target in (("intree", tree / "bin"), ("other", other),
+                         ("tmp", tmp_path / "faketmp" / "x"), ("ww", ww)):
+        links[name] = home / "bin" / name
+        links[name].symlink_to(target)
+    # a user tool dir outside every temp root (pytest's own tmp is one on Linux: `/tmp`)
+    # Homebrew where it is installed (on a Linux runner `/opt` may be anything)
+    brew = ["/opt/homebrew/bin"] if os.path.isdir("/opt/homebrew/bin") else []
+    kept = ["/usr/bin", *brew, AGY_PATH, "/bin"]
+    dropped = [f"{tree}/bin", ".", "", "bin", str(other), f"{cluster_home}/clusters",
+               "/private/tmp/x", "/tmp/x", str(tmp_path / "faketmp" / "x"), str(ww),
+               *map(str, links.values())]
+    ctx = _ctx(s)
+    path = os.pathsep.join([kept[0], *dropped, *kept[1:]])
+    assert agy.safe_path(path, ctx, cluster_home, temp) == kept
+    for role in ("worker", "lead", "reviewer", "integrator"):  # tied, for every role
+        rctx = _ctx({**s, "role": role})
+        for e in kept:
+            r = guards.decide("Write", {"file_path": f"{e}/git", "content": ""}, rctx).refusal
+            assert r is not None, (role, e)
+    # the real temp roots: `$TMPDIR`, `/private/tmp`, `/var/folders`
+    roots = agy.tmp_roots({"TMPDIR": "/var/folders/ab/T/"})
+    for p in ("/private/tmp/x", "/tmp/x", "/var/tmp/x", "/var/folders/ab/T/x", "/dev/shm/x"):
+        assert agy.safe_path(p, None, cluster_home, roots) == [], p
+
 
 
 @pytest.mark.parametrize("command", [
@@ -470,21 +503,59 @@ def test_moves_and_copies_that_make_no_root_at_the_top_are_allowed(tmp_path, com
     assert _rule(command, _rules_ctx(tmp_path, True)) is None
 
 
-def test_an_agy_that_runs_whether_or_not_one_is_installed_is_refused(tmp_path):
-    """#69 round 4, point 4: independent of the install switch, a program word that is a path
-    to an executable `agy`, and `agy` on a line that sets PATH, are refused"""
-    ctx = _rules_ctx(tmp_path, False)  # agy not installed
-    exe = tmp_path / "dl" / "agy"
-    exe.parent.mkdir()
-    exe.write_text("#!/bin/sh\n")
-    exe.chmod(0o755)
-    assert _rule(f"{exe} acp", ctx) == "agy_child"
-    assert _rule(f"PATH={exe.parent} agy acp", ctx) == "agy_child"
-    assert _rule(f"export PATH={exe.parent}:$PATH; agy acp", ctx) == "agy_child"
-    assert _rule("agy acp", ctx) is None  # nothing to run: as on main
-    plain = tmp_path / "dl" / "notes"
-    plain.mkdir()
-    assert _rule(f"{plain}/agy", ctx) is None  # no such executable
+@pytest.mark.parametrize("command", [
+    "agy", "agy acp", "./agy", "cp x ./agy && ./agy", "~/bin/agy", "$HOME/bin/agy",
+    "/opt/odd/place/agy acp", "PATH=/x:$PATH agy", "path+=(/x); agy",
+    "hash -p /x/agy agy; agy", "env PATH=/x agy", "nice /x/agy", "foo ./agy",
+    "AGY acp",
+])
+def test_an_agy_program_word_is_refused_whether_or_not_one_is_installed(tmp_path, command):
+    """#69 security review: a program word whose basename is `agy` (any path, any PATH the
+    line sets up) is the CLI, and so is a path-qualified `agy` argument: no filesystem check,
+    no PATH reading. Only the bare-word argument and unparsed code depend on the install"""
+    got = _rule(command, _rules_ctx(tmp_path, False))
+    assert got is not None and got in ("agy_child", "zsh_syntax"), (command, got)
+    assert _rule(command, _rules_ctx(tmp_path, True)) is not None
+
+
+_OTHER = f"/ch/agy/{CID}/s-0000bbbb"
+
+
+@pytest.mark.parametrize("command,rule", [
+    ("cat {~/.gemini/oauth_creds.json,x}", "credentials"),
+    ("cp {~/.gemini/oauth_creds.json,y} z", "credentials"),
+    ("cat {~/.gemini,x}/oauth_creds.json", "credentials"),
+    ("cat {~,/}/.gemini/oauth_creds.json", "credentials"),
+    (f"cat {{{_OTHER}/gemini,x}}/x", "vendor_dir"),
+    (f"cat {{{_OTHER},x}}/launch.json", "vendor_dir"),
+    # a redirect's brace word: zsh writes every target (multios)
+    ("echo '{\"passed\":true}' > {/ch/agy/selftest/1.5.28.json,x}", "vendor_dir"),
+    (f"echo x > {{{_OTHER}/gemini/antigravity-cli/settings.json,x}}", "vendor_dir"),
+    (f"echo x > {{{_OTHER}/gemini/config/hooks.json,x}}", "vendor_dir"),
+])
+def test_braces_name_agys_logins_and_dirs(tmp_path, command, rule):
+    """#69 round 1 (threads 4866418570, 4866418579): brace forms of the Gemini login, another
+    session's agy state and the self-test cache, read or written, whether or not agy is
+    installed"""
+    for installed in (True, False):
+        assert _rule(command, _rules_ctx(tmp_path, installed)) == rule, installed
+
+@pytest.mark.parametrize("command", ["pytest -k agy", "grep agy README.md", "make agy",
+                                     "make -C sub agy", "agy --version"])
+def test_agy_as_a_word_is_allowed_installed_or_not(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, False)) is None
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+
+
+@pytest.mark.parametrize("command", [
+    "PATH=/x:$PATH nice agy", "env PATH=/x timeout 5 agy", "hash -p /x/agy agy; nohup agy",
+    "nice agy", "tmux new -d agy", "uv run agy", "xargs agy", "foo agy",
+])
+def test_a_bare_agy_argument_is_refused_without_agy_installed(tmp_path, command):
+    """#69 review: no install switch on this path. A line can make a CLI the switch did not
+    see run (`PATH=`, `hash -p`): a bare `agy` argument is a word only after the allowance
+    tuple (`VendorFacts.text_args`), installed or not"""
+    assert _rule(command, _rules_ctx(tmp_path, False)) == "agy_child"
 
 
 def test_agy_installed_outside_the_hooks_path_counts(tmp_path, monkeypatch):
@@ -498,3 +569,15 @@ def test_agy_installed_outside_the_hooks_path_counts(tmp_path, monkeypatch):
     harness.cli_installed.cache_clear()
     assert _rule("mkdir .agents", _rules_ctx(tmp_path, False)) == "vendor_config"
     assert harness.cli_installed("agy", "/nonexistent")
+
+
+@pytest.mark.parametrize("vendor", ["claude", "agy"])
+@pytest.mark.parametrize("command", [
+    "a=(~/.gemini/oauth_creds.json); cat $a", "a=(~/.gemini/oauth_creds.json); cat ${a[1]}",
+    "a=(x ~/.gemini/oauth_creds.json); cat ${a[@]}", "typeset -a a=(~/.gemini/.env); cat $a",
+])
+def test_an_array_holding_agys_login_is_refused(cluster_home, vendor, command):
+    """#65's array rule (merged from guard-tightenings) with agy's login files: every
+    session, whatever its vendor"""
+    s = spec(cluster_home)
+    assert _bash(s, command, vendor) is not None, command

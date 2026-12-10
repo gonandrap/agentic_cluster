@@ -295,11 +295,8 @@ class Holder:
 
     def config_files(self) -> dict[str, Path]:
         g = agy.gemini_dir(self.d)
-        files = {"hooks": g / "config" / "hooks.json",
-                 "settings": g / "antigravity-cli" / "settings.json"}
-        if "zsh" in self.config_hash:
-            files["zsh"] = self.d / agy.SHELL_DIR / "zsh"  # agy's shell, `-f`
-        return files
+        return {"hooks": g / "config" / "hooks.json",
+                "settings": g / "antigravity-cli" / "settings.json"}
 
     def config_check(self) -> None:
         """The hook and the permission rules are what the holder wrote (agy reloads them),
@@ -340,10 +337,10 @@ class Holder:
         for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
             files[name].write_text(text)
             self.config_hash[name] = hashlib.sha256(text.encode()).hexdigest()
-        env = agy.session_env(os.environ, self.d)
-        w = self.d / agy.SHELL_DIR / "zsh"
-        if w.is_file():
-            self.config_hash["zsh"] = hashlib.sha256(w.read_bytes()).hexdigest()
+        from .. import guards
+
+        # PATH keeps no entry the session may write (the guard's own write area)
+        env = agy.session_env(os.environ, self.d, guards.context(self.env(), s["cwd"]))
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
