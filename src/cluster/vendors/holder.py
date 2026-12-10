@@ -63,12 +63,14 @@ def identity_env(cluster_home: str, session: str, role: str, branch: str,
 def spec_env(spec: Mapping[str, Any]) -> dict[str, str]:
     """What the guard decides by for the session a launch spec describes: the guard inputs
     (`harness.guard_inputs` of the supervisor's environment, as every vendor's session gets
-    them; in `launch.json` as `guard`), then its identity"""
+    them; in `launch.json` as `guard`), then its identity, and its vendor (`CLUSTER_VENDOR`:
+    which of `harness.VENDOR_FACTS` describes the session's own shell)"""
     from .. import harness
 
     return {**harness.guard_inputs(spec.get("guard") or {}),
             **identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
-                           str(spec["role"]), str(spec["branch"]), str(spec["user_home"]))}
+                           str(spec["role"]), str(spec["branch"]), str(spec["user_home"])),
+            "CLUSTER_VENDOR": str(spec["vendor"])}
 
 
 def incomplete() -> str | None:

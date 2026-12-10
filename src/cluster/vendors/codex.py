@@ -41,6 +41,8 @@ from . import holder
 # them again.
 
 CLI = "codex"
+#: The session vendor the guard keys its shell facts on (`CLUSTER_VENDOR`)
+VENDOR = "codex"
 #: `codex --version` prints `codex-cli X.Y.Z`
 VERSION_TEXT = re.compile(r"codex-cli (\d+\.\d+\.\d+)")
 #: The approval policy that asks for every shell command and every patch, `ls` included
@@ -159,7 +161,7 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
     network for pushes; Codex's own state of every session and `~/.codex` unreadable"""
     user_home = str(spec["user_home"]).rstrip("/")
     deny = [f"{user_home}/.codex", str(codex_root(spec["cluster_home"]))]
-    gitdir = own_git_dir(spec)
+    writes = profile_writes(spec)
     lines = [
         f"model_catalog_json = {_toml(str(home / CATALOG_FILE))}",
         "check_for_update_on_startup = false",
@@ -177,8 +179,8 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
         f"[projects.{_toml(str(spec['cwd']))}]", 'trust_level = "untrusted"', "",
         f"[permissions.{PROFILE}]", 'extends = ":workspace"', "",
         f"[permissions.{PROFILE}.filesystem]",
-        f"{_toml(str(spec['cluster_home']))} = \"write\"",
-        *([f"{_toml(gitdir)} = \"write\""] if gitdir else []),
+        f"{_toml(str(spec['cluster_home']))} = \"read\"",
+        *(f"{_toml(w)} = \"write\"" for w in writes),
         *(f"{_toml(p)} = \"deny\"" for p in deny), "",
         f"[permissions.{PROFILE}.network]", "enabled = true", ""]
     return "\n".join(lines)
@@ -265,6 +267,66 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not the git dir the "
                         "cluster made (a link on its path, or another directory)")
     return expected
+
+
+#: The store's files a session's `cluster` verbs write (sqlite in WAL mode creates the last
+#: three next to it; a file entry lets it, the directory staying read-only)
+STORE_FILES = ("", "-wal", "-shm", "-journal")
+#: What a commit, a merge and a push of a pusher's own branch write in the clone's common git
+#: dir (`<clone>/.git`), besides its worktree's own git dir; `{cid}`: the cluster id. Probed
+#: with `codex sandbox`: without them `git commit` cannot write its objects and ref
+COMMON_GIT_WRITES = ("objects", "refs/heads/work/{cid}", "logs/refs/heads/work/{cid}",
+                     "refs/remotes/origin", "logs/refs/remotes/origin")
+
+
+def profile_writes(spec: Mapping[str, Any]) -> list[str]:
+    """Every path the session's profile makes writable, besides the tree (`:workspace`) and
+    the temp dirs: the cluster home itself is read-only. Each is built from the cluster's
+    layout under the cluster home's real path, never from the tree, and checked with `lstat`:
+    - every session: the store's files (`cluster.db` and the files sqlite makes next to it),
+      each a regular file or not there yet; a link gets no entry;
+    - a pusher (worker, integrator) with a git dir (`own_git_dir`): that dir, and in the clone's
+      common git dir what its own branch's commit and push write (`COMMON_GIT_WRITES`, each a
+      real directory below the home, no link; one that is not gets no entry) and
+      `FETCH_HEAD`.
+    What a session can still write there: the store (any row: the guard refuses a direct
+    sqlite of it), objects, its cluster's `work/` refs and the remote-tracking refs (the guard
+    refuses a ref other than its own branch, and pre-push a push of one)"""
+    home = os.path.realpath(str(spec["cluster_home"]))
+    out: list[str] = []
+    for x in STORE_FILES:
+        f = f"{home}/cluster.db{x}"
+        try:
+            st = os.lstat(f)
+        except FileNotFoundError:
+            out.append(f)
+            continue
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out.append(f)
+    gitdir = own_git_dir(spec)
+    if gitdir is None:
+        return out
+    out.append(gitdir)
+    cid = str(spec["cluster_id"])
+    common = ["clusters", cid, "clone", ".git"]
+    for part in COMMON_GIT_WRITES:
+        d = real_dirs_below(home, [*common, *part.format(cid=cid).split("/")])
+        if d is not None:
+            out.append(d)
+    git = real_dirs_below(home, common)
+    if git is not None:
+        fetch_head = f"{git}/FETCH_HEAD"
+        try:
+            st = os.lstat(fetch_head)
+            if stat.S_ISREG(st.st_mode):
+                out.append(fetch_head)
+        except FileNotFoundError:
+            out.append(fetch_head)
+        except OSError:
+            pass
+    return out
 
 
 def hook_command(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
@@ -443,7 +505,8 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any]) -> tuple[
     env = {**harness.guard_inputs({name: flags[flag] for flag, name
                                    in harness.GUARD_FLAGS.items() if flag in flags}),
            **holder.identity_env(flags["--home"], flags["--session"], flags["--role"],
-                                 flags["--branch"], flags["--user-home"])}
+                                 flags["--branch"], flags["--user-home"]),
+           "CLUSTER_VENDOR": VENDOR}
     for tool, tool_input in calls:
         canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("session_id"),
                      "cwd": cwd, "tool_use_id": payload.get("tool_use_id"), "tool_name": tool,
