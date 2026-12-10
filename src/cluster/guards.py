@@ -1870,13 +1870,16 @@ class _Checker:
         # (`declare a=(x)`: the name is then unseen where it is used; `dd if=...` is not one),
         # and as a redirection target
         if first is not None and (
-                any(HIDDEN_MARK in r.target.text for r in cmd.redirects)
+                any(HIDDEN_MARK in r.target.text for r in cmd.redirects if r.op != "<<<")
                 or (not _cannot_assign(words[first:])
                     and any(HIDDEN_MARK in w.text and not (
                         words[first].text in _TYPESET and _assigned(w.text))
                         for w in words[first + 1:]))):
             return Refusal("path_unreadable", "an expansion that can name any place unseen "
                            "(`${NAME<op>...}`, `~+`, `~-`, an array value) in an argument"), cwd
+        # past this check an unseen word is an unknown one, as `$x` is
+        words = [dataclasses.replace(w, text=w.text.replace(HIDDEN_MARK, ""))
+                 if HIDDEN_MARK in w.text else w for w in words]
         if first is not None:
             # a brace word is a word the guard cannot read, as `$x` is: every check that needs
             # a readable word refuses it. A path-only program's operands are the exception:

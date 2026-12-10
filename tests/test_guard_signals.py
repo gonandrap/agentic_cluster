@@ -212,6 +212,7 @@ def _wait_for(pattern: str) -> int:
 def test_a_killed_hook_process_is_a_refusal_through_the_wrapper(tmp_path):
     p = subprocess.Popen(["/bin/sh", "-c", _composed(tmp_path)], stdin=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
+    assert p.stdin is not None and p.stderr is not None
     p.stdin.close()
     hook = _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
     os.kill(hook, signal.SIGKILL)
@@ -226,6 +227,7 @@ def test_a_killed_wrapper_ends_without_the_refusal_code(tmp_path):
     obvious spellings of such a kill; it is not the boundary"""
     p = subprocess.Popen(["/bin/sh", "-c", _composed(tmp_path)], stdin=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
+    assert p.stdin is not None
     p.stdin.close()
     _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
     p.kill()
