@@ -1031,6 +1031,24 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
 #: prose naming it is refused too (`print('the claude tool')`). Only a hyphenated or dotted
 #: name is not the word (`claude-sdk`, `claude.md`)
 _CLI_WORD = r"(?<![\w.-])"
+#: Debuggers, injectors, attach tools and kernel tracers refused outright, as a program and
+#: as a whole word in code the guard cannot parse (one list for both): each attaches to a
+#: running process or runs commands from a command language the guard cannot see (stdin from
+#: any enclosing redirection, an init file under `$HOME` or `$XDG_CONFIG_HOME`, a script):
+#: gdb and lldb (`shell`, `platform shell`) and their front ends and servers, rr (gdb), delve,
+#: radare2, frida, jdb and the JVM attach tools (`jcmd` loads agents; the attach API signals
+#: the target), pyrasite, memray (`attach` injects code), reptyr, gcore, py-spy and austin
+#: (attach by pid), dtrace (`-c`, `system()`), bpftrace (`system()`, `signal()`), perf (`-p`,
+#: `perf script`), sample and spindump (their argument is always a process)
+_ATTACH_ALWAYS = frozenset({
+    "gdb", "gdb-multiarch", "gdbserver", "cgdb", "ddd", "pwndbg", "gef", "udb", "lldb",
+    "lldb-server", "lldb-dap", "lldb-vscode", "debugserver", "rr", "dlv", "r2", "radare2",
+    "frida", "frida-trace", "frida-kill", "frida-discover", "frida-server", "frida-inject",
+    "jdb", "jcmd", "jstack", "jmap", "jinfo", "jhsdb", "pyrasite", "memray", "reptyr", "gcore",
+    "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump"})
+#: Names in code the guard cannot parse that attach by themselves: Python 3.14's
+#: `sys.remote_exec`, node's `process._debugProcess`, and `ptrace`
+_ATTACH_CALLS = ("remote_exec", "_debugProcess", "ptrace")
 _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_settings", re.compile(r"\.claude[/\\]+settings", re.I)),
     ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)", re.I)),
@@ -1051,9 +1069,12 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # (`subprocess.run(["kill", ...])`, `kill -- -1`)
     ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
                                  r"(?![\w-])", re.I)),
-    # a debugger with a command language (`shell`, `platform shell`) in code the guard cannot
-    # read (`subprocess.run(["lldb", ...])`)
-    ("process_attach", re.compile(r"(?<![\w-])(?:gdb|lldb)(?![\w-])", re.I)),
+    # an attach tool in code the guard cannot read (`subprocess.run(["lldb", ...])`), every
+    # name of `_ATTACH_ALWAYS`, and the calls that attach by themselves
+    ("process_attach", re.compile(
+        r"(?<![\w-])(?:" + "|".join(re.escape(n) for n in sorted(
+            _ATTACH_ALWAYS | set(_ATTACH_CALLS), key=len, reverse=True)) + r")(?![\w-])",
+        re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
     ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
@@ -1296,16 +1317,6 @@ def _brace_paths(w: Word, home: str) -> list[str] | None:
 
 
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
-#: Debuggers, injectors and kernel tracers refused outright: each attaches to a running
-#: process or runs commands from a command language the guard cannot see (stdin from any
-#: enclosing redirection, an init file under `$HOME` or `$XDG_CONFIG_HOME`, a script): gdb
-#: and lldb (`shell`, `platform shell`), rr (gdb), radare2, frida, jdb, pyrasite, reptyr,
-#: gcore, py-spy, dtrace (`-c`, `system()`), bpftrace (`system()`, `signal()`), perf
-#: (`-p`, `perf script`), sample and spindump (their argument is always a process)
-_ATTACH_ALWAYS = frozenset({"gdb", "gdb-multiarch", "lldb", "rr", "r2", "radare2", "frida",
-                            "frida-trace", "frida-kill", "frida-discover", "jdb", "pyrasite",
-                            "reptyr", "gcore", "py-spy", "dtrace", "bpftrace", "perf",
-                            "sample", "spindump"})
 #: Tracers allowed only as `<tool> <program> [plain words]` (the program judged as a command):
 #: no option, no word the guard cannot read, no all-digit word (a pid) and no input. None of
 #: them reads commands: strace and dtruss read no init file, and ltrace's config files
@@ -1669,6 +1680,43 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
 def _safe_key(key: str) -> bool:
     k = key.casefold()
     return k in _SAFE_KEYS or k.startswith(_SAFE_KEY_PREFIX)
+
+
+#: CPython's short options that take a value: the rest of the group, or the next word
+_PY_VALUE_FLAGS = frozenset("WX")
+#: CPython's long options that take a value as the next word
+_PY_VALUE_LONG = frozenset({"--check-hash-based-pycs"})
+
+
+def _python_module(args: list[Word]) -> str | None:
+    """The module `python -m` runs, read as CPython reads its options: `-m mod`, `-mmod`, `-m`
+    at the end of a short-flag group (`-Im mod`, `-ISmmod`); `-c`, a script, `-` or `--`
+    ends the options. OPAQUE inside when the guard cannot read a word on the way; None when
+    no `-m`"""
+    k = 0
+    while k < len(args):
+        t = args[k].text
+        if t.startswith(OPAQUE) or (t.startswith("-") and OPAQUE in t):
+            return OPAQUE  # it may be an option (`$f` holding `-mcluster`)
+        if t in ("-", "--") or not t.startswith("-"):
+            return None
+        if t.startswith("--"):
+            k += 2 if t in _PY_VALUE_LONG else 1
+            continue
+        for j, c in enumerate(t[1:], 1):
+            if c in "cm":
+                if c == "c":
+                    return None
+                rest = t[j + 1:]
+                if rest:
+                    return rest
+                return args[k + 1].text if k + 1 < len(args) else None
+            if c in _PY_VALUE_FLAGS:
+                if j + 1 == len(t):
+                    k += 1  # the value is the next word
+                break
+        k += 1
+    return None
 
 
 def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
@@ -2420,10 +2468,13 @@ class _Checker:
                 why = f"{prog} {args[i].raw}: not a read"
             elif prog in ("tmux", "screen") and (
                     i >= len(args) or any(w.opaque or "#(" in w.text or w.text.startswith("-F")
+                                          or w.text.endswith(";")
                                           or (prog == "screen" and w.text.startswith("-"))
                                           for w in args[i + 1:])):
-                # bare `tmux`/`screen` starts a session; a format runs `#(cmd)`
-                why = f"{prog}: a session or a format"
+                # bare `tmux`/`screen` starts a session; a format runs `#(cmd)`; a word ending
+                # in `;` starts tmux's next command (`tmux ls \; kill-server`); no option comes
+                # before the subcommand (`-f file`, `-c cmd`, `-S`/`-L` another server)
+                why = f"{prog}: a session, a format or a command sequence"
             if why:
                 # a command line it runs is judged first, for its own reason
                 # (`tmux new 'git push'`)
@@ -2809,21 +2860,29 @@ class _Checker:
 
     def interpreter(self, prog: str, args: list[Word], cmd: Command) -> Refusal | None:
         ctx = self.ctx
-        for k, w in enumerate(args[:-1]):
-            if w.text == "-m":
-                module = args[k + 1].text.split(".")[0]
-                if module == "cluster":
+        if re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)):
+            module = _python_module(args)
+            if module is not None:
+                if OPAQUE in module:
+                    return Refusal("program_unreadable", f"{prog} -m with a module the guard "
+                                   "cannot read")
+                name = module.split(".")[0]
+                if name == "cluster":
                     return Refusal("cluster_not_simple", f"{prog} -m cluster")
-                if module == "jarvis":
+                if name == "jarvis":
                     return Refusal("jarvis")
-                if module == "pdb":
+                if name == "pdb":
                     # attaches to a running process (`-p`, Python 3.14) and runs commands from
                     # stdin and `.pdbrc` in the home or the working directory
                     return Refusal("process_attach", f"{prog} -m pdb")
-        if (_fold(prog).startswith("node") and args and not args[0].opaque
-                and args[0].text == "inspect"):
-            # node's debugger client: attaches to a running node (`-p <pid>`, `host:port`)
-            return Refusal("process_attach", f"{prog} inspect")
+        if re.fullmatch(r"node(js)?", _fold(prog)):
+            # node's debugger client attaches to a running node (`-p <pid>`, `host:port`). It
+            # is the first word that is not an option; an option before it may take a value,
+            # so then `inspect` anywhere later is refused (exact or refused)
+            first = next((k for k, w in enumerate(args) if not w.text.startswith("-")), None)
+            if first is not None and (args[first].opaque or args[first].text == "inspect" or (
+                    first > 0 and any(w.text == "inspect" for w in args[first:]))):
+                return Refusal("process_attach", f"{prog} inspect")
         code = [args[k + 1].text for k, w in enumerate(args[:-1])
                 if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
                                              w.text.startswith("--") and w.text[-1:] in "ce"

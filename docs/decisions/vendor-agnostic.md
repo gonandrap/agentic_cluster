@@ -375,22 +375,35 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
     `show-user`, `list-seats`, `seat-status`, `show-seat`, `--version`.
   - `busctl`: `list`, `status`, `tree`, `introspect`, `get-property`, `--version`.
   - `tmux`: `ls`, `list-sessions`, `list-windows`, `list-panes`, `list-clients`,
-    `has-session`; no format (`-F`, `#(...)` runs a command). `screen`: `-ls`, `-list`, `-v`,
-    with no other option.
+    `has-session`, as the first word (no global option before it: `-f file`, `-c cmd`, `-S`/`-L`
+    another server). After it: no format (`-F`; `#(...)` runs a command, nested in `#{...}` too)
+    and no word ending in `;` (tmux's next command: `tmux ls \; kill-server`). `screen`: `-ls`,
+    `-list`, `-v`, with no other option.
 
   After a read subcommand nothing more is judged (`status stop` asks about a unit). Any other
   subcommand may stop, restart or signal a service (the supervisor may run as one), kill a
   user's processes, or type into or run a command in another session's pane
   (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`).
-- Debuggers, injectors and kernel tracers are refused outright (`process_attach`), by any path,
-  wrapper or spelling: `gdb`, `lldb`, `rr`, `radare2`/`r2`, `frida` and its tools, `jdb`,
-  `pyrasite`, `reptyr`, `gcore`, `py-spy`, `dtrace`, `bpftrace`, `perf`, `sample`, `spindump`,
-  `python -m pdb` and `node inspect`. Each attaches to a running process or runs commands from a
+- Debuggers, injectors, attach tools and kernel tracers are refused outright
+  (`process_attach`), by any path, wrapper or spelling, from one list (`_ATTACH_ALWAYS`):
+  `gdb` and its front ends and server (`gdbserver`, `cgdb`, `ddd`, `pwndbg`, `gef`, `udb`),
+  `lldb` and its servers (`lldb-server`, `lldb-dap`, `debugserver`), `rr`, `dlv`,
+  `radare2`/`r2`, `frida` and its tools, `jdb` and the JVM attach tools (`jcmd`, `jstack`,
+  `jmap`, `jinfo`, `jhsdb`), `pyrasite`, `memray`, `reptyr`, `gcore`, `py-spy`, `austin`,
+  `dtrace`, `bpftrace`, `perf`, `sample` and `spindump`. Also `python -m pdb` and
+  `node inspect`. `-m` is read as CPython reads it: `-mpdb`, `-m` at the end of a short-flag
+  group (`-Im pdb`), after `-W`/`-X` values; `-c`, a script, `-` or `--` ends the options, and
+  a word the guard cannot read in option position is refused. The same reading now applies to
+  `python -m cluster` and `python -m jarvis` (`python -Im cluster`, `python -mcluster` were
+  allowed on main). `inspect` is node's first word that is not an option; with an option before
+  it, `inspect` anywhere later is refused. Each attaches to a running process or runs commands from a
   command language the guard cannot see. `gdb` and `lldb` read commands from any stdin (an
   enclosing redirection: `{ lldb x; } < c`, `exec < c`, a loop's `done < c`) and from init files
   under `$HOME` or `$XDG_CONFIG_HOME`; their `shell` and `platform shell` then run anything.
   `dtrace` runs commands with `-c` and `system()`, `bpftrace` with `system()`, and `perf script`
-  runs scripts. In code the guard cannot parse, the whole words `gdb` and `lldb` are refused too.
+  runs scripts. In code the guard cannot parse, every name of the list is refused as a whole
+  word, and so are `remote_exec` (Python 3.14's `sys.remote_exec`), `_debugProcess` (node) and
+  `ptrace`.
 - `strace`, `ltrace` and `dtruss` keep a plain form, `<tool> <program> [plain words]`, and the
   program is judged as a command (`strace pkill x` is refused). None of them reads commands:
   `strace` and `dtruss` read no init file, and `ltrace`'s config (`-F`, `~/.ltrace.conf`)
@@ -413,7 +426,9 @@ This rule hardens the obvious spellings; it is not a boundary. Not covered:
 - `npx kill-port`;
 - `osascript` quitting an app;
 - `launchctl` through another program;
-- `node --inspect` on the session's own program.
+- `node --inspect` and its kin, which open a debugger port on the session's own program;
+- `ctypes` calls of ptrace under another name, and other attach APIs reached without the
+  words above.
 
 The boundary is structural. For agy, the holder cancels the turn at the first tool call that
 lacks its hook entry, and gate 2 still asks for shell and writes with the hook dead. For Claude

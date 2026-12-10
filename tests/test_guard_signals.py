@@ -389,3 +389,70 @@ def test_the_hook_runs_git_only_from_a_place_no_session_writes(w, tmp_path):
     path = os.pathsep.join([".", "bin", *planted, "/tmp", os.environ["PATH"]])
     assert guards.trusted_program("git", path, ctx) == real
     assert guards.trusted_program("git", os.pathsep.join(planted), ctx) is None
+
+
+# -- security review of 2e7d4c5: tmux sequences, one attach list, node inspect, python -m
+
+
+@pytest.mark.parametrize("command", [
+    "tmux ls \\; kill-server", "tmux ls ';' run-shell x", "tmux has -t x\\; send-keys y",
+    "tmux list-panes -a\\; source-file x", "tmux ls -F '#{?x,#(pkill x),}'",
+    "tmux ls -F x", "tmux ls -Fx", "tmux -f x.conf ls", "tmux -c 'pkill x'", "tmux -L o ls",
+    "tmux -S /tmp/s ls", "screen -c x.rc -ls", "screen -ls -X stuff x"])
+def test_a_multiplexer_reads_only_one_command_with_no_format(w, command):
+    assert w.bash(command) == "signal_sender", command
+
+
+def test_every_attach_tool_is_refused_as_a_program_and_as_a_word_in_code(w):
+    """One list for both: a name missing from the mention scan would pass in `python -c`"""
+    rx = dict(guards._MENTIONS)["process_attach"]
+    for name in sorted(guards._ATTACH_ALWAYS):
+        assert w.bash(f"{name} x") == "process_attach", name
+        assert rx.search(f"subprocess.run(['{name}', 'x'])"), name
+    for call in guards._ATTACH_CALLS:
+        assert rx.search(f"x.{call}(1)"), call
+
+
+@pytest.mark.parametrize("command", [
+    "gdbserver :1 ./a.out", "lldb-server platform", "debugserver x", "frida-server",
+    "frida-inject -p 1", "lldb-dap", "cgdb x", "ddd x", "udb x", "dlv attach 1",
+    "dlv exec ./a.out", "jcmd 1 VM.version", "jstack 1", "jmap 1", "memray attach 1",
+    "austin -p 1", "python3 -c \"import sys; sys.remote_exec(1, 'x.py')\"",
+    "node -e \"process._debugProcess(1)\"", "python3 -c 'import ctypes; ptrace = 1'"])
+def test_the_wider_attach_list_is_refused(w, command):
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", [
+    "node inspect x.js", "node --no-warnings inspect -p 1", "node -r x inspect",
+    "node --title t inspect 1", "node $x"])
+def test_node_inspect_is_found_past_node_options(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", ["node x.js inspect", "node --inspect x.js"])
+def test_node_running_a_script_stays_allowed(w, command):
+    """`inspect` as the script's argument; `--inspect` opens a port on the session's own
+    program (V35, not covered)"""
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    ("python -m pdb x", "process_attach"), ("python -Im pdb x", "process_attach"),
+    ("python -mpdb x", "process_attach"), ("python -ISmpdb x", "process_attach"),
+    ("python -um pdb x", "process_attach"), ("python -W ignore -m pdb x", "process_attach"),
+    ("python -X dev -mpdb x", "process_attach"), ("python3 -m pdb.x y", "process_attach"),
+    ("python -Im cluster status", "cluster_not_simple"),
+    ("python -mcluster status", "cluster_not_simple"),
+    ("python3 -ISm cluster wait", "cluster_not_simple"), ("python -mjarvis", "jarvis"),
+    ("python -Im jarvis x", "jarvis"), ("python -m $M", "program_unreadable"),
+    ("python3 $f", "program_unreadable")])
+def test_python_m_is_read_as_cpython_reads_it(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+@pytest.mark.parametrize("command", [
+    "python3 x.py -m pdb", "python3 -c 'print(1)' -m pdb", "python3 -m pytest -q",
+    "python -W ignore x.py", "python3 -", "python3 -- -m"])
+def test_python_m_after_the_script_or_code_is_an_argument(w, command):
+    assert w.bash(command) is None, command
