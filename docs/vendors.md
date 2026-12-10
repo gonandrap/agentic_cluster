@@ -9,7 +9,8 @@ specifies what the `vendor` option adds.
 An order names the CLI its sessions run on. Every session of the order (lead, workers, reviewers,
 integrators) runs on that vendor. Today only `claude` (Claude Code, the default) can run; `codex`
 and `agy` are known names that are refused until their adapters land. Nothing changes for an order
-that names no vendor.
+that names no vendor. agy's adapter and holder (section 4) are in the code, not registered: its
+guard rules apply to every session now.
 
 | Where | What |
 |---|---|
@@ -46,25 +47,21 @@ The interface holds only what the core calls and Claude does now:
 | `stop`, `remove` | end and forget a session by short id | `claude stop`, `claude rm` |
 | `roster(env)` | every session the CLI knows, as `roster.Row` | `claude agents --json --all` |
 | `classify(text, rc)` | the start-failure error for the CLI's output | `sessions.classify` |
+| `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
 
 Claude's shapes stay the internal formats: the roster row, the hook payload and exit protocol, the
 transcript. The Claude goldens (`tests/golden/launch-*.json`, `settings-*.json`) are unchanged.
 
 ## 3. Later phases
 
-- Phase 2, agy: an adapter on agy's own long-lived mode (`agy acp`, or one `--input-format
-  stream-json` process per session), with its hook translation and guards.
 - Phase 3, Codex: an adapter on `codex app-server` / `codex queue`, with its hook translation and
   guards.
 - Each adds to the interface only the members it needs, and registers its name.
 
 ## 4. agy
 
-agy is not a registered vendor: `--vendor agy` is refused as not available yet, and nothing in
-the supervisor starts an agy session. What is here runs and gates one agy session:
-`src/cluster/vendors/agy.py` holds the session directory, the holder's start and stop, the tool
-translation and the hook; `agy_holder.py` is the holder. The facts they rest on are in the
-`ASSUMPTIONS` block of `agy.py` and in 4.4 (probed on agy 1.5.27).
+`src/cluster/vendors/agy.py` holds the adapter, the session directory, the holder's start and
+stop, the tool translation and the hook. `agy_holder.py` is the holder. The facts they rest on are in the adapter's `ASSUMPTIONS` block and in 4.4.
 
 ### 4.1 One holder per session, on `agy acp`
 
@@ -87,6 +84,18 @@ writes; a session never needs its own gemini dir through a tool):
 The canonical transcript is `<CLUSTER_HOME>/agy/<cluster_id>/transcripts/<session_id>.jsonl`. It is
 kept when the session is removed.
 
+| Interface member | agy |
+|---|---|
+| `start` | writes `launch.json`, puts the prompt in the inbox, spawns the holder detached, waits for agy's conversation id. The short id is the cluster session id |
+| `resume` | puts the message in the inbox. With no live holder it spawns one, which loads the conversation |
+| `stop` | writes `stop` and waits until the lock is free; sends no signal |
+| `remove` | stop, then delete the session directory, the gemini dir with it |
+| `roster` | one row per session directory with a conversation id; a pid only while the lock is held |
+| `settings_carried`, trust | always carried (every holder reads `launch.json`); no trust store (the gemini dir is the cluster's) |
+| `role_model` | the bundle's model when it names a Gemini model, else `gemini-4-carbon` |
+| `facts` | `<CLUSTER_HOME>/agy` and `~/.gemini`; `.agents`, `.agent`, `_agents`, `_agent`; `~/.gemini/oauth_creds.json`, `google_accounts.json`, `.env` |
+| `efforts` | `low`, `medium`, `high` (agy's `thought_level`) |
+
 The holder:
 
 - **Start.**
@@ -96,15 +105,45 @@ The holder:
     `.agent`, `_agents`, `_agent` and the skill dirs `.claude/skills`, `.gemini/skills`,
     `.cursor/skills`, case-folded, in the tree and in each parent up to the repository root
     (the first directory holding `.git`; a worktree's own top level). Not below the top level:
-    agy does not load `src/pkg/_agent`. It checks again before every prompt and at the end of
-    every turn, since a tracked one can arrive by a checkout or a merge that no hook sees. A
+    agy does not load `src/pkg/_agent`. It checks again before every prompt, after every tool
+    call's result (late ones too) and at the end of every turn: a root can arrive by a route no
+    command line shows (`tar -x`, `unzip`, a checkout, `git stash pop`, a merge), and for
+    those this check is the control (the guard's `vendor_config` refuses the obvious forms
+    only). A root made by a call ends agy before its next call. A
     repository that tracks one cannot run on agy: there is no allowance; removing it and
-    resuming the order is the way out.
+    resuming the order is the way out. (AGENTS.md and GEMINI.md are instructions
+    agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
   - It writes the hook and the permission rules into the gemini dir and keeps their hashes;
-    before every prompt and at every turn's end they must be unchanged, else
-    `agy_config_changed` (agy reloads them). Then it spawns `agy acp --gemini-dir
+    before every prompt, after every tool call's result and at every turn's end they must be
+    unchanged, and the `ZDOTDIR` an empty real directory (lstat, never followed), else
+    `agy_config_changed` (agy reloads them; a startup file in the `ZDOTDIR` would run before
+    every later command). Then it spawns `agy acp --gemini-dir
     <dir>/gemini --include-default-customizations=false` in the tree, in its own process
-    group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`. agy gets no fd but its stdio: it passes
+    group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`, in the supervisor's environment less the
+    scrub list a `claude` session gets (`harness.SCRUB_ENV`: `BASH_ENV`, `ENV`, ...), and with
+    `ZDOTDIR` an empty directory of the session's own: agy's shell is zsh, which then reads
+    none of the user's startup files. agy 1.5.27 runs its tool commands as `zsh -c
+    <command>`, with `zsh` looked up on PATH, not `$SHELL` (probe:
+    `e2e-evidence-acp/fixes/shell-probe`, one turn). So no shell can be named by absolute
+    path, and no directory is put in front of PATH for a `zsh -f` wrapper: a directory owned
+    by the user agy runs as cannot be made unwritable to its sessions (`chmod` undoes it),
+    and a program planted there would run unguarded. PATH loses the entries a session may
+    write, or another session of the cluster may: `agy.safe_path` drops an entry when any of
+    these holds, by its spelling or its real path: empty or relative; under the cluster home
+    (every task's tree, any role); under a temp root (`guards.TMP_ROOTS`, `/private/tmp`,
+    `/var/folders`, `tempfile.gettempdir()`, `$TMPDIR`); a component from `/` down is
+    world-writable; this session's guard would let it write a file there. The user's tool dirs
+    (`~/.local/bin`, Homebrew) stay: the guard refuses writes there. Tests put their fake
+    tools in the repo's `tests/fakes`, outside every temp root; nothing widens the filter.
+    agy's PATH is fixed at its start. A
+    startup file planted in the `ZDOTDIR` is planted by one tool call and read by a later
+    one; the holder checks after every call's result and before it allows any permission
+    request, so a plant no result reported (a background command) still ends agy before
+    the next shell call runs: a shell call always asks permission (`run_command` is of the
+    execute kind), and a call that runs without a request (a read) starts no shell
+    (above). The directory is under the session directory (`vendor_dir` to every session)
+    and is made anew at each start without following a link
+    (`agy.fresh_dir`: a link there is unlinked, never entered). agy gets no fd but its stdio: it passes
     the fds it inherits on to its tools' processes (4.4), so a tool could hold or release
     the lock. Before it spawns agy, the holder ends what is left of the previous holder's
     agy (below).
@@ -150,8 +189,10 @@ The holder:
      ones are listed after it and never replace it.
   2. agy's process group is killed at once.
   3. The order is paused, with a `guard_refused` event. A pause that fails (a busy store) is
-     retried for 30 s, then left as `pause_pending` in `state.json` for the supervisor; it
-     never changes the recorded failure.
+     retried for 30 s, then left as `pause_pending` in `state.json`; it never changes the
+     recorded failure. One event per pause: it is written only with a pause made (not for a
+     terminal order, nor one already paused for good), and it names the failure
+     (`failure_id`, the holder's pid and the failure's time).
 - **Residual, between a call and its check.** A call that runs unguarded (the hook dead, a
   tool of no permission kind) has run by the time its result arrives; agy is killed then, so
   nothing after it in the turn runs. Calls agy runs in parallel with it may complete too.
@@ -191,18 +232,23 @@ no process outside agy's process group, and never restarts agy itself.
 
 `force_ask` makes agy ask permission for every call the hook lets through. So every call that
 runs was allowed twice by the same guard. agy fails open when the hook fails (exit code, timeout,
-bad output). The wrapper passes exactly one line, a `deny` or a `force_ask`; anything else (no
-output, an allow, a second line) becomes its deny. The permission rules in
-`antigravity-cli/settings.json` ask for every action (`read_file(*)`, `write_file(*)`,
-`command(*)`, `read_url(*)`, `execute_url(*)`, `mcp(*)`), so some tools still ask with no hook.
-What fails closed when the hook does not run:
+bad output); `cluster agy-hook` has the guard's hard deadline (8 s, under agy's 30 s hook timeout)
+and prints a deny when it passes, stdin read included. Its `/bin/sh` wrapper passes exactly one
+line, a `deny` or a `force_ask`; anything else (no output, an allow, a second line) becomes its
+deny. agy 1.5.27's rule pattern lists eight kinds (`command`, `read_file`, `write_file`,
+`read_url`, `mcp`, `execute_url`, `download_url`, `unsandboxed`) and no catch-all; it rejects
+`unsandboxed` as no longer valid. `antigravity-cli/settings.json` asks for `command(*)`,
+`read_file(*)`, `write_file(*)` and denies `read_url(*)`, `execute_url(*)`, `download_url(*)`
+and `mcp(*)`, which the cluster never allows. What fails closed when the hook does not run at
+all (killed, not started):
 
 | Tool kind | Without a working hook |
 |---|---|
 | `run_command`, `write_file`, `edit_file` | asks; gate 2 decides: fail-closed |
 | `read_file` outside the workspace | asks (ask rule); gate 2 decides: fail-closed |
 | `read_file` inside the workspace | runs unasked; checked as its result arrives: agy is killed and the order paused |
-| `search_web` and every other tool (web, browser, MCP, sub-agents, `send_message`, `manage_task`) | runs unasked (seen for `search_web`); checked as its result arrives: agy is killed and the order paused |
+| URL reads and fetches, MCP | not counted on: the deny rules may deny them, but that was never shown on the real CLI, and agy says nothing about a rule it ignores (below). Like the tools of no rule kind: checked as the result arrives, agy killed and the order paused |
+| the tools of no rule kind (`search_web`, browser, sub-agents, `send_message`, `schedule`, `manage_task`, ...) | runs unasked (seen for `search_web`); checked as its result arrives: agy is killed and the order paused |
 | any call agy fails by itself (no permission request, no hook entry) | no gate's evidence that it did not run: flagged as unguarded, agy killed and the order paused. With the hook dead this pauses even a call that did nothing; a dead hook is abnormal and pauses anyway |
 
 A session cannot stop the hook itself: signals to processes the guard cannot name (`pkill`,
@@ -224,17 +270,139 @@ cumulative.
 
 ### 4.4 Facts the holder rests on (agy 1.5.27)
 
-Each was seen on the real `agy` 1.5.27, on the user's login, with a scratch `--gemini-dir`
-(smoke: `scripts/probes/vendor_smoke.py agy`, in PR 2b, runs 2 and 3; probe: a one-off script
-of this phase, its output kept with the PR's evidence).
+Each was seen on the real `agy` 1.5.27, on the user's login, with a scratch `--gemini-dir`.
+`scripts/probes/vendor_smoke.py agy` checks the smoke rows on the real CLI, each CONFIRMED,
+CONTRADICTED or UNKNOWN. The probe rows were checked once, by a one-off script of this phase,
+its output kept with the PR's evidence.
 
-| Fact | Seen in |
+| Fact | Checked by |
 |---|---|
+| `initialize` advertises `loadSession`; `session/new`, `load`, `set_config_option`, `cancel`, `close` work | smoke |
+| `_meta.antigravity.systemPrompt.append` on `session/new` reaches the model; a top-level `_meta.systemPrompt` does not | smoke; probe |
+| AGENTS.md and GEMINI.md in the tree load as rules | smoke (AGENTS.md); probe (both) |
+| `thought_level` takes `low`, `medium`, `high`; a bad model or level is `-32602` | smoke |
+| The hook in `<gemini-dir>/config/hooks.json` runs; its payload fields; its `cwd` is the tree | smoke |
+| A hook deny fails the call with `tool call denied by pre-tool hook: <reason>`, unasked | smoke |
+| `force_ask` gives a permission request; a rejected request does not run, workspace reads included | smoke; probe |
+| `run_command` and `write_file` argument keys | smoke |
+| With the hook failing, a read outside the workspace still asks; `search_web` runs unasked | smoke |
+| With the hook failing and `read_url(*)` denied, a URL read does not run | UNKNOWN: the model made no URL call and replied refused |
+| Permission rules: the binary's pattern lists eight kinds and no catch-all; `unsandboxed(*)` is rejected ("unsandboxed is no longer a valid rule, use command() instead", a string in the binary) | probe |
+| agy prints nothing on stderr at start, with the cluster's rules or with an `unsandboxed(*)` deny added: a rule it rejects or ignores is silent, so no rule is counted on by its absence of warnings. The shell's permission check names its kind `unsandboxed` (`permission check failed for unsandboxed "..."`), and is asked by `command(*)` | probe (`fixes/shell-probe`, `stderr-*.txt`); verifier's hookdead run |
+| agy runs its tool commands as `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` | probe (`fixes/shell-probe`, one turn: of two logging wrappers named `zsh`, one named by `SHELL` and one first on PATH, only the PATH one ran) |
+| `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
+| Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
+| A new `agy acp` loads a conversation; after `session/close` a prompt is `-32002` and a load works | smoke; probe |
+| `--sandbox` refuses shell writes into the session's own tree, with `--add-dir` too | probe (so it is not used: V30) |
+| The shapes of an auth failure and of a usage limit | UNKNOWN: not provoked |
 | `session/update` `tool_call` / `tool_call_update` carry `toolCallId`, `name`, `status`, `rawInput` | smoke (`acp.jsonl`) |
 | `rawInput` is the hook payload's `toolCall.args` (`run_command`: `CommandLine`, `WaitMsBeforeAsync`, `toolSummary`; `write_file`: `Path`, `Content`) | smoke (`hook-log.jsonl` against `acp.jsonl`) |
 | A call that ran has a structured `rawOutput` `{output, exit_code}`; one the hook denied is `failed` with `tool call denied by pre-tool hook: <reason>`; one whose permission was rejected is `failed` with `permission check failed for <tool> "<path>": user denied permission for <tool>(...)` | smoke |
-| `session/new` `_meta.antigravity.systemPrompt.append` reaches the model | smoke |
-| `session/set_config_option` takes `mode`, `model`, `thought_level` (`low`, `medium`, `high`) | smoke |
 | The customization roots agy loads for a session whose cwd is a git worktree: `<tree>/.agents/skills` and `<tree>/_agents/skills` were loaded; `sub/.agents/skills`, a parent of the worktree's `.agents/skills`, `~/.agents/skills`, and `<tree>/.claude/skills`, `.gemini/skills`, `.cursor/skills` were not, with `--include-default-customizations` true or false. The binary's own docs: roots are looked for "between the current working directory and the project root" (the first directory with `.git`) | probe, no model turn (skills are listed in `available_commands_update` after `session/new`) |
 | `.agents/rules/*.md` and `.agents/workflows/*.md` in that tree were not loaded (one model turn) | probe |
+| agy's `run_command` shell is zsh and takes `ZDOTDIR` from agy's environment (one model turn: `echo $ZDOTDIR` printed the session's own) | probe; smoke |
 | A tool's process inherits the fds agy inherited: with fd 9 passed to `agy acp`, the `run_command` shell (zsh) had fd 9 open on the same file (one model turn) | probe |
+
+agy 1.5.27's tool list, as the `init` event of its stream-json mode names it: `ask_custom_permission`, `ask_permission`,
+`ask_question`, `browser_*` (16 tools, `browser_subagent` included), `call_mcp_tool`, `capture_browser_console_logs`,
+`capture_browser_screenshot`, `click_browser_pixel`, `command_status`, `define_subagent`,
+`delete_knowledge`, `execute_browser_javascript`, `find_by_name`, `finish`, `generate_image`,
+`grep_search`, `invoke_subagent`, `list_browser_pages`, `list_dir`, `list_permissions`,
+`list_plugin_accounts`, `list_resources`, `manage_inbox`, `manage_subagents`, `manage_task`,
+`multi_replace_file_content`, `notebook_edit`, `notebook_execution`, `open_browser_url`,
+`read_browser_page`, `read_resource`, `read_url_content`, `replace_file_content`,
+`run_command`, `run_workflow`, `schedule`, `search_marketplace`, `search_web`, `sed_file`,
+`send_command_input`, `send_message`, `view_file`, `wait`, `wait_5_seconds`, `write_to_file`.
+Over ACP the file tools are reported as `read_file`, `write_file` and `edit_file`. The cluster
+translates only `run_command`, the three file tools, `manage_task` (`list`, `status`, `kill`) and
+`update_steps`; the hook denies every other tool by name, and the holder rejects any permission
+request it cannot translate.
+
+### 4.5 The guard
+
+Every session gets these rules, whatever its own vendor. Each registered adapter declares its
+directories, its in-tree configuration roots, its login files and its configuration dirs
+(`harness.VENDOR_FACTS`, `Vendor.facts`); `guards.context` takes the union
+(`harness.vendor_guarded`). The facts are plain data in `harness`, on the hook's path: the
+guard imports no vendor module, so the hook loads only the modules its truncation check holds
+(`tests/test_guard_truncation.py`), and each adapter reads its own facts from there. Claude declares `~/.claude` and the config dir the supervisor runs
+it with (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`): its `.credentials.json` and `.env` are
+`credentials`, its `projects/` is `transcripts`, for every session.
+
+The places a supervisor's environment moves are its guard inputs (`harness.GUARD_FLAGS`):
+`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`, `GH_CONFIG_DIR` (gh's login, besides
+`~/.config/gh` and `$XDG_CONFIG_HOME/gh`) and `XDG_CONFIG_HOME`. They have one source: the
+supervisor's environment, read when it composes a session (`harness.guard_inputs`). Every
+vendor's session identity carries them: the Claude hook's command line, and the agy hook's
+command line and `launch.json` (gate 2). So a Claude and an agy session of one supervisor
+guard the same places, whatever their hooks inherit (`tests/test_guard_inputs.py`). `TMPDIR`
+is not a guard input: it only adds a write area, and an agy session's write area does not include it
+(`/tmp` is in it).
+
+The guard expands the variables a session's shell has with the value it has
+(`harness.SHELL_VARS`, `Context.shell_vars`): `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`,
+`XDG_CONFIG_HOME` and agy's `ZDOTDIR`, so `$GH_CONFIG_DIR/hosts.yml` is `credentials` as its
+literal path is (on main, and before this, it was an unknown word and allowed). agy sessions
+run without `CLAUDE_CONFIG_DIR` (`VendorFacts.shell_scrub`: agy's tools need no Claude
+config), and the guard does not expand it for them; Claude's dir stays refused by its path.
+Any other variable is unknown where a path is judged (OPAQUE), never empty.
+
+- `vendor_dir`: any read or write under the cluster's agy state (`<CLUSTER_HOME>/agy`, every
+  session's gemini dir, launch and transcript) or `~/.gemini`.
+- `credentials`: `~/.gemini/oauth_creds.json`, `google_accounts.json` and `.env`.
+- `vendor_config`: creating a path agy loads at the top of a tree it runs in (the clone or a
+  task worktree): `.agents`, `.agent`, `_agents`, `_agent`, `.claude/skills`, `.gemini/skills`,
+  `.cursor/skills`, or anything under one. It is the holder's declaration (`agy.LOADED_ROOTS`,
+  `VendorFacts.tree_roots`). Below the top (`src/pkg/_agent/x.py`, `sub/.agents`) is allowed:
+  agy reads the top level only (4.4). Removing a root is allowed (`rm -rf .agents`, `git rm
+  -r .agents`, `rmdir`, `unlink`, a move's source: `git mv docs/_agents docs/agents`): it is
+  how a `vendor_files_in_tree` pause is cleared. Moving, copying or linking to a root name
+  stays refused, and so does one through a directory target: a writer that takes sources and
+  a target (`mv`, `cp`, `install`, `ln`, `rsync`, `scp`, `ditto`, `git mv`) also has each
+  source judged at `<target>/<its name>`, since the guard cannot know the target is a
+  directory (`mv build/.agents .`, `cp -R x/.agents $PWD`, `ln -s x/.agents`). A glob source
+  that may match a root's name (`mv x/.* .`), and a directory's content (`rsync -a x/ .`,
+  `ditto x .`), may make any root. A link to a tree's top (`ln -s . sub`) is refused: it
+  names the top under another path. A move of a root is allowed when no destination is at a
+  tree's top. Extractors and tree-writing git commands are the holder's check (above).
+- `agy_child`: running `agy` other than `--version` or `--help`. A program word whose
+  basename is `agy` (bare, `./agy`, `~/bin/agy`), behind any wrapper and whatever the line
+  does to PATH (`PATH=`, `path+=`, `hash -p`), is the CLI, whether or not agy is installed
+  anywhere: no file or PATH is looked at, and no legitimate program has the name. So is a
+  path-qualified `agy` argument (`nice /x/agy`). A bare `agy` argument is a word only where
+  `VendorFacts.text_args` says (`pytest -k agy`, `make agy`: a target, and what a Makefile runs
+  is tree code, allowed for any target), installed or not; after any other program it is
+  run (`nice agy`, `tmux new -d agy`, `uv run agy`, `xargs agy`). The cost is in every
+  session, Claude's too, installed or not: a runner's or task tool's `agy` is run, so
+  `uv run pytest -k 'agy and not slow'`, `uvx pytest -k agy`, `tox -e agy` and `just agy` are
+  refused (`agy_child`). A runner runs its argument (`uv run agy` must stay refused), so the
+  allowance names no runner. The way around: `pytest -k agy` directly, or a keyword that is
+  not the vendor's name (`-k acp`). The programs with rules
+  of their own read it as data (`grep agy src`, `rg agy`, `git log --grep agy`, `echo agy`,
+  `cat agy`). A word holding `agy` is not the name (`test_agy.py`, `agy.md`). `rg --pre`'s
+  value is judged as a program. Only code the guard cannot parse depends on agy being
+  installed (`harness.cli_installed`): with it, the whole word `agy` there is refused
+  (`python3 -c 'print("agy")'`: the string could be run); without it, not. Residual: an agy
+  in a place the switch does not see can be started by such code, as any interpreter code
+  the text guard cannot read can do.
+
+`agy_child` in unparsed code and `vendor_config` apply only where agy can run: agy installed
+(`harness.cli_installed`, once per hook process: on the hook's PATH, which is the supervisor's
+and so where it resolves the CLI, or an executable in `/opt/homebrew/bin`, `/usr/local/bin`,
+`~/.local/bin`, `~/bin`), or an agy session. The skill roots other vendors own too (`.claude/skills`, `.gemini/skills`,
+`.cursor/skills`, `VendorFacts.session_roots`) are `vendor_config` to agy sessions only: a
+Claude session may edit a repository's skills. A repository that tracks one cannot run agy
+sessions: the holder refuses the tree (`vendor_files_in_tree`). On 1.5.27 the probe saw agy
+load none of the three, with `--include-default-customizations` true or false (4.4); they are
+listed because the binary names them as roots, so a later release may load them. A Claude-only install refuses neither, as on
+main. Its trees stay safe for a later agy: the holder refuses a tree with a root at start
+and at every turn (`vendor_files_in_tree`). `vendor_dir` and the `credentials` of agy apply
+always.
+
+They go through the same checks as the Claude rules: the file tools, tree readers (`grep -r`,
+`ls -R`, Grep, Glob) at or above a vendor dir, globs by pattern and by what they match, links by
+their real paths, the probes, and text the guard cannot parse (which names `agy`, a vendor dir in
+its absolute, `~/` or `$HOME/` form, `.gemini`, or a customization root as a path component). As
+for `claude`, `agy` as a plain argument of a fully parsed ordinary command (`grep -r agy src`,
+`git log --grep=agy`) is not refused; `pytest -k agy` is not either (above), while `pytest -k
+claude` still is. Names are compared folded (refusals only).

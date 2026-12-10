@@ -144,11 +144,14 @@ def test_start_error_switch(work, fake_claude):
 
 
 def test_crashed_session_is_restarted_by_the_cli_same_id(work, settings, fake_claude):
-    fake_claude.configure(crash_restart_s=0.2)
+    # the fake restarts on the first roster read past `crash_restart_s`: a window long enough
+    # that the read right after the crash cannot reach it (a `claude agents` process may
+    # take longer than a short one to start on a loaded runner), then none at all
+    fake_claude.configure(crash_restart_s=600)
     short = spawn(work, settings[0])
     fake_claude.crash(short)
     assert "pid" not in roster(work)[0]
-    time.sleep(0.3)
+    fake_claude.configure(crash_restart_s=0)
     row = roster(work)[0]
     assert row["id"] == short and isinstance(row["pid"], int) and row["state"] == "working"
     assert "automatically restarted" in json.dumps(fake_claude.transcript(short)[-1])

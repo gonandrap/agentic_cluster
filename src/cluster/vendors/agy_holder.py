@@ -7,7 +7,7 @@ in the session's tree and speaks ACP to it:
 
 - start: the hook and the permission rules into the gemini dir (their hashes kept); refuse
   a tree where agy would load a customization root (`vendor_files_in_tree`, `agy.found_roots`);
-  `initialize` must advertise `loadSession`;
+  `initialize` must advertise `loadSession` (`agy_unverified`);
   `session/new` with the role prompt (`_meta.antigravity.systemPrompt.append`), or
   `session/load` of the stored conversation; mode, model and thought level set again after
   every load;
@@ -70,12 +70,7 @@ TERM_WAIT_S = 5.0
 GATE_DEADLINE_S = 8.0
 #: How long a pause is retried (a busy store) before it is left to the supervisor
 PAUSE_RETRY_S = 30.0
-#: The failures that pause the order (a gate or check failed; agy did something it must not).
-#: Anything else (agy exited, a start that failed) is a session failure: the supervisor
-#: treats it as a crashed Claude session (resumed, within the role's respawns)
-PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
-                     "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
-                     "agy_tool_call_reused", "agy_still_running"})
+PAUSING = agy.PAUSING
 
 
 class Failure(Exception):
@@ -172,7 +167,7 @@ class Holder:
     def env(self) -> dict[str, str]:
         s = self.spec
         return agy.identity_env(s["cluster_home"], s["session_id"], s["role"], s["branch"],
-                                s["user_home"])
+                                s["user_home"], s.get("guard") or {}, s.get("dir"))
 
     def hook(self, event: str, extra: dict[str, Any]) -> str:
         """The canonical hook `event` in-process (PostToolUse, Stop); its stdout"""
@@ -220,13 +215,13 @@ class Holder:
 
     def pause_retried(self, reason: str, detail: str) -> None:
         """`pause`, retried for `PAUSE_RETRY_S`; never changes the recorded failure. Still
-        failing: `pause_pending` in `state.json`, which the supervisor acts on"""
+        failing: `pause_pending` in `state.json`; done: `pause_done`"""
         deadline = time.monotonic() + PAUSE_RETRY_S
         wait = 0.2
         while True:
             try:
                 self.pause(reason, detail)
-                self.save(pause_pending=None)
+                self.save(pause_pending=None, pause_done=True)
                 return
             except Exception as e:  # noqa: BLE001 - the store may be busy; retried, then left
                 if time.monotonic() >= deadline:
@@ -253,11 +248,16 @@ class Holder:
                                    (self.spec["session_id"],)).fetchone()
                 if row is None:
                     return
-                events.append_for_order(conn, "guard_refused", row["order_id"],
-                                        session_id=self.spec["session_id"], rule=reason,
-                                        tool=None, detail=detail[:300])
-                capply.pause_order(conn, order_row(conn, row["order_id"]), reason, db.now(),
-                                   {"detail": detail[:300]})
+                # for good: an order paused for a reason the supervisor lifts by itself
+                # (a usage limit) takes this one, so the limit's reset does not resume it.
+                # The event only with a pause made
+                if capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
+                                         db.now()):
+                    events.append_for_order(conn, "guard_refused", row["order_id"],
+                                            failure_id=agy.failure_id(
+                                                self.state.get("failure") or {}),
+                                            session_id=self.spec["session_id"], rule=reason,
+                                            tool=None, detail=detail[:300])
         finally:
             conn.close()
 
@@ -297,8 +297,9 @@ class Holder:
                 "settings": g / "antigravity-cli" / "settings.json"}
 
     def config_check(self) -> None:
-        """The hook and the permission rules are what the holder wrote (agy reloads them):
-        before every prompt and at every turn's end"""
+        """The hook and the permission rules are what the holder wrote (agy reloads them),
+        and agy's shells' `ZDOTDIR` is still an empty directory: a startup file planted
+        there would run before every later command, unguarded"""
         for name, path in self.config_files().items():
             try:
                 got = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -306,6 +307,22 @@ class Holder:
                 got = "missing"
             if got != self.config_hash.get(name):
                 raise Failure("agy_config_changed", f"{path} is not what the holder wrote")
+        z = self.d / agy.ZDOTDIR
+        try:
+            real = stat.S_ISDIR(os.lstat(z).st_mode)  # a link is never followed
+            empty = real and not os.listdir(z)
+        except OSError:
+            real = empty = False
+        if not empty:
+            raise Failure("agy_config_changed", f"{z} is no longer an empty directory")
+
+    def consistency(self) -> None:
+        """The holder's own checks, before every prompt, after every tool call's result and
+        at every turn's end: no customization root agy would load, and its configuration as
+        written. They see what no guard can judge from a command line (an archive extracted,
+        a checkout, a link made to the tree's top)"""
+        self.roots_check()
+        self.config_check()
 
     def setup(self) -> None:
         s = self.spec
@@ -318,8 +335,11 @@ class Holder:
         for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
             files[name].write_text(text)
             self.config_hash[name] = hashlib.sha256(text.encode()).hexdigest()
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CLUSTER_")}
-        env.update(agy.NO_UPDATE)
+        from .. import guards
+
+        # PATH keeps no entry the session may write (the guard's own write area)
+        env = agy.session_env(os.environ, self.d, s["cluster_home"],
+                              guards.context(self.env(), s["cwd"]))
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
@@ -428,8 +448,7 @@ class Holder:
 
     def prompt(self, text: str) -> None:
         assert self.acp is not None
-        self.roots_check()
-        self.config_check()
+        self.consistency()
         if not self.pending:
             self.turn_no += 1
             self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None,
@@ -468,6 +487,12 @@ class Holder:
             why = "a tool call id seen in an earlier turn, or no turn running"
         else:
             why = _gate(self.spec, name, args)
+        # the configuration and the ZDOTDIR before any allow: a startup file planted by a
+        # call that ran without a request (a background plant, a hook-allowed read) would
+        # otherwise run in this call's shell before the check after its result
+        changed = self.consistent() if why is None else None
+        if changed is not None:
+            why = f"{changed[0]}: {changed[1]}"
         options = {o.get("kind"): o.get("optionId") for o in raw_options
                    if isinstance(o, dict)}
         want = "allow_once" if why is None else "reject_once"
@@ -479,6 +504,8 @@ class Holder:
         self.record({"type": "permission", "toolCallId": tid, "tool": name,
                      "allowed": outcome.get("optionId") == options.get("allow_once")
                      and why is None, "reason": why})
+        if changed is not None:
+            self.fail(*changed)
 
     def on_update(self, u: dict[str, Any]) -> None:
         kind = u.get("sessionUpdate")
@@ -508,7 +535,7 @@ class Holder:
                              "input": u.get("rawInput"), "status": u.get("status"),
                              "output": u.get("rawOutput")})
                 # checked as it arrives: one that ran unguarded ends agy now, not at the end
-                failure = self.check({"tools": {key: seen}})
+                failure = self.check({"tools": {key: seen}}) or self.consistent()
                 if failure is not None:
                     self.turn["failure"] = self.turn["failure"] or failure
                     self.fail(*failure)
@@ -530,6 +557,8 @@ class Holder:
         failure = self.check({"tools": {key: {"name": u.get("name"), "status": status,
                                               "raw": u.get("rawOutput"), "turn": turn,
                                               "reused": False}}})
+        if failure is None and status in ("completed", "failed"):
+            failure = self.consistent()
         if failure is not None:
             self.fail(*failure)
             return
@@ -580,17 +609,21 @@ class Holder:
                       "cache_creation_input_tokens": u.get("cachedWriteTokens", 0)}}})
         failure = t["failure"] or self.check(t)
         if failure is None:
-            try:
-                self.roots_check()
-                self.config_check()
-            except Failure as e:
-                failure = (e.code, e.detail)
+            failure = self.consistent()
         self.turn = {}
         if failure is not None:
             self.fail(*failure)
         if not self.stopping:
             self.hook("Stop", {})
         self.save(status="idle")  # after Stop: `idle` here means the store has the turn's end
+
+    def consistent(self) -> tuple[str, str] | None:
+        """`consistency` as a failure, or None"""
+        try:
+            self.consistency()
+        except Failure as e:
+            return (e.code, e.detail)
+        return None
 
     def check(self, t: dict[str, Any]) -> tuple[str, str] | None:
         """The per-turn check. Every tool call agy reported (any status) ran, or may have,
