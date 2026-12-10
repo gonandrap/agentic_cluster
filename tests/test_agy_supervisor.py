@@ -41,12 +41,18 @@ class AgyWorld(SupWorld):
         return self.cli(*args)
 
     def end_turn(self, sid: str) -> None:
+        """The turn ends, and its end is recorded: the holder's state, and the turn-end hook's
+        row (`last_hook_at` moves, `working` to `idle`), so a later write to the row is not
+        overwritten by a late hook"""
         d = self.dir(sid)
         n = int(agy._read(d / "state.json").get("turns") or 0)
+        hook_at = self.session(sid)["last_hook_at"]
         self.fake.end_turn(self.conv(sid))
         deadline = time.monotonic() + 20
         while not (int(agy._read(d / "state.json").get("turns") or 0) > n
-                   and agy._read(d / "state.json").get("status") == "idle"):
+                   and agy._read(d / "state.json").get("status") == "idle"
+                   and self.session(sid)["last_hook_at"] != hook_at
+                   and self.session(sid)["state"] in ("idle", "parked")):
             assert time.monotonic() < deadline
             time.sleep(0.05)
 

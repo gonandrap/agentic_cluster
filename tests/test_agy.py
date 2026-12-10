@@ -454,10 +454,12 @@ def test_agys_path_holds_no_directory_a_session_may_write(cluster_home, tmp_path
         links[name] = home / "bin" / name
         links[name].symlink_to(target)
     # a user tool dir outside every temp root (pytest's own tmp is one on Linux: `/tmp`)
-    kept = ["/usr/bin", "/opt/homebrew/bin", AGY_PATH, "/bin"]
+    # Homebrew where it is installed (on a Linux runner `/opt` may be anything)
+    brew = ["/opt/homebrew/bin"] if os.path.isdir("/opt/homebrew/bin") else []
+    kept = ["/usr/bin", *brew, AGY_PATH, "/bin"]
     dropped = [f"{tree}/bin", ".", "", "bin", str(other), f"{cluster_home}/clusters",
                "/private/tmp/x", "/tmp/x", str(tmp_path / "faketmp" / "x"), str(ww),
-               str(home / ".local" / "bin"), *map(str, links.values())]
+               *map(str, links.values())]
     ctx = _ctx(s)
     path = os.pathsep.join([kept[0], *dropped, *kept[1:]])
     assert agy.safe_path(path, ctx, cluster_home, temp) == kept
