@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from cluster import guards
-from cluster.vendors import codex, holder
+from cluster.vendors import codex, codex_holder, holder
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
 
@@ -427,4 +427,14 @@ def test_a_call_with_a_workdir_runs_where_both_gates_judged_it(cluster_home, fak
     assert not (outside / "f.txt").exists()
     r.end_turn()
     assert "failure" not in r.state
+
+
+def test_a_tree_whose_gitfile_names_another_dir_pauses_before_codex_starts(cluster_home,
+                                                                           fake_codex, tmp_path):
+    r = Run(cluster_home, fake_codex)
+    (Path(r.spec["cwd"]) / ".git").write_text(f"gitdir: {tmp_path}\n")
+    with pytest.raises(holder.HolderError) as e:
+        r.start()
+    assert e.value.code == "codex_tree_tampered" and "codex_tree_tampered" in codex_holder.PAUSING
+    assert fake_codex.calls() == []
 

@@ -66,7 +66,8 @@ TERM_WAIT_S = 5.0
 #: CLI is not as verified). Anything else (the app-server exited, a start that failed) is a
 #: session failure: the supervisor treats it as a crashed session
 PAUSING = frozenset({"codex_unguarded_tool_call", "codex_hook_missing", "codex_unverified",
-                     "codex_turn_failed", "codex_malformed_request", "codex_catalog_missing"})
+                     "codex_turn_failed", "codex_malformed_request", "codex_catalog_missing",
+                     "codex_tree_tampered"})
 
 
 #: Notifications that carry no execution: ignored when they name another thread than the
