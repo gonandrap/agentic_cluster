@@ -9,6 +9,7 @@ A bundle is a directory `{manifest.json, agents/<role>.md}`; installed bundles l
 """
 
 import copy
+import functools
 import json
 import os
 import re
@@ -650,10 +651,139 @@ class Composed:
         return path
 
 
+#: The supervisor's environment names that move guarded places, and the hook flag each
+#: travels as: Claude's config dir (`--config-dir` is the cluster's name for it), gh's, the
+#: XDG config home. Read once, from the supervisor's environment, when a session is composed
+#: (`guard_inputs`), and carried in every vendor's session identity: the Claude hook's command
+#: line, the agy hook's command line and launch (gate 2). The one source both vendors' guards
+#: read, so a Claude and an agy session have the same guarded places
+GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLAUDE_CONFIG_DIR",
+               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME"}
+
+
+@dataclass(frozen=True)
+class VendorFacts:
+    """What the guard keeps every session from, for one vendor: plain data on the guard path
+    (the hook imports no vendor module). The adapter reads its own from here: one source"""
+
+    #: The executable
+    cli: str
+    #: Directories under the user's home: no session reads or writes them (`vendor_dir`)
+    home_dirs: tuple[str, ...] = ()
+    #: Directories under the cluster home: the same
+    state_dirs: tuple[str, ...] = ()
+    #: Login files under the user's home (`credentials`)
+    logins: tuple[str, ...] = ()
+    #: Configuration dirs under the user's home that hold a login (`.credentials.json`,
+    #: `.env`) and transcripts (`projects/`): Claude's kind (the guard's `claude_dirs`)
+    config_dirs: tuple[str, ...] = ()
+    #: Guard inputs (`GUARD_FLAGS`) whose value is one more such configuration dir
+    config_env: tuple[str, ...] = ()
+    #: Paths at a tree's top level the CLI loads configuration from (a name, or
+    #: `<dir>/<name>`): created by no session while the CLI is installed (`vendor_config`)
+    tree_roots: tuple[str, ...] = ()
+    #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
+    #: of its shell's environment, and so never expanded by the guard for its sessions
+    shell_scrub: tuple[str, ...] = ()
+    #: Where the bare CLI name is text, not a command: (program, options) means the word
+    #: right after one of `options` of an unknown program `program` (`pytest -k agy`); an
+    #: option `""`: any operand (`make agy` names a target: what a Makefile runs is tree code,
+    #: allowed for any target). Fail closed, installed or not: everywhere else an unknown
+    #: program's word `cli` is run (`nice agy`, `uv run agy`), and a path to it (`./agy`)
+    #: always. The programs with rules of their own (`grep`, `rg`, `git log`, `echo`, `cat`,
+    #: `ls`, ...) judge their arguments themselves
+    text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
+    #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
+    #: holding one (agy: `vendor_files_in_tree`)
+    session_roots: tuple[str, ...] = ()
+
+
+#: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
+#: (docs/vendors.md 4.4)
+VENDOR_FACTS = {
+    "claude": VendorFacts(cli="claude", config_dirs=(".claude",),
+                          config_env=("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")),
+    "agy": VendorFacts(cli="agy", home_dirs=(".gemini",), state_dirs=("agy",),
+                       logins=(".gemini/oauth_creds.json", ".gemini/google_accounts.json",
+                               ".gemini/.env"),
+                       tree_roots=(".agents", ".agent", "_agents", "_agent",
+                                   ".claude/skills", ".gemini/skills", ".cursor/skills"),
+                       shell_scrub=("CLAUDE_CONFIG_DIR",),
+                       text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
+                                  ("make", ("",))),
+                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills")),
+}
+
+#: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
+#: bin dirs, and the user's own (under the session's user home)
+INSTALL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+HOME_INSTALL_DIRS = (".local/bin", "bin")
+
+
+@functools.lru_cache(maxsize=64)
+def cli_installed(cli: str, path: str, user_home: str = "") -> bool:
+    """`cli` is installed: an executable on `path` (the hook's PATH, which is the
+    supervisor's, where it resolves the CLI) or in an install dir (`INSTALL_DIRS`, and
+    `HOME_INSTALL_DIRS` under `user_home`). The one answer the guard uses (once per hook
+    process)"""
+    if shutil.which(cli, path=path) is not None:
+        return True
+    dirs = [*INSTALL_DIRS, *(f"{user_home.rstrip('/')}/{d}" for d in HOME_INSTALL_DIRS
+                             if user_home.startswith("/"))]
+    return any(os.path.isfile(f"{d}/{cli}") and os.access(f"{d}/{cli}", os.X_OK)
+               for d in dirs)
+
+#: Guard inputs a session's shell has, with the value the guard got them as: the guard
+#: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset
+#: one stays unknown (OPAQUE), never empty. `CLUSTER_CONFIG_DIR` is not one: `CLUSTER_*` is
+#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's own (`agy.session_env`)
+SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR")
+
+
+def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, str]
+                   ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...],
+                              tuple[str, ...]]:
+    """(directories, tree roots, login files, configuration dirs) every session is kept from,
+    whatever its own vendor: the union of `VENDOR_FACTS` for each of the session's homes and
+    its guard inputs `env`"""
+    ch = cluster_home.rstrip("/")
+    dirs: list[str] = []
+    roots: list[str] = []
+    logins: list[str] = []
+    configs: list[str] = []
+    homes = [h.rstrip("/") for h in homes]
+    for f in VENDOR_FACTS.values():
+        roots += f.tree_roots
+        dirs += [f"{ch}/{d}" for d in f.state_dirs]
+        for h in homes:
+            dirs += [f"{h}/{d}" for d in f.home_dirs]
+            logins += [f"{h}/{x}" for x in f.logins]
+            configs += [f"{h}/{d}" for d in f.config_dirs]
+        configs += [env[k] for k in f.config_env if env.get(k, "").startswith("/")]
+    return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
+            tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
+
+
+def guard_inputs(environ: Mapping[str, str]) -> dict[str, str]:
+    """The `GUARD_FLAGS` names set in `environ` to an absolute path"""
+    return {k: environ[k] for k in GUARD_FLAGS.values() if environ.get(k, "").startswith("/")}
+
+
+def guard_flags(guard: Mapping[str, str]) -> list[str]:
+    """`guard` (`guard_inputs`) as hook flags"""
+    out: list[str] = []
+    for flag, name in GUARD_FLAGS.items():
+        if guard.get(name, "").startswith("/"):
+            out += [flag, guard[name]]
+    return out
+
+
 def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                  session_id: str | None = None, *, role: str | None = None,
                  branch: str | None = None, user_home: str | None = None,
-                 config_dir: str | None = None) -> dict[str, list[dict[str, Any]]]:
+                 config_dir: str | None = None, guard: Mapping[str, str] | None = None
+                 ) -> dict[str, list[dict[str, Any]]]:
     """The settings file's only hooks: `cluster hook --home <home> --session <id> --role <r>
     --branch <b> --user-home <dir> --config-dir <dir>` on each event, so neither the hook's
     identity nor the paths it guards depend on the process environment (3.6): a `--bg`
@@ -666,6 +796,9 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                         ("config-dir", config_dir)):
         if value is not None:
             command += f" --{flag} {_quote(value)}"
+    rest = guard_flags({k: v for k, v in (guard or {}).items() if k != "CLUSTER_CONFIG_DIR"})
+    for flag, value in zip(rest[::2], rest[1::2], strict=True):
+        command += f" {flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
                                 "command": wait + (
                                     fail_closed(command, cluster_bin, cluster_home)
@@ -780,6 +913,7 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
            "CLUSTER_ROLE": role, "CLUSTER_BRANCH": ctx.branch}
     excludes = (memory_excludes(PurePosixPath(ctx.home), PurePosixPath(ctx.cluster_home))
                 if m["user_memory"] == "exclude" else [])
+    guard = guard_inputs(os.environ)  # the supervisor's (GUARD_FLAGS)
     cluster_part: dict[str, Any] = {
         "permissions": {"defaultMode": m["permission_mode"], "deny": list(spec["deny_tools"])},
         "autoCompactWindow": m["autocompact_window"],
@@ -799,7 +933,9 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
         "disableAllHooks": False,
         "hooks": hook_entries(ctx.cluster_bin, ctx.cluster_home, ctx.session_id, role=role,
                               branch=ctx.branch, user_home=ctx.home,
-                              config_dir=f"{ctx.home.rstrip('/')}/.claude"),
+                              config_dir=guard.get("CLUSTER_CONFIG_DIR",
+                                                   f"{ctx.home.rstrip('/')}/.claude"),
+                              guard=guard),
     }
     settings = deep_merge(deep_merge(m["settings"], spec["settings"]), cluster_part)
     # Replaced, not merged: nothing below the cluster may add to these

@@ -27,6 +27,8 @@ if TYPE_CHECKING:  # the store is never opened by importing this package
 DEFAULT = "claude"
 #: Every vendor name the design knows (docs/vendors.md), in the order they are listed
 KNOWN = ("claude", "codex", "agy")
+#: The guard inputs (`harness.GUARD_FLAGS`): one source for every vendor's session identity
+guard_inputs = harness.guard_inputs
 
 
 class UnknownVendor(VerbError):

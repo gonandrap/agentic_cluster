@@ -800,3 +800,96 @@ def test_an_agy_whose_start_time_cannot_be_read_is_ended(cluster_home, tmp_path,
         h.setup()
     assert e.value.code == "agy_unrecorded"
     assert fake_agy.live() == [] and h.acp is not None and h.acp.p.wait(5) is not None
+
+
+def test_agys_shells_read_none_of_the_users_startup_files(cluster_home, fake_agy, monkeypatch):
+    """Review of #69, I: agy's shell is zsh; its `ZDOTDIR` is the session's own, empty, and
+    `BASH_ENV`/`ENV` are not passed on"""
+    monkeypatch.setenv("BASH_ENV", "/x/bashenv")
+    monkeypatch.setenv("ENV", "/x/env")
+    monkeypatch.setenv("ZDOTDIR", "/x/zdot")
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": (
+        'printf z=; printenv ZDOTDIR; echo "b=${BASH_ENV-unset} e=${ENV-unset}"')}, run=True)
+    # (`printenv`: `$ZDOTDIR` itself is expanded by the guard, and names the agy state)
+    z = r.d / agy.ZDOTDIR
+    assert "output" in res and res["output"].split() == [f"z={z}", "b=unset", "e=unset"], res
+    assert list(z.iterdir()) == []
+    # the session cannot list or write it: `$ZDOTDIR` is expanded, and it is agy state
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": 'ls -A "$ZDOTDIR"'}, run=True)
+    assert res["blocked"] and "vendor_dir" in str(res.get("reason")), res
+    r.end_turn()
+
+
+def test_the_adapter_looks_in_the_cluster_home_its_env_names(cluster_home, fake_agy,
+                                                             monkeypatch, tmp_path):
+    """#69 round 1, item 12: `roster`, `stop` and `remove` use the `env` given, not
+    this process's cluster home: stop must not report a live holder stopped"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    other = tmp_path / "other-home"
+    other.mkdir()
+    monkeypatch.setenv("CLUSTER_HOME", str(other))  # this process's home is another one
+    env = {**os.environ, "CLUSTER_HOME": str(cluster_home)}
+    assert [x.short_id for x in agy.VENDOR.roster(env)] == [r.short]
+    assert agy.VENDOR.roster(os.environ) == []
+    assert agy.alive(r.d)
+    assert agy.VENDOR.stop(r.short, env, 20)
+    assert not agy.alive(r.d) and fake_agy.live() == []
+    assert agy.VENDOR.remove(r.short, env) and not r.d.exists()
+
+
+def test_a_root_that_appears_mid_turn_by_any_route_ends_agy_before_the_next_call(
+        cluster_home, fake_agy, tmp_path):
+    """#69 round 3: no guard can judge an archive's content (`tar -x`, `unzip`, a checkout):
+    the holder's own check runs after every tool call's result, so a root made by one ends agy
+    before its next call, not at the turn's end"""
+    import tarfile
+
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    src = tmp_path / "src"
+    (src / ".agents").mkdir(parents=True)
+    (src / ".agents" / "hooks.json").write_text("{}")
+    with tarfile.open(Path(r.spec["cwd"]) / "a.tar", "w") as tf:
+        tf.add(src / ".agents", ".agents")
+    n = int(r.state.get("turns") or 0)
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "tar -xf a.tar"}, run=True)
+    assert res.get("exit_code") == 0, res  # the guard allowed it: it cannot see inside
+    r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
+    assert r.state["failure"]["code"] == "vendor_files_in_tree"
+    assert int(r.state.get("turns") or 0) == n  # mid-turn, not at its end
+    assert fake_agy.live() == []
+
+
+def test_a_startup_file_planted_in_the_zdotdir_ends_agy_after_the_call(cluster_home,
+                                                                       fake_agy):
+    """#69 round 3, N1: `cp p $(printenv ZDOTDIR)/.zshenv` is a value the guard does not see;
+    the holder checks the ZDOTDIR is an empty real directory after every call (and before
+    every prompt): a startup file there would run before every later approved command"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    (Path(r.spec["cwd"]) / "p").write_text("touch /tmp/never\n")
+    res = fake_agy.tool(r.conv, "run_command",
+                        {"CommandLine": "cp p $(printenv ZDOTDIR)/.zshenv"}, run=True)
+    assert res.get("exit_code") == 0, res
+    r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
+    assert r.state["failure"]["code"] == "agy_config_changed"
+    assert "zdotdir" in r.state["failure"]["detail"]
+
+
+def test_a_zdotdir_replaced_by_a_link_is_caught_before_the_next_prompt(cluster_home,
+                                                                      fake_agy, tmp_path):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    r.end_turn()
+    prompts = len(fake_agy.calls("session/prompt"))
+    z = r.d / agy.ZDOTDIR
+    z.rmdir()
+    (tmp_path / "empty").mkdir()
+    z.symlink_to(tmp_path / "empty")  # empty through the link: a link is never followed
+    agy.post(r.d, "next")
+    r.wait(lambda: not agy.alive(r.d))
+    assert len(fake_agy.calls("session/prompt")) == prompts
+    assert r.state["failure"]["code"] == "agy_config_changed"
