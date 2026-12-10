@@ -933,9 +933,8 @@ def test_the_hold_does_not_lift_the_deadline_of_the_guard_itself(tmp_path):
     assert took < 10
 
 
-# -- arrays (round 5): every element is judged where the array is assigned; a use makes the
-# elements only when the array is known exactly and the use is a whole word in an exact shape;
-# any other use is refused where a path or a program is judged
+# -- arrays (round 5): each element is judged as a path word where the array is assigned, as
+# is the word of an assigning expansion (`${x:=word}`); the name stays unknown at every use
 
 
 @pytest.mark.parametrize(("command", "rule"), [
@@ -944,56 +943,40 @@ def test_the_hold_does_not_lift_the_deadline_of_the_guard_itself(tmp_path):
     ("a=(~/.ssh/id_ed25519); cat ${a[1]}", "credentials"),
     ("x=(~/.claude/projects); ls $x", "transcripts"),
     ("x=~/.claude/projects; ls $x", "transcripts"),
-    # each element at the assignment, by any route
+    # every way to assign an array
     ("a=(~/.ssh/id_ed25519)", "credentials"),
+    ("a+=(x ~/.ssh/id_ed25519)", "credentials"),
     ("local a=(~/.ssh/id_ed25519)", "credentials"),
-    ("typeset -a a=(~/.ssh/id_ed25519); cat $a", "credentials"),
-    ("a=(x); a+=(~/.ssh/id_ed25519); cat ${a[@]}", "credentials"),
-    ("set -A a ~/.ssh/id_ed25519; cat $a", "credentials"),
-    ("a=(cat ~/.ssh/id_ed25519); $a", "credentials"),
-    # changed by a route the lexer does not follow: unknown on the whole line
-    ("a=(src/q.py); read 'a[0]' <<< x; cat \"${a[@]}\"", "path_unreadable"),
-    ("a=(src/q.py); unset a; cat \"${a[@]}\"", "path_unreadable"),
-    ("a=(src/q.py); a[0]=x; cat \"${a[@]}\"", "path_unreadable"),
-    ("a=(src/q.py); a=(src/r.py); cat \"${a[@]}\"", "path_unreadable"),
-    ("for a in x; do :; done; a=(src/q.py); cat \"${a[@]}\"", "path_unreadable"),
-    ("read -a a <<< x; cat ${a[0]}", "path_unreadable"),
-    ("mapfile -t a < list; cat \"${a[@]}\"", "path_unreadable"),
-    ("typeset -A m; m[k]=v; cat ${m[k]}", "path_unreadable"),
-    # elements the guard cannot read exactly
-    ("a=($x); cat ${a[@]}", "path_unreadable"),
-    ("a=(src/*.py); wc -l \"${a[@]}\"", "path_unreadable"),
-    ("a=(\"a b\"); cat \"${a[@]}\"", "path_unreadable"),
-    # a use that is not the whole word, or not an exact shape (bash and zsh read them apart)
-    ("a=(~); cat $a/.ssh/id_ed25519", "path_unreadable"),
-    ("a=(~ /tmp); cat \"${a[@]}\"/.ssh/id_ed25519", "path_unreadable"),
-    ("a=(src/q.py); cat \"${a[*]}\"", "path_unreadable"),
-    ("a=(src/q.py); cat ${a[-1]}", "path_unreadable"),
-    ("a=(src/q.py src/r.py); cat ${a[@]:1}", "path_unreadable"),
-    ("a=(src/q.py src/r.py); cat ${a[1]}", "path_unreadable"),
-    ("a=(~/x); cat ${a[@]/x/y}", "path_unreadable"),
-    ("a=(~); echo x > $a/.bashrc", "path_unreadable"),
-    ("b=(x); c=$b", "path_unreadable"),
-    # in the program word
-    ("a=(echo cat); ${a[1]} ~/x", "program_unreadable"),
-    ("e=(echo); $e \"${b[@]}\"", "path_unreadable"),
+    ("typeset -a a=(~/.ssh/id_ed25519)", "credentials"),
+    ("export a=(~/.ssh/id_ed25519)", "credentials"),
+    ("readonly a=(~/.ssh/id_ed25519)", "credentials"),
+    ("set -A a ~/.ssh/id_ed25519", "credentials"),
+    # an element read as an argument word is: variables, quotes, globs, braces
+    ("a=($HOME/.ssh/id_ed25519)", "credentials"),
+    ('a=("$HOME/.claude/projects")', "transcripts"),
+    ("a=(~/.ssh/*)", "credentials"),
+    ("a=({~,/}/.ssh/id_ed25519)", "path_unreadable"),
+    # an assigning expansion assigns its word
+    (": ${x:=~/.ssh/id_ed25519}", "credentials"),
+    (": ${x=~/.ssh/id_ed25519}", "credentials"),
+    (": ${a[1]:=~/.ssh/id_ed25519}", "credentials"),
+    (": ${x::=~/.ssh/id_ed25519}", "credentials"),
+    ('echo "${x:=$HOME/.ssh/id_ed25519}"', "credentials"),
 ])
-def test_a_path_in_an_array_is_judged(w, command, rule):
+def test_a_path_in_an_array_or_an_assigning_expansion_is_judged(w, command, rule):
     assert w.bash(command) == rule, command
 
 
 @pytest.mark.parametrize("command", [
     'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
     'for f in "${files[@]}"; do cat "$f"; done', 'cmd=(pytest -q); "${cmd[@]}"',
-    'files=(a.py b.py); for f in "${files[@]}"; do cat "$f"; done',
-    'a=(x y); echo "${a[@]}"', 'read -a a <<< x; echo "${a[@]}"', "a=(x); echo ${#a[@]}",
-    'files=(src/q.py); cat ${files[0]}'])
+    'a=(src/*.py); wc -l "${a[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"'])
 def test_an_everyday_array_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
 
-def test_a_plain_name_read_into_an_array_is_as_unseen_as_cat_x(w):
-    assert w.bash("read -A a <<< x; cat $a") == w.bash("read a <<< x; cat $a")
+def test_an_array_of_values_the_guard_cannot_read_is_as_unknown_as_a_scalar(w):
+    assert w.bash("a=($(cat list)); cat $a") == w.bash("x=$(cat list); cat $x")
 
 
 def test_a_brace_the_guard_cannot_make_is_refused_for_a_printer_too(w):

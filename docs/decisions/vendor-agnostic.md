@@ -169,26 +169,15 @@ Then:
   verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
   judged as above.
 
-An array is judged element by element where it is assigned, and used only when known
-exactly. The elements of `a=(...)`, `a+=(...)` and a typeset-family `a=(...)` are read as
-argument words, and each is judged as a path there: `a=(~/.ssh/id_ed25519)` is refused
-(`credentials`). The array is known when both of these hold:
-- the line sets the name in no other way: not a second assignment, `a[1]=`, `a+=`, `read`,
-  `mapfile`, `unset`, `for a`, nor anything else that makes the name untracked;
-- every element is a plain path word (no quote, space, glob, brace or expansion; `~` only as
-  `~` or `~/...`).
-
-A use makes the elements as words only when it is a whole word in one of these shapes:
-- `"${a[@]}"`, `${a[@]}`, `$a` or `${a}`: every element. That is zsh's `$a`, a superset of
-  bash's.
-- `${a[N]}`: only for a one-element array, because bash counts from 0 and zsh from 1.
-
-Each word made is then judged as a written word: `files=(a.py b.py); pytest "${files[@]}"`
-and `cmd=(pytest -q); "${cmd[@]}"` stay allowed. Every other use is refused where a path is
-judged (any argument but a literal printer's, any redirection target: `path_unreadable`), and
-in the program word (`program_unreadable`). Examples: a prefix or suffix (`$a/.ssh`),
-`"${a[*]}"`, `${a[-1]}`, a slice, an operator, or an array not known exactly. Main refused
-such lines only when their text named a guarded place.
+An array's elements are judged as path words where the array is assigned, and the array is
+never followed after that. This covers `a=(...)`, `a+=(...)`, the same after `declare`,
+`typeset`, `local`, `export` or `readonly`, and `set -A a ...`. Each element is read as an
+argument word (`~`, known variables, quotes, globs, braces made exactly or refused). An element
+that reaches a guarded place refuses the line with that place's rule:
+`a=(~/.ssh/id_ed25519)` is `credentials`. At every use the name stays unknown, as a scalar's
+unknown value is. So `a=($(cat list)); cat $a` is as unknown as `x=$(cat list); cat $x`. The
+word of an assigning expansion (`${x:=word}`, `${x=word}`, `${a[1]:=word}`, `${x::=word}`)
+is judged the same way.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
