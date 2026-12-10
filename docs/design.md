@@ -345,7 +345,8 @@ cluster.
 the cluster; docs/client.md "Lead cost"). A cluster in `status`, and `cluster report --order`,
 carry `client_lead`: null when the client has not measured the lead (no loop has read a lead
 transcript), else `{usage` (a reported usage; `api_calls` may be fractional: a call split between
-n orders counts 1/n, kept exactly by the client and rounded to 4 places here), `subagent_usage`
+n orders counts 1/n, kept exactly by the client and rounded to 4 places here; the text form shows it whole, `~` marking a
+rounded share), `subagent_usage`
 (the part the lead's subagents spent; additive, the same part as its own line: `subagents: {usage,
 by_model, estimated_usd}`: cold reviewers of the final PR and the like), `by_model` (`{model: {input, output, cache_read,
 cache_write, cache_write_5m, cache_write_1h, cache_write_unsplit, api_calls}}`), `sessions`

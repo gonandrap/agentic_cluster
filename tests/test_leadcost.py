@@ -568,9 +568,45 @@ def test_the_report_prints_the_client_lead_line_and_footer(cluster_home, capsys)
                 "api_units": leadcost.API_UNIT}}}}, "transcripts": {}}
     main(["report", "--order", "o-1"])
     text = capsys.readouterr().out
-    assert "client lead: 1.5 calls" in text
-    assert "project lead (all orders): attributed 1.5 calls" in text
+    # a call split between orders is kept exactly in the JSON; the text shows a whole count
+    assert "client lead: ~2 calls" in text
+    assert "project lead (all orders): attributed ~2 calls" in text
     assert "unattributed 1 calls ~-" in text  # an unknown model is never priced
+
+
+def test_the_report_text_never_prints_a_fraction_of_a_call(cluster_home, capsys):
+    """A call of a session seen for three projects is split between them (1/3 each): the
+    JSON keeps 62.6667 exactly, the text shows ~63 calls, not "62.6667 calls" (#54 review)"""
+    from cluster.cli import main
+
+    conn = db.connect()
+    rows.order(conn, "o-1", state="running")
+    conn.close()
+    zero = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache_write_5m": 0,
+            "cache_write_1h": 0, "cache_write_unsplit": 0}
+    state = StateFile(cluster_home / "client")
+    with state.transaction() as data:
+        data["lead_usage"] = {"read_at": NOW, "orders": {"o-1": {"project": "p", "by_model": {
+            MODEL: {**zero, "api_units": 0}}, "sessions": [SID]}},
+            "ignored": {"p": {"by_model": {MODEL: {
+                **zero, "api_units": leadcost.API_UNIT * 188 // 3}}}},
+            "transcripts": {}}
+    main(["report", "--order", "o-1", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["client_lead_project"]["ignored"]["api_calls"] == 62.6667
+    main(["report", "--order", "o-1"])
+    text = capsys.readouterr().out
+    assert "other sessions naming no order (ignored) ~63 calls" in text
+    assert "62.6667" not in text
+
+
+@pytest.mark.parametrize(("v", "shown"), [
+    (None, "-"), (0, "0"), (3, "3"), (3.0, "3"), (1.5, "~2"), (2.5, "~3"), (62.6667, "~63"),
+    (0.3333, "<1"), (1234, "1234")])
+def test_a_call_count_is_shown_whole(v, shown):
+    from cluster import report
+
+    assert report.shown_calls(v) == shown
 
 
 def test_client_loop_children_record_nothing(monkeypatch, cluster_home, claude_home):
