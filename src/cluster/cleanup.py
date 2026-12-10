@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Cleanup of a finished cluster (design 2.4, "Cleanup")
 
 `merged` and `cancelled`: stop and remove sessions, close open PRs based on the integration
@@ -141,3 +142,7 @@ def cleanup(conn: sqlite3.Connection, order_id: str, *, purge: bool = False,
             conn.execute("UPDATE orders SET cleaned_at = ? WHERE order_id = ?", (ts, order_id))
             events.append_for_order(conn, "cleaned", order_id, ts=ts, removed=removed)
     return {"ok": True, "order_id": order_id, "removed": removed}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The event log and its cursor (design 2.3, 3.1)
 
 Events are appended in the same transaction as the change they report. A consumer's cursor is
@@ -25,7 +26,7 @@ TYPES = frozenset({
     "ready_for_main", "merged", "guard_refused", "learning", "stalled", "cleaned",
     "queue_error", "guard_unavailable", "ci_not_reported", "ci_check_skipped",
     "client_feedback", "reviewed", "reopen", "order_wait", "review_redrive", "guard_unknown",
-    "final_read_failing", "stall_cleared",
+    "final_read_failing", "stall_cleared", "claude_unscoped",
 })
 MAX_LIMIT = 1000
 
@@ -120,3 +121,7 @@ def tail(conn: sqlite3.Connection, n: int, project: str | None = None,
 
     hi, found = db.retrying(last, db.deadline_of(conn), "events", conn)
     return {"events": [envelope(r) for r in reversed(found)], "next_after": hi}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

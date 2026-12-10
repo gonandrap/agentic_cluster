@@ -158,6 +158,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`, `worker_idle`, additive `review_stuck`, `turn_error`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr`; `worker_idle` (3.11, once per idle turn of a running task's worker); `review_stuck` (3.10, once per PR head past its re-drives): also `pr, head_sha, redrives, why`; `turn_error` (3.10, once per session past its error re-drives): also `redrives, error`. `minutes` counts unpaused time only |
 | `stall_cleared` | additive: the end of a `blocked` / `stalled` flag episode (`sessions._watch`): `session_id, role, task_id, reason, since` (the flag's `stalled` event time), `last_seen` (last seen flagged), `until` (first seen not), `why` (`activity`, `unblocked`, `session_gone`, `not_live`, `resting`, `usage_limit`, `lead_waiting`, `superseded`, `restart`, `order_paused`), `end_estimated` (a restarted supervisor guessed the end: the report keeps its time apart, never in blocked / stalled). Read only by the report; changes no decision; consumers that do not know it ignore it |
+| `claude_unscoped` | additive: a `claude --bg` call from inside a cluster unit ran without a scope of its own (`unit, reason`): a Claude Code daemon it starts lives in that unit and dies with its next stop, with every session it hosts. `cluster doctor` reports it until a later call gets its scope; `cluster upgrade` refuses while such a process is live (design 3.2 "Upgrading while sessions work"). Consumers that do not know it ignore it |
 | `review_redrive` | additive (3.10 "Review re-drive"): `task_id, pr, head_sha, session_id` (the reviewer that would not act), `action` (`woken`: mailed its assignment; `respawned`: ended, a fresh reviewer spawned), `reason` (`resumed`: idle since before the order's last resume; `api_error`; `usage_limit` (one whose reset passed); `idle`; `ended`, `lost`: gone without a verdict), `detail, redrives` (the count for this head, this one included) |
 | `final_read_failing` | additive (3.10 "Reading the PR to `main`"): `pr, state, since, fails, error`: the supervisor's read of the PR to the default branch has failed in a row for an hour (`queue.READ_FAIL_REPORT_S`); once per streak; `cluster doctor` lists the order under `final_read_failing` with a problem line until a read answers |
 | `order_wait` | `phase` (`started`, `ended`), `since, edges, on` (the holding edge ids and the orders they point at); `until, waited_s, paused_s, reason` on `ended` (`until`: when the last holding edge stopped holding, its drop or its target's merge, so a merge during a pause ends the wait then; `waited_s` unpaused time only) (`ready for main`, `left finishing for <state>`): an order held at `finishing` by other orders (2.5, 3.9), recorded by the merge queue once per wait |
@@ -459,33 +460,74 @@ as gaps, never as backfilled numbers. Fields:
 | `ready_for_main_s` | unpaused time at `ready_for_main`, waiting for the human merge |
 | `working_s` | `wall_s` minus the union of the spans above (held before release, paused, at `ready_for_main`, waiting on orders), each second counted once where they overlap |
 | `usd_total` | the priced parts summed; null, never 0, when no call could be priced |
-| `usd_complete` | every call read was priced and no gap can hide dollars: false whenever `known_gaps` holds any reason but `order_still_running` and `no_usage_measured` (else `usd_total` is the priced part and `known_gaps` says why; the text listing marks it `*`) |
+| `usd_complete` | nothing is missing from `usd_total`: every session that worked on the order (the cluster lead, workers, reviewers, the integrator and all their subagents) is counted and priced, and the project lead's turns that NAME this order are counted and priced. It says nothing about the project lead's usage that names no order: that is a project figure (`report --orders`' `reconciliation.projects`), never a gap of an order. True when every call read was priced and `known_gaps` holds no reason that makes the figure incomplete (the list below says which do: all but `no_usage_measured`; an order not yet ended is incomplete, `order_still_running`, its figure still growing). Else `usd_total` is the priced part and `known_gaps` says why; the text listing marks it `*`. Not the same as `estimated`: complete = nothing missing, estimated = some of it is apportioned or list-priced |
 | `usd_cluster` | the cluster roles' part |
 | `usd_by_role` | `{lead, workers, reviewers, integrator, client_lead}` (and any other role by name): `{usd, subagents, sessions}`; `usd` includes its `subagents` part; 0.0 for no call, null for calls none of which is priced |
 | `roles` | per cluster role: `{sessions, usage, usd, own: {usage, by_model, usd}, subagents: {usage, by_model, usd}}` |
 | `client_lead` | null when not measured, else `{usage, by_model, usd, subagents: {usage, by_model, usd}}` (the project lead's share, its own subagents apart) |
 | `tokens_by_class` | `{input, cache_read, cache_write, cache_write_5m, cache_write_1h, output, api_calls}` over every contributor (calls may be fractional: the client lead's) |
 | `models` | per model: its counts and `estimated_usd` |
-| `estimated` | true when any part is an estimate or split share (the client lead's turn attribution); the cluster sessions' own and subagent transcripts are measured |
+| `estimated` | true when any part is an estimate or split share: the client lead's share is apportioned (each lead turn's cost split equally among the orders it names), so it stays `estimated` even when `usd_complete` is true; the cluster sessions' own and subagent transcripts are measured. Every dollar is a list-price estimate either way |
 | `coverage` | `contributors` (each session `{kind: session}`, each counted session's `{kind: subagents}` (with `files, missing, skipped_lines, uncounted, capped_files, capped_bytes, pending_files, pending_bytes, lost_files, lost_bytes, error`), and `{kind: client_lead}`, each with `status`: `measured`, `partial` or `missing`, and its `gaps`), `sessions`, `sessions_with_usage`, `sessions_ratio`, `calls_read`, `calls_priced`, `calls_priced_ratio` |
 | `known_gaps` | sorted reasons, below |
 | `lead_spend` | the cluster lead's spend `waiting` (paused, held in place, waiting on other orders, at `ready_for_main`) versus `working` (`{api_calls, input, cache_read, cache_write, output, usd, usd_complete}` each), `unplaced` (`{api_calls, usd}`: lead calls with no time to place them, e.g. counted before `counted` existed), `estimated: true`, `method`. Each counted chunk of a lead transcript (a `session` event's `counted`) is spread evenly over `calls_first_at`..`calls_last_at` (else placed at the event's time), each lead subagent file over its first..last call; the share inside waiting time is `waiting`. A chunk's dollars: at its model's prices when the session ran one model, else its share by calls of the session's dollars |
 | `prices_as_of` | the price table's date |
 | `phases` | additive: the order's life split into phases, net of pauses ("Order phases", below) |
 
-`known_gaps`: `session_without_transcript` (a session with no counted usage), `pre_feature_session`
-(counted before per-model counts: tokens kept, not priced), `model_unpriced`, `cache_write_unsplit`
-(cache writes without their 5m/1h split: not priced), `subagents_not_counted` (a session whose
-subagents were never read: its order ended before subagent counting existed), `subagents_pending`
-(bytes not read yet, read at the next ticks), `subagents_lost` (bytes of a file known and never read, gone, truncated or replaced),
-`subagents_capped` (a file past `subagent_file_cap`: its rest
-is never read), `subagents_unreadable` (a subagent file never read, or a read error),
-`subagents_uncounted` (past the per-order id bound), `skipped_lines` (a subagent file's or the project
-lead's), `client_not_measured` (no client state), `lead_not_sighted` (the client measured the lead
-but nothing was attributed to the order), `lead_transcript_missing`,
-`lead_turns_unattributed_in_project` (the project lead has turns naming no order: some may be
-this order's), `lead_calls_uncounted` (past the client's id bound), `order_still_running`,
-`no_usage_measured`.
+`known_gaps`, each with whether it makes `usd_complete` false ("incomplete") or not:
+
+| Gap | Meaning | Incomplete |
+|---|---|---|
+| `session_without_transcript` | a cluster session with no counted usage | yes |
+| `pre_feature_session` | counted before per-model counts: tokens kept, not priced | yes |
+| `model_unpriced` | a model the price table does not list: its calls are not priced | yes |
+| `cache_write_unsplit` | cache writes without their 5m/1h split: not priced | yes |
+| `subagents_not_counted` | a session whose subagents were never read (its order ended before subagent counting existed) | yes |
+| `subagents_pending` | subagent bytes not read yet, read at the next ticks | yes (until read) |
+| `subagents_capped` | a subagent file past `subagent_file_cap`: its rest is never read | yes |
+| `subagents_lost` | bytes of a subagent file known and never read, then gone, truncated or replaced | yes |
+| `subagents_unreadable` | a subagent file never read, or a read error | yes |
+| `subagents_uncounted` | subagent calls past the per-order id bound | yes |
+| `skipped_lines` | over-long lines skipped in a subagent file of the order's sessions, in a project lead transcript in a period overlapping the order's life, or in a lead subagent file spawned by a turn naming the order (below) | yes |
+| `client_not_measured` | no client state: the client lead's share is unknown | yes |
+| `lead_not_sighted` | the client measured the lead but nothing was attributed to the order | yes |
+| `lead_transcript_missing` | a project lead transcript gone with data possibly never counted, from a period overlapping the order's life (below); one seen read to its end and quiet for a day before it went lost nothing and is no gap | yes |
+| `lead_calls_uncounted` | project lead calls past the client's id bound whose turns named the order, or calls of unknown turns counted while the order lived (below) | yes |
+| `lead_subagents_lost` | a project lead subagent file gone with data possibly never counted, spawned by a turn naming the order (by time when that turn is not known) (below) | yes |
+| `order_still_running` | the order has not ended: its figures still grow | yes, until it ends. A `cancelled` or `failed` order with everything counted is complete, like a merged one: its cost is final |
+| `no_usage_measured` | no call was measured for the order | no (`usd_total` is null) |
+
+What the client lost of a project lead's transcripts and their subagent files is a gap only of the
+orders it could concern (`leadview.lost_gaps`), never of every order of the project for good.
+
+- A file found gone (`gone_at`) counts as read to its end only when the last read that saw it had
+  read it to its end, with no open turn, and it had then been unmodified for `GONE_QUIET_S` (one
+  day: `quiet`). Claude Code's retention (`cleanupPeriodDays`, whole days) deletes only files idle
+  that long. A file gone otherwise may have grown after the last read: the data it possibly took
+  covers the period from that read's view of it (its mtime then; the last line read when bytes
+  were left unread; an open turn's start when earlier) to the time it was found gone
+  (`lost_periods: [{from, until}]`, `from` null when unknown). With the loop polling every minute
+  that period is normally short. The one loss no rule can see: a file seen quiet for a day,
+  appended to, then deleted before the next read.
+- Over-long lines skipped in a lead transcript keep the period they were written in
+  (`skipped_spans`: after the last line read before them, up to the file's mtime).
+- A lead subagent file gone with data possibly uncounted (`lead_subagents_lost`), or with
+  over-long lines skipped (`skipped_lines`), concerns exactly the orders of the turn that spawned
+  it, by time only when that turn was not known yet.
+- Calls past the id bound keep the orders their turns named (`named`: a turn naming none is no
+  order's).
+
+A period concerns an order when it overlaps the order's life: from its push to the later of its
+end (now while it runs) and the client's last counted lead call naming it, widened by `SKEW_S`
+(5 minutes) on both sides for clock skew between the client and the store, and after the end by
+the client's `lead_settle_minutes` (recorded as `lead_usage.settle_s`; 10 minutes when absent),
+the time a lead usually takes to wrap up an order. Lead turns naming an order later than that
+tail are counted when read, but cannot be detected when lost. An unknown start counts as
+overlapping every order pushed before its end; data a client marked before it kept these fields
+counts up to the time it is next read. So an order is never complete when lost data could name
+it, and orders pushed after the loss are not marked. The project lead's turns naming no order are
+not a gap (the former `lead_turns_unattributed_in_project` is gone): they are no order's by
+definition, and `report --orders` reports them once per project.
 
 **Order phases** (additive; `src/cluster/phases.py`; `cost.phases`). Every second from the
 order's push to its end (now while it runs, `open: true`) is in exactly one phase, the first rule
@@ -593,7 +635,7 @@ episodes_end_estimated}, review: {blocked, stalled, active, blocked_episodes, st
 episodes_end_unknown, end_estimated, episodes_end_estimated}}`, each time figure in the same `{orders, total_s, mean_s,
 median_s, excluded_null}` form and each count a sum.
 
-`report --orders` adds `reconciliation: {cluster, client_lead}`. `cluster` (`kind: sum_of_parts`): per project and
+`report --orders` adds `reconciliation: {cluster, client_lead, projects}`. `cluster` (`kind: sum_of_parts`): per project and
 `overall`, `store` (every cluster-session call of the listed orders, own transcripts and
 subagents, summed straight from the store) against `sum_over_orders` (the cost objects'
 roles), `balanced` when equal. It checks the cost objects' arithmetic, not the counters: that the
@@ -604,6 +646,24 @@ other_sessions, ignored, uncounted`, their `sum`, `attributed_to_listed_orders` 
 `estimated_usd`; `overall` the same over every project plus `read` (the client's independent count
 of every distinct call read, `lead_usage.read`; on a client state from before it, it starts from
 the buckets' sum, `read_since`) and `balanced` (the sum equals `read` exactly, tokens and calls).
+
+`projects` (additive; nothing disappears by moving lead usage off the orders): `period: {orders:
+"pushed in the window", client_lead: "all_time"}`, `client_lead_read_at`, and per project (and
+`overall`, the listed projects summed) `orders` (the listed orders' `tokens_by_class` and
+`usd_total` summed, `orders`, `orders_usd_complete`), `lead_not_tied_to_an_order` (the project
+lead's turns naming no order: `{usage: {input, cache_read, cache_write, output, api_calls}, usd,
+estimated_usd, unpriced_models, period: "all_time", read_at, measured}`), `leftovers` (every
+project-level part no listed order holds, each `{usage, usd}`: `lead_not_tied_to_an_order`,
+`lead_on_unlisted_orders` (lead turns naming orders outside the window), `other_sessions`,
+`ignored`, `uncounted`), `sum_of_parts` (orders + leftovers), `reconciled_total` (rebuilt apart
+from the cost objects: every cluster session of the listed orders straight from the store, own
+transcript and subagents, plus every client-lead call of the project), `difference_usd` and
+`balanced` (tokens, calls and calls priced equal on both sides, dollars within a cent, or null on
+both). Each part is `{usage, usd, calls_priced, usd_partial}`: `usd` the priced part, null (never 0)
+when the part has calls and none could be priced, `usd_partial` when only some were; the text
+listing shows `- (unpriced)` and `(partial)`. The text listing prints one "lead usage not tied to an order" line per
+project and the identity per project and overall. `report --order`'s `client_lead_project` adds
+`scope: "all_time"`.
 
 ## 3. Internals
 
@@ -798,8 +858,9 @@ as they start and remove it as they exit. A record names its process exactly: th
 start time (`/proc/<pid>/stat` field 22), so a pid the kernel has since given to another program
 is not taken for it. `cluster doctor` lists the live ones as `processes` and reports each one
 still running another commit than the installed package (a problem line: restart it).
-`cluster upgrade` (README "Upgrading") installs another commit at a quiet moment and restarts
-the units around it, one upgrade per home at a time (`upgrade.lock`). From the SIGTERM it sends
+`cluster upgrade` (README "Upgrading") installs another commit and restarts the units around
+it at once, one upgrade per home at a time (`upgrade.lock`); it waits for a quiet moment only
+when asked (`--wait-quiet MIN`). From the SIGTERM it sends
 a unit on, the upgrade owns bringing that unit back: a slow exit is waited for, then escalated
 to `systemctl --user stop`, and every way out (done, failed, rolled back, Ctrl-C, SIGTERM,
 SIGHUP, an unexpected error) ends with a working commit installed and each unit it stopped
@@ -807,6 +868,43 @@ started again, or names the unit left down (`down`) with the command to start it
 target installed already, it restarts only the services doctor reports on an older commit.
 It fails its check on an old-commit process only when that process is the `MainPID` of a unit
 it started; any other one is a note.
+
+**Upgrading while sessions work.** Sessions are `claude` processes of the Claude Code daemon;
+the supervisor and the client loop only start, resume, stop and observe them, so an upgrade
+changes what the supervisor does next, not what a session is doing. Before anything stops,
+the upgrade refuses when a `claude` process (the daemon, a session) runs inside a unit it is
+about to stop (`units.claude_in_units`, from `/proc/<pid>/cgroup`; `--allow-kill-sessions`
+proceeds), builds the new commit into a uv tool directory of its own
+(`$CLUSTER_HOME/versions/<commit>`, kept; its `direct_url.json` gives the full commit of a
+short `--to`), and refuses a commit that raises the store's schema version unless
+`--wait-quiet` or `--allow-schema-change` (row (f)). It then records the sessions `working`
+or `spawning` (`working_at_stop`), stops client then supervisor, makes the new build live,
+and starts them; `outage_s` runs from the first unit's SIGTERM to the supervisor's first
+verified tick on the new code (the build excluded). Making it live is one `rename(2)`: the
+`cluster` the units and hooks run (`~/.local/bin/cluster`, a symlink uv made) is pointed at
+the staged entry point through a temporary symlink and `os.replace`; a process starting
+`cluster` resolves either the old tree or the new one, each complete and never written again.
+The previous tree stays, so a rollback is one rename back (no network, no build); every
+other version is removed after a verified upgrade. Measured with uv 0.11 in a scratch
+`UV_TOOL_DIR`: a loop running the entry point across three flips ran 45 times, every run
+exit 0 with v1 or v2. When `cluster` is not a symlink (an install by other means), the
+install falls back to `uv tool install --force` in place under `$CLUSTER_HOME/upgrade.swap`,
+which is not atomic: uv empties the live tool directory and fills it again (the entry point
+missing for about half a second, then present before every module is), and the report says
+so; row (b) holds either way. What each moment of the outage does to a session:
+
+| Situation | What happens | Why it is safe, or what was changed |
+|---|---|---|
+| (a) A session's process when a unit stops | Sessions run under the Claude Code daemon. A `claude --bg` that finds no daemon starts one as its own descendant, in the caller's cgroup: from the supervisor, inside `cluster-supervisor.service`, where the unit's stop (`KillMode=mixed`: SIGKILL to what is left once the main process exits) killed the daemon and every session it hosts. A daemon a user's terminal started was never at risk. | Changed: a `--bg` call made from inside a cluster unit runs under `systemd-run --user --scope` (`units.scope_prefix`), so the daemon it may start lives in a scope of its own. No scope possible (no `systemd-run`, or it failed before running the call): the call runs plain, once, and loudly: a `claude_unscoped` event and `$CLUSTER_HOME/run/claude-unscoped.json`, which `cluster doctor` reports as a problem until a later call gets its scope. `cluster doctor` also lists every `claude` process inside a cluster unit (`claude_in_units`, a problem line each), and `cluster upgrade` (and its `--dry-run`) refuses to stop a unit holding one, naming each, unless `--allow-kill-sessions`. Tested on a fake `/proc` (`units.PROC_ROOT`). |
+| (b) PreToolUse while the package is replaced | The `cluster` entry point is missing (127), or present with modules missing or half written: the hook cannot import, or raises before deciding. | Changed: an allow is explicit. A module cut at a line break that still compiles defines a function whose body ends early: it returns None, `sys.exit(None)` is 0, and the old `FAIL_CLOSED` passed 0 through (23 such cuts of `hook.py` and `cli.py` allowed a push to the default branch, a write to `/etc`, a touch or rm of the marker). Now the PreToolUse command sets `CLUSTER_HOOK_ALLOW_EXIT=42` (`harness.ALLOW_ENV`, an environment variable: code from before the protocol drops inherited `CLUSTER_*` names when the identity flags are given, so it is never handed an argument it would refuse as malformed); `hook.main` returns 42 only when the decision returned exactly 0 and every loaded `cluster` module ran to its last line (`END_OF_MODULE = True`, `hook.complete`); the wrapper (`harness.fail_closed`) maps 42 to 0, 2 to 2, and everything else to 2 with a message that the tool is mid-upgrade or broken. Exit 0 alone is an allow only on positive proof that a complete package from before the protocol answered (version skew: a rollback, or `--to` an older commit, under sessions composed by this code): the package directory beside the resolved entry point has `cli.py` and `hook.py` and no module whose line is `# cluster hook protocol 1`. Every module of this code starts with that line, so any prefix of one that still imports has it, and `uv tool install` empties the package directory before it fills it, so one install never mixes versions: no install of this code, complete or cut short, can show the proof. That allow is loud: a stderr line on each call, a line in `$CLUSTER_HOME/run/hook-fallback` that `cluster doctor` counts (`hook_fallback`, a problem line while there were any in the last day), and the upgrade's report says when the live install predates the protocol (`hook_protocol`). The proof is read after the hook exits: an in-place reinstall of an older package completing between the two (a fraction of a second, only on the non-symlink path) is the one window where the older package's own looseness applies. With the symlink switch there is no half-written package to run, but this holds regardless. Tested against the real hook of `1c35d50` under settings composed by this code (each call decided as that commit's own settings decide it), and the truncation scan runs through this path. Tested (`tests/test_guard_truncation.py`): every module on the guard's import path cut at every line break (each compiling cut against all four refused actions, cuts that compile to identical code once; every non-compiling cut checked to fail on import and every 40th run against one action), through the real composed command: none allowed; the same test fails on the code before. Every hook command also first waits while `upgrade.swap` is present (at most `harness.SWAP_WAIT_S`, 15 s; a marker over 2 minutes old is ignored), so a call during the swap is decided by the new package instead of refused; the refusal text now says to retry. |
+| (b) PostToolUse, Stop, StopFailure during the swap | They exit 127 (Claude Code: a non-blocking error) and record nothing: a lost Stop left the row `working` while the session sat idle (no mail by resume, a `stalled` flag after `STALL_S`). | Changed: the same marker wait, so the hook runs on the new package. Sessions composed before this change have no wait until their settings are written again (spawn, `recompose` before a resume). |
+| (b) The git pre-push hooks | Shell scripts in `$CLUSTER_HOME/hooks`, run by git, calling no `cluster`; rewritten by temp file and rename (`prepush._write_executable`). | Unaffected by the swap or by the loops being down. |
+| (b) Hooks and session verbs need the supervisor? | No: they read and write the store (SQLite, WAL) and files; there is no socket, lock or writer process they wait on. | Hook records, `delivered`, `review`, `ask`, `answer`, `complete` land in the store during the outage. |
+| (c) A spawn in flight at the stop (`spawning`, no Claude id yet) | The graceful stop (SIGTERM, PR 44) lets the stage in flight finish its step: the `claude --bg` call and the id record complete. Past the stop timeout the unit is SIGKILLed: the row keeps its claim (`stalled_at`) and no id. | Recovered: the restarted supervisor's reconcile adopts the session by its unique name; the claim keeps any other caller from starting it again; a claim with no session is judged only after `CLAIM_HOLD_S`. Tested: adopted after a restart with empty memory, started once. |
+| (d) Events a session emits during the outage (turn end, verdict, PR delivered, question, answer delivered) | Written by the hook or the verb into the store (`sessions`, `events`, `questions`, `messages`). | Read by the first tick after the start; nothing lives only in the supervisor. |
+| (e) Supervisor memory lost at the restart | `pidless_since`, `blocked_since`: windows start again (a later resume or `blocked` report, not a wrong one). `episodes`: rebuilt from events (`_resume_episodes`, `_end_while_down`). `turns`: each session read again from its stored transcript offset (`record_usage`, compare-and-set): nothing counted twice. `error_turns`: transcripts read again; the redrive's owe/pay is in meta per turn (`redrive.session_key`), so no second mail. `subagents.Counter`: durable totals in meta. Queue threads: given `stop_grace_s` to finish their step; the queue's lease and intent (a killed `gh pr merge`, `gh pr update-branch`) are in the store and finished next tick, as after a crash. | Re-derived or harmlessly repeated; no change. |
+| (f) The schema while sessions write | The first `db.connect` of the new code migrates under `BEGIN IMMEDIATE` (additive: new columns with defaults by `ALTER TABLE`, `ADDITIVE_INDEXES`); a writer waits on the lock within its busy deadline. A process of the old code that opens the store after that (one started before the swap) gets `schema_too_new`. | Changed: the upgrade does not let a hook migrate the store unasked. It reads the staged commit's schema version (its own interpreter) before anything stops, and refuses a raise unless `--wait-quiet MIN` (no session acting) or `--allow-schema-change`; a side it cannot read (the store's version, or a staged build that does not report one) counts as a possible raise, and the refusal names that side. Allowed: hooks are a fresh process per call, so after the switch they run the new code and the first one migrates; an old PreToolUse that hits `schema_too_new` refuses (fail closed, retried); an old Post/Stop loses one record, as in (b); a lead's `cluster wait` started on the old code fails and is run again; a failed verify after a schema move restores the store copy after switching back to the previous code (under either flag; without one, and without a copy, the rollback is refused as before). The upgrade itself does not run the migration in a controlled window: hooks of working sessions open the store as soon as the new code is live, so it could not be the first. |
+| (g) A lead's or the user's client command during the outage (`cluster client push`, `answer`, `pause`, `resume`) | Each is its own `cluster` process writing the store (commands, questions); the loops apply commands on their next tick. During the half second of the swap the command fails to start (127 or an import error) before any write. | Fails cleanly and is retried; nothing half-applies (each write is one transaction). |
 
 ### 3.3 Clone, branches, trust
 

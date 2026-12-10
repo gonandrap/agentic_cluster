@@ -1,4 +1,4 @@
-"""Smoke-check the agy adapter's assumptions against the real CLI (docs/vendors.md 4.6).
+"""Smoke-check the agy adapter's assumptions against the real CLI (docs/vendors.md 4.4).
 
     uv run python scripts/probes/vendor_smoke.py agy [--model M] [--keep] [--scratch DIR]
 

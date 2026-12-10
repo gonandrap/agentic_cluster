@@ -57,7 +57,12 @@ idle for `settle_seconds`. Every call is counted at most once across all transcr
 `message.id` (`Seen`: a fork or a resumed session copies earlier messages, ids included, into a
 new file). A file that is not the one read before (another inode, shorter, or other bytes just
 before the offset) is read again from its start (`resets`): its copied calls are skipped by id.
-A line longer than `MAX_LINE` is skipped (`skipped_lines`); a missing file is marked `missing`.
+A line longer than `MAX_LINE` is skipped (`skipped_lines`, the period it was written in:
+`skipped_spans`); a missing file (a lead transcript or a lead subagent file) is marked `missing`,
+with when it was found gone and the period of data it may have taken uncounted (`_gone`:
+`gone_at`, `lost_periods`; none when it had been seen read to its end and quiet for
+`GONE_QUIET_S`). Calls past the id bound keep the orders
+their turns named (`_named`). The report makes each a gap only of the orders it could concern.
 Cache reads of a long-lived lead are large on every call: they are its real cost and are kept,
 apart, as everywhere.
 """
@@ -613,7 +618,7 @@ def _advance(path: Path, cur: dict[str, Any], budget: int
             capped = capped and end < st.st_size
             cur.update(offset=end, ino=st.st_ino, tail=_tail(f, end), skipping=skipping,
                        skipped_lines=int(cur.get("skipped_lines") or 0) + skipped,
-                       mtime=st.st_mtime, missing=False)
+                       mtime=st.st_mtime, missing=False, size=st.st_size)
     except OSError:
         cur["missing"] = True
         return None
@@ -654,6 +659,25 @@ def _bucket(acc: dict[str, Any], model: str, counts: dict[str, int], i: int, k: 
             m[name] = int(m.get(name) or 0) + n
 
 
+#: Order ids an `uncounted` record keeps; past it the record names none (`named_overflow`)
+MAX_NAMED = 1000
+
+
+def _named(rec: dict[str, Any], orders: list[str], now: float) -> None:
+    """An `uncounted` record's `named`: the orders its calls' turns named (a turn naming none
+    is no order's). A record from before `named` keeps `named_unknown_until`: its earlier calls
+    could be any order's up to then"""
+    if "named" not in rec:
+        rec["named"] = []
+        if rec.get("by_model"):
+            rec["named_unknown_until"] = float(rec.get("last") or now)
+    named = set(rec["named"]) | set(orders)
+    if len(named) > MAX_NAMED:
+        rec["named_overflow_until"] = now
+        named = set(rec["named"])
+    rec["named"] = sorted(named)
+
+
 def _emit(ctx: _Ctx, t: dict[str, Any], orders: list[str],
           calls: Iterable[tuple[str, str, dict[str, int]]], sub: bool) -> None:
     """Count each call not counted before (by id, across every transcript). Every call read
@@ -678,6 +702,8 @@ def _emit(ctx: _Ctx, t: dict[str, Any], orders: list[str],
         targets: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
         if taken == "full":
             targets = [(ctx.usage["uncounted"].setdefault(p, {}), None) for p in projects]
+            for rec, _ in targets:  # whose they could have been (`_named`)
+                _named(rec, orders, ctx.now)
         elif orders:
             for oid in orders:
                 project = _project_of(ctx.data, oid)
@@ -814,19 +840,121 @@ def _feed(ctx: _Ctx, t: dict[str, Any], obj: dict[str, Any], pats: list[Alias]) 
 
 def _read_main(ctx: _Ctx, path: str, t: dict[str, Any], pats: list[Alias], settle_s: float,
                budget: int) -> int:
+    if t.get("skipped_lines") and "skipped_spans" not in t:
+        # skipped before their times were kept: some time up to now
+        t["skipped_spans"] = [[None, ctx.now, int(t["skipped_lines"])]]
+    before = int(t.get("skipped_lines") or 0)
+    after_ts = t.get("read_through")
     got = _advance(Path(path), t, budget)
     if got is None:
+        _gone(ctx.now, t)
         return 0
+    t.pop("gone_at", None)  # here again: what it lost before stays in `lost_periods`
     lines, capped, mtime, used, replaced = got
     if replaced:  # another file now: its turns start afresh (ids already counted skip)
         t.update(open=None, carry=None)
     for _start, line in lines:
         obj = _obj(line)
         if obj is not None:
+            _through(t, obj)
             _feed(ctx, t, obj, pats)
+    if int(t.get("skipped_lines") or 0) > before:
+        # a skipped line was written after the last line read before it, by the file's mtime
+        _span(t, after_ts, mtime, int(t["skipped_lines"]) - before)
     if not capped and ctx.now - mtime >= settle_s:
         _close(ctx, t, None, pats)  # idle: count the open turn; a continuation keeps its orders
+    _quiet(t, ctx.now)
     return used
+
+
+def _quiet(cur: dict[str, Any], now: float) -> None:
+    """`quiet`: at this poll the file was read to its end, with no open turn, and left
+    unmodified for `GONE_QUIET_S` (set and cleared only when that changes: the state is
+    written only on change)"""
+    turn = cur.get("open")
+    done = (int(cur.get("size") or 0) <= int(cur.get("offset") or 0)
+            and not cur.get("skipping")
+            and not (isinstance(turn, dict) and turn.get("calls"))
+            and now - float(cur.get("mtime") or now) >= GONE_QUIET_S)
+    if done:
+        cur["quiet"] = True
+    else:
+        cur.pop("quiet", None)
+
+
+def _through(cur: dict[str, Any], obj: dict[str, Any]) -> None:
+    """`read_through`: the latest time of a line read from the file"""
+    ts = _ts(obj)
+    if ts is not None:
+        cur["read_through"] = max(float(cur.get("read_through") or ts), ts)
+
+
+#: Skipped-line and lost periods kept per file; past it the oldest two merge
+MAX_SPANS = 32
+#: A file found gone counts as read to its end only when, at the last poll that still saw it,
+#: it had been read to its end and left unmodified for this long. Claude Code's retention
+#: (`cleanupPeriodDays`, whole days) deletes only files idle at least a day: such a file was
+#: seen quiet for a day and lost nothing. One deleted sooner may have grown between our last
+#: poll and its deletion: its data from that poll's view on is possibly lost
+GONE_QUIET_S = 86400.0
+
+
+def _span(t: dict[str, Any], start: float | None, end: float, n: int) -> None:
+    spans = t.setdefault("skipped_spans", [])
+    spans.append([start, end, n])
+    while len(spans) > MAX_SPANS:
+        a, b = spans[0], spans[1]
+        spans[:2] = [[None if a[0] is None or b[0] is None else min(a[0], b[0]),
+                      max(a[1], b[1]), a[2] + b[2]]]
+
+
+def _lost_period(cur: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """The period of data a file found gone at `now` may have taken uncounted (`{from,
+    until}`; `from` null when unknown), or None when it lost nothing: at its last poll it had
+    been read to its end, with no open turn, and left unmodified for `GONE_QUIET_S` (`quiet`)"""
+    if cur.get("quiet"):
+        return None
+    size, mtime = cur.get("size"), cur.get("mtime")
+    offset = int(cur.get("offset") or 0)
+    turn = cur.get("open")
+    pending = isinstance(turn, dict) and bool(turn.get("calls"))
+    unread = size is not None and (int(size) > offset or bool(cur.get("skipping")))
+    start: float | None = None
+    if size is not None and mtime is not None:
+        # unread bytes come after the last line read; bytes appended after the last poll
+        # after the modification it saw; an open turn's calls from its start
+        through = cur.get("read_through")
+        start = (None if through is None else float(through)) if unread else float(mtime)
+        if pending and isinstance(turn, dict):
+            first = turn.get("start")
+            start = None if start is None or first is None else min(start, float(first))
+    return {"from": start, "until": now}
+
+
+def _gone(now: float, cur: dict[str, Any], orders: Any = False) -> None:
+    """A file found gone (`missing`): when (`gone_at`), and the period of data it may have
+    taken uncounted (`_lost_period`, kept in `lost_periods`; a subagent file's also with the
+    orders of the turn that spawned it, `orders`: null when not known yet)"""
+    if cur.get("gone_at") is not None:
+        return
+    cur["gone_at"] = now
+    cur["missing"] = True
+    p = _lost_period(cur, now)
+    if p is None:
+        return
+    if orders is not False:
+        p["orders"] = orders
+    periods = cur.setdefault("lost_periods", [])
+    periods.append(p)
+    while len(periods) > MAX_SPANS:
+        a, b = periods[0], periods[1]
+        merged: dict[str, Any] = {
+            "from": None if a["from"] is None or b["from"] is None
+            else min(a["from"], b["from"]), "until": max(a["until"], b["until"])}
+        if orders is not False:
+            oa, ob = a.get("orders"), b.get("orders")
+            merged["orders"] = None if oa is None or ob is None else sorted({*oa, *ob})
+        periods[:2] = [merged]
 
 
 _AGENT = re.compile(r"agent[-_ ]?[Ii]d[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_-]{6,64})")
@@ -874,6 +1002,10 @@ def _read_subagents(ctx: _Ctx, path: str, t: dict[str, Any], budget: int) -> int
     except OSError:
         return 0
     subs = t.setdefault("subagents", {})
+    names = {f.name for f in files}
+    for name, cur in subs.items():  # a file the glob no longer lists: gone
+        if name not in names:
+            _gone(ctx.now, cur, cur.get("orders"))
     used = 0
     for sub in files:
         if used >= budget:
@@ -886,14 +1018,19 @@ def _read_subagents(ctx: _Ctx, path: str, t: dict[str, Any], budget: int) -> int
             s["orders"] = spawned
         got = _advance(sub, s, budget - used)
         if got is None:
+            _gone(ctx.now, s, s.get("orders"))
             continue
+        s.pop("gone_at", None)
         lines, _capped, _mtime, n, _replaced = got
         used += n
         for _start, line in lines:
             obj = _obj(line)
+            if obj is not None:
+                _through(s, obj)
             c = None if obj is None or obj.get("type") != "assistant" else _call(obj)
             if c is not None:
                 _emit(ctx, t, list(s["orders"]), [c], True)
+        _quiet(s, ctx.now)
     return used
 
 
@@ -1006,6 +1143,7 @@ def read(data: dict[str, Any], now: float, settle_s: float = DEFAULT_SETTLE_S,
         usage.setdefault(key, {})
     if "read" not in usage:  # a state from before the counter: it starts from what is there
         usage["read"] = {"by_model": baseline(usage), "since": now}
+    usage["settle_s"] = settle_s  # the report's tail after an order's end (`leadview`)
     ctx = _Ctx(data, usage, seen, now)
     paths = sorted(transcripts(data, checkouts).items())
     for path, info in paths:  # a session recognised as a lead since: its earlier calls move

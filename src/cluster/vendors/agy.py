@@ -8,7 +8,8 @@ outside every tree, inside the cluster home (which the guard refuses every sessi
 
     launch.json   what the holder runs: identity, tree, model, effort, role prompt (written here)
     state.json    what the holder reports: pid, conversation id, busy/idle, a failure
-    lock          held (flock) by the live holder: the session's liveness
+    lock          held (flock) by the live holder alone: the session's liveness. Never passed
+                  to agy: agy passes the fds it inherits on to its tools' processes (4.4)
     inbox/        messages for the session, one file each (`post`); the holder prompts them
     stop          asks the holder to stop (cancel, close, then signals to its own child)
     hooks.log     the tool call ids the PreToolUse hook saw (the holder's per-turn check)
@@ -31,6 +32,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -45,8 +47,9 @@ if TYPE_CHECKING:
     import sqlite3
 
 # ---------------------------------------------------------------- ASSUMPTIONS (agy 1.5.27)
-# Probed on the real CLI (docs/vendors.md 4.6); `scripts/probes/vendor_smoke.py agy` checks
-# each again, and the holder's self-test (`agy_selftest.py`) checks the gates per version.
+# Probed on the real CLI agy 1.5.27 (docs/vendors.md 4.4, "Facts the holder rests on");
+# `scripts/probes/vendor_smoke.py agy` checks each again, and the holder's self-test
+# (`agy_selftest.py`) checks the gates per version.
 
 #: The CLI
 CLI = "agy"
@@ -54,22 +57,40 @@ CLI = "agy"
 NO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 #: The user's Gemini login files in `~/.gemini` (the OAuth login itself is in the keyring)
 GEMINI_LOGINS = ("oauth_creds.json", "google_accounts.json", ".env")
-#: Directories in a tree agy loads customization from (hooks, MCP, rules, skills, agents)
+#: Directories agy loads customization from (hooks, MCP, rules, workflows, skills, agents):
+#: the four roots, and the skill directories the binary lists. agy looks for them in the
+#: session's cwd and in every parent up to the repository root, the first directory holding
+#: `.git` (a file, for a worktree): for a session in its tree that is the tree's top level
+#: only. Probe (docs/vendors.md 4.4): skills under `<tree>/.agents` and `<tree>/_agents` are
+#: loaded; under a sub-directory, under a parent of the worktree, and under `~/.agents` they
+#: are not. `.claude/skills`, `.gemini/skills` and `.cursor/skills` were not loaded by the
+#: probe; the binary lists them, so they are checked too. Compared case-folded
 CUSTOMIZATION_ROOTS = (".agents", ".agent", "_agents", "_agent")
+SKILL_ROOTS = (".claude/skills", ".gemini/skills", ".cursor/skills")
+LOADED_ROOTS = CUSTOMIZATION_ROOTS + SKILL_ROOTS
+#: agy's own defaults besides the workspace's; passed as false (the probe saw no difference)
+NO_DEFAULTS = "--include-default-customizations=false"
 #: The hook timeout agy honours, seconds; a hook that fails or times out FAILS OPEN
 HOOK_TIMEOUT_S = 30
 #: Permission rules in `<gemini-dir>/antigravity-cli/settings.json` (Deny > Ask > Allow). agy
-#: 1.5.27 takes rules of eight kinds only, `^(command|read_file|write_file|read_url|mcp|
-#: execute_url|download_url|unsandboxed)\(.*\)$`, and no catch-all: the kinds the cluster never
+#: 1.5.27's rule pattern lists eight kinds, `^(command|read_file|write_file|read_url|mcp|
+#: execute_url|download_url|unsandboxed)\(.*\)$`, but it rejects `unsandboxed` ("no longer a
+#: valid rule, use command() instead"), and has no catch-all: the kinds the cluster never
 #: allows are denied, the rest ask. Probe: reads outside the workspace are then asked even
 #: when the hook fails; reads inside the workspace and the tools of no kind (`search_web`,
 #: browser, sub-agents, `send_message`, `schedule`, ...) are not: only the hook stops those, and
-#: the holder's per-turn check catches one that ran
+#: the holder checks each call as its result arrives
 SETTINGS = {"permissions": {
     "ask": ["read_file(*)", "write_file(*)", "command(*)"],
-    "deny": ["read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)", "unsandboxed(*)"]}}
-#: What a tool call the hook denied says (its `tool_call_update` is `failed`)
+    "deny": ["read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]}}
+#: What a tool call the hook denied says (its `tool_call_update` is `failed`, the
+#: `rawOutput` a string starting `<HOOK_DENIED>: `; binary: `tool call denied by pre-tool
+#: hook: %s`)
 HOOK_DENIED = "tool call denied by pre-tool hook"
+#: What a tool call whose permission request was rejected says: `permission check failed for
+#: <tool> "<path>": user denied permission for <tool>(...)` (smoke runs 2 and 3)
+PERMISSION_FAILED = "permission check failed for "
+PERMISSION_DENIED = ": user denied permission for "
 #: Tools and the arguments the cluster reads (hook payload `toolCall.args`, ACP `rawInput`)
 SHELL_TOOL = "run_command"
 SHELL_KEYS = frozenset({"CommandLine", "IsDaemon", "NotificationTimeoutSeconds",
@@ -121,13 +142,43 @@ def gemini_dir(d: Path) -> Path:
     return d / "gemini"
 
 
-def find_by_short(short_id: str) -> Path | None:
-    found = sorted(agy_root().glob(f"k-*/{short_id}")) if short_id else []
+def found_roots(cwd: str | Path) -> list[str]:
+    """The customization roots agy would load for a session in `cwd` (`LOADED_ROOTS`): in
+    `cwd` and each parent up to the first directory holding `.git`, else up to `/`"""
+    here = Path(cwd)
+    wanted = {r.casefold(): r for r in LOADED_ROOTS}
+    found: list[str] = []
+    while True:
+        try:
+            names = {n.casefold(): n for n in os.listdir(here)}
+        except OSError as e:
+            raise OSError(f"{here} cannot be listed: {e}") from None
+        for key in wanted:
+            first, _, rest = key.partition("/")
+            if first not in names:
+                continue
+            if not rest:
+                found.append(str(here / names[first]))
+                continue
+            try:
+                inner = {n.casefold(): n for n in os.listdir(here / names[first])}
+            except OSError:
+                continue
+            if rest in inner:
+                found.append(str(here / names[first] / inner[rest]))
+        if ".git" in names or here.parent == here:
+            return sorted(found)
+        here = here.parent
+
+
+def find_by_short(short_id: str, cluster_home: str | Path | None = None) -> Path | None:
+    found = sorted(agy_root(cluster_home).glob(f"k-*/{short_id}")) if short_id else []
     return found[0] if found else None
 
 
-def find_by_conversation(conversation_id: str) -> Path | None:
-    for d in sorted(agy_root().glob("k-*/s-*")):
+def find_by_conversation(conversation_id: str,
+                         cluster_home: str | Path | None = None) -> Path | None:
+    for d in sorted(agy_root(cluster_home).glob("k-*/s-*")):
         if _read(d / "state.json").get("conversation_id") == conversation_id:
             return d
     return None
@@ -195,16 +246,64 @@ def deliver(d: Path, message: str, env: Mapping[str, str], *,
 
 def stop_holder(d: Path, wait: float) -> bool:
     """Ask the holder to stop (it cancels the turn, closes agy's stdin, then signals its own
-    child); True once its lock is free"""
-    if not alive(d):
-        return True
-    (d / "stop").write_text("")
-    deadline = time.monotonic() + max(wait, 0.0)
-    while alive(d):
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
+    child); True once its lock is free and agy's process group is empty. A holder that died
+    (SIGKILL) leaves its agy running: that group is ended here"""
+    if alive(d):
+        (d / "stop").write_text("")
+        deadline = time.monotonic() + max(wait, 0.0)
+        while alive(d):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    return reap_agy(d)
+
+
+def start_time(pid: int) -> str | None:
+    """A live process's start time, as `ps` prints it (None: no such process). The one place
+    the cluster reads `ps`: telling the recorded agy from a later process with its pid"""
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=5, env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.strip() or None
+
+
+def _group_live(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False  # a group of another user: not the agy the holder started
     return True
+
+
+def reap_agy(d: Path, grace: float = 5.0) -> bool:
+    """End what is left of the agy a holder started (`agy_pgid`, `agy_started` in its state):
+    its process group, SIGTERM then SIGKILL. True once the group is empty, or is not that
+    agy's: a group id is a pid that is not reused while the group has a member, so a group
+    whose leader runs with another start time is another group"""
+    state = _read(d / "state.json")
+    pgid, started = state.get("agy_pgid"), state.get("agy_started")
+    if not isinstance(pgid, int) or pgid <= 1 or not _group_live(pgid):
+        return True
+    leader = start_time(pgid)
+    if leader is not None and leader != started:
+        return True
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+        deadline = time.monotonic() + wait
+        while _group_live(pgid):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        else:
+            return True
+    return not _group_live(pgid)
 
 
 def remove_holder(d: Path) -> bool:
@@ -242,6 +341,11 @@ def _wait(d: Path, ready: Any) -> None:
         if ready(state) and alive(d):
             return
         seen_alive = seen_alive or alive(d)
+        if seen_alive and not alive(d):
+            # the holder ended: what it recorded decides (read after it ended, not before)
+            failure = _read(d / "state.json").get("failure")
+            if isinstance(failure, dict) and failure.get("code"):
+                raise HolderError(str(failure["code"]), str(failure.get("detail") or ""))
         if time.monotonic() >= deadline or (seen_alive and not alive(d)):
             stop_holder(d, STOP_GRACE_S)
             raise HolderError("start_failed", "the agy holder did not start: "
@@ -377,9 +481,13 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
                  "--dir", spec["dir"]]
         cbin = str(spec.get("cluster_bin") or "")
     inner = shlex.join([*cluster_argv(cbin), "agy-hook", *flags])
-    script = (f"o=$({inner} 2>/dev/null); case \"$o\" in "
+    deny = shlex.quote(WRAPPER_DENY)
+    # exactly one line, a deny or a force_ask; anything else (no output, an allow, a second
+    # line) is the wrapper's deny
+    script = (f"o=$({inner} 2>/dev/null); nl=$(printf '\\n.'); nl=${{nl%.}}; "
+              f"case \"$o\" in *\"$nl\"*) o={deny};; "
               "'{\"decision\":\"deny\",'*|'{\"decision\":\"force_ask\",'*) ;; "
-              f"*) o={shlex.quote(WRAPPER_DENY)};; esac; printf '%s\\n' \"$o\"; exit 0")
+              f"*) o={deny};; esac; printf '%s\\n' \"$o\"; exit 0")
     entry = {"PreToolUse": [{"matcher": "*", "hooks": [{
         "type": "command", "command": f"/bin/sh -c {shlex.quote(script)}",
         "timeout": HOOK_TIMEOUT_S}]}]}

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The judgment seam: who answers a question the cluster could not answer itself
 
 The chain is worker -> lead -> client (design 3.8). At the client a `Judge` decides: answer it
@@ -45,3 +46,7 @@ def make(name: str) -> Judge:
     if name == "user":
         return AskUser()
     raise ValueError(f"unknown judge {name!r}")
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

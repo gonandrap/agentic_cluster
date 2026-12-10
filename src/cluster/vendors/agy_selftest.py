@@ -1,4 +1,4 @@
-"""The agy self-test: agy turns run only on a version it passed (docs/vendors.md 4.5)
+"""The agy self-test: agy turns run only on a version it passed (docs/vendors.md 4.6)
 
 agy updates itself, and a release could stop loading the hook from the gemini dir or stop
 asking permission, which would leave tool calls unguarded while every unit test stays green.
