@@ -64,9 +64,27 @@ def verdict(name: str, ok: bool | None, evidence: Any) -> None:
     print(f"{v:12} {name}: {str(evidence)[:300]}", flush=True)
 
 
+#: The identity the smoke's `agy acp` runs under: a worker of a cluster that does not exist
+SMOKE_SESSION, SMOKE_BRANCH = "s-5m0ke000", "work/k-5m0ke000/t-smoke"
+
+
+def smoke_env(tree: Path, g: Path) -> dict[str, str]:
+    """The environment `agy acp` runs with, built as the holder builds it (`AgyHolder.setup`):
+    the cluster home this machine uses (`home.cluster_home`, so `session_env` filters PATH
+    against the real one), the supervisor's guard inputs and the guard context of a worker in
+    `tree`; the session dir is the scratch root (its own empty ZDOTDIR)"""
+    from cluster import guards, harness, home
+
+    d = g.parent
+    ch = str(home.cluster_home())
+    ident = agy.identity_env(ch, SMOKE_SESSION, "worker", SMOKE_BRANCH, str(Path.home()),
+                             harness.guard_inputs(os.environ), d)
+    return agy.session_env(os.environ, d, ch, guards.context(ident, str(tree)))
+
+
 class Client:
     def __init__(self, tree: Path, g: Path, log: Path) -> None:
-        env = agy.session_env(os.environ, g.parent)  # the holder's: its own empty ZDOTDIR
+        env = smoke_env(tree, g)
         self.acp = Acp([agy.VENDOR.cli, "acp", "--gemini-dir", str(g)], str(tree), env,
                        open(g / "agy.stderr", "ab"))
         self.log = open(log, "a")
