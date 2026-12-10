@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster agy-holder <dir>`: the one process that holds an agy session (docs/vendors.md 4.1)
 
 It exists only because agy has no daemon and ACP is stdio. It holds the session directory's
@@ -39,6 +40,7 @@ holder ends what is left of the previous holder's agy (`agy.reap_agy`), so one g
 never has two agy.
 """
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -344,7 +346,11 @@ class Holder:
         self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid, agy_started=started,
                   status="starting")
         if started is None:
-            agy.reap_agy(self.d)  # no start time recorded: the group is taken as this agy's
+            # the holder's own child: killed and waited for (a group of the holder's own
+            # zombie never empties for `reap_agy`)
+            self.kill_agy()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.acp.p.wait(5)
             raise Failure("agy_unrecorded", "the start time of the agy just started could not "
                           "be read; it was ended")
         init = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {

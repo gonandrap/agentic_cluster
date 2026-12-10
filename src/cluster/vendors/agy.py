@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Google Antigravity CLI (`agy`) behind the `Vendor` interface, on agy's own long-lived mode:
 `agy acp`, the Agent Client Protocol over stdio (docs/vendors.md section 4)
 
@@ -461,7 +462,18 @@ def permission(spec: Mapping[str, Any], tool: Any, args: Any) -> str | None:
         return f"{type(e).__name__}: {e}"
     if decision.refusal is not None:
         return f"{decision.refusal.rule}: {decision.refusal.reason}"
-    return None
+    return _incomplete()
+
+
+def _incomplete() -> str | None:
+    """An allow (gate 2) or a `force_ask` (gate 1) stands only when every `cluster` module
+    this process loaded ran to its last line (`hook.complete`): a module cut short by an
+    upgrade replacing the package could otherwise decide without its checks"""
+    from .. import hook
+
+    if hook.complete():
+        return None
+    return hook.MID_UPGRADE
 
 
 def reply(decision: str, reason: str) -> str:
@@ -515,6 +527,9 @@ def hook_main(_verb: str, argv: list[str]) -> int:
     try:
         raw = sys.stdin.read()
         answer = hook_decide(argv, raw)
+        cut = _incomplete() if '"force_ask"' in answer else None
+        if cut is not None:
+            answer = reply("deny", cut)
     except BaseException as e:  # noqa: BLE001 - deny on anything
         answer = reply("deny", f"cluster: refused (internal): {type(e).__name__}: {e}")
     print(answer, flush=True)
