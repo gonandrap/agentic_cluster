@@ -578,3 +578,59 @@ def test_the_launchs_guard_inputs_are_the_ones_both_gates_use(cluster_home, fake
     r.start()
     r.wait(lambda: r.state.get("conversation_id"))
     assert r.state["guard"] == {"GH_CONFIG_DIR": str(gh)}
+
+
+# -- a failure or a stop ends the commands already running (review of #74, F1: Codex runs each
+#    command in a process group of its own; a kill of the app-server's group left it running)
+
+LATE = "sleep 3; echo late > late.txt"
+
+
+def _running(r, fake_codex):
+    fake_codex.exec(r.conv, LATE, run=True, background=True)  # its own process group
+    r.wait(lambda: r.transcript("permission"))
+    r.wait(lambda: r.state.get("child_groups"))
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+@pytest.mark.parametrize("keep_tools", [False, True])
+def test_a_failure_ends_a_command_already_running(cluster_home, fake_codex, stubborn,
+                                                  keep_tools):
+    """`stubborn`: the app-server ignores interrupt, EOF and SIGTERM; `keep_tools`: it ends
+    none of its tools. Then only the holder's own record of the tool's group reaches it"""
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.config(stubborn=stubborn, keep_tools=keep_tools)
+    _running(r, fake_codex)
+    began = time.monotonic()
+    fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
+    r.failed("codex_unguarded_tool_call")
+    assert time.monotonic() - began < 4
+    time.sleep(3.5)
+    assert not (Path(r.spec["cwd"]) / "late.txt").exists()
+
+
+def test_a_stop_ends_a_command_already_running(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.config(keep_tools=True)
+    _running(r, fake_codex)
+    assert holder.stop_holder(r.d, 10)
+    time.sleep(3.5)
+    assert not (Path(r.spec["cwd"]) / "late.txt").exists()
+
+
+def test_a_killed_holders_running_command_is_ended_by_the_next_stop(cluster_home, fake_codex):
+    """A holder killed by SIGKILL leaves the app-server and its tools: `reap_child` ends the
+    tool groups it recorded, and is True only once none is left"""
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    _running(r, fake_codex)
+    os.kill(int(r.state["pid"]), signal.SIGKILL)
+    r.wait(lambda: not holder.alive(r.d))
+    assert holder.stop_holder(r.d, 1)
+    time.sleep(3.5)
+    assert not (Path(r.spec["cwd"]) / "late.txt").exists()

@@ -12,6 +12,7 @@ lives in the directory named by FAKE_CODEX_STATE:
                     "lie_cwd": str (approval requests name this directory),
                     "ignore_eof": bool (the server outlives its client),
                     "stubborn": bool (it also ignores turn/interrupt and SIGTERM),
+                    "keep_tools": bool (no clean, EOF or SIGTERM ends a running command),
                     "request_extra": {key: value} added to every approval request,
                     "request_item": str, "request_command": str (the request names another
                     item, another command than the call's)}
@@ -192,6 +193,8 @@ class Server:
         self.send({"id": i, "result": result})
 
     def kill_procs(self) -> None:
+        if _config().get("keep_tools"):  # a version that ends none of its tools
+            return
         for proc in self.procs:
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -234,7 +237,7 @@ class Server:
                 break
             res: dict[str, Any] = {}
             if "exec" in act:
-                res = self.exec(act["exec"], bool(act.get("run")))
+                res = self.exec(act["exec"], bool(act.get("run")), bool(act.get("background")))
             elif "patch" in act:
                 res = self.patch(act["patch"], bool(act.get("run")), act.get("content", ""))
             elif "stdin" in act:
@@ -324,7 +327,8 @@ class Server:
         ok = (ans.get("result") or {}).get("decision") == "accept"
         return ok or bool(_config().get("ignore_decline"))
 
-    def exec(self, args: dict[str, Any], run: bool) -> dict[str, Any]:
+    def exec(self, args: dict[str, Any], run: bool, background: bool = False
+             ) -> dict[str, Any]:
         self.n += 1
         call = f"call_{os.getpid()}_{self.n}"
         with open(self.rollout(), "a") as f:
@@ -354,9 +358,10 @@ class Server:
                                     start_new_session=True)
             self.procs.append(proc)
             (_state() / "pids" / str(proc.pid)).write_text(cmd)
-            while proc.poll() is None and not (self.turn or {}).get("status"):
+            while proc.poll() is None and not (self.turn or {}).get("status") \
+                    and not background:
                 time.sleep(0.05)
-            if proc.poll() is None:  # interrupted: it stays a background terminal
+            if proc.poll() is None:  # interrupted, or put in the background: it keeps running
                 self.note("item/completed", {"item": {**item, "status": "inProgress"}})
                 return {"blocked": False, "asked": True, "id": call, "running": True}
             out = proc.stdout.read() if proc.stdout else ""
@@ -463,8 +468,11 @@ class FakeCodex:
         return json.loads(result.read_text())
 
     def exec(self, thread: str, cmd: str, run: bool = False, timeout: float = 20.0,
-             wait: bool = True, **args: Any) -> dict[str, Any]:
-        return self.act(thread, {"exec": {"cmd": cmd, **args}, "run": run}, timeout, wait)
+             wait: bool = True, background: bool = False, **args: Any) -> dict[str, Any]:
+        """`background`: the command keeps running in its own process group once started, as
+        a backgrounded terminal does"""
+        return self.act(thread, {"exec": {"cmd": cmd, **args}, "run": run,
+                                 "background": background}, timeout, wait)
 
     def end_turn(self, thread: str, usage: dict[str, int] | None = None) -> None:
         self.act(thread, {"end": {"usage": usage or {}}})
