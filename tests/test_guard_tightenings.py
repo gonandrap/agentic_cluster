@@ -887,3 +887,47 @@ def test_a_brace_neither_made_exactly_nor_proven_literal_is_refused(w, command):
     "echo $(echo {a,b})", "echo ${x}", 'echo "${x,,}"', "echo {a}", "echo {}"])
 def test_a_brace_proven_literal_or_in_quoted_program_text_stays_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+# -- merge of #67: the upgrade swap hold runs before the hook process, outside its deadline
+
+
+def _held_hook(tmp_path: Path, deadline: float, mode: str, hold: float):
+    """The real PreToolUse command `harness.hook_entries` composes, its `cluster` a stub that
+    runs `hook.main` under `deadline`, with the swap marker present for `hold` seconds"""
+    import threading
+
+    from cluster import harness
+    home = tmp_path / "ch"
+    home.mkdir()
+    script = tmp_path / "watchdog.py"
+    script.write_text(WATCHDOG)
+    exe = tmp_path / "cluster"
+    exe.write_text(f"#!/bin/sh\nexec {sys.executable} {script} {deadline} {mode}\n")
+    exe.chmod(0o755)
+    command = harness.hook_entries(str(exe), str(home), "s-1")["PreToolUse"][0]["hooks"][0][
+        "command"]
+    (home / harness.SWAP_MARKER).write_text("1\n")
+    remover = threading.Timer(hold, lambda: (home / harness.SWAP_MARKER).unlink())
+    remover.start()
+    payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                          "tool_input": {"command": "ls"}})
+    start = time.monotonic()
+    p = subprocess.run(["/bin/sh", "-c", command], input=payload, capture_output=True,
+                       text=True, env={**os.environ, "PYTHONPATH": SRC}, timeout=60)
+    remover.join()
+    return p, time.monotonic() - start
+
+
+def test_a_hook_held_by_an_upgrade_longer_than_its_deadline_is_not_refused(tmp_path):
+    p, took = _held_hook(tmp_path, deadline=0.5, mode="fast", hold=1.5)
+    assert took >= 1.5
+    assert p.returncode == 0, p.stderr
+    assert "over_budget" not in p.stderr
+
+
+def test_the_hold_does_not_lift_the_deadline_of_the_guard_itself(tmp_path):
+    p, took = _held_hook(tmp_path, deadline=0.5, mode="block", hold=1.0)
+    assert p.returncode == 2, p.stderr
+    assert "cluster: refused (over_budget)" in p.stderr
+    assert took < 10

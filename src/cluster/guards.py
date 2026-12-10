@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The PreToolUse guard (design 3.7, 6): what a cluster session may not do, decided from the tool
 call and the hook's own environment, before any database is touched.
 
@@ -2756,3 +2757,7 @@ def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
 #: A bundle's own PreToolUse step, run before the guard: returns the (possibly rewritten)
 #: tool input, or a Refusal. The guard always checks what the last step returned.
 PreStep = Callable[[str, dict[str, Any]], "dict[str, Any] | Refusal"]
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

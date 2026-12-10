@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Idempotency keys (design 2): `--command-id` for mutating verbs, `--order-id` for push
 
 The key is stored with `args_hash`, the sha256 of the canonical JSON of the arguments (a brief
@@ -119,3 +120,7 @@ def run(conn: sqlite3.Connection, *, command_id: str, verb: str, mode: str,
     if outcome.get("ok") is False:
         raise refusal_from(outcome)
     return outcome
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from supfix import ORDER, REPO, make
 
-from cluster import adapter, db, machines, roster
+from cluster import adapter, db, harness, machines, roster
 from cluster import commands_apply as ca
 from cluster import supervisor as sv
 from cluster.adapter import Runtime
@@ -316,7 +316,9 @@ def test_the_hook_selftest_passes_on_the_real_hook():
     exe = adapter.resolve_cluster_bin(None)
     out = adapter.hook_selftest(exe)
     assert (out["allow"], out["push_default"]) == (0, 2)
-    assert out["command"].startswith(exe + " hook --home /")
+    assert out["command"].startswith("_w=0; while [ -e /")  # the upgrade swap's wait
+    prefix = f"; done; {harness.ALLOW_ENV}={harness.ALLOW_EXIT} {exe} hook --home /"
+    assert prefix in out["command"]
 
 
 @pytest.mark.parametrize("body", ["exit 0", "exit 2", "cat >/dev/null; exit 1"])

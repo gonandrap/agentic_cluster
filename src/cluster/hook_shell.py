@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """A small POSIX-shell lexer for the PreToolUse guard (design 3.7)
 
 It does what the guard needs and no more: split a Bash tool command into simple commands at
@@ -696,3 +697,7 @@ def unproven_braces(raw: str) -> bool:
                     return True
                 break
     return False
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
