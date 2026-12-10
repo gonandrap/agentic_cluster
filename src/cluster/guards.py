@@ -556,6 +556,36 @@ def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
     return rule
 
 
+def _write_target_rule(p: str, raw: str, ctx: "Context") -> str | None:
+    """The rule a write to `raw` (`p` its lexical form) breaks: as written, then where it
+    really is. Only "outside the write area" defers to the real path: a temporary root named
+    by its real spelling (`/private/tmp/x`, `/private/var/folders/.../T/x` on macOS) is the
+    root, judged by `_physical_rule` in the rules' names; every other refusal as written
+    stands. The real path only allows what the name with just its parent resolved allows
+    too: a write acts on the last component itself (`mv`, `ln -sf`, `rm`, `sed -i` replace
+    or remove a link), so `~/.bashrc -> /tmp/t` stays outside"""
+    rule = path_rule(p, ctx, write=True)
+    if rule in (None, "write_outside") and OPAQUE not in p:
+        outside = rule == "write_outside"
+        rule = _physical_rule(raw, ctx, write=True)
+        if rule is None and outside:
+            head, _, name = raw.rstrip("/").rpartition("/")
+            if name in ("", ".", ".."):
+                named = _realpath(raw)
+            else:
+                named = _realpath(head or "/").rstrip("/") + "/" + name
+            rule = path_rule(_mapped(named, ctx.real_roots), ctx, write=True)
+    return rule
+
+
+@functools.lru_cache(maxsize=64)
+def _transcripts_folded(ctx: "Context") -> tuple[str, ...]:
+    """The transcripts folded, as given and by real path, for a deny check: a case variant of
+    their real spelling (a config dir given through a link) is them on a folding volume"""
+    return tuple(dict.fromkeys(_fold(x) for t in ctx.transcripts
+                               for x in (t, _place_realpath(t))))
+
+
 @functools.lru_cache(maxsize=4096)
 def _read_physical_rule(raw: str, ctx: "Context") -> str | None:
     """`_physical_rule` for a read, once per path per process"""
@@ -690,7 +720,7 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
     compare exactly"""
     exact = p
     p, fctx = _fold(p), _folded(ctx)
-    for t in fctx.transcripts:
+    for t in _transcripts_folded(ctx):
         if _under(p, t):
             return "transcripts"
     if _credentials(p, ctx):
@@ -938,15 +968,19 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
                         return rule
             if write:
                 cut = min(p.find(c) for c in "*?[" if c in p)
-                rule = path_rule(p[:cut].rsplit("/", 1)[0] or "/", ctx, write)
+                prefix = p[:cut].rsplit("/", 1)[0] or "/"
+                rule = _write_target_rule(prefix, prefix, ctx)
                 if rule:
                     return rule
             continue
-        rule = path_rule(p, ctx, write)
-        if rule is None and OPAQUE not in p and (write or not variant.startswith("-")):
-            raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
-            rule = _physical_rule(raw, ctx, write) if write else _read_physical_rule(raw, ctx)
-            if not write and rule not in READ_GUARDED:
+        raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
+        if write:
+            rule = _write_target_rule(p, raw, ctx)
+        else:
+            rule = path_rule(p, ctx, write)
+        if rule is None and OPAQUE not in p and not write and not variant.startswith("-"):
+            rule = _read_physical_rule(raw, ctx)
+            if rule not in READ_GUARDED:
                 rule = None  # a read through a link: only where reads are guarded
         if rule:
             return rule
@@ -1442,13 +1476,21 @@ def _read_roots(ctx: Context) -> list[tuple[str, str]]:
             *((d, "vendor_dir") for d in ctx.vendor_dirs)]
 
 
+@functools.lru_cache(maxsize=64)
+def _folded_read_roots(ctx: Context) -> tuple[tuple[str, str], ...]:
+    """The read roots (`_read_roots`) folded, as given and by real path"""
+    roots = _read_roots(ctx)
+    return tuple(dict.fromkeys([*((_fold(r), rule) for r, rule in roots),
+                                *((_fold(_place_realpath(r)), rule) for r, rule in roots)]))
+
+
 def _root_reached(paths: Iterable[str], ctx: Context, recursive: bool) -> str | None:
     """The rule of a read root (`_read_roots`) that a reader at `paths` (named and real)
     reaches: one the reader is at or under, or, when it recurses, one under it. The one
     ancestor check of the file tools and the shell's tree readers; compared folded"""
-    fctx = _folded(ctx)
     fpaths = [_fold(x) for x in paths]
-    for root, rule in _read_roots(fctx):
+    # the read roots by their real paths too (a config dir given through a link)
+    for root, rule in _folded_read_roots(ctx):
         if any(_under(x, root) or (recursive and _under(root, x)) for x in fpaths):
             return rule
     return None
@@ -2344,10 +2386,15 @@ class _Checker:
                 if re.search(r"\.claude|\.gemini|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
                 continue
-            for t in self.ctx.transcripts:
-                if _under(t, p) or _under(p, t):
+            # as written and where it really is, in the guarded places' names too (a config
+            # dir given through a link), compared folded: a deny check
+            real = _realpath(p)
+            forms = {_fold(x) for x in (p, real, _mapped(real, self.ctx.real_roots),
+                                        _mapped(real, self.ctx.guarded_real))}
+            for t in _transcripts_folded(self.ctx):
+                if any(_under(t, x) or _under(x, t) for x in forms):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
-            rule = _root_reached([p], self.ctx, True)
+            rule = _root_reached(forms, self.ctx, True)
             if rule:
                 return Refusal(rule, f"{prog} reads {p}, at or above a guarded place")
             if w.glob:
@@ -2957,6 +3004,14 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
         path = ctx.home + path[1:]
     raw = path if path.startswith("/") else f"{ctx.cwd}/{path}"
     p = _norm(raw)
+    if write:
+        # the file tools take `..` lexically (`lnk/../f` is the `f` beside `lnk`); a tool that
+        # resolves it after the link (an MCP server) writes where the kernel would. Either
+        # reading refusing refuses
+        rule = _write_target_rule(p, p, ctx)
+        if rule is None and raw != p:
+            rule = _write_target_rule(p, raw, ctx)
+        return rule
     rule = path_rule(p, ctx, write)
     if rule is None:
         rule = _physical_rule(raw, ctx, write)
@@ -3020,21 +3075,27 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
                 p = _norm(raw)
                 bare = _realpath(raw if not any(c in raw for c in "*?[") else p)
-                real = _mapped(bare, ctx.real_roots)
-                if _credentials(p, ctx) or _credentials(real, ctx) or _credentials(bare, ctx):
+                # as written, where it really is, and that real path in the rules' names and
+                # in the guarded places' names (a config dir given through a link)
+                forms = (p, _mapped(bare, ctx.real_roots), bare, _mapped(bare, ctx.guarded_real))
+                if any(_credentials(x, ctx) for x in forms):
                     return Decision(Refusal("credentials", tool_name))
                 # a glob reaches whatever lies under its literal prefix (and that prefix's
                 # real path); Grep and Glob recurse, so a directory above the transcripts
-                # reaches them too
+                # reaches them too. Compared folded: a deny check
                 cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
                 prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
-                prefixes = (prefix, _realpath(prefix))
+                real_prefix = _realpath(prefix)
+                prefixes = {_fold(x) for x in (prefix, real_prefix,
+                                               _mapped(real_prefix, ctx.real_roots),
+                                               _mapped(real_prefix, ctx.guarded_real))}
+                folded = {_fold(x) for x in forms}
                 recursive = tool_name in ("Grep", "Glob") or cut < len(p)
-                for t in ctx.transcripts:
-                    if (_under(p, t) or _under(real, t) or _under(bare, t)
+                for t in _transcripts_folded(ctx):
+                    if (any(_under(x, t) for x in folded)
                             or (recursive and any(_under(t, x) for x in prefixes))):
                         return Decision(Refusal("transcripts", tool_name))
-                rule = _root_reached((p, real, bare), ctx, False) or (
+                rule = _root_reached(forms, ctx, False) or (
                     _root_reached(prefixes, ctx, True) if recursive else None)
                 if rule:
                     return Decision(Refusal(rule, tool_name))
