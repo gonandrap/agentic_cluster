@@ -281,15 +281,17 @@ def _group_live(pgid: int) -> bool:
 
 def reap_agy(d: Path, grace: float = 5.0) -> bool:
     """End what is left of the agy a holder started (`agy_pgid`, `agy_started` in its state):
-    its process group, SIGTERM then SIGKILL. True once the group is empty, or is not that
-    agy's: a group id is a pid that is not reused while the group has a member, so a group
-    whose leader runs with another start time is another group"""
+    its process group, SIGTERM then SIGKILL. True once the group is empty, or is proven not
+    that agy's: a group id is a pid that is not reused while the group has a member, so a
+    group whose leader runs with another start time is another group. Proven only with both
+    start times known: a live group whose leader's start time is not known (none recorded,
+    or the leader gone and its members left) is taken as that agy's, and ended"""
     state = _read(d / "state.json")
     pgid, started = state.get("agy_pgid"), state.get("agy_started")
     if not isinstance(pgid, int) or pgid <= 1 or not _group_live(pgid):
         return True
     leader = start_time(pgid)
-    if leader is not None and leader != started:
+    if isinstance(started, str) and leader is not None and leader != started:
         return True
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
         try:

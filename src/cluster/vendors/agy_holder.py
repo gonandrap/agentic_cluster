@@ -74,7 +74,7 @@ PAUSE_RETRY_S = 30.0
 #: treats it as a crashed Claude session (resumed, within the role's respawns)
 PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
                      "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
-                     "agy_tool_call_reused"})
+                     "agy_tool_call_reused", "agy_still_running"})
 
 
 class Failure(Exception):
@@ -333,8 +333,20 @@ class Holder:
             raise Failure("agy_still_running", "the agy of an earlier holder did not end")
         self.acp = Acp([agy.CLI, "acp", "--gemini-dir", str(g), agy.NO_DEFAULTS], str(tree),
                        env, open(self.d / "agy.stderr", "ab"))
-        self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid,
-                  agy_started=agy.start_time(self.acp.p.pid), status="starting")
+        # recorded (one atomic write) before agy gets any request: the next holder or a stop
+        # must be able to tell this agy's group, and a group it cannot tell is ended
+        started = None
+        for _ in range(5):
+            started = agy.start_time(self.acp.p.pid)
+            if started is not None:
+                break
+            time.sleep(0.1)
+        self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid, agy_started=started,
+                  status="starting")
+        if started is None:
+            agy.reap_agy(self.d)  # no start time recorded: the group is taken as this agy's
+            raise Failure("agy_unrecorded", "the start time of the agy just started could not "
+                          "be read; it was ended")
         init = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
             "clientInfo": {"name": "cluster", "version": "1"}})

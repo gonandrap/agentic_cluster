@@ -184,13 +184,15 @@ The holder:
   treats as a crashed Claude session (the next resume starts a new holder, which loads the
   conversation, within the role's respawns).
 - **The holder dies (SIGKILL).** The lock is free and agy may still run, with its async
-  commands. The holder records agy's process group and its leader's start time at spawn.
-  `stop_holder`, and every new holder before it spawns agy, end that group: SIGTERM, up to
-  5 s, SIGKILL, up to 5 s, until no member is left. A new holder whose old group does not
-  empty does not start agy (`agy_still_running`). So no second agy runs on one gemini dir,
-  and the old agy's late completions never arrive unchecked. A group id is a pid, and is not
-  reused while the group has a member; a leader that runs with another start time is
-  another process, and its group is not signalled. A command agy ran that left its process
+  commands. The holder records agy's process group and its leader's start time in one write
+  at spawn, before agy gets any request; a start time it cannot read ends that agy at once
+  (`agy_unrecorded`). `stop_holder`, and every new holder before it spawns agy, end that
+  group: SIGTERM, up to 5 s, SIGKILL, up to 5 s, until no member is left. A new holder whose
+  old group does not empty does not start agy (`agy_still_running`, which pauses the order).
+  So no second agy runs on one gemini dir, and the old agy's late completions never arrive
+  unchecked. A group id is a pid, and is not reused while the group has a member. A group is
+  left alone only when both start times are known and differ (its leader is another
+  process); a live group whose leader's start time is not known is taken as the old agy. A command agy ran that left its process
   group (`setsid`, a daemon) is not in it and is not cleaned up.
 
 The holder reads `ps` once per check of a recorded group (its leader's start time), signals
