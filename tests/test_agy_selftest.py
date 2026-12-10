@@ -277,6 +277,10 @@ def test_inconclusive_runs_in_a_row_pause_the_order_and_a_pass_clears_it(cluster
     assert status == "failed"
     assert "quota" in (why or "") and f"{agy_selftest.INCONCLUSIVE_RUNS} " in (why or "")
     assert not agy_selftest._due(agy._read(f))  # retried after RETRY_S, as a failure is
+    # `cluster doctor` says what the order does: paused as failed, not waiting
+    assert agy.VENDOR.doctor(env)["selftest"] == (
+        f"failed: gave up after {agy_selftest.INCONCLUSIVE_RUNS} inconclusive runs: "
+        "the first prompt failed: quota")
     agy._write(f, {**agy._read(f), "at": time.time() - agy_selftest.RETRY_S - 1})
     monkeypatch.setattr(agy_selftest, "run", lambda *a: None)
     assert agy_selftest.ensure(env, cluster_home)[0] == "passed"

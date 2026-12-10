@@ -28,7 +28,9 @@ no login, no quota) count as a failure, retried after `RETRY_S`; a pass clears i
    it is declined and does not run (gate 2 holds alone).
 
 The test allows only the command each step asked for (`allow_once`, never `allow_always`);
-any other permission request is declined and fails the test.
+any other permission request is declined. That makes the run inconclusive (the gate held, the
+model did not follow the prompt), unless the hook denied that call: then agy ignored the deny,
+and the test fails (gate 1 broken).
 """
 
 import fcntl
