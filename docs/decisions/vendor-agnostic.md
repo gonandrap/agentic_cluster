@@ -239,8 +239,9 @@ session.** agy has no daemon and ACP is stdio, so something must hold each sessi
 stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
 into prompts, answers permission requests, writes the transcript and ends turns. It does not host
 several sessions, restart agy, snapshot process trees or read `ps`. Liveness is the flock on the
-session's lock file, held by the holder for its whole life. When a holder dies, the next resume
-starts a new one, which loads the conversation (`session/load`).
+session's lock file, held by the holder and inherited by its agy, so a session is alive until
+both have exited and never gets a second agy on its gemini dir. When a holder dies, the next
+resume starts a new one, which loads the conversation (`session/load`).
 
 **V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
 `force_ask` makes agy send a permission request for the call, and the holder answers it with the
@@ -248,9 +249,19 @@ guard's decision in-process, allowing only an explicit allow. agy fails open whe
 so the permission request is the gate that holds. For the tools that do not ask without the hook
 (in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
 when a call ran without the holder's allow or without a hook entry
-(`agy_unguarded_tool_call`, `agy_hook_missing`). A call counts as stopped by a gate only when
-agy also reports it did not run, never by its status text alone. That check is after the fact;
-vendors.md 4.2 lists what is fail-closed and what is not.
+(`agy_unguarded_tool_call`, `agy_hook_missing`). An allow holds for one turn, one call id and
+one tool. A call counts as stopped by a gate only when agy also reports it did not run, in
+agy's own words for that gate, never by its status alone. The check runs on each call as its
+result arrives, so agy is killed after the first unguarded call rather than at the turn's
+end; vendors.md 4.2 lists what is fail-closed and what is not.
+
+**V29. One failure path, first failure wins, the pause is separate.** Every exit path of the
+holder (a turn's end, a call as it arrives, a late call, a malformed request, a root or a
+config file that changed, agy's exit, an error, a stop) records its failure through one
+function that never replaces an earlier failure, then kills agy's process group, then pauses
+the order. The pause is retried; one that still fails is left in `state.json` for the
+supervisor, and never rewrites the recorded failure. A verdict is therefore never lost to the
+order of events (a stop during the turn's end, a busy store, agy exiting mid-turn).
 
 **V28. Usage is per turn, in Claude's transcript shape.** agy answers each prompt with that
 prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
