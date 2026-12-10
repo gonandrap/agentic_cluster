@@ -5,6 +5,7 @@ would turn every guard off. `pkill`, `killall` and kin are refused whatever thei
 `kill` only of a job, `$!` or a literal pid above 1"""
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -471,25 +472,91 @@ def test_an_attach_tool_or_debugger_run_as_a_module_is_refused(w, command):
     assert w.bash(command) == "process_attach", command
 
 
+def test_python3_check_hash_based_pycs_takes_a_value(w):
+    assert w.bash("python3 --check-hash-based-pycs always -m pdb x") == "process_attach"
+
+
 @pytest.mark.parametrize("command", [
-    "pypy3 --jit off -m pdb x", "pypy3 -X track-resources -m pdb", "python3 --unknown v -m pdb",
-    "python3 -Q new -m pdb", "python3 --unknown v -Im pdb", "python3 --unknown v -mpdb",
-    "python3 --check-hash-based-pycs always -m pdb x"])
-def test_an_option_the_parser_does_not_know_does_not_hide_a_later_m(w, command):
-    """An option outside CPython's own table (and every PyPy option: no table) may take the
-    next word as its value: every later `-m` is judged, not guessed past"""
-    assert w.bash(command) == "process_attach", command
-
-
-@pytest.mark.parametrize("command", ["pypy3 --jit off $m", "python3 --unknown \"$v\" x.py"])
-def test_an_unreadable_word_after_an_unknown_option_is_refused(w, command):
+    "pypy3 --jit off -m pdb x", "pypy3 -X track-resources -m pdb", "pypy3 -Im pdb",
+    "pypy3 -Smpdb", "pypy3 --jit off x.py", "python3 -Rm pdb", "python3 --unknown v -m pdb",
+    "python3 -Q new -m pdb", "python3 --unknown v x.py", "python3 --check-hash-based-pycs=x",
+    "pypy3 --jit off $m", "python3 $o -m x"])
+def test_an_interpreter_option_not_known_exactly_is_refused(w, command):
+    """Exact or refused: an option outside CPython 3.12's table, any letter of a short group
+    outside it, an option word the guard cannot read, and any PyPy option (no table)"""
     assert w.bash(command) == "program_unreadable", command
 
 
 @pytest.mark.parametrize("command", [
-    "python3 -m trace --count x.py", "pypy3 x.py", "pypy3 --jit off x.py",
-    "python3 --unknown v x.py"])
+    "python3 -m trace --count x.py", "pypy3 x.py", "python3 -X dev x.py",
+    "python3 -W ignore -m pytest", "python3 -m coverage run -m pytest -q",
+    "python3 -m cProfile -o out x.py", "python3 -m pytest --pdb"])
 def test_a_module_or_script_with_no_attach_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_the_option_table_is_what_python3_help_all_lists():
+    """The table is CPython 3.12's: compared with the installed interpreter's own list, when
+    that interpreter is 3.12 (skipped otherwise)"""
+    if sys.version_info[:2] != guards._PY_TABLE_VERSION:
+        pytest.skip(f"the table is for {guards._PY_TABLE_VERSION}, this is {sys.version_info}")
+    out = subprocess.run([sys.executable, "--help-all"], capture_output=True, text=True).stdout
+    flags, valued, long_, long_valued = set(), set(), set(), set()
+    for line in out.splitlines():
+        m = re.match(r"(--?[\w?-]+)(?:\s(\S+))?\s*:", line)
+        if not m or m.group(1) in ("-", "-OO") or line.startswith("-X ") and m.group(2) != "opt":
+            continue
+        opt, value = m.group(1), m.group(2)
+        if opt.startswith("--"):
+            (long_valued if value else long_).add(opt)
+        elif opt not in ("-c", "-m"):
+            (valued if value else flags).add(opt[1])
+    for also in re.findall(r"(?:also|or) (-\?|--[\w-]+)", out):
+        if also.startswith("--"):
+            long_.add(also)
+        else:
+            flags.add(also[1])
+    assert flags == set(guards._PY_FLAGS)
+    assert valued == set(guards._PY_VALUE_FLAGS)
+    assert long_ == set(guards._PY_LONG)
+    assert long_valued == set(guards._PY_VALUE_LONG)
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -m runpy pdb", "python3 -m cProfile -m pdb x", "python3 -m profile -m pdb x",
+    "python3 -m trace --module pdb", "python3 -m coverage run -m pdb x",
+    "python3 -m cProfile -mpdb x", "python3 -m kernprof -m memray x",
+    "python3 -m IPython -m pdb", "python3 -m code -m py_spy"])
+def test_a_module_that_runs_another_has_every_later_word_judged(w, command):
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command, rule", [
+    ('python3 -m timeit "import os; os.kill(1, 9)"', "signal_sender"),
+    ("python3 -m runpy cluster status", "cluster_not_simple"),
+    ('python3 -m timeit "$x"', "program_unreadable")])
+def test_a_re_entry_module_judges_code_and_unreadable_words(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+@pytest.mark.parametrize("command", [
+    "uvx 'memray[x]@1' attach 1", "uvx ' memray' attach 1", "uvx Memray attach 1",
+    "uvx py_spy dump", "uvx --from memray memray-cli attach 1", "uvx --from=memray x",
+    "pipx run --spec Memray memray attach", "uvx --with gdb x", "uvx --with=Py.Spy x"])
+def test_a_launcher_spec_is_reduced_to_its_name(w, command):
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", [
+    "uvx 'memray @ https://x/m.whl' attach 1", "uvx git+https://x/m#egg=memray",
+    "pipx run --spec git+ssh://h/m x", "npx https://x/t.tgz"])
+def test_a_launcher_url_or_vcs_spec_is_refused(w, command):
+    assert w.bash(command) == "program_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "uvx ruff check src/x.py", "uv run pytest -q tests", "npx @scope/x", "pipx run black ."])
+def test_a_launcher_running_a_plain_tool_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
 

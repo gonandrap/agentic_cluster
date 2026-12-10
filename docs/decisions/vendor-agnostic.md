@@ -392,15 +392,20 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   `jmap`, `jinfo`, `jhsdb`), `pyrasite`, `memray`, `reptyr`, `gcore`, `py-spy`, `austin`,
   `dtrace`, `bpftrace`, `perf`, `sample` and `spindump`. Also `node inspect`, and as
   `python -m` every name of that list (`-` read as `_`: `-m py_spy`) and the debuggers that
-  are modules only (`pdb`, `bdb`, `ipdb`, `pudb`, `debugpy`, `pydevd`, `frida_tools`);
-  `-m trace` stays allowed. `-m` is read as CPython reads it: `-mpdb`, `-m` at the end of a
-  short-flag group (`-Im pdb`), after `-W`/`-X` values; `-c`, a script, `-` or `--` ends the
-  options, and a word the guard cannot read in option position is refused. Only the options
-  `python3 --help-all` lists (3.12) are known. On any other option, and on every PyPy option
-  (no table), the guard does not guess whether it takes a value: every later `-m` form is
-  judged, and a later word it cannot read is refused. A launcher that runs a tool by name is
-  judged as that tool: `uvx gdb`, `uv run gdb`, `pipx run memray`, `npx frida`, `pnpm dlx
-  frida`, a package spec (`uvx memray@1.0`), and `python -m pipx run` / `python -m uv run`.
+  are modules only (`pdb`, `bdb`, `ipdb`, `pudb`, `debugpy`, `pydevd`, `frida_tools`).
+  `-m` is read exactly as CPython 3.12 reads it (`-mpdb`, `-Im pdb`, after `-W`/`-X` values;
+  `-c`, a script, `-` or `--` ends the options), from the options its `python3 --help-all`
+  lists (a test compares). Exact or refused: an option outside that table, a letter of a short
+  group outside it, an option word the guard cannot read, and any PyPy option (no table) are
+  refused (`program_unreadable`). A module that runs another module, program or code (`runpy`,
+  `cProfile`, `profile`, `trace`, `timeit`, `coverage`, `kernprof`, `IPython`, `code`, `pipx`,
+  `uv`) has every later word judged, with no parser for each: a refused module name (`-mpdb`,
+  `--module=pdb` too), code by the unparsed-code rule, a word the guard cannot read, then a
+  guarded program name. `python -m pytest --pdb` stays allowed: pdb there reads the tool
+  shell's stdin. A launcher (`uv`, `uvx`, `pipx`, `npx`, `bunx`, `pnpm`, `npm`, `yarn`) is judged
+  as the tool it names: a package spec, or a `--from`/`--spec`/`--with` value, is reduced to
+  its leading name (casefolded, `_` and `.` read as `-`: `uvx 'Py_Spy[x]@1'` is `py-spy`); a
+  URL or VCS spec is refused.
   The same reading now applies to
   `python -m cluster` and `python -m jarvis` (`python -Im cluster`, `python -mcluster` were
   allowed on main). `inspect` is node's first word that is not an option; with an option before

@@ -64,6 +64,32 @@ def test_an_expansion_that_can_reach_any_place_unseen_is_refused(w, command):
     assert w.bash(command) == "path_unreadable", command
 
 
+_H = "${HOME%/}/.ssh/id_ed25519"
+
+
+@pytest.mark.parametrize("command", [
+    f'echo "$(< {_H})"', f"x=$(< {_H})", f"{{ cat; }} < {_H}", f"( cat ) < {_H}",
+    f"if true; then cat; fi < {_H}", "while read l; do echo $l; done < ~+/../../.ssh/id_ed25519",
+    f"for x in a; do cat; done < {_H}", f"until false; do cat; done < {_H}",
+    f"select x in a; do cat; done < {_H}", f"case x in x) cat;; esac < {_H}",
+    f"f() {{ cat; }} < {_H}; f", f"coproc {{ cat; }} < {_H}", f"exec < {_H}", f"< {_H}",
+    f"x=1 < {_H}", f"[[ -n x ]] < {_H}", f"{{ echo; }} > {_H}", f"( echo ) >> {_H}",
+    f"if true; then echo; fi > {_H}"])
+def test_an_unseen_redirection_target_is_refused_on_every_command_form(w, command):
+    """The redirection half runs before the return for a command with no program word"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "{ cat; } < ~/.ssh/id_ed25519", "( cat ) < ~/.ssh/id_ed25519",
+    "x=$(< ~/.ssh/id_ed25519)", 'echo "$(< ~/.ssh/id_ed25519)"',
+    "for i in 1; do cat; done < ~/.ssh/id_ed25519", "case x in x) cat;; esac < ~/.ssh/id_ed25519",
+    "f() { cat; } < ~/.ssh/id_ed25519; f", "exec < ~/.ssh/id_ed25519",
+    "if true; then cat; fi < ~/.ssh/id_ed25519", "< ~/.ssh/id_ed25519"])
+def test_a_literal_credential_redirection_is_refused_on_every_command_form(w, command):
+    assert w.bash(command) == "credentials", command
+
+
 @pytest.mark.parametrize("command", [
     "echo ${x:-default}", 'echo "${PATH//:/ }"', "printf '%s\\n' \"${arr[@]}\"",
     "x=${y:-1}; echo $x", 'for f in "${files[@]}"; do echo "$f"; done', "echo ${#PATH}",
