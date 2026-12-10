@@ -486,9 +486,12 @@ class Holder:
         raw_options = params.get("options") if isinstance(params, dict) else None
         if not (isinstance(call, dict) and isinstance(tid, str) and tid
                 and isinstance(name, str) and name and isinstance(raw_options, list)):
-            self.acp.send({"id": msg.get("id"), "result": {"outcome": {"outcome": "cancelled"}}})
+            outcome: dict[str, Any] = {"outcome": "cancelled"}
+            self.acp.send({"id": msg.get("id"), "result": {"outcome": outcome}})
+            # the record is the answer sent (one source): an option selected would be an allow
             self.record({"type": "permission", "toolCallId": None, "tool": None,
-                         "allowed": False, "reason": "malformed"})
+                         "allowed": outcome.get("outcome") == "selected", "outcome": outcome,
+                         "reason": "malformed"})
             self.fail("agy_malformed_request", "a permission request without a tool call id, "
                       f"a tool name or options: {json.dumps(msg)[:200]}")
             return
