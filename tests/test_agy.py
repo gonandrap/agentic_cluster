@@ -338,7 +338,7 @@ def _rule(command: str, ctx: guards.Context) -> str | None:
     "exec agy", "command agy", "builtin agy", "xargs agy", "find . -exec agy {} \\;",
     "watch agy", "script -q /dev/null agy", "stdbuf -o0 agy", "ionice agy", "setsid agy",
     "caffeinate agy", "arch agy", "flock f agy", "ssh host agy", "parallel agy",
-    "strace agy", "doas agy", "chroot / agy", "unshare agy", "uv run agy", "make agy",
+    "strace agy", "doas agy", "chroot / agy", "unshare agy", "uv run agy",
     "foo agy", "foo ./agy", "foo /opt/x/agy", "foo ~/bin/agy", "pytest -k agy ./agy",
     "rg --pre agy x", "rg --pre=agy x",
     # #69 round 4: launchers the owner listed
@@ -505,9 +505,21 @@ def test_an_agy_program_word_is_refused_whether_or_not_one_is_installed(tmp_path
 
 
 @pytest.mark.parametrize("command", ["pytest -k agy", "grep agy README.md", "make agy",
-                                     "agy --version"])
-def test_agy_as_a_word_is_allowed_without_agy_installed(tmp_path, command):
+                                     "make -C sub agy", "agy --version"])
+def test_agy_as_a_word_is_allowed_installed_or_not(tmp_path, command):
     assert _rule(command, _rules_ctx(tmp_path, False)) is None
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+
+
+@pytest.mark.parametrize("command", [
+    "PATH=/x:$PATH nice agy", "env PATH=/x timeout 5 agy", "hash -p /x/agy agy; nohup agy",
+    "nice agy", "tmux new -d agy", "uv run agy", "xargs agy", "foo agy",
+])
+def test_a_bare_agy_argument_is_refused_without_agy_installed(tmp_path, command):
+    """#69 review: no install switch on this path. A line can make a CLI the switch did not
+    see run (`PATH=`, `hash -p`): a bare `agy` argument is a word only after the allowance
+    tuple (`VendorFacts.text_args`), installed or not"""
+    assert _rule(command, _rules_ctx(tmp_path, False)) == "agy_child"
 
 
 def test_agy_installed_outside_the_hooks_path_counts(tmp_path, monkeypatch):

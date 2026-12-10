@@ -368,22 +368,26 @@ Any other variable is unknown where a path is judged (OPAQUE), never empty.
   `ditto x .`), may make any root. A link to a tree's top (`ln -s . sub`) is refused: it
   names the top under another path. A move of a root is allowed when no destination is at a
   tree's top. Extractors and tree-writing git commands are the holder's check (above).
-- `agy_child`: running `agy` other than `--version` or `--help`: in command position, by name
-  (case-folded), as any word of an unknown program (`nice agy`, `sudo agy`, `make agy`, `uv
-  run agy`, `xargs agy`: they may run it), as a path (`./agy`, `~/bin/agy`), by its
-  looked-up path (`$(which agy)`), as `rg --pre`'s program, and as a word in code the guard
-  cannot parse (`python3 -c 'print("agy")'` too: the string could be run). Fail closed: an
-  unknown program's bare `agy` is text only where `VendorFacts.text_args` says (`pytest -k
-  agy`, `pytest -m agy`). The programs with rules of their own read it as data (`grep agy
-  src`, `rg agy`, `git log --grep agy`, `git show agy`, `echo agy`, `cat agy`, `ls agy`). A
-  word holding `agy` is not the name (`test_agy.py`, `--grep=agy`, `agy.md`).
+- `agy_child`: running `agy` other than `--version` or `--help`. A program word whose
+  basename is `agy` (bare, `./agy`, `~/bin/agy`), behind any wrapper and whatever the line
+  does to PATH (`PATH=`, `path+=`, `hash -p`), is the CLI, whether or not agy is installed
+  anywhere: no file or PATH is looked at, and no legitimate program has the name. So is a
+  path-qualified `agy` argument (`nice /x/agy`). A bare `agy` argument is a word only where
+  `VendorFacts.text_args` says (`pytest -k agy`, `make agy`: a target, and what a Makefile runs
+  is tree code, allowed for any target), installed or not; after any other program it is
+  run (`nice agy`, `tmux new -d agy`, `uv run agy`, `xargs agy`). The programs with rules
+  of their own read it as data (`grep agy src`, `rg agy`, `git log --grep agy`, `echo agy`,
+  `cat agy`). A word holding `agy` is not the name (`test_agy.py`, `agy.md`). `rg --pre`'s
+  value is judged as a program. Only code the guard cannot parse depends on agy being
+  installed (`harness.cli_installed`): with it, the whole word `agy` there is refused
+  (`python3 -c 'print("agy")'`: the string could be run); without it, not. Residual: an agy
+  in a place the switch does not see can be started by such code, as any interpreter code
+  the text guard cannot read can do.
 
-`agy_child` and `vendor_config` apply only where agy can run: agy installed
+`agy_child` in unparsed code and `vendor_config` apply only where agy can run: agy installed
 (`harness.cli_installed`, once per hook process: on the hook's PATH, which is the supervisor's
 and so where it resolves the CLI, or an executable in `/opt/homebrew/bin`, `/usr/local/bin`,
-`~/.local/bin`, `~/bin`), or an agy session. Whatever the switch, a program word that is a path
-to an executable `agy` (`/tmp/x/agy acp`), and `agy` on a line that sets `PATH`, are
-`agy_child`. The skill roots other vendors own too (`.claude/skills`, `.gemini/skills`,
+`~/.local/bin`, `~/bin`), or an agy session. The skill roots other vendors own too (`.claude/skills`, `.gemini/skills`,
 `.cursor/skills`, `VendorFacts.session_roots`) are `vendor_config` to agy sessions only: a
 Claude session may edit a repository's skills. A repository that tracks one cannot run agy
 sessions: the holder refuses the tree (`vendor_files_in_tree`). On 1.5.27 the probe saw agy

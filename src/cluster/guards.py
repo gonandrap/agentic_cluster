@@ -1523,10 +1523,10 @@ def _text_arg(prog: str, args: list[Word], j: int) -> bool:
     `harness.VendorFacts.text_args` (`pytest -k agy`): the only place an unknown program's
     `agy` is not run. Fail closed: a list of the programs that run it could never be whole"""
     w = args[j]
-    if w.opaque or _fold(w.text) != "agy" or j == 0:
+    if w.opaque or _fold(w.text) != "agy":
         return False
     options = dict(harness.VENDOR_FACTS["agy"].text_args).get(prog, ())
-    return args[j - 1].text in options
+    return "" in options or (j > 0 and args[j - 1].text in options)
 
 
 def _guarded_program(text: str) -> bool:
@@ -2095,8 +2095,6 @@ class _Checker:
         for j, w in enumerate(args):
             if _text_arg(prog, args, j):
                 continue  # `pytest -k agy`: text, not a command
-            if not self.ctx.agy_cli and not w.opaque and _fold(w.text) == "agy":
-                continue  # no agy installed: a bare `agy` argument (`make agy`) is a word
             if w.opaque and OPAQUE in w.text:
                 rest = " ".join(x.raw for x in args[j:])
                 if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):

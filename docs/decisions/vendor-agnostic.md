@@ -240,15 +240,14 @@ unparsed line). A data program's argument is a word, as on main: `grep -r claude
 claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as on main (`pytest
 -k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
 allowance was tried and dropped, as each closed form of it opened another hole. `agy` is a
-guarded child program under the same rule (`agy_child`): command position, wrappers and runners,
-its looked-up path, and unparsed code, not plain arguments of a parsed command. After an
-unknown program, `agy` is an argument when it is the last word or an option's value followed
-only by paths (`make agy`, `pytest -k agy tests/`): a positional rule, with no per-program
-allowance, and a runner list on the refusing side (`uv run`, `npx`). `codex` is not a guarded
-name in this phase.
+guarded child program (`agy_child`), closed: a program word named `agy` by any path, and a
+path-qualified `agy` argument, are refused whether or not agy is installed, whatever the line
+does to PATH. A bare `agy` argument of an unknown program is a word only where
+`VendorFacts.text_args` says (`pytest -k agy`, `make agy`), installed or not. Unparsed code is
+the one rule that depends on agy being installed. `codex` is not a guarded name in this phase.
 
-**V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child`
-and `vendor_config` need agy on the hook's PATH (looked up once per hook process), or an agy
+**V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child` in
+unparsed code and `vendor_config` need agy installed (`harness.cli_installed`), or an agy
 session. Without agy, `agy` names nothing that can start an unharnessed session, and a root in
 a tree is loaded by nothing, so refusing them only blocks ordinary work (`pytest -k agy`, a
 package named `_agent`). The trees stay safe if agy is installed later: the holder checks
@@ -259,14 +258,14 @@ and `credentials` stay unconditional. `vendor_config` is the holder's own declar
 (`agy.LOADED_ROOTS`, at a tree's top level only) and never refuses a removal: deleting a root
 is how its pause is cleared.
 
-Where agy is installed, both rules fail closed. An unknown program's bare `agy` is run unless
-`VendorFacts.text_args` names the position as text (`pytest -k agy`): a list of the programs
-that run their arguments could never be whole (`nice`, `sudo`, `xargs`, `make`, `uv run`, ...).
-A writer with a target that may be a directory has each source judged at
+Both rules fail closed. An unknown program's bare `agy` is run unless `VendorFacts.text_args`
+names the position as text, installed or not: a list of the programs that run their arguments
+could never be whole (`nice`, `sudo`, `xargs`, `uv run`, ...), and a line can make a CLI the
+install switch did not see run (`PATH=/x nice agy`, `hash -p`). A writer with a target that may be a directory has each source judged at
 `<target>/<its name>`. Where the guard cannot judge a route at all (an archive, a checkout),
 the holder's check after each tool call is the control, and the guard refuses the obvious
-forms only. The cost: `make agy` and `python3 -c 'print("agy")'` are refused where agy is
-installed. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
+forms only. The cost: `python3 -c 'print("agy")'` is refused where agy is installed, and
+`nice agy` everywhere. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
 function. The skill roots other vendors own (`.claude/skills`, ...) are refused to agy sessions
 only; a repository that tracks one is refused by the agy holder instead.
 
