@@ -241,8 +241,22 @@ claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as
 -k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
 allowance was tried and dropped, as each closed form of it opened another hole. `agy` is a
 guarded child program under the same rule (`agy_child`): command position, wrappers and runners,
-its looked-up path, and unparsed code, not plain arguments of a parsed command. `codex` is not a
-guarded name in this phase.
+its looked-up path, and unparsed code, not plain arguments of a parsed command. After an
+unknown program, `agy` is an argument when it is the last word or an option's value followed
+only by paths (`make agy`, `pytest -k agy tests/`): a positional rule, with no per-program
+allowance, and a runner list on the refusing side (`uv run`, `npx`). `codex` is not a guarded
+name in this phase.
+
+**V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child`
+and `vendor_config` need agy on the hook's PATH (looked up once per hook process), or an agy
+session. Without agy, `agy` names nothing that can start an unharnessed session, and a root in
+a tree is loaded by nothing, so refusing them only blocks ordinary work (`pytest -k agy`, a
+package named `_agent`). The trees stay safe if agy is installed later: the holder checks
+every tree for a root at start and at each turn's end, and pauses the order
+(`vendor_files_in_tree`). `~/.gemini`, the agy state and agy's logins hold a user's credentials
+whether or not agy is installed, so `vendor_dir` and `credentials` stay unconditional.
+`vendor_config` is the holder's own declaration (`agy.LOADED_ROOTS`, at a tree's top level only)
+and never refuses a removal: deleting a root is how its pause is cleared.
 
 **V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan

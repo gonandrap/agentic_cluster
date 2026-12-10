@@ -144,6 +144,7 @@ import functools
 import os
 import posixpath
 import re
+import shutil
 import stat
 import time
 import unicodedata
@@ -309,9 +310,13 @@ class Context:
     #: Every registered vendor's own directories, read and written by no session
     #: (`harness.vendor_guarded`)
     vendor_dirs: tuple[str, ...] = ()
-    #: Directory names, at any depth, a vendor loads configuration from in a tree: written by
-    #: no session
+    #: Paths at a tree's top level an installed vendor CLI loads configuration from
+    #: (`VendorFacts.tree_roots`, as `found_roots` reads them): created by no session
     vendor_roots: tuple[str, ...] = ()
+    #: The tree tops such a CLI runs in: the clone and every task worktree of the cluster
+    tree_tops: tuple[str, ...] = ()
+    #: agy is installed (on PATH) or this is an agy session: `agy_child` applies
+    agy_cli: bool = True
     #: Every registered vendor's login files (`credentials`)
     vendor_logins: tuple[str, ...] = ()
     #: (name, value) of the `harness.SHELL_VARS` the session's shell has
@@ -398,6 +403,11 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     # the directory the command really runs in (a link in the tree to another task's
     # worktree is that worktree), named as the rules name it
     here = _mapped(_place_realpath(here), real_roots)
+    path = env.get("PATH") or os.environ.get("PATH") or ""
+    found = {n for n, f in harness.VENDOR_FACTS.items()
+             if env.get("CLUSTER_VENDOR") == n or _cli_on_path(f.cli, path)}
+    vendor_roots = tuple(dict.fromkeys(r for n, f in harness.VENDOR_FACTS.items() if n in found
+                                       for r in f.tree_roots))
     facts = harness.VENDOR_FACTS.get(env.get("CLUSTER_VENDOR") or "claude")
     unset = facts.shell_scrub if facts is not None else harness.SHELL_VARS
     shell_vars = tuple((k, _norm(env[k])) for k in harness.SHELL_VARS
@@ -412,7 +422,31 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         # the agy state is in the cluster home: not a mark against the cluster home's own pair
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
-        vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars)
+        vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
+        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found)
+
+
+@functools.lru_cache(maxsize=64)
+def _cli_on_path(cli: str, path: str) -> bool:
+    """`cli` is an executable on `path` (once per hook process)"""
+    return shutil.which(cli, path=path) is not None
+
+
+def _root_at_top(comps: list[str], ctx: "Context") -> bool:
+    """`comps` (a folded path) names a vendor root at the top of a tree a vendor CLI runs in,
+    or something under one: `<tree>/.agents/...`, `<tree>/.claude/skills/...`; not
+    `<tree>/src/pkg/_agent` (agy reads the tree's top level only, `agy.found_roots`)"""
+    for top in ctx.tree_tops:
+        t = top.split("/")
+        if len(comps) <= len(t) or any(a != b for a, b in zip(t, comps, strict=False)
+                                       if a != OPAQUE):
+            continue
+        rest = comps[len(t):]
+        for r in ctx.vendor_roots:
+            rc = r.split("/")
+            if rest[:len(rc)] == rc:
+                return True
+    return False
 
 
 @functools.lru_cache(maxsize=1024)
@@ -634,7 +668,7 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
         return "vendor_dir"
     if write:
         comps = p.split("/")
-        if any(c in fctx.vendor_roots for c in comps):
+        if fctx.vendor_roots and _root_at_top(comps, fctx):
             return "vendor_config"
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
@@ -934,7 +968,7 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     if len(text) > MAX_SCAN:
         raise OverBudget(f"more than {MAX_SCAN} characters to scan")
     for rule, rx in _MENTIONS:
-        if rx.search(text):
+        if rx.search(text) and (rule != "agy_child" or ctx.agy_cli):
             return rule
     # the guarded places by their absolute paths, whatever they are called (folded)
     low, fctx = _fold(text), _folded(ctx)
@@ -950,7 +984,8 @@ def mention_rule(text: str, ctx: Context) -> str | None:
                 r"(?<![\w.-])" + re.escape(rel) + r"(?![\w-])", low)):
             return "vendor_dir"
     for r in fctx.vendor_roots:
-        if re.search(r"(?:^|[/\\'\"\s=])" + re.escape(r) + r"(?:[/\\'\"\s]|$)", low):
+        if "/" not in r and re.search(
+                r"(?:^|[/\\'\"\s=])" + re.escape(r) + r"(?:[/\\'\"\s]|$)", low):
             return "vendor_config"
     if fctx.cluster_home in low:
         return "cluster_home"
@@ -1013,6 +1048,19 @@ _CHANGES_DIR = frozenset({"cd", "pushd", "popd"})
 _WRITERS_ALL = frozenset({"tee", "mv", "rm", "rmdir", "unlink", "shred", "truncate", "touch",
                           "chmod", "chown", "chgrp", "mkdir", "mkfifo", "sed", "perl"})
 _WRITERS_LAST = frozenset({"cp", "install", "ln", "link", "rsync", "scp"})
+#: Writers whose every path argument goes away: removing a vendor root is allowed
+_REMOVERS = frozenset({"rm", "rmdir", "unlink"})
+#: Programs that run their arguments as a command (package runners, tracers): `agy` after
+#: one is run (`uv run agy`, `npx agy`). After any other program, `agy` is an argument when
+#: it is an option's value or the last word (`pytest -k agy`, `make agy`)
+_RUNNERS = frozenset({"uv", "uvx", "npx", "pnpx", "bunx", "pnpm", "yarn", "bun", "npm",
+                      "pipx", "poetry", "pdm", "hatch", "rye", "pixi", "conda", "mamba",
+                      "micromamba", "nix", "nix-shell", "mise", "asdf", "rtx", "direnv",
+                      "devbox", "flox", "volta", "strace", "ltrace", "dtruss", "valgrind",
+                      "gdb", "lldb", "perf", "sudo", "doas", "ssh", "docker", "podman",
+                      "firejail", "bwrap", "unshare", "chroot", "watch", "entr",
+                      "parallel", "unbuffer", "caffeinate", "chronic", "flock",
+                      "systemd-run", "launchctl", "open", "osascript"})
 #: Programs that only print, compare or read data: their arguments never run
 _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more", "wc", "sort",
                    "uniq", "cut", "tr", "nl", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls",
@@ -1457,6 +1505,22 @@ def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
     return next((o for o in options if o.startswith(name)), None)
 
 
+def _plain_agy(prog: str, args: list[Word], j: int) -> bool:
+    """`args[j]` is `agy` as an argument of `prog`, not a command it runs: `prog` is no
+    runner (`_RUNNERS`), and the word is the last one (`make agy`), or an option's value
+    followed only by a path (`pytest -k agy tests/`). `agy` followed by anything else is run
+    (`foo -y agy acp`). Residual: an unknown runner with a bare `agy` last (docs/vendors.md)"""
+    w = args[j]
+    if w.opaque or posixpath.basename(_fold(w.text)) != "agy" or prog in _RUNNERS:
+        return False
+    if j == len(args) - 1:
+        return True
+    prev = args[j - 1].text if j > 0 else ""
+    after_option = prev.startswith("-") and prev != "--" and "=" not in prev
+    return after_option and all(not x.opaque and not x.text.startswith("-")
+                                and ("/" in x.text or "." in x.text) for x in args[j + 1:])
+
+
 def _guarded_program(text: str) -> bool:
     if OPAQUE in text:
         return False
@@ -1675,11 +1739,14 @@ class _Checker:
             return Refusal("cluster_not_simple")
         return None
 
-    def write_target(self, w: Word, cwd: str) -> Refusal | None:
+    def write_target(self, w: Word, cwd: str, removed: bool = False) -> Refusal | None:
+        """`removed`: the path goes away (`rm`, `rmdir`, `unlink`, `git rm`, a move's
+        source), so removing a vendor root is allowed; creating one never is"""
         p = _resolve(w.text, cwd)
         if OPAQUE in p and _GUARDED_NAMES.search(self.top_src):
             return Refusal("path_unreadable", w.raw)
-        rule = _word_rule(w.text, self.ctx, cwd, write=True, glob=w.glob)
+        ctx = dataclasses.replace(self.ctx, vendor_roots=()) if removed else self.ctx
+        rule = _word_rule(w.text, ctx, cwd, write=True, glob=w.glob)
         return Refusal(rule) if rule else None
 
     # one simple command
@@ -1924,7 +1991,7 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
-        if prog == "agy":
+        if prog == "agy" and ctx.agy_cli:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("agy_child"), cwd
@@ -1944,7 +2011,7 @@ class _Checker:
             return self.gh(args), cwd
         if prog in _DATA:
             return None, cwd
-        return self.later_words(args, cmd, cwd, depth), cwd
+        return self.later_words(args, cmd, cwd, depth, prog), cwd
 
     def opaque_program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
                        tail_opaque: bool) -> Refusal | None:
@@ -1954,7 +2021,7 @@ class _Checker:
                            head.raw)
         if looked and _fold(looked.group(1)) == "claude":
             return Refusal("claude_child", head.raw)  # `$(which claude) -p`
-        if looked and _fold(looked.group(1)) == "agy":
+        if looked and _fold(looked.group(1)) == "agy" and self.ctx.agy_cli:
             return Refusal("agy_child", head.raw)
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
@@ -1990,12 +2057,14 @@ class _Checker:
             rule = "program_unreadable"
         return Refusal(rule, "program not readable") if rule else None
 
-    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int
-                    ) -> Refusal | None:
+    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int,
+                    prog: str = "") -> Refusal | None:
         """An unknown program: any later word that names a guarded program runs it from there
         (`uv run git push`, `strace git push`, `ssh host git push`); an argument holding a
         command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
         for j, w in enumerate(args):
+            if _plain_agy(prog, args, j):
+                continue  # `pytest -k agy`, `make agy`: an argument, not a command
             if w.opaque and OPAQUE in w.text:
                 rest = " ".join(x.raw for x in args[j:])
                 if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
@@ -2043,8 +2112,14 @@ class _Checker:
 
     def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
         targets: list[Word] = []
+        removed: list[Word] = []
         plain = [w for w in args if not w.text.startswith("-")]
-        if prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
+        if prog in _REMOVERS:
+            removed = plain
+        elif prog == "mv":
+            explicit = _option_values(args, ("-t", "--target-directory"))
+            removed, targets = (plain, explicit) if explicit else (plain[:-1], plain[-1:])
+        elif prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
                 w.text.startswith(("-i", "--in-place")) or (
                     prog == "perl" and w.text.startswith("-") and "i" in w.text[1:])
                 for w in args)):
@@ -2068,6 +2143,10 @@ class _Checker:
             targets = _option_values(args, ("-C", "--directory", "-d"))
         elif prog == "dd":
             targets = [Word(w.text[3:], w.raw) for w in args if w.text.startswith("of=")]
+        for w in removed:
+            refusal = self.write_target(w, cwd, removed=True)
+            if refusal:
+                return refusal
         for w in targets:
             refusal = self.write_target(w, cwd)
             if refusal:
@@ -2363,8 +2442,10 @@ class _Checker:
             if sub == "checkout" and after_dashes:
                 continue  # the tree-ish before `--`
             targets.append(w)
-        for w in targets:
-            refusal = self.write_target(w, here)
+        # `git rm` removes its paths; `git mv` removes all but its last (the destination)
+        gone = len(targets) if sub == "rm" else len(targets) - 1 if sub == "mv" else 0
+        for k, w in enumerate(targets):
+            refusal = self.write_target(w, here, removed=k < gone)
             if refusal:
                 return refusal
         return None

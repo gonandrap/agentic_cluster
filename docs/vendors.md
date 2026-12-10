@@ -330,18 +330,35 @@ Any other variable is unknown where a path is judged (OPAQUE), never empty.
 - `vendor_dir`: any read or write under the cluster's agy state (`<CLUSTER_HOME>/agy`, every
   session's gemini dir, launch and transcript) or `~/.gemini`.
 - `credentials`: `~/.gemini/oauth_creds.json`, `google_accounts.json` and `.env`.
-- `vendor_config`: a write to a path with an agy customization root (`.agents`, `.agent`,
-  `_agents`, `_agent`) as a component, at any depth.
-- `agy_child`: running `agy` other than `--version` or `--help`, by name (case-folded), behind a
-  wrapper or runner, or by its looked-up path (`$(which agy)`).
+- `vendor_config`: creating a path agy loads at the top of a tree it runs in (the clone or a
+  task worktree): `.agents`, `.agent`, `_agents`, `_agent`, `.claude/skills`, `.gemini/skills`,
+  `.cursor/skills`, or anything under one. It is the holder's declaration (`agy.LOADED_ROOTS`,
+  `VendorFacts.tree_roots`). Below the top (`src/pkg/_agent/x.py`, `sub/.agents`) is allowed:
+  agy reads the top level only (4.4). Removing a root is allowed (`rm -rf .agents`, `git rm
+  -r .agents`, `rmdir`, `unlink`, a move's source: `git mv docs/_agents docs/agents`): it is
+  how a `vendor_files_in_tree` pause is cleared. Moving, copying or linking to a root name
+  stays refused.
+- `agy_child`: running `agy` other than `--version` or `--help`: in command position, by name
+  (case-folded), behind a wrapper (`env`, `timeout`, `sh -c`) or a runner (`uv run`, `npx`,
+  `guards._RUNNERS`), by its looked-up path (`$(which agy)`), and as a word in code the guard
+  cannot parse. After any other program, `agy` is an argument when it is the last word (`make
+  agy`) or an option's value followed only by paths (`pytest -k agy tests/`); followed by
+  anything else it is run (`foo -y agy acp`). Residual: an unknown runner (not in the list)
+  running a bare `agy` as its last word is allowed.
+
+`agy_child` and `vendor_config` apply only where agy can run: agy on the hook's PATH (looked
+up once per hook process), or an agy session. A Claude-only install refuses neither, as on
+main. Its trees stay safe for a later agy: the holder refuses a tree with a root at start
+and at every turn (`vendor_files_in_tree`). `vendor_dir` and the `credentials` of agy apply
+always.
 
 They go through the same checks as the Claude rules: the file tools, tree readers (`grep -r`,
 `ls -R`, Grep, Glob) at or above a vendor dir, globs by pattern and by what they match, links by
 their real paths, the probes, and text the guard cannot parse (which names `agy`, a vendor dir in
 its absolute, `~/` or `$HOME/` form, `.gemini`, or a customization root as a path component). As
 for `claude`, `agy` as a plain argument of a fully parsed ordinary command (`grep -r agy src`,
-`git log --grep=agy`) is not refused, and `pytest -k agy` is, as `pytest -k claude` is. Names
-are compared folded (refusals only).
+`git log --grep=agy`) is not refused; `pytest -k agy` and `make agy` are not either (above),
+while `pytest -k claude` still is. Names are compared folded (refusals only).
 
 ### 4.6 The self-test
 

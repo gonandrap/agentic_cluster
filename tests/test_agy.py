@@ -19,11 +19,18 @@ from cluster.vendors import agy, agy_selftest
 SRC = str(Path(__file__).resolve().parent.parent / "src")
 
 
+#: A PATH with an `agy` on it (the fake): agy is installed, so its rules apply to every
+#: session (`guards.Context.agy_cli`), whatever the machine running the tests has
+AGY_PATH = str(Path(__file__).resolve().parent / "fakes")
+
+
 def _ctx(s: dict, *, vendor: str = "agy") -> guards.Context:
-    """A session's guard context; a Claude session's identity has no agy flags at all"""
+    """A session's guard context, on an install with agy; a Claude session's identity has no
+    agy flags at all"""
     env = agy.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"])
     if vendor == "claude":
         env = {k: v for k, v in env.items() if k.startswith("CLUSTER_") or k == "HOME"}
+    env["PATH"] = AGY_PATH
     return guards.context(env, s["cwd"])
 
 
@@ -98,12 +105,15 @@ def test_no_session_writes_a_customization_root(cluster_home, vendor, tmp_path):
     s = spec(cluster_home)
     tree = s["cwd"]
     for r in ("_agents", ".AGENTS", "_Agent", ".agent"):
-        path = f"{tree}/sub/{r}/hooks.json"
+        path = f"{tree}/{r}/hooks.json"
         assert _tool(s, "Write", {"file_path": path, "content": ""}, vendor) == "vendor_config"
         assert _tool(s, "Edit", {"file_path": path}, vendor) == "vendor_config"
+        # below the top, agy loads none (`found_roots`): a package `src/pkg/_agent`
+        below = f"{tree}/sub/{r}/hooks.json"
+        assert _tool(s, "Write", {"file_path": below, "content": ""}, vendor) is None
     for command in ("mkdir .agents", "echo {} > .agents/hooks.json", "mv x .Agents",
                     "cp -R /tmp/x _agent", "ln -s /tmp/x .agent", "touch ./.agen?/x",
-                    f"echo x > {tree}/.agents/mcp.json", "mkdir -p sub/_AGENTS/agents"):
+                    f"echo x > {tree}/.agents/mcp.json", "mkdir -p _AGENTS/agents"):
         assert _bash(s, command, vendor) is not None, command
     assert _bash(s, "python3 -c \"open('.agents/hooks.json', 'w')\"", vendor) is not None
     # reading one, and the plain words, stay allowed
@@ -294,3 +304,82 @@ def test_a_session_cannot_touch_its_zdotdir(tmp_path, command):
                                           "work/k-0123abcd/t-1", home))
     r = guards.check_command(command.format(z=z), ctx).refusal
     assert r is not None and r.rule == "vendor_dir", r
+
+
+# -- agy's rules: in command position, only with agy installed, removal allowed, the top
+#    level only (#69 round 1, item 6; C1-C4)
+
+
+def _rules_ctx(tmp_path: Path, installed: bool, vendor: str | None = None) -> guards.Context:
+    bin_dir = tmp_path / ("bin-agy" if installed else "bin")
+    bin_dir.mkdir(exist_ok=True)
+    if installed:
+        (bin_dir / "agy").write_text("#!/bin/sh\n")
+        (bin_dir / "agy").chmod(0o755)
+    env = agy.identity_env("/ch", SID, "worker", f"work/{CID}/t-1", "/h")
+    env.pop("CLUSTER_VENDOR")
+    if vendor:
+        env["CLUSTER_VENDOR"] = vendor
+    env["PATH"] = str(bin_dir)
+    return guards.context(env, f"/ch/clusters/{CID}/wt/t-1")
+
+
+def _rule(command: str, ctx: guards.Context) -> str | None:
+    r = guards.check_command(command, ctx).refusal
+    return r.rule if r else None
+
+
+@pytest.mark.parametrize("command", [
+    "agy", "agy acp", "uv run agy acp", "npx agy", "npx -y agy", "env agy acp",
+    "nice -n 5 agy", "timeout 5 agy acp", "sh -c 'agy acp'", "foo agy acp",
+    "python3 -c 'import subprocess; subprocess.run([\"agy\"])'", "$(which agy) acp",
+])
+def test_agy_run_as_a_command_is_refused_when_installed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) == "agy_child"
+    assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == "agy_child"
+    # a Claude-only install: no `agy_child` (an unreadable program on a line naming `agy`
+    # is still `program_unreadable`, as for any guarded word)
+    assert _rule(command, _rules_ctx(tmp_path, False)) in (None, "program_unreadable")
+
+
+@pytest.mark.parametrize("command", [
+    "pytest -k agy", "pytest -k agy tests/", "make agy", "grep agy src", "git log --grep=agy",
+    "echo agy", "ls docs/agy", "agy --version",
+])
+def test_agy_as_an_argument_is_allowed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf .agents", "rmdir .agent", "unlink _agents", "git rm -r .agents",
+    "git rm --cached -r .agents", "git mv docs/_agents docs/agents", "mv .agents old",
+    "rm -rf .claude/skills", "mkdir -p src/pkg/_agent", "touch src/pkg/_agent/x.py",
+    "touch sub/.agents/x", "touch sub/.claude/skills/x", "mkdir /tmp/x/.agents",
+])
+def test_removing_a_root_and_a_root_below_the_top_are_allowed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+
+
+@pytest.mark.parametrize("command", [
+    "mkdir .agents", "mkdir .AGENTS", "touch .agents/x", "echo x > _agent/y", "cp -r x .agents",
+    "ln -s x _agents", "mv x .agents", "mv -t .agents x", "git mv x _agents",
+    "git mv docs/agents .agents", "touch .claude/skills/x", "touch .Gemini/Skills/x",
+    "mkdir -p .cursor/skills", "rm -rf .agents && mkdir .agents",
+])
+def test_creating_a_root_at_the_top_is_refused_when_installed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) == "vendor_config"
+    assert _rule(command, _rules_ctx(tmp_path, False)) is None  # no agy: nothing loads it
+
+
+def test_the_guards_roots_are_the_holders():
+    assert harness.VENDOR_FACTS["agy"].tree_roots == agy.LOADED_ROOTS
+    assert set(agy.LOADED_ROOTS) == set(agy.CUSTOMIZATION_ROOTS) | set(agy.SKILL_ROOTS)
+
+
+def test_an_edit_below_the_top_is_allowed_and_at_the_top_refused(tmp_path):
+    ctx = _rules_ctx(tmp_path, True)
+    top = f"/ch/clusters/{CID}/wt/t-1"
+    for path, want in ((f"{top}/src/pkg/_agent/x.py", None), (f"{top}/.agents/x", "vendor_config"),
+                       (f"{top}/.claude/skills/s/SKILL.md", "vendor_config")):
+        r = guards.decide("Write", {"file_path": path, "content": ""}, ctx).refusal
+        assert (r.rule if r else None) == want, path

@@ -69,9 +69,9 @@ GEMINI_LOGINS = tuple(x.removeprefix(".gemini/") for x in FACTS.logins)
 #: loaded; under a sub-directory, under a parent of the worktree, and under `~/.agents` they
 #: are not. `.claude/skills`, `.gemini/skills` and `.cursor/skills` were not loaded by the
 #: probe; the binary lists them, so they are checked too. Compared case-folded
-CUSTOMIZATION_ROOTS = FACTS.tree_roots
-SKILL_ROOTS = (".claude/skills", ".gemini/skills", ".cursor/skills")
-LOADED_ROOTS = CUSTOMIZATION_ROOTS + SKILL_ROOTS
+LOADED_ROOTS = FACTS.tree_roots  # the guard's declaration too (`vendor_config`)
+CUSTOMIZATION_ROOTS = tuple(r for r in LOADED_ROOTS if "/" not in r)
+SKILL_ROOTS = tuple(r for r in LOADED_ROOTS if "/" in r)
 #: agy's own defaults besides the workspace's; passed as false (the probe saw no difference)
 NO_DEFAULTS = "--include-default-customizations=false"
 #: The hook timeout agy honours, seconds; a hook that fails or times out FAILS OPEN

@@ -678,7 +678,8 @@ class VendorFacts:
     config_dirs: tuple[str, ...] = ()
     #: Guard inputs (`GUARD_FLAGS`) whose value is one more such configuration dir
     config_env: tuple[str, ...] = ()
-    #: Directory names in a tree the CLI loads configuration from: written by no session
+    #: Paths at a tree's top level the CLI loads configuration from (a name, or
+    #: `<dir>/<name>`): created by no session while the CLI is installed (`vendor_config`)
     tree_roots: tuple[str, ...] = ()
     #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
     #: of its shell's environment, and so never expanded by the guard for its sessions
@@ -693,7 +694,8 @@ VENDOR_FACTS = {
     "agy": VendorFacts(cli="agy", home_dirs=(".gemini",), state_dirs=("agy",),
                        logins=(".gemini/oauth_creds.json", ".gemini/google_accounts.json",
                                ".gemini/.env"),
-                       tree_roots=(".agents", ".agent", "_agents", "_agent"),
+                       tree_roots=(".agents", ".agent", "_agents", "_agent",
+                                   ".claude/skills", ".gemini/skills", ".cursor/skills"),
                        shell_scrub=("CLAUDE_CONFIG_DIR",)),
 }
 
