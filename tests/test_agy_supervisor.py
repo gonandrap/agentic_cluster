@@ -88,10 +88,13 @@ def test_an_agy_order_goes_from_push_to_merged_and_its_sessions_are_cleaned(w, c
     w.until(lambda: w.task(t1)["state"] == "integrated")
 
     # the lead ends its turns, never waits in the background: items wake it at once
-    w.until(lambda: w.session(lead)["state"] == "working")
-    prompts = [c["params"]["prompt"][0]["text"] for c in w.fake.calls("session/prompt")
-               if c["params"]["sessionId"] == w.conv(lead)]
-    assert len(prompts) >= 2
+    # the row goes `working` when the wake is posted, before the holder's pre-prompt check
+    # and its prompt reach agy: the event is agy's second prompt itself
+    def prompts() -> list[str]:
+        return [c["params"]["prompt"][0]["text"] for c in w.fake.calls("session/prompt")
+                if c["params"]["sessionId"] == w.conv(lead)]
+
+    w.until(lambda: w.session(lead)["state"] == "working" and len(prompts()) >= 2)
 
     code, out = w.as_(lead, "complete", "--summary", "Done.")
     assert code == 0, out
