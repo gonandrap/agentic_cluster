@@ -453,18 +453,6 @@ def _at_or_above_top(p: str, ctx: "Context") -> bool:
 _SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
 
 
-def _agy_anyway(head: "Word", cwd: str, line: str) -> bool:
-    """A program word `agy` that runs an agy whether or not one is installed: a path to an
-    executable file (`/tmp/x/agy`, `./agy`), or on a line that sets `PATH`"""
-    if re.search(r"(?:^|[\s;&|(])(?:export\s+)?PATH\+?=", line):
-        return True
-    t = head.text
-    if "/" not in t or OPAQUE in t:
-        return False
-    p = t if t.startswith("/") else f"{cwd}/{t}"
-    return os.path.isfile(p) and os.access(p, os.X_OK)
-
-
 def _root_at_top(comps: list[str], ctx: "Context") -> bool:
     """`comps` (a folded path) names a vendor root at the top of a tree a vendor CLI runs in,
     or something under one: `<tree>/.agents/...`, `<tree>/.claude/skills/...`; not
@@ -2021,7 +2009,11 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
-        if prog == "agy" and (ctx.agy_cli or _agy_anyway(head, cwd, self.top_src)):
+        if prog == "agy":
+            # a program word named `agy`, by any path, is the CLI whether or not one is
+            # installed where the guard looks: no legitimate program has the name, and the
+            # line can change what it resolves to (`PATH=`, `path+=`, `hash -p`, a file
+            # made earlier on the line)
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("agy_child"), cwd
@@ -2103,6 +2095,8 @@ class _Checker:
         for j, w in enumerate(args):
             if _text_arg(prog, args, j):
                 continue  # `pytest -k agy`: text, not a command
+            if not self.ctx.agy_cli and not w.opaque and _fold(w.text) == "agy":
+                continue  # no agy installed: a bare `agy` argument (`make agy`) is a word
             if w.opaque and OPAQUE in w.text:
                 rest = " ".join(x.raw for x in args[j:])
                 if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):

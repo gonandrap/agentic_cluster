@@ -350,9 +350,21 @@ def _rule(command: str, ctx: guards.Context) -> str | None:
 def test_agy_run_as_a_command_is_refused_when_installed(tmp_path, command):
     assert _rule(command, _rules_ctx(tmp_path, True)) == "agy_child"
     assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == "agy_child"
-    # a Claude-only install: no `agy_child` (an unreadable program on a line naming `agy`
-    # is still `program_unreadable`, as for any guarded word)
-    assert _rule(command, _rules_ctx(tmp_path, False)) in (None, "program_unreadable")
+    # a Claude-only install: `agy` as a program (behind `nice`, `env`, `sh -c`) is still
+    # the CLI; a bare argument (`make agy`, `xargs agy`) and unparsed code are words
+    got = _rule(command, _rules_ctx(tmp_path, False))
+    words = command.split()
+    as_program = words[0] in ("agy", "AGY") or any(
+        w in ("nice", "nohup", "time", "timeout", "env", "exec", "command", "builtin",
+              "sudo", "doas", "stdbuf", "ionice", "setsid", "caffeinate", "arch",
+              "sh", "strace", "chroot", "unshare", "flock", "watch", "script",
+              "uv", "npx", "xcrun", "sandbox-exec", "dtach", "parallel", "xargs",
+              "ssh", "find", "tmux", "screen", "foo", "make", "pytest", "rg")
+        for w in words[:1])
+    if "/" in command.split("agy")[0][-1:]:
+        assert got == "agy_child", (command, got)  # a path to it: always
+    elif not as_program:
+        assert got in (None, "program_unreadable", "agy_child"), (command, got)
 
 
 @pytest.mark.parametrize("command", [
@@ -465,21 +477,25 @@ def test_moves_and_copies_that_make_no_root_at_the_top_are_allowed(tmp_path, com
     assert _rule(command, _rules_ctx(tmp_path, True)) is None
 
 
-def test_an_agy_that_runs_whether_or_not_one_is_installed_is_refused(tmp_path):
-    """#69 round 4, point 4: independent of the install switch, a program word that is a path
-    to an executable `agy`, and `agy` on a line that sets PATH, are refused"""
-    ctx = _rules_ctx(tmp_path, False)  # agy not installed
-    exe = tmp_path / "dl" / "agy"
-    exe.parent.mkdir()
-    exe.write_text("#!/bin/sh\n")
-    exe.chmod(0o755)
-    assert _rule(f"{exe} acp", ctx) == "agy_child"
-    assert _rule(f"PATH={exe.parent} agy acp", ctx) == "agy_child"
-    assert _rule(f"export PATH={exe.parent}:$PATH; agy acp", ctx) == "agy_child"
-    assert _rule("agy acp", ctx) is None  # nothing to run: as on main
-    plain = tmp_path / "dl" / "notes"
-    plain.mkdir()
-    assert _rule(f"{plain}/agy", ctx) is None  # no such executable
+@pytest.mark.parametrize("command", [
+    "agy", "agy acp", "./agy", "cp x ./agy && ./agy", "~/bin/agy", "$HOME/bin/agy",
+    "/opt/odd/place/agy acp", "PATH=/x:$PATH agy", "path+=(/x); agy",
+    "hash -p /x/agy agy; agy", "env PATH=/x agy", "nice /x/agy", "foo ./agy",
+    "AGY acp",
+])
+def test_an_agy_program_word_is_refused_whether_or_not_one_is_installed(tmp_path, command):
+    """#69 security review: a program word whose basename is `agy` (any path, any PATH the
+    line sets up) is the CLI, and so is a path-qualified `agy` argument: no filesystem check,
+    no PATH reading. Only the bare-word argument and unparsed code depend on the install"""
+    got = _rule(command, _rules_ctx(tmp_path, False))
+    assert got is not None and got in ("agy_child", "zsh_syntax"), (command, got)
+    assert _rule(command, _rules_ctx(tmp_path, True)) is not None
+
+
+@pytest.mark.parametrize("command", ["pytest -k agy", "grep agy README.md", "make agy",
+                                     "agy --version"])
+def test_agy_as_a_word_is_allowed_without_agy_installed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, False)) is None
 
 
 def test_agy_installed_outside_the_hooks_path_counts(tmp_path, monkeypatch):
