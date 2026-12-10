@@ -1,6 +1,8 @@
 import json
 import os
 import sqlite3
+import tempfile
+import time
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -8,6 +10,7 @@ from typing import Any
 
 import homeguard
 import pytest
+from fakes.fake_agy import FakeAgy
 from fakes.fake_claude import FakeClaude
 from fakes.fake_gh import FakeGh
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
@@ -16,7 +19,7 @@ from cluster import db
 from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
-BLOCKED = ("claude", "gh")
+BLOCKED = ("claude", "gh", "agy")
 SERIAL_RUN = "uv run pytest -n 0 -m serial"
 
 
@@ -33,6 +36,25 @@ def _shard(config: pytest.Config, items: list[pytest.Item]) -> None:
     if drop:
         config.hook.pytest_deselected(items=drop)
         items[:] = keep
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Every test's tmp directory lies outside the guards' write area. On Linux the system
+    temp dir is `/tmp`, a write area (`guards.TMP_ROOTS`): a test's cluster home and the
+    "outside" places it names would all be writable there, as they are not on macOS
+    (`/private/var/folders`). Then pytest's temp root moves to the user's cache directory
+    (`PYTEST_DEBUG_TEMPROOT`, which xdist's workers inherit through `--basetemp`)"""
+    from cluster import guards
+
+    if config.option.basetemp or os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+        return
+    temp = os.path.realpath(tempfile.gettempdir())
+    if not any(temp == r or temp.startswith(r + "/") for r in guards.TMP_ROOTS):
+        return
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    root = Path(cache) / "agentic-cluster-pytest"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = str(root)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -81,6 +103,13 @@ def cluster_home(tmp_path, monkeypatch) -> Path:
         monkeypatch.delenv(var)
     home = tmp_path / "cluster-home"
     monkeypatch.setenv("CLUSTER_HOME", str(home))
+    # the process table `units.claude_in_units` reads: empty, unless a test fakes one (the
+    # host's own `claude` processes never decide a test)
+    from cluster import units
+
+    proc = tmp_path / "fake-proc"
+    proc.mkdir(exist_ok=True)
+    monkeypatch.setattr(units, "PROC_ROOT", proc)
     return home
 
 
@@ -159,3 +188,23 @@ def fake_gh(tmp_path, monkeypatch) -> FakeGh:
     monkeypatch.setenv("FAKE_GH_STATE", str(state))
     monkeypatch.delenv("GH_REPO", raising=False)
     return FakeGh(state)
+
+
+@pytest.fixture
+def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
+    """The fake `agy` first on PATH, with its own state. At the end every fake and every agy
+    holder of the test is gone"""
+    from cluster.vendors import agy
+
+    state = tmp_path / "fake-agy"
+    monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_AGY_STATE", str(state))
+    fake = FakeAgy(state)
+    yield fake
+    for d in agy.agy_root(cluster_home).glob("k-*/s-*"):
+        (d / "stop").write_text("")
+    fake.kill_all()
+    deadline = time.monotonic() + 20
+    while any(agy.alive(d) for d in agy.agy_root(cluster_home).glob("k-*/s-*")):
+        assert time.monotonic() < deadline, "an agy holder outlived its test"
+        time.sleep(0.05)

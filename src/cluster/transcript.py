@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Usage read from a session transcript, incrementally (design 3.4 "Usage", 3.5)
 
 Definitions (3.4): an API call is a distinct assistant `message.id`; a call's reads are
@@ -323,3 +324,7 @@ def background_pending(path: Path | str | None, *,
             if _prompt_kind(obj) == "notification" and launched:
                 launched.pop(0)
     return len(launched)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

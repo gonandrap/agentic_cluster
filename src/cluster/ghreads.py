@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """How often the supervisor read the PR to the default branch from GitHub, by reason
 
 Every read of an order's final PR (`gh pr view`) made by the merge queue in `finishing`,
@@ -98,3 +99,7 @@ def summary(raw: str | None, now: float) -> dict[str, Any]:
     return {"window_s": WINDOW_S, "total": sum(b["reads"] for b in by),
             "failed": sum(b["failed"] for b in by),
             "skipped": sum(b["skipped"] for b in by), "by": by}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

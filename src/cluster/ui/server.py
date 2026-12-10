@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster ui`: the local, read-only status page (design 5)
 
 Two routes, GET only: `/api/status` (the snapshot JSON, `snapshot.snapshot`) and `/` (one
@@ -230,6 +231,10 @@ def serve_in_thread(server: ThreadingHTTPServer) -> threading.Thread:
                          daemon=True)
     t.start()
     return t
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
 
 
 if __name__ == "__main__":

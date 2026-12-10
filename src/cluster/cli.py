@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The `cluster` command: every verb the design names, as a stub until its build step lands"""
 
 import importlib
@@ -47,9 +48,11 @@ GROUPS: dict[str, dict[str, str]] = {
         "supervisor": "run | tick | unit | stop-all",
         "harness": "add <dir>: install a harness bundle",
         "hook": "the sessions' hook entry point",
+        "agy-hook": "the agy sessions' hook entry point (docs/vendors.md 4)",
+        "agy-holder": "<dir>: hold one agy session (agy acp)",
         "client": "the thin client: run | push | unit",
         "ui": "the local status page",
-        "upgrade": "install another commit at a quiet moment; restart the services",
+        "upgrade": "install another commit and restart the services; sessions work on",
     },
 }
 
@@ -93,6 +96,8 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "edge": ("cluster.session_verbs:run", 10),
     "harness": ("cluster.harness:harness_verb", 4),
     "hook": ("cluster.hook:main", 7),
+    "agy-hook": ("cluster.vendors.agy:hook_main", 7),
+    "agy-holder": ("cluster.vendors.agy_holder:main", 7),
     "supervisor": ("cluster.supervisor:main", 9),
     "client": ("cluster.thin_client:main", 13),
     "ui": ("cluster.ui:main", 14),
@@ -139,6 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         return handler(verb, args[1:])
     print(f"cluster {verb}: not implemented (build step {HANDLERS[verb][1]})", file=sys.stderr)
     return 1
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
 
 
 if __name__ == "__main__":

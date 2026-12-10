@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The dependency graph as the UI reads it (design 3.9): nodes and edges of one project
 
 Step 11 builds the graph module (`cluster.graph`); until its read function is in place this is
@@ -95,3 +96,7 @@ def read_graph(conn: sqlite3.Connection, project: str) -> dict[str, Any]:
             if r is not None:
                 node(type_, id_, r["order_id"], r["title"], r["state"])
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

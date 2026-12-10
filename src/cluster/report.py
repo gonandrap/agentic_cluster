@@ -30,6 +30,7 @@ sessions' subagents, coverage, gaps, time context); `cluster report --orders` li
 in a date range (`ordercost.listing`, `render_orders`).
 """
 
+import math
 import sqlite3
 from datetime import UTC, datetime
 from typing import Any
@@ -147,25 +148,27 @@ def _lead_lines(r: dict[str, Any]) -> list[str]:
     if lead is None:
         return ["  client lead: not measured (the client loop has not read a lead transcript)"]
     u = lead["usage"]
-    lines = [f"  client lead: {_n(u['api_calls'])} calls, input {_k(u['input'])}, cache read"
-             f" {_k(u['cache_read'])}, cache write {_k(u['cache_write'])}, output"
+    lines = [f"  client lead: {shown_calls(u['api_calls'])} calls, input {_k(u['input'])},"
+             f" cache read {_k(u['cache_read'])}, cache write {_k(u['cache_write'])}, output"
              f" {_k(u['output'])}, hit {_pct(u['cache_hit_rate'])}; subagents"
-             f" {_n(lead['subagent_usage']['api_calls'])} calls;"
+             f" {shown_calls(lead['subagent_usage']['api_calls'])} calls;"
              f" {len(lead['sessions'])} session(s); ~{_usd(lead['estimated_usd'])}",
-             f"  order total with client lead: {_n(t['usage_total_with_client']['api_calls'])}"
+             "  order total with client lead:"
+             f" {shown_calls(t['usage_total_with_client']['api_calls'])}"
              f" calls, ~{_usd(t.get('estimated_usd_total_with_client'))} (cluster alone"
              f" ~{_usd(t.get('estimated_usd_total'))}; list prices, an estimate)"]
     if proj is not None:
         a, un = proj["attributed"], proj["unattributed"]
-        lines.append(f"  project lead (all orders): attributed {_n(a['api_calls'])} calls"
+        lines.append(f"  project lead (all orders): attributed {shown_calls(a['api_calls'])} calls"
                      f" ~{_usd(proj['estimated_usd']['attributed'])}, unattributed"
-                     f" {_n(un['api_calls'])} calls ~{_usd(proj['estimated_usd']['unattributed'])}"
-                     f", total {_n(proj['total']['api_calls'])} calls"
+                     f" {shown_calls(un['api_calls'])} calls"
+                     f" ~{_usd(proj['estimated_usd']['unattributed'])}"
+                     f", total {shown_calls(proj['total']['api_calls'])} calls"
                      f" ~{_usd(proj['estimated_usd']['total'])}"
                      + (f"; {proj['skipped_lines']} line(s) skipped (too long)"
                         if proj.get("skipped_lines") else "")
                      + "".join(
-                         f"; {label} {_n(proj[key]['api_calls'])} calls"
+                         f"; {label} {shown_calls(proj[key]['api_calls'])} calls"
                          for key, label in (
                              ("ignored", "other sessions naming no order (ignored)"),
                              ("uncounted", "not counted (id store full)"))
@@ -173,11 +176,11 @@ def _lead_lines(r: dict[str, Any]) -> list[str]:
     po = proj.get("other_sessions") if proj is not None else None
     if po is not None:
         lines.append(f"  other sessions (all orders, not the project lead): "
-                     f"{_n(po['usage']['api_calls'])} calls ~{_usd(po['estimated_usd'])}")
+                     f"{shown_calls(po['usage']['api_calls'])} calls ~{_usd(po['estimated_usd'])}")
     other = lead.get("other_sessions")
     if other is not None:
         lines.append(f"  other sessions naming this order (not the project lead; not in the"
-                     f" total): {_n(other['usage']['api_calls'])} calls"
+                     f" total): {shown_calls(other['usage']['api_calls'])} calls"
                      f" ~{_usd(other['estimated_usd'])}, {len(other['sessions'])} session(s)")
     return lines
 
@@ -190,6 +193,36 @@ def _t(ts: float | None) -> str:
 
 def _n(v: Any) -> str:
     return "-" if v is None else str(v)
+
+
+def shown_calls(v: float | None) -> str:
+    """A call count as the text shows it: always whole. A count holding a share of a call (the
+    client lead's: a call split between n orders or projects counts 1/n, kept exactly in the
+    JSON) is rounded half up and marked `~`; under half a call it reads `<1`"""
+    if v is None:
+        return "-"
+    if v == int(v):
+        return str(int(v))
+    whole = math.floor(v + 0.5)
+    return f"~{whole}" if whole else "<1"
+
+
+def exact_calls(v: float | None) -> str:
+    """A call count on a line that shows an identity (`a + b = sum`): 2 decimals, trailing
+    zeros trimmed, so whole counts stay whole (`62.67`, `188`); never `~`"""
+    if v is None:
+        return "-"
+    text = f"{v:.2f}".rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
+def _rounded_apart(terms: list[float | None], total: float | None) -> bool:
+    """The printed terms (2 decimals) do not add up to the printed sum, by rounding alone
+    (`(NOT BALANCED)` is judged on the exact values, apart from this)"""
+    if total is None:
+        return False
+    shown = sum(round(t, 2) for t in terms if t is not None)
+    return abs(shown - round(total, 2)) > 0.001
 
 
 def _dur(seconds: float | None) -> str:
@@ -222,7 +255,7 @@ def _usage_cells(u: dict[str, Any] | None) -> list[str]:
     lifetime split), output, calls, hit rate"""
     if u is None:
         return ["-"] * len(USAGE_HEAD)
-    return [str(u["api_calls"]), _k(u["input"]), _k(u["cache_read"]), _k(u["cache_write"]),
+    return [shown_calls(u["api_calls"]), _k(u["input"]), _k(u["cache_read"]), _k(u["cache_write"]),
             _k(u["cache_write_5m"]), _k(u["cache_write_1h"]), _k(u["output"]),
             _pct(u["cache_hit_rate"])]
 
@@ -392,16 +425,17 @@ def _cost_lines(c: dict[str, Any]) -> list[str]:
         + ("" if c["usd_complete"] else " (INCOMPLETE: a gap below may hide dollars)")
         + "; " + ", ".join(f"{k} {_role_cell(c['usd_by_role'].get(k))}" for k in ROLE_COLS),
         f"  coverage: sessions {cov['sessions_with_usage']}/{cov['sessions']}, calls priced"
-        f" {_n(cov['calls_priced'])}/{_n(cov['calls_read'])}",
+        f" {shown_calls(cov['calls_priced'])}/{shown_calls(cov['calls_read'])}",
         "  gaps: " + (", ".join(c["known_gaps"]) or "none"),
         f"  time: wall {_dur(c['wall_s'])}, held before release"
         f" {_dur(c['held_before_release_s'])}, paused (usage limit)"
         f" {_dur(c['paused_usage_limit_s'])}, paused (other) {_dur(c['paused_other_s'])},"
         f" waiting on orders {_dur(c['waiting_on_orders_s'])}, ready for main"
         f" {_dur(c['ready_for_main_s'])}, working {_dur(c['working_s'])}",
-        f"  cluster lead while waiting: {_n(ls['waiting']['api_calls'])} calls"
-        f" ~{_usd(ls['waiting']['usd'])}; while working: {_n(ls['working']['api_calls'])} calls"
-        f" ~{_usd(ls['working']['usd'])}; unplaced {_n(ls['unplaced']['api_calls'])} calls"
+        f"  cluster lead while waiting: {shown_calls(ls['waiting']['api_calls'])} calls"
+        f" ~{_usd(ls['waiting']['usd'])}; while working:"
+        f" {shown_calls(ls['working']['api_calls'])} calls"
+        f" ~{_usd(ls['working']['usd'])}; unplaced {shown_calls(ls['unplaced']['api_calls'])} calls"
         " (estimated)", *_phase_lines(c.get("phases"))]
 
 
@@ -490,21 +524,24 @@ def render_orders(r: dict[str, Any]) -> str:
                " them. Lead usage naming no order is per project, below, never a gap")
     rc = r["reconciliation"]
     cl = rc["cluster"]["overall"]
-    out += ["", f"cluster sessions: {_n(cl['store']['api_calls'])} calls in the store, "
-            f"{_n(cl['sum_over_orders']['api_calls'])} over the orders (sum of parts)"
+    out += ["", f"cluster sessions: {shown_calls(cl['store']['api_calls'])} calls in the store, "
+            f"{shown_calls(cl['sum_over_orders']['api_calls'])} over the orders (sum of parts)"
             + ("" if cl["balanced"] else " (NOT BALANCED)")]
     lead = rc["client_lead"]
     if lead is None:
         out.append("client lead: not measured")
     else:
         o = lead["overall"]
-        out.append("client lead (all time): attributed"
-                   f" {_n(o['attributed_to_orders']['api_calls'])}"
-                   f" + unattributed {_n(o['unattributed']['api_calls'])} + other sessions"
-                   f" {_n(o['other_sessions']['api_calls'])} + ignored"
-                   f" {_n(o['ignored']['api_calls'])} + uncounted"
-                   f" {_n(o['uncounted']['api_calls'])} = {_n(o['sum']['api_calls'])} calls;"
-                   f" read {_n((o['read'] or {}).get('api_calls'))}"
+        parts = ("attributed_to_orders", "unattributed", "other_sessions", "ignored",
+                 "uncounted")
+        terms = [o[k]["api_calls"] for k in parts]
+        a, u, s, i, c = (exact_calls(t) for t in terms)
+        out.append(f"client lead (all time): attributed {a} + unattributed {u} + other sessions"
+                   f" {s} + ignored {i} + uncounted {c}"
+                   f" = {exact_calls(o['sum']['api_calls'])} calls"
+                   + (" (terms rounded)" if _rounded_apart(terms, o["sum"]["api_calls"])
+                      else "")
+                   + f"; read {shown_calls((o['read'] or {}).get('api_calls'))}"
                    + {True: "", False: " (NOT BALANCED)", None: ""}[o["balanced"]])
     out += _project_total_lines(rc.get("projects"))
     out += _aggregate_lines(r.get("phase_aggregates"))
@@ -541,7 +578,7 @@ def _project_total_lines(pt: dict[str, Any] | None) -> list[str]:
             out.append(f"{p}: lead usage not tied to an order: not measured")
             continue
         u = nt["usage"]
-        out.append(f"{p}: lead usage not tied to an order (all time): {_n(u['api_calls'])}"
+        out.append(f"{p}: lead usage not tied to an order (all time): {shown_calls(u['api_calls'])}"
                    f" calls, input {_k(u['input'])}, cache read {_k(u['cache_read'])}, cache"
                    f" write {_k(u['cache_write'])}, output {_k(u['output'])},"
                    f" {_usd_part(nt)}")
