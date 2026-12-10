@@ -351,17 +351,28 @@ class Holder(holder.Base):
             self.prompt(f.read_text())
             f.unlink(missing_ok=True)
 
-    def check_grant(self) -> None:
-        """The git dir the profile grants is still the one the cluster made, every component
-        a real directory (`codex.own_git_dir`): the grant lives as long as the app-server,
-        and a tree changed since is `codex_tree_tampered` before any more input"""
+    def grant_changed(self) -> str | None:
+        """Why the git dir the profile grants is no longer the one the cluster made, every
+        component a real directory (`codex.own_git_dir`, an `lstat` walk: no subprocess),
+        or None. The grant lives as long as the app-server, so this runs before any input,
+        before every accept, and before a turn ends. A check that errors is a change (fail
+        closed). Detection only: the OS grant is fixed when the profile is built, so a
+        command already approved can still write through a link swapped in between two
+        checks; the guard refusing a replaced component is the prevention"""
         try:
             now = codex.own_git_dir(self.spec)
         except holder.HolderError as e:
-            raise Failure(e.code, e.detail) from None
+            return e.detail
+        except Exception as e:  # noqa: BLE001 - any error is a mismatch
+            return f"the grant check failed: {e!r}"
         if now != self.grant:
-            raise Failure("codex_tree_tampered",
-                          f"the granted git dir was {self.grant}, it is now {now}")
+            return f"the granted git dir was {self.grant}, it is now {now}"
+        return None
+
+    def check_grant(self) -> None:
+        why = self.grant_changed()
+        if why is not None:
+            raise Failure("codex_tree_tampered", why)
 
     def prompt(self, text: str) -> None:
         assert self.rpc is not None
@@ -412,11 +423,16 @@ class Holder(holder.Base):
             return
         if not item or item in self.allowed or item in self.declined:
             why = why or f"an approval request for item {item!r} answered before"
+        # every accept passes here: the grant is checked last, right before it
+        tampered = self.grant_changed() if why is None else None
+        why = why or tampered
         (self.allowed if why is None else self.declined).add(item)
         self.rpc.send({"id": msg["id"], "result": {"decision": codex.ACCEPT if why is None
                                                    else "decline"}})
         self.record({"type": "permission", "toolCallId": item, "request": method,
                      "allowed": why is None, "reason": why})
+        if tampered is not None:
+            self.fail("codex_tree_tampered", tampered)
 
     # -- notifications
 
@@ -502,6 +518,9 @@ class Holder(holder.Base):
                       "cache_read_input_tokens": cached,
                       "cache_creation_input_tokens": u.get("cacheWriteInputTokens", 0)}}})
         failure = t["failure"] or self.check(t)
+        if failure is None:
+            tampered = self.grant_changed()  # a swap in the last turn is no clean end
+            failure = None if tampered is None else ("codex_tree_tampered", tampered)
         self.turn = {}
         if failure is not None:
             self.fail(*failure)

@@ -472,3 +472,76 @@ def test_a_grant_changed_after_start_fails_the_next_turn(cluster_home, fake_code
     r.failed("codex_tree_tampered")
     assert "codex_tree_tampered" in codex_holder.PAUSING
     assert len(fake_codex.calls("turn/start")) == n
+
+
+def _swap_for_link(clone: Path, tmp_path: Path) -> None:
+    gitdir = clone / ".git" / "worktrees" / TASK
+    moved = tmp_path / "moved"
+    gitdir.rename(moved)
+    gitdir.symlink_to(moved)
+
+
+def test_a_grant_swapped_mid_turn_declines_the_next_approval_and_pauses(cluster_home,
+                                                                         fake_codex, tmp_path):
+    """Detection (the guard's refusal to replace a component is the prevention): a swap
+    after the turn started, before an approval, declines it and fails the session"""
+    r = Run(cluster_home, fake_codex)
+    clone = _real_worktree(r)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    ok = fake_codex.exec(r.conv, "echo a > a.txt", run=True)
+    assert ok["asked"] and not ok["blocked"], ok  # the legitimate call: accepted
+    _swap_for_link(clone, tmp_path)
+    res = fake_codex.exec(r.conv, "echo b > b.txt", run=True)
+    assert res["asked"] and res["blocked"], res
+    assert not (Path(r.spec["cwd"]) / "b.txt").exists()
+    r.failed("codex_tree_tampered")
+    assert "codex_tree_tampered" in codex_holder.PAUSING
+
+
+def test_a_grant_swapped_in_the_last_turn_fails_its_end(cluster_home, fake_codex, tmp_path):
+    r = Run(cluster_home, fake_codex)
+    clone = _real_worktree(r)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    _swap_for_link(clone, tmp_path)
+    fake_codex.end_turn(r.conv, {})
+    r.failed("codex_tree_tampered")
+    assert int(r.state.get("turns") or 0) == 1 and r.state.get("status") != "idle"
+
+
+def test_a_grant_check_that_errors_is_a_tampered_tree(cluster_home, fake_codex):
+    """An unreadable component (EACCES) is no grant to compare: fail closed"""
+    r = Run(cluster_home, fake_codex)
+    clone = _real_worktree(r)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    worktrees = clone / ".git" / "worktrees"
+    worktrees.chmod(0)
+    try:
+        res = fake_codex.exec(r.conv, "echo b > b.txt", run=True)
+        assert res["blocked"], res
+        r.failed("codex_tree_tampered")
+    finally:
+        worktrees.chmod(0o755)
+
+
+def test_a_legitimate_turn_checks_the_grant_with_no_subprocess(cluster_home, fake_codex,
+                                                               monkeypatch):
+    r = Run(cluster_home, fake_codex)
+    _real_worktree(r)
+    expected = codex.own_git_dir(r.spec)
+    assert expected is not None
+
+    def no(*a, **k):
+        raise AssertionError("a subprocess in the grant check")
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", no)
+        m.setattr(subprocess, "Popen", no)
+        assert codex.own_git_dir(r.spec) == expected
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    assert not fake_codex.exec(r.conv, "echo a > a.txt", run=True)["blocked"]
+    r.end_turn()
+    assert "failure" not in r.state and r.state.get("status") == "idle"
