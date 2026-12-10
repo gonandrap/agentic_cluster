@@ -154,7 +154,8 @@ Then:
   `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
   refused (`credentials`). A word whose brace the guard cannot make exactly is refused for any
   program (`path_unreadable`): `cat {~/.ssh/id_ed25519,"x,y"}`, `cat {$HOME/x,y}`,
-  `cp f {a\,b}`, `cat {x{a,b}`.
+  `cp f {a\,b}`, `cat {x{a,b}`. A printer's too (`echo {a..e..2}`): its output can feed a
+  reader (`cat $(echo {...})`, `| xargs cat`).
 - A brace in a redirection target is refused: zsh writes to every word it makes (multios), and
   bash refuses the redirection.
 - A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
@@ -167,6 +168,20 @@ Then:
   word the brace makes (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's
   verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
   judged as above.
+
+An array's elements are judged as path words where the array is assigned, and the array is
+never followed after that. This covers `a=(...)`, `a+=(...)`, the same after `declare`,
+`typeset`, `local`, `export` or `readonly`, and `set -A a ...`. Each element is read as an
+argument word (`~`, known variables, quotes, globs, braces made exactly or refused). An element
+that reaches a guarded place refuses the line with that place's rule:
+`a=(~/.ssh/id_ed25519)` is `credentials`. At every use the name stays unknown, as a scalar's
+unknown value is. So `a=($(cat list)); cat $a` is as unknown as `x=$(cat list); cat $x`. The
+word of an assigning expansion (`${x:=word}`, `${x=word}`, `${a[1]:=word}`, `${x::=word}`)
+is judged the same way, wherever it sits. One scan of the whole line finds every one: in
+quotes, a here-document, a here-string, `$((...))`, another expansion's word, an assignment, a
+redirection, `[[ ]]` or a case pattern, and in a line the guard cannot parse. A word it cannot
+read is refused (`path_unreadable`). The scan does not know quotes, so `'${x:=~/.ssh/x}'`
+in single quotes is judged too.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
