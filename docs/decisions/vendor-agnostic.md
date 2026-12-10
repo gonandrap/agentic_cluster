@@ -460,7 +460,9 @@ a thread.
 Two model turns per version, kept in the cluster home where no session writes: the version
 `initialize` reports, the hook trusted by hash, an allowed and a denied call, gate 2 alone with
 the hook disabled (a shell command, an `apply_patch` and a `tty` command, each asked and
-declined), a resume.
+declined, each request tied to its own call through the rollout, the terminal one carrying
+`tty: true`, and no other item of that turn unasked), a resume. A line the reader cannot read
+fails it.
 
 **C11. No model named: Codex's own default, and no dollar figure.** A role whose bundle names a
 Claude model sends no model; the transcript records the model Codex reports. The price table
@@ -494,11 +496,28 @@ the rollout and applies gate 2's `where`. With no call found, only the tree itse
 Rejected: requiring the tree itself, which refused every legitimate call in the real order.
 
 **C16. The profile writes only the session's own places; the store stays writable.** The
-cluster home is read-only to Codex's tools; writable are the store's files, the pusher's own
-git dir (its `config.worktree`, `gitdir`, `commondir`, `hooks` and `info` read-only), and in
-the clone's common git dir what a commit, a merge and a push of the session's own branch write
-(probed with `codex sandbox`). The store must stay writable, because a session's `cluster`
-verbs write it with sqlite. So a tool that opens `cluster.db` itself can change any row:
-another task's or order's state, mail, a pause. The guard refuses the writes to its path it
-can read; the OS profile cannot tell a verb from another program. Closing it means moving
-the store's writes behind the supervisor; not in this phase.
+cluster home is read-only to Codex's tools. Writable: the store's files; the pusher's own git
+dir (its `config.worktree`, `gitdir`, `commondir`, `hooks` and `info` read-only); in the
+clone's common git dir `objects`, the remote-tracking refs and `FETCH_HEAD`; the session's
+own branch ref and reflog as files (`<branch>`, `<branch>.lock`), never the cluster's
+`work/<id>/` directory; and its own temp dir, its `TMPDIR` (probed with `codex sandbox`).
+The branch granted is the tree's task's, confirmed by the layout and the worktree's `HEAD`,
+never the store's word alone.
+- Why files, not the directory: with `refs/heads/work/<id>/` writable, t-1 could point t-2's
+  branch at its own commit, and t-2's session would push it. Nothing else stops that: the
+  guard refuses a ref other than the session's own only in the commands it reads, and the
+  pre-push hook checks the pushed ref's name against the worktree, not who advanced it.
+  Claude and agy sessions have no OS profile, so there it is the guard alone: this closes it
+  for Codex, and is not a regression for the others.
+- Rejected: a holder check after every call that no other ref under `work/<id>/` moved
+  (detection after the write), when the OS can refuse the write.
+- `/tmp` stays writable (`:workspace`; a read entry does not narrow it) and is shared; the
+  session's `TMPDIR` is its own.
+- The store must stay writable, because a session's `cluster` verbs write it with sqlite.
+  So a tool that opens `cluster.db` itself can change any row: another task's or order's
+  state, mail, a pause, and its own session's role, task, branch or cwd, which the
+  supervisor composes the next start from (main's, every vendor; reported apart). The guard
+  refuses the commands whose text names its path; the OS profile cannot tell a verb from
+  another program. No Codex grant rests on a store field alone (vendors.md 5.1's table).
+  Closing it means moving the store's writes behind the supervisor, or composing from a
+  record no session can write; not in this phase.

@@ -447,20 +447,50 @@ CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<se
   - the cluster home readable only. Writable in it: the store's files (`cluster.db` and its
     `-wal`, `-shm`, `-journal`; the session's `cluster` verbs write it), a pusher's own git
     dir (below), and in the clone's common git dir what a commit, a merge and a push of the
-    session's own branch write (`objects`, `refs/heads/work/<cluster>`, its `logs`,
-    `refs/remotes/origin`, `FETCH_HEAD`; `codex.COMMON_GIT_WRITES`, probed with `codex
-    sandbox`). Inside the own git dir, `config.worktree`, `gitdir`, `commondir`, `hooks` and
-    `info` are read-only (`codex.GIT_DIR_READ`);
+    session's own branch write: `objects`, `refs/remotes/origin` and its `logs`, `FETCH_HEAD`
+    (`codex.COMMON_GIT_WRITES`), and the session's own branch ref and reflog as files only,
+    `refs/heads/<branch>` and `<branch>.lock` (`codex.OWN_REF_BASES`, `codex.own_branch`),
+    never the `work/<cluster>` directory: a session cannot point another task's branch at
+    its commit (probed with `codex sandbox`: its own commit allowed; creating, moving or
+    writing another task's ref denied; probe-refs-after2). Inside the own git dir,
+    `config.worktree`, `gitdir`, `commondir`, `hooks` and `info` are read-only
+    (`codex.GIT_DIR_READ`);
+  - the session's own temp dir, `<CLUSTER_HOME>/clusters/<cluster>/tmp/<session>`
+    (`codex.session_tmp`: made 0700 by `write_home`, no link on its path), which is its tool
+    shell's `TMPDIR`. The system's `TMPDIR` is not writable; `/tmp` is (`:workspace`; a read
+    entry for it does not narrow that, probed), and shared with every other process;
   - `~/.codex`, the user's own CODEX_HOME when it is elsewhere (`codex.user_codex`), and the
     cluster's Codex state denied: an OS-level deny, even for an approved command;
   - network on (pushes).
 
   The gap that stays: the store is writable, so a session's tool can write any row of it
   with sqlite directly: another task's or order's state, its mail, its own session's row,
-  a pause. The guard refuses the writes to the store's path it can read (`cluster_home`),
-  but a program that opens the file itself is not stopped: the OS profile must let
-  `cluster` verbs write it. Moving the store's writes behind the
-  supervisor (verbs that ask instead of write) closes it; not in this phase.
+  a pause. The guard refuses the commands whose text names the store's path
+  (`cluster_home`), but interpreter code that builds the path, or a test file the session
+  runs, is not read: the OS profile must let `cluster` verbs write it. And what a session
+  writes there it gains at its NEXT start: the supervisor composes a session from its rows
+  (`sessions._compose`, `_where`: role, task, branch; a resume's `cwd`), with no record of
+  its own. Editing `sessions.role` (worker to integrator, or to a lead: the clone as cwd),
+  `tasks.branch` (another task's) or `sessions.cwd` changes what the next start gets, for
+  every vendor (Claude and agy have no OS sandbox at all). This is main's, reported apart;
+  Codex's own part is that no store field alone widens an OS grant (the table below).
+  Moving the store's writes behind the supervisor (verbs that ask instead of write), or
+  composing from a record no session can write, closes it; not in this phase.
+
+  What Codex's adapter and holder take from the launch (which the supervisor composed from
+  the store) to build the profile or answer a gate:
+
+  | Field | Can a session have written it | What confirms it | What changing it gains |
+  |---|---|---|---|
+  | `cluster_home` | no (the supervisor's own setting) | - | - |
+  | `cluster_id` | yes (the order row) | the tree must be `<home>/clusters/<id>/wt/<task>`, real directories, and its gitfile and back-pointer agree | another cluster's tree only if that tree's own checks pass: the same grant that task's session gets |
+  | `role` | yes (`sessions.role`) | nothing independent | a lead or reviewer: no git grant (less); worker and integrator get the same grant; the guard's rules follow the role (main's gap) |
+  | `cwd` (task) | yes (`task_id`, a resume's `cwd`) | layout walk, gitfile, back-pointer, git dir name (`own_git_dir`) | only a tree that passes those for its task |
+  | `branch` | yes (`tasks.branch`) | `own_branch`: the tree's task's name, and its `HEAD` | nothing: any other is `codex_tree_tampered` |
+  | `session_id` | no (the holder's session dir names it) | the session dir is the supervisor's | - |
+  | `user_home` | no (the supervisor's environment) | - | - |
+  | guard inputs (`guard`) | no (read by the supervisor from its own environment) | - | - |
+  | tool roots, mark | no (the holder's own) | - | - |
 - A pusher's git dir (worker, integrator). `:workspace` keeps the git dir of the directory
   Codex runs in read-only, even under a writable parent. On 0.174.0, `git commit` in a
   worktree then fails on `index.lock` (seen in the first real order, reproduced with `codex
@@ -475,6 +505,13 @@ CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<se
     The numeric suffix git puts on a reused name made `t-1` look like `t-12`; only the
     back-pointer tells the task's own git dir from another task's;
   - the grant is outside the cluster's Codex state and `~/.codex`;
+  - a git dir name other than the task's is taken only as git's own suffix on a reused name
+    (`t-1` to `t-12`), and never when another task has that name (`wt/<name>` exists): the
+    cluster records no git dir name for a task, so this is the exact check it can make;
+  - the branch whose ref is granted is the tree's task's, never the store's word alone
+    (`codex.own_branch`): the layout's `work/<cluster>/<task>` or a reopen's
+    `<task>-r<n>` (`ids.task_branch`, `layout.branch_task_id`), and the own git dir's `HEAD`,
+    read as data, must name that same branch;
   - anything else is `codex_tree_tampered` (pauses). No tree or no `.git`: no grant.
 
   The holder checks the grant again before every input, before every accept, after every
@@ -508,13 +545,28 @@ CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<se
 - Codex runs each tool command in a process group of its own, so killing the app-server's
   group does not end a command already running. While a turn runs, the holder records every
   process group below the app-server (`ps`, every 0.25 s, with its leader's start time:
-  `child_groups` in `state.json`). A failure or a stop asks the app-server to end its tools,
-  waits up to 1 s, then kills every recorded group; `holder.reap_child` does the same for a
-  holder killed by SIGKILL. Checked on the real CLI: an accepted `sleep 25; echo late >
-  late.txt`, then the grant swapped: `codex_tree_tampered`, and no `late.txt`
-  (evidence f1-real-r4). The limit: a process that leaves its group and its parent between
-  two samples (re-parented when its parent exits within 0.25 s) is not recorded, and keeps
-  running after the failure; the OS profile still holds for it.
+  `child_groups` in `state.json`). A tool can also leave every group and its parent (fork,
+  `setsid`, fork: a daemon), so the holder marks the app-server's environment with a random
+  value per session (`CLUSTER_SESSION_MARK`, `state.json` `tool_mark`; every tool inherits
+  it), and a sweep (`holder.sweep_marked`) kills every process of the user that carries the
+  mark (Linux `/proc/<pid>/environ`, macOS `ps -E`), and every daemon (parent init) started
+  after the session whose working directory is in its tree or temp dir (`tool_roots`).
+  - A failure kills first: every recorded group SIGKILL at once (no SIGTERM, no grace) and
+    the sweep; only then is the app-server asked to end its tools, its stdin closed, at most
+    1 s for it to exit, its group killed, and the groups and the sweep once more.
+  - A stop is polite: interrupt, clean, stdin closed, SIGTERM then SIGKILL, the groups with a
+    short grace, then the sweep.
+  - `holder.reap_child` (a stop, and the next start, after a holder killed by SIGKILL) ends
+    the recorded groups and sweeps with the state's mark; it is True only when what it could
+    verify is gone. What a holder could not verify gone is `tools_unverified`
+    (`codex_tools_unverified`) in `state.json`.
+  Checked on the real CLI: an accepted `sleep 25; echo late > late.txt`, then the grant
+  swapped: `codex_tree_tampered`, and no `late.txt` (evidence f1-real-r4); a double-forked
+  daemon, with the mark and with it scrubbed, after a failure, a stop and a killed holder: no
+  `late.txt` (test_codex_holder.py). The residual: a daemon that removes the mark from its
+  environment and leaves the session's directories (or, on macOS, a platform binary, whose
+  environment `ps` does not show, run outside them) is not found; the OS profile still holds
+  for it.
 
 ### 5.2 The two gates
 
@@ -578,11 +630,13 @@ call does not run.
   objects. Anything else is `codex_malformed_request`. An error no handler caught is
   `start_failed` before the session runs, and `codex_holder_error` after.
 - A failure, at any point: recorded once (the first wins, `state.json`), the tools already
-  running ended (5.1), the app-server's group killed, the order paused (retried;
+  running killed first, with no grace, then the app-server ended (5.1), the order paused (retried;
   `pause_pending` for the supervisor when the store refuses). The pausing failures:
   `codex_unguarded_tool_call`, `codex_hook_missing`, `codex_unverified`, `codex_turn_failed`,
   `codex_malformed_request`, `codex_catalog_missing`, `codex_tree_tampered`,
-  `codex_holder_error`.
+  `codex_holder_error`. A line of the app-server the reader cannot read (not UTF-8, not one
+  JSON object, longer than 16 MiB or nested deeper than 64) is `codex_malformed_request`;
+  the reader's own error is `codex_holder_error`.
 - The limit with the hook dead: gate 2 still judges every call, but a call it allows runs.
   The per-call check finds the missing hook entry only when that call completes
   (`codex_hook_missing`), so one allowed call runs without gate 1 before the order pauses.
@@ -620,9 +674,13 @@ and CODEX_HOME, through the real app-server, two model turns: `initialize` repor
 `untrusted` and the `cluster` profile; an allowed call gets a hook entry and an approval
 request and runs, a denied one gets a hook entry, no request, and does not run; then the hook
 disabled (its file changed: Codex skips it) and three calls, a shell command, an `apply_patch`
-and a shell command with `tty`: each is asked, declined, and writes nothing (gate 2 alone); a new app-server resumes the thread. Every command approval must pass the closed form
-the holder accepts (5.2): the request fields of a new version are checked before any session
-runs on it. Any request other than a command or a file-change approval fails it.
+and a shell command with `tty`: each is asked, declined, and writes nothing (gate 2 alone).
+Each request is tied to its call through the rollout (item id = call id): the plain command
+carries no terminal, the terminal one `tty: true`, the patch names its file; and any item of
+that turn other than talk that was not asked about fails it. A new app-server resumes the
+thread. Every command approval must pass the closed form the holder accepts (5.2): the
+request fields of a new version are checked before any session runs on it. Any request other
+than a command or a file-change approval, and any line the reader cannot read, fails it.
 
 ### 5.6 Facts the adapter rests on (codex-cli 0.174.0)
 
@@ -647,3 +705,7 @@ runs on it. Any request other than a command or a file-change approval fails it.
 | The tool shell's environment is the app-server's less `shell_environment_policy`'s excludes | `codex sandbox` (envprobe: 0 mismatches) |
 | The profile's read and write entries hold for every path in it (26 cases) | `codex sandbox` (profile-narrowed) |
 | A shell `apply_patch` (argument or here-document) is applied by Codex itself | verifier probe |
+| The tool shell inherits `CLUSTER_SESSION_MARK` (not one of the default excludes: no `KEY`, `SECRET`, `TOKEN`) | fake; the excludes by `codex sandbox` (envprobe) |
+| A profile file entry (`refs/heads/<branch>`, `.lock`) that does not exist yet is writable; the directory around it is not | `codex sandbox` (probe-refs) |
+| `/tmp` stays writable under `:workspace` whatever a read entry says; the system `TMPDIR` is not writable | `codex sandbox` (probe-refs) |
+| An item's id is its rollout call's `call_id` | smoke2 rollout |
