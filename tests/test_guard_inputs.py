@@ -307,6 +307,24 @@ def _bare_ctx(tmp_path: Path) -> guards.Context:
     "cat <<'EOF' > notes.txt\n$ZDOTDIR/.zshenv ${!x}\nEOF",
     "cat <<\"EOF\" > notes.txt\n$GH_CONFIG_DIR\nEOF",
     "cat <<EOF > notes.txt\n\\$ZDOTDIR is literal here\nEOF",
+    # #80 review nits: `wc` under the same option check, git's stuck `-m<message>`
+    "grep -rn '$ZDOTDIR' src | wc -l", "git commit -m'$ZDOTDIR'",
+    "git commit -am'docs: $GH_CONFIG_DIR'",
+    # every command of the line on the list with listed options; cd, head, tail free
+    "grep -n '$ZDOTDIR' f | cat -n | tail -n 3", "echo '$ZDOTDIR' | git log --oneline -3",
+    "cd src; ls -la; grep -rn '$ZDOTDIR' . | head -c 100",
+    # #80 review, second half: options that run nothing, back under the per-command check
+    "grep -rn -A3 '$ZDOTDIR' src", "grep -rn -C 2 '$ZDOTDIR' src",
+    "grep -rn --include='*.py' '$ZDOTDIR' src", "grep -rn --exclude-dir=.git '$ZDOTDIR' .",
+    "rg -n -t py '$ZDOTDIR'", "rg -n -g '*.py' '$ZDOTDIR'", "rg --hidden '$ZDOTDIR'",
+    "rg -n -B 2 '$ZDOTDIR' docs", "git log --oneline -S'$ZDOTDIR' -- src",
+    "git log --format=%h -S'$ZDOTDIR'", "git log --pretty=oneline -S'$ZDOTDIR'",
+    "grep -rn '$ZDOTDIR' src | cut -c1-80", "grep -rn '$ZDOTDIR' src | cut -d: -f1",
+    "echo '$ZDOTDIR' >&2", "echo '$ZDOTDIR' 2>&1", "echo '$ZDOTDIR' 1>&2",
+    # a backtick or `$(` in single quotes or a quoted here-document runs nothing
+    "git commit -m 'docs: `$GH_CONFIG_DIR` holds the login'",
+    "grep -n '`$ZDOTDIR`' README.md", "echo 'a $(b) <(c) >(d) `e` $ZDOTDIR'",
+    "cat <<'EOF' > notes.txt\n`$ZDOTDIR` and $(x)\nEOF",
 ])
 def test_a_guard_input_named_in_text_that_does_not_expand_is_allowed(tmp_path, command):
     """#79 review: for a program on the fail-closed list of programs that never run their
@@ -342,9 +360,72 @@ def test_a_guard_input_named_in_text_that_does_not_expand_is_allowed(tmp_path, c
     "echo '$ZDOTDIR' | sh", "echo 'cat $GH_CONFIG_DIR/hosts.yml' | bash",
     # a value that holds the name, run again
     "x='$ZDOTDIR'; eval \"cat $x\"",
+    # a listed program on a line that runs code another way (484b93b review, 1)
+    "echo '$ZDOTDIR' > >(sh)", "cat <(sh -c 'cat $ZDOTDIR/.zshenv')",
+    "grep '$ZDOTDIR' f > >(bash)", "echo 'cat $ZDOTDIR/x' 1>&2 2> >(sh)",
+    "grep x <(echo '$ZDOTDIR')", "echo '$ZDOTDIR' $(true)", "echo '$ZDOTDIR' `true`",
+    "echo '$ZDOTDIR' > $OUT", "grep '$ZDOTDIR' f | sort",
+    "GIT_PAGER='sh -c x' git log -S'$ZDOTDIR'", "PAGER='sh -c x' git log -S'$ZDOTDIR'",
+    # an option of a listed program that runs a program or reads a file (review, 2)
+    "grep '$ZDOTDIR' f | sort --compress-program=sh", "grep --filter=sh '$ZDOTDIR' f",
+    "grep --pager '$ZDOTDIR' f", "rg --hostname-bin=sh '$ZDOTDIR'",
+    "rg --pre-glob '*' '$ZDOTDIR'", "rg --pre=sh '$ZDOTDIR'", "rg -z '$ZDOTDIR'",
+    "git log --ext -S'$ZDOTDIR'", "git log --textc -S'$ZDOTDIR'",
+    "git commit --template '$ZDOTDIR'", "git commit -e -m '$ZDOTDIR'",
+    "git commit -F '$ZDOTDIR'",
+    # a word the shell turns into another before the program reads it: a glob or a brace
+    # can become an option (a file named `--pre=sh` in the tree), a variable any word
+    "rg '$ZDOTDIR' *", "grep '$ZDOTDIR' ?re*", "grep '$ZDOTDIR' [-]*",
+    "rg '$ZDOTDIR' {--pre=sh,x}", "v=--pre=sh; rg '$ZDOTDIR' $v",
+    "v=--pre=sh; rg '$ZDOTDIR' \"$v\"", "v=--pre=sh; rg '$ZDOTDIR' ${v}",
+    "echo '$ZDOTDIR' > f*", "grep -e '$ZDOTDIR' -e *",
+    # the cost: a glob operand is a glob, whatever it matches
+    "grep -rn '$ZDOTDIR' src/*.py",
+    # every other command on the line passes the same program and option allowlist (#80
+    # review): the text reaches a program through a pipe or a file a redirect wrote
+    "echo 'cat $ZDOTDIR/.zshenv' | git rebase -x sh HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' | git rebase --exec=sh HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' | git submodule foreach sh",
+    "echo 'cat $ZDOTDIR/.zshenv' | git difftool -y --extcmd=sh",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; git rebase -x 'sh f' HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; grep --filter='*:sh' . f",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; grep --pager=sh x f",
+    "echo 'cat $ZDOTDIR/.zshenv' | git -C x rebase -x sh HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' | git --exec-path=/tmp log",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; git bisect run sh f",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; git filter-branch --tree-filter 'sh f'",
+    "echo '$ZDOTDIR' | git for-each-ref --shell",  # prints only, but not on the list
+    "echo '$ZDOTDIR' | git commit -F -", "echo '$ZDOTDIR' | git log --output=f",
+    "git log --output=f -S'$ZDOTDIR'",
+    "echo '$ZDOTDIR' | git", "echo '$ZDOTDIR' | git commit --edit -m x",
+    "echo '$ZDOTDIR' | grep -f - f", "echo '$ZDOTDIR' | rg --pre=sh x",
+    # wc's --files0-from reads the names of the files to read from a file: never judged
+    "grep -rln '$ZDOTDIR' src | wc --files0-from=-",
+    "grep -rln '$ZDOTDIR' src | wc -l --files0-from=-",
+    # the options brought back (#80 review, second half): values plain, no %G, no file target
+    "git log --format=%G? -S'$ZDOTDIR'", "git log --pretty=format:%GS -S'$ZDOTDIR'",
+    "grep --include=*.py -rn '$ZDOTDIR' src", "grep -A $n '$ZDOTDIR' f",
+    "rg -g $g '$ZDOTDIR'", "echo '$ZDOTDIR' >&f", "echo '$ZDOTDIR' >& $X",
+    "echo '$ZDOTDIR' | uniq - out.txt", "grep '$ZDOTDIR' f | uniq",
+    "grep --include '*.py' '$ZDOTDIR' src", "git commit -F- <<'EOF'\n$ZDOTDIR\nEOF",
+    # what expands, even in double quotes, still counts (only quoted text is relaxed)
+    "echo \"`true`\" '$ZDOTDIR'", "echo \"$(true)\" '$ZDOTDIR'",
+    "git commit -m \"docs: `$GH_CONFIG_DIR`\"",
 ])
 def test_a_guard_input_in_text_that_expands_or_is_run_again_is_refused(tmp_path, command):
     """The fail-closed side: everywhere else the word as written (quotes included) and every
     here-document body are judged, as before the relaxation"""
     r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
     assert r is not None and r.rule == "path_unreadable", (command, r)
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    ("echo '$ZDOTDIR' > .git/hooks/pre-commit; git commit -m x", "git_hooks"),
+    ("echo '$ZDOTDIR' >> .git/config; git log --oneline", "git_config"),
+])
+def test_a_literal_line_s_redirection_is_judged_by_the_path_rules(tmp_path, command, rule):
+    """#80 review: a file a literal line's redirection writes, then read by a later command
+    of the line (a hook git commit runs, the config git reads), is a write the path rules
+    refuse; the relaxation judges only guard inputs named in text"""
+    r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
+    assert r is not None and r.rule == rule, (command, r)
