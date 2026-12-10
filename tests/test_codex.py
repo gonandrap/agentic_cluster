@@ -536,6 +536,9 @@ def test_a_workers_profile_writes_its_tree_its_git_and_the_store_only(cluster_ho
         *_store(cluster_home), f"{git}/worktrees/{TASK}", f"{git}/objects",
         f"{git}/refs/heads/work/{CID}", f"{git}/logs/refs/heads/work/{CID}",
         f"{git}/refs/remotes/origin", f"{git}/logs/refs/remotes/origin", f"{git}/FETCH_HEAD"])
+    # inside the granted git dir, what git reads configuration or the common dir from: read
+    for name in codex.GIT_DIR_READ:
+        assert modes[f"{git}/worktrees/{TASK}/{name}"] == "read", name
 
 
 @pytest.mark.parametrize("role", ["lead", "reviewer"])

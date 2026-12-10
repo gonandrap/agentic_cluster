@@ -187,6 +187,7 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
         f"[permissions.{PROFILE}.filesystem]",
         f"{_toml(str(spec['cluster_home']))} = \"read\"",
         *(f"{_toml(w)} = \"write\"" for w in writes),
+        *(f"{_toml(r)} = \"read\"" for r in profile_reads(writes)),
         *(f"{_toml(p)} = \"deny\"" for p in deny), "",
         f"[permissions.{PROFILE}.network]", "enabled = true", ""]
     return "\n".join(lines)
@@ -283,6 +284,18 @@ STORE_FILES = ("", "-wal", "-shm", "-journal")
 #: with `codex sandbox`: without them `git commit` cannot write its objects and ref
 COMMON_GIT_WRITES = ("objects", "refs/heads/work/{cid}", "logs/refs/heads/work/{cid}",
                      "refs/remotes/origin", "logs/refs/remotes/origin")
+
+
+#: What git reads configuration or its common dir from in a worktree's own git dir: read-only
+#: inside the granted dir (a `config.worktree` could name a filter or a hooks path that a
+#: git outside the sandbox runs; `gitdir` and `commondir` point git elsewhere)
+GIT_DIR_READ = ("config.worktree", "gitdir", "commondir", "hooks", "info")
+
+
+def profile_reads(writes: Sequence[str]) -> list[str]:
+    """The `read` entries inside the granted git dir (`GIT_DIR_READ`); a more specific entry
+    wins over the dir's `write`"""
+    return [f"{w}/{name}" for w in writes if "/.git/worktrees/" in w for name in GIT_DIR_READ]
 
 
 def profile_writes(spec: Mapping[str, Any]) -> list[str]:
