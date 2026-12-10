@@ -1790,12 +1790,16 @@ class _Checker:
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
         # defense in depth: a `{` neither read as a brace expansion nor proven literal
         for w in [*words, *(r.target for r in cmd.redirects)]:
-            m = _SHELL_VAR_USE.search(w.raw)
-            if m and m.group(1) in ctx.shell_unknown:
-                # a guard input the session's shell may have and the guard has no value for:
-                # never an unknown prefix that lets the word through (`$ZDOTDIR/.zshenv`)
-                return Refusal("path_unreadable", f"${m.group(1)}: a value the guard does "
-                               "not have"), cwd
+            for m in _SHELL_VAR_USE.finditer(w.raw):
+                if m.group(1) in ctx.shell_unknown:
+                    # a guard input the session's shell may have and the guard has no value
+                    # for: never an unknown prefix that lets the word through
+                    # (`$ZDOTDIR/.zshenv`, `$GH_CONFIG_DIR$ZDOTDIR`)
+                    return Refusal("path_unreadable", f"${m.group(1)}: a value the guard "
+                                   "does not have"), cwd
+            if "${!" in w.raw:
+                # indirect expansion (`${!x}`, `${!prefix*}`): any variable, never exact
+                return Refusal("path_unreadable", "an indirect expansion"), cwd
             if not brace_expansion(w.raw) and unproven_braces(w.raw):
                 return Refusal("path_unreadable", "a `{` the guard cannot read as literal or "
                                f"as a brace expansion ({w.raw[:40]})"), cwd

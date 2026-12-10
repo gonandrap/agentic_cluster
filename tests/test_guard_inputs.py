@@ -258,3 +258,26 @@ def test_a_guard_input_the_guard_has_no_value_for_is_refused(tmp_path, command):
                          str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
     r = guards.check_command(command, ctx).refusal
     assert r is not None and r.rule != "path_unreadable", (command, r)
+
+
+@pytest.mark.parametrize("command", [
+    "cat $PWD/$ZDOTDIR/.zshenv", "cat ${HOME}${XDG_CONFIG_HOME}/gh/hosts.yml",
+    'cat "$A$ZDOTDIR"', "cat $GH_CONFIG_DIR$ZDOTDIR", "echo x > $PWD/$ZDOTDIR/.zshenv",
+    "z=$ZDOTDIR; cat $z/.zshenv", "a=($ZDOTDIR/.zshenv); cat $a",
+    "cat <<EOF > $ZDOTDIR/.zshenv\nx\nEOF", "sh -c 'cat $ZDOTDIR/.zshenv'",
+    # indirect expansion names any variable: never exact
+    "x=ZDOTDIR; cat ${!x}/.zshenv", "x=GH_CONFIG_DIR; cat ${!x}/hosts.yml",
+    "x=ZDOTDIR; cat ${(P)x}/.zshenv",
+])
+def test_every_use_of_an_input_without_a_value_is_refused(tmp_path, command):
+    """97b95e3 review: every variable use in a word, not the first only, through every site
+    a word reaches (redirect, assignment, array, heredoc target, `sh -c`)"""
+    from cluster import guards
+
+    home = tmp_path / "h"
+    env = {"CLUSTER_HOME": str(tmp_path / "ch"), "CLUSTER_SESSION": "s-0000aaaa",
+           "CLUSTER_ROLE": "worker", "CLUSTER_BRANCH": "work/k-0123abcd/t-1",
+           "CLUSTER_USER_HOME": str(home), "HOME": str(home), "GH_CONFIG_DIR": str(home / "g")}
+    ctx = guards.context(env, str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None, command
