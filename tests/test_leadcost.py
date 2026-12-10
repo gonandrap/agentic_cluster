@@ -1143,3 +1143,49 @@ def test_every_call_read_is_in_exactly_one_reported_class(tmp_path, claude_home)
 def test_the_longest_registered_checkout_holding_the_cwd_wins(cwd, project, lead):
     checkouts = {"a": "/w/app", "b": "/w"}
     assert leadcost.is_lead({"cwd": cwd}, project, checkouts) is lead
+
+
+def _lead_line(terms, total, balanced=True):
+    from cluster import report
+
+    keys = ("attributed_to_orders", "unattributed", "other_sessions", "ignored", "uncounted")
+    overall = {k: {"api_calls": v} for k, v in zip(keys, terms, strict=True)}
+    overall.update({"sum": {"api_calls": total}, "read": {"api_calls": total},
+                    "balanced": balanced})
+    r = {"orders": [], "since": NOW, "until": NOW, "project": None,
+         "prices": {"as_of": "2026-01-01"},
+         "reconciliation": {"cluster": {"overall": {"store": {"api_calls": 0},
+                                                    "sum_over_orders": {"api_calls": 0},
+                                                    "balanced": True}},
+                            "client_lead": {"overall": overall}, "projects": None},
+         "phase_aggregates": None}
+    [line] = [ln for ln in report.render_orders(r).splitlines()
+              if ln.startswith("client lead (all time)")]
+    return line
+
+
+def test_the_reconciliation_identity_shows_exact_shares():
+    """Rounded whole, three shares of 188/3 read `~63 + ~63 + ~63 = 188`: a false mismatch on
+    screen. The identity shows 2 decimals, and says when they cannot add up (#72 review)"""
+    third = 62.6667
+    line = _lead_line([0, 0, third, third, third], 188)
+    assert ("attributed 0 + unattributed 0 + other sessions 62.67 + ignored 62.67"
+            " + uncounted 62.67 = 188 calls (terms rounded); read 188") in line
+    assert "~" not in line and "NOT BALANCED" not in line
+    assert "(terms rounded)" not in _lead_line([0.5, 0.25, 1, 0, 0], 1.75)
+    assert "NOT BALANCED" in _lead_line([0.5, 0.25, 1, 0, 0], 1.75, balanced=False)
+
+
+def test_a_whole_number_identity_reads_as_before():
+    line = _lead_line([3, 1, 2, 0, 4], 10)
+    assert ("client lead (all time): attributed 3 + unattributed 1 + other sessions 2"
+            " + ignored 0 + uncounted 4 = 10 calls; read 10") == line
+
+
+@pytest.mark.parametrize(("v", "shown"), [
+    (None, "-"), (0, "0"), (3.0, "3"), (62.6667, "62.67"), (1.5, "1.5"), (0.004, "0"),
+    (1234, "1234")])
+def test_an_identity_call_count_is_exact_to_two_places(v, shown):
+    from cluster import report
+
+    assert report.exact_calls(v) == shown

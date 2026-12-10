@@ -207,6 +207,24 @@ def shown_calls(v: float | None) -> str:
     return f"~{whole}" if whole else "<1"
 
 
+def exact_calls(v: float | None) -> str:
+    """A call count on a line that shows an identity (`a + b = sum`): 2 decimals, trailing
+    zeros trimmed, so whole counts stay whole (`62.67`, `188`); never `~`"""
+    if v is None:
+        return "-"
+    text = f"{v:.2f}".rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
+def _rounded_apart(terms: list[float | None], total: float | None) -> bool:
+    """The printed terms (2 decimals) do not add up to the printed sum, by rounding alone
+    (`(NOT BALANCED)` is judged on the exact values, apart from this)"""
+    if total is None:
+        return False
+    shown = sum(round(t, 2) for t in terms if t is not None)
+    return abs(shown - round(total, 2)) > 0.001
+
+
 def _dur(seconds: float | None) -> str:
     if seconds is None:
         return "-"
@@ -514,14 +532,16 @@ def render_orders(r: dict[str, Any]) -> str:
         out.append("client lead: not measured")
     else:
         o = lead["overall"]
-        out.append("client lead (all time): attributed"
-                   f" {shown_calls(o['attributed_to_orders']['api_calls'])}"
-                   f" + unattributed {shown_calls(o['unattributed']['api_calls'])} + other sessions"
-                   f" {shown_calls(o['other_sessions']['api_calls'])} + ignored"
-                   f" {shown_calls(o['ignored']['api_calls'])} + uncounted"
-                   f" {shown_calls(o['uncounted']['api_calls'])}"
-                   f" = {shown_calls(o['sum']['api_calls'])} calls;"
-                   f" read {shown_calls((o['read'] or {}).get('api_calls'))}"
+        parts = ("attributed_to_orders", "unattributed", "other_sessions", "ignored",
+                 "uncounted")
+        terms = [o[k]["api_calls"] for k in parts]
+        a, u, s, i, c = (exact_calls(t) for t in terms)
+        out.append(f"client lead (all time): attributed {a} + unattributed {u} + other sessions"
+                   f" {s} + ignored {i} + uncounted {c}"
+                   f" = {exact_calls(o['sum']['api_calls'])} calls"
+                   + (" (terms rounded)" if _rounded_apart(terms, o["sum"]["api_calls"])
+                      else "")
+                   + f"; read {shown_calls((o['read'] or {}).get('api_calls'))}"
                    + {True: "", False: " (NOT BALANCED)", None: ""}[o["balanced"]])
     out += _project_total_lines(rc.get("projects"))
     out += _aggregate_lines(r.get("phase_aggregates"))
