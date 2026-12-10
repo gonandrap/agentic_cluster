@@ -655,7 +655,10 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
                 part += re.escape(c)
             i += 1
         out.append(part)
-    return re.compile("/".join(out), re.IGNORECASE)
+    try:
+        return re.compile("/".join(out), re.IGNORECASE)
+    except re.error:  # `[6-1]`: a range no character is in; the shells match nothing with it
+        return re.compile(r"(?!)")
 
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
