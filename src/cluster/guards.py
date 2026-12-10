@@ -231,7 +231,8 @@ RULES: dict[str, str] = {
     "vendor_dir": "a session CLI's own state or configuration (the cluster's agy state, "
                   "~/.gemini)",
     "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
-                     ".agents, .agent, _agents, _agent)",
+                     ".agents, .agent, _agents, _agent; for an agy session also the skill "
+                     "roots other CLIs own: .claude/skills, ...)",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -451,6 +452,14 @@ def _at_or_above_top(p: str, ctx: "Context") -> bool:
 
 
 #: `$NAME`, `${NAME...}` of a `harness.SHELL_VARS` name
+#: Programs that never run an argument as code (fail closed: a program that can, by any
+#: flag, is not here, or its flag is checked in `Check._literal_line`). For these alone a
+#: guard input named in quoted text is no use of it
+_LITERAL_PROGRAMS = frozenset({"echo", "grep", "egrep", "fgrep", "rg", "ls", "cat", "git"})
+#: git's subcommands among them: their message and search arguments are text
+_LITERAL_GIT = frozenset({"commit", "log"})
+#: The commands a line with a relaxed command may hold besides: none runs its input
+_LITERAL_LINE = _LITERAL_PROGRAMS | {"cd", "head", "tail", "wc", "sort", "uniq", "cut"}
 _SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
 
 
@@ -1789,6 +1798,25 @@ class _Checker:
 
     # one simple command
 
+    def _literal_line(self, words: list[Word], first: int | None) -> bool:
+        """The command is a program of `_LITERAL_PROGRAMS` as its program word (no
+        assignment, wrapper or runner before it), with no flag of it that runs a program, and
+        every command of the line is one of `_LITERAL_LINE` (nothing reads its output as
+        code: `echo '$X' | sh` is not one)"""
+        if first != 0 or not words or words[0].opaque:
+            return False
+        prog, args = words[0].text, [w.text for w in words[1:]]
+        if prog not in _LITERAL_PROGRAMS:
+            return False
+        if prog == "git" and (not args or args[0] not in _LITERAL_GIT
+                              or any(a.startswith(("--exec", "--ext-diff", "--textconv",
+                                                   "-c")) for a in args)):
+            return False
+        if prog == "rg" and any(a.startswith("--pre") for a in args):
+            return False
+        return all(c.words and not c.words[0].opaque and c.words[0].text in _LITERAL_LINE
+                   for c in self.line)
+
     def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
         ctx = self.ctx
         words = cmd.words
@@ -1807,17 +1835,28 @@ class _Checker:
         # program name is looked up on PATH, not in the working directory
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
         # defense in depth: a `{` neither read as a brace expansion nor proven literal
-        for w in [*words, *(r.target for r in cmd.redirects)]:
-            for m in _SHELL_VAR_USE.finditer(w.raw):
+        # every word as written, quotes included, and every here-document body: a program
+        # may run its argument again as code. Only a line of programs that never do
+        # (`_literal_line`) has just what expands judged (`Word.live`): there,
+        # single-quoted and `$'...'` text and an escaped `$` name no value
+        every = [*words, *(r.target for r in cmd.redirects)]
+        every += [e for v in every for e in v.elements]
+        if self._literal_line(words, first):
+            texts = [*(w.expanding for w in every), *cmd.heredoc_live]
+        else:
+            texts = [*(w.raw for w in every), *cmd.heredoc_src]
+        for text in texts:
+            for m in _SHELL_VAR_USE.finditer(text):
                 if m.group(1) in ctx.shell_unknown:
                     # a guard input the session's shell may have and the guard has no value
                     # for: never an unknown prefix that lets the word through
                     # (`$ZDOTDIR/.zshenv`, `$GH_CONFIG_DIR$ZDOTDIR`)
                     return Refusal("path_unreadable", f"${m.group(1)}: a value the guard "
                                    "does not have"), cwd
-            if "${!" in w.raw:
+            if "${!" in text:
                 # indirect expansion (`${!x}`, `${!prefix*}`): any variable, never exact
                 return Refusal("path_unreadable", "an indirect expansion"), cwd
+        for w in [*words, *(r.target for r in cmd.redirects)]:
             if not brace_expansion(w.raw) and unproven_braces(w.raw):
                 return Refusal("path_unreadable", "a `{` the guard cannot read as literal or "
                                f"as a brace expansion ({w.raw[:40]})"), cwd

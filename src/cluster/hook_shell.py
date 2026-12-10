@@ -80,6 +80,14 @@ class Word:
     # an array assignment's elements (`a=(x y)`): each is judged as a path word, the name
     # itself stays unknown
     elements: tuple["Word", ...] = ()
+    # the source text of the word's parts that expand (`$...` unquoted or in double quotes,
+    # never single-quoted or `$'...'` text or an escaped `$`); None for a word the guard made
+    # itself: then `raw`, all of it, counts
+    live: str | None = None
+
+    @property
+    def expanding(self) -> str:
+        return self.raw if self.live is None else self.live
 
     @property
     def opaque(self) -> bool:
@@ -98,7 +106,14 @@ class Command:
 
     words: list[Word] = field(default_factory=list)
     redirects: list[Redirect] = field(default_factory=list)
+    # each body as the command reads it: an unquoted delimiter's body after the shell's
+    # backslash step (`\$` is `$`); its expansions stay as written
     heredocs: list[str] = field(default_factory=list)
+    # the source text of each body that expands (an unquoted delimiter), escapes removed;
+    # "" for a quoted delimiter's body, which expands nothing
+    heredoc_live: list[str] = field(default_factory=list)
+    # each body as written, whatever its delimiter
+    heredoc_src: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -141,6 +156,7 @@ class _Lexer:
         self.quoted_in_word = False
         self.glob_in_word = False
         self.elements: list[Word] = []  # of the array assigned in the word being made
+        self.live: list[str] = []  # the expanding parts of the word being made (`Word.live`)
 
     # -- words
 
@@ -161,9 +177,10 @@ class _Lexer:
         if not self.started:
             return
         word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word,
-                    tuple(self.elements))
+                    tuple(self.elements), "".join(self.live))
         quoted = self.quoted_in_word
         self.buf, self.started, self.quoted_in_word = [], False, False
+        self.live = []
         self.glob_in_word = False
         self.elements = []
         if self.pending_heredoc is not None:
@@ -371,6 +388,13 @@ class _Lexer:
                 self.i += 1
 
     def dollar(self, in_dq: bool) -> None:
+        start = self.i
+        quoting = self.s[start + 1:start + 2] in ("'", '"') and not in_dq
+        self._dollar(in_dq)
+        if not quoting:  # `$'...'` expands nothing; `$"..."` records its own `$`s
+            self.live.append(self.s[start:self.i])
+
+    def _dollar(self, in_dq: bool) -> None:
         s, n, i = self.s, self.n, self.i
         nxt = s[i + 1] if i + 1 < n else ""
         if ZSH_DOLLAR.match(s, i):
@@ -534,7 +558,12 @@ class _Lexer:
             if not found:
                 raise ParseError(f"here-document not closed by {delim!r}")
             body = "\n".join(lines)
-            cmd.heredocs.append(body)
+            # the shell's backslash step in an unquoted delimiter's body: `\$`, `\``, `\\`
+            # and a line continuation
+            cmd.heredocs.append(re.sub(r"\\([$`\\])|\\\n", lambda m: m.group(1) or "", body)
+                                if expand else body)
+            cmd.heredoc_live.append(re.sub(r"\\.", "", body, flags=re.S) if expand else "")
+            cmd.heredoc_src.append(body)
             # `\$[` is a literal `$[` in an unquoted here-document; `\\$[` is not
             if expand and ZSH_DOLLAR.search(re.sub(r"\\.", "", body, flags=re.S)):
                 raise ZshSyntax("a zsh expansion in a here-document")

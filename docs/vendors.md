@@ -143,7 +143,10 @@ The holder:
     tools in the repo's `tests/fakes`, outside every temp root; nothing widens the filter.
     agy's PATH is fixed at its start. A
     startup file planted in the `ZDOTDIR` is planted by one tool call and read by a later
-    one; the holder's check after every call's result ends agy before its next call
+    one; the holder checks after every call's result and before it allows any permission
+    request, so a plant no result reported (a background command) still ends agy before
+    the next shell call runs: a shell call always asks permission (`run_command` is of the
+    execute kind), and a call that runs without a request (a read) starts no shell
     (above). The directory is under the session directory (`vendor_dir` to every session)
     and is made anew at each start without following a link
     (`agy.fresh_dir`: a link there is unlinked, never entered). agy gets no fd but its stdio: it passes
@@ -380,7 +383,12 @@ Any other variable is unknown where a path is judged (OPAQUE), never empty.
   path-qualified `agy` argument (`nice /x/agy`). A bare `agy` argument is a word only where
   `VendorFacts.text_args` says (`pytest -k agy`, `make agy`: a target, and what a Makefile runs
   is tree code, allowed for any target), installed or not; after any other program it is
-  run (`nice agy`, `tmux new -d agy`, `uv run agy`, `xargs agy`). The programs with rules
+  run (`nice agy`, `tmux new -d agy`, `uv run agy`, `xargs agy`). The cost is in every
+  session, Claude's too, installed or not: a runner's or task tool's `agy` is run, so
+  `uv run pytest -k 'agy and not slow'`, `uvx pytest -k agy`, `tox -e agy` and `just agy` are
+  refused (`agy_child`). A runner runs its argument (`uv run agy` must stay refused), so the
+  allowance names no runner. The way around: `pytest -k agy` directly, or a keyword that is
+  not the vendor's name (`-k acp`). The programs with rules
   of their own read it as data (`grep agy src`, `rg agy`, `git log --grep agy`, `echo agy`,
   `cat agy`). A word holding `agy` is not the name (`test_agy.py`, `agy.md`). `rg --pre`'s
   value is judged as a program. Only code the guard cannot parse depends on agy being

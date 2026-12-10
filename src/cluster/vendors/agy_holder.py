@@ -340,7 +340,8 @@ class Holder:
         from .. import guards
 
         # PATH keeps no entry the session may write (the guard's own write area)
-        env = agy.session_env(os.environ, self.d, guards.context(self.env(), s["cwd"]))
+        env = agy.session_env(os.environ, self.d, s["cluster_home"],
+                              guards.context(self.env(), s["cwd"]))
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
@@ -493,6 +494,12 @@ class Holder:
             why = "a tool call id seen in an earlier turn, or no turn running"
         else:
             why = _gate(self.spec, name, args)
+        # the configuration and the ZDOTDIR before any allow: a startup file planted by a
+        # call that ran without a request (a background plant, a hook-allowed read) would
+        # otherwise run in this call's shell before the check after its result
+        changed = self.consistent() if why is None else None
+        if changed is not None:
+            why = f"{changed[0]}: {changed[1]}"
         options = {o.get("kind"): o.get("optionId") for o in raw_options
                    if isinstance(o, dict)}
         want = "allow_once" if why is None else "reject_once"
@@ -504,6 +511,8 @@ class Holder:
         self.record({"type": "permission", "toolCallId": tid, "tool": name,
                      "allowed": outcome.get("optionId") == options.get("allow_once")
                      and why is None, "reason": why})
+        if changed is not None:
+            self.fail(*changed)
 
     def on_update(self, u: dict[str, Any]) -> None:
         kind = u.get("sessionUpdate")

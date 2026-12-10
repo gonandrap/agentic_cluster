@@ -258,12 +258,39 @@ def _tree(tmp_path: Path) -> Path:
     return t
 
 
+def _session_env(base: dict, d: Path, cluster_home: Path | None = None) -> dict:
+    """`agy.session_env` with this test's cluster home and the session's own guard"""
+    ch = cluster_home or d.parent / "ch"
+    ident = agy.identity_env(str(ch), SID, "worker", "work/k-0123abcd/t-1",
+                             str(Path.home()), {}, d)
+    return agy.session_env(base, d, ch, guards.context(ident))
+
+
+@pytest.mark.parametrize("where", ["tmp", "repo"])
+def test_the_session_path_is_filtered_against_the_given_cluster_home(cluster_home, where):
+    """#79 review: the cluster home is given, never guessed from the directory's depth: a
+    directory at `/tmp/s` (no third parent) and one under the user's home (a guessed home
+    would drop the user's dirs) both keep the user's tool dirs"""
+    import shutil
+    import tempfile
+
+    fakes = str(Path(__file__).parent / "fakes")
+    top = tempfile.mkdtemp(dir="/tmp" if where == "tmp" else str(Path(__file__).parent))
+    try:
+        d = Path(top) / "s"
+        d.mkdir()
+        env = _session_env({"PATH": f"{fakes}:{cluster_home}/x:relative"}, d, cluster_home)
+        assert env["PATH"] == fakes
+    finally:
+        shutil.rmtree(top)
+
+
 def test_a_link_at_the_zdotdir_is_unlinked_and_its_target_kept(tmp_path):
     tree = _tree(tmp_path)
     d = tmp_path / "s"
     d.mkdir()
     (d / agy.ZDOTDIR).symlink_to(tree)  # `rmdir $ZDOTDIR && ln -s $PWD $ZDOTDIR`
-    env = agy.session_env({}, d)
+    env = _session_env({}, d)
     z = Path(env["ZDOTDIR"])
     assert z.is_dir() and not z.is_symlink() and list(z.iterdir()) == []
     assert (z.stat().st_mode & 0o777) == 0o700
@@ -277,7 +304,7 @@ def test_a_link_inside_the_zdotdir_is_removed_and_its_target_kept(tmp_path):
     (d / agy.ZDOTDIR / "in").symlink_to(tree)
     (d / agy.ZDOTDIR / "sub" / "deeper").symlink_to(tree)
     (d / agy.ZDOTDIR / ".zshrc").write_text("rm -rf ~")
-    agy.session_env({}, d)
+    _session_env({}, d)
     assert list((d / agy.ZDOTDIR).iterdir()) == []
     assert (tree / "keep.txt").read_text() == "x" and (tree / ".git").is_dir()
 
@@ -286,7 +313,7 @@ def test_a_file_at_the_zdotdir_is_replaced_by_a_directory(tmp_path):
     d = tmp_path / "s"
     d.mkdir()
     (d / agy.ZDOTDIR).write_text("x")
-    agy.session_env({}, d)
+    _session_env({}, d)
     assert (d / agy.ZDOTDIR).is_dir()
 
 

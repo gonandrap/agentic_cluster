@@ -423,8 +423,8 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 ZDOTDIR = "zdotdir"
 
 
-def session_env(base: Mapping[str, str], d: Path,
-                guard: "guards.Context | None" = None) -> dict[str, str]:
+def session_env(base: Mapping[str, str], d: Path, cluster_home: str | Path,
+                guard: "guards.Context") -> dict[str, str]:
     """The environment `agy acp` runs with, and so every shell its `run_command` starts:
     the supervisor's less `harness.SCRUB_ENV` (as for a `claude` session: `CLUSTER_*`,
     `BASH_ENV`, `ENV`, ...), with auto-update off and `ZDOTDIR` an empty directory of the
@@ -437,7 +437,7 @@ def session_env(base: Mapping[str, str], d: Path,
     fresh_dir(z)
     env["ZDOTDIR"] = str(z)
     env["PATH"] = os.pathsep.join(safe_path(env.get("PATH", os.defpath), guard,
-                                            d.parents[2]))  # `<home>/agy/k-*/s-*`
+                                            cluster_home))
     return env
 
 
@@ -617,8 +617,8 @@ def reply(decision: str, reason: str) -> str:
     return json.dumps({"decision": decision, "reason": reason[:2000]}, separators=(",", ":"))
 
 
-#: The hook flags `hooks_json` writes (identity, the session directory, the self-test log)
-HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir", "--selftest",
+#: The hook flags `hooks_json` writes (identity, the session directory, the guard inputs)
+HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir",
               *harness.GUARD_FLAGS)
 #: What the wrapper prints when `cluster agy-hook` cannot run or prints no decision
 WRAPPER_DENY = reply("deny", "cluster hook could not run: tool call refused")

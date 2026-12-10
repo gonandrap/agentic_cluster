@@ -345,10 +345,13 @@ cluster.
 the cluster; docs/client.md "Lead cost"). A cluster in `status`, and `cluster report --order`,
 carry `client_lead`: null when the client has not measured the lead (no loop has read a lead
 transcript), else `{usage` (a reported usage; `api_calls` may be fractional: a call split between
-n orders counts 1/n, kept exactly by the client and rounded to 4 places here), `subagent_usage`
-(the part the lead's subagents spent; additive, the same part as its own line: `subagents: {usage,
-by_model, estimated_usd}`: cold reviewers of the final PR and the like), `by_model` (`{model: {input, output, cache_read,
-cache_write, cache_write_5m, cache_write_1h, cache_write_unsplit, api_calls}}`), `sessions`
+n orders counts 1/n, kept exactly by the client and rounded to 4 places here; the text form
+shows it whole, `~` marking a rounded share, except on the `--orders` reconciliation identity,
+which shows 2 decimals and notes `(terms rounded)` when they no longer add up on screen),
+`subagent_usage` (the part the lead's subagents spent; additive, the same part as its own
+line: `subagents: {usage, by_model, estimated_usd}`: cold reviewers of the final PR and the
+like), `by_model` (`{model: {input, output, cache_read, cache_write, cache_write_5m,
+cache_write_1h, cache_write_unsplit, api_calls}}`), `sessions`
 (`[{session_id, name, first, last, calls, lead}]`: the sessions seen for the order, and those
 whose turns were attributed to it; `lead` whether it is the project's lead), `estimated_usd`,
 `unpriced_models`, `other_sessions` (null, or `{usage, estimated_usd, sessions}`: the turns
