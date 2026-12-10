@@ -164,6 +164,7 @@ def test_no_model_named_runs_codexs_own_and_records_it(cluster_home, fake_codex)
     r.spec["model"] = ""
     _start(r)
     assert "model" not in fake_codex.calls("thread/start")[0]["params"]
+    r.wait(lambda: fake_codex.calls("turn/start"))  # sent just after the thread's start
     assert "model" not in fake_codex.calls("turn/start")[0]["params"]
     r.end_turn()
     assert r.transcript("assistant")[-1]["message"]["model"] == "fake-default-model"
