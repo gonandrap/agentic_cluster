@@ -511,11 +511,26 @@ CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<se
   - the branch whose ref is granted is the tree's task's, never the store's word alone
     (`codex.own_branch`): the layout's `work/<cluster>/<task>` or a reopen's
     `<task>-r<n>` (`ids.task_branch`, `layout.branch_task_id`), and the own git dir's `HEAD`,
-    read as data, must name that same branch;
+    read as data, must name that same branch; the own ref file, when it exists, read as data,
+    must be an object id (40 or 64 hex), never a symref (`ref: ...`);
   - anything else is `codex_tree_tampered` (pauses). No tree or no `.git`: no grant.
 
-  The holder checks the grant again before every input, before every accept, after every
-  call that completed, and at every turn's end; a check that errors counts as a change. This is detection: the OS grant is fixed
+  The holder checks the grant again (the git dir, `HEAD`, the own ref) before every input,
+  before every accept, after every call that completed, and at every turn's end; a check that
+  errors counts as a change. At any failure it checks once more and records what it found
+  (`tree_tampered` in `state.json`), whatever failed first.
+
+  The own ref made a symref (`ref: refs/heads/work/<cluster>/<other task>`) gives the
+  session nothing inside the sandbox: a write through it to the other ref is denied by the
+  profile, and a push of its own branch carries only commits it could have made anyway
+  (objects are shared and writable). It matters outside the sandbox, where the supervisor's
+  own git runs in the tree. Of main's git operations on a task's local branch ref (probed,
+  e2e-evidence-codex/symref-unsandboxed.txt), `git reset --hard` (reopen.py:341) and `git
+  branch -D` (worktrees.py:115, cleanup.py:123, reopen.py:360 and 807) leave the other ref
+  unchanged, and `git checkout -B <branch>` (reopen.py:355) writes THROUGH a symref. That
+  name is a new reopen branch, which no profile grants, unless the store was edited (5.1's
+  gap). The supervisor does not refuse its step on `codex_tree_tampered` or `tree_tampered`;
+  that is main's, named for its owner. The check here is detection at the grant points. This is detection: the OS grant is fixed
   when the profile is built, so between two checks a command already approved can still
   write through a link swapped in. The prevention is the guard. On both gates, it refuses a
   session replacing any component: the gitfile and anything in `.git` (`git_dir`), the clone's
@@ -551,15 +566,25 @@ CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<se
   it), and a sweep (`holder.sweep_marked`) kills every process of the user that carries the
   mark (Linux `/proc/<pid>/environ`, macOS `ps -E`), and every daemon (parent init) started
   after the session whose working directory is in its tree or temp dir (`tool_roots`).
+  The mark counts only as an exact environment entry of a process of the user's own uid (the
+  environment read whole: `/proc/<pid>/environ` on Linux; on macOS the kernel's own copy,
+  `KERN_PROCARGS2`, after `ps -E` picks the candidates). The mark in a process's arguments, or
+  inside another variable's value, is not the session's, and a process whose environment
+  cannot be read is never signalled by mark. The working-directory rule also ends a detached
+  job that anyone (the user too) started inside a session's tree or temp dir after the
+  session began. Each pid is signalled only as the process the scans saw (its start time read
+  between two scans and again, unchanged, right before the signal).
   - A failure kills first: every recorded group SIGKILL at once (no SIGTERM, no grace) and
     the sweep; only then is the app-server asked to end its tools, its stdin closed, at most
     1 s for it to exit, its group killed, and the groups and the sweep once more.
   - A stop is polite: interrupt, clean, stdin closed, SIGTERM then SIGKILL, the groups with a
     short grace, then the sweep.
   - `holder.reap_child` (a stop, and the next start, after a holder killed by SIGKILL) ends
-    the recorded groups and sweeps with the state's mark; it is True only when what it could
-    verify is gone. What a holder could not verify gone is `tools_unverified`
-    (`codex_tools_unverified`) in `state.json`.
+    the recorded groups and sweeps with the state's mark. Its True, and `stop_holder`'s, mean
+    only that the recorded groups and the processes tied to the session are gone, never that
+    nothing of the session remains. After a failure the holder always records
+    `tools_unverified` (`codex_tools_unverified`) in `state.json`: the order is paused anyway,
+    and the person is told a tool process may remain.
   Checked on the real CLI: an accepted `sleep 25; echo late > late.txt`, then the grant
   swapped: `codex_tree_tampered`, and no `late.txt` (evidence f1-real-r4); a double-forked
   daemon, with the mark and with it scrubbed, after a failure, a stop and a killed holder: no
@@ -627,7 +652,11 @@ call does not run.
 - Every message from the app-server has its shape checked at the one reader, before any
   handler reads it (`codex_holder.malformed`): `method` a string, a request's `id` a string
   or an integer, `params` absent or an object, its `item`, `turn` and `tokenUsage` absent or
-  objects. Anything else is `codex_malformed_request`. An error no handler caught is
+  objects. Anything else is `codex_malformed_request`. The reader reads the output in 64
+  KiB chunks and splits it on newlines (a 12 MiB line in well under a second); a line longer
+  than 16 MiB, one left unended when the output closes, and, during a turn, one begun and not
+  ended within the gate's deadline (`holder.GATE_DEADLINE_S`, 8 s) are
+  `codex_malformed_request` too. An error no handler caught is
   `start_failed` before the session runs, and `codex_holder_error` after.
 - A failure, at any point: recorded once (the first wins, `state.json`), the tools already
   running killed first, with no grace, then the app-server ended (5.1), the order paused (retried;
