@@ -425,6 +425,15 @@ def _cost_lines(c: dict[str, Any], per_call: bool = True) -> list[str]:
     ls = c["lead_spend"]
     total = ("n/a" if not per_call and c["usd_total"] is None
              else f"~{_usd(c['usd_total'])}")
+
+    def spend(part: dict[str, Any]) -> str:
+        if not per_call:
+            return "n/a"
+        return f"{shown_calls(part['api_calls'])} calls ~{_usd(part['usd'])}"
+
+    unplaced = "n/a" if not per_call else f"{shown_calls(ls['unplaced']['api_calls'])} calls"
+    priced = ("n/a" if not per_call
+              else f"{shown_calls(cov['calls_priced'])}/{shown_calls(cov['calls_read'])}")
     return [
         f"Cost (list prices as of {c['prices_as_of']}; an estimate"
         + ("; includes estimated shares" if c["estimated"] else "") + ")",
@@ -432,18 +441,15 @@ def _cost_lines(c: dict[str, Any], per_call: bool = True) -> list[str]:
         + ("" if c["usd_complete"] else " (INCOMPLETE: a gap below may hide dollars)")
         + "; " + ", ".join(f"{k} {_role_cell(c['usd_by_role'].get(k))}" for k in ROLE_COLS),
         f"  coverage: sessions {cov['sessions_with_usage']}/{cov['sessions']}, calls priced"
-        f" {shown_calls(cov['calls_priced'])}/{shown_calls(cov['calls_read'])}",
+        f" {priced}",
         "  gaps: " + (", ".join(c["known_gaps"]) or "none"),
         f"  time: wall {_dur(c['wall_s'])}, held before release"
         f" {_dur(c['held_before_release_s'])}, paused (usage limit)"
         f" {_dur(c['paused_usage_limit_s'])}, paused (other) {_dur(c['paused_other_s'])},"
         f" waiting on orders {_dur(c['waiting_on_orders_s'])}, ready for main"
         f" {_dur(c['ready_for_main_s'])}, working {_dur(c['working_s'])}",
-        f"  cluster lead while waiting: {shown_calls(ls['waiting']['api_calls'])} calls"
-        f" ~{_usd(ls['waiting']['usd'])}; while working:"
-        f" {shown_calls(ls['working']['api_calls'])} calls"
-        f" ~{_usd(ls['working']['usd'])}; unplaced {shown_calls(ls['unplaced']['api_calls'])} calls"
-        " (estimated)", *_phase_lines(c.get("phases"))]
+        f"  cluster lead while waiting: {spend(ls['waiting'])}; while working:"
+        f" {spend(ls['working'])}; unplaced {unplaced} (estimated)", *_phase_lines(c.get("phases"))]
 
 
 #: How the report names each phase
