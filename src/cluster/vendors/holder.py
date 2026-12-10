@@ -188,8 +188,11 @@ def deliver(d: Path, message: str, env: Mapping[str, str], *, cli: str, verb: st
 
 def stop_holder(d: Path, wait: float) -> bool:
     """Ask the holder to stop (it ends the turn and its own child); True once its lock is free
-    and `reap_child` verified what it can (the recorded groups, the marked processes). A
-    holder that died (SIGKILL) leaves its child running: that group is ended here"""
+    and `reap_child` verified what it can see gone: the recorded groups and the processes it
+    can tie to the session (`marked`). True never means that nothing of the session remains:
+    a process that removed the mark and left the session's directories is not seen (a session
+    that ended by a failure records `tools_unverified` for that reason). A holder that died
+    (SIGKILL) leaves its child running: that group is ended here"""
     if alive(d):
         (d / "stop").write_text("")
         deadline = time.monotonic() + max(wait, 0.0)
@@ -402,8 +405,8 @@ def reap_child(d: Path, grace: float = 5.0) -> bool:
     then every process carrying the session's mark (`tool_mark`, `sweep_marked`). True when
     every recorded group is empty or proven not the recorded one (a group whose leader runs
     with another start time is another group) and no marked process is left: what could be
-    verified, never more. A live group whose leader's start time is not known is taken as
-    the recorded one, and ended"""
+    verified, never more, and never "nothing remains" (`stop_holder`). A live group whose
+    leader's start time is not known is taken as the recorded one, and ended"""
     state = read_json(d / "state.json")
     groups = [(state.get("child_pgid"), state.get("child_started"))]
     for g in state.get("child_groups") or []:
