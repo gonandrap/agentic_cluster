@@ -781,3 +781,19 @@ def test_an_agy_whose_start_time_cannot_be_read_is_ended(cluster_home, tmp_path,
         h.setup()
     assert e.value.code == "agy_unrecorded"
     assert fake_agy.live() == [] and h.acp is not None and h.acp.p.wait(5) is not None
+
+
+def test_agys_shells_read_none_of_the_users_startup_files(cluster_home, fake_agy, monkeypatch):
+    """Review of #69, I: agy's shell is zsh; its `ZDOTDIR` is the session's own, empty, and
+    `BASH_ENV`/`ENV` are not passed on"""
+    monkeypatch.setenv("BASH_ENV", "/x/bashenv")
+    monkeypatch.setenv("ENV", "/x/env")
+    monkeypatch.setenv("ZDOTDIR", "/x/zdot")
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": (
+        'echo "z=$ZDOTDIR b=${BASH_ENV-unset} e=${ENV-unset}"; ls -A "$ZDOTDIR" | wc -l')},
+        run=True)
+    z = r.d / agy.ZDOTDIR
+    assert res["output"].split() == [f"z={z}", "b=unset", "e=unset", "0"], res
+    r.end_turn()

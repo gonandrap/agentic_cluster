@@ -120,7 +120,10 @@ The holder:
     before every prompt and at every turn's end they must be unchanged, else
     `agy_config_changed` (agy reloads them). Then it spawns `agy acp --gemini-dir
     <dir>/gemini --include-default-customizations=false` in the tree, in its own process
-    group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`. agy gets no fd but its stdio: it passes
+    group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`, in the supervisor's environment less the
+    scrub list a `claude` session gets (`harness.SCRUB_ENV`: `BASH_ENV`, `ENV`, ...), and with
+    `ZDOTDIR` an empty directory of the session's own: agy's shell is zsh, which then reads
+    none of the user's startup files. agy gets no fd but its stdio: it passes
     the fds it inherits on to its tools' processes (4.4), so a tool could hold or release
     the lock. Before it spawns agy, the holder ends what is left of the previous holder's
     agy (below).
@@ -273,6 +276,7 @@ its output kept with the PR's evidence.
 | A call that ran has a structured `rawOutput` `{output, exit_code}`; one the hook denied is `failed` with `tool call denied by pre-tool hook: <reason>`; one whose permission was rejected is `failed` with `permission check failed for <tool> "<path>": user denied permission for <tool>(...)` | smoke |
 | The customization roots agy loads for a session whose cwd is a git worktree: `<tree>/.agents/skills` and `<tree>/_agents/skills` were loaded; `sub/.agents/skills`, a parent of the worktree's `.agents/skills`, `~/.agents/skills`, and `<tree>/.claude/skills`, `.gemini/skills`, `.cursor/skills` were not, with `--include-default-customizations` true or false. The binary's own docs: roots are looked for "between the current working directory and the project root" (the first directory with `.git`) | probe, no model turn (skills are listed in `available_commands_update` after `session/new`) |
 | `.agents/rules/*.md` and `.agents/workflows/*.md` in that tree were not loaded (one model turn) | probe |
+| agy's `run_command` shell is zsh and takes `ZDOTDIR` from agy's environment (one model turn: `echo $ZDOTDIR` printed the session's own) | probe; smoke |
 | A tool's process inherits the fds agy inherited: with fd 9 passed to `agy acp`, the `run_command` shell (zsh) had fd 9 open on the same file (one model turn) | probe |
 
 agy 1.5.27's tool list, as the `init` event of its stream-json mode names it: `ask_custom_permission`, `ask_permission`,

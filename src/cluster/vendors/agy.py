@@ -398,6 +398,28 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 # -- identity and the two gates
 
 
+#: The session's own `ZDOTDIR`: an empty directory in its session dir (guarded, `vendor_dir`)
+ZDOTDIR = "zdotdir"
+
+
+def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
+    """The environment `agy acp` runs with, and so every shell its `run_command` starts:
+    the supervisor's less `harness.SCRUB_ENV` (as for a `claude` session: `CLUSTER_*`,
+    `BASH_ENV`, `ENV`, ...), with auto-update off and `ZDOTDIR` an empty directory of the
+    session's own, so zsh (agy's shell) reads none of the user's startup files"""
+    env = harness.scrub_env(base)
+    env.update(NO_UPDATE)
+    z = d / ZDOTDIR
+    z.mkdir(exist_ok=True)
+    for f in z.iterdir():  # empty: nothing a startup file could be
+        if f.is_dir() and not f.is_symlink():
+            shutil.rmtree(f, ignore_errors=True)
+        else:
+            f.unlink(missing_ok=True)
+    env["ZDOTDIR"] = str(z)
+    return env
+
+
 def identity_env(cluster_home: str, session: str, role: str, branch: str,
                  user_home: str, guard: Mapping[str, str] | None = None) -> dict[str, str]:
     """What the guard decides by (`guards.context`): the session's identity, and the guard

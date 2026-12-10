@@ -319,8 +319,7 @@ class Holder:
         for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
             files[name].write_text(text)
             self.config_hash[name] = hashlib.sha256(text.encode()).hexdigest()
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CLUSTER_")}
-        env.update(agy.NO_UPDATE)
+        env = agy.session_env(os.environ, self.d)
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})

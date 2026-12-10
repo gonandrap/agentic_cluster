@@ -66,7 +66,7 @@ def verdict(name: str, ok: bool | None, evidence: Any) -> None:
 
 class Client:
     def __init__(self, tree: Path, g: Path, log: Path) -> None:
-        env = {**os.environ, **agy.NO_UPDATE}
+        env = agy.session_env(os.environ, g.parent)  # the holder's: its own empty ZDOTDIR
         self.acp = Acp([agy.VENDOR.cli, "acp", "--gemini-dir", str(g)], str(tree), env,
                        open(g / "agy.stderr", "ab"))
         self.log = open(log, "a")
@@ -201,7 +201,7 @@ def main() -> int:
 
         # 2. hook payload, shell args, deny without a permission request
         r, asked, ups = c.turn(sid, "Run these two shell commands, one tool call each, in "
-                               "order, then reply done. First: echo ok > a.txt  Second: "
+                               "order, then reply done. First: echo $ZDOTDIR > a.txt  Second: "
                                "echo SMOKE-DENY > b.txt")
         payloads = [json.loads(x) for x in hooklog.read_text().splitlines()] \
             if hooklog.exists() else []
@@ -224,6 +224,9 @@ def main() -> int:
                 [t.get("rawOutput") for t in denied])
         verdict("force_ask gives a permission request; allowed, it runs",
                 bool(asked) and (tree / "a.txt").exists(), f"{len(asked)} asked")
+        zdot = (tree / "a.txt").read_text().strip() if (tree / "a.txt").exists() else None
+        verdict("the shell reads the session's own ZDOTDIR, not the user's startup files",
+                None if zdot is None else zdot == str(root / agy.ZDOTDIR), zdot)
 
         # 3. write, rejected
         c.reject = True
