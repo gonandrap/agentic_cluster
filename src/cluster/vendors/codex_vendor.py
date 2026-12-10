@@ -3,6 +3,7 @@
 (`codex_holder.py`); the facts it rests on are `codex.py`'s ASSUMPTIONS"""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -102,6 +103,9 @@ class Codex(Vendor):
                 "cluster_id": g.cluster_id, "cluster_home": ctx.cluster_home,
                 "user_home": ctx.home, "branch": ctx.branch, "cwd": g.own[0],
                 "cluster_bin": ctx.cluster_bin,
+                # the supervisor's guard inputs, read once here (`harness.GUARD_FLAGS`): the
+                # hook's command line and gate 2 both take them from the launch
+                "guard": harness.guard_inputs(os.environ),
                 "model": model if self.check_model(model) else DEFAULT_MODEL,
                 "effort": effort if effort in EFFORTS else "high",
                 "system_prompt": bundle.agents[role].prompt + ROLE_NOTE,

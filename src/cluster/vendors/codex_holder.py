@@ -29,17 +29,27 @@ the `Rpc` class: the only part that knows the transport) in the session's tree w
 - `turn/completed` ends the turn: background terminals cleaned (nothing runs between turns),
   the turn's usage (the sum of each model call's `last`) into the transcript, the per-turn
   check over every item, then the canonical Stop;
+- Codex runs each command in a process group of its own, which a kill of the app-server's
+  group does not reach: the holder records every process group below the app-server
+  (`track_tools`: `ps`, each group's leader start time, every `TRACK_S` while a turn runs and
+  before any kill) in `state.json` as `child_groups`, which `holder.reap_child` ends too;
 - a failed check, at any point (a turn's end, an item, a late item, the app-server's exit, an
-  error): the failure is recorded once (`record_failure`, the first one wins), the app-server's
-  process group is killed at once, and the order is paused (`pause_retried`; what could not be
-  paused is left as `pause_pending` in `state.json` for the supervisor);
+  error): the failure is recorded once (`record_failure`, the first one wins), the tools are
+  ended (`end_tools`: `turn/interrupt` and background terminals cleaned without waiting for
+  answers, stdin closed, at most `END_WAIT_S` for the app-server to end them), the
+  app-server's process group and every recorded tool group killed, and the order is paused
+  (`pause_retried`; what could not be paused is left as `pause_pending` in `state.json` for
+  the supervisor);
 - stop (the `stop` file or SIGTERM): `turn/interrupt`, a short wait, background terminals
-  cleaned, stdin closed (the app-server exits and ends its tools), SIGTERM, and only last
-  SIGKILL to the app-server's process group.
+  cleaned, stdin closed (the app-server exits and ends its tools), SIGTERM, SIGKILL to the
+  app-server's process group, then every recorded tool group.
+
+What it cannot reach: a process that left the app-server's tree (its parent gone, a new
+session) between two `track_tools` reads. The OS profile still holds for it.
 
 It does not restart the app-server: when it exits, the holder exits; the supervisor starts a
-new one, which resumes the thread. It never reads `ps`, never signals a process it did not
-start.
+new one, which resumes the thread (after `holder.reap_child` ended what the last one left).
+It signals only the groups it recorded, each proven by its leader's start time.
 """
 
 import json
@@ -62,6 +72,10 @@ SETUP_TIMEOUT_S = 90.0
 INTERRUPT_WAIT_S = 5.0
 EXIT_WAIT_S = 5.0
 TERM_WAIT_S = 5.0
+#: How often the holder records the tool process groups while a turn runs
+TRACK_S = 0.25
+#: The most a failure waits for the app-server to end its tools before the kills
+END_WAIT_S = 1.0
 #: The failures that pause the order (a gate or check failed; Codex did what it must not; the
 #: CLI is not as verified). Anything else (the app-server exited, a start that failed) is a
 #: session failure: the supervisor treats it as a crashed session
@@ -150,17 +164,27 @@ class Rpc:
             pass
 
 
-def app_server_env(spec: Mapping[str, Any], home: Path) -> dict[str, str]:
-    """The app-server's environment: the holder's, scrubbed as a Claude session's is (no
-    `BASH_ENV`, `ENV`, CLUSTER_*, ...), the session's identity (what the `cluster` verbs a
-    session runs see), its CODEX_HOME, and zsh's startup directory (empty)"""
-    from .. import harness
+def process_table() -> dict[int, tuple[int, int, str]]:
+    """Every process: pid -> (ppid, pgid, start time as `ps -o lstart` prints it); empty when
+    `ps` fails"""
+    try:
+        p = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,lstart="], capture_output=True,
+                           text=True, timeout=5, env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out = {}
+    for line in p.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and all(x.isdigit() for x in parts[:3]):
+            out[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3].strip())
+    return out
 
-    env = harness.scrub_env(os.environ)
-    env.update({k: v for k, v in holder.spec_env(spec).items()
-                if k in ("CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
+
+def app_server_env(spec: Mapping[str, Any], home: Path) -> dict[str, str]:
+    """The app-server's environment (`codex.app_server_env`: one source with the guard's
+    facts of its tool shell)"""
+    env = codex.app_server_env(os.environ, spec)
     env["CODEX_HOME"] = str(home)
-    env["ZDOTDIR"] = str(codex.zdotdir(home))
     return env
 
 
@@ -184,10 +208,70 @@ class Holder(holder.Base):
         # every approval the holder answered, by item id, for the session's life
         self.allowed: set[str] = set()
         self.declined: set[str] = set()
+        # the tool process groups seen below the app-server: pgid -> its leader's start time
+        self.tool_groups: dict[int, str | None] = {}
+        self.tracked_at = 0.0
+
+    def track_tools(self) -> None:
+        """Record every process group below the app-server other than its own (`ps`), with
+        its leader's start time, in `state.json` (`child_groups`) when one is new"""
+        rpc = self.rpc
+        self.tracked_at = time.monotonic()
+        if rpc is None or not rpc.running():
+            return
+        table = process_table()
+        if not table:
+            return
+        children: dict[int, list[int]] = {}
+        for pid, (ppid, _, _) in table.items():
+            children.setdefault(ppid, []).append(pid)
+        below, todo = set(), [rpc.p.pid]
+        while todo:
+            for c in children.get(todo.pop(), []):
+                if c not in below:
+                    below.add(c)
+                    todo.append(c)
+        new = False
+        for pid in below:
+            pgid = table[pid][1]
+            if pgid != rpc.pgid and pgid > 1 and pgid not in self.tool_groups:
+                leader = table.get(pgid)
+                self.tool_groups[pgid] = leader[2] if leader is not None else None
+                new = True
+        if new:
+            self.save(child_groups=[[g, s] for g, s in sorted(self.tool_groups.items())])
+
+    def end_tools(self) -> None:
+        """A failure's end of the tools: what the app-server is asked to end (no answer
+        waited for), stdin closed, `END_WAIT_S` at most; then the app-server's group and every
+        recorded tool group killed"""
+        rpc = self.rpc
+        if rpc is None:
+            return
+        self.track_tools()
+        try:
+            if rpc.running() and self.tid:
+                if self.turn.get("id"):
+                    rpc.request("turn/interrupt", {"threadId": self.tid,
+                                                   "turnId": self.turn["id"]})
+                rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
+            assert rpc.p.stdin is not None
+            rpc.p.stdin.close()
+        except (OSError, ValueError, AssertionError):
+            pass
+        try:
+            rpc.p.wait(END_WAIT_S)
+        except subprocess.TimeoutExpired:
+            pass
+        rpc.kill()
+        self.kill_tool_groups()
+
+    def kill_tool_groups(self) -> None:
+        for pgid, started in sorted(self.tool_groups.items()):
+            holder.reap_group(pgid, started, grace=0.2)
 
     def kill_child(self) -> None:
-        if self.rpc is not None:
-            self.rpc.kill()
+        self.end_tools()
 
     # -- setup
 
@@ -245,7 +329,10 @@ class Holder(holder.Base):
     def setup(self) -> None:
         s = self.spec
         self.verify()
-        s["guard"] = harness.guard_inputs(os.environ)  # the hook's and gate 2's, alike
+        # the hook's and gate 2's, alike: as the supervisor read them composing the session
+        # (`guard` in the launch); a launch without them, the holder's own environment
+        s["guard"] = harness.guard_inputs(
+            s["guard"] if isinstance(s.get("guard"), dict) else os.environ)
         self.save(guard=s["guard"])
         home = codex.codex_home(self.d)
         try:
@@ -311,6 +398,8 @@ class Holder(holder.Base):
 
     def step(self, timeout: float) -> None:
         assert self.rpc is not None
+        if self.turn and time.monotonic() - self.tracked_at >= TRACK_S:
+            self.track_tools()
         try:
             msg = self.rpc.inbox.get(timeout=timeout)
         except queue.Empty:
@@ -482,6 +571,11 @@ class Holder(holder.Base):
                      "status": it.get("status"), "exitCode": it.get("exitCode"),
                      "late": not self.turn})
         failure = self.check_item(iid, seen)
+        if failure is None:
+            # every call that completed may have swapped a granted component: checked now,
+            # not only before the next accept or at the turn's end
+            tampered = self.grant_changed()
+            failure = None if tampered is None else ("codex_tree_tampered", tampered)
         if failure is not None:
             self.fail(*failure)
         elif it.get("status") == "completed" and self.turn:
@@ -584,7 +678,9 @@ class Holder(holder.Base):
                 time.sleep(0.2)
         except (Failure, OSError, ValueError):
             pass  # the app-server is gone: what it reported is checked by `main`
+        self.track_tools()
         rpc.close()
+        self.kill_tool_groups()
 
 
 def _error_code(error: Any) -> str:

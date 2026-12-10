@@ -1,18 +1,21 @@
 """codex sessions (docs/vendors.md 5): the hook's translation and its exit codes, the
 holder's answers to approval requests (gate 2), the session's CODEX_HOME"""
 
+import contextlib
 import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from cluster import guards
+from cluster import guards, harness
 from cluster.vendors import codex, holder
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
@@ -400,7 +403,7 @@ def _worktree(cluster_home: Path, s: dict) -> Path:
     for argv in (["init", "-q", "-b", "main"],
                  ["-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q",
                   "--allow-empty", "-m", "i"],
-                 ["worktree", "add", "-q", "-b", "w", s["cwd"]]):
+                 ["worktree", "add", "-q", "-b", f"work/{CID}/{TASK}", s["cwd"]]):
         subprocess.run(["git", *argv], cwd=clone, env=genv, check=True)
     return clone
 
@@ -410,7 +413,7 @@ def _grant(s: dict, tmp_path: Path) -> list[str]:
     home.mkdir(exist_ok=True)
     text = codex.config_toml(s, home)
     return [line.split(" = ")[0].strip('"') for line in text.splitlines()
-            if line.endswith('= "write"') and "/.git" in line]
+            if line.endswith('= "write"') and "/.git/worktrees/" in line]
 
 
 def test_a_workers_grant_is_the_git_dir_the_cluster_made_for_its_worktree(cluster_home,
@@ -504,3 +507,166 @@ def test_the_guard_refuses_a_worker_replacing_any_component_of_the_grant(cluster
     ctx = guards.context(holder.identity_env(ch, SID, "worker", s["branch"], s["user_home"]))
     d = guards.decide("Bash", {"command": cmd.format(wt=s["cwd"], cl=cl, ch=ch)}, ctx)
     assert d.refusal is not None, cmd
+
+
+# -- the profile writes only the session's own places (review: the cluster home was writable)
+
+
+def _modes(s: dict, tmp_path: Path) -> dict[str, str]:
+    home = tmp_path / "codex-home"
+    home.mkdir(exist_ok=True)
+    text = codex.config_toml(s, home)
+    sec = text.split(f"[permissions.{codex.PROFILE}.filesystem]\n", 1)[1].split("\n\n", 1)[0]
+    return {line.split(" = ")[0].strip('"'): line.split(" = ")[1].strip('"')
+            for line in sec.splitlines()}
+
+
+def _store(cluster_home: Path) -> list[str]:
+    real = os.path.realpath(cluster_home)
+    return [f"{real}/cluster.db{x}" for x in codex.STORE_FILES]
+
+
+def test_a_workers_profile_writes_its_tree_its_git_and_the_store_only(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                   check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+    git = os.path.realpath(clone / ".git")
+    modes = _modes(s, tmp_path)
+    writes = sorted(p for p, m in modes.items() if m == "write")
+    assert modes[str(cluster_home)] == "read"
+    assert writes == sorted([
+        *_store(cluster_home), f"{git}/worktrees/{TASK}", f"{git}/objects",
+        f"{git}/refs/heads/work/{CID}", f"{git}/logs/refs/heads/work/{CID}",
+        f"{git}/refs/remotes/origin", f"{git}/logs/refs/remotes/origin", f"{git}/FETCH_HEAD"])
+    # inside the granted git dir, what git reads configuration or the common dir from: read
+    for name in codex.GIT_DIR_READ:
+        assert modes[f"{git}/worktrees/{TASK}/{name}"] == "read", name
+
+
+@pytest.mark.parametrize("role", ["lead", "reviewer"])
+def test_a_session_that_does_not_push_writes_the_store_only(cluster_home, tmp_path, role):
+    s = spec(cluster_home, role)
+    _worktree(cluster_home, spec(cluster_home))
+    modes = _modes(s, tmp_path)
+    assert modes[str(cluster_home)] == "read"
+    assert sorted(p for p, m in modes.items() if m == "write") == sorted(_store(cluster_home))
+
+
+@pytest.mark.parametrize("part", ["objects", f"refs/heads/work/{CID}", "refs/remotes/origin"])
+def test_a_link_in_the_clones_git_gets_no_write(cluster_home, tmp_path, part):
+    """Each write entry in the clone's git dir is a real directory, every component walked with
+    `lstat`; a link gets no entry (less, never more: the session's git then fails)"""
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                   check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+    path = clone / ".git" / part
+    moved = tmp_path / "moved"
+    path.rename(moved)
+    path.symlink_to(moved)
+    modes = _modes(s, tmp_path)
+    git = os.path.realpath(clone / ".git")
+    assert f"{git}/{part}" not in modes and not any(
+        p.startswith(str(moved)) for p in modes), modes
+
+
+def test_a_store_file_that_is_a_link_gets_no_write(cluster_home, tmp_path):
+    s = spec(cluster_home, "lead")
+    real = Path(os.path.realpath(cluster_home))
+    (tmp_path / "elsewhere").write_text("")
+    real.mkdir(parents=True, exist_ok=True)
+    (real / "cluster.db").symlink_to(tmp_path / "elsewhere")
+    modes = _modes(s, tmp_path)
+    assert f"{real}/cluster.db" not in modes
+    assert f"{real}/cluster.db-wal" in modes  # not there yet: sqlite creates it
+
+
+def test_both_gates_name_the_session_codex_to_the_guard(cluster_home, monkeypatch):
+    """`CLUSTER_VENDOR` picks the session's own shell facts (`harness.VENDOR_FACTS`); every
+    vendor's guarded places are the union whatever it names"""
+    s = spec(cluster_home)
+    assert holder.spec_env(s)["CLUSTER_VENDOR"] == "codex"
+    seen = []
+
+    def context(env, *a):
+        seen.append(env)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(guards, "context", context)
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    flags = shlex.split(codex.hook_command(s).split("codex-hook ", 1)[1].split("; rc=")[0])
+    Path(s["cwd"]).mkdir(parents=True, exist_ok=True)
+    payload = {"hook_event_name": "PreToolUse", "cwd": s["cwd"], "tool_name": "Bash",
+               "tool_input": {"command": "ls"}, "tool_use_id": "c1"}
+    codex.hook_decide(flags, json.dumps(payload))
+    assert seen and seen[0]["CLUSTER_VENDOR"] == "codex"
+
+
+
+def test_the_tool_shells_environment_is_pinned(cluster_home, tmp_path):
+    """Codex's `shell_environment_policy` decides what the tool shell inherits: pinned, so
+    it cannot differ from the guard's facts (`harness.VENDOR_FACTS["codex"].shell_scrub`)"""
+    config = codex.config_toml(spec(cluster_home), tmp_path)
+    sec = config.split("[shell_environment_policy]\n", 1)[1].split("\n\n", 1)[0]
+    assert 'inherit = "all"' in sec and "ignore_default_excludes = false" in sec
+    for name in codex.FACTS.shell_scrub:
+        assert f'"{name}"' in sec.split("exclude = ", 1)[1].split("\n", 1)[0]
+    assert codex.FACTS.shell_scrub == ("CODEX_HOME",)
+
+
+def test_the_sessions_own_codex_home_is_refused(cluster_home):
+    s = spec(cluster_home)
+    home = codex.codex_home(Path(s["dir"]))
+    ctx = guards.context(codex.gate_env(s))
+    for tool, tool_input in (("Read", {"file_path": f"{home}/auth.json"}),
+                             ("Bash", {"command": f"cat {home}/config.toml"}),
+                             ("Bash", {"command": "cat $ZDOTDIR/.zshenv"})):
+        d = guards.decide(tool, tool_input, ctx)
+        assert d.refusal is not None and d.refusal.rule == "vendor_dir", (tool_input, d)
+
+
+def test_a_user_codex_home_is_guarded_for_every_session(cluster_home, tmp_path):
+    user = tmp_path / "my-codex"
+    env = {**holder.identity_env(str(cluster_home), SID, "worker", f"work/{CID}/{TASK}",
+                                 os.environ["HOME"]), "CODEX_HOME": str(user)}
+    assert "--codex-home" in harness.GUARD_FLAGS
+    for vendor in ("claude", "agy", "codex"):
+        ctx = guards.context({**env, "CLUSTER_VENDOR": vendor})
+        r = guards.decide("Read", {"file_path": f"{user}/auth.json"}, ctx).refusal
+        assert r is not None and r.rule == "credentials", (vendor, r)
+        r = guards.decide("Read", {"file_path": f"{user}/sessions/x.jsonl"}, ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", (vendor, r)
+
+
+# -- the tool process groups a holder recorded (review of #74, F1: Codex runs each command in
+#    a process group of its own, which outlived the kill of the app-server's group)
+
+
+def _own_group(tmp_path: Path, name: str) -> subprocess.Popen:
+    return subprocess.Popen(["/bin/sh", "-c", f"sleep 30; touch {tmp_path / name}"],
+                            start_new_session=True)
+
+
+def test_reap_child_ends_the_tool_groups_the_holder_recorded(tmp_path):
+    d = tmp_path / "s"
+    d.mkdir()
+    tool = _own_group(tmp_path, "late")
+    other = _own_group(tmp_path, "other")
+    for p in (tool, other):  # its parent reaps it (a zombie still holds a group on Linux)
+        threading.Thread(target=p.wait, daemon=True).start()
+    try:
+        time.sleep(0.3)
+        holder.write_json(d / "state.json", {"child_groups": [
+            [tool.pid, holder.start_time(tool.pid)],
+            [other.pid, "Thu Jan  1 00:00:00 1970"]]})  # a later process with that pid
+        assert holder.reap_child(d, grace=2.0)
+        tool.wait(5)
+        assert tool.returncode is not None and tool.returncode != 0
+        assert other.poll() is None  # proven not the recorded group: left alone
+    finally:
+        for p in (tool, other):
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait(5)
+    assert not (tmp_path / "late").exists()

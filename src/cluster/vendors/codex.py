@@ -41,6 +41,14 @@ from . import holder
 # them again.
 
 CLI = "codex"
+#: The session vendor the guard keys its shell facts on (`CLUSTER_VENDOR`)
+VENDOR = "codex"
+#: What the guard knows of a Codex session (`harness.VENDOR_FACTS`): one source
+FACTS = harness.VENDOR_FACTS[VENDOR]
+#: What the tool shell does not inherit from the app-server (`shell_environment_policy`,
+#: pinned in `config_toml`): the facts' `shell_scrub`, the API key, and the shell startup
+#: hooks
+POLICY_EXCLUDE = (*FACTS.shell_scrub, "CODEX_API_KEY", "BASH_ENV", "ENV")
 #: `codex --version` prints `codex-cli X.Y.Z`
 VERSION_TEXT = re.compile(r"codex-cli (\d+\.\d+\.\d+)")
 #: The approval policy that asks for every shell command and every patch, `ls` included
@@ -159,7 +167,7 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
     network for pushes; Codex's own state of every session and `~/.codex` unreadable"""
     user_home = str(spec["user_home"]).rstrip("/")
     deny = [f"{user_home}/.codex", str(codex_root(spec["cluster_home"]))]
-    gitdir = own_git_dir(spec)
+    writes = profile_writes(spec)
     lines = [
         f"model_catalog_json = {_toml(str(home / CATALOG_FILE))}",
         "check_for_update_on_startup = false",
@@ -171,14 +179,15 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
         "[features]", "hooks = true", "memories = false", "apps = false", "plugins = false",
         "view_image = false", "shell_snapshot = false", "",
         "[agents]", "enabled = false", "",
-        "[shell_environment_policy]",
-        'exclude = ["CODEX_HOME", "CODEX_API_KEY", "BASH_ENV", "ENV"]',
+        "[shell_environment_policy]", 'inherit = "all"', "ignore_default_excludes = false",
+        f"exclude = [{', '.join(_toml(n) for n in POLICY_EXCLUDE)}]",
         f"set = {{ ZDOTDIR = {_toml(str(zdotdir(home)))} }}", "",
         f"[projects.{_toml(str(spec['cwd']))}]", 'trust_level = "untrusted"', "",
         f"[permissions.{PROFILE}]", 'extends = ":workspace"', "",
         f"[permissions.{PROFILE}.filesystem]",
-        f"{_toml(str(spec['cluster_home']))} = \"write\"",
-        *([f"{_toml(gitdir)} = \"write\""] if gitdir else []),
+        f"{_toml(str(spec['cluster_home']))} = \"read\"",
+        *(f"{_toml(w)} = \"write\"" for w in writes),
+        *(f"{_toml(r)} = \"read\"" for r in profile_reads(writes)),
         *(f"{_toml(p)} = \"deny\"" for p in deny), "",
         f"[permissions.{PROFILE}.network]", "enabled = true", ""]
     return "\n".join(lines)
@@ -265,6 +274,78 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not the git dir the "
                         "cluster made (a link on its path, or another directory)")
     return expected
+
+
+#: The store's files a session's `cluster` verbs write (sqlite in WAL mode creates the last
+#: three next to it; a file entry lets it, the directory staying read-only)
+STORE_FILES = ("", "-wal", "-shm", "-journal")
+#: What a commit, a merge and a push of a pusher's own branch write in the clone's common git
+#: dir (`<clone>/.git`), besides its worktree's own git dir; `{cid}`: the cluster id. Probed
+#: with `codex sandbox`: without them `git commit` cannot write its objects and ref
+COMMON_GIT_WRITES = ("objects", "refs/heads/work/{cid}", "logs/refs/heads/work/{cid}",
+                     "refs/remotes/origin", "logs/refs/remotes/origin")
+
+
+#: What git reads configuration or its common dir from in a worktree's own git dir: read-only
+#: inside the granted dir (a `config.worktree` could name a filter or a hooks path that a
+#: git outside the sandbox runs; `gitdir` and `commondir` point git elsewhere)
+GIT_DIR_READ = ("config.worktree", "gitdir", "commondir", "hooks", "info")
+
+
+def profile_reads(writes: Sequence[str]) -> list[str]:
+    """The `read` entries inside the granted git dir (`GIT_DIR_READ`); a more specific entry
+    wins over the dir's `write`"""
+    return [f"{w}/{name}" for w in writes if "/.git/worktrees/" in w for name in GIT_DIR_READ]
+
+
+def profile_writes(spec: Mapping[str, Any]) -> list[str]:
+    """Every path the session's profile makes writable, besides the tree (`:workspace`) and
+    the temp dirs: the cluster home itself is read-only. Each is built from the cluster's
+    layout under the cluster home's real path, never from the tree, and checked with `lstat`:
+    - every session: the store's files (`cluster.db` and the files sqlite makes next to it),
+      each a regular file or not there yet; a link gets no entry;
+    - a pusher (worker, integrator) with a git dir (`own_git_dir`): that dir, and in the clone's
+      common git dir what its own branch's commit and push write (`COMMON_GIT_WRITES`, each a
+      real directory below the home, no link; one that is not gets no entry) and
+      `FETCH_HEAD`.
+    What a session can still write there: the store (any row: the guard refuses a direct
+    sqlite of it), objects, its cluster's `work/` refs and the remote-tracking refs (the guard
+    refuses a ref other than its own branch, and pre-push a push of one)"""
+    home = os.path.realpath(str(spec["cluster_home"]))
+    out: list[str] = []
+    for x in STORE_FILES:
+        f = f"{home}/cluster.db{x}"
+        try:
+            st = os.lstat(f)
+        except FileNotFoundError:
+            out.append(f)
+            continue
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out.append(f)
+    gitdir = own_git_dir(spec)
+    if gitdir is None:
+        return out
+    out.append(gitdir)
+    cid = str(spec["cluster_id"])
+    common = ["clusters", cid, "clone", ".git"]
+    for part in COMMON_GIT_WRITES:
+        d = real_dirs_below(home, [*common, *part.format(cid=cid).split("/")])
+        if d is not None:
+            out.append(d)
+    git = real_dirs_below(home, common)
+    if git is not None:
+        fetch_head = f"{git}/FETCH_HEAD"
+        try:
+            st = os.lstat(fetch_head)
+            if stat.S_ISREG(st.st_mode):
+                out.append(fetch_head)
+        except FileNotFoundError:
+            out.append(fetch_head)
+        except OSError:
+            pass
+    return out
 
 
 def hook_command(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
@@ -415,6 +496,60 @@ def hook_decide(argv: Sequence[str], raw: str) -> tuple[int, str]:
     return code, reason
 
 
+def shell_vars(guard: Mapping[str, str], d: str | Path | None) -> dict[str, str]:
+    """The `harness.SHELL_VARS` a Codex session's tool shell has, with their values: one
+    source for the app-server's environment (`codex_holder.app_server_env`) and both gates'
+    (`hook_env`, `gate_env`). The guard inputs less `FACTS.shell_scrub` (the pinned
+    `shell_environment_policy` excludes them), and `ZDOTDIR`, the session's own empty one
+    (`d`: its directory)"""
+    inputs = harness.guard_inputs(guard)
+    out = {k: inputs[k] for k in harness.SHELL_VARS
+           if k in inputs and k not in FACTS.shell_scrub}
+    if d is not None:
+        out["ZDOTDIR"] = str(zdotdir(codex_home(Path(d))))
+    return out
+
+
+def app_server_env(base: Mapping[str, str], spec: Mapping[str, Any]) -> dict[str, str]:
+    """The app-server's environment: `base` (the holder's) scrubbed as a Claude session's is
+    (no `BASH_ENV`, `ENV`, CLUSTER_*, ...), with the `harness.SHELL_VARS` the guard expands
+    for the session (`shell_vars`: the launch's guard inputs, zsh's empty startup directory)
+    and no other, the session's identity (what the `cluster` verbs a session runs see), and
+    its CODEX_HOME (which the tool shell does not get: `POLICY_EXCLUDE`)"""
+    env = harness.scrub_env(base)
+    for k in harness.SHELL_VARS:
+        env.pop(k, None)
+    env.update(shell_vars(spec.get("guard") or {}, spec["dir"]))
+    env.update({k: v for k, v in holder.spec_env(spec).items()
+                if k in ("CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
+    env["CODEX_HOME"] = str(codex_home(Path(spec["dir"])))
+    return env
+
+
+def guard_env(cluster_home: str, session: str, role: str, branch: str, user_home: str,
+              guard: Mapping[str, str], d: str | Path | None) -> dict[str, str]:
+    """What the guard decides by for a Codex session: its guard inputs, its identity, its
+    vendor (`CLUSTER_VENDOR`: the facts of its shell) and its shell's variables"""
+    return {**harness.guard_inputs(guard),
+            **holder.identity_env(cluster_home, session, role, branch, user_home),
+            "CLUSTER_VENDOR": VENDOR, **shell_vars(guard, d)}
+
+
+def hook_env(flags: Mapping[str, str]) -> dict[str, str]:
+    """Gate 1's: from the hook's command line only"""
+    return guard_env(flags["--home"], flags["--session"], flags["--role"], flags["--branch"],
+                     flags["--user-home"], {name: flags[flag] for flag, name
+                                            in harness.GUARD_FLAGS.items() if flag in flags},
+                     flags.get("--dir"))
+
+
+def gate_env(spec: Mapping[str, Any]) -> dict[str, str]:
+    """Gate 2's: from the launch (`guard`: the supervisor's guard inputs)"""
+    return guard_env(str(spec["cluster_home"]), str(spec["session_id"]), str(spec["role"]),
+                     str(spec["branch"]), str(spec["user_home"]), spec.get("guard") or {},
+                     spec.get("dir"))
+
+
 def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any]) -> tuple[int, str]:
     from .. import hook
 
@@ -440,10 +575,7 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any]) -> tuple[
         calls = translate(payload.get("tool_name"), payload.get("tool_input"), cwd)
     except ValueError as e:
         return 2, f"cluster: refused (vendor_tool): {e}"
-    env = {**harness.guard_inputs({name: flags[flag] for flag, name
-                                   in harness.GUARD_FLAGS.items() if flag in flags}),
-           **holder.identity_env(flags["--home"], flags["--session"], flags["--role"],
-                                 flags["--branch"], flags["--user-home"])}
+    env = hook_env(flags)
     for tool, tool_input in calls:
         canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("session_id"),
                      "cwd": cwd, "tool_use_id": payload.get("tool_use_id"), "tool_name": tool,
@@ -510,7 +642,7 @@ def _decide(spec: Mapping[str, Any], tool: str, tool_input: dict[str, Any],
     def decide() -> str | None:
         try:
             decision = guards.decide(tool, tool_input,
-                                     guards.context(holder.spec_env(spec), cwd))
+                                     guards.context(gate_env(spec), cwd))
         except Exception as e:  # noqa: BLE001 - anything unexpected declines
             return f"{type(e).__name__}: {e}"
         if decision.refusal is not None:

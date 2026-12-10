@@ -65,8 +65,10 @@ def test_guard_refuses_codex_wherever_it_refuses_claude(cluster_home):
             assert _bash(s, command) is not None, command
         assert _bash(s, f"python3 -c \"import os; os.system('{name} -p hi')\"") == want
         assert _bash(s, f"{name} exec hi") == want
-        # an unknown program's later words are read as a command, as for claude on main
-        assert _bash(s, f"pytest -k {name}") == want
+        # an unknown program's later words are read as a command, as for claude on main; agy's
+        # `text_args` make `pytest -k agy` text (agy-acp), not yet codex's (#77)
+        if name != "agy":
+            assert _bash(s, f"pytest -k {name}") == want
 
 
 def test_every_session_is_kept_from_the_codex_login_and_dirs(cluster_home):
@@ -96,7 +98,9 @@ def test_every_session_is_kept_from_the_codex_login_and_dirs(cluster_home):
 def test_no_session_writes_a_codex_root(cluster_home):
     s = spec(cluster_home)
     tree = s["cwd"]
-    for path in (f"{tree}/.codex/config.toml", f"{tree}/sub/.CODEX/hooks.json"):
+    # at the tree's top level (agy-acp: a root is one only there; Codex runs the tree
+    # untrusted, so it loads no project configuration below it either)
+    for path in (f"{tree}/.codex/config.toml", f"{tree}/.CODEX/hooks.json"):
         assert _tool(s, "Write", {"file_path": path, "content": ""}) == "vendor_config"
     for command in ("mkdir .codex", "echo {} > .codex/hooks.json", "mv x .Codex",
                     "cp -R /tmp/x .codex", "ln -s /tmp/x .codex"):
@@ -228,3 +232,23 @@ def test_the_adapters_names_agree_with_the_guards_data():
     assert (f.cli, f.state_dirs, f.logins) == (
         codex.CLI, (codex.STATE_DIR,), (f".codex/{codex.LOGIN_FILE}",))
 
+
+
+def test_a_codex_launch_carries_the_supervisors_guard_inputs(cluster_home, monkeypatch, tmp_path):
+    """Read once by the supervisor when it composes the session (as for Claude and agy): the
+    launch's `guard`, and from it the hook's command line (CODEX_HOME included)"""
+    from cluster.vendors import codex
+
+    for name in harness.GUARD_FLAGS.values():
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "my-codex"))
+    ctx = harness.SessionContext(role="worker", session_id=SID, cluster_home=str(cluster_home),
+                                 home=os.environ["HOME"], branch=f"work/{CID}/t-1",
+                                 settings_path=str(cluster_home / "s.json"))
+    launch = vendors.get("codex").compose(harness.load_default(), "worker", ctx).settings
+    assert launch["guard"] == {"GH_CONFIG_DIR": str(tmp_path / "gh"),
+                               "CODEX_HOME": str(tmp_path / "my-codex")}
+    command = codex.hook_command(launch)
+    assert f"--codex-home {tmp_path / 'my-codex'}" in command
+    assert f"--gh-config-dir {tmp_path / 'gh'}" in command
