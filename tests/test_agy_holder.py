@@ -3,6 +3,7 @@ gates, and the holder black-box on the fake ACP `agy` (start, turns, a message m
 mid tool call, a killed holder, a crashing hook, a tool that ran unasked, an unknown tool, calls
 that end after the turn, an agy that ignores a deny or a rejection)"""
 
+import contextlib
 import json
 import os
 import signal
@@ -703,22 +704,33 @@ def test_wait_reads_the_failure_the_holder_recorded_as_it_ended(tmp_path, monkey
     assert e.value.code == "vendor_files_in_tree"
 
 
-def _sleeper(ignore_term: bool = False) -> subprocess.Popen:
+def _orphan(ignore_term: bool = False) -> int:
+    """A process in its own group whose parent has exited, as the agy of a holder that died:
+    the pid (reaped by init once it dies, never a zombie of this test)"""
     code = ("import signal,time\n"
             + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
             + "time.sleep(60)\n")
-    return subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    starter = ("import subprocess,sys\n"
+               f"p = subprocess.Popen([sys.executable, '-c', {code!r}], start_new_session=True,"
+               " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
+               " stderr=subprocess.DEVNULL)\n"
+               "print(p.pid)\n")
+    out = subprocess.run([sys.executable, "-c", starter], capture_output=True, text=True,
+                         check=True, timeout=10)
+    return int(out.stdout)
 
 
 def test_a_live_group_with_no_recorded_start_time_is_ended(tmp_path):
     """Security review: an unknown start time is no proof of another process"""
-    p = _sleeper(ignore_term=True)
+    pid = _orphan(ignore_term=True)
     try:
-        agy._write(tmp_path / "state.json", {"agy_pgid": p.pid})
+        agy._write(tmp_path / "state.json", {"agy_pgid": pid})
         assert agy.reap_agy(tmp_path, grace=2.0)
-        assert p.wait(5) is not None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
     finally:
-        p.kill()
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
 
 
 def test_a_group_that_will_not_empty_is_refused(tmp_path, monkeypatch):
@@ -738,6 +750,18 @@ def _holder(cluster_home, tmp_path):
     d.mkdir()
     agy._write(d / "launch.json", s)
     return agy_holder, agy_holder.Holder(d)
+
+
+def test_a_module_cut_short_turns_both_gates_into_refusals(cluster_home, monkeypatch):
+    """#67's convention: an allow stands only with every loaded module complete"""
+    from cluster import hook
+
+    s = spec(cluster_home)
+    (Path(s["cwd"])).mkdir(parents=True, exist_ok=True)
+    assert agy.permission(s, "run_command", {"CommandLine": "ls"}) is None
+    monkeypatch.setattr(hook, "complete", lambda: False)
+    assert (agy.permission(s, "run_command", {"CommandLine": "ls"}) or "").startswith(
+        "cluster: refused (no decision)")
 
 
 def test_a_holder_does_not_start_agy_beside_an_old_one(cluster_home, tmp_path, monkeypatch,

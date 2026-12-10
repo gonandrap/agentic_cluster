@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Google Antigravity CLI (`agy`) sessions on agy's own long-lived mode: `agy acp`, the Agent
 Client Protocol over stdio (docs/vendors.md section 4). This module and the holder
 (`agy_holder.py`) run and gate one session; agy is not a registered vendor here, so no order
@@ -437,7 +438,18 @@ def permission(spec: Mapping[str, Any], tool: Any, args: Any) -> str | None:
         return f"{type(e).__name__}: {e}"
     if decision.refusal is not None:
         return f"{decision.refusal.rule}: {decision.refusal.reason}"
-    return None
+    return _incomplete()
+
+
+def _incomplete() -> str | None:
+    """An allow (gate 2) or a `force_ask` (gate 1) stands only when every `cluster` module
+    this process loaded ran to its last line (`hook.complete`): a module cut short by an
+    upgrade replacing the package could otherwise decide without its checks"""
+    from .. import hook
+
+    if hook.complete():
+        return None
+    return hook.MID_UPGRADE
 
 
 def reply(decision: str, reason: str) -> str:
@@ -478,7 +490,9 @@ def hook_main(_verb: str, argv: list[str]) -> int:
     (the guard allows: the holder's permission gate decides again)"""
     try:
         raw = sys.stdin.read()
-        print(hook_decide(argv, raw))
+        answer = hook_decide(argv, raw)
+        cut = _incomplete() if '"force_ask"' in answer else None
+        print(answer if cut is None else reply("deny", cut))
     except BaseException as e:  # noqa: BLE001 - deny on anything
         print(reply("deny", f"cluster: refused (internal): {type(e).__name__}: {e}"))
     return 0
@@ -524,3 +538,7 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
         return reply("deny", "cluster: refused (malformed): a bundle step rewrote the call, "
                      "which agy cannot take")
     return reply("deny", err.getvalue().strip() or "cluster: refused")
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
