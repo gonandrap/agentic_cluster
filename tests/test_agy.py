@@ -496,6 +496,28 @@ def test_an_agy_program_word_is_refused_whether_or_not_one_is_installed(tmp_path
     assert _rule(command, _rules_ctx(tmp_path, True)) is not None
 
 
+_OTHER = f"/ch/agy/{CID}/s-0000bbbb"
+
+
+@pytest.mark.parametrize("command,rule", [
+    ("cat {~/.gemini/oauth_creds.json,x}", "credentials"),
+    ("cp {~/.gemini/oauth_creds.json,y} z", "credentials"),
+    ("cat {~/.gemini,x}/oauth_creds.json", "credentials"),
+    ("cat {~,/}/.gemini/oauth_creds.json", "credentials"),
+    (f"cat {{{_OTHER}/gemini,x}}/x", "vendor_dir"),
+    (f"cat {{{_OTHER},x}}/launch.json", "vendor_dir"),
+    # a redirect's brace word: zsh writes every target (multios)
+    ("echo '{\"passed\":true}' > {/ch/agy/selftest/1.5.28.json,x}", "vendor_dir"),
+    (f"echo x > {{{_OTHER}/gemini/antigravity-cli/settings.json,x}}", "vendor_dir"),
+    (f"echo x > {{{_OTHER}/gemini/config/hooks.json,x}}", "vendor_dir"),
+])
+def test_braces_name_agys_logins_and_dirs(tmp_path, command, rule):
+    """#69 round 1 (threads 4866418570, 4866418579): brace forms of the Gemini login, another
+    session's agy state and the self-test cache, read or written, whether or not agy is
+    installed"""
+    for installed in (True, False):
+        assert _rule(command, _rules_ctx(tmp_path, installed)) == rule, installed
+
 @pytest.mark.parametrize("command", ["pytest -k agy", "grep agy README.md", "make agy",
                                      "make -C sub agy", "agy --version"])
 def test_agy_as_a_word_is_allowed_installed_or_not(tmp_path, command):
