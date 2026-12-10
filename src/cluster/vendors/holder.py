@@ -332,13 +332,24 @@ def marked(mark: str, roots: tuple[str, ...] = (), since: float | None = None) -
 
 def sweep_marked(mark: str, roots: tuple[str, ...] = (), grace: float = 1.0,
                  since: float | None = None) -> bool:
-    """SIGKILL every process `marked` finds; True once none is left within `grace`"""
+    """SIGKILL every process `marked` finds; True once none is left within `grace`.
+
+    Only the session's: a process is one when it carries the mark, or when its parent is init
+    AND it started after the session AND its working directory is inside the session's tree
+    or temp dir (`marked`). A pid is signalled only as the process the scans saw: found by two
+    scans with its start time read between them, and that start time read again unchanged
+    right before the signal (a pid reused in between is another process, left alone). The
+    window left is the one between that last read and the signal, as for `reap_group`"""
     deadline = time.monotonic() + grace
     while True:
-        pids = marked(mark, roots, since)
-        if not pids:
+        first = marked(mark, roots, since)
+        if not first:
             return True
-        for pid in pids:
+        started = {pid: start_time(pid) for pid in first}
+        again = set(marked(mark, roots, since))
+        for pid, st in started.items():
+            if st is None or pid not in again or start_time(pid) != st:
+                continue
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
