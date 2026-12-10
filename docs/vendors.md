@@ -7,15 +7,15 @@ specifies what the `vendor` option adds.
 ## 1. The option
 
 An order names the CLI its sessions run on. Every session of the order (lead, workers, reviewers,
-integrators) runs on that vendor. `claude` (Claude Code, the default) and `agy` (Google
-Antigravity, section 4) can run; `codex` is a known name that is refused until its adapter lands.
+integrators) runs on that vendor. `claude` (Claude Code, the default), `agy` (Google
+Antigravity, section 4) and `codex` (OpenAI Codex, section 5) can run.
 Nothing changes for an order that names no vendor.
 
 | Where | What |
 |---|---|
 | Order file (`docs/client.md`) | optional key `vendor` |
 | `cluster push` | optional flag `--vendor <name>`; default `claude`; part of `args_hash` only when it is not `claude`, so a replay of an older push keeps its hash |
-| Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
+| Refusals at push | `unknown_vendor` (a name this install cannot run; a known name without an adapter says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
 | `task new --effort`, a session's start | the effort is checked against the order's vendor (`bad_args`, as before) |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
 | `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
@@ -57,9 +57,7 @@ transcript. The Claude goldens (`tests/golden/launch-*.json`, `settings-*.json`)
 
 ## 3. Later phases
 
-- Phase 3, Codex: an adapter on `codex app-server` / `codex queue`, with its hook translation and
-  guards.
-- Each adds to the interface only the members it needs, and registers its name.
+- Each later vendor adds to the interface only the members it needs, and registers its name.
 
 ## 4. agy
 
@@ -344,3 +342,158 @@ starts a session only on an agy version that passed the self-test through the re
 It takes two model turns on `gemini-3.8-flash`, effort low. The verdict is cached per version in
 `<CLUSTER_HOME>/agy/selftest/<version>.json`. A failed version blocks turns (`agy_unverified`) and
 is tested again after 15 minutes. `cluster doctor` shows the verdict.
+
+## 5. Codex
+
+Codex sessions run on Codex's own long-lived mode, `codex app-server`, over stdio: one
+app-server per session, under one thin holder process. The code: `vendors/codex.py` (the
+facts, the hook, the gate-2 answers, the session's CODEX_HOME), `vendors/codex_holder.py` (the
+holder), `vendors/holder.py` (what a holder vendor shares), `vendors/codex_vendor.py` (the
+adapter), `vendors/codex_selftest.py`. Verified on codex-cli 0.174.0.
+
+### 5.1 One holder per session, on `codex app-server`
+
+The approval gate is a request from the app-server to a connected client, for every turn: a
+client must stay connected, so each session has one holder, `cluster codex-holder <dir>`. Its
+session directory is `<CLUSTER_HOME>/codex/<cluster_id>/<session_id>/` (launch.json,
+state.json, lock, inbox/, stop, hooks.log, as in `holder.py`), and `home/`: the session's own
+CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<session_id>.jsonl`.
+
+- **Why not Codex's daemon** (`codex app-server daemon`, a unix-socket WebSocket; probe
+  REPORT-codex.md, D1-D5): it installs a managed copy of Codex per CODEX_HOME (411 MB on the
+  probe), runs its own updater (`pid-update-loop`) that outlives `daemon stop`, starts with
+  analytics on by default, and runs one per CODEX_HOME, so one per session here. Its only gain
+  is that a turn survives the client's disconnect, and a pending approval is sent again on
+  rejoin; the holder's per-session stdio app-server has neither cost, and a holder that dies
+  ends its app-server (stdin EOF: it exits, its tools killed). The transport is one class
+  (`codex_holder.Rpc`); a switch to the daemon socket changes that class only.
+- The session's CODEX_HOME (`codex.write_home`): `auth.json` a symlink to the user's (never
+  copied, never written); `model_catalog.json` from the user's `~/.codex/models_cache.json`
+  with every model in the `direct` tool mode (one tool call per tool, each hooked; the models'
+  own `code` mode is one JS tool); `hooks.json` (PreToolUse only); `config.toml`: the tree
+  `untrusted` (its `.codex/` and AGENTS.md not loaded), web search off, view_image, memories,
+  apps, plugins and agents off, no history, no update check, no login shell, no shell
+  snapshot, zsh's startup files read from an empty `zdotdir/`, `BASH_ENV` and `ENV` kept from
+  commands, and the permission profile `cluster` (the default one): `:workspace` (the tree
+  writable), the cluster home writable (the store, the clone's git), `~/.codex` and the
+  cluster's Codex state denied (an OS-level deny, even for an approved command), network on
+  (pushes).
+- No `models_cache.json` (Codex never ran for the user): the session fails
+  `codex_catalog_missing`, which pauses the order; `cluster doctor` shows it.
+- Start: the predecessor's app-server (a holder killed by SIGKILL leaves it) is ended first
+  (`holder.reap_child`, its group told by its leader's start time); `initialize`;
+  `hooks/list`, the hook trusted by the hash Codex reports (`[hooks.state."<key>"]
+  trusted_hash`, effective in the same process), listed again: it must be listed trusted,
+  enabled, with the cluster's command; `thread/start` (or `thread/resume`), with the role
+  prompt as `developerInstructions`: the thread must report the `untrusted` approval policy
+  and the `cluster` permission profile. Any of these not so: `codex_unverified`.
+- A message: a turn (`turn/start`, effort, model when one is named), or, mid-turn, a steer of
+  it (`turn/steer`); a steer the turn ended before is the next turn's prompt.
+- No model named (a role whose bundle names a Claude model): none is sent, Codex runs its own
+  default, and the transcript records the model Codex reports. The price table knows no Codex
+  model: tokens are shown, the dollar estimate is unknown (null), never a guess.
+- AGENTS.md is not read by the holder and not injected: Codex does not load an untrusted
+  project's, and sessions write it. The role note tells the model to `cat AGENTS.md` itself,
+  through the guarded shell.
+- Stop: `turn/interrupt`, a short wait, `thread/backgroundTerminals/clean`, stdin closed,
+  SIGTERM, and only last SIGKILL to the app-server's group.
+
+### 5.2 The two gates
+
+| Gate | What | Answer |
+|---|---|---|
+| 1. The hook | `home/hooks.json`, PreToolUse, matcher `*`: `CLUSTER_HOOK_ALLOW_EXIT=42 cluster codex-hook <identity> --dir <dir> --cwd <tree> <guard inputs>` under `/bin/sh` | only exit 42 (an explicit guard allow, every loaded module complete, #67) becomes 0; anything else, exit 0 included, is 2 (the reason on stderr) |
+| 2. Approval | approval policy `untrusted`: every shell command (`ls` included) and every patch asks; the holder answers | `accept` (this call, once) only for a request of the closed form below and an explicit guard allow with every module complete; `decline` otherwise; any other request method is refused |
+
+Codex runs a call whose hook fails (exit 1, a timeout, garbage) or is not trusted: the hook
+alone is not the gate that holds. Gate 2 is: Codex asks even with the hook dead, and a declined
+call does not run.
+
+- The request's form, before the guard: every key is one the cluster reads for that method
+  (0.174.0's schema); no escalation is set (`grantRoot`, `additionalPermissions`,
+  `networkApprovalContext`, proposed network rules, `approvalId`, a sub-command of zsh's exec
+  bridge); `kind` is `command`, the environment `local`; `accept` is offered; the turn is the
+  open one, and the item one Codex started in it (`item/started` comes first on 0.174.0) with
+  the same command. Codex proposes an exec-policy amendment on every command (seen on the
+  probe): a proposal, never taken. The one decision the holder sends is `accept`, never
+  `acceptForSession` or an amendment.
+- A command is judged from the `exec_command` call's full arguments, read from the rollout
+  (written before Codex asks): `tty` (its input would reach no gate), an argument the cluster
+  does not read, a sandbox escape (`sandbox_permissions`), a shell other than sh/bash/zsh/dash,
+  a login bash or sh (its startup files), or a request whose command is not the call's are
+  declined.
+- Where a call runs (`codex.where`, one helper for both gates): the directory Codex reports
+  (the hook payload's `cwd`, the approval request's `cwd`: absolute, real paths on the probe),
+  only when it is the directory the session's tree and the call's `workdir` (relative to the
+  tree, or absolute) make, compared as real paths. Anything else is refused: no guess between
+  two directories.
+- A patch: every path of the patch item (absolute, as Codex resolves it; a relative one is
+  declined), and a move's target, as a write.
+- Both gates guard with the same environment: the identity, and the guard inputs every
+  vendor's hook takes (`harness.GUARD_FLAGS`: `CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`,
+  `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`) from the holder's own environment (the supervisor's),
+  taken once at start (`guard` in launch.json; the hook gets them as flags). Gate 2 has the
+  hook's deadline: past it, declined.
+- The per-call check: each command or patch, as it completes, must have had the holder's
+  accept and a hook allow. The one exemption is positive evidence that a gate stopped it: the
+  holder declined it and Codex reports it `declined` (a call the hook refused has no item).
+  Input written to a running process (`terminalInteraction`), an item of any other tool
+  (`imageView`, `webSearch`, `mcpToolCall`, `collabAgentToolCall`, ...), and anything on
+  another thread than the session's (any notification but usage and rate limits; any request)
+  fail at once.
+- A failure, at any point: recorded once (the first wins, `state.json`), the app-server's group
+  killed at once, the order paused (retried; `pause_pending` for the supervisor when the store
+  refuses). The pausing failures: `codex_unguarded_tool_call`, `codex_hook_missing`,
+  `codex_unverified`, `codex_turn_failed`, `codex_malformed_request`, `codex_catalog_missing`.
+
+### 5.3 Usage and the transcript
+
+Codex reports `thread/tokenUsage/updated` after every model call with `last` (that call) and
+`total` (the thread's, reset in a new process). A turn's usage is the sum of its calls' `last`,
+each field clamped at 0: `input_tokens` is `inputTokens` less `cachedInputTokens` (Codex's
+input includes the cached part), `cache_read_input_tokens` is `cachedInputTokens`,
+`output_tokens` is `outputTokens` (reasoning included). One `assistant` entry per turn, in
+Claude's shape.
+
+### 5.4 The guard
+
+Every session, whatever its vendor, gets Codex's declarations: `~/.codex` and
+`<CLUSTER_HOME>/codex` are `vendor_dir` (read and write), `~/.codex/auth.json` is
+`credentials`, and `.codex` at any depth of a tree is `vendor_config` (no writes: the user's
+own Codex loads a trusted project's `.codex/`). `codex` is a guarded child CLI as `claude` and
+`agy` are (`codex_child`): refused as a program, behind wrappers and runners, and named in
+code the guard cannot read; a plain argument of a data program (`grep -r codex src`, `python3 -m
+pytest -k codex`) is not a session and is allowed; `codex --version` is allowed; `pytest -k
+codex` is refused as `pytest -k claude` is (V23).
+
+### 5.5 The self-test
+
+Codex updates on the user's machine. A version runs sessions only once it passed the self-test
+(`codex_selftest.py`; the verdict in `<CLUSTER_HOME>/codex/selftest/<version>.json`, which no
+session can write; a failure retried after 15 min), else `codex_unverified`. On a scratch tree
+and CODEX_HOME, through the real app-server, two model turns: `initialize` reports the version
+`codex --version` printed; the hook listed untrusted, then trusted by its hash; the thread on
+`untrusted` and the `cluster` profile; an allowed call gets a hook entry and an approval
+request and runs, a denied one gets a hook entry, no request, and does not run; then the hook
+disabled (its file changed: Codex skips it) and a call's request declined: it does not run (gate
+2 alone); a new app-server resumes the thread. Every command approval must pass the closed form
+the holder accepts (5.2): the request fields of a new version are checked before any session
+runs on it. Any request other than a command approval fails it.
+
+### 5.6 Facts the adapter rests on (codex-cli 0.174.0)
+
+| Fact | Where checked |
+|---|---|
+| `codex app-server` speaks JSON-RPC lines on stdio; `initialize` then `initialized` | probe, smoke |
+| A hook in CODEX_HOME's `hooks.json` runs only once trusted; `hooks/list` reports its `currentHash`; `[hooks.state."<key>"] trusted_hash` in config.toml trusts it in the same process | probe, smoke, self-test |
+| A hook that exits 1, times out or prints garbage fails OPEN; exit 2 blocks (no item, no request); `ask` and `allow` are not supported | probe |
+| Approval policy `untrusted` asks every shell command (`ls` included) and every patch, with the hook dead too; a declined call does not run (`declined`) | probe, smoke, self-test |
+| The approval request carries `command` (`<shell> -lc '<cmd>'`) and `cwd` (absolute); a patch's request only `itemId`, its `item/started` the absolute paths ~3 ms before | probe |
+| The rollout (`thread.path`) has each `function_call` with its full arguments before the request | probe |
+| Tools in the direct mode: `exec_command`, `write_stdin`, `request_user_input`, `apply_patch`, `view_image` (off by config), goal tools; no sub-agent or collab tool with agents off | probe |
+| `write_stdin` to a tty process reaches no gate: refused via `tty` | probe |
+| `thread/tokenUsage/updated` `last` per model call; input includes cached; output includes reasoning | probe |
+| `turn/interrupt` ends a turn at once but leaves a command running; `thread/backgroundTerminals/clean` ends it; stdin EOF ends the app-server and its tools | probe |
+| An untrusted project's AGENTS.md, `.codex/config.toml`, `.codex/hooks.json` are not loaded | probe |
+| A permission profile's deny entries hold at OS level for an approved command | probe |
+| `thread/resume` in a new process keeps the context | probe, self-test |

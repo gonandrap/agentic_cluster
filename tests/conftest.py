@@ -230,6 +230,11 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
     (user / "auth.json").write_text('{"fake": true}')
     (user / "models_cache.json").write_text(json.dumps({"models": [
         {"slug": "gpt-test", "tool_mode": "code"}]}))
+    from cluster.vendors import codex_vendor
+
+    cache = codex.codex_root(cluster_home) / "selftest" / f"{codex_vendor.VERIFIED_VERSION}.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"passed": True}))
     yield fake
     for d in codex.codex_root(cluster_home).glob("k-*/s-*"):
         (d / "stop").write_text("")

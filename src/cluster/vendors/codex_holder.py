@@ -173,6 +173,7 @@ class Holder(holder.Base):
         self.tid: str | None = None
         self.rollout: str = ""
         self.model = ""
+        self.version = "?"
         self.waiting: dict[int, Any] = {}
         self.calls: set[int] = set()  # setup requests whose answers `call` waits for
         self.steering: dict[int, str] = {}  # turn/steer requests not answered yet: their text
@@ -228,8 +229,20 @@ class Holder(holder.Base):
             raise Failure("codex_unverified", "the cluster's hook is not listed trusted and "
                           f"enabled: {json.dumps(found)[:300]}")
 
+    def verify(self) -> None:
+        """The installed Codex must have passed the self-test (`codex_selftest.gate`, which runs
+        it the first time a version is seen); else `codex_unverified`, which pauses"""
+        from . import codex_selftest
+        from .codex_vendor import VENDOR
+
+        why = codex_selftest.gate(os.environ, Path(self.spec["cluster_home"]))
+        if why is not None:
+            raise Failure("codex_unverified", why)
+        self.version = VENDOR.version(os.environ) or "?"
+
     def setup(self) -> None:
         s = self.spec
+        self.verify()
         s["guard"] = harness.guard_inputs(os.environ)  # the hook's and gate 2's, alike
         self.save(guard=s["guard"])
         home = codex.codex_home(self.d)
@@ -258,9 +271,12 @@ class Holder(holder.Base):
             holder.reap_child(self.d)
             raise Failure("codex_unrecorded", "the start time of the app-server just started "
                           "could not be read; it was ended")
-        self.call("initialize", {"clientInfo": {"name": "cluster", "title": "cluster",
-                                                "version": "1"},
-                                 "capabilities": {"experimentalApi": True}})
+        init = self.call("initialize", {"clientInfo": {"name": "cluster", "title": "cluster",
+                                                       "version": "1"},
+                                        "capabilities": {"experimentalApi": True}})
+        if f"/{self.version}" not in str(init.get("userAgent")):
+            raise Failure("codex_unverified", f"the app-server reports {init.get('userAgent')!r}"
+                          f", not the version that passed the self-test ({self.version})")
         self.rpc.send({"method": "initialized", "params": {}})
         self.trust_hook(home)
         # no model named: none is sent, and Codex runs its own default (recorded as it

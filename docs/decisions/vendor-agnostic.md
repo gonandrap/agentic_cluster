@@ -63,7 +63,7 @@ vendor's CLI is looked up on `PATH` (found, path); only an available vendor's `-
 run, with the scrubbed environment and a 3 s timeout. `cluster upgrade`'s polls pass
 `--no-vendors` (falling back without it for a commit from before the flag).
 
-**V13. The registry is a name-to-adapter table; `codex` and `agy` are known but not registered.**
+**V13. The registry is a name-to-adapter table; every known name is registered.**
 `vendors.KNOWN` names every vendor the design knows; `vendors.REGISTERED` the ones this install can
 run. A known name without an adapter is refused as `unknown_vendor` with "not available yet", so a
 client learns it is a phase not landed rather than a typo.
@@ -233,7 +233,7 @@ parse.
 compared folded. The session's own tree and its write area are compared exactly: folding there
 would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as the session's own.
 
-**V23. `claude` and `agy` are the guarded child CLIs, and only where they run.** It is refused as a program,
+**V23. `claude`, `agy` and `codex` are the guarded child CLIs, and only where they run.** It is refused as a program,
 behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
 (`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
 unparsed line). A data program's argument is a word, as on main: `grep -r claude src`, `rg
@@ -241,8 +241,8 @@ claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as
 -k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
 allowance was tried and dropped, as each closed form of it opened another hole. `agy` is a
 guarded child program under the same rule (`agy_child`): command position, wrappers and runners,
-its looked-up path, and unparsed code, not plain arguments of a parsed command. `codex` is not a
-guarded name in this phase.
+its looked-up path, and unparsed code, not plain arguments of a parsed command. `codex` is one
+under the same rule (`codex_child`, C13).
 
 **V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan
@@ -343,3 +343,90 @@ background command, and a lead looping on `cluster wait` would spend a turn per 
 prompt gets a short note for agy. The supervisor wakes an idle agy lead with waiting items at once
 (`background_wait` False), and a resume of a live idle agy session only adds to its inbox
 (`live_resume` True), so a wake does not restart agy.
+
+## Codex
+
+The Codex decisions are numbered C1.. so they never collide with the agy numbers while both
+branches move.
+
+**C1. Codex sessions run on `codex app-server` over stdio, one per session, under a thin holder;
+not on Codex's daemon.** Probe (codex-cli 0.174.0, REPORT-codex.md D1-D5): the daemon installs a
+managed copy of Codex per CODEX_HOME (411 MB), runs its own updater that outlives `daemon
+stop`, has analytics on by default, and is one per CODEX_HOME, so one per session for the
+cluster. Its one gain, a turn that survives the client's disconnect, is not needed: the
+holder is the client, and a holder that dies ends its app-server. The transport is one class
+(`codex_holder.Rpc`); the daemon socket would replace that class only.
+
+**C2. Each session has its own CODEX_HOME in the cluster home.** Codex's trust, hooks,
+permission profile and catalog are configuration; the session's own CODEX_HOME holds exactly
+the cluster's, and no session can reach it (the cluster home is refused to every session, and
+the profile denies it at OS level too). The user's `~/.codex` is never written: the login is a
+symlink to it, the catalog a copy of `models_cache.json` (no catalog: `codex_catalog_missing`).
+The catalog is rewritten with every model in the `direct` tool mode, so every tool call is
+one hooked, asked call rather than one JS tool.
+
+**C3. Two gates; the approval request is the one that holds.** The hook fails open (exit 1, a
+timeout, garbage) and is skipped when untrusted; the approval policy `untrusted` asks every
+shell command and every patch, with the hook dead too. The holder answers with the guard
+in-process, from the call's full arguments in the rollout, accepting only an explicit allow.
+Each call that ran must have had the holder's accept and a hook allow; the only exemption is
+positive evidence a gate stopped it (the holder declined it and Codex reports it declined).
+A check that fails kills the app-server's group at once and pauses the order; the first
+failure recorded is the one kept.
+
+**C4. An approval request is answered only in its narrowest form.** Accepting a request
+grants what the request asks, which can be more than the call the guard judged (a write root
+for the session, extra permissions, network, an amendment). So a request is declined unless
+every key is one the cluster reads for that method in 0.174.0's schema, no escalation field is
+set, `accept` is offered, and it names an item Codex started in the open turn with the same
+command; the one decision sent is `accept`. The keys belong to the verified version: a new
+one runs only once the self-test passes (C10). Codex proposes an exec-policy amendment on every
+command: tolerated as a proposal, never taken (rejecting it would decline every command).
+
+**C5. A call is judged where Codex runs it, or refused.** The hook's and the request's `cwd` are
+absolute; with a `workdir`, the directory the tree and the workdir make must be that same
+directory (real paths), else the call is refused. Patch paths must be absolute as Codex
+reports them. One helper (`codex.where`) answers for both gates.
+
+**C6. Both gates guard the same set, as a Claude session's hook does.** The guard inputs are
+the ones every vendor's hook takes (`harness.GUARD_FLAGS`), taken once from the holder's
+environment (the supervisor's), given to the hook as flags and to gate 2 directly. Gate 2 has
+the hook's 8 s deadline. Both follow #67: an allow stands only by the explicit allow code
+(the hook) and with every loaded module complete (both gates); a hook that exits 0 without
+deciding is refused.
+
+**C7. The shell sources none of the user's startup files.** The session's config asks for no
+login shell and no shell snapshot, points zsh at an empty `ZDOTDIR`, keeps `BASH_ENV` and `ENV`
+from commands, and the app-server's environment is scrubbed as a Claude session's is. Gate 2
+declines a login bash or sh, which would read `~/.bash_profile`.
+
+**C8. AGENTS.md on Codex: not injected.** Codex does not load an untrusted project's AGENTS.md,
+and the cluster runs every tree untrusted. Injecting it would give text sessions write (a
+worker's commit reaches the reviewer's and lead's trees) developer authority, higher than Codex
+gives a project file and higher than Claude (CLAUDE.md is project memory) or agy (AGENTS.md as
+its rules) give theirs; and reading it in the holder would be a read no guard sees (a symlink
+to a secret). The role note tells the model to read AGENTS.md itself through the guarded
+shell.
+
+**C9. Everything on another thread is a failure.** The holder owns the whole app-server; a
+thread it did not start is one no gate is known to cover. Any notification naming another
+thread but usage and rate limits, and any request for one (declined), fails the session. Agents
+(sub-agents, collab tools) are off by config; with them off, the probe saw no tool that starts
+a thread.
+
+**C10. A version the self-test has not passed blocks turns (`codex_unverified`, which pauses).**
+Two model turns per version, kept in the cluster home where no session writes: the version
+`initialize` reports, the hook trusted by hash, an allowed and a denied call, gate 2 alone with
+the hook disabled, a resume.
+
+**C11. No model named: Codex's own default, and no dollar figure.** A role whose bundle names a
+Claude model sends no model; the transcript records the model Codex reports. The price table
+has no Codex model, so tokens are shown and the estimate is unknown (null).
+
+**C12. A lead on Codex ends its turns and is woken (`background_wait` false), as on agy;
+a message mid-turn steers the running turn (`turn/steer`, `live_resume` true).** Background
+terminals are cleaned at every turn's end: nothing runs between turns.
+
+**C13. `codex` is a guarded child CLI, and `.codex` a vendor root, for every session.** As for
+`claude` and `agy` (V23): refused in command position, behind wrappers and runners, and named
+in code the guard cannot read; a plain argument of a parsed command is allowed.
