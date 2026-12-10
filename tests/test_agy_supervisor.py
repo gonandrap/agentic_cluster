@@ -243,7 +243,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
         w.tick(advance=wait - 2)
         assert wakes() == seen, n  # not yet
         w.tick(advance=3)
-        assert woken(seen + 1), n
+        assert woken(seen + 1), (n, w.now, dict(w.session(lead)), w.results[-1].as_dict())
         seen += 1
         w.end_turn(lead)  # the lead ends the turn without reading its items
         turn_ended_now()
