@@ -51,15 +51,9 @@ class Codex(Vendor):
     background_wait = False
     live_resume = True
 
-    #: `.codex`: Codex loads a trusted project's configuration from it (the cluster runs no
-    #: tree trusted; the user's own Codex may)
-    tree_roots = (".codex",)
-
-    def guarded_dirs(self, cluster_home: str, home: str, env: Mapping[str, str]) -> list[str]:
-        return [f"{cluster_home.rstrip('/')}/{codex.STATE_DIR}", f"{home.rstrip('/')}/.codex"]
-
-    def login_files(self, home: str, env: Mapping[str, str]) -> list[str]:
-        return [f"{home.rstrip('/')}/.codex/{codex.LOGIN_FILE}"]
+    # what the guard keeps every session from: `harness.VENDOR_FACTS["codex"]` (`facts`),
+    # data on the guard's path; `codex.CLI`, `STATE_DIR` and `LOGIN_FILE` must agree with it
+    # (test_codex_vendor)
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
         """The verified version, the model catalog Codex fetched (`models_cache.json`: a

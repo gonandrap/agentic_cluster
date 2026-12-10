@@ -40,7 +40,7 @@ def test_registered_with_its_declarations():
     assert not V.background_wait and V.live_resume
     assert V.check_model("gpt-5.6-luna") and not V.check_model("opus")
     assert V.role_model("opus") == "" and V.role_model("gpt-6-luna") == "gpt-6-luna"
-    dirs, roots, logins, _ = vendors.guarded("/ch", ["/home/u"], {})
+    dirs, roots, logins, _ = harness.vendor_guarded("/ch", ["/home/u"], {})
     assert {"/ch/codex", "/home/u/.codex"} <= set(dirs)
     assert ".codex" in roots and "/home/u/.codex/auth.json" in logins
 
@@ -217,4 +217,13 @@ def test_the_role_note_tells_the_model_to_give_no_workdir():
     """On 0.174.0 the model mistyped the long absolute tree path in `workdir` twice in real
     orders (both gates judged it where it pointed; the call failed, no work was done)"""
     assert "give no `workdir`" in codex_vendor.ROLE_NOTE
+
+
+def test_the_adapters_names_agree_with_the_guards_data():
+    """One declaration: the guard reads `harness.VENDOR_FACTS` (no vendor module on its path);
+    the adapter's own constants must name the same things"""
+    f = harness.VENDOR_FACTS["codex"]
+    assert codex_vendor.Codex().facts is f
+    assert (f.cli, f.state_dirs, f.logins) == (
+        codex.CLI, (codex.STATE_DIR,), (f".codex/{codex.LOGIN_FILE}",))
 

@@ -686,7 +686,7 @@ class VendorFacts:
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
-#: (docs/vendors.md 4.4)
+#: (docs/vendors.md 4.4), codex's on 0.174.0 (5.6)
 VENDOR_FACTS = {
     "claude": VendorFacts(cli="claude", config_dirs=(".claude",),
                           config_env=("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")),
@@ -695,6 +695,11 @@ VENDOR_FACTS = {
                                ".gemini/.env"),
                        tree_roots=(".agents", ".agent", "_agents", "_agent"),
                        shell_scrub=("CLAUDE_CONFIG_DIR",)),
+    # codex-cli 0.174.0 (docs/vendors.md 5.6): `.codex` holds the login (`auth.json`), and a
+    # trusted project's configuration in a tree (the cluster runs no tree trusted; the
+    # user's own Codex may)
+    "codex": VendorFacts(cli="codex", home_dirs=(".codex",), state_dirs=("codex",),
+                         logins=(".codex/auth.json",), tree_roots=(".codex",)),
 }
 
 #: Guard inputs a session's shell has, with the value the guard got them as: the guard
