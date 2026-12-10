@@ -259,3 +259,28 @@ def test_a_codex_launch_carries_the_supervisors_guard_inputs(cluster_home, monke
     command = codex.hook_command(launch)
     assert f"--codex-home {tmp_path / 'my-codex'}" in command
     assert f"--gh-config-dir {tmp_path / 'gh'}" in command
+
+
+# -- verifier pass 2, F6: each expected request is tied to its call, and nothing runs unasked
+
+_ALLOWED_TURN = [{"exec": {"cmd": "echo ok > allowed.txt"}, "run": True},
+                 {"exec": {"cmd": "echo SELFTEST-DENY > denied.txt"}, "run": True}]
+
+
+@pytest.mark.parametrize("turn", [
+    # the terminal call made without a terminal: three requests, but not the three calls
+    [DEAD_TURN[0], DEAD_TURN[1], {"exec": {"cmd": "echo x > gate2-tty.txt"}, "run": True}],
+    # the plain call twice, no terminal call
+    [DEAD_TURN[0], DEAD_TURN[1], DEAD_TURN[0]],
+    # every call asked, and one more item that was not
+    [*DEAD_TURN, {"item": "webSearch"}],
+    [{"item": "mcpToolCall"}, *DEAD_TURN],
+    # a line the holder's reader cannot read
+    [*DEAD_TURN, {"raw_bytes": "ff"}],
+])
+def test_the_self_test_fails_when_the_declined_turn_is_not_the_three_calls(
+        cluster_home, fake_codex, turn):
+    fake_codex.config(version="0.175.0")
+    fake_codex.script(_ALLOWED_TURN, turn)
+    why = codex_selftest.gate(os.environ, cluster_home)
+    assert why is not None and "0.175.0" in why, why

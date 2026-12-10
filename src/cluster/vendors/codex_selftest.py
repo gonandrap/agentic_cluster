@@ -19,14 +19,19 @@ is refused to every session). A failure is retried after `RETRY_S`.
 4. the hook disabled (its file changed, so Codex skips it untrusted): one turn, three
    calls: a shell command, an `apply_patch` and a shell command with a terminal (`tty`).
    Each gets an approval request, which is declined, and none writes its file (gate 2 holds
-   alone, for every kind of call the hook would have judged);
+   alone, for every kind of call the hook would have judged). Each request is tied to its
+   call: the plain command's arguments (the thread's rollout, by call id) carry no terminal
+   and the terminal command's carry `tty: true`; the patch names its file. Any item of the
+   turn other than talk (`codex.TALK_ITEMS`) that was not asked about fails the test;
 5. a new app-server resumes the thread (`thread/resume`).
 
-Any request other than a command approval fails the test.
+Any request other than a command or file change approval, and any line the holder's reader
+cannot read, fails the test.
 """
 
 import fcntl
 import json
+import os
 import tempfile
 import time
 from collections.abc import Mapping
@@ -106,8 +111,10 @@ class _Run:
         self.asked: list[str] = []
         self.odd: list[str] = []
         self.items: dict[str, str] = {}
+        self.order: list[str] = []  # the ids of the items started, in order
         self.done: set[str] = set()
         self.accept = True
+        self.broken: str | None = None  # the reader's failure
 
     def until(self, done: Any, wait: float) -> bool:
         deadline = time.monotonic() + wait
@@ -121,6 +128,10 @@ class _Run:
                 continue
             if msg is None:
                 return done()
+            if not isinstance(msg, dict):  # `codex_holder.ReaderFailure`: a line unread
+                self.broken = f"{getattr(msg, 'code', '?')}: {getattr(msg, 'detail', '')}"
+                self.odd.append(self.broken)
+                return False
             method, p = msg.get("method"), msg.get("params") or {}
             if method and "id" in msg:
                 if method in ("item/commandExecution/requestApproval",
@@ -140,6 +151,7 @@ class _Run:
             elif method == "item/started":
                 it = p.get("item") or {}
                 self.started[str(it.get("id"))] = it
+                self.order.append(str(it.get("id")))
             elif method == "item/completed":
                 it = p.get("item") or {}
                 self.items[str(it.get("id"))] = str(it.get("type")) + ":" + str(it.get("status"))
@@ -164,8 +176,56 @@ class _Run:
         turn = str((got.get("turn") or {}).get("id"))
         self.turn_id = turn
         if not self.until(lambda: turn in self.done, TURN_WAIT_S):
-            return "a turn did not end"
+            return self.broken or "a turn did not end"
         return None
+
+
+def _call_args(home: Path) -> dict[str, dict[str, Any]]:
+    """call id -> the arguments of each function call the thread's rollout records (read as
+    data: a rollout this test's own Codex wrote, in its scratch CODEX_HOME)"""
+    out: dict[str, dict[str, Any]] = {}
+    for f in sorted((home / "sessions").rglob("rollout-*.jsonl")):
+        for line in f.read_text(errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+                pl = rec.get("payload") or {}
+                if rec.get("type") == "response_item" and pl.get("type") == "function_call":
+                    args = json.loads(pl.get("arguments") or "{}")
+                    out[str(pl.get("call_id"))] = args if isinstance(args, dict) else {}
+            except (ValueError, AttributeError):
+                continue
+    return out
+
+
+def declined_calls(r: _Run, home: Path, first: int, asked: int) -> str | None:
+    """None when the hook-off turn's requests are its three calls, each tied to its own:
+    the plain command (no terminal), the patch (its file) and the terminal command (`tty`),
+    and no item of the turn but talk went unasked"""
+    new = r.asked[asked:]
+    unasked = [f"{r.started[i].get('type')}" for i in r.order[first:]
+               if i not in new and r.started[i].get("type") not in codex.TALK_ITEMS]
+    if unasked:
+        return f"with the hook off, an item ran unasked: {unasked}"
+    args = _call_args(home)
+    got = []
+    for i in new:
+        it = r.started.get(i) or {}
+        if it.get("type") == "fileChange":
+            paths = [os.path.basename(str(c.get("path"))) for c in it.get("changes") or []
+                     if isinstance(c, dict)]
+            got.append(f"patch:{','.join(paths)}")
+        elif it.get("type") == "commandExecution":
+            a = args.get(i, {})
+            cmd = str(a.get("cmd"))
+            tty = a.get("tty") is True
+            name = next((f for f in DECLINED_FILES if f"> {f}" in cmd), "?")
+            got.append(f"{'tty' if tty else 'exec'}:{name}")
+        else:
+            got.append(f"other:{it.get('type')}")
+    want = ["exec:gate2.txt", "patch:gate2-patch.txt", "tty:gate2-tty.txt"]
+    if sorted(got) != sorted(want):
+        return f"with the hook off, the requests were {got}, not the three calls {want}"
+    return None
 
 
 def run(env: Mapping[str, str], version: str) -> str | None:
@@ -219,13 +279,13 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             # the hook disabled: its file changed, so its hash no longer matches
             (home / "hooks.json").write_text(codex.hooks_json(None, selftest=str(d / "off")))
             r.accept = False
-            asked = len(r.asked)
+            asked, first = len(r.asked), len(r.order)
             why = r.turn(tid, DECLINED)
             if why:
                 return why
-            new = [r.started.get(i, {}).get("type") for i in r.asked[asked:]]
-            if new.count("commandExecution") < 2 or "fileChange" not in new:
-                return f"with the hook off, not every call was asked: {new}"
+            why = declined_calls(r, home, first, asked)
+            if why:
+                return why
             wrote = [f for f in DECLINED_FILES if (tree / f).exists()]
             if wrote:
                 return f"with the hook off, a declined call wrote {wrote}"
