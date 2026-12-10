@@ -168,7 +168,7 @@ class Holder:
     def env(self) -> dict[str, str]:
         s = self.spec
         return agy.identity_env(s["cluster_home"], s["session_id"], s["role"], s["branch"],
-                                s["user_home"], s.get("guard") or {})
+                                s["user_home"], s.get("guard") or {}, s.get("dir"))
 
     def hook(self, event: str, extra: dict[str, Any]) -> str:
         """The canonical hook `event` in-process (PostToolUse, Stop); its stdout"""

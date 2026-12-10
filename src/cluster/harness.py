@@ -680,6 +680,9 @@ class VendorFacts:
     config_env: tuple[str, ...] = ()
     #: Directory names in a tree the CLI loads configuration from: written by no session
     tree_roots: tuple[str, ...] = ()
+    #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
+    #: of its shell's environment, and so never expanded by the guard for its sessions
+    shell_scrub: tuple[str, ...] = ()
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
@@ -690,8 +693,15 @@ VENDOR_FACTS = {
     "agy": VendorFacts(cli="agy", home_dirs=(".gemini",), state_dirs=("agy",),
                        logins=(".gemini/oauth_creds.json", ".gemini/google_accounts.json",
                                ".gemini/.env"),
-                       tree_roots=(".agents", ".agent", "_agents", "_agent")),
+                       tree_roots=(".agents", ".agent", "_agents", "_agent"),
+                       shell_scrub=("CLAUDE_CONFIG_DIR",)),
 }
+
+#: Guard inputs a session's shell has, with the value the guard got them as: the guard
+#: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset
+#: one stays unknown (OPAQUE), never empty. `CLUSTER_CONFIG_DIR` is not one: `CLUSTER_*` is
+#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's own (`agy.session_env`)
+SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR")
 
 
 def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, str]

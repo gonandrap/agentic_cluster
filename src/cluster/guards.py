@@ -314,11 +314,15 @@ class Context:
     vendor_roots: tuple[str, ...] = ()
     #: Every registered vendor's login files (`credentials`)
     vendor_logins: tuple[str, ...] = ()
+    #: (name, value) of the `harness.SHELL_VARS` the session's shell has
+    shell_vars: tuple[tuple[str, str], ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
-        return {"HOME": self.home, "CLUSTER_HOME": self.cluster_home, "PWD": self.cwd,
-                "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
+        """Every variable the guard expands, with the session shell's value; any other one is
+        unknown (OPAQUE) where a path is judged, never empty"""
+        return {**dict(self.shell_vars), "HOME": self.home, "CLUSTER_HOME": self.cluster_home,
+                "PWD": self.cwd, "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
                 "CLUSTER_SESSION": self.session}
 
 
@@ -394,6 +398,10 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     # the directory the command really runs in (a link in the tree to another task's
     # worktree is that worktree), named as the rules name it
     here = _mapped(_place_realpath(here), real_roots)
+    facts = harness.VENDOR_FACTS.get(env.get("CLUSTER_VENDOR") or "claude")
+    unset = facts.shell_scrub if facts is not None else harness.SHELL_VARS
+    shell_vars = tuple((k, _norm(env[k])) for k in harness.SHELL_VARS
+                       if k not in unset and env.get(k, "").startswith("/"))
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -404,7 +412,7 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         # the agy state is in the cluster home: not a mark against the cluster home's own pair
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
-        vendor_logins=tuple(_norm(f) for f in vendor_logins))
+        vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars)
 
 
 @functools.lru_cache(maxsize=1024)

@@ -427,6 +427,8 @@ def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
     `BASH_ENV`, `ENV`, ...), with auto-update off and `ZDOTDIR` an empty directory of the
     session's own, so zsh (agy's shell) reads none of the user's startup files"""
     env = harness.scrub_env(base)
+    for k in FACTS.shell_scrub:  # agy's tools need no Claude config dir
+        env.pop(k, None)
     env.update(NO_UPDATE)
     z = d / ZDOTDIR
     fresh_dir(z)
@@ -456,14 +458,19 @@ def fresh_dir(z: Path) -> None:
 
 
 def identity_env(cluster_home: str, session: str, role: str, branch: str,
-                 user_home: str, guard: Mapping[str, str] | None = None) -> dict[str, str]:
-    """What the guard decides by (`guards.context`): the session's identity, and the guard
-    inputs the supervisor composed it with (`vendors.guard_inputs`, in `launch.json`)"""
+                 user_home: str, guard: Mapping[str, str] | None = None,
+                 session_dir: str | Path | None = None) -> dict[str, str]:
+    """What the guard decides by (`guards.context`): the session's identity, the guard
+    inputs the supervisor composed it with (`vendors.guard_inputs`, in `launch.json`), the
+    vendor (its `shell_scrub` names are not expanded) and the shell's `ZDOTDIR`"""
     from . import guard_inputs
 
-    return {**guard_inputs(guard or {}), "CLUSTER_HOME": cluster_home,
-            "CLUSTER_SESSION": session, "CLUSTER_ROLE": role, "CLUSTER_BRANCH": branch,
-            "CLUSTER_USER_HOME": user_home, "HOME": user_home}
+    env = {**guard_inputs(guard or {}), "CLUSTER_HOME": cluster_home,
+           "CLUSTER_SESSION": session, "CLUSTER_ROLE": role, "CLUSTER_BRANCH": branch,
+           "CLUSTER_USER_HOME": user_home, "HOME": user_home, "CLUSTER_VENDOR": "agy"}
+    if session_dir:
+        env["ZDOTDIR"] = str(Path(session_dir) / ZDOTDIR)
+    return env
 
 
 def translate(tool: Any, args: Any) -> tuple[str, dict[str, Any]]:
@@ -513,7 +520,7 @@ def permission(spec: Mapping[str, Any], tool: Any, args: Any) -> str | None:
         name, tool_input = translate(tool, args)
         env = identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
                            str(spec["role"]), str(spec["branch"]), str(spec["user_home"]),
-                           spec.get("guard") or {})
+                           spec.get("guard") or {}, spec.get("dir"))
         decision = guards.decide(name, tool_input, guards.context(env, spec.get("cwd")))
     except Exception as e:  # noqa: BLE001 - anything unexpected rejects
         return f"{type(e).__name__}: {e}"
@@ -629,7 +636,7 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
         return reply("deny", f"cluster: refused (vendor_tool): {e}")
     env = identity_env(flags["--home"], flags["--session"], flags["--role"], flags["--branch"],
                        flags["--user-home"], {harness.GUARD_FLAGS[f]: v for f, v in flags.items()
-                                              if f in harness.GUARD_FLAGS})
+                                              if f in harness.GUARD_FLAGS}, flags.get("--dir"))
     canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("conversationId"),
                  "cwd": payload.get("cwd"), "tool_use_id": call.get("id"), "tool_name": tool,
                  "tool_input": tool_input}

@@ -123,7 +123,9 @@ The holder:
     group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`, in the supervisor's environment less the
     scrub list a `claude` session gets (`harness.SCRUB_ENV`: `BASH_ENV`, `ENV`, ...), and with
     `ZDOTDIR` an empty directory of the session's own: agy's shell is zsh, which then reads
-    none of the user's startup files. agy gets no fd but its stdio: it passes
+    none of the user's startup files. The directory is under the session directory
+    (`vendor_dir` to every session) and is made anew at each start without following a link
+    (`agy.fresh_dir`: a link there is unlinked, never entered). agy gets no fd but its stdio: it passes
     the fds it inherits on to its tools' processes (4.4), so a tool could hold or release
     the lock. Before it spawns agy, the holder ends what is left of the previous holder's
     agy (below).
@@ -170,7 +172,9 @@ The holder:
   2. agy's process group is killed at once.
   3. The order is paused, with a `guard_refused` event. A pause that fails (a busy store) is
      retried for 30 s, then left as `pause_pending` in `state.json` for the supervisor; it
-     never changes the recorded failure.
+     never changes the recorded failure. The supervisor's `pauses` stage makes a pause an
+     ended holder recorded and did not make (`pause_pending`, or killed between the record
+     and the pause), for good, with the same event, and marks it taken (`pause_done`).
 - **Residual, between a call and its check.** A call that runs unguarded (the hook dead, a
   tool of no permission kind) has run by the time its result arrives; agy is killed then, so
   nothing after it in the turn runs. Calls agy runs in parallel with it may complete too.
@@ -314,6 +318,14 @@ command line and `launch.json` (gate 2). So a Claude and an agy session of one s
 guard the same places, whatever their hooks inherit (`tests/test_guard_inputs.py`). `TMPDIR`
 is not a guard input: it only adds a write area, and an agy session's write area does not include it
 (`/tmp` is in it).
+
+The guard expands the variables a session's shell has with the value it has
+(`harness.SHELL_VARS`, `Context.shell_vars`): `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`,
+`XDG_CONFIG_HOME` and agy's `ZDOTDIR`, so `$GH_CONFIG_DIR/hosts.yml` is `credentials` as its
+literal path is (on main, and before this, it was an unknown word and allowed). agy sessions
+run without `CLAUDE_CONFIG_DIR` (`VendorFacts.shell_scrub`: agy's tools need no Claude
+config), and the guard does not expand it for them; Claude's dir stays refused by its path.
+Any other variable is unknown where a path is judged (OPAQUE), never empty.
 
 - `vendor_dir`: any read or write under the cluster's agy state (`<CLUSTER_HOME>/agy`, every
   session's gemini dir, launch and transcript) or `~/.gemini`.
