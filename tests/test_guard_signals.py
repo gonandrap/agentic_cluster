@@ -567,3 +567,19 @@ def test_a_launcher_running_a_plain_tool_stays_allowed(w, command):
     "uvx --from x memray attach 1"])
 def test_a_launcher_running_an_attach_tool_by_name_is_refused(w, command):
     assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", [
+    "pnpx memray@1 attach 1", "pkgx gdb x", "mise exec -- gdb x", "poetry run gdb x",
+    "conda run -n x gdb x", "poetry run Py_Spy dump", "hatch run 'memray==1' attach 1",
+    "pkgx --tool memray x"])
+def test_a_spec_after_any_program_is_judged_as_its_tool(w, command):
+    """No launcher list keys the name check: only the URL refusal is the launchers' own"""
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", [
+    "pytest -k perf_x", "foo perf/x.py", "foo gdb.sh", "foo py_spy.log",
+    "foo --grep=memray"])
+def test_a_word_that_is_no_spec_is_not_reduced(w, command):
+    assert w.bash(command) is None, command

@@ -401,11 +401,14 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   `cProfile`, `profile`, `trace`, `timeit`, `coverage`, `kernprof`, `IPython`, `code`, `pipx`,
   `uv`) has every later word judged, with no parser for each: a refused module name (`-mpdb`,
   `--module=pdb` too), code by the unparsed-code rule, a word the guard cannot read, then a
-  guarded program name. `python -m pytest --pdb` stays allowed: pdb there reads the tool
-  shell's stdin. A launcher (`uv`, `uvx`, `pipx`, `npx`, `bunx`, `pnpm`, `npm`, `yarn`) is judged
-  as the tool it names: a package spec, or a `--from`/`--spec`/`--with` value, is reduced to
-  its leading name (casefolded, `_` and `.` read as `-`: `uvx 'Py_Spy[x]@1'` is `py-spy`); a
-  URL or VCS spec is refused.
+  guarded program name. `python -m pytest --pdb` stays allowed. It gives nothing a test file
+  does not already give: pytest runs the project's own code (tests, `conftest.py`, `-p`
+  plugins, `--pdbcls`), and the session can write that code and feed pdb its own stdin
+  (`< cmds`). Code in files the session writes and then runs is not judged by the command guard
+  (see "Not covered"). Any program's later word that is a package spec is judged as the tool it
+  names (`pnpx memray@1`, `poetry run Py_Spy`; after a launcher `--from=memray` too): the leading name, casefolded,
+  `_` and `.` read as `-`. After a launcher (`uv`, `uvx`, `pipx`, `npx`, `bunx`, `bun`, `pnpm`,
+  `npm`, `yarn`) a URL or VCS spec is also refused.
   The same reading now applies to
   `python -m cluster` and `python -m jarvis` (`python -Im cluster`, `python -mcluster` were
   allowed on main). `inspect` is node's first word that is not an option; with an option before
@@ -432,7 +435,11 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   directory no session writes: not the write area, the cluster home or a temporary root.
 
 This rule hardens the obvious spellings; it is not a boundary. Not covered:
-- script files (`sh /tmp/k.sh`, `python3 k.py`, a file an interpreter reads on stdin);
+- code in files the session writes and then runs: script files (`sh /tmp/k.sh`,
+  `python3 k.py`, a file an interpreter reads on stdin), test files, `conftest.py` and
+  plugins (`pytest`, `pytest --pdb < cmds`). The command guard does not judge it, and nothing
+  else in the guard does either. If such code kills the hook process, the result is the
+  Claude Code residual named above: a killed wrapper is a non-blocking error;
 - `make` and other build tools running recipes;
 - `at`, `batch` and `crontab`;
 - `os.kill`, `signal` or `psutil` APIs in a script file, and `os.system` with a computed string;

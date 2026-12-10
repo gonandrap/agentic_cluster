@@ -1924,20 +1924,23 @@ def _module_rule(module: str) -> Refusal | None:
     return None
 
 
-#: Programs that fetch and run a tool named by a package spec
+#: Programs that fetch and run a tool named by a package spec, where a URL or VCS spec is
+#: refused on top of the name check every program's later words get
 _LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "npm", "yarn"})
 
 
-def _launched(text: str) -> str | None:
-    """A launcher's word (or `--from=`/`--spec=`/`--with=` value) as the tool it names: the
-    leading name of a package spec (`Memray[x]>=1`, `py_spy@1`), casefolded, `_` and `.` read
-    as `-`. OPAQUE for a URL or VCS spec (`memray @ https://...`, `git+https://...`)"""
-    value = text.split("=", 1)[1] if text.startswith("--") and "=" in text else text
-    if re.search(r"://|^\s*[A-Za-z]+\+[A-Za-z]+:|@\s*[A-Za-z]+:", value):
+def _spec_name(text: str, launcher: bool) -> str | None:
+    """A later word (after a launcher, an `--opt=` value too) as the tool a package spec
+    names, whatever the program (`pnpx memray@1`, `poetry run Py_Spy`): the leading name,
+    casefolded, `_` and `.` read as `-`, when what follows it is a spec (`@`, `[`, `==`,
+    `>=`...) or nothing. OPAQUE for a URL or VCS spec after a launcher (`memray @ https://...`, `git+https://...`)"""
+    value = (text.split("=", 1)[1] if launcher and text.startswith("--") and "=" in text
+             else text)
+    if launcher and re.search(r"://|^\s*[A-Za-z]+\+[A-Za-z]+:|@\s*[A-Za-z]+:", value):
         return OPAQUE
     if re.search(r"\s", value.strip()):
         return None  # a command line (`npx -c 'git push'`): judged as one, not as a spec
-    m = re.match(r"\s*([A-Za-z0-9._-]+)", value)
+    m = re.match(r"\s*([A-Za-z0-9._-]+)(?=$|[@\[=<>~!])", value)
     return re.sub(r"[_.]", "-", m.group(1).casefold()) if m else None
 
 
@@ -2640,7 +2643,7 @@ class _Checker:
                     if refusal:
                         return refusal
                 continue
-            tool = _launched(w.text) if _fold(prog) in _LAUNCHERS else None
+            tool = None if w.opaque else _spec_name(w.text, _fold(prog) in _LAUNCHERS)
             if tool == OPAQUE:
                 return Refusal("program_unreadable", f"{prog}: a URL or VCS package spec")
             if tool and tool != w.text and _guarded_program(tool):
