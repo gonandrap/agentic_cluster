@@ -638,7 +638,8 @@ def test_the_inbox_skips_what_is_not_a_regular_file_and_prompts_once(cluster_hom
     secret = Path(r.spec["user_home"]) / "not-a-message.txt"
     (inbox / "00000000000000000002-1.msg").symlink_to(secret)
     agy.post(r.d, "real message")
-    r.wait(lambda: r.state.get("status") == "busy")
+    # `busy` comes before the holder's checks and the prompt: wait for the prompt itself
+    r.wait(lambda: len(fake_agy.calls("session/prompt")) >= 2)
     prompts = [c["params"]["prompt"][0]["text"] for c in fake_agy.calls("session/prompt")]
     assert prompts.count("real message") == 1 and len(prompts) == 2
     assert agy.alive(r.d) and list(inbox.iterdir()) == []

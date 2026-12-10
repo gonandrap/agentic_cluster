@@ -243,7 +243,14 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
         w.tick(advance=wait - 2)
         assert wakes() == seen, n  # not yet
         w.tick(advance=3)
-        assert woken(seen + 1), (n, w.now, dict(w.session(lead)), w.results[-1].as_dict())
+        if not woken(seen + 1):
+            row = dict(w.session(lead))
+            pytest.fail(json.dumps({
+                "n": n, "now": w.now, "floor": floor,
+                "row": {k: row.get(k) for k in ("state", "last_turn_at", "events_after_at",
+                                                 "waiting_since", "last_hook_at")},
+                "mail": w.results[-1].as_dict()["stages"].get("mail"),
+                "holder": agy._read(w.dir(lead) / "state.json")}, default=str))
         seen += 1
         w.end_turn(lead)  # the lead ends the turn without reading its items
         turn_ended_now()
