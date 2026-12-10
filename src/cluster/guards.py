@@ -160,6 +160,7 @@ from .hook_shell import (
     ParseError,
     Word,
     ZshSyntax,
+    assigning_words,
     assignment,
     brace_expansion,
     parse,
@@ -1521,6 +1522,9 @@ class _Checker:
         seeds = {**self.ctx.variables, "PWD": cwd}
         if OPAQUE in cwd:
             seeds.pop("PWD")
+        refusal = self.assigned(src, seeds, cwd)  # parsed or not
+        if refusal:
+            return refusal
         try:
             parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
         except ZshSyntax as e:
@@ -1611,6 +1615,28 @@ class _Checker:
         rule = _word_rule(w.text, self.ctx, cwd, write=True, glob=w.glob)
         return Refusal(rule) if rule else None
 
+    def assigned(self, src: str, seeds: dict[str, str], cwd: str) -> Refusal | None:
+        """An assigning expansion assigns its word: each word it makes is judged as a path
+        word, wherever in the line it sits (`assigning_words`); one the guard cannot read is
+        refused"""
+        for text in assigning_words(src):
+            try:
+                parsed = parse(text, seeds, unstable_names(text, frozenset(seeds)))
+            except (ParseError, ZshSyntax):
+                return Refusal("path_unreadable", f"an assigning expansion's word ({text[:40]})")
+            for w in (w for c in parsed.commands for w in c.words):
+                texts = (_brace_paths(w, self.ctx.home) or []) if brace_expansion(w.raw) else [
+                    w.text]
+                if not texts:
+                    return Refusal("path_unreadable", f"an assigning expansion's word "
+                                   f"({text[:40]})")
+                for t in texts:
+                    rule = _word_rule(t, self.ctx, cwd, write=False,
+                                      glob=w.glob or any(c in t for c in "*?["))
+                    if rule:
+                        return Refusal(rule)
+        return None
+
     # one simple command
 
     def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
@@ -1639,9 +1665,8 @@ class _Checker:
         # (and in any word a wrapper or runner takes for a program, `program`)
         if first is not None and not listing and brace_expansion(words[first].raw):
             return Refusal("program_unreadable", "a brace expansion in the program word"), cwd
-        # an array's elements and a `${x:=word}` word are judged as argument words are
-        for k, w in enumerate([*words, *(e for v in words for e in v.elements),
-                               *(e for r in cmd.redirects for e in r.target.elements)]):
+        # an array's elements are judged as argument words are
+        for k, w in enumerate([*words, *(e for v in words for e in v.elements)]):
             if k == first and "/" not in w.text:
                 continue
             texts = [w.text]

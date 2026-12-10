@@ -956,12 +956,20 @@ def test_the_hold_does_not_lift_the_deadline_of_the_guard_itself(tmp_path):
     ('a=("$HOME/.claude/projects")', "transcripts"),
     ("a=(~/.ssh/*)", "credentials"),
     ("a=({~,/}/.ssh/id_ed25519)", "path_unreadable"),
-    # an assigning expansion assigns its word
+    # an assigning expansion assigns its word, wherever the shell expands it
     (": ${x:=~/.ssh/id_ed25519}", "credentials"),
     (": ${x=~/.ssh/id_ed25519}", "credentials"),
     (": ${a[1]:=~/.ssh/id_ed25519}", "credentials"),
     (": ${x::=~/.ssh/id_ed25519}", "credentials"),
     ('echo "${x:=$HOME/.ssh/id_ed25519}"', "credentials"),
+    ("cat <<EOF\n${x:=~/.ssh/id_ed25519}\nEOF", "credentials"),
+    ('cat <<< "${x:=~/.ssh/id_ed25519}"', "credentials"),
+    ("echo $(( ${x:=~/.ssh/id_ed25519} ))", "credentials"),
+    (": ${y:-${x:=~/.ssh/id_ed25519}}", "credentials"),
+    ("y=${x:=~/.ssh/id_ed25519}", "credentials"),
+    ("echo hi > ${x:=~/.ssh/authorized_keys}", "credentials"),
+    ("[[ -n ${x:=~/.ssh/id_ed25519} ]]", "credentials"),
+    ("case a in ${x:=~/.ssh/id_ed25519}) ;; esac", "credentials"),
 ])
 def test_a_path_in_an_array_or_an_assigning_expansion_is_judged(w, command, rule):
     assert w.bash(command) == rule, command
@@ -970,7 +978,8 @@ def test_a_path_in_an_array_or_an_assigning_expansion_is_judged(w, command, rule
 @pytest.mark.parametrize("command", [
     'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
     'for f in "${files[@]}"; do cat "$f"; done', 'cmd=(pytest -q); "${cmd[@]}"',
-    'a=(src/*.py); wc -l "${a[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"'])
+    'a=(src/*.py); wc -l "${a[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"',
+    ': "${PORT:=8080}"', "echo $(( ${n:=1} + 1 ))"])
 def test_an_everyday_array_stays_allowed(w, command):
     assert w.bash(command) is None, command
 

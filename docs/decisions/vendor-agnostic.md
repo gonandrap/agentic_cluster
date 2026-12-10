@@ -177,7 +177,11 @@ that reaches a guarded place refuses the line with that place's rule:
 `a=(~/.ssh/id_ed25519)` is `credentials`. At every use the name stays unknown, as a scalar's
 unknown value is. So `a=($(cat list)); cat $a` is as unknown as `x=$(cat list); cat $x`. The
 word of an assigning expansion (`${x:=word}`, `${x=word}`, `${a[1]:=word}`, `${x::=word}`)
-is judged the same way.
+is judged the same way, wherever it sits. One scan of the whole line finds every one: in
+quotes, a here-document, a here-string, `$((...))`, another expansion's word, an assignment, a
+redirection, `[[ ]]` or a case pattern, and in a line the guard cannot parse. A word it cannot
+read is refused (`path_unreadable`). The scan does not know quotes, so `'${x:=~/.ssh/x}'`
+in single quotes is judged too.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use

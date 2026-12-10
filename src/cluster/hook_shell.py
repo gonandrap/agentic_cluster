@@ -77,8 +77,8 @@ class Word:
     text: str  # dequoted, known expansions applied, OPAQUE where unknown
     raw: str   # the source text of the word
     glob: bool = False  # an unquoted `*`, `?` or `[`: the shell expands it
-    # words the shell assigns from inside this one: an array's elements (`a=(x y)`), the word
-    # of `${x:=word}`; each is judged as a path word, the name itself stays unknown
+    # an array assignment's elements (`a=(x y)`): each is judged as a path word, the name
+    # itself stays unknown
     elements: tuple["Word", ...] = ()
 
     @property
@@ -140,7 +140,7 @@ class _Lexer:
         self.heredocs: list[tuple[str, bool, bool, Command]] = []  # delim, strip, expand, cmd
         self.quoted_in_word = False
         self.glob_in_word = False
-        self.elements: list[Word] = []  # assigned from inside the word being made
+        self.elements: list[Word] = []  # of the array assigned in the word being made
 
     # -- words
 
@@ -389,9 +389,6 @@ class _Lexer:
             if end < 0:
                 raise ParseError("unclosed ${")
             inner = s[i + 2:end]
-            assigning = re.fullmatch(r"[A-Za-z_]\w*(?:\[[^]]*\])?(?:::?=|=)(.*)", inner, re.S)
-            if assigning:
-                self.elements += self.words_of(assigning.group(1))  # `${x:=word}` assigns
             if _NAME.fullmatch(inner) and inner in self.vars:
                 self.add(self.vars[inner], quoted=in_dq)
             else:
@@ -574,6 +571,27 @@ def _balanced(s: str, i: int) -> int:
                 return j
         j += 1
     raise ParseError("unbalanced parentheses")
+
+
+_ASSIGNING = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?(?:::?=|=)")
+
+
+def assigning_words(src: str) -> list[str]:
+    """The word of every assigning expansion (`${x:=word}`, `${x=word}`, `${x::=word}`,
+    `${a[1]:=word}`) anywhere in `src`, whatever quotes, here-document or operator word it
+    sits in: one scan, no context, so no expanded span is missed. A nested one
+    (`${y:-${x:=w}}`) is found on its own too"""
+    out = []
+    for m in _ASSIGNING.finditer(src):
+        depth, j = 1, m.end()
+        while j < len(src) and depth:
+            if src.startswith("${", j):
+                depth, j = depth + 1, j + 2
+                continue
+            depth -= src[j] == "}"
+            j += 1
+        out.append(src[m.end():j - 1] if depth == 0 else src[m.end():])
+    return out
 
 
 def substitutions(text: str) -> list[str]:
