@@ -696,10 +696,12 @@ class VendorFacts:
     #: of its shell's environment, and so never expanded by the guard for its sessions
     shell_scrub: tuple[str, ...] = ()
     #: Where the bare CLI name is text, not a command: (program, options) means the word
-    #: right after one of `options` of an unknown program `program` (`pytest -k agy`). Fail
-    #: closed: everywhere else an unknown program's word `cli` is run (`make agy`, `nice agy`,
-    #: `uv run agy`), and a path to it (`./agy`) always. The programs with rules of their own
-    #: (`grep`, `rg`, `git log`, `echo`, `cat`, `ls`, ...) judge their arguments themselves
+    #: right after one of `options` of an unknown program `program` (`pytest -k agy`); an
+    #: option `""`: any operand (`make agy` names a target: what a Makefile runs is tree code,
+    #: allowed for any target). Fail closed, installed or not: everywhere else an unknown
+    #: program's word `cli` is run (`nice agy`, `uv run agy`), and a path to it (`./agy`)
+    #: always. The programs with rules of their own (`grep`, `rg`, `git log`, `echo`, `cat`,
+    #: `ls`, ...) judge their arguments themselves
     text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
     #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
     #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
@@ -718,7 +720,8 @@ VENDOR_FACTS = {
                        tree_roots=(".agents", ".agent", "_agents", "_agent",
                                    ".claude/skills", ".gemini/skills", ".cursor/skills"),
                        shell_scrub=("CLAUDE_CONFIG_DIR",),
-                       text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m"))),
+                       text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
+                                  ("make", ("",))),
                        session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills")),
     # Codex's tool shell runs without CODEX_HOME (its config's `shell_environment_policy`
     # excludes it: `codex.POLICY_EXCLUDE`, built from this); probed on 0.174.0 with
