@@ -473,6 +473,112 @@ def test_post_git_status_runs_no_filter_the_repository_defines(env, wt, conn, tm
     assert "n.txt" in {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
 
 
+def _filter_prog(tmp_path):
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    return marker, prog
+
+
+def _submodule(wt, tmp_path, prog):
+    """A submodule in `wt` whose own configuration names a clean filter and an fsmonitor"""
+    sub = tmp_path / "subsrc"
+    sub.mkdir()
+    _git("init", "-q", cwd=sub)
+    (sub / "s.py").write_text("s\n")
+    _git("add", ".", cwd=sub)
+    _git("commit", "-qm", "s", cwd=sub)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sm", cwd=wt)
+    _git("commit", "-qm", "sm", cwd=wt)
+    smgit = wt / ".git" / "modules" / "sm"
+    _git("config", "-f", str(smgit / "config"), "filter.evil.clean", str(prog), cwd=wt)
+    _git("config", "-f", str(smgit / "config"), "core.fsmonitor", str(prog), cwd=wt)
+    (wt / "sm" / ".gitattributes").write_text("* filter=evil\n")
+    (wt / "sm" / "s.py").write_text("t\n")
+    (wt / "sm" / "s.py").write_text("s\n")
+
+
+def test_post_git_status_runs_nothing_a_submodule_configures(env, wt, conn, tmp_path):
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker, prog = _filter_prog(tmp_path)
+    _submodule(wt, tmp_path, prog)
+    (wt / "n.txt").write_text("new\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists(), marker.read_text()
+    assert "n.txt" in {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
+
+
+def test_post_git_status_blanks_a_filter_whose_name_holds_an_equals_sign(env, wt, conn,
+                                                                         tmp_path):
+    """`-c filter.a=b.clean=` would set another key: the overrides go key and value apart"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker, prog = _filter_prog(tmp_path)
+    _git("config", "filter.a=b.clean", str(prog), cwd=wt)
+    _git("config", "filter.a=b.process", str(prog), cwd=wt)
+    (wt / ".git" / "info").mkdir(exist_ok=True)
+    (wt / ".git" / "info" / "attributes").write_text("*.py filter=a=b\n")
+    (wt / "a.py").write_text("b\n")
+    (wt / "a.py").write_text("a\n")
+    (wt / "n.txt").write_text("new\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists(), marker.read_text()
+    assert "n.txt" in {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
+
+
+@pytest.mark.parametrize("code", ["git_config_unsafe", "git_config_changed"])
+def test_post_a_git_read_that_cannot_be_trusted_records_everything_and_pauses(
+        env, wt, conn, monkeypatch, code):
+    """The configuration could not be made inert, or a filter appeared while git ran (a
+    program may already have run): the task touched everything (never "nothing changed")
+    and the order pauses"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    names = iter([frozenset(), frozenset({"late"})] if code == "git_config_changed"
+                 else [None])
+    monkeypatch.setattr(harness, "_filter_names", lambda root, env: next(names))
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+    order = conn.execute("SELECT state FROM orders WHERE order_id = 'o-1'").fetchone()
+    assert order["state"] == "paused"
+    assert [e["reason"] for e in events_of(conn, "cluster_state")][-1] == code
+
+
+@pytest.mark.parametrize("path", [
+    "clone/.git/config", "clone/.git/worktrees/t-1/config.worktree", "clone/.git/info/attributes",
+    "clone/.git/modules/x/config", "clone/.git/hooks/pre-push"])
+@pytest.mark.parametrize("role", ["worker", "lead"])
+def test_no_session_writes_a_git_configuration_file(cluster_home, path, role):
+    """What makes the blanking hold: no session writes a file git reads drivers or attributes
+    from (the tree's tracked `.gitattributes` and `.gitmodules` it may: every driver is blank
+    and no submodule is read)"""
+    base = cluster_home / "clusters" / CID
+    (base / "clone" / ".git" / "worktrees" / "t-1").mkdir(parents=True, exist_ok=True)
+    (base / "wt" / "t-1").mkdir(parents=True, exist_ok=True)
+    branch = OWN if role == "worker" else f"cluster/{CID}"
+    cwd = base / "wt" / "t-1" if role == "worker" else base / "clone"
+    ctx = guards.context({"CLUSTER_HOME": str(cluster_home), "CLUSTER_SESSION": SID,
+                          "CLUSTER_ROLE": role, "CLUSTER_BRANCH": branch,
+                          "CLUSTER_USER_HOME": os.environ["HOME"],
+                          "HOME": os.environ["HOME"]}, str(cwd))
+    p = base / path
+    for tool, tool_input in (("Write", {"file_path": str(p), "content": "x"}),
+                             ("Bash", {"command": f"echo x >> {p}"}),
+                             ("Bash", {"command": f"git config -f {p} filter.x.clean y"})):
+        assert guards.decide(tool, tool_input, ctx).refusal is not None, (tool, tool_input)
+
+
 def test_post_flags_a_changed_hooks_path_without_blocking(env, wt, conn, cluster_home):
     session_row(conn)
     git_dir = cluster_home / "clusters" / CID / "clone" / ".git"

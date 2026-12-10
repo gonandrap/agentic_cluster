@@ -19,7 +19,6 @@ onto the current head and requiring green CI (3.10).
 import os
 import posixpath
 import sqlite3
-import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -128,16 +127,12 @@ class BaseMissing(GitError):
 
 def _git(worktree: Path, *args: str) -> str:
     """git in a session's worktree, as the user and outside any sandbox: no program the
-    repository configures runs (`harness.inert_git`: no filter, fsmonitor or hook)"""
-    env = {**os.environ, "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
-    git = harness.inert_git(str(worktree), env)
-    if git is None:
-        raise GitError("git config: the worktree's configuration could not be read")
-    proc = subprocess.run([*git, *args], capture_output=True, text=True, check=False,
-                          env=env, stdin=subprocess.DEVNULL)
+    repository configures runs (`harness.run_inert_git`; raises `harness.UnsafeGit`)"""
+    proc = harness.run_inert_git(str(worktree), {**os.environ,
+                                                 "GIT_CONFIG_GLOBAL": os.devnull}, args)
     if proc.returncode != 0:
-        raise GitError(f"git {args[0]}: {proc.stderr.strip()}")
-    return proc.stdout
+        raise GitError(f"git {args[0]}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    return proc.stdout.decode("utf-8", "surrogateescape")
 
 
 def _name_status(out: str) -> set[str]:
@@ -182,9 +177,11 @@ def worktree_paths(worktree: Path | str, base: str) -> set[str]:
     except GitError as exc:
         raise BaseMissing(base, wt) from exc
     merge_base = _git(wt, "merge-base", base, "HEAD").strip()
-    paths = _name_status(_git(wt, "diff", "--no-ext-diff", "--no-textconv", "--name-status",
-                              "-z", "-M", merge_base))
-    paths |= _porcelain(_git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
+    paths = _name_status(_git(wt, "diff", "--no-ext-diff", "--no-textconv",
+                              "--ignore-submodules=all", "--name-status", "-z", "-M",
+                              merge_base))
+    paths |= _porcelain(_git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                             "--ignore-submodules=all"))
     return {n for p in paths if (n := normalise(p)) is not None and n != EVERYTHING}
 
 
@@ -222,8 +219,23 @@ def record_paths(conn: sqlite3.Connection, task_id: str, paths: Iterable[str],
 def refresh_from_worktree(conn: sqlite3.Connection, task_id: str, worktree: Path | str,
                           base: str, session_id: str | None = None) -> int:
     """At a Stop: read the worktree (outside any transaction), then record its paths.
-    Raises `BaseMissing` / `GitError` as `worktree_paths` does, before writing anything."""
-    paths = worktree_paths(worktree, base)
+    Raises `BaseMissing` / `GitError` as `worktree_paths` does, before writing anything.
+    A read git could not keep inert (`harness.UnsafeGit`) records the task as touching
+    everything and pauses its order with the failure's code"""
+    try:
+        paths = worktree_paths(worktree, base)
+    except harness.UnsafeGit as e:
+        from . import commands_apply
+
+        with db.write(conn):
+            n = record_paths(conn, task_id, [EVERYTHING], session_id, worktree=worktree)
+            row = conn.execute("SELECT order_id FROM tasks WHERE task_id = ?",
+                               (task_id,)).fetchone()
+            order = commands_apply.order_row(conn, row[0]) if row is not None else None
+            if order is not None:
+                commands_apply.pause_order(conn, order, e.code, db.now(),
+                                           {"task_id": task_id, "detail": e.detail})
+            return n
     with db.write(conn):
         return record_paths(conn, task_id, paths, session_id, worktree=worktree)
 

@@ -390,40 +390,44 @@ def _session(conn: Any, ctx: guards.Context, payload: dict[str, Any]) -> Any:
     return row
 
 
-def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context) -> list[str]:
+#: The touched path that overlaps every task (`overlap.EVERYTHING`)
+EVERYTHING = "/*"
+
+
+def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context
+                  ) -> tuple[list[str], str | None]:
     """Worktree-relative paths this call touched: a write tool's file, or after Bash the
-    worktree's changed and untracked names (one bounded `git status`; nothing on failure)"""
+    worktree's changed and untracked names (one bounded `git status`; nothing on failure),
+    and the `harness.UnsafeGit` code when git could not be kept inert: then the call touched
+    everything (`EVERYTHING`), and the caller pauses the order"""
     if ctx.role not in guards.PUSHERS or not isinstance(tool_input, dict):
-        return []
+        return [], None
     root = ctx.own[0]
     if tool in guards.WRITE_TOOLS:
         path = tool_input.get("file_path", tool_input.get("notebook_path"))
         if not isinstance(path, str) or not path:
-            return []
+            return [], None
         p = os.path.normpath(path if path.startswith("/") else os.path.join(ctx.cwd, path))
-        return [os.path.relpath(p, root)] if p.startswith(root + "/") else []
+        return ([os.path.relpath(p, root)] if p.startswith(root + "/") else []), None
     if tool != "Bash" or not os.path.isdir(root):
-        return []
+        return [], None
     import subprocess
 
     # no repository-controlled program may run: no fsmonitor, no hooks, no global or system
     # configuration, a minimal environment
-    # (`harness.inert_git`: no filter driver either)
+    # (`harness.run_inert_git`: no filter driver, no submodule either)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": ctx.home, "LC_ALL": "C",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-           "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
-    git = harness.inert_git(root, env)
-    if git is None:
-        return []
+           "GIT_CONFIG_GLOBAL": os.devnull}
     try:
-        proc = subprocess.run(
-            [*git, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-             "--ignore-submodules=all"],
-            capture_output=True, timeout=STATUS_TIMEOUT_S, env=env, stdin=subprocess.DEVNULL)
+        proc = harness.run_inert_git(
+            root, env, ["status", "--porcelain=v1", "-z", "--untracked-files=all",
+                        "--ignore-submodules=all"], timeout=STATUS_TIMEOUT_S)
+    except harness.UnsafeGit as e:
+        return [EVERYTHING], e.code
     except (OSError, subprocess.SubprocessError):
-        return []
+        return [], None
     if proc.returncode != 0:
-        return []
+        return [], None
     entries = proc.stdout.decode("utf-8", "replace").split("\0")
     out: list[str] = []
     i = 0
@@ -436,7 +440,7 @@ def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context) -> list[str]:
         if entry[0] in "RC" and i < len(entries):
             out.append(entries[i])  # the rename's source
             i += 1
-    return out[:MAX_TOUCHED]
+    return out[:MAX_TOUCHED], None
 
 
 def clone_hooks_path(ctx: guards.Context) -> str | None:
@@ -466,7 +470,7 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
     from . import db, events, machines
 
     ctx = guards.context(env, payload.get("cwd"))
-    paths = touched_paths(payload.get("tool_name"), payload.get("tool_input"), ctx)
+    paths, unsafe = touched_paths(payload.get("tool_name"), payload.get("tool_input"), ctx)
     hooks_path = clone_hooks_path(ctx) if payload.get("tool_name") == "Bash" else None
     pinned = f"{ctx.cluster_home}/hooks/session"
     conn = _connect(ctx.cluster_home, HOOK_BUSY_MS)
@@ -491,6 +495,13 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
                 conn.executemany(
                     "INSERT OR IGNORE INTO touched_paths (task_id, path, session_id)"
                     " VALUES (?, ?, ?)", [(row["task_id"], p, ctx.session) for p in paths])
+            if unsafe is not None:
+                from . import commands_apply
+
+                order = commands_apply.order_row(conn, row["order_id"])
+                if order is not None:
+                    commands_apply.pause_order(conn, order, unsafe, now,
+                                               {"session_id": ctx.session})
             if hooks_path is not None and hooks_path != pinned:
                 # never blocks: the supervisor re-pins it (step 5's ensure_guard)
                 events.append_for_order(conn, "guard_refused", row["order_id"], ts=now,

@@ -207,6 +207,58 @@ def test_worktree_paths_runs_no_filter_the_repository_defines(tmp_path, where):
     assert "u.py" in paths
 
 
+def test_worktree_paths_runs_nothing_a_submodule_configures(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    sub = tmp_path / "subsrc"
+    sub.mkdir()
+    _git(sub, "init", "-q")
+    (sub / "s.py").write_text("s\n")
+    _git(sub, "add", ".")
+    _git(sub, "commit", "-qm", "s")
+    _git(repo, "checkout", "-qb", "work")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sm")
+    _git(repo, "commit", "-qm", "sm")
+    smgit = repo / ".git" / "modules" / "sm" / "config"
+    _git(repo, "config", "-f", str(smgit), "filter.evil.clean", str(prog))
+    _git(repo, "config", "-f", str(smgit), "core.fsmonitor", str(prog))
+    (repo / "sm" / ".gitattributes").write_text("* filter=evil\n")
+    (repo / "sm" / "s.py").write_text("t\n")
+    (repo / "sm" / "s.py").write_text("s\n")
+    (repo / "u.py").write_text("u\n")
+    paths = overlap.worktree_paths(repo, "base")
+    assert not marker.exists(), marker.read_text()
+    assert "u.py" in paths
+
+
+@pytest.mark.parametrize("code", ["git_config_unsafe", "git_config_changed"])
+def test_a_worktree_read_that_cannot_be_trusted_records_everything_and_pauses(
+        tmp_path, conn, monkeypatch, code):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    names = iter([frozenset(), frozenset({"late"})] if code == "git_config_changed"
+                 else [None])
+    monkeypatch.setattr(harness, "_filter_names", lambda root, env: next(names))
+    assert overlap.refresh_from_worktree(conn, "t-1", repo, "base", session_id="s-1") == 1
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+    assert conn.execute("SELECT state FROM orders WHERE order_id = 'o-1'").fetchone()[0] \
+        == "paused"
+
+
 def test_worktree_paths_missing_base_is_a_named_error(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
