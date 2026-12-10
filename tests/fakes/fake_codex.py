@@ -281,12 +281,15 @@ class Server:
             self.turn = None
         self.note("turn/completed", {"turn": {"id": tid, "status": status, "error": None}})
 
-    def hook(self, tool: str, tool_input: dict[str, Any], call: str) -> bool:
-        """True when the hook refused (exit 2)"""
+    def hook(self, tool: str, tool_input: dict[str, Any], call: str,
+             cwd: str | None = None) -> bool:
+        """True when the hook refused (exit 2). `cwd`: the call's directory, which codex
+        0.174.0 reports as the payload's `cwd` (its workdir)"""
         command = self.hook_command()
         if command is None or not self.trusted() or _config().get("hook_crash"):
             return False  # no hook, an untrusted one, or one that failed: codex goes on
-        payload = {"hook_event_name": "PreToolUse", "session_id": self.tid, "cwd": self.cwd,
+        payload = {"hook_event_name": "PreToolUse", "session_id": self.tid,
+                   "cwd": cwd or self.cwd,
                    "tool_name": tool, "tool_input": tool_input, "tool_use_id": call,
                    "transcript_path": str(self.rollout()), "turn_id": "t"}
         p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,
@@ -329,7 +332,8 @@ class Server:
                 "type": "function_call", "name": "exec_command", "call_id": call,
                 "arguments": json.dumps(args)}}) + "\n")
         cmd = str(args.get("cmd"))
-        if self.hook("Bash", {"command": cmd}, call):
+        if self.hook("Bash", {"command": cmd}, call,
+                     os.path.normpath(os.path.join(self.cwd, args.get("workdir") or ""))):
             return {"blocked": True, "asked": False, "id": call}
         login = "allow_login_shell = false" not in self.config_text()
         command = f"/bin/zsh {'-lc' if login else '-c'} {shlex.quote(cmd)}"
