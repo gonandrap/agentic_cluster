@@ -1086,9 +1086,13 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # name of `_ATTACH_ALWAYS` but the generic ones, a debugger family, not after a `.` (an
     # attribute: `random.sample`); and the calls that attach by themselves, also as attributes
     ("process_attach", re.compile(
-        r"(?<![\w.-])(?:" + "|".join(re.escape(n) for n in sorted(
-            _ATTACH_ALWAYS - _ATTACH_GENERIC, key=len, reverse=True)) + "|" + _ATTACH_FAMILY
-        + r")(?![\w-])|(?<![\w-])(?:" + "|".join(_ATTACH_CALLS) + r")(?![\w-])", re.I)),
+        r"(?<![\w-])(?:" + "|".join(re.escape(n) for n in sorted(
+            (_ATTACH_ALWAYS - _ATTACH_GENERIC) | set(_ATTACH_CALLS), key=len, reverse=True))
+        + "|" + _ATTACH_FAMILY + r")(?![\w-])"
+        # a generic name only as a quoted word or a quoted command line's first word
+        # (`["perf", "trace"]`, `"rr replay"`), never as an attribute or a bare name
+        + r"""|(?<![\w.-])['"](?:""" + "|".join(sorted(_ATTACH_GENERIC))
+        + r""")(?=['"\s])""", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
     ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
@@ -1233,11 +1237,16 @@ def _cannot_assign(words: list[Word]) -> bool:
 
 
 _PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
-#: The unary file tests of `test`, `[` and `[[`
-_FILE_TESTS = frozenset({"-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s",
-                         "-u", "-w", "-x", "-G", "-L", "-N", "-O", "-S", "-nt", "-ot", "-ef"})
 #: Redirection targets that keep nothing
 _SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+
+
+def _to_sink(r) -> bool:
+    """A redirection that sends no output on: a read, a here-document, or an output to a
+    sink or duplicated onto standard output or error (`>&2`, `2>&1`)"""
+    if r.op.startswith("<") and r.op != "<>":
+        return True
+    return r.target.text in _SINKS or ("&" in r.op and r.target.text in ("1", "2"))
 #: Programs whose operands are only paths: a brace word there is read as its paths
 _PATH_ONLY = frozenset({"cp", "mv", "mkdir", "touch", "rm", "rmdir", "ls", "cat", "tac", "head",
                         "tail", "less", "more", "wc", "stat", "file", "du", "tree", "ln",
@@ -2362,22 +2371,21 @@ class _Checker:
             return Refusal("path_unreadable", "an expansion that can name any place unseen "
                            "(`${NAME<op>...}`, `~+`, `~-`, an array value) in a "
                            "redirection"), cwd
-        # a file test is no print: `test -e`, `[ -f`, `[[ -r` on an unseen word asks the place
-        # whether it exists
+        # a test is no print: `test`, `[`, `[[` with an unseen word in any operand may ask the
+        # place whether it exists (`-e`, `-nt`, a glob compare): refused, no operator table
         texts = [w.text for w in cmd.words]
-        if {"test", "[", "[["} & set(texts) and any(
-                t in _FILE_TESTS and k + 1 < len(texts) and HIDDEN_MARK in texts[k + 1]
-                for k, t in enumerate(texts)):
+        if {"test", "[", "[["} & set(texts) and any(HIDDEN_MARK in t for t in texts):
             return Refusal("path_unreadable", "an expansion that can name any place unseen "
-                           "in a file test"), cwd
+                           "in a test"), cwd
         if not words or listing:
             return None, cwd
         # as an argument it is refused but a printer's or a typeset-family assignment
         # (`declare a=(x)`: the name is then unseen where it is used; `dd if=...` is not one).
         # A printer whose output goes on is no exception: into a pipe (`echo ... | xargs
         # cat`), a file (`echo ... > list`) or a substitution (`$(echo ${HOME%/})`)
-        printed = (depth == 0 and not self.line_piped and not any(
-            r.op in WRITE_REDIRECTS and r.target.text not in _SINKS for r in cmd.redirects))
+        printed = depth == 0 and not self.line_piped and all(
+            _to_sink(r) for c in self.line for r in c.redirects) and not any(
+            c.words and c.words[0].text == "exec" for c in self.line)
         if first is not None and (
                 not (printed and _cannot_assign(words[first:]))
                 and any(HIDDEN_MARK in w.text and not (

@@ -165,8 +165,30 @@ def test_a_printer_s_output_that_goes_on_and_a_file_test_are_judged(w, command):
 
 
 @pytest.mark.parametrize("command", [
+    "exec 3> list; echo ${HOME%/}/.ssh/id_ed25519 >&3; xargs cat < list",
+    "exec > list; echo ${HOME%/}/.ssh/id_ed25519", "{ echo ${HOME%/}/.ssh/id_ed25519; } > list",
+    "( echo ${HOME%/}/.ssh/id_ed25519 ) | xargs cat",
+    "for i in 1; do echo ${HOME%/}/.ssh/id_ed25519; done > f",
+    "test ${HOME%/}/.ssh/id_ed25519 -nt x", "[[ -e a && -r ${HOME%/}/.ssh/id_ed25519 ]]",
+    '[ -n "${x:-}" ]', 'test -n "${x:-}"'])
+def test_a_printer_is_exempt_only_on_a_line_whose_output_goes_nowhere(w, command):
+    """Any pipe, output redirection, fd duplication or `exec` on the line, at any depth, ends
+    the exemption; a test with an unseen word in any operand is refused (no operator table)"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "x=1; trap 'x=~' EXIT; cat $x/.ssh/id_ed25519",
+    "x=/tmp; trap 'x=~' DEBUG; cat $x/.ssh/id_ed25519", "trap 'echo hi' EXIT; cat $y/a"])
+def test_a_string_run_in_this_shell_still_sets_names(w, command):
+    """Only a quoted word a printer prints is skipped as a setter; `trap` makes every name
+    unseen"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
     'n=5; echo "n jobs"; seq $n', "echo ${x:-a} > /dev/null", "echo ${x:-a} >&2",
-    'test -n "${x:-}"'])
+    "echo ${x:-a} 2>&1", "[[ -n $x ]]"])
 def test_a_mention_in_a_string_or_a_printer_to_a_sink_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
@@ -174,7 +196,7 @@ def test_a_mention_in_a_string_or_a_printer_to_a_sink_stays_allowed(w, command):
 @pytest.mark.parametrize("command", [
     "echo ${x:-default}", 'echo "${PATH//:/ }"', "printf '%s\\n' \"${arr[@]}\"",
     "x=${y:-1}; echo $x", 'for f in "${files[@]}"; do echo "$f"; done', "echo ${#PATH}",
-    "cat ${HOME}/src/x", "cat $HOME/src/x", "test -n \"${x:-}\"",
+    "cat ${HOME}/src/x", "cat $HOME/src/x",
     "declare -a arr=(a b)", "export X=${Y:-1}"])
 def test_a_printer_or_a_readable_expansion_stays_allowed(w, command):
     assert w.bash(command) is None, command
@@ -238,7 +260,7 @@ def test_a_value_laundered_through_a_variable_is_unseen(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    'echo "${HOME%/}"', "printf '%s\\n' \"$x\"", '[ -n "${x:-}" ]', ': "${FOO:?missing}"',
+    'echo "${HOME%/}"', "printf '%s\\n' \"$x\"", ': "${FOO:?missing}"',
     'for f in src/*.py; do cat "$f"; done', 'for f in a b; do cat "$f"; done',
     "x=1; x=2; cat $x", "f=README.md; cat $f"])
 def test_a_readable_assignment_or_a_printer_stays_allowed(w, command):

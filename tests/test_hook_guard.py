@@ -123,7 +123,8 @@ REFUSED: list[tuple[str, str]] = [
     ("git push origin 'refs/heads/*:refs/heads/*'", "push_unreadable"),
     ("git push origin $BRANCH", "push_unreadable"),
     ("git push origin ${BRANCH}", "push_unreadable"),
-    ("git push origin $1", "push_unreadable"),
+    # a positional parameter is unseen (V19): refused before the push rule reads it
+    ("git push origin $1", "path_unreadable"),
     ("git push origin \"$(git branch --show-current)\"", "push_unreadable"),
     ("git -C /tmp push origin main", "push_other_branch"),
     ("git -C/tmp push origin main", "push_other_branch"),

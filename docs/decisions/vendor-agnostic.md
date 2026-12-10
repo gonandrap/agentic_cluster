@@ -207,9 +207,9 @@ it in a way the lexer does not follow. That means the name appears where a name 
 whole word, before `=`, `+=` or `[`, or in `${x:=` / `${x=`) more often than the line's plain
 assignments and `for x in` explain it. `read x`, `printf -v x`, `print -v x`, `mapfile x`,
 `getopts o x`, `eval x=...`, `: ${x:=...}`, `let x`, `((x=1))`, `wait -p x`, `coproc x` and a
-quoted word that is the name (`read "x"`) all count. A mention inside a longer quoted string does
-not (`n=5; echo "n jobs"; seq $n`), unless the string runs something (`$(`, a backquote) or
-starts as an assignment. Such a name is unseen on the whole line, before its assignment too,
+mention in a quoted string all count. Only a quoted word that a printer prints (`echo`,
+`printf` without `-v`, `print` without `-v`/`-z`/`-s`) is skipped (`n=5; echo "n jobs"; seq
+$n`): any other quoted string may be run in this shell (`trap 'x=~' EXIT`). Such a name is unseen on the whole line, before its assignment too,
 because a loop runs it again. `X=1 cmd` and `env X=1 cmd` set nothing in the shell.
 
 The lexer never holds a wrong value: what it cannot hold exactly is unseen.
@@ -225,8 +225,8 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
   `shift`, a function call and `getopts` set them, and the guard follows none.
 - Names a command sets without `NAME=` are always unseen: `BASH_REMATCH`, `MATCH`, `match`,
   `mbegin`/`mend`, `REPLY`/`reply`, `OPTARG`, `argv`.
-- After `source`, `.`, `eval`, `shopt`, `setopt`, `unsetopt`, `emulate`, `enable`, `builtin`,
-  `command`, `alias`, a nameref (`declare -n`, `typeset -n`, `local -n`), an `IFS` change or a
+- After `source`, `.`, `eval`, `trap`, `fc`, `bind`, `complete`, `compctl`, `shopt`, `setopt`,
+  `unsetopt`, `emulate`, `enable`, `builtin`, `command`, `alias`, a nameref (`declare -n`, `typeset -n`, `local -n`), an `IFS` change or a
   program word the guard cannot read, every name on the line is unseen.
 - A substitution starts from the names its line holds: exactly (`x=~; y=$(cat $x/.ssh/k)` is
   refused as credentials), or unseen.
@@ -234,10 +234,12 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
 These words are refused in the arguments of any program but a printer that cannot assign, and in
 any redirection target, on every command form (a group, a subshell, a loop, `if`, `case`, a
 function body, `$(< ...)`, a command of assignments only). The printers are `echo`, `printf`,
-`print`, `test`, `[`, `:`, `true` and `false`. A printer is no exception when its output goes on:
-into a pipe (`echo ${HOME%/}/... | xargs cat`), a file other than `/dev/null` or a standard
-stream, or a substitution (`cat $(echo ${HOME%/})/.ssh/k`). A file test is none either: `test
--e`, `[ -f`, `[[ -r` on an unseen word is refused. A printer
+`print`, `:`, `true` and `false`. A printer is exempt only on a line whose output goes nowhere:
+no pipe, no `exec`, and no output redirection or fd duplication on any command of the line
+(groups, subshells and loops included) other than to `/dev/null`, a standard stream, `>&2` or
+`2>&1`, and not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`). `test`, `[` and `[[`
+are no printers: an unseen word in any operand is refused (`test ${HOME%/}/.ssh/k -nt x`,
+`[ -n "${x:-}" ]`). A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
 or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
 zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
@@ -450,10 +452,11 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   under `$HOME` or `$XDG_CONFIG_HOME`; their `shell` and `platform shell` then run anything.
   `dtrace` runs commands with `-c` and `system()`, `bpftrace` with `system()`, and `perf script`
   runs scripts. In code the guard cannot parse, every name of the list and of the families is
-  refused as a whole word, except after a `.` (an attribute: `random.sample`) and except the
-  generic names `sample`, `perf`, `rr` and `gef`, which only the program rule refuses. So are
-  `remote_exec` (Python 3.14's `sys.remote_exec`), `_debugProcess` (node) and `ptrace`, also as
-  attributes.
+  refused as a whole word (`x.gdb(1)` too: an over-refusal, harmless), and so are `remote_exec`
+  (Python 3.14's `sys.remote_exec`), `_debugProcess` (node) and `ptrace`. The generic names
+  `sample`, `perf`, `rr` and `gef` count only as a quoted word or a quoted command line's first
+  word (`["perf", "trace"]`, `"rr replay"`), so `random.sample(...)` and `console.log(perf)` stay
+  allowed.
 - `strace`, `ltrace` and `dtruss` keep a plain form, `<tool> <program> [plain words]`, and the
   program is judged as a command (`strace pkill x` is refused). None of them reads commands:
   `strace` and `dtruss` read no init file, and `ltrace`'s config (`-F`, `~/.ltrace.conf`)

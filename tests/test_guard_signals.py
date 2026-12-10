@@ -424,9 +424,7 @@ def test_every_attach_tool_is_refused_as_a_program_and_as_a_word_in_code(w):
     rx = dict(guards._MENTIONS)["process_attach"]
     for name in sorted(guards._ATTACH_ALWAYS):
         assert w.bash(f"{name} x") == "process_attach", name
-        # a generic name (`sample`, `perf`) is left to the program rule: `random.sample`
-        assert bool(rx.search(f"subprocess.run(['{name}', 'x'])")) == (
-            name not in guards._ATTACH_GENERIC), name
+        assert rx.search(f"subprocess.run(['{name}', 'x'])"), name
     for call in guards._ATTACH_CALLS:
         assert rx.search(f"x.{call}(1)"), call
     for name in sorted(guards._ATTACH_ALWAYS):
@@ -621,6 +619,16 @@ def test_a_debugger_family_is_refused_by_any_prefix_or_suffix(w, command):
     "node -e 'console.log(perf)'", "gdbus-codegen --help"])
 def test_an_attribute_or_a_generic_word_in_code_is_no_attach_tool(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -c 'import subprocess; subprocess.run([\"perf\", \"trace\", \"-p\", \"1\"])'",
+    "python3 -c 'import os; os.system(\"rr replay\")'", "python3 -c 'x.gdb(1)'",
+    "python3 -c 'import os; os.system(\"sample 1\")'"])
+def test_a_generic_attach_name_as_a_quoted_word_in_code_is_refused(w, command):
+    """A generic name counts only quoted (`["perf", ...]`, `"rr replay"`); a debugger name
+    counts after a `.` too (`x.gdb(1)`: an over-refusal, harmless)"""
+    assert w.bash(command) == "process_attach", command
 
 
 @pytest.mark.parametrize("command", [

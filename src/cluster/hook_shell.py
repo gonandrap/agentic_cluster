@@ -233,6 +233,7 @@ class _Lexer:
         self.assigned: Counter[str] = Counter()  # how often `assigns` saw each name set
         self.prefixed: Counter[str] = Counter()  # of those, for one command only
         self.steering: set[str] = set()  # names set to a value that can steer a path
+        self.starts: dict[int, int] = {}  # where each command word starts in the source
         self.commands: list[Command] = []
         self.nested: list[str] = []
         self.separators: list[str] = []
@@ -285,6 +286,7 @@ class _Lexer:
             self.pending_redirect = None
         else:
             self.cmd.words.append(word)
+            self.starts[id(word)] = self.word_start
 
     def end_command(self, sep: str) -> None:
         self.end_word()
@@ -777,7 +779,9 @@ def parse(src: str, variables: dict[str, str] | None = None,
     see is HIDDEN everywhere on the line, before its assignment too (a loop runs it again)"""
     lexer = _Lexer(src, variables or {}, untracked, hidden, outer_candidates)
     parsed = lexer.run()
-    unseen, candidates = unseen_names(src, untracked, lexer.assigned, lexer.prefixed)
+    printed = frozenset((lexer.starts[id(w)], w.raw) for c in parsed.commands
+                        if _printer(c.words) for w in c.words[1:] if id(w) in lexer.starts)
+    unseen, candidates = unseen_names(src, untracked, lexer.assigned, lexer.prefixed, printed)
     # a name whose every value is a plain word (`for f in a b`, `n=1; n=2`) cannot steer a
     # path at a part of a word (`tests/$f.py`): it stays unknown (OPAQUE), as before
     candidates = (candidates & frozenset(lexer.steering)) | outer_candidates
@@ -797,10 +801,22 @@ _PLAIN = re.compile(r"[A-Za-z0-9_,:+=@%-][A-Za-z0-9_,:+=@%.-]*")
 #: Names a command sets without `NAME=`, never followed: their value is unseen at every use
 _IMPLICIT = frozenset({"BASH_REMATCH", "MATCH", "match", "MBEGIN", "MEND", "mbegin", "mend",
                        "REPLY", "reply", "OPTARG", "BASH_ARGV", "BASH_ARGC", "argv"})
-#: Commands after which any name may hold anything: they run code or set names from another
-#: place (`source`, `.`, `eval`), or change how every expansion splits or globs
-_RESETS = frozenset({"source", ".", "eval", "shopt", "setopt", "unsetopt", "emulate",
-                     "enable", "builtin", "command", "alias"})
+#: Commands after which any name may hold anything: they run a string or a file in this
+#: shell (`source`, `.`, `eval`, `trap`, `fc`, `bind -x`, `complete -C`), define what a word
+#: runs (`alias`, `enable`, `builtin`, `command`), or change how every expansion splits or
+#: globs (`shopt`, `setopt`, `unsetopt`, `emulate`)
+_RESETS = frozenset({"source", ".", "eval", "trap", "fc", "bind", "complete", "compctl",
+                     "shopt", "setopt", "unsetopt", "emulate", "enable", "builtin", "command",
+                     "alias"})
+
+
+def _printer(words: list[Word]) -> bool:
+    """A command that only prints its words and sets no name: `echo`, `printf` without `-v`,
+    `print` without `-v`, `-z` or `-s`, as the first word"""
+    if not words or words[0].text not in ("echo", "printf", "print"):
+        return False
+    return not any(re.fullmatch(r"-[A-Za-z]*[vzs][A-Za-z]*", w.text) for w in words[1:]
+                   if words[0].text != "echo")
 
 
 def _resets_names(words: list[Word]) -> bool:
@@ -822,7 +838,8 @@ def _resets_names(words: list[Word]) -> bool:
 
 
 def unseen_names(src: str, untracked: frozenset[str], assigned: Counter[str],
-                 prefixed: Counter[str] | None = None
+                 prefixed: Counter[str] | None = None,
+                 printed: frozenset[tuple[int, str]] = frozenset()
                  ) -> tuple[frozenset[str], frozenset[str]]:
     """Names the line expands that appear bare more often than `assigns` saw them set (or at
     all, when seeded and `untracked`): the rest may set them in a way the lexer does not follow
@@ -830,12 +847,15 @@ def unseen_names(src: str, untracked: frozenset[str], assigned: Counter[str],
     `eval NAME=...`, a mention in a string). Their value is unseen"""
     out: set[str] = set()
     maybe: set[str] = set()
-    # a quoted string that is more than one word holds text, not a name to set (`echo "n
-    # jobs"`), unless it runs something (`$(`, a backquote) or starts as an assignment
-    masked = re.sub(r"""(["'])((?:(?!\1)[^\\]|\\.)*)\1""", lambda m: m.group(0) if (
-        _NAME.fullmatch(m.group(2)) or "$(" in m.group(2) or "`" in m.group(2)
-        or re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=", m.group(2)))
-        else " " * len(m.group(0)), src)
+    # a quoted word a printer prints (`echo "n jobs"`) sets no name: only those are skipped;
+    # any other quoted string may be run in this shell (`trap 'x=~' EXIT`) and still counts
+    chars = list(src)
+    for start, raw in printed:
+        for m in re.finditer(r"""(["'])(?:(?!\1)[^\\]|\\.)*\1""", raw):
+            if "$" not in m.group(0) and "`" not in m.group(0) and src.startswith(
+                    m.group(0), start + m.start()):
+                chars[start + m.start():start + m.end()] = " " * len(m.group(0))
+    masked = "".join(chars)
     for name in set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", src)) | untracked:
         e = re.escape(name)
         # where a name can be set: a whole word, quoted or not (`read x`, `getopts o 'x'`),
