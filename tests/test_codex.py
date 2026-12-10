@@ -961,6 +961,7 @@ def test_the_sessions_temp_dir_is_its_own(cluster_home, tmp_path):
     codex.write_home(home, s, "{}")
     tmp = codex.session_tmp(s)
     real = os.path.realpath(cluster_home)
+    assert tmp is not None
     assert tmp == f"{real}/clusters/{CID}/tmp/{SID}" and os.path.isdir(tmp)
     assert _modes(s, tmp_path)[tmp] == "write"
     assert codex.app_server_env(os.environ, s)["TMPDIR"] == tmp
@@ -1036,8 +1037,9 @@ def test_a_failures_reap_gives_no_grace(tmp_path):
     p = subprocess.Popen(["/bin/sh", "-c", f"trap 'echo late > {out}; exit 0' TERM; "
                           "sleep 30 & wait"], start_new_session=True)
     time.sleep(0.3)
-    assert holder.reap_group(p.pid, holder.start_time(p.pid), grace=1.0, polite=False)
-    p.wait(5)
+    # the leader is this test's child: a zombie until waited for (Linux counts it live)
+    holder.reap_group(p.pid, holder.start_time(p.pid), grace=0.2, polite=False)
+    assert p.wait(5) == -signal.SIGKILL  # killed outright: its TERM trap never ran
     time.sleep(0.3)
     assert not out.exists()
 
