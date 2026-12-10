@@ -262,7 +262,8 @@ class Server:
                 self.send(act["raw"])
             elif "raw_bytes" in act:  # one line of these bytes (hex), as they are
                 with self.out:
-                    sys.stdout.buffer.write(bytes.fromhex(act["raw_bytes"]) + b"\n")
+                    end = b"" if act.get("unended") else b"\n"  # a line never ended
+                    sys.stdout.buffer.write(bytes.fromhex(act["raw_bytes"]) + end)
                     sys.stdout.buffer.flush()
             elif "foreign" in act:  # a notification naming another thread
                 self.send({"method": act["foreign"], "params": {

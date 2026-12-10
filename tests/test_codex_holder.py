@@ -700,8 +700,8 @@ def test_a_line_the_reader_cannot_read_is_a_named_failure(cluster_home, fake_cod
 def test_the_reader_posts_its_end_whatever_ends_it():
     """An error inside the reader (not a line it rejects) still ends the session, named
     `codex_holder_error`, never a holder left busy"""
-    class Boom:
-        def readline(self, n=-1):
+    class Boom:  # the output the reader reads from (by its fd) fails
+        def fileno(self):
             raise RuntimeError("boom")
 
     rpc = codex_holder.Rpc.__new__(codex_holder.Rpc)
@@ -781,3 +781,74 @@ def test_the_tool_shell_carries_the_sessions_mark(cluster_home, fake_codex):
     mark = (Path(r.spec["cwd"]) / "mark.txt").read_text()
     assert len(mark) == 32 and mark == r.state["tool_mark"]
     assert r.state["tool_roots"][0] == os.path.realpath(r.spec["cwd"])
+
+
+# -- verifier pass 3: an honest record after a failure; the reader's speed; a line never ended
+
+
+def test_a_failure_always_records_that_tools_may_remain(cluster_home, fake_codex):
+    """A daemon that removed the mark and left the session's directories is not seen: after
+    a failure the holder never claims none remains"""
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
+    r.failed("codex_unguarded_tool_call")
+    assert r.state["tools_unverified"] == "codex_tools_unverified"
+
+
+def test_a_long_line_is_read_in_chunks(tmp_path):
+    """12 MiB in one line, then a short one: both in well under a second (a byte per read
+    took 7 s and held every later message)"""
+    big = '{"method":"x","params":{"s":"' + "A" * (12 << 20) + '"}}'
+    script = tmp_path / "w.py"
+    script.write_text("import sys\n"
+                      f"sys.stdout.write(open({str(tmp_path / 'big')!r}).read() + "
+                      "'\\n' + '{\"method\":\"y\"}\\n')\nsys.stdout.flush()\n"
+                      "sys.stdin.read()\n")
+    (tmp_path / "big").write_text(big)
+    rpc = codex_holder.Rpc([sys.executable, str(script)], str(tmp_path), dict(os.environ),
+                           open(tmp_path / "err", "ab"))
+    try:
+        began = time.monotonic()
+        first = rpc.inbox.get(timeout=10)
+        second = rpc.inbox.get(timeout=10)
+        took = time.monotonic() - began
+        assert isinstance(first, dict) and len(first["params"]["s"]) == 12 << 20
+        assert second == {"method": "y"}
+        assert took < 1.0, took
+    finally:
+        rpc.close()
+
+
+def test_a_line_never_ended_during_a_turn_fails_the_session(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    began = time.monotonic()
+    fake_codex.act(r.conv, {"raw_bytes": b'{"method":"item/started"'.hex(), "unended": True},
+                   wait=False)
+    r.failed("codex_malformed_request")
+    assert time.monotonic() - began < holder.GATE_DEADLINE_S + 6
+
+
+
+@pytest.mark.parametrize("when", ["turn_end", "failure"])
+def test_an_own_ref_made_a_symref_mid_turn_is_tampering(cluster_home, fake_codex, when):
+    """The own ref written as `ref: <another task's branch>`: the supervisor's own git in the
+    tree (a reopen's `checkout -B`) would write through it. Found at the turn's end; and at a
+    failure for another reason it is recorded too (`tree_tampered`), before the supervisor acts
+    (verifier pass 3)"""
+    r = Run(cluster_home, fake_codex)
+    clone = _real_worktree(r)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    ref = clone / ".git" / "refs" / "heads" / Path(str(r.spec["branch"]))
+    ref.write_text(f"ref: refs/heads/work/{CID}/t-0000beef\n")
+    if when == "turn_end":
+        fake_codex.end_turn(r.conv, {})
+        r.failed("codex_tree_tampered")
+    else:
+        fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
+        r.failed("codex_unguarded_tool_call")
+        assert "not an object id" in r.state["tree_tampered"]

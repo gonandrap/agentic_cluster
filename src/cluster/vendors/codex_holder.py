@@ -42,7 +42,8 @@ the `Rpc` class: the only part that knows the transport) in the session's tree w
   killed first (`end_tools`: every recorded group SIGKILL, no grace, and the sweep), then
   `turn/interrupt` and background terminals cleaned without waiting for answers, stdin
   closed, at most `END_WAIT_S` for the app-server, its process group killed, the groups and
-  the sweep again (what is not verified gone: `tools_unverified`), and the order is paused
+  the sweep again (`tools_unverified` recorded, always: what the sweep cannot see may
+  remain), and the order is paused
   (`pause_retried`; what could not be paused is left as `pause_pending` in `state.json` for
   the supervisor);
 - stop (the `stop` file or SIGTERM): `turn/interrupt`, a short wait, background terminals
@@ -139,6 +140,8 @@ class Failure(Exception):
 
 #: The longest line the reader takes from the app-server, and the deepest nesting it parses
 MAX_LINE = 16 << 20
+#: What the reader takes from the app-server's output per read
+READ_CHUNK = 64 << 10
 MAX_DEPTH = 64
 
 
@@ -200,6 +203,8 @@ class Rpc:
                                   stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
                                   start_new_session=True)
         self.inbox: queue.Queue[dict[str, Any] | ReaderFailure | None] = queue.Queue()
+        #: when the line now being read began, while one is unended (`Holder.step`'s deadline)
+        self.partial_since: float | None = None
         self.next_id = 0
         self.lock = threading.Lock()
         threading.Thread(target=self._read, daemon=True).start()
@@ -212,23 +217,45 @@ class Rpc:
         return self.p.poll() is None
 
     def _read(self) -> None:
-        """Every line of stdout, read as bytes: a line that is not one JSON object
-        (`read_line`) is `codex_malformed_request`, an error of the reader itself
+        """Every line of stdout, read as bytes in chunks (`READ_CHUNK`, split on newlines): a
+        line that is not one JSON object (`read_line`), longer than `MAX_LINE`, or left unended
+        when the output closes is `codex_malformed_request`, an error of the reader itself
         `codex_holder_error`; the end is always posted"""
         end: ReaderFailure | None = None
         try:
             out = self.p.stdout
             assert out is not None
-            while True:
-                raw = out.readline(MAX_LINE + 2)
-                if not raw:
-                    break  # EOF
-                if len(raw) > MAX_LINE + 1 or not raw.endswith(b"\n") and len(raw) > MAX_LINE:
+            fd = out.fileno()
+            buf = bytearray()
+            scanned = 0  # the bytes of `buf` known to hold no newline
+            while end is None:
+                nl = buf.find(b"\n", scanned)
+                if nl < 0:
+                    scanned = len(buf)
+                    if len(buf) > MAX_LINE:
+                        end = ReaderFailure("codex_malformed_request",
+                                            f"a line over {MAX_LINE} bytes")
+                        break
+                    chunk = os.read(fd, READ_CHUNK)
+                    if not chunk:  # EOF
+                        if buf:
+                            end = ReaderFailure("codex_malformed_request",
+                                                "the output ended inside a line")
+                        break
+                    if not buf:
+                        self.partial_since = time.monotonic()
+                    buf += chunk
+                    continue
+                raw = bytes(buf[:nl])
+                del buf[:nl + 1]
+                scanned = 0
+                self.partial_since = time.monotonic() if buf else None
+                if len(raw) > MAX_LINE:
                     end = ReaderFailure("codex_malformed_request",
                                         f"a line over {MAX_LINE} bytes")
                     break
                 try:
-                    msg = read_line(raw.rstrip(b"\n"))
+                    msg = read_line(raw)
                 except (ValueError, RecursionError) as e:
                     end = ReaderFailure("codex_malformed_request",
                                         f"a line that is not one JSON object: {e}"[:300])
@@ -359,14 +386,20 @@ class Holder(holder.Base):
         """A failure's end of the tools, the kill first: every recorded tool group and every
         process carrying the session's mark (`sweep`) SIGKILLed at once, no grace; then what
         the app-server is asked to end (no answer waited for), stdin closed, `END_WAIT_S` at
-        most; the app-server's group killed, and the tools and the mark once more. What could
-        not be verified gone is recorded (`tools_unverified`)"""
+        most; the app-server's group killed, and the tools and the mark once more. Then
+        `tools_unverified` is recorded, always: what the sweep cannot see may remain"""
         rpc = self.rpc
         if rpc is None:
             return
         self.track_tools()
         self.kill_tool_groups(polite=False)
         self.sweep()
+        # whatever failed first: a tree tampered with is on record before the supervisor's
+        # own git runs in it (a reopen's `checkout -B` writes through a symref own ref)
+        if self.grant is not None:
+            tampered = self.grant_changed()
+            if tampered is not None:
+                self.save(tree_tampered=tampered[:300])
         try:
             if rpc.running() and self.tid:
                 if self.turn.get("id"):
@@ -382,9 +415,11 @@ class Holder(holder.Base):
         except subprocess.TimeoutExpired:
             pass
         rpc.kill()
-        ok = self.kill_tool_groups(polite=False)
-        if not (self.sweep() and ok):
-            self.save(tools_unverified="codex_tools_unverified")
+        self.kill_tool_groups(polite=False)
+        self.sweep()
+        # after a failure, always: a process that removed the mark and left the session's
+        # directories is not seen, so none remaining is never claimed (verifier pass 3)
+        self.save(tools_unverified="codex_tools_unverified")
 
     def kill_tool_groups(self, polite: bool = True) -> bool:
         ok = True
@@ -521,6 +556,13 @@ class Holder(holder.Base):
         assert self.rpc is not None
         if self.turn and time.monotonic() - self.tracked_at >= TRACK_S:
             self.track_tools()
+        began = self.rpc.partial_since
+        if self.turn and began is not None \
+                and time.monotonic() - began > holder.GATE_DEADLINE_S:
+            # a line Codex began and did not end: a message the holder can never read
+            self.fail("codex_malformed_request", "a line not ended within "
+                      f"{holder.GATE_DEADLINE_S:.0f} s")
+            return
         try:
             msg = self.rpc.inbox.get(timeout=timeout)
         except queue.Empty:
@@ -581,6 +623,8 @@ class Holder(holder.Base):
         checks; the guard refusing a replaced component is the prevention"""
         try:
             now = codex.own_git_dir(self.spec)
+            if now is not None:
+                codex.own_branch(self.spec, now)  # its HEAD, and its ref an object id
         except holder.HolderError as e:
             return e.detail
         except Exception as e:  # noqa: BLE001 - any error is a mismatch
