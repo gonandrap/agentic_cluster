@@ -41,12 +41,18 @@ class AgyWorld(SupWorld):
         return self.cli(*args)
 
     def end_turn(self, sid: str) -> None:
+        """The turn ends, and its end is recorded: the holder's state, and the turn-end hook's
+        row (`last_hook_at` moves, `working` to `idle`), so a later write to the row is not
+        overwritten by a late hook"""
         d = self.dir(sid)
         n = int(agy._read(d / "state.json").get("turns") or 0)
+        hook_at = self.session(sid)["last_hook_at"]
         self.fake.end_turn(self.conv(sid))
         deadline = time.monotonic() + 20
         while not (int(agy._read(d / "state.json").get("turns") or 0) > n
-                   and agy._read(d / "state.json").get("status") == "idle"):
+                   and agy._read(d / "state.json").get("status") == "idle"
+                   and self.session(sid)["last_hook_at"] != hook_at
+                   and self.session(sid)["state"] in ("idle", "parked")):
             assert time.monotonic() < deadline
             time.sleep(0.05)
 
@@ -215,14 +221,26 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
                    if c["params"]["sessionId"] == conv
                    and sv.LEAD_ITEMS in c["params"]["prompt"][0]["text"])
 
+    def woken(n: int) -> bool:
+        """The wake reaches the fake through the holder's inbox: wait for it, in real time"""
+        deadline = time.monotonic() + 20
+        while wakes() < n and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return wakes() == n
+
     def turn_ended_now() -> None:
         with db.write(w.conn):
             w.conn.execute("UPDATE sessions SET last_turn_at = ?, events_after_at = NULL"
                            " WHERE session_id = ?", (w.now, lead))
 
+    # the lead has read everything before this item: its cursor is set, not taken from its
+    # `created_at`. The test's clock runs ahead of real time, so a fresh cursor (the last event
+    # stamped before the session's creation) can pass an item made later (CI shard 1)
     with db.write(w.conn):
-        events.append_for_order(w.conn, "integrated", w.order()["order_id"], task_id="t-x",
-                                pr=7)
+        item = events.append_for_order(w.conn, "integrated", w.order()["order_id"],
+                                       task_id="t-x", pr=7)
+        w.conn.execute("UPDATE sessions SET events_after = ? WHERE session_id = ?",
+                       (item - 1, lead))
     turn_ended_now()
     seen = wakes()
     for n in range(3):  # waits of floor, 2 floor, 4 floor
@@ -230,7 +248,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
         w.tick(advance=wait - 2)
         assert wakes() == seen, n  # not yet
         w.tick(advance=3)
-        assert wakes() == seen + 1, n
+        assert woken(seen + 1), n
         seen += 1
         w.end_turn(lead)  # the lead ends the turn without reading its items
         turn_ended_now()
@@ -243,7 +261,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
                                 pr=8)
     turn_ended_now()
     w.tick(advance=floor + 1)
-    assert wakes() == seen + 1
+    assert woken(seen + 1)
 
 
 @pytest.mark.parametrize("before", ["terminal", "paused_by_client", "replayed",

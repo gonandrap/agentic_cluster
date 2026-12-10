@@ -160,6 +160,7 @@ from .hook_shell import (
     ParseError,
     Word,
     ZshSyntax,
+    assigning_words,
     assignment,
     brace_expansion,
     parse,
@@ -516,18 +517,6 @@ def _at_or_above_top(p: str, ctx: "Context") -> bool:
 _SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
 
 
-def _agy_anyway(head: "Word", cwd: str, line: str) -> bool:
-    """A program word `agy` that runs an agy whether or not one is installed: a path to an
-    executable file (`/tmp/x/agy`, `./agy`), or on a line that sets `PATH`"""
-    if re.search(r"(?:^|[\s;&|(])(?:export\s+)?PATH\+?=", line):
-        return True
-    t = head.text
-    if "/" not in t or OPAQUE in t:
-        return False
-    p = t if t.startswith("/") else f"{cwd}/{t}"
-    return os.path.isfile(p) and os.access(p, os.X_OK)
-
-
 def _root_at_top(comps: list[str], ctx: "Context") -> bool:
     """`comps` (a folded path) names a vendor root at the top of a tree a vendor CLI runs in,
     or something under one: `<tree>/.agents/...`, `<tree>/.claude/skills/...`; not
@@ -824,6 +813,10 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
             else:
                 part += re.escape(c)
             i += 1
+        try:
+            re.compile(part)
+        except re.error:  # `[6-1]`, `[!z-a]`: a bracket not translated exactly reaches any name
+            part = "[^/]*"
         out.append(part)
     return re.compile("/".join(out), re.IGNORECASE)
 
@@ -1602,10 +1595,10 @@ def _text_arg(prog: str, args: list[Word], j: int) -> bool:
     `harness.VendorFacts.text_args` (`pytest -k agy`): the only place an unknown program's
     `agy` is not run. Fail closed: a list of the programs that run it could never be whole"""
     w = args[j]
-    if w.opaque or _fold(w.text) != "agy" or j == 0:
+    if w.opaque or _fold(w.text) != "agy":
         return False
     options = dict(harness.VENDOR_FACTS["agy"].text_args).get(prog, ())
-    return args[j - 1].text in options
+    return "" in options or (j > 0 and args[j - 1].text in options)
 
 
 def _guarded_program(text: str) -> bool:
@@ -1743,6 +1736,9 @@ class _Checker:
         seeds = {**self.ctx.variables, "PWD": cwd}
         if OPAQUE in cwd:
             seeds.pop("PWD")
+        refusal = self.assigned(src, seeds, cwd)  # parsed or not
+        if refusal:
+            return refusal
         try:
             parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
         except ZshSyntax as e:
@@ -1857,6 +1853,28 @@ class _Checker:
         rule = _word_rule(w.text, ctx, cwd, write=True, glob=w.glob)
         return Refusal(rule) if rule else None
 
+    def assigned(self, src: str, seeds: dict[str, str], cwd: str) -> Refusal | None:
+        """An assigning expansion assigns its word: each word it makes is judged as a path
+        word, wherever in the line it sits (`assigning_words`); one the guard cannot read is
+        refused"""
+        for text in assigning_words(src):
+            try:
+                parsed = parse(text, seeds, unstable_names(text, frozenset(seeds)))
+            except (ParseError, ZshSyntax):
+                return Refusal("path_unreadable", f"an assigning expansion's word ({text[:40]})")
+            for w in (w for c in parsed.commands for w in c.words):
+                texts = (_brace_paths(w, self.ctx.home) or []) if brace_expansion(w.raw) else [
+                    w.text]
+                if not texts:
+                    return Refusal("path_unreadable", f"an assigning expansion's word "
+                                   f"({text[:40]})")
+                for t in texts:
+                    rule = _word_rule(t, self.ctx, cwd, write=False,
+                                      glob=w.glob or any(c in t for c in "*?["))
+                    if rule:
+                        return Refusal(rule)
+        return None
+
     # one simple command
 
     def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
@@ -1878,12 +1896,16 @@ class _Checker:
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
         # defense in depth: a `{` neither read as a brace expansion nor proven literal
         for w in [*words, *(r.target for r in cmd.redirects)]:
-            m = _SHELL_VAR_USE.search(w.raw)
-            if m and m.group(1) in ctx.shell_unknown:
-                # a guard input the session's shell may have and the guard has no value for:
-                # never an unknown prefix that lets the word through (`$ZDOTDIR/.zshenv`)
-                return Refusal("path_unreadable", f"${m.group(1)}: a value the guard does "
-                               "not have"), cwd
+            for m in _SHELL_VAR_USE.finditer(w.raw):
+                if m.group(1) in ctx.shell_unknown:
+                    # a guard input the session's shell may have and the guard has no value
+                    # for: never an unknown prefix that lets the word through
+                    # (`$ZDOTDIR/.zshenv`, `$GH_CONFIG_DIR$ZDOTDIR`)
+                    return Refusal("path_unreadable", f"${m.group(1)}: a value the guard "
+                                   "does not have"), cwd
+            if "${!" in w.raw:
+                # indirect expansion (`${!x}`, `${!prefix*}`): any variable, never exact
+                return Refusal("path_unreadable", "an indirect expansion"), cwd
             if not brace_expansion(w.raw) and unproven_braces(w.raw):
                 return Refusal("path_unreadable", "a `{` the guard cannot read as literal or "
                                f"as a brace expansion ({w.raw[:40]})"), cwd
@@ -1891,7 +1913,8 @@ class _Checker:
         # (and in any word a wrapper or runner takes for a program, `program`)
         if first is not None and not listing and brace_expansion(words[first].raw):
             return Refusal("program_unreadable", "a brace expansion in the program word"), cwd
-        for k, w in enumerate(words):
+        # an array's elements are judged as argument words are
+        for k, w in enumerate([*words, *(e for v in words for e in v.elements)]):
             if k == first and "/" not in w.text:
                 continue
             texts = [w.text]
@@ -2107,7 +2130,11 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
-        if prog == "agy" and (ctx.agy_cli or _agy_anyway(head, cwd, self.top_src)):
+        if prog == "agy":
+            # a program word named `agy`, by any path, is the CLI whether or not one is
+            # installed where the guard looks: no legitimate program has the name, and the
+            # line can change what it resolves to (`PATH=`, `path+=`, `hash -p`, a file
+            # made earlier on the line)
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("agy_child"), cwd

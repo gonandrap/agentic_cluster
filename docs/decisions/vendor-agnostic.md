@@ -154,7 +154,8 @@ Then:
   `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
   refused (`credentials`). A word whose brace the guard cannot make exactly is refused for any
   program (`path_unreadable`): `cat {~/.ssh/id_ed25519,"x,y"}`, `cat {$HOME/x,y}`,
-  `cp f {a\,b}`, `cat {x{a,b}`.
+  `cp f {a\,b}`, `cat {x{a,b}`. A printer's too (`echo {a..e..2}`): its output can feed a
+  reader (`cat $(echo {...})`, `| xargs cat`).
 - A brace in a redirection target is refused: zsh writes to every word it makes (multios), and
   bash refuses the redirection.
 - A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
@@ -167,6 +168,20 @@ Then:
   word the brace makes (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's
   verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
   judged as above.
+
+An array's elements are judged as path words where the array is assigned, and the array is
+never followed after that. This covers `a=(...)`, `a+=(...)`, the same after `declare`,
+`typeset`, `local`, `export` or `readonly`, and `set -A a ...`. Each element is read as an
+argument word (`~`, known variables, quotes, globs, braces made exactly or refused). An element
+that reaches a guarded place refuses the line with that place's rule:
+`a=(~/.ssh/id_ed25519)` is `credentials`. At every use the name stays unknown, as a scalar's
+unknown value is. So `a=($(cat list)); cat $a` is as unknown as `x=$(cat list); cat $x`. The
+word of an assigning expansion (`${x:=word}`, `${x=word}`, `${a[1]:=word}`, `${x::=word}`)
+is judged the same way, wherever it sits. One scan of the whole line finds every one: in
+quotes, a here-document, a here-string, `$((...))`, another expansion's word, an assignment, a
+redirection, `[[ ]]` or a case pattern, and in a line the guard cannot parse. A word it cannot
+read is refused (`path_unreadable`). The scan does not know quotes, so `'${x:=~/.ssh/x}'`
+in single quotes is judged too.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
@@ -240,17 +255,16 @@ unparsed line). A data program's argument is a word, as on main: `grep -r claude
 claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as on main (`pytest
 -k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
 allowance was tried and dropped, as each closed form of it opened another hole. `agy` is a
-guarded child program under the same rule (`agy_child`): command position, wrappers and runners,
-its looked-up path, and unparsed code, not plain arguments of a parsed command. After an
-unknown program, `agy` is an argument when it is the last word or an option's value followed
-only by paths (`make agy`, `pytest -k agy tests/`): a positional rule, with no per-program
-allowance, and a runner list on the refusing side (`uv run`, `npx`). `codex` is a guarded child
-program too (`codex_child`, C13), refused wherever it is a program, installed or not: agy's
-`text_args` and install check are agy's only for now, so `pytest -k codex` stays refused
-(#77).
+guarded child program (`agy_child`), closed: a program word named `agy` by any path, and a
+path-qualified `agy` argument, are refused whether or not agy is installed, whatever the line
+does to PATH. A bare `agy` argument of an unknown program is a word only where
+`VendorFacts.text_args` says (`pytest -k agy`, `make agy`), installed or not. Unparsed code is
+the one rule that depends on agy being installed. `codex` is a guarded child program too
+(`codex_child`, C13), refused wherever it is a program, installed or not: agy's `text_args`
+and install check are agy's only for now, so `pytest -k codex` stays refused (#77).
 
-**V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child`
-and `vendor_config` need agy on the hook's PATH (looked up once per hook process), or an agy
+**V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child` in
+unparsed code and `vendor_config` need agy installed (`harness.cli_installed`), or an agy
 session. Without agy, `agy` names nothing that can start an unharnessed session, and a root in
 a tree is loaded by nothing, so refusing them only blocks ordinary work (`pytest -k agy`, a
 package named `_agent`). The trees stay safe if agy is installed later: the holder checks
@@ -261,14 +275,14 @@ and `credentials` stay unconditional. `vendor_config` is the holder's own declar
 (`agy.LOADED_ROOTS`, at a tree's top level only) and never refuses a removal: deleting a root
 is how its pause is cleared.
 
-Where agy is installed, both rules fail closed. An unknown program's bare `agy` is run unless
-`VendorFacts.text_args` names the position as text (`pytest -k agy`): a list of the programs
-that run their arguments could never be whole (`nice`, `sudo`, `xargs`, `make`, `uv run`, ...).
-A writer with a target that may be a directory has each source judged at
+Both rules fail closed. An unknown program's bare `agy` is run unless `VendorFacts.text_args`
+names the position as text, installed or not: a list of the programs that run their arguments
+could never be whole (`nice`, `sudo`, `xargs`, `uv run`, ...), and a line can make a CLI the
+install switch did not see run (`PATH=/x nice agy`, `hash -p`). A writer with a target that may be a directory has each source judged at
 `<target>/<its name>`. Where the guard cannot judge a route at all (an archive, a checkout),
 the holder's check after each tool call is the control, and the guard refuses the obvious
-forms only. The cost: `make agy` and `python3 -c 'print("agy")'` are refused where agy is
-installed. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
+forms only. The cost: `python3 -c 'print("agy")'` is refused where agy is installed, and
+`nice agy` everywhere. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
 function. The skill roots other vendors own (`.claude/skills`, ...) are refused to agy sessions
 only; a repository that tracks one is refused by the agy holder instead.
 
