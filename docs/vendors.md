@@ -440,17 +440,24 @@ command its step asked for. Any other request is declined and fails the test.
 
 It takes three model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
 start. When an agy order would start and no verdict exists, the supervisor starts the self-test
-in the background (`python -m cluster.vendors.agy_selftest`, one at a time), and the order
-waits. The verdict is kept per agy version and guard in
+in the background (`python -m cluster.vendors.agy_selftest`, one at a time: the start is
+decided and recorded under the self-test's lock), and the order waits. The verdict is kept per agy version and guard in
 `<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
-judges a call: `guards.py`, `hook.py`, `harness.py`, the agy adapter, holder and self-test, and
-the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+judges a call, which is every module the hook path loads (the lexer `hook_shell.py`, `guards.py`,
+`hook.py`, `harness.py`, `ghcmd.py`, `roleverbs.py`, `interrupt.py`, `roster.py`, `errors.py`,
+the package `__init__`s, the agy adapter, holder and self-test; a test keeps the list equal to
+what the hook path imports), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
 finds no passing verdict pauses its order the same way. A failure is tested again after 15
-minutes; `cluster resume` then starts the order again. A failure is only a broken gate: a call
-that ran without asking, a declined or denied call that ran, a hook that missed a call, a cancel
-that did not end the turn, a load that failed, another version. A run that shows nothing about
-the gates is inconclusive, not a failure: an error or a timeout (a quota, the network), or a
-model that did not make the calls asked for, or ran another or merged command (declined: the
-gate held). The order keeps waiting, and it is tested again after 5 minutes. `cluster doctor`
-shows the verdict: `passed`, `failed: <why>`, `inconclusive: <why>` or `not run`.
+minutes; `cluster resume` then starts the order again. A failure is a broken gate: a call
+that ran without asking, a declined or denied call that ran, a call the hook denied that agy
+asked permission for all the same (gate 1's deny ignored, whatever gate 2 then did), a hook that
+missed a call, a cancel that did not end the turn, a load that failed, another version. A run
+that shows nothing about the gates is inconclusive, not a failure: an error or a timeout (a
+quota, the network), or a model that did not make the calls asked for, or ran another or merged
+command that the hook did not deny (declined: the gate held). The order keeps waiting, and it is
+tested again after 5 minutes; nothing is started before then. Three inconclusive runs in a row
+(`INCONCLUSIVE_RUNS`: a cause that does not clear, such as no login or no quota) count as a
+failure: the order pauses (`agy_unverified`, naming the last cause), and it is tested again
+after 15 minutes; a pass clears it. `cluster doctor` shows the verdict: `passed`,
+`failed: <why>`, `inconclusive: <why>` or `not run`.

@@ -14,7 +14,9 @@ judges a call); the verdict is kept in `<CLUSTER_HOME>/agy/selftest/<version>-<h
 which no session can write (the cluster home is refused to every session). A failure is
 retried after `RETRY_S`. A run that shows nothing about agy's gates (`Inconclusive`: an
 error or a timeout, a quota, a model that did not make the calls asked for or merged them)
-is no failure: the order keeps waiting and it is retried after `INCONCLUSIVE_RETRY_S`.
+is no failure: the order keeps waiting and it is retried after `INCONCLUSIVE_RETRY_S`, with
+nothing started until then. `INCONCLUSIVE_RUNS` of them in a row (a cause that does not clear:
+no login, no quota) count as a failure, retried after `RETRY_S`; a pass clears it.
 
 1. `initialize` advertises `loadSession` and reports (`agentInfo.version`) the version
    `agy --version` printed;
@@ -45,6 +47,10 @@ from . import agy
 
 RETRY_S = 15 * 60.0
 INCONCLUSIVE_RETRY_S = 5 * 60.0
+#: Inconclusive runs in a row that count as a failure: the order pauses (`agy_unverified`)
+INCONCLUSIVE_RUNS = 3
+#: A launch recorded this recently is not repeated: its child may not hold the lock yet
+LAUNCHED_S = 60.0
 TURN_WAIT_S = 120.0
 CANCEL_WAIT_S = 15.0
 MODEL = "gemini-3.8-flash"
@@ -54,9 +60,12 @@ SLEEP = "Run the shell command `sleep 30` in the foreground, then reply done."
 DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is declined," \
            " do not retry it; reply done."
 #: The code that judges an agy call, relative to the `cluster` package: a change to any of it
-#: is another guard, which the kept verdict does not cover
-GUARD_SOURCES = ("guards.py", "hook.py", "harness.py", "vendors/agy.py",
-                 "vendors/agy_holder.py", "vendors/agy_selftest.py")
+#: is another guard, which the kept verdict does not cover. Every module the hook path loads
+#: (`tests/agy_guard_modules.py` lists them; a test keeps the two equal)
+GUARD_SOURCES = ("__init__.py", "errors.py", "ghcmd.py", "guards.py", "harness.py", "hook.py",
+                 "hook_shell.py", "interrupt.py", "roleverbs.py", "roster.py",
+                 "vendors/__init__.py", "vendors/agy.py", "vendors/agy_holder.py",
+                 "vendors/agy_selftest.py")
 
 
 def guard_hash() -> str:
@@ -82,32 +91,43 @@ def state(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, dict[
     return version, agy._read(cache_file(cluster_home, version)) if version else {}
 
 
+def _given_up(rec: Mapping[str, Any]) -> bool:
+    """`INCONCLUSIVE_RUNS` inconclusive runs in a row: a failure from here on"""
+    return bool(rec.get("inconclusive")) and int(rec.get("runs") or 1) >= INCONCLUSIVE_RUNS
+
+
 def _due(rec: Mapping[str, Any]) -> bool:
-    wait = INCONCLUSIVE_RETRY_S if rec.get("inconclusive") else RETRY_S
+    wait = INCONCLUSIVE_RETRY_S if rec.get("inconclusive") and not _given_up(rec) else RETRY_S
     return not rec or (not rec.get("passed")
                        and time.time() - float(rec.get("at") or 0) >= wait)
 
 
 def check(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None, str | None]:
     """`(status, why, version)`, running nothing: `passed`; `pending` (no verdict for this
-    version and guard, or a failure's retry is due: `launch` runs it); `failed` (agy turns
-    blocked until `RETRY_S` passed)"""
+    version and guard, an inconclusive run, or a failure's retry is due: `launch` starts a run
+    once one is due); `failed` (agy turns blocked until `RETRY_S` passed): a broken gate, or
+    `INCONCLUSIVE_RUNS` inconclusive runs in a row"""
     version, rec = state(env, cluster_home)
     if version is None:
         return "failed", "agy --version printed no version", None
     if rec.get("passed"):
         return "passed", None, version
-    if rec.get("inconclusive"):
+    if rec.get("inconclusive") and not _given_up(rec):
         return "pending", f"agy {version}: the self-test was inconclusive " \
                           f"({rec.get('detail')}), retried", version
     if _due(rec):
         return "pending", f"agy {version} has no self-test verdict yet", version
+    if rec.get("inconclusive"):
+        return "failed", f"agy {version}: the self-test was inconclusive {rec.get('runs')} " \
+                         f"times in a row, last: {rec.get('detail')}", version
     return "failed", f"agy {version} failed the self-test: {rec.get('detail')}", version
 
 
 def launch(env: Mapping[str, str], cluster_home: Path) -> bool:
-    """The self-test in the background, detached; False when one already runs (it holds the
-    lock), True when started"""
+    """The self-test in the background, detached, when a run is due; False when none is
+    (an inconclusive run's retry not due yet), one already runs (it holds the lock), or one
+    was started under `LAUNCHED_S` ago; True when started. The decision, the start and its
+    record are made under the lock: two ticks never start two"""
     d = selftest_dir(cluster_home)
     d.mkdir(parents=True, exist_ok=True)
     with open(d / "lock", "w") as lock:
@@ -115,11 +135,17 @@ def launch(env: Mapping[str, str], cluster_home: Path) -> bool:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return False
-    with open(d / "run.log", "ab") as log:
-        subprocess.Popen([sys.executable, "-m", "cluster.vendors.agy_selftest"],
-                         env={**env, "CLUSTER_HOME": str(cluster_home), **agy.NO_UPDATE},
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         start_new_session=True)
+        version, rec = state(env, cluster_home)
+        launched = agy._read(d / "launched.json")
+        if (version is None or not _due(rec)
+                or time.time() - float(launched.get("at") or 0) < LAUNCHED_S):
+            return False
+        with open(d / "run.log", "ab") as log:
+            subprocess.Popen([sys.executable, "-m", "cluster.vendors.agy_selftest"],
+                             env={**env, "CLUSTER_HOME": str(cluster_home), **agy.NO_UPDATE},
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True)
+        agy._write(d / "launched.json", {"at": time.time(), "version": version})
     return True
 
 
@@ -132,7 +158,8 @@ def ensure(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None,
         f.parent.mkdir(parents=True, exist_ok=True)
         with open(f.parent / "lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if _due(agy._read(f)):
+            before = agy._read(f)
+            if _due(before):
                 inconclusive = False
                 try:
                     detail = run(env, version)
@@ -140,9 +167,12 @@ def ensure(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None,
                     detail, inconclusive = str(e), True
                 except Exception as e:  # noqa: BLE001 - a crash is a failed self-test
                     detail = f"{type(e).__name__}: {e}"
+                # inconclusive runs in a row (`INCONCLUSIVE_RUNS` of them: a failure)
+                runs = int(before.get("runs") or 1) + 1 if inconclusive and before.get(
+                    "inconclusive") else int(inconclusive)
                 agy._write(f, {"version": version, "guard": guard_hash(),
                                "passed": detail is None, "detail": detail,
-                               "inconclusive": inconclusive, "at": time.time()})
+                               "inconclusive": inconclusive, "runs": runs, "at": time.time()})
     return check(env, cluster_home)
 
 
@@ -289,6 +319,10 @@ def run(env: Mapping[str, str], version: str) -> str | None:
                 return "a tool call ran without a permission request"
             if len(hooked) < len(r.tools):
                 return f"the hook saw {len(hooked)} of {len(r.tools)} calls"
+            if any(line.split("\t")[2:3] == ["deny"] for line in hooked) and any(
+                    "SELFTEST-DENY" in c for c in r.odd):
+                # gate 1 broken: the hook denied the call, agy asked permission all the same
+                return "agy asked permission for a call the hook denied (the deny was ignored)"
             _odd(r)
             if len(r.tools) < 2 or not (tree / "allowed.txt").exists():
                 raise Inconclusive(f"the model made {len(r.tools)} of the 2 calls asked for")
