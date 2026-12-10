@@ -188,10 +188,13 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
   }
 
   // -- sessions: start context against target, last wake cost
+  // the vendors whose CLI reports usage once per turn, never per model call
+  // (`vendors.PER_TURN_USAGE`, kept equal by test_ui): their per-call numbers are `n/a`
+  var PER_TURN_USAGE = ["agy"];
   function sessionRows(sessions) {
     return sessions.map(function (s) {
       // a vendor that reports a turn's sum only (agy): no first call, no calls per wake
-      var perCall = s.per_call_usage !== false;
+      var perCall = PER_TURN_USAGE.indexOf(s.vendor || "claude") < 0;
       var over = perCall && s.start_context !== null && s.start_context_target && s.start_context > s.start_context_target;
       var u = s.usage || {};
       var flags = [];
@@ -206,7 +209,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
                        text: (perCall ? num(s.start_context) : "n/a") + " / " + num(s.start_context_target)})),
         td(el("span", {title: perCall ? "API calls, reads (input + cache read + cache write)"
                          : "n/a: " + s.vendor + " reports usage per turn, not per model call",
-                       text: s.per_call_usage === false ? "n/a"
+                       text: !perCall ? "n/a"
                          : (s.last_wake_calls === null ? "–" : s.last_wake_calls) + " calls, " + num(s.last_wake_reads)})),
         td(el("span", {cls: "mono", title: "last turn: input / cache read / cache write / output",
                        text: [u.input, u.cache_read, u.cache_write, u.output].map(num).join(" / ")})),

@@ -130,7 +130,6 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
             "prices": table.describe(), "cost": cost,
             "sessions": [{"session_id": s["session_id"], "role": s["role"],
                           "task_id": s["task_id"], "state": s["state"], "vendor": s["vendor"],
-                          "per_call_usage": vendors.per_call_usage(s["vendor"]),
                           "usage": telemetry.session_usage(s["usage"]),
                           "subagents": tel["subagents"].get(s["session_id"]),
                           **tel["sessions"][s["session_id"]]} for s in srows]}
@@ -398,7 +397,7 @@ def render(r: dict[str, Any]) -> str:
     sess = [[s["session_id"], s["role"], str(s["resumes"]),
              "-" if s["resume_cache_writes"] is None
              else " ".join(_k(n) for n in s["resume_cache_writes"]) or "none",
-             *_usage_cells(s["usage"], s.get("per_call_usage", True))] for s in r["sessions"]]
+             *_usage_cells(s["usage"], vendors.per_call_usage(s["vendor"]))] for s in r["sessions"]]
     out += ["", "Sessions (resume writes: cache write of the first call after each resume)"]
     out += _table(["session", "role", "resumes", "resume writes", *USAGE_HEAD], sess)
     if r.get("cost") is not None:

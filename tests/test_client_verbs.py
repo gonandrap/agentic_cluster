@@ -481,7 +481,7 @@ def test_status_live_count_held_queue_and_clusters(cli, conn):
     assert c1["tasks"][0]["sessions"][0]["session_id"] == "s-w"
     assert set(c1["tasks"][0]["sessions"][0]) == {
         "session_id", "role", "state", "start_context", "last_wake_calls", "last_wake_reads",
-        "usage", "cache_hit_rate", "resumes", "resume_cache_writes", "vendor", "per_call_usage"}
+        "usage", "cache_hit_rate", "resumes", "resume_cache_writes", "vendor"}
     assert c1["questions"][0]["question_id"] == "q-1"
     assert out["projects"]["other"]["held"] == ["x-1"]
     code, one = cli("status", "--project", "other")

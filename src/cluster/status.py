@@ -8,7 +8,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, db, graph, leadview, machines, prices, stalls, telemetry, vendors, whyheld
+from . import CONTRACT, db, graph, leadview, machines, prices, stalls, telemetry, whyheld
 from . import questions as qmod
 from .errors import VerbError
 
@@ -31,7 +31,7 @@ def vendor_of(row: sqlite3.Row) -> str:
 
 def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": row["session_id"], "role": row["role"], "state": row["state"],
-            "vendor": vendor_of(row), "per_call_usage": vendors.per_call_usage(vendor_of(row)),
+            "vendor": vendor_of(row),
             "start_context": row["start_context"], "last_wake_calls": row["last_wake_calls"],
             "last_wake_reads": row["last_wake_reads"], "usage": _json(row["usage"]),
             **(extra or {})}

@@ -548,21 +548,27 @@ def test_reconcile_staleness(conn, cluster_home):
     assert store.open_readonly(cluster_home / "cluster.db") is not None
 
 
-def test_a_session_row_says_whether_its_vendor_counts_per_call(conn, cluster_home):
-    from cluster import vendors
-
-    rows = {}
+def test_a_session_row_adds_no_key_for_per_turn_usage(conn, cluster_home):
+    """A Claude session's object is the golden set; an agy one is the same set, its vendor
+    telling the UI the per-call numbers are `n/a`"""
+    golden = {"session_id", "role", "state", "start_context", "last_wake_calls",
+              "last_wake_reads", "usage", "vendor"}
     for vendor in ("claude", "agy"):
         row = conn.execute(
             "SELECT 's-1' AS session_id, 'worker' AS role, 'idle' AS state, ? AS vendor,"
             " NULL AS start_context, NULL AS last_wake_calls, NULL AS last_wake_reads,"
             " NULL AS usage", (vendor,)).fetchone()
-        rows[vendor] = status._session(row)
-    assert rows["claude"]["per_call_usage"] is True
-    assert rows["agy"]["per_call_usage"] is False
-    assert vendors.per_call_usage("agy") is False
+        got = status._session(row)
+        assert set(got) == golden and got["vendor"] == vendor
 
 
 def test_the_page_shows_n_a_for_a_vendor_without_per_call_usage():
     html = server.page_html().decode()
-    assert "s.per_call_usage === false" in html and '"n/a"' in html
+    import json
+    import re
+
+    from cluster import vendors
+
+    listed = re.search(r"var PER_TURN_USAGE = (\[[^\]]*\]);", html)
+    assert listed and set(json.loads(listed.group(1))) == set(vendors.PER_TURN_USAGE)
+    assert 'perCall ? num(s.start_context) : "n/a"' in html
