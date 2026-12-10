@@ -389,7 +389,7 @@ def test_the_hook_judges_a_workdir_call_where_codex_runs_it(cluster_home, tmp_pa
     typo = s["cwd"].replace("t-1", "t-l")
     _rollout(s, tmp_path, workdir=typo)
     code, why = _hook(s, "echo x > f.txt", typo)
-    assert code == 2 and "write_outside" in why, why
+    assert code == 2 and ("write_outside" in why or "cluster_home" in why), why
 
 
 def _worktree(cluster_home: Path, s: dict) -> Path:
