@@ -9,6 +9,7 @@ A bundle is a directory `{manifest.json, agents/<role>.md}`; installed bundles l
 """
 
 import copy
+import functools
 import json
 import os
 import re
@@ -684,6 +685,16 @@ class VendorFacts:
     #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
     #: of its shell's environment, and so never expanded by the guard for its sessions
     shell_scrub: tuple[str, ...] = ()
+    #: Where the bare CLI name is text, not a command: (program, options) means the word
+    #: right after one of `options` of an unknown program `program` (`pytest -k agy`). Fail
+    #: closed: everywhere else an unknown program's word `cli` is run (`make agy`, `nice agy`,
+    #: `uv run agy`), and a path to it (`./agy`) always. The programs with rules of their own
+    #: (`grep`, `rg`, `git log`, `echo`, `cat`, `ls`, ...) judge their arguments themselves
+    text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
+    #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
+    #: holding one (agy: `vendor_files_in_tree`)
+    session_roots: tuple[str, ...] = ()
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
@@ -696,8 +707,29 @@ VENDOR_FACTS = {
                                ".gemini/.env"),
                        tree_roots=(".agents", ".agent", "_agents", "_agent",
                                    ".claude/skills", ".gemini/skills", ".cursor/skills"),
-                       shell_scrub=("CLAUDE_CONFIG_DIR",)),
+                       shell_scrub=("CLAUDE_CONFIG_DIR",),
+                       text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m"))),
+                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills")),
 }
+
+#: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
+#: bin dirs, and the user's own (under the session's user home)
+INSTALL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+HOME_INSTALL_DIRS = (".local/bin", "bin")
+
+
+@functools.lru_cache(maxsize=64)
+def cli_installed(cli: str, path: str, user_home: str = "") -> bool:
+    """`cli` is installed: an executable on `path` (the hook's PATH, which is the
+    supervisor's, where it resolves the CLI) or in an install dir (`INSTALL_DIRS`, and
+    `HOME_INSTALL_DIRS` under `user_home`). The one answer the guard uses (once per hook
+    process)"""
+    if shutil.which(cli, path=path) is not None:
+        return True
+    dirs = [*INSTALL_DIRS, *(f"{user_home.rstrip('/')}/{d}" for d in HOME_INSTALL_DIRS
+                             if user_home.startswith("/"))]
+    return any(os.path.isfile(f"{d}/{cli}") and os.access(f"{d}/{cli}", os.X_OK)
+               for d in dirs)
 
 #: Guard inputs a session's shell has, with the value the guard got them as: the guard
 #: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset

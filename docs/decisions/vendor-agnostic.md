@@ -252,11 +252,23 @@ and `vendor_config` need agy on the hook's PATH (looked up once per hook process
 session. Without agy, `agy` names nothing that can start an unharnessed session, and a root in
 a tree is loaded by nothing, so refusing them only blocks ordinary work (`pytest -k agy`, a
 package named `_agent`). The trees stay safe if agy is installed later: the holder checks
-every tree for a root at start and at each turn's end, and pauses the order
-(`vendor_files_in_tree`). `~/.gemini`, the agy state and agy's logins hold a user's credentials
-whether or not agy is installed, so `vendor_dir` and `credentials` stay unconditional.
-`vendor_config` is the holder's own declaration (`agy.LOADED_ROOTS`, at a tree's top level only)
-and never refuses a removal: deleting a root is how its pause is cleared.
+every tree for a root at start, before each prompt, after each tool call's result and at
+each turn's end, and pauses the order (`vendor_files_in_tree`). `~/.gemini`, the agy state
+and agy's logins hold a user's credentials whether or not agy is installed, so `vendor_dir`
+and `credentials` stay unconditional. `vendor_config` is the holder's own declaration
+(`agy.LOADED_ROOTS`, at a tree's top level only) and never refuses a removal: deleting a root
+is how its pause is cleared.
+
+Where agy is installed, both rules fail closed. An unknown program's bare `agy` is run unless
+`VendorFacts.text_args` names the position as text (`pytest -k agy`): a list of the programs
+that run their arguments could never be whole (`nice`, `sudo`, `xargs`, `make`, `uv run`, ...).
+A writer with a target that may be a directory has each source judged at
+`<target>/<its name>`. Where the guard cannot judge a route at all (an archive, a checkout),
+the holder's check after each tool call is the control, and the guard refuses the obvious
+forms only. The cost: `make agy` and `python3 -c 'print("agy")'` are refused where agy is
+installed. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
+function. The skill roots other vendors own (`.claude/skills`, ...) are refused to agy sessions
+only; a repository that tracks one is refused by the agy holder instead.
 
 **V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan
