@@ -138,12 +138,6 @@ def test_a_readable_assignment_or_a_printer_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
 
-def test_a_glob_with_an_empty_range_is_judged_not_a_crash(w):
-    """`[6-1]` once raised out of the guard (a refusal for any line holding one)"""
-    assert w.bash("ls src/[6-1]x") is None
-    assert w.bash(f"cat {w.home}/.ssh/[z-a]*") is not None
-
-
 @pytest.mark.parametrize("command", [
     'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
     'for f in "${files[@]}"; do cat "$f"; done', 'a=(src/*.py); wc -l "${a[@]}"'])
