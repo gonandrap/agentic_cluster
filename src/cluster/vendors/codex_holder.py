@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster codex-holder <dir>`: the one process that holds a Codex session (docs/vendors.md 5.1)
 
 It exists because the approval gate is a request from the app-server to a connected client,
@@ -7,7 +8,7 @@ the `Rpc` class: the only part that knows the transport) in the session's tree w
 `CODEX_HOME=<dir>/home`, and:
 
 - start: writes the session's CODEX_HOME (`codex.write_home`) with the hook carrying the
-  guard's environment (`holder.guard_env`, the same one gate 2 uses); `initialize`;
+  guard inputs (`harness.guard_inputs`, the same ones gate 2 uses); `initialize`;
   `hooks/list`, trusts the cluster's hook (`[hooks.state] trusted_hash`) and lists again: it
   must be listed trusted and enabled with the cluster's command; `thread/start` with the role
   prompt and the tree's AGENTS.md (`developerInstructions`), or `thread/resume` of the stored
@@ -53,6 +54,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
 
+from .. import harness
 from . import codex, holder
 
 POLL_S = 0.1
@@ -228,8 +230,8 @@ class Holder(holder.Base):
 
     def setup(self) -> None:
         s = self.spec
-        s["guard_env"] = holder.guard_env(os.environ)  # the hook's and gate 2's, alike
-        self.save(guard_env=s["guard_env"])
+        s["guard"] = harness.guard_inputs(os.environ)  # the hook's and gate 2's, alike
+        self.save(guard=s["guard"])
         home = codex.codex_home(self.d)
         try:
             codex.write_home(home, s, codex.hooks_json(s))
@@ -568,3 +570,8 @@ def main(_verb: str, argv: list[str]) -> int:
             h.save(status="stopped")
             (d / "stop").unlink(missing_ok=True)
     return 0
+
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the hooks then allow nothing (`hook.complete`)
+END_OF_MODULE = True
