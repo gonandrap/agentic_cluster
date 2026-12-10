@@ -663,11 +663,12 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
             else:
                 part += re.escape(c)
             i += 1
+        try:
+            re.compile(part)
+        except re.error:  # `[6-1]`, `[!z-a]`: a bracket not translated exactly reaches any name
+            part = "[^/]*"
         out.append(part)
-    try:
-        return re.compile("/".join(out), re.IGNORECASE)
-    except re.error:  # `[6-1]`: a range no character is in; the shells match nothing with it
-        return re.compile(r"(?!)")
+    return re.compile("/".join(out), re.IGNORECASE)
 
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
