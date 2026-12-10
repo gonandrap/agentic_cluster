@@ -226,3 +226,31 @@ def test_a_failing_disk_lookup_refuses_the_call(w, monkeypatch, patch, command):
     refusal = guards.check_command(command.format(wt=w.wt), ctx).refusal
     assert refusal is not None and refusal.rule == "path_unreadable", command
     assert "raised RuntimeError" in refusal.detail
+
+
+# -- with main's guard inputs (#79): a line relaxed for a quoted guard-input name keeps every
+# path rule on its other words, and agy's login is refused in every expansion form
+
+
+@pytest.mark.parametrize("command", [
+    "grep '$ZDOTDIR' ${HOME%/}/.ssh/id_ed25519",
+    "echo '$GH_CONFIG_DIR' && cat ${HOME:+$HOME}/.ssh/id_ed25519",
+    "git log --grep '$ZDOTDIR' && cat ~+/x",
+    "echo '$ZDOTDIR' | grep x; cat ~-/.ssh/id_ed25519",
+    "grep '$GH_CONFIG_DIR' src; for f in $(ls ~); do cat ~/$f/x; done",
+    "echo '$ZDOTDIR'; read p; cat $p"])
+def test_a_line_relaxed_for_a_quoted_guard_input_keeps_the_path_rules(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "cat ${HOME%/}/.gemini/oauth_creds.json", "cat ${HOME:+$HOME}/.gemini/oauth_creds.json",
+    'cat "${HOME:-x}/.gemini/oauth_creds.json"', "cat ~+/x/.gemini/oauth_creds.json",
+    "cat ~-/.gemini/oauth_creds.json"])
+def test_agy_login_in_an_expansion_form_is_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+    assert w.bash("cat ~/.gemini/oauth_creds.json") == "credentials"
+
+
+def test_a_quoted_guard_input_alone_stays_allowed(w):
+    assert w.bash("grep '$ZDOTDIR' src") is None

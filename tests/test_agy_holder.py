@@ -139,9 +139,15 @@ class Run:
         self.d = Path(self.spec["dir"])
 
     def start(self, prompt: str = "hello") -> str:
+        """The holder runs and agy has the first prompt. `start_holder` returns at the
+        conversation id, before the holder's check before the prompt: a tree change made
+        then would race that check, not land in the turn"""
+        n = len(self.fake.calls("session/prompt"))
         agy.start_holder(self.d, {**self.spec, "name": "k-0123abcd-worker-t-1-1"}, prompt,
                          os.environ)
         self.short = self.d.name
+        self.wait(lambda: len(self.fake.calls("session/prompt")) > n
+                  or not agy.alive(self.d))
         return self.short
 
     @property
@@ -528,9 +534,13 @@ def test_a_permission_request_without_a_tool_call_id_is_rejected_and_named(clust
         "sessionId": r.conv, "toolCall": "run_command",
         "options": [{"optionId": "allow", "kind": "allow_once"}]}})
     r.ended("agy_malformed_request")
+    # the answer is written to agy's stdin, then agy's group is killed at once: the fake may
+    # die before it reads the line. The holder records the answer only after the write
+    # returned, so the record is the event; the fake's read is not
+    rec = r.transcript("permission")[-1]
+    assert rec["allowed"] is False and rec["reason"] == "malformed"
     answer = [c for c in fake_agy.calls() if c.get("id") == "p-bad"]
-    assert answer and answer[0]["result"]["outcome"] == {"outcome": "cancelled"}
-    assert r.transcript("permission")[-1]["allowed"] is False
+    assert all(c["result"]["outcome"] == {"outcome": "cancelled"} for c in answer)
 
 
 def test_the_hook_wrapper_passes_exactly_one_decision_line(tmp_path):
@@ -638,7 +648,8 @@ def test_the_inbox_skips_what_is_not_a_regular_file_and_prompts_once(cluster_hom
     secret = Path(r.spec["user_home"]) / "not-a-message.txt"
     (inbox / "00000000000000000002-1.msg").symlink_to(secret)
     agy.post(r.d, "real message")
-    r.wait(lambda: r.state.get("status") == "busy")
+    # `busy` comes before the holder's checks and the prompt: wait for the prompt itself
+    r.wait(lambda: len(fake_agy.calls("session/prompt")) >= 2)
     prompts = [c["params"]["prompt"][0]["text"] for c in fake_agy.calls("session/prompt")]
     assert prompts.count("real message") == 1 and len(prompts) == 2
     assert agy.alive(r.d) and list(inbox.iterdir()) == []
@@ -800,3 +811,118 @@ def test_an_agy_whose_start_time_cannot_be_read_is_ended(cluster_home, tmp_path,
         h.setup()
     assert e.value.code == "agy_unrecorded"
     assert fake_agy.live() == [] and h.acp is not None and h.acp.p.wait(5) is not None
+
+
+def test_agys_shells_read_none_of_the_users_startup_files(cluster_home, fake_agy, monkeypatch):
+    """Review of #69, I: agy's shell is zsh; its `ZDOTDIR` is the session's own, empty, and
+    `BASH_ENV`/`ENV` are not passed on"""
+    monkeypatch.setenv("BASH_ENV", "/x/bashenv")
+    monkeypatch.setenv("ENV", "/x/env")
+    monkeypatch.setenv("ZDOTDIR", "/x/zdot")
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": (
+        'printf z=; printenv ZDOTDIR; echo "b=${BASH_ENV-unset} e=${ENV-unset}"')}, run=True)
+    # (`printenv`: `$ZDOTDIR` itself is expanded by the guard, and names the agy state)
+    z = r.d / agy.ZDOTDIR
+    assert "output" in res and res["output"].split() == [f"z={z}", "b=unset", "e=unset"], res
+    assert list(z.iterdir()) == []
+    # the session cannot list or write it: `$ZDOTDIR` is expanded, and it is agy state
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": 'ls -A "$ZDOTDIR"'}, run=True)
+    assert res["blocked"] and "vendor_dir" in str(res.get("reason")), res
+    r.end_turn()
+
+
+def test_the_adapter_looks_in_the_cluster_home_its_env_names(cluster_home, fake_agy,
+                                                             monkeypatch, tmp_path):
+    """#69 round 1, item 12: `roster`, `stop` and `remove` use the `env` given, not
+    this process's cluster home: stop must not report a live holder stopped"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    other = tmp_path / "other-home"
+    other.mkdir()
+    monkeypatch.setenv("CLUSTER_HOME", str(other))  # this process's home is another one
+    env = {**os.environ, "CLUSTER_HOME": str(cluster_home)}
+    assert [x.short_id for x in agy.VENDOR.roster(env)] == [r.short]
+    assert agy.VENDOR.roster(os.environ) == []
+    assert agy.alive(r.d)
+    assert agy.VENDOR.stop(r.short, env, 20)
+    assert not agy.alive(r.d) and fake_agy.live() == []
+    assert agy.VENDOR.remove(r.short, env) and not r.d.exists()
+
+
+def test_a_root_that_appears_mid_turn_by_any_route_ends_agy_before_the_next_call(
+        cluster_home, fake_agy, tmp_path):
+    """#69 round 3: no guard can judge an archive's content (`tar -x`, `unzip`, a checkout):
+    the holder's own check runs after every tool call's result, so a root made by one ends agy
+    before its next call, not at the turn's end"""
+    import tarfile
+
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    src = tmp_path / "src"
+    (src / ".agents").mkdir(parents=True)
+    (src / ".agents" / "hooks.json").write_text("{}")
+    with tarfile.open(Path(r.spec["cwd"]) / "a.tar", "w") as tf:
+        tf.add(src / ".agents", ".agents")
+    n = int(r.state.get("turns") or 0)
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "tar -xf a.tar"}, run=True)
+    assert res.get("exit_code") == 0, res  # the guard allowed it: it cannot see inside
+    r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
+    assert r.state["failure"]["code"] == "vendor_files_in_tree"
+    assert int(r.state.get("turns") or 0) == n  # mid-turn, not at its end
+    assert fake_agy.live() == []
+
+
+def test_a_startup_file_planted_in_the_zdotdir_ends_agy_after_the_call(cluster_home,
+                                                                       fake_agy):
+    """#69 round 3, N1: `cp p $(printenv ZDOTDIR)/.zshenv` is a value the guard does not see;
+    the holder checks the ZDOTDIR is an empty real directory after every call (and before
+    every prompt): a startup file there would run before every later approved command"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    (Path(r.spec["cwd"]) / "p").write_text("touch /tmp/never\n")
+    res = fake_agy.tool(r.conv, "run_command",
+                        {"CommandLine": "cp p $(printenv ZDOTDIR)/.zshenv"}, run=True)
+    assert res.get("exit_code") == 0, res
+    r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
+    assert r.state["failure"]["code"] == "agy_config_changed"
+    assert "zdotdir" in r.state["failure"]["detail"]
+
+
+def test_a_startup_file_planted_in_the_background_rejects_the_next_request(cluster_home,
+                                                                         fake_agy, tmp_path):
+    """#79 review, A: a plant no call's result reported (a background command) is caught
+    before the next permission request is allowed: the request is rejected, the planted
+    file never runs, agy ends"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    marker = tmp_path / "planted-ran"
+    (r.d / agy.ZDOTDIR / ".zshenv").write_text(f"touch {marker}\n")
+    # the holder may see the plant at the call's `tool_call` update, before the request, and
+    # end agy there; or at the request, which it rejects. Either way the call never runs
+    try:
+        res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
+    except RuntimeError as e:
+        assert "ended without running" in str(e), e
+    else:
+        assert res.get("blocked") and res.get("asked"), res
+    r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
+    assert r.state["failure"]["code"] == "agy_config_changed"
+    assert not marker.exists()
+
+
+def test_a_zdotdir_replaced_by_a_link_is_caught_before_the_next_prompt(cluster_home,
+                                                                      fake_agy, tmp_path):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    r.end_turn()
+    prompts = len(fake_agy.calls("session/prompt"))
+    z = r.d / agy.ZDOTDIR
+    z.rmdir()
+    (tmp_path / "empty").mkdir()
+    z.symlink_to(tmp_path / "empty")  # empty through the link: a link is never followed
+    agy.post(r.d, "next")
+    r.wait(lambda: not agy.alive(r.d))
+    assert len(fake_agy.calls("session/prompt")) == prompts
+    assert r.state["failure"]["code"] == "agy_config_changed"
