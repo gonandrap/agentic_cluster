@@ -706,7 +706,7 @@ def test_the_reader_posts_its_end_whatever_ends_it():
 
     rpc = codex_holder.Rpc.__new__(codex_holder.Rpc)
     rpc.inbox = __import__("queue").Queue()
-    rpc.p = type("P", (), {"stdout": Boom()})()
+    setattr(rpc, "p", type("P", (), {"stdout": Boom()})())  # noqa: B010 - a stand-in process
     rpc._read()
     end = rpc.inbox.get_nowait()
     assert isinstance(end, codex_holder.ReaderFailure)
