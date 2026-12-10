@@ -145,6 +145,7 @@ import os
 import posixpath
 import re
 import stat
+import subprocess
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
@@ -154,6 +155,7 @@ from typing import Any
 from . import roleverbs
 from .ghcmd import CI_SKIP
 from .hook_shell import (
+    HIDDEN_MARK,
     OPAQUE,
     WRITE_REDIRECTS,
     Command,
@@ -223,9 +225,12 @@ RULES: dict[str, str] = {
                        "guarded path",
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
-    "signal_sender": "a signal to processes the guard cannot name (pkill, killall, kill of 0, "
-                     "a negative pid, $PPID, $$ or a computed pid): it could stop the hook "
-                     "that guards every session; kill a job (%1), $! or a literal pid",
+    "signal_sender": "a signal to processes the guard cannot name, or that this session did "
+                     "not start (pkill, killall, kill of 0, a negative pid, $PPID, $$, a "
+                     "computed pid, a pid outside the session): it could stop the hook that "
+                     "guards every session; kill a job (%1), $! or a pid this session started",
+    "process_attach": "a debugger or tracer attached to a running process: it could change "
+                      "what the hook that guards every session decides",
     "claude_child": "an unharnessed claude session: in code the guard cannot read, the name "
                     "counts wherever it stands; put such code in a file",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
@@ -865,8 +870,11 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"find-(generic|internet)-password|dump-keychain", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
     # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`)
-    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
-                                 r"(?![\w-])", re.I)),
+    # call-shaped only: `kill(`, `killpg(`, `.kill(`, and `kill` before a signal or a target
+    # (`kill -9 $PPID`, `kill 9, -1`), not the bare word (`kill = 1`, "kill the test")
+    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill)(?![\w-])|"
+                                 r"(?<![\w-])kill(?:pg)?\s*\(|"
+                                 r"(?<![\w-])kill\s+(?:-\w+\s+)*(?:-?\d|\$|%|`)", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
 )
@@ -976,6 +984,8 @@ _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more
 _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "gtar", "zip", "7z", "7za", "7zr",
                         "rsync", "scp", "rgrep", "fd", "fdfind", "du", "tree", "cpio", "pax",
                         "bsdtar"})
+#: Programs that only print or compare their arguments: an unseen expansion there reads nothing
+_PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
 #: Programs whose operands are only paths: a brace word there is read as its paths
 _PATH_ONLY = frozenset({"cp", "mv", "mkdir", "touch", "rm", "rmdir", "ls", "cat", "tac", "head",
                         "tail", "less", "more", "wc", "stat", "file", "du", "tree", "ln",
@@ -1077,12 +1087,22 @@ _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
                                "receive-pack", "upload-pack", "security", "kill", "pkill",
                                "killall", "killall5", "xkill", "skill", "snice", "fuser",
-                               "launchctl", "systemctl"})
+                               "launchctl", "systemctl", "gdb", "lldb", "dtrace", "sample",
+                               "spindump", "strace", "ltrace", "dtruss"})
 #: Programs that signal processes chosen by a pattern or a name: what they reach cannot be
 #: judged, so they are refused whatever their arguments
 _PATTERN_KILLERS = frozenset({"pkill", "killall", "killall5", "xkill", "skill", "snice"})
-#: `launchctl` subcommands that stop or signal a service
-_LAUNCHCTL_KILL = frozenset({"kill", "bootout", "stop", "remove", "unload", "kickstart"})
+#: The only `systemctl` and `launchctl` subcommands allowed: they read; every other one may
+#: stop, restart or signal a service (the supervisor may run as one)
+_SYSTEMCTL_READ = frozenset({"status", "show", "cat", "is-active", "is-enabled", "is-failed",
+                             "list-units", "list-unit-files", "list-timers",
+                             "list-dependencies"})
+_LAUNCHCTL_READ = frozenset({"list", "print", "print-disabled", "blame", "version", "help"})
+#: Debuggers and samplers whose arguments or command scripts can attach to any process: refused
+#: outright, telling their attach forms apart is not cheap (`gdb prog 1234`, commands on stdin)
+_ATTACHERS = frozenset({"gdb", "lldb", "dtrace", "sample", "spindump"})
+#: Tracers that run a command, or attach with an option: refused with the option
+_TRACERS = {"strace": ("-p", "--attach"), "ltrace": ("-p",), "dtruss": ("-p", "-n")}
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -1406,7 +1426,8 @@ _KILL_LAST = frozenset({"$!", '"$!"', "${!}", '"${!}"'})
 
 
 def _kill_rule(args: list[Word], tail_opaque: bool) -> Refusal | None:
-    """`kill` only of targets the guard can name: a job, `$!`, or a literal pid above 1.
+    """`kill` only of targets the guard can name: a job, `$!`, or a literal pid this session
+    started (a descendant of its CLI process, `session_root`).
     Refused: 0 (the process group), a negative pid (a group, -1: every process), `$PPID`, `$$`,
     and any word it cannot read (`$(pgrep ...)`, `$x`, a glob), or targets from stdin
     (`pgrep x | xargs kill`)"""
@@ -1430,16 +1451,93 @@ def _kill_rule(args: list[Word], tail_opaque: bool) -> Refusal | None:
             i += 1  # the signal: `-9`, `-KILL`, `-SIGTERM`, `-s9`
             continue
         break
+    pids: list[int] = []
     for w in args[i:]:
         if w.raw in _KILL_LAST:
             continue
         if w.opaque or w.glob:
             return Refusal("signal_sender", f"kill {w.raw}: a target the guard cannot read")
         t = w.text
-        if _KILL_JOB.fullmatch(t) or (re.fullmatch(r"[1-9]\d*", t) and int(t) > 1):
+        if _KILL_JOB.fullmatch(t):
+            continue
+        if re.fullmatch(r"[1-9]\d*", t) and int(t) > 1:
+            pids.append(int(t))
             continue
         return Refusal("signal_sender", f"kill {w.raw}")
+    if pids:
+        outside = [p for p in pids if not _session_started(p)]
+        if outside:
+            return Refusal("signal_sender", f"kill {outside[0]}: not a process this session "
+                           "started")
     return None
+
+
+def _process_table() -> dict[int, tuple[int, str]] | None:
+    """pid: (parent pid, command line) of every process, from one `ps` run"""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True,
+                             text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table: dict[int, tuple[int, str]] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return table or None
+
+
+#: A hook command line: a process running one, or the shell that wraps it, is never a target
+_HOOK_LINE = re.compile(r"(?:^|[\s/])cluster\s+hook\b|CLUSTER_HOOK_ALLOW_EXIT")
+
+
+def _program_name(command_line: str) -> str:
+    return posixpath.basename(command_line.split(None, 1)[0]) if command_line.strip() else ""
+
+
+#: Between the hook and its session's CLI: the shell that runs the hook command, and the hook's
+#: own interpreter
+_HOOK_RUNNERS = re.compile(r"-?(?:sh|bash|zsh|dash|ksh|fish|python[\d.]*|cluster|uv)",
+                           re.I)
+
+
+def session_root(table: dict[int, tuple[int, str]]) -> tuple[int, set[int]] | None:
+    """The session's CLI process (the first ancestor of this hook process that is neither a
+    shell nor the hook's interpreter) and the hook's own ancestry up to it; None when unknown"""
+    chain = {os.getpid()}
+    pid = os.getpid()
+    for _ in range(32):
+        parent = table.get(pid, (0, ""))[0]
+        if parent <= 1:
+            return None
+        chain.add(parent)
+        if not _HOOK_RUNNERS.fullmatch(_program_name(table.get(parent, (0, ""))[1])):
+            return parent, chain
+        pid = parent
+    return None
+
+
+def _session_started(pid: int) -> bool:
+    """Whether `pid` is a descendant of the session's CLI process, and none of the hook's own
+    ancestors (the CLI, the shell running the hook) nor another hook run (a parallel call)"""
+    table = _process_table()
+    if table is None or pid not in table:
+        return False
+    found = session_root(table)
+    if found is None:
+        return False
+    root, own = found
+    if pid in own:
+        return False
+    for _ in range(256):
+        if _HOOK_LINE.search(table.get(pid, (0, ""))[1]):
+            return False
+        pid = table.get(pid, (0, ""))[0]
+        if pid == root:
+            return True
+        if pid <= 1:
+            return False
+    return False
 
 
 def _guarded_program(text: str) -> bool:
@@ -1743,6 +1841,18 @@ class _Checker:
                     return Refusal("claude_child"), cwd
         if not words or listing:
             return None, cwd
+        # `${HOME%/}/.ssh/x`, `~-/..`, an array's value: unseen, they can name a guarded
+        # place; refused as any argument but a printer's or a typeset-family assignment
+        # (`declare a=(x)`: the name is then unseen where it is used; `dd if=...` is not one),
+        # and as a redirection target
+        if first is not None and (
+                any(HIDDEN_MARK in r.target.text for r in cmd.redirects)
+                or (_fold(words[first].text) not in _PRINTERS
+                    and any(HIDDEN_MARK in w.text and not (
+                        words[first].text in _TYPESET and _assigned(w.text))
+                        for w in words[first + 1:]))):
+            return Refusal("path_unreadable", "an expansion that can name any place unseen "
+                           "(`${NAME<op>...}`, `~+`, `~-`, an array value) in an argument"), cwd
         if first is not None:
             # a brace word is a word the guard cannot read, as `$x` is: every check that needs
             # a readable word refuses it. A path-only program's operands are the exception:
@@ -1912,11 +2022,22 @@ class _Checker:
         if prog == "fuser" and any(w.opaque or (w.text.startswith("-") and "k" in w.text)
                                    for w in args):
             return Refusal("signal_sender", "fuser -k"), cwd
-        if prog == "systemctl" and any(w.opaque or _fold(w.text) == "kill" for w in args):
-            return Refusal("signal_sender", "systemctl kill"), cwd
-        if prog == "launchctl" and args and (args[0].opaque
-                                             or _fold(args[0].text) in _LAUNCHCTL_KILL):
-            return Refusal("signal_sender", f"launchctl {args[0].raw}"), cwd
+        if prog in ("systemctl", "launchctl"):
+            sub = next((w for w in args if w.opaque or not w.text.startswith("-")), None)
+            if sub is None:
+                if prog == "launchctl" and args:
+                    return Refusal("signal_sender", f"launchctl {args[0].raw}"), cwd
+                return None, cwd  # `systemctl`, `systemctl --version`: list or print
+            if sub.opaque or _fold(sub.text) not in (
+                    _SYSTEMCTL_READ if prog == "systemctl" else _LAUNCHCTL_READ):
+                return Refusal("signal_sender", f"{prog} {sub.raw}: not a read"), cwd
+        if prog in _ATTACHERS:
+            return Refusal("process_attach", prog), cwd
+        if prog in _TRACERS and any(
+                w.opaque or w.text.split("=", 1)[0] in _TRACERS[prog]
+                or any(w.text.startswith(o) and o != "--attach" for o in _TRACERS[prog])
+                for w in args):
+            return Refusal("process_attach", f"{prog} attached to a process"), cwd
         if prog == "claude" or "claude/versions/" in _fold(head.text):
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd

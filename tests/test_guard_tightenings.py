@@ -526,7 +526,7 @@ def test_a_named_directory_is_refused(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "cat ~/x", "cd ~ && ls", "ls ~+", "cd ~-", "git diff HEAD~1", "ls ~/src",
+    "cat ~/x", "cd ~ && ls", "ls ~+", "git diff HEAD~1", "ls ~/src",
     "PATH=$PATH:~/bin ls", "echo a~b", "echo x:~d"])
 def test_the_home_tilde_forms_stay_allowed(w, command):
     assert w.bash(command) is None, command

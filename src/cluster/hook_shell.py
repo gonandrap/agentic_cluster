@@ -27,6 +27,13 @@ from dataclasses import dataclass, field
 
 #: Stands in a word for an expansion whose value the lexer cannot know
 OPAQUE = "\x00"
+#: Follows OPAQUE for an expansion that can reach any place, `$HOME` included, unseen:
+#: `${NAME<op>...}` (`${HOME%/}`, `${HOME:+$HOME}`), `~+`/`~-`, an array's value and any
+#: variable assigned one of these. The guard refuses it in a program's arguments
+HIDDEN_MARK = "\x01"
+HIDDEN = OPAQUE + HIDDEN_MARK
+_TYPESET_WORDS = frozenset({"export", "declare", "typeset", "local", "readonly", "integer",
+                            "float"})
 
 _OPERATORS = ("&&", "||", ";;", "|&", "&>>", "&>", ">>", ">|", ">&", "<<<", "<<-", "<<", "<>",
               "<&", "<(", ">(", ";", "&", "|", "(", ")", "<", ">")
@@ -125,6 +132,7 @@ class _Lexer:
         self.i = 0
         self.vars = {k: v for k, v in variables.items() if k not in untracked}
         self.untracked = untracked
+        self.hidden: set[str] = set()  # variables assigned a HIDDEN value
         self.commands: list[Command] = []
         self.nested: list[str] = []
         self.separators: list[str] = []
@@ -181,10 +189,21 @@ class _Lexer:
             if cmd.words and all(assignment(w.text) for w in cmd.words):
                 for w in cmd.words:
                     name, value = assignment(w.text) or ("", "")
-                    if OPAQUE in value or name in self.untracked:
+                    self.hidden.discard(name)
+                    if HIDDEN_MARK in value:
+                        self.hidden.add(name)
+                        self.vars.pop(name, None)
+                    elif OPAQUE in value or name in self.untracked:
                         self.vars.pop(name, None)
                     else:
                         self.vars[name] = value
+            elif cmd.words and cmd.words[0].text in _TYPESET_WORDS:
+                # `export X=${HOME%/}`: X is unseen from here on, as a plain `X=...` would be
+                for w in cmd.words[1:]:
+                    m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]]*\])?\+?=", w.text)
+                    if m and HIDDEN_MARK in w.text:
+                        self.hidden.add(m.group(1))
+                        self.vars.pop(m.group(1), None)
         self.cmd = Command()
         self.separators.append(sep)
 
@@ -229,7 +248,8 @@ class _Lexer:
                 if nxt in _TILDE_END:
                     self.add(self.vars.get("HOME", OPAQUE))
                 elif nxt in "+-" and after in _TILDE_END:
-                    self.add(OPAQUE)  # `~+` / `~-`: the working directory, the previous one
+                    # `~+` is `$PWD`, read as `$PWD` is; `~-` the previous directory: unseen
+                    self.add(self.vars["PWD"] if nxt == "+" and "PWD" in self.vars else HIDDEN)
                     self.i += 1
                 else:
                     # `~name`: another user's home, or a zsh named directory (`d=...; ~d`),
@@ -331,7 +351,7 @@ class _Lexer:
             raise ZshSyntax("a zsh expansion in an array")
         if _ARRAY_ZSH.search(re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", "", body)):
             raise ZshSyntax("`=prog` or `~name` in an array")
-        self.add(OPAQUE)
+        self.add(HIDDEN)
         self.i = end + 1
 
     def double_quoted(self) -> None:
@@ -381,7 +401,10 @@ class _Lexer:
             else:
                 if "$" in inner or "`" in inner:
                     self.nest(inner)
-                self.add(OPAQUE, quoted=in_dq)
+                # `${x}` unknown, `${#x}` a length: unknown; `${x%/}`, `${x:-y}`, `${a[1]}`
+                # and a hidden name: what they make can reach anything
+                plain = _NAME.fullmatch(inner.removeprefix("#")) and inner not in self.hidden
+                self.add(OPAQUE if plain else HIDDEN, quoted=in_dq)
             self.i = end + 1
         elif nxt == "'" and not in_dq:
             self.i = i + 2
@@ -393,7 +416,8 @@ class _Lexer:
             m = _NAME.match(s, i + 1)
             if m:
                 name = m.group(0)
-                self.add(self.vars[name] if name in self.vars else OPAQUE, quoted=in_dq)
+                self.add(self.vars[name] if name in self.vars else
+                         HIDDEN if name in self.hidden else OPAQUE, quoted=in_dq)
                 self.i = m.end()
             elif nxt and (nxt.isdigit() or nxt in "@*#?$!-"):
                 self.add(OPAQUE, quoted=in_dq)
