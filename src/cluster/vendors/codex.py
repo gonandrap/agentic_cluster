@@ -267,7 +267,12 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
         os.close(fd)
     m = re.fullmatch(r"gitdir: (/[^\n]+)\n?", text)
     name = os.path.basename(m.group(1).rstrip("/")) if m else ""
-    if not re.fullmatch(_WORKTREE_NAME.format(task=re.escape(task)), name):
+    # git's suffix on a reused name is the only other name; a name that is another task's
+    # own worktree (`wt/<name>` exists) is that task's git dir, whatever its back-pointer says.
+    # The cluster records no git dir name for a task: this is the exact check it can make
+    other_task = name != task and os.path.lexists(os.path.join(home, "clusters", cid, "wt",
+                                                               name))
+    if other_task or not re.fullmatch(_WORKTREE_NAME.format(task=re.escape(task)), name):
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not its own git dir")
     expected = real_dirs_below(home, ["clusters", cid, "clone", ".git", "worktrees", name])
     state = os.path.realpath(str(codex_root(home)))
@@ -307,8 +312,12 @@ STORE_FILES = ("", "-wal", "-shm", "-journal")
 #: What a commit, a merge and a push of a pusher's own branch write in the clone's common git
 #: dir (`<clone>/.git`), besides its worktree's own git dir; `{cid}`: the cluster id. Probed
 #: with `codex sandbox`: without them `git commit` cannot write its objects and ref
-COMMON_GIT_WRITES = ("objects", "refs/heads/work/{cid}", "logs/refs/heads/work/{cid}",
-                     "refs/remotes/origin", "logs/refs/remotes/origin")
+COMMON_GIT_WRITES = ("objects", "refs/remotes/origin", "logs/refs/remotes/origin")
+#: Where the session's own branch ref and its reflog live in the common git dir: each granted
+#: as two files (`<branch>` and `<branch>.lock`, which git renames onto it), never the
+#: directory, so a session cannot point another task's branch at its commit (verifier pass 2,
+#: F2a; probed with `codex sandbox`)
+OWN_REF_BASES = ("refs/heads", "logs/refs/heads")
 
 
 #: What git reads configuration or its common dir from in a worktree's own git dir: read-only
@@ -323,6 +332,27 @@ def profile_reads(writes: Sequence[str]) -> list[str]:
     return [f"{w}/{name}" for w in writes if "/.git/worktrees/" in w for name in GIT_DIR_READ]
 
 
+def session_tmp(spec: Mapping[str, Any], create: bool = False) -> str | None:
+    """The session's own temp dir, `<cluster home>/clusters/<id>/tmp/<session>`: its tool
+    shell's `TMPDIR`, writable in its profile (the system's is not; `/tmp` is, by
+    `:workspace`). Built from the layout under the cluster home's real path, a real directory
+    with no link on it; None when it is not one (or the spec names no session)"""
+    sid, cid = str(spec.get("session_id") or ""), str(spec.get("cluster_id") or "")
+    if not sid or not cid:
+        return None
+    home = os.path.realpath(str(spec["cluster_home"]))
+    if create and real_dirs_below(home, ["clusters", cid]) is not None:
+        for part in (["clusters", cid, "tmp"], ["clusters", cid, "tmp", sid]):
+            if real_dirs_below(home, part) is None:
+                try:
+                    os.mkdir(os.path.join(home, *part), 0o700)
+                except FileExistsError:
+                    pass
+                except OSError:
+                    return None
+    return real_dirs_below(home, ["clusters", cid, "tmp", sid])
+
+
 def profile_writes(spec: Mapping[str, Any]) -> list[str]:
     """Every path the session's profile makes writable, besides the tree (`:workspace`) and
     the temp dirs: the cluster home itself is read-only. Each is built from the cluster's
@@ -333,9 +363,11 @@ def profile_writes(spec: Mapping[str, Any]) -> list[str]:
       common git dir what its own branch's commit and push write (`COMMON_GIT_WRITES`, each a
       real directory below the home, no link; one that is not gets no entry) and
       `FETCH_HEAD`.
-    What a session can still write there: the store (any row: the guard refuses a direct
-    sqlite of it), objects, its cluster's `work/` refs and the remote-tracking refs (the guard
-    refuses a ref other than its own branch, and pre-push a push of one)"""
+    - its own branch's ref and reflog, as files (`OWN_REF_BASES`), never another task's;
+    - its own temp dir (`session_tmp`), which is its `TMPDIR`.
+    What a session can still write there: the store (any row), objects (unreferenced ones
+    change nothing), and the remote-tracking refs (`git fetch` writes them all; a push goes
+    from the local branch, which no other session can move)"""
     home = os.path.realpath(str(spec["cluster_home"]))
     out: list[str] = []
     for x in STORE_FILES:
@@ -359,6 +391,25 @@ def profile_writes(spec: Mapping[str, Any]) -> list[str]:
         d = real_dirs_below(home, [*common, *part.format(cid=cid).split("/")])
         if d is not None:
             out.append(d)
+    branch = str(spec.get("branch") or "").split("/")
+    for base in OWN_REF_BASES:
+        d = real_dirs_below(home, [*common, *base.split("/"), *branch[:-1]])
+        if d is None or len(branch) != 3:
+            continue
+        for name in (branch[-1], f"{branch[-1]}.lock"):
+            if name in ("", ".", "..") or "/" in name:
+                continue
+            f = f"{d}/{name}"
+            try:
+                if stat.S_ISREG(os.lstat(f).st_mode):
+                    out.append(f)
+            except FileNotFoundError:
+                out.append(f)
+            except OSError:
+                pass
+    tmp = session_tmp(spec)
+    if tmp is not None:
+        out.append(tmp)
     git = real_dirs_below(home, common)
     if git is not None:
         fetch_head = f"{git}/FETCH_HEAD"
@@ -427,6 +478,7 @@ def write_home(home: Path, spec: Mapping[str, Any], hooks: str) -> None:
                                  "run `codex` once so it writes its model catalog") from None
     home.mkdir(parents=True, exist_ok=True)
     zdotdir(home).mkdir(exist_ok=True)
+    session_tmp(spec, create=True)
     link = home / LOGIN_FILE
     if not link.is_symlink():
         link.unlink(missing_ok=True)
@@ -559,6 +611,9 @@ def app_server_env(base: Mapping[str, str], spec: Mapping[str, Any]) -> dict[str
     env.update({k: v for k, v in holder.spec_env(spec).items()
                 if k in ("CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
     env["CODEX_HOME"] = str(codex_home(Path(spec["dir"])))
+    tmp = session_tmp(spec)
+    if tmp is not None:
+        env["TMPDIR"] = tmp
     return env
 
 
