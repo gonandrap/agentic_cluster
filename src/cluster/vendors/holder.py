@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """What a holder vendor's pieces share (docs/vendors.md 5.1): the session directory a holder
 process owns, its start, message delivery, stop and remove; and, inside a holder, the one
 failure path, the in-process hooks, the pause and the transcript. Codex uses it; agy has its
@@ -42,11 +43,6 @@ STOP_GRACE_S = 20.0
 GATE_DEADLINE_S = 8.0
 #: How long a pause is retried (a busy store) before it is left to the supervisor
 PAUSE_RETRY_S = 30.0
-#: What the guard reads from the environment besides the identity (`guards.context`): taken
-#: once from the holder's own environment (the supervisor's) and given to both gates, so the
-#: hook and gate 2 guard the same set as a Claude session's hook
-GUARD_ENV_KEYS = ("CLAUDE_CONFIG_DIR", "CLUSTER_CONFIG_DIR", "XDG_CONFIG_HOME", "TMPDIR",
-                  "GH_CONFIG_DIR")
 
 
 class HolderError(Exception):
@@ -64,18 +60,24 @@ def identity_env(cluster_home: str, session: str, role: str, branch: str,
             "CLUSTER_BRANCH": branch, "CLUSTER_USER_HOME": user_home, "HOME": user_home}
 
 
-def guard_env(environ: Mapping[str, str]) -> dict[str, str]:
-    """The `GUARD_ENV_KEYS` of `environ` that are absolute paths"""
-    return {k: environ[k] for k in GUARD_ENV_KEYS if environ.get(k, "").startswith("/")}
-
-
 def spec_env(spec: Mapping[str, Any]) -> dict[str, str]:
-    """What the guard decides by for the session a launch spec describes: its `guard_env`
-    (written by the holder at its start), then its identity"""
-    extra = spec.get("guard_env") or {}
-    return {**{k: str(v) for k, v in extra.items() if k in GUARD_ENV_KEYS},
+    """What the guard decides by for the session a launch spec describes: the guard inputs
+    (`harness.guard_inputs` of the supervisor's environment, as every vendor's session gets
+    them; in `launch.json` as `guard`), then its identity"""
+    from .. import harness
+
+    return {**harness.guard_inputs(spec.get("guard") or {}),
             **identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
                            str(spec["role"]), str(spec["branch"]), str(spec["user_home"]))}
+
+
+def incomplete() -> str | None:
+    """An allow stands only when every `cluster` module this process loaded ran to its last
+    line (`hook.complete`, #67): a module cut short by an upgrade replacing the package could
+    otherwise decide without its checks"""
+    from .. import hook
+
+    return None if hook.complete() else hook.MID_UPGRADE
 
 
 def cluster_argv(cluster_bin: str) -> list[str]:
@@ -450,3 +452,7 @@ class Base:
                                    {"detail": detail[:300]})
         finally:
             conn.close()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the hooks then allow nothing (`hook.complete`)
+END_OF_MODULE = True

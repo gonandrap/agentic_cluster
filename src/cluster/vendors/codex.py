@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """OpenAI Codex (`codex`) sessions on Codex's own long-lived mode, `codex app-server` over stdio
 (docs/vendors.md section 5)
 
@@ -31,6 +32,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .. import harness
 from . import holder
 
 # ---------------------------------------------------------------- ASSUMPTIONS (codex 0.174.0)
@@ -188,14 +190,15 @@ def hook_command(spec: Mapping[str, Any] | None, *, selftest: str | None = None)
         assert spec is not None
         flags = ["--home", spec["cluster_home"], "--session", spec["session_id"], "--role",
                  spec["role"], "--branch", spec["branch"], "--user-home", spec["user_home"],
-                 "--dir", spec["dir"], "--cwd", spec["cwd"]]
-        for key, value in sorted((spec.get("guard_env") or {}).items()):
-            if key in holder.GUARD_ENV_KEYS:
-                flags += [env_flag(key), str(value)]
+                 "--dir", spec["dir"], "--cwd", spec["cwd"],
+                 *harness.guard_flags(spec.get("guard") or {})]
         cbin = str(spec.get("cluster_bin") or "")
     inner = shlex.join([*holder.cluster_argv(cbin), "codex-hook", *flags])
-    script = (f"{inner}; rc=$?; [ $rc -eq 0 ] && exit 0; [ $rc -eq 2 ] || "
-              f"echo 'cluster: refused: the cluster hook failed' >&2; exit 2")
+    # #67's protocol: only the explicit allow code allows (a process that ends without
+    # deciding exits 0); no fallback for an install from before it, which has no codex-hook
+    allow = harness.ALLOW_EXIT
+    script = (f"{harness.ALLOW_ENV}={allow} {inner}; rc=$?; [ $rc -eq {allow} ] && exit 0; "
+              f"[ $rc -eq 2 ] || echo 'cluster: refused: the cluster hook failed' >&2; exit 2")
     return f"/bin/sh -c {shlex.quote(script)}"
 
 
@@ -278,22 +281,19 @@ def translate(tool: Any, tool_input: Any, cwd: str) -> list[tuple[str, dict[str,
     raise ValueError(f"the codex tool {tool!r} is not one the cluster allows")
 
 
-def env_flag(key: str) -> str:
-    """The hook flag carrying one of `holder.GUARD_ENV_KEYS`"""
-    return "--env-" + key.lower().replace("_", "-")
-
-
-#: The hook flags `hook_command` writes
+#: The hook flags `hook_command` writes (the guard inputs as Claude's and agy's hooks take
+#: them, `harness.GUARD_FLAGS`)
 HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir", "--cwd",
-              "--selftest", *(env_flag(k) for k in holder.GUARD_ENV_KEYS))
+              "--selftest", *harness.GUARD_FLAGS)
 #: The self-test hook's marker: a command naming it is refused
 SELFTEST_DENY = "SELFTEST-DENY"
 
 
 def hook_main(_verb: str, argv: list[str]) -> int:
-    """`cluster codex-hook <flags>`: gate 1. Exit 0 allows, exit 2 refuses (the reason on
-    stderr). The guard's hard deadline (`guards.HOOK_DEADLINE_S`) holds through a watchdog
-    thread, stdin read included"""
+    """`cluster codex-hook <flags>`: gate 1. `harness.ALLOW_EXIT` allows, and only when the
+    guard allowed with every loaded module complete; anything else is exit 2, the reason on
+    stderr (the wrapper takes any other exit for 2). The guard's hard deadline
+    (`guards.HOOK_DEADLINE_S`) holds through a watchdog thread, stdin read included"""
     from .. import guards, hook
 
     done = hook.watchdog(guards.HOOK_DEADLINE_S)
@@ -302,10 +302,13 @@ def hook_main(_verb: str, argv: list[str]) -> int:
         code, reason = hook_decide(argv, raw)
     except BaseException as e:  # noqa: BLE001 - refuse on anything
         code, reason = 2, f"cluster: refused (internal): {type(e).__name__}: {e}"
+    if code == 0:
+        reason = holder.incomplete() or ""
+        code = 2 if reason else 0
     if code != 0:
         print(reason, file=sys.stderr, flush=True)
     done()
-    return 0 if code == 0 else 2
+    return harness.ALLOW_EXIT if code == 0 else 2
 
 
 def hook_decide(argv: Sequence[str], raw: str) -> tuple[int, str]:
@@ -341,7 +344,8 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any]) -> tuple[
         calls = translate(payload.get("tool_name"), payload.get("tool_input"), cwd)
     except ValueError as e:
         return 2, f"cluster: refused (vendor_tool): {e}"
-    env = {**{k: flags[env_flag(k)] for k in holder.GUARD_ENV_KEYS if env_flag(k) in flags},
+    env = {**harness.guard_inputs({name: flags[flag] for flag, name
+                                   in harness.GUARD_FLAGS.items() if flag in flags}),
            **holder.identity_env(flags["--home"], flags["--session"], flags["--role"],
                                  flags["--branch"], flags["--user-home"])}
     for tool, tool_input in calls:
@@ -415,7 +419,7 @@ def _decide(spec: Mapping[str, Any], tool: str, tool_input: dict[str, Any],
             return f"{type(e).__name__}: {e}"
         if decision.refusal is not None:
             return f"{decision.refusal.rule}: {decision.refusal.reason}"
-        return None
+        return holder.incomplete()
 
     return holder.within_deadline(decide, "the guard")
 
@@ -523,3 +527,6 @@ def approve_changes(spec: Mapping[str, Any], changes: Any, cwd: str) -> str | No
                 return why
     return None
 
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the hooks then allow nothing (`hook.complete`)
+END_OF_MODULE = True
