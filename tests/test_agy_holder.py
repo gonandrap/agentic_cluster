@@ -19,6 +19,24 @@ from cluster import guards
 from cluster.vendors import agy
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
+#: Every test here ends within this, or fails by name (a hang is never a cancelled CI job)
+TEST_DEADLINE_S = 150.0
+
+
+@pytest.fixture(autouse=True)
+def _deadline():
+    """A test past `TEST_DEADLINE_S` fails with a `TimeoutError` where it waits (the fake's
+    fixture then ends every fake agy and holder it left)"""
+    def over(*_: object) -> None:
+        raise TimeoutError(f"the test ran over {TEST_DEADLINE_S:.0f}s")
+
+    old = signal.signal(signal.SIGALRM, over)
+    signal.setitimer(signal.ITIMER_REAL, TEST_DEADLINE_S)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def spec(cluster_home: Path, role: str = "worker") -> dict:
@@ -307,10 +325,11 @@ def test_a_call_that_ends_after_the_turn_is_accounted_for(cluster_home, fake_agy
     r.start()
     fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
     r.end_turn()
-    time.sleep(1)
-    assert "failure" not in r.state  # allowed by both gates: accounted for
+    # the late end recorded and checked (the holder handles it before the next prompt)
+    r.wait(lambda: any(x.get("late") for x in r.transcript("tool")))
     agy.post(r.d, "next")
     r.wait(lambda: r.state.get("status") == "busy")
+    assert "failure" not in r.state  # allowed by both gates: accounted for
     fake_agy.config(skip_permission=True)
     fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
     fake_agy.end_turn(r.conv, {})
@@ -792,8 +811,12 @@ def test_agys_shells_read_none_of_the_users_startup_files(cluster_home, fake_agy
     r = Run(cluster_home, fake_agy)
     r.start()
     res = fake_agy.tool(r.conv, "run_command", {"CommandLine": (
-        'echo "z=$ZDOTDIR b=${BASH_ENV-unset} e=${ENV-unset}"; ls -A "$ZDOTDIR" | wc -l')},
-        run=True)
+        'printf z=; printenv ZDOTDIR; echo "b=${BASH_ENV-unset} e=${ENV-unset}"')}, run=True)
+    # (`printenv`: `$ZDOTDIR` itself is expanded by the guard, and names the agy state)
     z = r.d / agy.ZDOTDIR
-    assert res["output"].split() == [f"z={z}", "b=unset", "e=unset", "0"], res
+    assert "output" in res and res["output"].split() == [f"z={z}", "b=unset", "e=unset"], res
+    assert list(z.iterdir()) == []
+    # the session cannot list or write it: `$ZDOTDIR` is expanded, and it is agy state
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": 'ls -A "$ZDOTDIR"'}, run=True)
+    assert res["blocked"] and "vendor_dir" in str(res.get("reason")), res
     r.end_turn()

@@ -34,6 +34,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -52,12 +53,14 @@ if TYPE_CHECKING:
 # `scripts/probes/vendor_smoke.py agy` checks each again, and the holder's self-test
 # (`agy_selftest.py`) checks the gates per version.
 
+#: agy's guard facts (`harness.VENDOR_FACTS`: the guard reads them without this module)
+FACTS = harness.VENDOR_FACTS["agy"]
 #: The CLI
-CLI = "agy"
+CLI = FACTS.cli
 #: agy updates itself unless this is set
 NO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 #: The user's Gemini login files in `~/.gemini` (the OAuth login itself is in the keyring)
-GEMINI_LOGINS = ("oauth_creds.json", "google_accounts.json", ".env")
+GEMINI_LOGINS = tuple(x.removeprefix(".gemini/") for x in FACTS.logins)
 #: Directories agy loads customization from (hooks, MCP, rules, workflows, skills, agents):
 #: the four roots, and the skill directories the binary lists. agy looks for them in the
 #: session's cwd and in every parent up to the repository root, the first directory holding
@@ -66,7 +69,7 @@ GEMINI_LOGINS = ("oauth_creds.json", "google_accounts.json", ".env")
 #: loaded; under a sub-directory, under a parent of the worktree, and under `~/.agents` they
 #: are not. `.claude/skills`, `.gemini/skills` and `.cursor/skills` were not loaded by the
 #: probe; the binary lists them, so they are checked too. Compared case-folded
-CUSTOMIZATION_ROOTS = (".agents", ".agent", "_agents", "_agent")
+CUSTOMIZATION_ROOTS = FACTS.tree_roots
 SKILL_ROOTS = (".claude/skills", ".gemini/skills", ".cursor/skills")
 LOADED_ROOTS = CUSTOMIZATION_ROOTS + SKILL_ROOTS
 #: agy's own defaults besides the workspace's; passed as false (the probe saw no difference)
@@ -121,8 +124,15 @@ STOP_GRACE_S = 20.0
 # -- the session directory
 
 
+#: The failures that pause the order (a gate or check failed; agy did something it must not).
+#: Anything else (agy exited, a start that failed) is a session failure: the supervisor
+#: treats it as a crashed Claude session (resumed, within the role's respawns)
+PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
+                     "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
+                     "agy_tool_call_reused", "agy_still_running"})
+
 #: The cluster's agy state, a directory of the cluster home
-STATE_DIR = "agy"
+STATE_DIR = FACTS.state_dirs[0]
 
 
 def agy_root(cluster_home: str | Path | None = None) -> Path:
@@ -331,29 +341,37 @@ def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str]) -> None:
 
 
 def _wait(d: Path, ready: Any) -> None:
-    """Until `ready(state)`, or the holder's failure; a holder that never comes is stopped"""
+    """Until `ready(state)`, or the holder's failure; a holder that never comes is stopped.
+    Liveness is read once a pass, and every way out that is not `ready` reads the failure
+    the holder recorded after it ended: a holder ending between two reads is not taken for
+    one that never started"""
     deadline = time.monotonic() + START_WAIT_S
     seen_alive = False
     while True:
+        live = alive(d)
         state = _read(d / "state.json")
-        failure = state.get("failure")
-        if isinstance(failure, dict) and float(failure.get("at") or 0) >= time.time() - \
-                START_WAIT_S - 5 and not alive(d):
-            raise HolderError(str(failure.get("code") or "start_failed"),
-                              str(failure.get("detail") or ""))
-        if ready(state) and alive(d):
+        if live and ready(state):
             return
-        seen_alive = seen_alive or alive(d)
-        if seen_alive and not alive(d):
-            # the holder ended: what it recorded decides (read after it ended, not before)
-            failure = _read(d / "state.json").get("failure")
-            if isinstance(failure, dict) and failure.get("code"):
-                raise HolderError(str(failure["code"]), str(failure.get("detail") or ""))
-        if time.monotonic() >= deadline or (seen_alive and not alive(d)):
+        seen_alive = seen_alive or live
+        ended = seen_alive and not live
+        if not live:
+            _raise_recorded(d, any_age=ended)
+        if ended or time.monotonic() >= deadline:
             stop_holder(d, STOP_GRACE_S)
+            _raise_recorded(d, any_age=True)
             raise HolderError("start_failed", "the agy holder did not start: "
                               + _tail(d / "holder.log"))
         time.sleep(0.05)
+
+
+def _raise_recorded(d: Path, any_age: bool) -> None:
+    """The holder's recorded failure, as a `HolderError`; one recorded before this start
+    (`_write_launch` clears the last) counts only from a holder seen in this start"""
+    failure = _read(d / "state.json").get("failure")
+    if not isinstance(failure, dict) or not failure.get("code"):
+        return
+    if any_age or float(failure.get("at") or 0) >= time.time() - START_WAIT_S - 5:
+        raise HolderError(str(failure["code"]), str(failure.get("detail") or ""))
 
 
 def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) -> None:
@@ -361,7 +379,8 @@ def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) ->
     state = _read(d / "state.json")
     if conversation:
         state["conversation_id"] = conversation
-    state.pop("failure", None)
+    for k in ("failure", "later_failures", "pause_pending", "pause_done"):
+        state.pop(k, None)
     _write(d / "launch.json", dict(spec))
     _write(d / "state.json", state)
 
@@ -408,27 +427,50 @@ def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
     `BASH_ENV`, `ENV`, ...), with auto-update off and `ZDOTDIR` an empty directory of the
     session's own, so zsh (agy's shell) reads none of the user's startup files"""
     env = harness.scrub_env(base)
+    for k in FACTS.shell_scrub:  # agy's tools need no Claude config dir
+        env.pop(k, None)
     env.update(NO_UPDATE)
     z = d / ZDOTDIR
-    z.mkdir(exist_ok=True)
-    for f in z.iterdir():  # empty: nothing a startup file could be
-        if f.is_dir() and not f.is_symlink():
-            shutil.rmtree(f, ignore_errors=True)
-        else:
-            f.unlink(missing_ok=True)
+    fresh_dir(z)
     env["ZDOTDIR"] = str(z)
     return env
 
 
+def fresh_dir(z: Path) -> None:
+    """`z` a new, empty, real directory (0700). Whatever is at `z` is removed without
+    following a link: a link (to the session's own tree, to `/tmp`) is unlinked, never
+    entered; a real directory goes with `shutil.rmtree`, which refuses a link as its root and
+    follows none below it (`rmtree.avoids_symlink_attacks`, required here). `z` is under the
+    session directory, which the guard refuses to every session (`vendor_dir`); this holds
+    even if something did write there"""
+    if not shutil.rmtree.avoids_symlink_attacks:  # pragma: no cover - Linux and macOS have it
+        raise OSError(f"{z}: this platform's rmtree can follow a link")
+    try:
+        st = os.lstat(z)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(z)
+        else:
+            os.unlink(z)  # a link, a file, a fifo: the entry itself, never its target
+    os.mkdir(z, 0o700)
+
+
 def identity_env(cluster_home: str, session: str, role: str, branch: str,
-                 user_home: str, guard: Mapping[str, str] | None = None) -> dict[str, str]:
-    """What the guard decides by (`guards.context`): the session's identity, and the guard
-    inputs the supervisor composed it with (`vendors.guard_inputs`, in `launch.json`)"""
+                 user_home: str, guard: Mapping[str, str] | None = None,
+                 session_dir: str | Path | None = None) -> dict[str, str]:
+    """What the guard decides by (`guards.context`): the session's identity, the guard
+    inputs the supervisor composed it with (`vendors.guard_inputs`, in `launch.json`), the
+    vendor (its `shell_scrub` names are not expanded) and the shell's `ZDOTDIR`"""
     from . import guard_inputs
 
-    return {**guard_inputs(guard or {}), "CLUSTER_HOME": cluster_home,
-            "CLUSTER_SESSION": session, "CLUSTER_ROLE": role, "CLUSTER_BRANCH": branch,
-            "CLUSTER_USER_HOME": user_home, "HOME": user_home}
+    env = {**guard_inputs(guard or {}), "CLUSTER_HOME": cluster_home,
+           "CLUSTER_SESSION": session, "CLUSTER_ROLE": role, "CLUSTER_BRANCH": branch,
+           "CLUSTER_USER_HOME": user_home, "HOME": user_home, "CLUSTER_VENDOR": "agy"}
+    if session_dir:
+        env["ZDOTDIR"] = str(Path(session_dir) / ZDOTDIR)
+    return env
 
 
 def translate(tool: Any, args: Any) -> tuple[str, dict[str, Any]]:
@@ -478,7 +520,7 @@ def permission(spec: Mapping[str, Any], tool: Any, args: Any) -> str | None:
         name, tool_input = translate(tool, args)
         env = identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
                            str(spec["role"]), str(spec["branch"]), str(spec["user_home"]),
-                           spec.get("guard") or {})
+                           spec.get("guard") or {}, spec.get("dir"))
         decision = guards.decide(name, tool_input, guards.context(env, spec.get("cwd")))
     except Exception as e:  # noqa: BLE001 - anything unexpected rejects
         return f"{type(e).__name__}: {e}"
@@ -594,7 +636,7 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
         return reply("deny", f"cluster: refused (vendor_tool): {e}")
     env = identity_env(flags["--home"], flags["--session"], flags["--role"], flags["--branch"],
                        flags["--user-home"], {harness.GUARD_FLAGS[f]: v for f, v in flags.items()
-                                              if f in harness.GUARD_FLAGS})
+                                              if f in harness.GUARD_FLAGS}, flags.get("--dir"))
     canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("conversationId"),
                  "cwd": payload.get("cwd"), "tool_use_id": call.get("id"), "tool_name": tool,
                  "tool_input": tool_input}
@@ -639,13 +681,6 @@ class Agy(Vendor):
     background_wait = False
     live_resume = True
     verified_version = VERIFIED_VERSION
-    tree_roots = CUSTOMIZATION_ROOTS
-
-    def guarded_dirs(self, cluster_home: str, home: str, env: Mapping[str, str]) -> list[str]:
-        return [f"{cluster_home.rstrip('/')}/{STATE_DIR}", f"{home.rstrip('/')}/.gemini"]
-
-    def login_files(self, home: str, env: Mapping[str, str]) -> list[str]:
-        return [f"{home.rstrip('/')}/.gemini/{n}" for n in GEMINI_LOGINS]
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
         """The version these facts were verified on, and the installed version's self-test:
@@ -764,6 +799,20 @@ class Agy(Vendor):
                 rows.append(row)
         return rows
 
+    def pending_pauses(self, env: Mapping[str, str]) -> list[tuple[str, str, str, str]]:
+        out = []
+        for d in sorted(agy_root().glob("k-*/s-*")):
+            p = pending_pause(d)
+            if p is not None:
+                sid = str(_read(d / "launch.json").get("session_id") or "")
+                out.append((d.name, sid, *p))
+        return out
+
+    def pause_taken(self, short_id: str, env: Mapping[str, str]) -> None:
+        d = find_by_short(short_id)
+        if d is not None:
+            pause_done(d)
+
     def classify(self, text: str, returncode: int | None = None) -> Exception:
         if returncode == 127:
             return self._failed("cli_missing", text or "agy: command not found")
@@ -790,6 +839,28 @@ class Agy(Vendor):
             fn(*args, **kwargs)
         except HolderError as e:
             raise self._failed(e.code, e.detail) from None
+
+
+def pending_pause(d: Path) -> tuple[str, str] | None:
+    """(code, detail) of a pausing failure an ended holder recorded and did not get to pause
+    the order for: its pause failed (`pause_pending`), or it ended between the record and the
+    pause. None while the holder runs (it is still retrying), and once the pause is done"""
+    if alive(d):
+        return None
+    state = _read(d / "state.json")
+    if state.get("pause_done") or ("pause_pending" in state and state["pause_pending"] is None):
+        return None  # paused (a holder before `pause_done` wrote `pause_pending: null`)
+    for f in (state.get("pause_pending"), state.get("failure")):
+        if isinstance(f, dict) and f.get("code") in PAUSING:
+            return str(f["code"]), str(f.get("detail") or "")
+    return None
+
+
+def pause_done(d: Path) -> None:
+    """The order was paused for the holder's failure (`pending_pause`)"""
+    state = _read(d / "state.json")
+    state["pause_done"] = True
+    _write(d / "state.json", state)
 
 
 def holder_row(d: Path) -> roster.Row | None:

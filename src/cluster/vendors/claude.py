@@ -27,14 +27,6 @@ class Claude(Vendor):
     cli = "claude"
     efforts = harness.EFFORTS
 
-    def config_dirs(self, home: str, env: Mapping[str, str]) -> list[str]:
-        """`~/.claude`, and the config dir the supervisor runs Claude with: its login
-        (`.credentials.json`) and its transcripts (`projects/`)"""
-        out = [f"{home.rstrip('/')}/.claude"]
-        out += [env[k] for k in ("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")
-                if env.get(k, "").startswith("/")]
-        return out
-
     def check_model(self, model: str) -> bool:
         from .. import sessions
 

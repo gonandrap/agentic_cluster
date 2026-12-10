@@ -50,7 +50,7 @@ The interface holds only what the core calls and Claude does now:
 | `role_model(bundle_model)` | the model a role runs when the order names none | the bundle's |
 | `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items at once instead of after `lead_unread_s` | True |
 | `live_resume` | a live idle session takes a resume's message as it runs. False: a resume stops its process first | False |
-| `guarded_dirs(cluster_home, home)`, `tree_roots`, `login_files(home)` | the CLI's own directories, in-tree configuration roots and login files; the guard keeps every session from them, whatever its vendor (`vendors.guarded`) | none |
+| `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
 
 Claude's shapes stay the internal formats: the roster row, the hook payload and exit protocol, the
 transcript. The Claude goldens (`tests/golden/launch-*.json`, `settings-*.json`) are unchanged.
@@ -98,7 +98,7 @@ kept when the session is removed.
 | `settings_carried`, trust | always carried (every holder reads `launch.json`); no trust store (the gemini dir is the cluster's) |
 | `background_wait`, `live_resume` | False, True |
 | `role_model` | the bundle's model when it names a Gemini model, else `gemini-4-carbon` |
-| `guarded_dirs`, `tree_roots`, `login_files` | `<CLUSTER_HOME>/agy` and `~/.gemini`; `.agents`, `.agent`, `_agents`, `_agent`; `~/.gemini/oauth_creds.json`, `google_accounts.json`, `.env` |
+| `facts` | `<CLUSTER_HOME>/agy` and `~/.gemini`; `.agents`, `.agent`, `_agents`, `_agent`; `~/.gemini/oauth_creds.json`, `google_accounts.json`, `.env` |
 | `efforts` | `low`, `medium`, `high` (agy's `thought_level`) |
 
 The holder:
@@ -123,7 +123,9 @@ The holder:
     group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`, in the supervisor's environment less the
     scrub list a `claude` session gets (`harness.SCRUB_ENV`: `BASH_ENV`, `ENV`, ...), and with
     `ZDOTDIR` an empty directory of the session's own: agy's shell is zsh, which then reads
-    none of the user's startup files. agy gets no fd but its stdio: it passes
+    none of the user's startup files. The directory is under the session directory
+    (`vendor_dir` to every session) and is made anew at each start without following a link
+    (`agy.fresh_dir`: a link there is unlinked, never entered). agy gets no fd but its stdio: it passes
     the fds it inherits on to its tools' processes (4.4), so a tool could hold or release
     the lock. Before it spawns agy, the holder ends what is left of the previous holder's
     agy (below).
@@ -170,7 +172,9 @@ The holder:
   2. agy's process group is killed at once.
   3. The order is paused, with a `guard_refused` event. A pause that fails (a busy store) is
      retried for 30 s, then left as `pause_pending` in `state.json` for the supervisor; it
-     never changes the recorded failure.
+     never changes the recorded failure. The supervisor's `pauses` stage makes a pause an
+     ended holder recorded and did not make (`pause_pending`, or killed between the record
+     and the pause), for good, with the same event, and marks it taken (`pause_done`).
 - **Residual, between a call and its check.** A call that runs unguarded (the hook dead, a
   tool of no permission kind) has run by the time its result arrives; agy is killed then, so
   nothing after it in the turn runs. Calls agy runs in parallel with it may complete too.
@@ -298,8 +302,10 @@ request it cannot translate.
 
 Every session gets these rules, whatever its own vendor. Each registered adapter declares its
 directories, its in-tree configuration roots, its login files and its configuration dirs
-(`Vendor.guarded_dirs`, `tree_roots`, `login_files`, `config_dirs`); `guards.context` takes the
-union (`vendors.guarded`). Claude declares `~/.claude` and the config dir the supervisor runs
+(`harness.VENDOR_FACTS`, `Vendor.facts`); `guards.context` takes the union
+(`harness.vendor_guarded`). The facts are plain data in `harness`, on the hook's path: the
+guard imports no vendor module, so the hook loads only the modules its truncation check holds
+(`tests/test_guard_truncation.py`), and each adapter reads its own facts from there. Claude declares `~/.claude` and the config dir the supervisor runs
 it with (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`): its `.credentials.json` and `.env` are
 `credentials`, its `projects/` is `transcripts`, for every session.
 
@@ -312,6 +318,14 @@ command line and `launch.json` (gate 2). So a Claude and an agy session of one s
 guard the same places, whatever their hooks inherit (`tests/test_guard_inputs.py`). `TMPDIR`
 is not a guard input: it only adds a write area, and an agy session's write area does not include it
 (`/tmp` is in it).
+
+The guard expands the variables a session's shell has with the value it has
+(`harness.SHELL_VARS`, `Context.shell_vars`): `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`,
+`XDG_CONFIG_HOME` and agy's `ZDOTDIR`, so `$GH_CONFIG_DIR/hosts.yml` is `credentials` as its
+literal path is (on main, and before this, it was an unknown word and allowed). agy sessions
+run without `CLAUDE_CONFIG_DIR` (`VendorFacts.shell_scrub`: agy's tools need no Claude
+config), and the guard does not expand it for them; Claude's dir stays refused by its path.
+Any other variable is unknown where a path is judged (OPAQUE), never empty.
 
 - `vendor_dir`: any read or write under the cluster's agy state (`<CLUSTER_HOME>/agy`, every
   session's gemini dir, launch and transcript) or `~/.gemini`.
