@@ -351,3 +351,63 @@ def test_the_hook_allows_by_the_explicit_code_only(cluster_home, monkeypatch, ca
     assert codex.hook_main("codex-hook", flags) == harness.ALLOW_EXIT != 0
     assert f"[ $rc -eq {harness.ALLOW_EXIT} ] && exit 0" in codex.hook_command(s)
 
+
+
+# -- the e2e findings on codex 0.174.0: the hook's cwd follows `workdir`; a worktree's own git
+#    dir is read-only to `:workspace`
+
+
+def _hook(s: dict, cmd: str, cwd: str, call_id: str = "call_w") -> tuple[int, str]:
+    flags = shlex.split(codex.hook_command(s).split("codex-hook ", 1)[1].split("; rc=")[0])
+    payload = {"hook_event_name": "PreToolUse", "cwd": cwd, "tool_name": "Bash",
+               "tool_input": {"command": cmd}, "tool_use_id": call_id}
+    return codex.hook_decide(flags, json.dumps(payload))
+
+
+def _rollout(s: dict, tmp_path: Path, **args) -> None:
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text(json.dumps({"type": "response_item", "payload": {
+        "type": "function_call", "name": "exec_command", "call_id": "call_w",
+        "arguments": json.dumps({"cmd": "ls", **args})}}) + "\n")
+    holder.write_json(Path(s["dir"]) / "state.json", {"rollout": str(rollout)})
+
+
+def test_the_hook_judges_a_workdir_call_where_codex_runs_it(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True)
+    sub = Path(s["cwd"]) / "sub"
+    sub.mkdir(parents=True)
+    # no call in the rollout: only the tree itself
+    assert _hook(s, "ls", str(sub))[0] == 2
+    assert _hook(s, "ls", s["cwd"])[0] == 0
+    _rollout(s, tmp_path, workdir=str(sub))
+    assert _hook(s, "ls", str(sub))[0] == 0
+    # Codex reports another directory than the call's workdir: refused
+    assert _hook(s, "ls", s["cwd"])[0] == 2
+    # a workdir the model mistyped (seen on the real CLI) is judged where it points: a write
+    # there is outside the session's places
+    typo = s["cwd"].replace("t-1", "t-l")
+    _rollout(s, tmp_path, workdir=typo)
+    code, why = _hook(s, "echo x > f.txt", typo)
+    assert code == 2 and "write_outside" in why, why
+
+
+def test_the_profile_lets_the_tree_write_its_own_git_dir(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    genv = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    clone = Path(cluster_home) / "clusters" / CID / "clone"
+    clone.mkdir(parents=True)
+    for argv in (["init", "-q", "-b", "main"],
+                 ["-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q",
+                  "--allow-empty", "-m", "i"],
+                 ["worktree", "add", "-q", "-b", "w", s["cwd"]]):
+        subprocess.run(["git", *argv], cwd=clone, env=genv, check=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    text = codex.config_toml(s, home)
+    gitdir = os.path.realpath(clone / ".git" / "worktrees" / Path(s["cwd"]).name)
+    assert f'"{gitdir}" = "write"' in text
+    # a tree that is no worktree, or whose git dir lies outside the cluster home: no entry
+    s2 = {**s, "cwd": str(tmp_path)}
+    assert '"write"' not in codex.config_toml(s2, home).replace(
+        f'"{cluster_home}" = "write"', "")
