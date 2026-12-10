@@ -215,6 +215,13 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
                    if c["params"]["sessionId"] == conv
                    and sv.LEAD_ITEMS in c["params"]["prompt"][0]["text"])
 
+    def woken(n: int) -> bool:
+        """The wake reaches the fake through the holder's inbox: wait for it, in real time"""
+        deadline = time.monotonic() + 20
+        while wakes() < n and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return wakes() == n
+
     def turn_ended_now() -> None:
         with db.write(w.conn):
             w.conn.execute("UPDATE sessions SET last_turn_at = ?, events_after_at = NULL"
@@ -230,7 +237,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
         w.tick(advance=wait - 2)
         assert wakes() == seen, n  # not yet
         w.tick(advance=3)
-        assert wakes() == seen + 1, n
+        assert woken(seen + 1), n
         seen += 1
         w.end_turn(lead)  # the lead ends the turn without reading its items
         turn_ended_now()
@@ -243,7 +250,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
                                 pr=8)
     turn_ended_now()
     w.tick(advance=floor + 1)
-    assert wakes() == seen + 1
+    assert woken(seen + 1)
 
 
 @pytest.mark.parametrize("before", ["terminal", "paused_by_client", "replayed",
