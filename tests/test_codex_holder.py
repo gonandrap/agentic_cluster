@@ -680,6 +680,9 @@ def test_an_error_of_the_holder_after_start_is_a_pausing_failure():
     b'{"method":"item/started","params":{"item":{"x":' + b"[" * 200000 + b"]" * 200000
     + b"}}}",
     b"{not json",
+    b'{"method":"item/started"\x00,"params":{}}',  # a NUL in the line (verifier's F5)
+    b"\x00",
+    b'{"method":"\xc0\xaf"}',
     b"[1,2,3]",
     b'"hi"',
     b'{"method":"x","params":{"n":NaN}}',
