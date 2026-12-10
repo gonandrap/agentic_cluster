@@ -340,9 +340,10 @@ def test_a_request_for_another_thread_is_refused_and_fails(cluster_home, fake_co
     fake_codex.act(r.conv, {"request": "item/commandExecution/requestApproval",
                             "thread": "another-thread"}, wait=False)
     r.failed("codex_unguarded_tool_call")
-    answers = [c for c in fake_codex.calls() if c.get("method") is None
-               and str(c.get("id", "")).startswith("req_")]
-    assert answers and all("error" in a for a in answers)
+    # the holder records its answer before it kills the group (the fake may die first)
+    rows = r.transcript("permission")
+    assert rows and all(not x["allowed"] and x["reason"] == "thread another-thread"
+                        for x in rows), rows
 
 
 def test_a_failed_check_kills_codex_at_once_not_after_a_stop(cluster_home, fake_codex):
@@ -492,10 +493,12 @@ def test_a_grant_swapped_mid_turn_declines_the_next_approval_and_pauses(cluster_
     ok = fake_codex.exec(r.conv, "echo a > a.txt", run=True)
     assert ok["asked"] and not ok["blocked"], ok  # the legitimate call: accepted
     _swap_for_link(clone, tmp_path)
-    res = fake_codex.exec(r.conv, "echo b > b.txt", run=True)
-    assert res["asked"] and res["blocked"], res
-    assert not (Path(r.spec["cwd"]) / "b.txt").exists()
+    # the holder declines, then kills the group at once: the fake may write no result
+    fake_codex.exec(r.conv, "echo b > b.txt", run=True, wait=False)
     r.failed("codex_tree_tampered")
+    assert not (Path(r.spec["cwd"]) / "b.txt").exists()
+    last = r.transcript("permission")[-1]
+    assert not last["allowed"] and "not the git dir the cluster made" in last["reason"], last
     assert "codex_tree_tampered" in codex_holder.PAUSING
 
 
@@ -519,9 +522,9 @@ def test_a_grant_check_that_errors_is_a_tampered_tree(cluster_home, fake_codex):
     worktrees = clone / ".git" / "worktrees"
     worktrees.chmod(0)
     try:
-        res = fake_codex.exec(r.conv, "echo b > b.txt", run=True)
-        assert res["blocked"], res
+        fake_codex.exec(r.conv, "echo b > b.txt", run=True, wait=False)
         r.failed("codex_tree_tampered")
+        assert not r.transcript("permission")[-1]["allowed"]
     finally:
         worktrees.chmod(0o755)
 
