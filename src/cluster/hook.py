@@ -51,7 +51,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
-from . import guards
+from . import guards, harness
 
 PRE, POST, STOP, STOP_FAILURE = "PreToolUse", "PostToolUse", "Stop", "StopFailure"
 EVENTS = (PRE, POST, STOP, STOP_FAILURE)
@@ -68,7 +68,7 @@ MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 #: `cluster hook --<flag> <value>`: the identity `harness.hook_entries` registers
 IDENTITY_FLAGS = {"--home": "CLUSTER_HOME", "--session": "CLUSTER_SESSION",
                   "--role": "CLUSTER_ROLE", "--branch": "CLUSTER_BRANCH",
-                  "--user-home": "CLUSTER_USER_HOME", "--config-dir": "CLUSTER_CONFIG_DIR"}
+                  "--user-home": "CLUSTER_USER_HOME", **harness.GUARD_FLAGS}
 
 
 def identity_env(argv: Sequence[str], environ: Mapping[str, str]
@@ -145,7 +145,7 @@ def main(verb: str, argv: list[str]) -> int:
     except ValueError as e:
         print(f"cluster: refused (identity): {e}", file=sys.stderr)
         return 2 if _event_of(argv, raw) in (PRE, None) else 0
-    done = _watchdog(guards.HOOK_DEADLINE_S) if _maybe_pre(argv, raw) else None
+    done = watchdog(guards.HOOK_DEADLINE_S) if _maybe_pre(argv, raw) else None
     try:
         code = run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
     finally:
@@ -170,10 +170,12 @@ def _maybe_pre(argv: Sequence[str], raw: str) -> bool:
         return True
 
 
-def _watchdog(deadline: float) -> Callable[[], None]:
-    """Start a daemon thread that refuses the call and exits (2) `deadline` seconds from now
-    unless the returned function was called first. The check and the exit happen under one
-    lock, so a run that finished first is never refused after the fact"""
+def watchdog(deadline: float, *, fd: int = 2, line: str | None = None,
+             code: int = 2) -> Callable[[], None]:
+    """Start a daemon thread that refuses the call `deadline` seconds from now unless the
+    returned function was called first: it writes `line` to `fd` (by default the over_budget
+    refusal to stderr) and exits with `code`. The check and the exit happen under one lock,
+    so a run that finished first is never refused after the fact"""
     lock = threading.Lock()
     finished = False
 
@@ -183,12 +185,12 @@ def _watchdog(deadline: float) -> Callable[[], None]:
         with lock:
             if finished:
                 return
-            line = (f"cluster: refused (over_budget): the guard did not decide within "
-                    f"{deadline:g}s\n")
+            text = line or (f"cluster: refused (over_budget): the guard did not decide within "
+                            f"{deadline:g}s\n")
             try:
-                os.write(2, line.encode())
+                os.write(fd, text.encode())
             finally:
-                os._exit(2)
+                os._exit(code)
 
     def done() -> None:
         nonlocal finished

@@ -151,7 +151,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import roleverbs
+from . import harness, roleverbs
 from .ghcmd import CI_SKIP
 from .hook_shell import (
     OPAQUE,
@@ -226,6 +226,13 @@ RULES: dict[str, str] = {
     "jarvis": "the cluster never calls jarvis",
     "claude_child": "an unharnessed claude session: in code the guard cannot read, the name "
                     "counts wherever it stands; put such code in a file",
+    "agy_child": "an unharnessed agy session: in code the guard cannot read, the name counts "
+                 "wherever it stands; put such code in a file",
+    "vendor_dir": "a session CLI's own state or configuration (the cluster's agy state, "
+                  "~/.gemini)",
+    "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
+                     ".agents, .agent, _agents, _agent; for an agy session also the skill "
+                     "roots other CLIs own: .claude/skills, ...)",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -291,6 +298,8 @@ class Context:
     write_area: tuple[str, ...] = TMP_ROOTS
     claude_dirs: tuple[str, ...] = ()
     git_config_dirs: tuple[str, ...] = ()
+    #: gh's config dirs (`~/.config/gh`, `$XDG_CONFIG_HOME/gh`, `$GH_CONFIG_DIR`): its login
+    gh_config_dirs: tuple[str, ...] = ()
     cdpath: bool = False
     #: (real path, path as named) of the session's places whose real path differs (`/tmp` is
     #: `/private/tmp` on macOS): a real path is read back in the names the rules use
@@ -299,11 +308,30 @@ class Context:
     #: reached through a link): a real path under one is also read in the guarded name,
     #: for refusing only
     guarded_real: tuple[tuple[str, str], ...] = ()
+    #: Every registered vendor's own directories, read and written by no session
+    #: (`harness.vendor_guarded`)
+    vendor_dirs: tuple[str, ...] = ()
+    #: Paths at a tree's top level an installed vendor CLI loads configuration from
+    #: (`VendorFacts.tree_roots`, as `found_roots` reads them): created by no session
+    vendor_roots: tuple[str, ...] = ()
+    #: The tree tops such a CLI runs in: the clone and every task worktree of the cluster
+    tree_tops: tuple[str, ...] = ()
+    #: agy is installed (on PATH) or this is an agy session: `agy_child` applies
+    agy_cli: bool = True
+    #: Every registered vendor's login files (`credentials`)
+    vendor_logins: tuple[str, ...] = ()
+    #: (name, value) of the `harness.SHELL_VARS` the session's shell has
+    shell_vars: tuple[tuple[str, str], ...] = ()
+    #: `harness.SHELL_VARS` names the guard has no value for and the vendor does not scrub:
+    #: a word using one is refused
+    shell_unknown: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
-        return {"HOME": self.home, "CLUSTER_HOME": self.cluster_home, "PWD": self.cwd,
-                "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
+        """Every variable the guard expands, with the session shell's value; any other one is
+        unknown (OPAQUE) where a path is judged, never empty"""
+        return {**dict(self.shell_vars), "HOME": self.home, "CLUSTER_HOME": self.cluster_home,
+                "PWD": self.cwd, "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
                 "CLUSTER_SESSION": self.session}
 
 
@@ -348,13 +376,19 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     given_home = env.get("CLUSTER_USER_HOME", "")
     user_home = _norm(given_home) if given_home.startswith("/") else inherited
     homes = list(dict.fromkeys([user_home, inherited]))
-    claude_dirs = [f"{h}/.claude" for h in homes]
-    for key in ("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR"):
-        if env.get(key, "").startswith("/"):
-            claude_dirs.append(_norm(env[key]))
+    # every vendor's declarations (`harness.VENDOR_FACTS`: data, no vendor module on the
+    # hook's path), from the session's guard inputs (`harness.GUARD_FLAGS`: the same for a
+    # Claude and an agy session of one supervisor)
+    vendor_dirs, vendor_roots, vendor_logins, config_dirs = harness.vendor_guarded(
+        ch, homes, env)
+    claude_dirs = [_norm(d) for d in config_dirs]
     git_dirs = [f"{h}/.config/git" for h in homes]
+    gh_dirs = [f"{h}/.config/gh" for h in homes]
     if env.get("XDG_CONFIG_HOME", "").startswith("/"):
         git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
+        gh_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/gh")
+    if env.get("GH_CONFIG_DIR", "").startswith("/"):
+        gh_dirs.append(_norm(env["GH_CONFIG_DIR"]))
     # TMPDIR (macOS: /var/folders/.../T) is a write area as /tmp is, when it is the user's
     # own private directory and lies neither at nor above the session's places nor in the
     # cluster home
@@ -366,20 +400,84 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
             write_area = (*write_area, t)
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
     transcripts = [d + "/projects" for d in claude_dirs]
-    guarded = [*transcripts, *claude_dirs, *git_dirs,
-               *(f"{h}/{n}" for h in homes for n in (".ssh", ".config/gh", ".git-credentials",
-                                                      ".netrc"))]
+    vendor_dirs = tuple(_norm(d) for d in vendor_dirs)
+    guarded = [*transcripts, *claude_dirs, *git_dirs, *gh_dirs,
+               *(f"{h}/{n}" for h in homes for n in (".ssh", ".git-credentials", ".netrc"))]
     real_roots = _real_roots(ch, [*own, *write_area], guarded)
     # the directory the command really runs in (a link in the tree to another task's
     # worktree is that worktree), named as the rules name it
     here = _mapped(_place_realpath(here), real_roots)
+    path = env.get("PATH") or os.environ.get("PATH") or ""
+    found = {n for n, f in harness.VENDOR_FACTS.items()
+             if env.get("CLUSTER_VENDOR") == n or harness.cli_installed(f.cli, path, user_home)}
+    # a root other vendors own too (`.claude/skills`) only to the CLI's own sessions
+    vendor_roots = tuple(dict.fromkeys(r for n, f in harness.VENDOR_FACTS.items() if n in found
+                                       for r in f.tree_roots
+                                       if r not in f.session_roots
+                                       or env.get("CLUSTER_VENDOR") == n))
+    # only a known vendor's own scrub list is unset in its shell: a vendor the guard has no
+    # facts for has every guard input expanded (fail closed), never "all unset"
+    facts = harness.VENDOR_FACTS.get(env.get("CLUSTER_VENDOR") or "claude")
+    unset = facts.shell_scrub if facts is not None else ()
+    shell_vars = tuple((k, _norm(env[k])) for k in harness.SHELL_VARS
+                       if k not in unset and env.get(k, "").startswith("/"))
+    shell_unknown = tuple(k for k in harness.SHELL_VARS
+                          if k not in unset and k not in dict(shell_vars))
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
         transcripts=tuple(dict.fromkeys(transcripts)),
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
         git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
-        real_roots=real_roots, guarded_real=_guarded_real(guarded))
+        gh_config_dirs=tuple(dict.fromkeys(gh_dirs)),
+        # the agy state is in the cluster home: not a mark against the cluster home's own pair
+        real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
+        vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
+        vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
+        shell_unknown=shell_unknown,
+        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found)
+
+
+
+
+def _at_or_above_top(p: str, ctx: "Context") -> bool:
+    """`p` (folded, absolute) is a tree's top, or a directory above one"""
+    pc = p.rstrip("/").split("/")
+    for top in ctx.tree_tops:
+        tc = top.split("/")
+        if len(pc) <= len(tc) and all(a == b or b == OPAQUE for a, b in zip(pc, tc,
+                                                                            strict=False)):
+            return True
+    return False
+
+
+#: `$NAME`, `${NAME...}` of a `harness.SHELL_VARS` name
+#: Programs that never run an argument as code (fail closed: a program that can, by any
+#: flag, is not here, or its flag is checked in `Check._literal_line`). For these alone a
+#: guard input named in quoted text is no use of it
+_LITERAL_PROGRAMS = frozenset({"echo", "grep", "egrep", "fgrep", "rg", "ls", "cat", "git"})
+#: git's subcommands among them: their message and search arguments are text
+_LITERAL_GIT = frozenset({"commit", "log"})
+#: The commands a line with a relaxed command may hold besides: none runs its input
+_LITERAL_LINE = _LITERAL_PROGRAMS | {"cd", "head", "tail", "wc", "sort", "uniq", "cut"}
+_SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
+
+
+def _root_at_top(comps: list[str], ctx: "Context") -> bool:
+    """`comps` (a folded path) names a vendor root at the top of a tree a vendor CLI runs in,
+    or something under one: `<tree>/.agents/...`, `<tree>/.claude/skills/...`; not
+    `<tree>/src/pkg/_agent` (agy reads the tree's top level only, `agy.found_roots`)"""
+    for top in ctx.tree_tops:
+        t = top.split("/")
+        if len(comps) <= len(t) or any(a != b for a, b in zip(t, comps, strict=False)
+                                       if a != OPAQUE):
+            continue
+        rest = comps[len(t):]
+        for r in ctx.vendor_roots:
+            rc = r.split("/")
+            if rest[:len(rc)] == rc:
+                return True
+    return False
 
 
 @functools.lru_cache(maxsize=1024)
@@ -578,7 +676,7 @@ def _in_write_area(p: str, ctx: Context) -> bool:
 #: A login wherever it lies (Claude's MCP OAuth tokens)
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
-READ_GUARDED = frozenset({"transcripts", "credentials"})
+READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_dir"})
 
 
 def _credentials(p: str, ctx: Context) -> bool:
@@ -586,11 +684,13 @@ def _credentials(p: str, ctx: Context) -> bool:
     p, ctx = _fold(p), _folded(ctx)
     h = ctx.home
     name = p.rsplit("/", 1)[-1]
-    return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
+    return (_under(p, f"{h}/.config/gh") or any(_under(p, d) for d in ctx.gh_config_dirs)
+            or _under(p, f"{h}/.ssh") or p in (
         f"{h}/.git-credentials", f"{h}/.netrc")
         or name in LOGIN_FILES
         or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs)
         or any(p == d + "/.credentials.json" for d in ctx.claude_dirs)
+        or p in ctx.vendor_logins
         or ((name == ".env" or name.startswith(".env.")) and any(
             _under(p, d) for d in ctx.claude_dirs)))
 
@@ -598,9 +698,10 @@ def _credentials(p: str, ctx: Context) -> bool:
 def _login_files(ctx: Context) -> list[str]:
     """The fixed login paths"""
     h = ctx.home
-    return [f"{h}/.config/gh", f"{h}/.ssh", f"{h}/.git-credentials", f"{h}/.netrc",
+    return [f"{h}/.config/gh", *ctx.gh_config_dirs, f"{h}/.ssh", f"{h}/.git-credentials",
+            f"{h}/.netrc",
             *(d + "/credentials" for d in ctx.git_config_dirs),
-            *(d + "/.credentials.json" for d in ctx.claude_dirs)]
+            *(d + "/.credentials.json" for d in ctx.claude_dirs), *ctx.vendor_logins]
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
@@ -614,8 +715,12 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
             return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
+    if any(_under(p, d) for d in fctx.vendor_dirs):
+        return "vendor_dir"
     if write:
         comps = p.split("/")
+        if fctx.vendor_roots and _root_at_top(comps, fctx):
+            return "vendor_config"
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
             if c == ".claude":
@@ -689,8 +794,10 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
-           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts]
+           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
+           *(d + "/x" for d in ctx.vendor_dirs), *ctx.vendor_dirs]
     for r in roots:
+        out += [x for v in ctx.vendor_roots for x in (f"{r}/{v}", f"{r}/{v}/x")]
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
                 f"{r}/.claude", f"{r}/.claude/settings.json", f"{r}/.claude/settings.local.json",
                 f"{r}/.mcp.json"]
@@ -794,6 +901,9 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         for f in _login_files(fctx):
             if _reaches(parts, tuple(f.split("/")), ancestors):
                 return "credentials"
+        for d in fctx.vendor_dirs:
+            if _reaches(parts, tuple(d.split("/")), ancestors):
+                return "vendor_dir"
         for d in fctx.claude_dirs:
             # `.env`, `.env.*` and `.credentials.json` at any depth: a component that can
             # match a dotfile under a Claude config directory
@@ -892,10 +1002,11 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
+    ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
 )
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
-_GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
+_GUARDED_PATHS = re.compile(r"\.claude\b|\.gemini\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
                             r"\.config/(git|gh)\b|\.git-credentials")
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
@@ -903,9 +1014,10 @@ _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|filter-branch)\b", re.I)
+                           r"jarvis|claude|agy|filter-branch)\b", re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
-_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
+_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.agents?\b|"
+                            r"\b_agents?\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
                             r"\.ssh|\.netrc|projects")
 
@@ -915,7 +1027,7 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     if len(text) > MAX_SCAN:
         raise OverBudget(f"more than {MAX_SCAN} characters to scan")
     for rule, rx in _MENTIONS:
-        if rx.search(text):
+        if rx.search(text) and (rule != "agy_child" or ctx.agy_cli):
             return rule
     # the guarded places by their absolute paths, whatever they are called (folded)
     low, fctx = _fold(text), _folded(ctx)
@@ -923,6 +1035,17 @@ def mention_rule(text: str, ctx: Context) -> str | None:
         return "transcripts"
     if any(f in low for f in _login_files(fctx)):
         return "credentials"
+    for d in fctx.vendor_dirs:
+        # absolute, `~/` and `$HOME/` forms, and the name under the home (`.gemini`)
+        rel = d[len(fctx.home) + 1:] if _under(d, fctx.home) and d != fctx.home else None
+        forms = [d] + ([f"~/{rel}", f"$home/{rel}", f"${{home}}/{rel}"] if rel else [])
+        if any(f in low for f in forms) or (rel and re.search(
+                r"(?<![\w.-])" + re.escape(rel) + r"(?![\w-])", low)):
+            return "vendor_dir"
+    for r in fctx.vendor_roots:
+        if "/" not in r and re.search(
+                r"(?:^|[/\\'\"\s=])" + re.escape(r) + r"(?:[/\\'\"\s]|$)", low):
+            return "vendor_config"
     if fctx.cluster_home in low:
         return "cluster_home"
     if _GIT.search(text) and _PUSH.search(text):
@@ -983,7 +1106,12 @@ _CODE_FLAGS = ("-c", "-e", "-E", "--eval", "-p", "--print", "-r", "--exec")
 _CHANGES_DIR = frozenset({"cd", "pushd", "popd"})
 _WRITERS_ALL = frozenset({"tee", "mv", "rm", "rmdir", "unlink", "shred", "truncate", "touch",
                           "chmod", "chown", "chgrp", "mkdir", "mkfifo", "sed", "perl"})
-_WRITERS_LAST = frozenset({"cp", "install", "ln", "link", "rsync", "scp"})
+_WRITERS_LAST = frozenset({"cp", "install", "ln", "link", "rsync", "scp", "ditto"})
+#: Writers that put their sources in a target that may be a directory: each source also
+#: lands at `<target>/<its name>` (`mv build/.agents .`), which is judged too
+_INTO_DIR = frozenset({"mv", "cp", "install", "ln", "link", "rsync", "scp", "ditto"})
+#: Writers whose every path argument goes away: removing a vendor root is allowed
+_REMOVERS = frozenset({"rm", "rmdir", "unlink"})
 #: Programs that only print, compare or read data: their arguments never run
 _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more", "wc", "sort",
                    "uniq", "cut", "tr", "nl", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls",
@@ -1097,7 +1225,7 @@ def _brace_paths(w: Word, home: str) -> list[str] | None:
 
 
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
-_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
+_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "jarvis", "cluster", "send-pack",
                                "receive-pack", "upload-pack", "security"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
@@ -1334,7 +1462,28 @@ def _follows(prog: str, args: list[Word], letters: set[str]) -> bool:
 def _read_roots(ctx: Context) -> list[tuple[str, str]]:
     """What a recursive reader may not reach, with the rule it breaks"""
     return [*((t, "transcripts") for t in ctx.transcripts),
-            *((f, "credentials") for f in _login_files(ctx))]
+            *((f, "credentials") for f in _login_files(ctx)),
+            *((d, "vendor_dir") for d in ctx.vendor_dirs)]
+
+
+@functools.lru_cache(maxsize=64)
+def _folded_read_roots(ctx: Context) -> tuple[tuple[str, str], ...]:
+    """The read roots (`_read_roots`) folded, as given and by real path"""
+    roots = _read_roots(ctx)
+    return tuple(dict.fromkeys([*((_fold(r), rule) for r, rule in roots),
+                                *((_fold(_place_realpath(r)), rule) for r, rule in roots)]))
+
+
+def _root_reached(paths: Iterable[str], ctx: Context, recursive: bool) -> str | None:
+    """The rule of a read root (`_read_roots`) that a reader at `paths` (named and real)
+    reaches: one the reader is at or under, or, when it recurses, one under it. The one
+    ancestor check of the file tools and the shell's tree readers; compared folded"""
+    fpaths = [_fold(x) for x in paths]
+    # the read roots by their real paths too (a config dir given through a link)
+    for root, rule in _folded_read_roots(ctx):
+        if any(_under(x, root) or (recursive and _under(root, x)) for x in fpaths):
+            return rule
+    return None
 
 
 def _own_git_dirs(ctx: Context) -> frozenset[str]:
@@ -1413,6 +1562,17 @@ def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
     if len(name) < 3 or not name.startswith("--"):
         return None
     return next((o for o in options if o.startswith(name)), None)
+
+
+def _text_arg(prog: str, args: list[Word], j: int) -> bool:
+    """`args[j]` is the bare word `agy` where the unknown program `prog` reads it as text, by
+    `harness.VendorFacts.text_args` (`pytest -k agy`): the only place an unknown program's
+    `agy` is not run. Fail closed: a list of the programs that run it could never be whole"""
+    w = args[j]
+    if w.opaque or _fold(w.text) != "agy":
+        return False
+    options = dict(harness.VENDOR_FACTS["agy"].text_args).get(prog, ())
+    return "" in options or (j > 0 and args[j - 1].text in options)
 
 
 def _guarded_program(text: str) -> bool:
@@ -1636,11 +1796,14 @@ class _Checker:
             return Refusal("cluster_not_simple")
         return None
 
-    def write_target(self, w: Word, cwd: str) -> Refusal | None:
+    def write_target(self, w: Word, cwd: str, removed: bool = False) -> Refusal | None:
+        """`removed`: the path goes away (`rm`, `rmdir`, `unlink`, `git rm`, a move's
+        source), so removing a vendor root is allowed; creating one never is"""
         p = _resolve(w.text, cwd)
         if OPAQUE in p and _GUARDED_NAMES.search(self.top_src):
             return Refusal("path_unreadable", w.raw)
-        rule = _word_rule(w.text, self.ctx, cwd, write=True, glob=w.glob)
+        ctx = dataclasses.replace(self.ctx, vendor_roots=()) if removed else self.ctx
+        rule = _word_rule(w.text, ctx, cwd, write=True, glob=w.glob)
         return Refusal(rule) if rule else None
 
     def assigned(self, src: str, seeds: dict[str, str], cwd: str) -> Refusal | None:
@@ -1667,6 +1830,25 @@ class _Checker:
 
     # one simple command
 
+    def _literal_line(self, words: list[Word], first: int | None) -> bool:
+        """The command is a program of `_LITERAL_PROGRAMS` as its program word (no
+        assignment, wrapper or runner before it), with no flag of it that runs a program, and
+        every command of the line is one of `_LITERAL_LINE` (nothing reads its output as
+        code: `echo '$X' | sh` is not one)"""
+        if first != 0 or not words or words[0].opaque:
+            return False
+        prog, args = words[0].text, [w.text for w in words[1:]]
+        if prog not in _LITERAL_PROGRAMS:
+            return False
+        if prog == "git" and (not args or args[0] not in _LITERAL_GIT
+                              or any(a.startswith(("--exec", "--ext-diff", "--textconv",
+                                                   "-c")) for a in args)):
+            return False
+        if prog == "rg" and any(a.startswith("--pre") for a in args):
+            return False
+        return all(c.words and not c.words[0].opaque and c.words[0].text in _LITERAL_LINE
+                   for c in self.line)
+
     def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
         ctx = self.ctx
         words = cmd.words
@@ -1685,6 +1867,27 @@ class _Checker:
         # program name is looked up on PATH, not in the working directory
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
         # defense in depth: a `{` neither read as a brace expansion nor proven literal
+        # every word as written, quotes included, and every here-document body: a program
+        # may run its argument again as code. Only a line of programs that never do
+        # (`_literal_line`) has just what expands judged (`Word.live`): there,
+        # single-quoted and `$'...'` text and an escaped `$` name no value
+        every = [*words, *(r.target for r in cmd.redirects)]
+        every += [e for v in every for e in v.elements]
+        if self._literal_line(words, first):
+            texts = [*(w.expanding for w in every), *cmd.heredoc_live]
+        else:
+            texts = [*(w.raw for w in every), *cmd.heredoc_src]
+        for text in texts:
+            for m in _SHELL_VAR_USE.finditer(text):
+                if m.group(1) in ctx.shell_unknown:
+                    # a guard input the session's shell may have and the guard has no value
+                    # for: never an unknown prefix that lets the word through
+                    # (`$ZDOTDIR/.zshenv`, `$GH_CONFIG_DIR$ZDOTDIR`)
+                    return Refusal("path_unreadable", f"${m.group(1)}: a value the guard "
+                                   "does not have"), cwd
+            if "${!" in text:
+                # indirect expansion (`${!x}`, `${!prefix*}`): any variable, never exact
+                return Refusal("path_unreadable", "an indirect expansion"), cwd
         for w in [*words, *(r.target for r in cmd.redirects)]:
             if not brace_expansion(w.raw) and unproven_braces(w.raw):
                 return Refusal("path_unreadable", "a `{` the guard cannot read as literal or "
@@ -1908,6 +2111,14 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
+        if prog == "agy":
+            # a program word named `agy`, by any path, is the CLI whether or not one is
+            # installed where the guard looks: no legitimate program has the name, and the
+            # line can change what it resolves to (`PATH=`, `path+=`, `hash -p`, a file
+            # made earlier on the line)
+            if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
+                return None, cwd
+            return Refusal("agy_child"), cwd
         if prog == "cluster":
             self.cluster_calls.append((depth, Command(words, cmd.redirects, cmd.heredocs),
                                        wrapped or tail_opaque))
@@ -1922,9 +2133,17 @@ class _Checker:
             return _security_rule(args), cwd
         if prog == "gh":
             return self.gh(args), cwd
+        if prog == "rg":
+            for v in _option_values(args, ("--pre",)):
+                # rg runs it on every file it searches: a program, judged as one
+                if OPAQUE in v.text:
+                    return Refusal("program_unreadable", "rg --pre"), cwd
+                refusal, _ = self.program([v], cmd, cwd, depth, True, False)
+                if refusal:
+                    return refusal, cwd
         if prog in _DATA:
             return None, cwd
-        return self.later_words(args, cmd, cwd, depth), cwd
+        return self.later_words(args, cmd, cwd, depth, prog), cwd
 
     def opaque_program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
                        tail_opaque: bool) -> Refusal | None:
@@ -1934,6 +2153,8 @@ class _Checker:
                            head.raw)
         if looked and _fold(looked.group(1)) == "claude":
             return Refusal("claude_child", head.raw)  # `$(which claude) -p`
+        if looked and _fold(looked.group(1)) == "agy" and self.ctx.agy_cli:
+            return Refusal("agy_child", head.raw)
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
             if refusal and not re.fullmatch(
@@ -1968,12 +2189,14 @@ class _Checker:
             rule = "program_unreadable"
         return Refusal(rule, "program not readable") if rule else None
 
-    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int
-                    ) -> Refusal | None:
+    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int,
+                    prog: str = "") -> Refusal | None:
         """An unknown program: any later word that names a guarded program runs it from there
         (`uv run git push`, `strace git push`, `ssh host git push`); an argument holding a
         command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
         for j, w in enumerate(args):
+            if _text_arg(prog, args, j):
+                continue  # `pytest -k agy`: text, not a command
             if w.opaque and OPAQUE in w.text:
                 rest = " ".join(x.raw for x in args[j:])
                 if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
@@ -2019,10 +2242,74 @@ class _Checker:
         # `cd d/..` (logical) the directory `d` is in
         return _physical(joined if physical else _norm(joined), self.ctx)
 
-    def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
-        targets: list[Word] = []
+    def into_dir(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        """A source put in a target that may be a directory lands at `<target>/<its name>`:
+        a vendor root made there is `vendor_config` (`mv x/.agents .`, `cp -R x/.agents
+        $PWD`, `ln -s ../x/.agents .`). The guard cannot know the target is a directory, so
+        it always assumes it may be. A source whose name is a glob, or whose content is
+        copied (`x/`, `x/.`, `ditto`), may make any root. A link to a tree's top (`ln -s .
+        sub`) is refused: it names the top under another path. Routes no command line shows
+        (an archive extracted, a checkout) are the holder's check after every tool call"""
+        fctx = _folded(self.ctx)
+        if not fctx.vendor_roots:
+            return None
         plain = [w for w in args if not w.text.startswith("-")]
-        if prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
+        explicit = _option_values(args, ("-t", "--target-directory"))
+        if explicit:
+            ids = {id(w) for w in explicit}
+            sources = [w for w in plain if id(w) not in ids and w.text not in
+                       {e.text for e in explicit}]
+            targets = explicit
+        elif prog in ("ln", "link") and len(plain) == 1:
+            sources, targets = plain, [Word(".", ".")]
+        elif len(plain) >= 2:
+            sources, targets = plain[:-1], plain[-1:]
+        else:
+            return None
+        links = prog in ("ln", "link") or any(
+            w.text in ("-s", "-l", "--symbolic-link", "--link") for w in args)
+        firsts = {r.split("/")[0]: r for r in fctx.vendor_roots}
+        for src in sources:
+            text = src.text
+            if links and OPAQUE not in text:
+                p = _fold(_resolve(text, cwd))
+                if _at_or_above_top(p, fctx):
+                    return Refusal("vendor_config", f"{prog}: a link to a tree's top")
+            name = _fold(posixpath.basename(text.rstrip("/")))
+            contents = (prog == "ditto" or (text.endswith("/") and prog != "mv")
+                        or name in (".", ""))
+            if OPAQUE in name:
+                made = list(fctx.vendor_roots)  # unknown: may be any
+            elif contents:
+                made = list(fctx.vendor_roots)
+            elif src.glob or any(c in name for c in "*?["):
+                made = [r for f, r in firsts.items() if fnmatch.fnmatchcase(f, name)]
+            else:
+                made = [name, *([firsts[name]] if name in firsts else [])]
+            for t in targets:
+                for n in made:
+                    w = Word(f"{t.text.rstrip('/') or '/'}/{n}", t.raw)
+                    if _word_rule(w.text, self.ctx, cwd, write=True) == "vendor_config":
+                        return Refusal("vendor_config",
+                                       f"{prog}: {src.raw} into {t.raw} may make {n}")
+        return None
+
+    def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        refusal = self.written(prog, args, cwd)
+        if refusal is None and prog in _INTO_DIR:
+            refusal = self.into_dir(prog, args, cwd)  # after: a named target's rule first
+        return refusal
+
+    def written(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        targets: list[Word] = []
+        removed: list[Word] = []
+        plain = [w for w in args if not w.text.startswith("-")]
+        if prog in _REMOVERS:
+            removed = plain
+        elif prog == "mv":
+            explicit = _option_values(args, ("-t", "--target-directory"))
+            removed, targets = (plain, explicit) if explicit else (plain[:-1], plain[-1:])
+        elif prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
                 w.text.startswith(("-i", "--in-place")) or (
                     prog == "perl" and w.text.startswith("-") and "i" in w.text[1:])
                 for w in args)):
@@ -2046,6 +2333,10 @@ class _Checker:
             targets = _option_values(args, ("-C", "--directory", "-d"))
         elif prog == "dd":
             targets = [Word(w.text[3:], w.raw) for w in args if w.text.startswith("of=")]
+        for w in removed:
+            refusal = self.write_target(w, cwd, removed=True)
+            if refusal:
+                return refusal
         for w in targets:
             refusal = self.write_target(w, cwd)
             if refusal:
@@ -2082,7 +2373,7 @@ class _Checker:
         for w in paths:
             p = _resolve(w.text, cwd)
             if OPAQUE in p:
-                if re.search(r"\.claude|projects|~|\bHOME\b", self.top_src):
+                if re.search(r"\.claude|\.gemini|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
                 continue
             # as written and where it really is, in the guarded places' names too (a config
@@ -2093,11 +2384,9 @@ class _Checker:
             for t in _transcripts_folded(self.ctx):
                 if any(_under(t, x) or _under(x, t) for x in forms):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
-            read_roots = _read_roots(self.ctx)
-            for root, rule in [*((_fold(r), rule) for r, rule in read_roots),
-                               *((_fold(_place_realpath(r)), rule) for r, rule in read_roots)]:
-                if any(_under(root, x) and x != root for x in forms):
-                    return Refusal(rule, f"{prog} reads {root} through {p}")
+            rule = _root_reached(forms, self.ctx, True)
+            if rule:
+                return Refusal(rule, f"{prog} reads {p}, at or above a guarded place")
             if w.glob:
                 rule = _glob_rule(p, self.ctx, cwd, ancestors=True)
                 if rule:
@@ -2348,8 +2637,14 @@ class _Checker:
             if sub == "checkout" and after_dashes:
                 continue  # the tree-ish before `--`
             targets.append(w)
-        for w in targets:
-            refusal = self.write_target(w, here)
+        if sub == "mv":
+            refusal = self.into_dir("mv", targets, here)
+            if refusal:
+                return refusal
+        # `git rm` removes its paths; `git mv` removes all but its last (the destination)
+        gone = len(targets) if sub == "rm" else len(targets) - 1 if sub == "mv" else 0
+        for k, w in enumerate(targets):
+            refusal = self.write_target(w, here, removed=k < gone)
             if refusal:
                 return refusal
         return None
@@ -2784,6 +3079,10 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     if (any(_under(x, t) for x in folded)
                             or (recursive and any(_under(t, x) for x in prefixes))):
                         return Decision(Refusal("transcripts", tool_name))
+                rule = _root_reached(forms, ctx, False) or (
+                    _root_reached(prefixes, ctx, True) if recursive else None)
+                if rule:
+                    return Decision(Refusal(rule, tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:

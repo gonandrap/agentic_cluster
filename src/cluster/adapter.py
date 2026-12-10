@@ -77,7 +77,8 @@ def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,
         entries = harness.hook_entries(
             cluster_bin, str(home), SELFTEST_SESSION, role="worker",
             branch=f"work/{SELFTEST_CLUSTER}/{SELFTEST_TASK}", user_home=user_home,
-            config_dir=f"{user_home.rstrip('/')}/.claude")
+            config_dir=f"{user_home.rstrip('/')}/.claude",
+            guard=harness.guard_inputs(os.environ if env is None else env))
         command = entries["PreToolUse"][0]["hooks"][0]["command"]
         base = harness.scrub_env(dict(os.environ if env is None else env))
         cases = {
