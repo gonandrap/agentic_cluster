@@ -313,6 +313,14 @@ def own_branch(spec: Mapping[str, Any], gitdir: str) -> str:
     head = _read_small(os.path.join(gitdir, "HEAD"))
     if head is None or head.rstrip("\n") != f"ref: refs/heads/{branch}":
         raise _tampered(f"{gitdir}/HEAD names {(head or '').strip()[:200]!r}, not {branch}")
+    # the own ref, when it exists, is an object id: a symref (`ref: ...` to another task's
+    # branch) would move that branch on the next commit (verifier pass 3)
+    common = os.path.dirname(os.path.dirname(gitdir))
+    ref = os.path.join(common, "refs", "heads", *branch.split("/"))
+    if os.path.lexists(ref):
+        text = _read_small(ref)
+        if text is None or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\n?", text) is None:
+            raise _tampered(f"{ref} is not an object id: {(text or '').strip()[:200]!r}")
     return branch
 
 
