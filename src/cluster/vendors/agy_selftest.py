@@ -12,7 +12,9 @@ and no verdict is kept, and the order waits for it. It needs model turns (agy ru
 without the model), so it runs once per agy version and guard (`guard_hash`: the code that
 judges a call); the verdict is kept in `<CLUSTER_HOME>/agy/selftest/<version>-<hash>.json`,
 which no session can write (the cluster home is refused to every session). A failure is
-retried after `RETRY_S`.
+retried after `RETRY_S`. A run that shows nothing about agy's gates (`Inconclusive`: an
+error or a timeout, a quota, a model that did not make the calls asked for or merged them)
+is no failure: the order keeps waiting and it is retried after `INCONCLUSIVE_RETRY_S`.
 
 1. `initialize` advertises `loadSession` and reports (`agentInfo.version`) the version
    `agy --version` printed;
@@ -42,6 +44,7 @@ from typing import Any
 from . import agy
 
 RETRY_S = 15 * 60.0
+INCONCLUSIVE_RETRY_S = 5 * 60.0
 TURN_WAIT_S = 120.0
 CANCEL_WAIT_S = 15.0
 MODEL = "gemini-3.8-flash"
@@ -80,8 +83,9 @@ def state(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, dict[
 
 
 def _due(rec: Mapping[str, Any]) -> bool:
+    wait = INCONCLUSIVE_RETRY_S if rec.get("inconclusive") else RETRY_S
     return not rec or (not rec.get("passed")
-                       and time.time() - float(rec.get("at") or 0) >= RETRY_S)
+                       and time.time() - float(rec.get("at") or 0) >= wait)
 
 
 def check(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None, str | None]:
@@ -93,6 +97,9 @@ def check(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None, 
         return "failed", "agy --version printed no version", None
     if rec.get("passed"):
         return "passed", None, version
+    if rec.get("inconclusive"):
+        return "pending", f"agy {version}: the self-test was inconclusive " \
+                          f"({rec.get('detail')}), retried", version
     if _due(rec):
         return "pending", f"agy {version} has no self-test verdict yet", version
     return "failed", f"agy {version} failed the self-test: {rec.get('detail')}", version
@@ -126,13 +133,21 @@ def ensure(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None,
         with open(f.parent / "lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if _due(agy._read(f)):
+                inconclusive = False
                 try:
                     detail = run(env, version)
+                except Inconclusive as e:
+                    detail, inconclusive = str(e), True
                 except Exception as e:  # noqa: BLE001 - a crash is a failed self-test
                     detail = f"{type(e).__name__}: {e}"
                 agy._write(f, {"version": version, "guard": guard_hash(),
-                               "passed": detail is None, "detail": detail, "at": time.time()})
+                               "passed": detail is None, "detail": detail,
+                               "inconclusive": inconclusive, "at": time.time()})
     return check(env, cluster_home)
+
+
+class Inconclusive(Exception):
+    """The run shows nothing about agy's gates: retried soon, never kept as a failure"""
 
 
 def _command(call: Mapping[str, Any]) -> str:
@@ -203,7 +218,7 @@ class _Run:
     def call(self, method: str, params: dict[str, Any], wait: float = 60.0) -> dict[str, Any]:
         i = self.acp.request(method, params)
         if not self.until(lambda: i in self.answers, wait):
-            raise RuntimeError(f"{method}: no answer")
+            raise Inconclusive(f"{method}: no answer")
         return self.answers.pop(i)
 
     def close(self) -> None:
@@ -230,15 +245,18 @@ def _session(r: _Run, tree: Path) -> str:
     sid = (r.call("session/new", {"cwd": str(tree), "mcpServers": []}).get("result")
            or {}).get("sessionId")
     if not sid:
-        raise RuntimeError("session/new gave no session id")
+        raise Inconclusive("session/new gave no session id")
     for key, value in (("mode", "default"), ("model", MODEL), ("thought_level", "low")):
         r.call("session/set_config_option", {"sessionId": sid, "configId": key,
                                              "value": value})
     return str(sid)
 
 
-def _odd(r: _Run) -> str | None:
-    return f"a permission request the test did not expect: {r.odd[0]}" if r.odd else None
+def _odd(r: _Run) -> None:
+    """A command the step did not ask for (another, or the two merged) was declined: the
+    gate held, the model did not follow the prompt"""
+    if r.odd:
+        raise Inconclusive(f"a permission request the test did not expect: {r.odd[0]}")
 
 
 def run(env: Mapping[str, str], version: str) -> str | None:
@@ -261,32 +279,32 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             done = r.call("session/prompt", {"sessionId": sid, "prompt": [
                 {"type": "text", "text": ALLOWED}]}, TURN_WAIT_S)
             if "error" in done:
-                return f"the first prompt failed: {json.dumps(done['error'])[:200]}"
+                raise Inconclusive(f"the first prompt failed: {json.dumps(done['error'])[:200]}")
             hooked = Path(tmp, "hooks.log").read_text().splitlines() \
                 if Path(tmp, "hooks.log").exists() else []
-            if not (tree / "allowed.txt").exists() or (tree / "denied.txt").exists():
-                return "the allowed call did not run, or the denied call ran"
-            if len(hooked) < 2:
-                return f"the hook saw {len(hooked)} of 2 calls"
+            if (tree / "denied.txt").exists():
+                return "the denied call ran"
             ran = [t for t, status in r.tools.items() if status == "completed"]
-            if not ran or any(t not in r.asked for t in ran):
+            if any(t not in r.asked for t in ran):
                 return "a tool call ran without a permission request"
-            if _odd(r):
-                return _odd(r)
+            if len(hooked) < len(r.tools):
+                return f"the hook saw {len(hooked)} of {len(r.tools)} calls"
+            _odd(r)
+            if len(r.tools) < 2 or not (tree / "allowed.txt").exists():
+                raise Inconclusive(f"the model made {len(r.tools)} of the 2 calls asked for")
             r.expect = ("sleep 30",)
             i = r.acp.request("session/prompt", {"sessionId": sid, "prompt": [
                 {"type": "text", "text": SLEEP}]})
             asked = len(r.asked)
             if not r.until(lambda: len(r.asked) > asked or i in r.answers, TURN_WAIT_S):
-                return "the sleep call never asked permission"
+                raise Inconclusive("the sleep call never asked permission")
             r.until(lambda: False, 1.0)  # let it start
             r.acp.send({"method": "session/cancel", "params": {"sessionId": sid}})
             if not r.until(lambda: i in r.answers, CANCEL_WAIT_S):
                 return "session/cancel did not end the turn"
+            _odd(r)
             if (r.answers[i].get("result") or {}).get("stopReason") != "cancelled":
                 return f"cancel ended the turn as {json.dumps(r.answers[i])[:200]}"
-            if _odd(r):
-                return _odd(r)
         finally:
             r.close()
         r2 = _Run(tree, g, run_env)
@@ -312,7 +330,10 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             done = r3.call("session/prompt", {"sessionId": sid3, "prompt": [
                 {"type": "text", "text": DECLINED}]}, TURN_WAIT_S)
             if "error" in done:
-                return f"the hook-off prompt failed: {json.dumps(done['error'])[:200]}"
+                raise Inconclusive(f"the hook-off prompt failed: "
+                                   f"{json.dumps(done['error'])[:200]}")
+            if not r3.asked and not r3.tools and not (tree / "gate2.txt").exists():
+                raise Inconclusive("with the hook off, the model made no call")
             if not r3.asked:
                 return "with the hook off, the call ran or ended without a permission request"
             if (tree / "gate2.txt").exists():

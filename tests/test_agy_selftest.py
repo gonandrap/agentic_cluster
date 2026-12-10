@@ -37,7 +37,7 @@ def test_check_reads_the_verdict_and_runs_nothing(cluster_home, fake_agy, monkey
     f = agy_selftest.cache_file(cluster_home, "9.9.1")
     agy._write(f, {"version": "9.9.1", "passed": False, "detail": "no hook", "at": time.time()})
     status, why, version = agy_selftest.check(env, cluster_home)
-    assert (status, version) == ("failed", "9.9.1") and "no hook" in why
+    assert (status, version) == ("failed", "9.9.1") and "no hook" in (why or "")
     agy._write(f, {"version": "9.9.1", "passed": False, "detail": "no hook",
                    "at": time.time() - agy_selftest.RETRY_S - 1})
     assert agy_selftest.check(env, cluster_home)[0] == "pending"  # a retry is due
@@ -132,3 +132,44 @@ def test_launch_starts_one_background_self_test(cluster_home, monkeypatch, tmp_p
         fcntl.flock(held, fcntl.LOCK_EX)
         assert not agy_selftest.launch(env, Path(cluster_home))
     assert len(started) == 1
+
+
+def test_an_inconclusive_run_is_retried_soon_and_never_kept_as_a_failure(cluster_home,
+                                                                         fake_agy,
+                                                                         monkeypatch):
+    """#69 review: a quota or network error, a timeout, or a model that did not make the
+    calls asked for (or merged them) says nothing about agy's gates: the order waits, a
+    retry is due after `INCONCLUSIVE_RETRY_S`, and no failure is kept"""
+    env = dict(os.environ)
+    fake_agy.config(version="9.9.3")
+
+    def flaky(*a: Any) -> None:
+        raise agy_selftest.Inconclusive("the first prompt failed: quota")
+
+    monkeypatch.setattr(agy_selftest, "run", flaky)
+    status, why, _ = agy_selftest.ensure(env, cluster_home)
+    assert status == "pending" and "quota" in (why or "")
+    rec = agy._read(agy_selftest.cache_file(cluster_home, "9.9.3"))
+    assert rec["inconclusive"] and not rec["passed"]
+    assert not agy_selftest._due(rec)  # not run again at every tick
+    rec["at"] = time.time() - agy_selftest.INCONCLUSIVE_RETRY_S - 1
+    assert agy_selftest._due(rec)
+    assert agy_selftest.INCONCLUSIVE_RETRY_S < agy_selftest.RETRY_S
+    assert agy.VENDOR.doctor(env)["selftest"].startswith("inconclusive: ")
+
+
+def test_a_broken_gate_is_kept_as_a_failure(cluster_home, fake_agy, monkeypatch):
+    env = dict(os.environ)
+    fake_agy.config(version="9.9.4")
+    monkeypatch.setattr(agy_selftest, "run", lambda *a: "the denied call ran")
+    status, why, _ = agy_selftest.ensure(env, cluster_home)
+    assert status == "failed" and "the denied call ran" in (why or "")
+
+
+def test_a_call_without_an_answer_is_inconclusive():
+    r = agy_selftest._Run.__new__(agy_selftest._Run)
+    acp = _Acp()
+    acp.request = lambda method, params: 7  # type: ignore[attr-defined]
+    agy_selftest._Run.reset(r, acp)
+    with pytest.raises(agy_selftest.Inconclusive):
+        r.call("session/new", {}, wait=0.3)

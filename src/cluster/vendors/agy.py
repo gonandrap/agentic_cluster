@@ -764,6 +764,7 @@ class Agy(Vendor):
 
         version, rec = state(env, Path(_home(env) or home.cluster_home()))
         verdict = ("not run" if not rec else "passed" if rec.get("passed")
+                   else f"inconclusive: {rec.get('detail')}" if rec.get("inconclusive")
                    else f"failed: {rec.get('detail')}")
         return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
                 "selftest_version": version, "selftest_guard": guard_hash()}

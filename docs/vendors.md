@@ -447,4 +447,10 @@ judges a call: `guards.py`, `hook.py`, `harness.py`, the agy adapter, holder and
 the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
 finds no passing verdict pauses its order the same way. A failure is tested again after 15
-minutes; `cluster resume` then starts the order again. `cluster doctor` shows the verdict.
+minutes; `cluster resume` then starts the order again. A failure is only a broken gate: a call
+that ran without asking, a declined or denied call that ran, a hook that missed a call, a cancel
+that did not end the turn, a load that failed, another version. A run that shows nothing about
+the gates is inconclusive, not a failure: an error or a timeout (a quota, the network), or a
+model that did not make the calls asked for, or ran another or merged command (declined: the
+gate held). The order keeps waiting, and it is tested again after 5 minutes. `cluster doctor`
+shows the verdict: `passed`, `failed: <why>`, `inconclusive: <why>` or `not run`.
