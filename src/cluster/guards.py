@@ -1560,6 +1560,15 @@ def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
     return next((o for o in options if o.startswith(name)), None)
 
 
+def _plain(w: Word) -> bool:
+    """A word the shell passes as written, its quotes removed: no glob, no brace expansion,
+    no array elements, no expansion of any kind. An option allowlist judges a word as
+    written, so only a plain word can be judged: `*` or `{--pre=sh,x}` may become an option
+    (a file named `--pre=sh` in the tree), a variable any word"""
+    return (not w.opaque and not w.glob and not w.elements and w.live == ""
+            and not brace_expansion(w.raw))
+
+
 def _text_arg(prog: str, args: list[Word], j: int) -> bool:
     """`args[j]` is the bare word `agy` where the unknown program `prog` reads it as text, by
     `harness.VendorFacts.text_args` (`pytest -k agy`): the only place an unknown program's
@@ -1567,6 +1576,8 @@ def _text_arg(prog: str, args: list[Word], j: int) -> bool:
     w = args[j]
     if w.opaque or _fold(w.text) != "agy":
         return False
+    if not all(_plain(a) for a in args):
+        return False  # `make * agy`: a file named `SHELL=agy` makes make run it
     options = dict(harness.VENDOR_FACTS["agy"].text_args).get(prog, ())
     return "" in options or (j > 0 and args[j - 1].text in options)
 
@@ -1834,8 +1845,9 @@ class _Checker:
         subcommand) as its program word, carrying only the option words listed for it, and
         the line runs no code any other way: no substitution or process substitution (none
         parsed, and none of `$(`, a backtick, `<(`, `>(` in its text: both must hold), no
-        assignment, no unknown word or redirection target, a redirection only to or from a
-        plain file, and every command one of `_LITERAL_LINE`"""
+        assignment, no word or redirection target the shell turns into another (`_plain`:
+        a glob, a brace, an expansion), a redirection only to or from a plain file, and
+        every command one of `_LITERAL_LINE`"""
         if first != 0 or not words or words[0].opaque:
             return False
         prog, args = words[0].text, [w.text for w in words[1:]]
@@ -1862,9 +1874,10 @@ class _Checker:
         for c in self.line:
             if not c.words or c.words[0].text not in _LITERAL_LINE:
                 return False
-            if any(w.opaque for w in c.words):
+            if not all(_plain(w) for w in c.words):
                 return False
-            if any(r.op not in _LITERAL_REDIRECTS or r.target.opaque for r in c.redirects):
+            if any(r.op not in _LITERAL_REDIRECTS or not _plain(r.target)
+                   for r in c.redirects):
                 return False
         return True
 

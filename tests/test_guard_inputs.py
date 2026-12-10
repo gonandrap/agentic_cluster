@@ -354,6 +354,14 @@ def test_a_guard_input_named_in_text_that_does_not_expand_is_allowed(tmp_path, c
     "git log --ext -S'$ZDOTDIR'", "git log --textc -S'$ZDOTDIR'",
     "git commit --template '$ZDOTDIR'", "git commit -e -m '$ZDOTDIR'",
     "git commit -F '$ZDOTDIR'",
+    # a word the shell turns into another before the program reads it: a glob or a brace
+    # can become an option (a file named `--pre=sh` in the tree), a variable any word
+    "rg '$ZDOTDIR' *", "grep '$ZDOTDIR' ?re*", "grep '$ZDOTDIR' [-]*",
+    "rg '$ZDOTDIR' {--pre=sh,x}", "v=--pre=sh; rg '$ZDOTDIR' $v",
+    "v=--pre=sh; rg '$ZDOTDIR' \"$v\"", "v=--pre=sh; rg '$ZDOTDIR' ${v}",
+    "echo '$ZDOTDIR' > f*", "grep -e '$ZDOTDIR' -e *",
+    # the cost: a glob operand is a glob, whatever it matches
+    "grep -rn '$ZDOTDIR' src/*.py",
 ])
 def test_a_guard_input_in_text_that_expands_or_is_run_again_is_refused(tmp_path, command):
     """The fail-closed side: everywhere else the word as written (quotes included) and every
