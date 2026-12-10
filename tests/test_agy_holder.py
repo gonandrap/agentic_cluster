@@ -726,8 +726,7 @@ def test_a_live_group_with_no_recorded_start_time_is_ended(tmp_path):
     try:
         agy._write(tmp_path / "state.json", {"agy_pgid": pid})
         assert agy.reap_agy(tmp_path, grace=2.0)
-        with pytest.raises(ProcessLookupError):
-            os.killpg(pid, 0)
+        assert not agy._group_live(pid)  # gone (macOS may answer EPERM for a gone group)
     finally:
         with contextlib.suppress(OSError):
             os.killpg(pid, signal.SIGKILL)
