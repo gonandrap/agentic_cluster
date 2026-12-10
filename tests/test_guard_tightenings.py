@@ -990,3 +990,9 @@ def test_an_array_of_values_the_guard_cannot_read_is_as_unknown_as_a_scalar(w):
 def test_a_brace_the_guard_cannot_make_is_refused_for_a_printer_too(w):
     """A printer's output can feed a reader (`cat $(echo {...})`, `| xargs cat`)"""
     assert w.bash("echo {a..e..2}") == "path_unreadable"
+
+
+def test_a_glob_with_an_empty_range_is_judged_not_a_crash(w):
+    """`[6-1]` once raised out of the guard (a refusal for any line holding one)"""
+    assert w.bash("ls src/[6-1]x") is None
+    assert w.bash(f"cat {w.home}/.ssh/[z-a]*") is not None
