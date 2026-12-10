@@ -939,6 +939,8 @@ def test_a_daemon_without_the_mark_outside_the_session_is_the_residual(tmp_path)
 def test_a_reopened_tasks_profile_writes_its_own_branch_ref_only(cluster_home, tmp_path):
     s = {**spec(cluster_home), "branch": f"work/{CID}/{TASK}-r2"}
     clone = _worktree(cluster_home, spec(cluster_home))
+    subprocess.run(["git", "checkout", "-q", "-b", f"work/{CID}/{TASK}-r2"], cwd=s["cwd"],
+                   check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
     git = os.path.realpath(clone / ".git")
     writes = [p for p, m in _modes(s, tmp_path).items() if m == "write"]
     assert f"{git}/refs/heads/work/{CID}/{TASK}-r2" in writes
@@ -982,3 +984,46 @@ def test_a_suffixed_git_dir_that_is_another_tasks_name_is_refused(cluster_home):
     with pytest.raises(holder.HolderError) as e:
         codex.own_git_dir(s)
     assert e.value.code == "codex_tree_tampered"
+
+
+# -- the own-ref grant is derived from the layout and the worktree, never from the row alone
+# (security review of the cross-task fix: the store, where the branch is read from, is
+# writable by a session)
+
+
+@pytest.mark.parametrize("branch", [
+    f"work/{CID}/t-0000beef",            # another task's
+    f"work/{CID}/{TASK}-r2",             # its reopen name, while its tree is on the first
+    f"work/k-0000dead/{TASK}",           # another cluster's
+    f"work/{CID}/{TASK}/x",              # extra segments
+    f"work/{CID}/..", f"work/{CID}/{TASK}/..", f"work/{CID}/../{TASK}",
+    f"work/{CID}/{TASK}-rx", f"cluster/{CID}", f"work/{CID}/", ""])
+def test_a_branch_the_tree_does_not_confirm_is_tampering(cluster_home, tmp_path, branch):
+    s = {**spec(cluster_home), "branch": branch}
+    _worktree(cluster_home, spec(cluster_home))
+    with pytest.raises(holder.HolderError) as e:
+        codex.config_toml(s, tmp_path)
+    assert e.value.code == "codex_tree_tampered"
+
+
+def test_a_worktree_on_another_branch_than_the_row_is_tampering(cluster_home, tmp_path):
+    """The row says the task's branch; the tree's HEAD names another task's"""
+    s = spec(cluster_home)
+    _worktree(cluster_home, s)
+    subprocess.run(["git", "checkout", "-q", "-b", f"work/{CID}/t-0000beef"], cwd=s["cwd"],
+                   check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+    with pytest.raises(holder.HolderError) as e:
+        codex.config_toml(s, tmp_path)
+    assert e.value.code == "codex_tree_tampered"
+
+
+def test_a_linked_ref_directory_gets_no_ref_grant(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    d = clone / ".git" / "refs" / "heads" / "work" / CID
+    moved = tmp_path / "moved-refs"
+    d.rename(moved)
+    d.symlink_to(moved)
+    writes = [p for p, m in _modes(s, tmp_path).items() if m == "write"]
+    assert not any("/.git/refs/heads/" in p for p in writes), writes  # its reflog may stay
+    assert not any(p.startswith(str(moved)) for p in writes)

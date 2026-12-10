@@ -290,6 +290,32 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
     return expected
 
 
+def own_branch(spec: Mapping[str, Any], gitdir: str) -> str:
+    """The branch whose ref the profile grants: never the store's word alone (a session can
+    write the store). The task is the worktree's own (`own_git_dir` verified the tree from the
+    layout: `wt/<task>`), and the branch must be that task's name from the layout's own
+    functions, `work/<cid>/<task>` or a reopen's `<task>-r<n>` (`layout.branch_task_id`
+    strips the suffix); and the worktree's `HEAD`, read as data, must name that same branch.
+    Anything else is `codex_tree_tampered`"""
+    from .. import ids, layout
+
+    cid = str(spec["cluster_id"])
+    task = os.path.basename(str(spec["cwd"]).rstrip("/"))
+    branch = str(spec.get("branch") or "")
+    base = ids.task_branch(cid, task)
+    leaf = branch.rsplit("/", 1)[-1]
+    suffix = leaf[len(task):]
+    ok = (branch.split("/")[:-1] == base.split("/")[:-1] and leaf.startswith(task)
+          and layout.branch_task_id(leaf) == task
+          and (suffix == "" or re.fullmatch(r"-r[1-9][0-9]*", suffix) is not None))
+    if not ok:
+        raise _tampered(f"branch {branch[:200]!r} is not task {task}'s ({base} or a reopen's)")
+    head = _read_small(os.path.join(gitdir, "HEAD"))
+    if head is None or head.rstrip("\n") != f"ref: refs/heads/{branch}":
+        raise _tampered(f"{gitdir}/HEAD names {(head or '').strip()[:200]!r}, not {branch}")
+    return branch
+
+
 def _read_small(path: str) -> str | None:
     """A regular file of at most `GITFILE_MAX` bytes, read as data (O_NOFOLLOW); None when it
     is not one"""
@@ -391,14 +417,12 @@ def profile_writes(spec: Mapping[str, Any]) -> list[str]:
         d = real_dirs_below(home, [*common, *part.format(cid=cid).split("/")])
         if d is not None:
             out.append(d)
-    branch = str(spec.get("branch") or "").split("/")
+    branch = own_branch(spec, gitdir).split("/")
     for base in OWN_REF_BASES:
         d = real_dirs_below(home, [*common, *base.split("/"), *branch[:-1]])
-        if d is None or len(branch) != 3:
+        if d is None:
             continue
         for name in (branch[-1], f"{branch[-1]}.lock"):
-            if name in ("", ".", "..") or "/" in name:
-                continue
             f = f"{d}/{name}"
             try:
                 if stat.S_ISREG(os.lstat(f).st_mode):
