@@ -546,3 +546,23 @@ def test_reconcile_staleness(conn, cluster_home):
     assert snap(cluster_home)["reconcile_stale"] is True
     set_as_of(conn, time.time())
     assert store.open_readonly(cluster_home / "cluster.db") is not None
+
+
+def test_a_session_row_says_whether_its_vendor_counts_per_call(conn, cluster_home):
+    from cluster import vendors
+
+    rows = {}
+    for vendor in ("claude", "agy"):
+        row = conn.execute(
+            "SELECT 's-1' AS session_id, 'worker' AS role, 'idle' AS state, ? AS vendor,"
+            " NULL AS start_context, NULL AS last_wake_calls, NULL AS last_wake_reads,"
+            " NULL AS usage", (vendor,)).fetchone()
+        rows[vendor] = status._session(row)
+    assert rows["claude"]["per_call_usage"] is True
+    assert rows["agy"]["per_call_usage"] is False
+    assert vendors.per_call_usage("agy") is False
+
+
+def test_the_page_shows_n_a_for_a_vendor_without_per_call_usage():
+    html = server.page_html().decode()
+    assert "s.per_call_usage === false" in html and '"n/a"' in html

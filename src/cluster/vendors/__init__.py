@@ -205,6 +205,18 @@ def get(name: str | None) -> Vendor:
     return found()
 
 
+#: The vendors whose CLI reports usage once per prompt, never per model call (agy's ACP: one
+#: sum per turn). Their sessions have no first call's reads (`start_context`), no calls per
+#: wake and no price: shown `n/a`, never a turn's sum passed off as one call's. Plain data, so
+#: a store read without the adapter (the UI, a report) knows it
+PER_TURN_USAGE = frozenset({"agy"})
+
+
+def per_call_usage(name: str | None) -> bool:
+    """Whether `name`'s CLI reports usage per model call (Claude); False for `PER_TURN_USAGE`"""
+    return (name or DEFAULT) not in PER_TURN_USAGE
+
+
 #: The CLI each known vendor runs (doctor looks for it on PATH, registered or not)
 CLI = {"claude": "claude", "codex": "codex", "agy": "agy"}
 
