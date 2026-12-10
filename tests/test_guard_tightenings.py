@@ -545,7 +545,9 @@ CRED_GLOBS = [
 def test_a_glob_reaching_a_login_or_a_transcript_is_refused(w, command):
     (w.home / ".config" / "x").mkdir(parents=True)
     (w.home / ".config" / "x" / "mcp-oauth-tokens.json").write_text("{}")
-    assert w.bash(command) in ("credentials", "transcripts"), command
+    # `~/.c*` also reaches `~/.codex`, a vendor dir (holding Codex's login) for every session
+    rules = ("credentials", "transcripts", *(("vendor_dir",) if command == "ls -R ~/.c*" else ()))
+    assert w.bash(command) in rules, command
 
 
 def test_a_glob_through_a_link_reaching_a_login_is_refused(w):

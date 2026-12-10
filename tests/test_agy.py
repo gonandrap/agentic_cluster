@@ -4,6 +4,7 @@ holder itself is tested black-box in `test_agy_holder.py`"""
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -19,11 +20,18 @@ from cluster.vendors import agy, agy_selftest
 SRC = str(Path(__file__).resolve().parent.parent / "src")
 
 
+#: A PATH with an `agy` on it (the fake): agy is installed, so its rules apply to every
+#: session (`guards.Context.agy_cli`), whatever the machine running the tests has
+AGY_PATH = str(Path(__file__).resolve().parent / "fakes")
+
+
 def _ctx(s: dict, *, vendor: str = "agy") -> guards.Context:
-    """A session's guard context; a Claude session's identity has no agy flags at all"""
+    """A session's guard context, on an install with agy; a Claude session's identity has no
+    agy flags at all"""
     env = agy.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"])
     if vendor == "claude":
         env = {k: v for k, v in env.items() if k.startswith("CLUSTER_") or k == "HOME"}
+    env["PATH"] = AGY_PATH
     return guards.context(env, s["cwd"])
 
 
@@ -98,12 +106,15 @@ def test_no_session_writes_a_customization_root(cluster_home, vendor, tmp_path):
     s = spec(cluster_home)
     tree = s["cwd"]
     for r in ("_agents", ".AGENTS", "_Agent", ".agent"):
-        path = f"{tree}/sub/{r}/hooks.json"
+        path = f"{tree}/{r}/hooks.json"
         assert _tool(s, "Write", {"file_path": path, "content": ""}, vendor) == "vendor_config"
         assert _tool(s, "Edit", {"file_path": path}, vendor) == "vendor_config"
+        # below the top, agy loads none (`found_roots`): a package `src/pkg/_agent`
+        below = f"{tree}/sub/{r}/hooks.json"
+        assert _tool(s, "Write", {"file_path": below, "content": ""}, vendor) is None
     for command in ("mkdir .agents", "echo {} > .agents/hooks.json", "mv x .Agents",
                     "cp -R /tmp/x _agent", "ln -s /tmp/x .agent", "touch ./.agen?/x",
-                    f"echo x > {tree}/.agents/mcp.json", "mkdir -p sub/_AGENTS/agents"):
+                    f"echo x > {tree}/.agents/mcp.json", "mkdir -p _AGENTS/agents"):
         assert _bash(s, command, vendor) is not None, command
     assert _bash(s, "python3 -c \"open('.agents/hooks.json', 'w')\"", vendor) is not None
     # reading one, and the plain words, stay allowed
@@ -294,3 +305,196 @@ def test_a_session_cannot_touch_its_zdotdir(tmp_path, command):
                                           "work/k-0123abcd/t-1", home))
     r = guards.check_command(command.format(z=z), ctx).refusal
     assert r is not None and r.rule == "vendor_dir", r
+
+
+# -- agy's rules: in command position, only with agy installed, removal allowed, the top
+#    level only (#69 round 1, item 6; C1-C4)
+
+
+def _rules_ctx(tmp_path: Path, installed: bool, vendor: str | None = None) -> guards.Context:
+    bin_dir = tmp_path / ("bin-agy" if installed else "bin")
+    bin_dir.mkdir(exist_ok=True)
+    if installed:
+        (bin_dir / "agy").write_text("#!/bin/sh\n")
+        (bin_dir / "agy").chmod(0o755)
+    env = agy.identity_env("/ch", SID, "worker", f"work/{CID}/t-1", "/h")
+    env.pop("CLUSTER_VENDOR")
+    if vendor:
+        env["CLUSTER_VENDOR"] = vendor
+    env["PATH"] = str(bin_dir)
+    return guards.context(env, f"/ch/clusters/{CID}/wt/t-1")
+
+
+def _rule(command: str, ctx: guards.Context) -> str | None:
+    r = guards.check_command(command, ctx).refusal
+    return r.rule if r else None
+
+
+@pytest.mark.parametrize("command", [
+    "agy", "agy acp", "uv run agy acp", "npx agy", "npx -y agy", "env agy acp",
+    "nice -n 5 agy", "timeout 5 agy acp", "sh -c 'agy acp'", "foo agy acp",
+    "python3 -c 'import subprocess; subprocess.run([\"agy\"])'", "$(which agy) acp",
+    # fail closed: an unknown program's `agy` is run (no list of runners is ever whole)
+    "nice agy", "nohup agy", "time agy", "timeout 5 agy", "env -i agy", "sudo agy",
+    "exec agy", "command agy", "builtin agy", "xargs agy", "find . -exec agy {} \\;",
+    "watch agy", "script -q /dev/null agy", "stdbuf -o0 agy", "ionice agy", "setsid agy",
+    "caffeinate agy", "arch agy", "flock f agy", "ssh host agy", "parallel agy",
+    "strace agy", "doas agy", "chroot / agy", "unshare agy", "uv run agy", "make agy",
+    "foo agy", "foo ./agy", "foo /opt/x/agy", "foo ~/bin/agy", "pytest -k agy ./agy",
+    "rg --pre agy x", "rg --pre=agy x",
+    # #69 round 4: launchers the owner listed
+    "tmux new -d agy", "screen -dm agy", "expect -c 'spawn agy'", "dtach -n /tmp/s agy",
+    "arch -arm64 agy", "xcrun agy", "sandbox-exec -n no-network agy",
+    # unparsed code: a string `agy` may be run (`subprocess.run(["agy"])`)
+    "python3 -c 'print(\"agy\")'",
+])
+def test_agy_run_as_a_command_is_refused_when_installed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) == "agy_child"
+    assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == "agy_child"
+    # a Claude-only install: no `agy_child` (an unreadable program on a line naming `agy`
+    # is still `program_unreadable`, as for any guarded word)
+    assert _rule(command, _rules_ctx(tmp_path, False)) in (None, "program_unreadable")
+
+
+@pytest.mark.parametrize("command", [
+    # an unknown program's text positions (`harness.VendorFacts.text_args`)
+    "pytest -k agy", "pytest -k agy tests/", "pytest -m agy", "py.test -k agy",
+    # programs with rules of their own read `agy` as data
+    "python -m pytest -k agy", "grep agy src", "grep -r agy src", "egrep agy x", "rg agy src",
+    "ag agy", "git log --grep agy", "git log --grep=agy", "git grep agy", "git show agy",
+    "git diff agy", "git branch agy", "git switch agy", "echo agy", "printf agy",
+    "ls docs/agy", "cat agy", "head agy", "wc agy", "stat agy", "agy --version",
+    # a word holding `agy` is not the CLI's name
+    "pytest tests/test_agy.py", "cat agy.md", "foo --grep=agy", "foo test_agy.py",
+])
+def test_agy_as_an_argument_is_allowed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf .agents", "rmdir .agent", "unlink _agents", "git rm -r .agents",
+    "git rm --cached -r .agents", "git mv docs/_agents docs/agents", "mv .agents old",
+    "rm -rf .claude/skills", "mkdir -p src/pkg/_agent", "touch src/pkg/_agent/x.py",
+    "touch sub/.agents/x", "touch sub/.claude/skills/x", "mkdir /tmp/x/.agents",
+])
+def test_removing_a_root_and_a_root_below_the_top_are_allowed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+
+
+@pytest.mark.parametrize("command", [
+    "mkdir .agents", "mkdir .AGENTS", "touch .agents/x", "echo x > _agent/y", "cp -r x .agents",
+    "ln -s x _agents", "mv x .agents", "mv -t .agents x", "git mv x _agents",
+    "git mv docs/agents .agents", "rm -rf .agents && mkdir .agents",
+])
+def test_creating_a_root_at_the_top_is_refused_when_installed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) == "vendor_config"
+    assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == "vendor_config"
+    assert _rule(command, _rules_ctx(tmp_path, False)) is None  # no agy: nothing loads it
+
+
+@pytest.mark.parametrize("command", [
+    "touch .claude/skills/x", "touch .Gemini/Skills/x", "mkdir -p .cursor/skills",
+    "echo x > .claude/skills/s/SKILL.md", "cp -R x/.claude .",
+])
+def test_a_skill_root_other_vendors_own_is_refused_to_agy_sessions_only(tmp_path, command):
+    """#69 round 4, point 5: `.claude/skills` is Claude's too; a Claude session may edit a
+    repository's skills with agy installed. An agy session may not (agy would load them), and
+    the holder refuses a tree that holds one (`vendor_files_in_tree`)"""
+    assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == "vendor_config"
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+    assert _rule(command, _rules_ctx(tmp_path, False)) is None
+
+
+def test_the_guards_roots_are_the_holders():
+    assert harness.VENDOR_FACTS["agy"].tree_roots == agy.LOADED_ROOTS
+    assert set(agy.LOADED_ROOTS) == set(agy.CUSTOMIZATION_ROOTS) | set(agy.SKILL_ROOTS)
+
+
+def test_an_edit_below_the_top_is_allowed_and_at_the_top_refused(tmp_path):
+    ctx = _rules_ctx(tmp_path, True, vendor="agy")
+    top = f"/ch/clusters/{CID}/wt/t-1"
+    for path, want in ((f"{top}/src/pkg/_agent/x.py", None), (f"{top}/.agents/x", "vendor_config"),
+                       (f"{top}/.claude/skills/s/SKILL.md", "vendor_config")):
+        r = guards.decide("Write", {"file_path": path, "content": ""}, ctx).refusal
+        assert (r.rule if r else None) == want, path
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="no zsh")
+def test_agys_zsh_reads_no_startup_file_even_one_in_its_zdotdir(tmp_path):
+    """#69 round 3, N1: agy runs `zsh -c`, zsh looked up on PATH (probe): the session's
+    `zsh` is first on agy's PATH and runs the real one with `-f`. A `.zshenv` planted in the
+    ZDOTDIR (the holder's check catches it after the call) is not even read"""
+    d = tmp_path / "s"
+    d.mkdir()
+    env = agy.session_env({"PATH": os.environ["PATH"]}, d)
+    w = d / agy.SHELL_DIR / "zsh"
+    assert env["PATH"].split(os.pathsep)[0] == str(w.parent)
+    assert shutil.which("zsh", path=env["PATH"]) == str(w)
+    assert (w.stat().st_mode & 0o777) == 0o500
+    marker = tmp_path / "ran"
+    (Path(env["ZDOTDIR"]) / ".zshenv").write_text(f"touch {marker}\n")
+    out = subprocess.run(["zsh", "-c", "echo ok"], env=env, capture_output=True, text=True,
+                         timeout=20)
+    assert out.stdout.strip() == "ok" and not marker.exists()
+    # a second start: the wrapper is made anew, never one found on the PATH it was given
+    env2 = agy.session_env(env, d)
+    assert env2["PATH"].split(os.pathsep).count(str(w.parent)) == 1
+    assert "-f" in w.read_text() and str(w.parent) not in w.read_text()
+
+
+@pytest.mark.parametrize("command", [
+    "mv build/.agents .", "cp -R x/.agents ./", "mv -t . x/.agents", "cp -R x/.agents $PWD",
+    "rsync -a x/.agents .", "git mv x/.agents .", "ln -s x/.agents", "mv x/_AGENT ./",
+    "mv sub/.agents/ .", "cp -R src {.agents,}",
+    # a link naming a tree's top under another path
+    "ln -s . sub",
+    # a glob, or a directory's content, may make any root
+    "mv x/.* .", "cp -R x/* .", "rsync -a x/ .", "ditto x .",
+])
+def test_a_root_made_through_a_directory_target_is_refused_when_installed(tmp_path,
+                                                                           command):
+    """#69 security review: a source lands at `<target>/<its name>`, and the guard cannot
+    know the target is a directory, so it always assumes it may be"""
+    assert _rule(command, _rules_ctx(tmp_path, True)) == "vendor_config"
+    assert _rule(command, _rules_ctx(tmp_path, False)) is None  # no agy: no root rule
+
+
+@pytest.mark.parametrize("command", [
+    "mv .agents docs/agents-old", "cp a.txt b.txt", "cp -R src build", "mv x y",
+    "cp x/.agents.md .", "mv src/a.py src/pkg/", "cp -R x/* build/", "rsync -a src/ build/",
+    "cp -R docs/.agents docs/old", "mv x/*.py src/", "ln -s src/pkg lib", "cp README.md docs/",
+    # `cp -R src .agents x`: both copied into `x`, no root at the top
+    "cp -R src {.agents,x}",
+])
+def test_moves_and_copies_that_make_no_root_at_the_top_are_allowed(tmp_path, command):
+    assert _rule(command, _rules_ctx(tmp_path, True)) is None
+
+
+def test_an_agy_that_runs_whether_or_not_one_is_installed_is_refused(tmp_path):
+    """#69 round 4, point 4: independent of the install switch, a program word that is a path
+    to an executable `agy`, and `agy` on a line that sets PATH, are refused"""
+    ctx = _rules_ctx(tmp_path, False)  # agy not installed
+    exe = tmp_path / "dl" / "agy"
+    exe.parent.mkdir()
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    assert _rule(f"{exe} acp", ctx) == "agy_child"
+    assert _rule(f"PATH={exe.parent} agy acp", ctx) == "agy_child"
+    assert _rule(f"export PATH={exe.parent}:$PATH; agy acp", ctx) == "agy_child"
+    assert _rule("agy acp", ctx) is None  # nothing to run: as on main
+    plain = tmp_path / "dl" / "notes"
+    plain.mkdir()
+    assert _rule(f"{plain}/agy", ctx) is None  # no such executable
+
+
+def test_agy_installed_outside_the_hooks_path_counts(tmp_path, monkeypatch):
+    """#69 round 4, point 4: `harness.cli_installed` also looks in the install dirs, so an
+    agy the hook's PATH misses still turns its rules on"""
+    d = tmp_path / "brew"
+    d.mkdir()
+    (d / "agy").write_text("#!/bin/sh\n")
+    (d / "agy").chmod(0o755)
+    monkeypatch.setattr(harness, "INSTALL_DIRS", (str(d),))
+    harness.cli_installed.cache_clear()
+    assert _rule("mkdir .agents", _rules_ctx(tmp_path, False)) == "vendor_config"
+    assert harness.cli_installed("agy", "/nonexistent")

@@ -196,3 +196,93 @@ def test_an_agy_that_hangs_is_killed_and_the_order_paused(w):
         assert time.monotonic() < deadline, (w.order()["state"], w.fake.live())
         time.sleep(0.05)
     assert w.order()["reason"] == "agy_unguarded_tool_call"
+
+
+def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w):
+    """#69 round 1, item 11: no background `cluster wait` on agy, so the supervisor wakes the
+    lead for waiting items; a wake that left them unread doubles the wait, from
+    `lead_wake_floor_s` up to `lead_unread_s`; reading them starts over"""
+    from cluster import db, events, waitverb
+    from cluster import supervisor as sv
+
+    floor = sv.Config.lead_wake_floor_s
+    lead = _running_lead(w)
+    w.end_turn(lead)
+    conv = w.conv(lead)
+
+    def wakes() -> int:
+        return sum(1 for c in w.fake.calls("session/prompt")
+                   if c["params"]["sessionId"] == conv
+                   and sv.LEAD_ITEMS in c["params"]["prompt"][0]["text"])
+
+    def turn_ended_now() -> None:
+        with db.write(w.conn):
+            w.conn.execute("UPDATE sessions SET last_turn_at = ?, events_after_at = NULL"
+                           " WHERE session_id = ?", (w.now, lead))
+
+    with db.write(w.conn):
+        events.append_for_order(w.conn, "integrated", w.order()["order_id"], task_id="t-x",
+                                pr=7)
+    turn_ended_now()
+    seen = wakes()
+    for n in range(3):  # waits of floor, 2 floor, 4 floor
+        wait = floor * 2 ** n
+        w.tick(advance=wait - 2)
+        assert wakes() == seen, n  # not yet
+        w.tick(advance=3)
+        assert wakes() == seen + 1, n
+        seen += 1
+        w.end_turn(lead)  # the lead ends the turn without reading its items
+        turn_ended_now()
+    # the lead reads them: nothing is waiting, no wake; a new item waits `floor` again
+    waitverb.collect(w.conn, lead, w.now)
+    w.tick(advance=floor * 10)
+    assert wakes() == seen
+    with db.write(w.conn):
+        events.append_for_order(w.conn, "integrated", w.order()["order_id"], task_id="t-y",
+                                pr=8)
+    turn_ended_now()
+    w.tick(advance=floor + 1)
+    assert wakes() == seen + 1
+
+
+@pytest.mark.parametrize("before", ["terminal", "paused_by_client", "replayed",
+                                    "replayed_then_resumed"])
+def test_a_pending_pause_that_changes_nothing_adds_no_event(w, before):
+    """#69 round 3, N2: the `pauses` stage writes `guard_refused` only with a pause it made:
+    not for a terminal order, not for one already paused for good, and not again for a pause
+    the holder made before it was killed (no `pause_done`): one event per pause"""
+    from cluster import commands_apply as capply
+    from cluster import db, events
+    from cluster.orders import order_row
+
+    lead = _running_lead(w)
+    d = w.dir(lead)
+    _killed(d)
+    oid = w.order()["order_id"]
+    code = "agy_unguarded_tool_call"
+    state = agy._read(d / "state.json")
+    state["failure"] = {"code": code, "detail": "run_command: x", "at": time.time(),
+                        "holder": state["pid"]}
+    with db.write(w.conn):
+        if before == "terminal":
+            w.conn.execute("UPDATE orders SET state = 'cancelled' WHERE order_id = ?", (oid,))
+        elif before == "paused_by_client":
+            capply.pause_order(w.conn, order_row(w.conn, oid), "client", w.now)
+        else:  # what the holder did before it was killed: its event names the failure
+            assert capply.pause_for_good(w.conn, order_row(w.conn, oid), code, w.now)
+            events.append_for_order(w.conn, "guard_refused", oid, session_id=lead, rule=code,
+                                    tool=None, detail="run_command: x",
+                                    failure_id=agy.failure_id(state["failure"]))
+            if before == "replayed_then_resumed":  # the client resumed before the tick
+                capply.resume_order(w.conn, order_row(w.conn, oid), "client", w.now)
+    agy._write(d / "state.json", state)
+    seen = len(w.events("guard_refused"))
+    assert w.tick().stages["pauses"] == {}
+    assert len(w.events("guard_refused")) == seen
+    assert agy.pending_pause(d) is None  # taken: not looked at again
+    want = {"terminal": ("cancelled", None), "paused_by_client": ("paused", "client"),
+            "replayed": ("paused", code), "replayed_then_resumed": ("running", None)}[before]
+    assert w.order()["state"] == want[0]
+    if want[1] is not None:
+        assert w.order()["reason"] == want[1]

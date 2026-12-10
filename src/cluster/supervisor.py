@@ -232,6 +232,9 @@ class Config:
     subagent_file_cap: int = subagents.FILE_CAP
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
+    #: A lead with no background `cluster wait` (agy) is woken for waiting items after this,
+    #: doubled after each wake that left the same items unread, up to `lead_unread_s`
+    lead_wake_floor_s: float = 30.0
     #: Transient setup failures (git) before a `starting` order fails
     setup_retries: int = 3
     #: The safety fuse (a runaway brake on totals, not a cap on parallel agents): sessions
@@ -644,17 +647,29 @@ class Supervisor:
         out: dict[str, Any] = {}
         for name in vendors.names():
             v = vendors.get(name)
-            for short_id, session_id, reason, detail in v.pending_pauses(env):
-                row = conn.execute("SELECT session_id, order_id FROM sessions WHERE"
-                                   " session_id = ?", (session_id,)).fetchone()
-                if row is not None:
+            for short_id, session_id, reason, detail, fid in v.pending_pauses(env):
+                row = conn.execute("SELECT s.session_id, s.order_id, o.state FROM sessions s"
+                                   " JOIN orders o ON o.order_id = s.order_id WHERE"
+                                   " s.session_id = ?", (session_id,)).fetchone()
+                # the holder's pause committed before it was killed (no `pause_done`): its
+                # event names the failure, and the pause is not made again
+                done = row is not None and conn.execute(
+                    "SELECT 1 FROM events WHERE order_id = ? AND type = 'guard_refused' AND"
+                    " json_extract(payload, '$.failure_id') = ? LIMIT 1",
+                    (row["order_id"], fid)).fetchone() is not None
+                if row is not None and row["state"] in NON_TERMINAL_ORDER and not done:
                     with db.write(conn):
-                        events.append_for_order(conn, "guard_refused", row["order_id"], ts=now,
-                                                session_id=row["session_id"], rule=reason,
-                                                tool=None, detail=detail[:300])
-                        capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
-                                              now)
-                    out[row["order_id"]] = {"paused": reason, "session": row["session_id"]}
+                        # one event per pause made: a pause the holder made before it was
+                        # killed (no `pause_done` yet) changes nothing here, and adds nothing
+                        paused = capply.pause_for_good(conn, order_row(conn, row["order_id"]),
+                                                       reason, now)
+                        if paused:
+                            events.append_for_order(conn, "guard_refused", row["order_id"],
+                                                    ts=now, failure_id=fid,
+                                                    session_id=row["session_id"],
+                                                    rule=reason, tool=None, detail=detail[:300])
+                    if paused:
+                        out[row["order_id"]] = {"paused": reason, "session": row["session_id"]}
                 v.pause_taken(short_id, env)
         return out
 
@@ -1008,11 +1023,12 @@ class Supervisor:
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
-                                                or s["created_at"]) >= self._unread_s(o)
+                                                or s["created_at"]) >= self._unread_s(conn, o, s)
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
                                             config=self.rt.claude_config, home=self.rt.home)
+                            self._woken(conn, o, s)
                             got = ["items"]
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
@@ -1022,11 +1038,35 @@ class Supervisor:
                     out[s["session_id"]] = got
         return out
 
-    def _unread_s(self, order: sqlite3.Row) -> float:
-        """How long an idle lead's waiting items wait before the supervisor wakes it: a vendor
-        without a background `cluster wait` (agy) is woken at once (docs/vendors.md)"""
+    def _unread_s(self, conn: sqlite3.Connection, order: sqlite3.Row,
+                  s: sqlite3.Row) -> float:
+        """How long an idle lead's waiting items wait before the supervisor wakes it. A vendor
+        without a background `cluster wait` (agy) is woken after `lead_wake_floor_s`, doubled
+        for each wake in a row that left the same items unread (its digest cursor did not
+        move), up to `lead_unread_s` (docs/vendors.md)"""
         v = vendors.for_teardown(order)
-        return self.config.lead_unread_s if v is None or v.background_wait else 0.0
+        if v is None or v.background_wait:
+            return self.config.lead_unread_s
+        n = self._empty_wakes(conn, order, s)
+        return min(self.config.lead_unread_s, self.config.lead_wake_floor_s * 2 ** min(n, 16))
+
+    def _empty_wakes(self, conn: sqlite3.Connection, order: sqlite3.Row,
+                     s: sqlite3.Row) -> int:
+        """Wakes in a row of this lead at its current digest cursor"""
+        m = qs.get(conn, _key(order["order_id"], "lead_wakes")) or {}
+        same = m.get("session") == s["session_id"] and m.get("cursor") == \
+            waitverb.floor_cursor(conn, s)
+        return int(m.get("n") or 0) if same else 0
+
+    def _woken(self, conn: sqlite3.Connection, order: sqlite3.Row, s: sqlite3.Row) -> None:
+        v = vendors.for_teardown(order)
+        if v is None or v.background_wait:
+            return
+        n = self._empty_wakes(conn, order, s) + 1
+        with db.write(conn):
+            qs.put(conn, _key(order["order_id"], "lead_wakes"),
+                   {"session": s["session_id"], "cursor": waitverb.floor_cursor(conn, s),
+                    "n": n})
 
     def stage_unpause(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Sessions a pause stopped mid-turn continue once their order runs again"""

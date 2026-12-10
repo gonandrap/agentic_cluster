@@ -34,6 +34,7 @@ Conversations live in `<G>/fake-conversations/<id>.json`; `session/load` replays
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -308,7 +309,9 @@ class Server:
     def execute(self, name: str, args: dict[str, Any]) -> tuple[str, int]:
         path = Path(self.cwd, str(args.get("Path") or ""))
         if name == "run_command":
-            self.proc = subprocess.Popen(["/bin/sh", "-c", args["CommandLine"]], cwd=self.cwd,
+            # as agy 1.5.27: `zsh -c`, zsh looked up on PATH (its own wrapper, `-f`)
+            sh = shutil.which("zsh") or "/bin/sh"
+            self.proc = subprocess.Popen([sh, "-c", args["CommandLine"]], cwd=self.cwd,
                                          text=True, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, start_new_session=True)
             with open(_state() / "pids" / str(self.proc.pid), "w"):
