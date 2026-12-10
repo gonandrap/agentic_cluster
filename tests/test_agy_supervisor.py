@@ -233,9 +233,11 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
             w.conn.execute("UPDATE sessions SET last_turn_at = ?, events_after_at = NULL"
                            " WHERE session_id = ?", (w.now, lead))
 
+    # stamped on the supervisor's clock, as the lead's `created_at` is: the test's clock runs
+    # ahead of real time, and an event stamped before the session's creation is not its item
     with db.write(w.conn):
         events.append_for_order(w.conn, "integrated", w.order()["order_id"], task_id="t-x",
-                                pr=7)
+                                pr=7, ts=w.now)
     turn_ended_now()
     seen = wakes()
     for n in range(3):  # waits of floor, 2 floor, 4 floor
@@ -243,25 +245,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
         w.tick(advance=wait - 2)
         assert wakes() == seen, n  # not yet
         w.tick(advance=3)
-        if not woken(seen + 1):
-            row = dict(w.session(lead))
-            pytest.fail(json.dumps({
-                "n": n, "now": w.now, "floor": floor,
-                "row": {k: row.get(k) for k in ("state", "last_turn_at", "events_after_at",
-                                                 "waiting_since", "last_hook_at")},
-                "mail": w.results[-1].as_dict()["stages"].get("mail"),
-                "holder": agy._read(w.dir(lead) / "state.json"),
-                "has_items": waitverb.has_items(w.conn, lead),
-                "events_after": row.get("events_after"), "created_at": row.get("created_at"),
-                "cursor": waitverb.floor_cursor(w.conn, w.session(lead)),
-                "events": [tuple(e) for e in w.conn.execute(
-                    "SELECT id, type, ts FROM events WHERE order_id = ? ORDER BY id DESC"
-                    " LIMIT 8", (w.order()["order_id"],))],
-                "lead_wakes": sv.qs.get(w.conn, sv._key(w.order()["order_id"], "lead_wakes")),
-                "spent": w.sup._spent, "over": w.sup._over(w.order()["order_id"]),
-                "limited": sv.limited(w.conn, w.order()["order_id"], w.now),
-                "unread_s": w.sup._unread_s(w.conn, w.order(), w.session(lead))},
-                default=str))
+        assert woken(seen + 1), n
         seen += 1
         w.end_turn(lead)  # the lead ends the turn without reading its items
         turn_ended_now()
@@ -271,7 +255,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
     assert wakes() == seen
     with db.write(w.conn):
         events.append_for_order(w.conn, "integrated", w.order()["order_id"], task_id="t-y",
-                                pr=8)
+                                pr=8, ts=w.now)
     turn_ended_now()
     w.tick(advance=floor + 1)
     assert woken(seen + 1)
