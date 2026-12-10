@@ -1,0 +1,570 @@
+"""`cluster codex-holder <dir>`: the one process that holds a Codex session (docs/vendors.md 5.1)
+
+It exists because the approval gate is a request from the app-server to a connected client,
+for every turn. It holds the session directory's lock for its whole life (the session's
+liveness; never passed to the app-server), runs ONE `codex app-server` (stdio, JSON-RPC lines,
+the `Rpc` class: the only part that knows the transport) in the session's tree with
+`CODEX_HOME=<dir>/home`, and:
+
+- start: writes the session's CODEX_HOME (`codex.write_home`) with the hook carrying the
+  guard's environment (`holder.guard_env`, the same one gate 2 uses); `initialize`;
+  `hooks/list`, trusts the cluster's hook (`[hooks.state] trusted_hash`) and lists again: it
+  must be listed trusted and enabled with the cluster's command; `thread/start` with the role
+  prompt and the tree's AGENTS.md (`developerInstructions`), or `thread/resume` of the stored
+  thread: the thread must run with the `untrusted` approval policy and the cluster's
+  permission profile. Any of these not so is `codex_unverified`, which pauses the order;
+- each inbox message starts a turn (`turn/start`, model and effort), or joins the running one
+  (`turn/steer`);
+- every `item/commandExecution/requestApproval` and `item/fileChange/requestApproval` is
+  answered by the guard in-process under the hook's deadline (`codex.approve_command`, from the
+  call's arguments in the rollout and the directory the request names; `codex.approve_changes`,
+  from the patch item's paths): `accept` only on an explicit allow, `decline` otherwise
+  (gate 2). Any other request from the app-server is refused;
+- each command or patch is checked as it completes (it ran with the holder's accept and a
+  hook allow, or the holder declined it and Codex reports it `declined`); input written to a
+  running process, or an item of any other tool, fails at once;
+- each completed command or patch runs the canonical PostToolUse in-process; mail it delivers
+  is steered into the turn;
+- `turn/completed` ends the turn: background terminals cleaned (nothing runs between turns),
+  the turn's usage (the sum of each model call's `last`) into the transcript, the per-turn
+  check over every item, then the canonical Stop;
+- a failed check, at any point (a turn's end, an item, a late item, the app-server's exit, an
+  error): the failure is recorded once (`record_failure`, the first one wins), the app-server's
+  process group is killed at once, and the order is paused (`pause_retried`; what could not be
+  paused is left as `pause_pending` in `state.json` for the supervisor);
+- stop (the `stop` file or SIGTERM): `turn/interrupt`, a short wait, background terminals
+  cleaned, stdin closed (the app-server exits and ends its tools), SIGTERM, and only last
+  SIGKILL to the app-server's process group.
+
+It does not restart the app-server: when it exits, the holder exits; the supervisor starts a
+new one, which resumes the thread. It never reads `ps`, never signals a process it did not
+start.
+"""
+
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import IO, Any
+
+from . import codex, holder
+
+POLL_S = 0.1
+SETUP_TIMEOUT_S = 90.0
+INTERRUPT_WAIT_S = 5.0
+EXIT_WAIT_S = 5.0
+TERM_WAIT_S = 5.0
+#: The failures that pause the order (a gate or check failed; Codex did what it must not; the
+#: CLI is not as verified). Anything else (the app-server exited, a start that failed) is a
+#: session failure: the supervisor treats it as a crashed session
+PAUSING = frozenset({"codex_unguarded_tool_call", "codex_hook_missing", "codex_unverified",
+                     "codex_turn_failed", "codex_malformed_request", "codex_catalog_missing"})
+
+
+#: Notifications that carry no execution: ignored when they name another thread than the
+#: session's. Any other notification naming another thread (an item, input to a process, an
+#: unknown method) is a failure: the holder owns the whole app-server, and a thread it did not
+#: start is one no gate is known to cover
+FOREIGN_HARMLESS = frozenset({"thread/tokenUsage/updated", "account/rateLimits/updated"})
+
+
+class Failure(Exception):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+class Rpc:
+    """The transport: a JSON-RPC client of one `codex app-server` child over its stdio, one
+    JSON object per line each way. Messages arrive on `inbox` (None: the server is gone)"""
+
+    def __init__(self, argv: list[str], cwd: str, env: Mapping[str, str],
+                 stderr: IO[Any]) -> None:
+        self.p = subprocess.Popen(argv, cwd=cwd, env=dict(env), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=stderr, text=True, bufsize=1,
+                                  start_new_session=True)
+        self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self.next_id = 0
+        self.lock = threading.Lock()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    @property
+    def pgid(self) -> int:
+        return self.p.pid  # its own session: the group's id is its pid
+
+    def running(self) -> bool:
+        return self.p.poll() is None
+
+    def _read(self) -> None:
+        assert self.p.stdout is not None
+        for line in self.p.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                self.inbox.put(msg)
+        self.inbox.put(None)  # EOF
+
+    def send(self, obj: dict[str, Any]) -> None:
+        assert self.p.stdin is not None
+        with self.lock:
+            self.p.stdin.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+            self.p.stdin.flush()
+
+    def request(self, method: str, params: dict[str, Any]) -> int:
+        self.next_id += 1
+        self.send({"id": self.next_id, "method": method, "params": params})
+        return self.next_id
+
+    def close(self) -> None:
+        """Close stdin; then SIGTERM; only last SIGKILL to the group"""
+        try:
+            assert self.p.stdin is not None
+            self.p.stdin.close()
+        except (OSError, ValueError):
+            pass
+        for sig, wait in ((None, EXIT_WAIT_S), (signal.SIGTERM, TERM_WAIT_S)):
+            if sig is not None and self.running():
+                self.p.send_signal(sig)
+            try:
+                self.p.wait(wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        self.kill()
+
+    def kill(self) -> None:
+        try:
+            os.killpg(self.pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def app_server_env(spec: Mapping[str, Any], home: Path) -> dict[str, str]:
+    """The app-server's environment: the holder's, scrubbed as a Claude session's is (no
+    `BASH_ENV`, `ENV`, CLUSTER_*, ...), the session's identity (what the `cluster` verbs a
+    session runs see), its CODEX_HOME, and zsh's startup directory (empty)"""
+    from .. import harness
+
+    env = harness.scrub_env(os.environ)
+    env.update({k: v for k, v in holder.spec_env(spec).items()
+                if k in ("CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
+    env["CODEX_HOME"] = str(home)
+    env["ZDOTDIR"] = str(codex.zdotdir(home))
+    return env
+
+
+class Holder(holder.Base):
+    pausing = PAUSING
+    name = "codex-holder"
+
+    def __init__(self, d: Path) -> None:
+        super().__init__(d)
+        self.rpc: Rpc | None = None
+        self.tid: str | None = None
+        self.rollout: str = ""
+        self.model = ""
+        self.waiting: dict[int, Any] = {}
+        self.calls: set[int] = set()  # setup requests whose answers `call` waits for
+        self.steering: dict[int, str] = {}  # turn/steer requests not answered yet: their text
+        self.turn: dict[str, Any] = {}  # the running turn; {} between turns
+        self.starting: int | None = None  # a turn/start not answered yet
+        # every approval the holder answered, by item id, for the session's life
+        self.allowed: set[str] = set()
+        self.declined: set[str] = set()
+
+    def kill_child(self) -> None:
+        if self.rpc is not None:
+            self.rpc.kill()
+
+    # -- setup
+
+    def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """A setup request, answered while everything else is handled"""
+        assert self.rpc is not None
+        i = self.rpc.request(method, params)
+        self.calls.add(i)
+        deadline = time.monotonic() + SETUP_TIMEOUT_S
+        while i not in self.waiting:
+            if time.monotonic() >= deadline:
+                raise Failure("start_failed", f"{method}: no answer from codex")
+            self.step(0.2)
+        msg = self.waiting.pop(i)
+        self.calls.discard(i)
+        if "error" in msg:
+            raise Failure(_error_code(msg["error"]), f"{method}: {json.dumps(msg['error'])}")
+        return msg.get("result") or {}
+
+    def trust_hook(self, home: Path) -> None:
+        """Trust the cluster's PreToolUse hook by the hash Codex reports, then require Codex to
+        list it trusted and enabled (an untrusted hook is skipped without a word)"""
+        cwd = str(self.spec["cwd"])
+        source = os.path.realpath(home / "hooks.json")
+        command = codex.hook_command(self.spec)
+
+        def ours() -> list[dict[str, Any]]:
+            got = self.call("hooks/list", {"cwds": [cwd]})
+            rows = [h for e in got.get("data") or [] for h in e.get("hooks") or []]
+            return [h for h in rows if os.path.realpath(str(h.get("sourcePath") or "/")) ==
+                    source and h.get("eventName") == "preToolUse"
+                    and h.get("command") == command]
+
+        found = ours()
+        if found and any(h.get("trustStatus") != "trusted" for h in found):
+            with open(home / "config.toml", "a") as f:
+                f.write(codex.trust_toml(found))
+            found = ours()
+        if len(found) != 1 or found[0].get("trustStatus") != "trusted" \
+                or not found[0].get("enabled"):
+            raise Failure("codex_unverified", "the cluster's hook is not listed trusted and "
+                          f"enabled: {json.dumps(found)[:300]}")
+
+    def setup(self) -> None:
+        s = self.spec
+        s["guard_env"] = holder.guard_env(os.environ)  # the hook's and gate 2's, alike
+        self.save(guard_env=s["guard_env"])
+        home = codex.codex_home(self.d)
+        try:
+            codex.write_home(home, s, codex.hooks_json(s))
+        except holder.HolderError as e:
+            raise Failure(e.code, e.detail) from None
+        # the app-server of a holder that died (SIGKILL) may still run, with its background
+        # terminals: ended before a second one starts on the same CODEX_HOME
+        if not holder.reap_child(self.d):
+            raise Failure("codex_still_running", "the app-server of an earlier holder did "
+                          "not end")
+        self.rpc = Rpc([codex.CLI, "app-server"], str(s["cwd"]), app_server_env(s, home),
+                       open(self.d / "codex.stderr", "ab"))
+        # recorded before the app-server gets any request: the next holder or a stop must be
+        # able to tell this group, and a group it cannot tell is ended
+        started = None
+        for _ in range(5):
+            started = holder.start_time(self.rpc.pgid)
+            if started is not None:
+                break
+            time.sleep(0.1)
+        self.save(pid=os.getpid(), child_pgid=self.rpc.pgid, child_started=started,
+                  status="starting")
+        if started is None:
+            holder.reap_child(self.d)
+            raise Failure("codex_unrecorded", "the start time of the app-server just started "
+                          "could not be read; it was ended")
+        self.call("initialize", {"clientInfo": {"name": "cluster", "title": "cluster",
+                                                "version": "1"},
+                                 "capabilities": {"experimentalApi": True}})
+        self.rpc.send({"method": "initialized", "params": {}})
+        self.trust_hook(home)
+        # no model named: none is sent, and Codex runs its own default (recorded as it
+        # reports it; a model the price table does not know has no dollar estimate)
+        params = {"cwd": s["cwd"], "approvalPolicy": codex.APPROVAL,
+                  "developerInstructions": s["system_prompt"],
+                  **({"model": s["model"]} if s.get("model") else {})}
+        conv = self.state.get("conversation_id")
+        if conv:
+            got = self.call("thread/resume", {**params, "threadId": conv, "excludeTurns": True})
+        else:
+            got = self.call("thread/start", params)
+        thread = got.get("thread") or {}
+        self.tid, self.rollout = str(thread.get("id") or ""), str(thread.get("path") or "")
+        if not self.tid or (conv and self.tid != conv):
+            raise Failure("start_failed", f"codex gave thread {self.tid!r}")
+        if got.get("approvalPolicy") != codex.APPROVAL:
+            raise Failure("codex_unverified", f"approval policy {got.get('approvalPolicy')!r}")
+        profile = got.get("activePermissionProfile") or {}
+        if profile.get("id") != codex.PROFILE:
+            raise Failure("codex_unverified", f"permission profile {profile!r}")
+        self.model = str(s.get("model") or got.get("model") or "unknown")
+        self.save(conversation_id=self.tid, model=self.model, status="idle",
+                  ready_at=time.time())
+
+    # -- the loop
+
+    def step(self, timeout: float) -> None:
+        assert self.rpc is not None
+        try:
+            msg = self.rpc.inbox.get(timeout=timeout)
+        except queue.Empty:
+            return
+        if msg is None:
+            raise Failure("codex_exited", f"codex exited ({self.rpc.p.poll()})")
+        if "method" in msg and "id" in msg:
+            self.on_request(msg)
+        elif "method" in msg:
+            self.on_note(msg["method"], msg.get("params") or {})
+        elif msg.get("id") == self.starting:
+            self.starting = None
+            if "error" in msg and self.turn:
+                self.turn["failure"] = ("codex_turn_failed", json.dumps(msg["error"])[:300])
+                self.end_turn()
+            elif self.turn:
+                self.turn["id"] = ((msg.get("result") or {}).get("turn") or {}).get("id")
+        elif msg.get("id") in self.steering:
+            text = self.steering.pop(msg["id"])
+            if "error" in msg:  # the turn ended first: the message starts the next one
+                holder.post(self.d, text)
+        elif msg.get("id") in self.calls:
+            self.waiting[msg["id"]] = msg
+
+    def run(self) -> None:
+        self.setup()
+        while not self.stopping:
+            if (self.d / "stop").exists():
+                return
+            self.drain_inbox()
+            self.step(POLL_S)
+
+    def drain_inbox(self) -> None:
+        inbox = self.d / "inbox"
+        for f in sorted(inbox.glob("*.msg")) if inbox.is_dir() else []:
+            if self.stopping or (self.turn and not self.turn.get("id")):
+                return  # the turn's id is not known yet: steer once it is
+            self.prompt(f.read_text())
+            f.unlink(missing_ok=True)
+
+    def prompt(self, text: str) -> None:
+        assert self.rpc is not None
+        self.record({"type": "user", "message": {"role": "user", "content": text}})
+        inp = [{"type": "text", "text": text, "text_elements": []}]
+        if self.turn:
+            self.steering[self.rpc.request("turn/steer", {
+                "threadId": self.tid, "input": inp, "expectedTurnId": self.turn["id"]})] = text
+            return
+        self.turn = {"id": None, "items": {}, "usage": {}, "text": [], "failure": None}
+        self.save(status="busy")
+        self.starting = self.rpc.request("turn/start", {
+            "threadId": self.tid, "input": inp, "effort": self.spec["effort"],
+            **({"model": self.spec["model"]} if self.spec.get("model") else {})})
+
+    # -- the app-server's requests: gate 2
+
+    def on_request(self, msg: dict[str, Any]) -> None:
+        assert self.rpc is not None
+        method, p = msg["method"], msg.get("params") or {}
+        item = str(p.get("itemId") or "")
+        if p.get("threadId") not in (None, self.tid):
+            self.rpc.send({"id": msg["id"], "error": {"code": -32601,
+                                                      "message": "another thread: refused"}})
+            self.record({"type": "permission", "request": method, "allowed": False,
+                         "reason": f"thread {p.get('threadId')}"})
+            self.fail("codex_unguarded_tool_call",
+                      f"{method} for thread {p.get('threadId')}, not the session's")
+            return
+        if method in codex.REQUEST_KEYS:
+            seen = self.turn["items"].get(item) if self.turn else None
+            why = "stopping" if self.stopping else codex.request_refusal(
+                method, p, (self.turn or {}).get("id"), seen)
+            if why is not None:
+                pass
+            elif method == "item/commandExecution/requestApproval":
+                why = codex.approve_command(
+                    self.spec, codex.rollout_call(self.rollout, item), p.get("command"),
+                    p.get("cwd"))
+            else:
+                why = codex.approve_changes(self.spec, (seen or {}).get("changes"),
+                                            str(self.spec["cwd"]))
+        else:
+            self.rpc.send({"id": msg["id"], "error": {"code": -32601,
+                                                      "message": f"{method} is refused"}})
+            self.record({"type": "permission", "request": method, "allowed": False})
+            return
+        if not item or item in self.allowed or item in self.declined:
+            why = why or f"an approval request for item {item!r} answered before"
+        (self.allowed if why is None else self.declined).add(item)
+        self.rpc.send({"id": msg["id"], "result": {"decision": codex.ACCEPT if why is None
+                                                   else "decline"}})
+        self.record({"type": "permission", "toolCallId": item, "request": method,
+                     "allowed": why is None, "reason": why})
+
+    # -- notifications
+
+    def on_note(self, method: str, p: dict[str, Any]) -> None:
+        if p.get("threadId") not in (None, self.tid):
+            if method not in FOREIGN_HARMLESS:
+                self.fail("codex_unguarded_tool_call",
+                          f"{method} on thread {p.get('threadId')}, not the session's")
+            return
+        if method == "turn/completed":
+            if self.turn:
+                t = p.get("turn") or {}
+                if t.get("status") == "failed":
+                    self.turn["failure"] = ("codex_turn_failed",
+                                            json.dumps(t.get("error"))[:300])
+                self.end_turn()
+            return
+        if method == "item/commandExecution/terminalInteraction":
+            self.fail("codex_unguarded_tool_call",
+                      f"input written to a running process ({p.get('itemId')})")
+            return
+        if method not in ("item/started", "item/completed"):
+            if method == "thread/tokenUsage/updated" and self.turn:
+                last = (p.get("tokenUsage") or {}).get("last") or {}
+                for k, v in last.items():
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        self.turn["usage"][k] = self.turn["usage"].get(k, 0) + max(v, 0)
+            return
+        it = p.get("item") or {}
+        iid, kind = str(it.get("id") or ""), it.get("type")
+        if kind in codex.TALK_ITEMS:
+            if self.turn and method == "item/completed" and kind == "agentMessage" \
+                    and isinstance(it.get("text"), str):
+                self.turn["text"].append(it["text"])
+            return
+        if kind not in codex.TOOL_ITEMS:
+            self.fail("codex_unguarded_tool_call", f"a {kind} item {iid}")
+            return
+        seen = {"type": kind}
+        if self.turn:
+            seen = self.turn["items"].setdefault(iid, seen)
+        seen.update({k: it[k] for k in ("status", "changes", "command") if k in it})
+        if method != "item/completed":
+            return
+        self.record({"type": "tool", "toolCallId": iid, "name": kind,
+                     "input": it.get("command") or it.get("changes"),
+                     "status": it.get("status"), "exitCode": it.get("exitCode"),
+                     "late": not self.turn})
+        failure = self.check_item(iid, seen)
+        if failure is not None:
+            self.fail(*failure)
+        elif it.get("status") == "completed" and self.turn:
+            self.post_tool(it)
+
+    def post_tool(self, it: dict[str, Any]) -> None:
+        """The canonical PostToolUse; mail it delivered is steered into the turn"""
+        if it.get("type") == "commandExecution":
+            tool, tool_input = "Bash", {"command": str(it.get("command") or "")}
+        else:
+            tool, tool_input = "Write", {"file_path": str(((it.get("changes") or [{}])[0]
+                                                           or {}).get("path") or "")}
+        out = self.hook(self.tid, "PostToolUse", {
+            "tool_name": tool, "tool_input": tool_input, "tool_use_id": it.get("id"),
+            "tool_response": {"exit_code": it.get("exitCode"),
+                              "output": it.get("aggregatedOutput")}})
+        for context in holder.mail_of(out):
+            holder.post(self.d, context)
+
+    def end_turn(self) -> None:
+        assert self.rpc is not None
+        t = self.turn
+        u = t["usage"]
+        if self.rpc.running():
+            self.rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
+        n = int(self.state.get("turns") or 0) + 1
+        self.save(turns=n)
+        cached = u.get("cachedInputTokens", 0)
+        self.record({"type": "assistant", "message": {
+            "id": f"codex-{self.tid}-{n}", "model": self.model, "role": "assistant",
+            "content": [{"type": "text", "text": "\n".join(t["text"])}],
+            "usage": {"input_tokens": max(u.get("inputTokens", 0) - cached, 0),
+                      "output_tokens": u.get("outputTokens", 0),
+                      "cache_read_input_tokens": cached,
+                      "cache_creation_input_tokens": u.get("cacheWriteInputTokens", 0)}}})
+        failure = t["failure"] or self.check(t)
+        self.turn = {}
+        if failure is not None:
+            self.fail(*failure)
+            return
+        if not self.stopping:
+            self.hook(self.tid, "Stop", {})
+        self.save(status="idle")  # after Stop: `idle` means the store has the turn's end
+
+    def check_item(self, iid: str, seen: Mapping[str, Any]) -> tuple[str, str] | None:
+        """One command or patch Codex reported: it ran, or may have, unless the holder declined
+        it and Codex reports it `declined` (the only exemption: positive evidence a gate
+        stopped it; a call the hook refused has no item at all). Else it must have had the
+        holder's accept and a hook allow"""
+        kind = seen.get("type")
+        if seen.get("status") == "declined" and iid in self.declined:
+            return None
+        if iid not in self.allowed:
+            return "codex_unguarded_tool_call", f"{kind} {iid} ran without the holder's accept"
+        if holder.hook_log(self.d).get(iid) != "allow":
+            return "codex_hook_missing", f"{kind} {iid} ran with no hook allow"
+        return None
+
+    def check(self, t: Mapping[str, Any]) -> tuple[str, str] | None:
+        """The per-turn check: every item of the turn (`check_item`)"""
+        for iid, seen in t["items"].items():
+            failure = self.check_item(iid, seen)
+            if failure is not None:
+                return failure
+        return None
+
+    def ended(self, code: str, detail: str) -> None:
+        """The holder ends on a failure (the app-server exited, a setup that failed, an
+        error): a turn that was running is checked over what Codex reported so far, and its
+        verdict comes first; then this failure"""
+        if self.turn:
+            failure = self.turn.get("failure") or self.check(self.turn)
+            if failure is not None:
+                self.fail(*failure)
+        if code in PAUSING:
+            self.fail(code, detail)
+        else:
+            self.record_failure(code, detail)
+
+    # -- stop
+
+    def stop(self) -> None:
+        """Interrupt the turn, clean its terminals, then close the app-server"""
+        self.stopping = True
+        rpc = self.rpc
+        if rpc is None:
+            return
+        try:
+            if self.turn and self.turn.get("id") and rpc.running():
+                rpc.request("turn/interrupt", {"threadId": self.tid,
+                                               "turnId": self.turn["id"]})
+                deadline = time.monotonic() + INTERRUPT_WAIT_S
+                while self.turn and time.monotonic() < deadline and rpc.running():
+                    self.step(0.1)
+            if self.tid and rpc.running():
+                rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
+                time.sleep(0.2)
+        except (Failure, OSError, ValueError):
+            pass  # the app-server is gone: what it reported is checked by `main`
+        rpc.close()
+
+
+def _error_code(error: Any) -> str:
+    text = json.dumps(error).lower()
+    if "modelnotfound" in text or "unknown model" in text or "badrequest" in text:
+        return "config_invalid"
+    if "unauthorized" in text or "login" in text:
+        return "auth_failed"
+    if "usagelimitexceeded" in text or "ratelimitexceeded" in text or "usage limit" in text:
+        return "usage_limit"
+    return "start_failed"
+
+
+def main(_verb: str, argv: list[str]) -> int:
+    """`cluster codex-holder <dir>`"""
+    if len(argv) != 1:
+        print("usage: cluster codex-holder <session dir>", file=sys.stderr)
+        return 2
+    d = Path(argv[0])
+    if holder.take_lock(d) is None:
+        return 0  # another holder holds the session
+    h = Holder(d)
+    signal.signal(signal.SIGTERM, lambda *_: setattr(h, "stopping", True))
+    try:
+        h.run()
+    except Failure as e:
+        print(f"codex-holder: {e}", file=sys.stderr)
+        h.ended(e.code, e.detail)
+    except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
+        h.ended("start_failed", f"{type(e).__name__}: {e}")
+        raise
+    finally:
+        try:
+            h.stop()
+        finally:
+            h.save(status="stopped")
+            (d / "stop").unlink(missing_ok=True)
+    return 0

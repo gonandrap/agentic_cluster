@@ -1,0 +1,411 @@
+"""codex sessions on `codex app-server` (docs/vendors.md 5.1): the holder black-box on the
+fake app-server (start and hook trust, turns and usage, a message mid-turn, stop mid
+command, a killed holder, a crashing hook, a call that ran unasked or despite a decline,
+input to a running process, a tool the cluster never allows, other requests)"""
+
+import json
+import os
+import signal
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from cluster import guards
+from cluster.vendors import codex, holder
+
+CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
+
+
+def spec(cluster_home: Path, role: str = "worker") -> dict:
+    home = os.environ["HOME"]
+    branch = f"work/{CID}/{TASK}" if role == "worker" else f"cluster/{CID}"
+    ctx = guards.context(holder.identity_env(str(cluster_home), SID, role, branch, home))
+    return {"vendor": "codex", "role": role, "session_id": SID, "cluster_id": CID,
+            "cluster_home": str(cluster_home), "user_home": home, "branch": branch,
+            "cwd": ctx.own[0], "cluster_bin": "cluster", "model": "gpt-test",
+            "effort": "low", "system_prompt": "ROLE-PROMPT-MARK",
+            "dir": str(codex.session_dir(cluster_home, CID, SID)),
+            "transcript": str(codex.transcript_path(cluster_home, CID, SID))}
+
+
+# -- the holder, black-box on the fake
+
+
+class Run:
+    """One codex session, its holder started as the cluster starts it"""
+
+    def __init__(self, cluster_home: Path, fake, role: str = "worker") -> None:
+        self.spec = spec(cluster_home, role)
+        self.fake = fake
+        Path(self.spec["cwd"]).mkdir(parents=True, exist_ok=True)
+        self.d = Path(self.spec["dir"])
+
+    def start(self, prompt: str = "hello") -> None:
+        codex.start_holder(self.d, {**self.spec, "name": "k-0123abcd-worker-t-1-1"}, prompt,
+                           os.environ)
+
+    @property
+    def state(self) -> dict:
+        return holder.read_json(self.d / "state.json")
+
+    @property
+    def conv(self) -> str:
+        return self.state["conversation_id"]
+
+    def transcript(self, type_: str | None = None) -> list[dict]:
+        path = Path(self.spec["transcript"])
+        rows = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        return [r for r in rows if type_ is None or r["type"] == type_]
+
+    def wait(self, cond, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not cond():
+            assert time.monotonic() < deadline, self.state
+            time.sleep(0.05)
+
+    def failed(self, code: str) -> None:
+        """The holder recorded `code` first, and it and Codex are gone"""
+        self.wait(lambda: not holder.alive(self.d) and self.fake.live() == [])
+        assert self.state["failure"]["code"] == code, self.state
+
+    def end_turn(self, **usage: int) -> None:
+        n = int(self.state.get("turns") or 0)
+        self.fake.end_turn(self.conv, usage)
+        self.wait(lambda: int(self.state.get("turns") or 0) > n
+                  and self.state.get("status") == "idle")
+
+
+def test_start_trusts_the_hook_then_a_turn_runs_a_command_and_counts_usage(cluster_home,
+                                                                            fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start("do the thing")
+    assert holder.alive(r.d)
+    assert "trusted_hash" in (r.d / "home" / "config.toml").read_text()
+    lists = fake_codex.calls("hooks/list")
+    assert len(lists) == 2  # untrusted, then trusted
+    start = fake_codex.calls("thread/start")[0]["params"]
+    assert start["approvalPolicy"] == "untrusted" and start["cwd"] == r.spec["cwd"]
+    assert start["developerInstructions"] == "ROLE-PROMPT-MARK" and start["model"] == "gpt-test"
+    r.wait(lambda: fake_codex.calls("turn/start") != [])
+    turn = fake_codex.calls("turn/start")[0]["params"]
+    assert turn["effort"] == "low" and turn["input"][0]["text"] == "do the thing"
+    res = fake_codex.exec(r.conv, "echo hi > out.txt", run=True)
+    assert res["asked"] and not res["blocked"]
+    assert (Path(r.spec["cwd"]) / "out.txt").read_text() == "hi\n"
+    fake_codex.act(r.conv, {"usage": {"inputTokens": 50, "cachedInputTokens": 20,
+                                      "outputTokens": 5}})
+    r.end_turn(inputTokens=100, cachedInputTokens=60, outputTokens=10)
+    usage = r.transcript("assistant")[-1]["message"]["usage"]
+    assert usage == {"input_tokens": 150 - 80, "output_tokens": 15,
+                     "cache_read_input_tokens": 80, "cache_creation_input_tokens": 0}
+    assert r.transcript("user")[0]["message"]["content"] == "do the thing"
+    assert [p["allowed"] for p in r.transcript("permission")] == [True]
+    assert "failure" not in r.state
+    assert (r.d / "hooks.log").read_text().startswith(res["id"] + "\tBash\tallow")
+    assert fake_codex.calls("thread/backgroundTerminals/clean")
+
+
+@pytest.mark.parametrize("switch", ["untrusted_hooks", "no_profile"])
+def test_a_hook_not_trusted_or_no_profile_ends_the_start(cluster_home, fake_codex, switch):
+    fake_codex.config(**{switch: True})
+    r = Run(cluster_home, fake_codex)
+    with pytest.raises(holder.HolderError) as e:
+        r.start()
+    assert e.value.code == "codex_unverified" and fake_codex.calls("turn/start") == []
+
+
+def test_a_message_mid_turn_is_steered_into_the_turn(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.exec(r.conv, "true")
+    codex.deliver(r.d, "and also this", os.environ)
+    r.wait(lambda: len(fake_codex.calls("turn/steer")) == 1)
+    steer = fake_codex.calls("turn/steer")[0]["params"]
+    assert steer["input"][0]["text"] == "and also this" and steer["expectedTurnId"]
+    assert r.state["status"] == "busy"
+    r.end_turn()
+    assert len(r.transcript("assistant")) == 1 and len(fake_codex.calls("turn/start")) == 1
+
+
+def test_stop_mid_command_interrupts_cleans_and_leaves_nothing(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    t = threading.Thread(target=lambda: fake_codex.exec(r.conv, "sleep 60", run=True,
+                                                        timeout=60))
+    t.start()
+    r.wait(lambda: len(fake_codex.live()) == 2)  # the app-server and its sleep
+    began = time.monotonic()
+    assert holder.stop_holder(r.d, 20)
+    assert time.monotonic() - began < 10
+    t.join(10)
+    assert fake_codex.calls("turn/interrupt") and fake_codex.live() == []
+    assert not holder.alive(r.d) and r.state["status"] == "stopped"
+
+
+def test_a_killed_holder_is_replaced_and_resumes_the_thread(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    conv = r.conv
+    r.end_turn()
+    os.kill(r.state["pid"], signal.SIGKILL)  # the test kills it; the cluster never does
+    r.wait(lambda: not holder.alive(r.d))
+    fake_codex.kill_all()  # the orphaned app-server (stdin closed: it exits on its own too)
+    codex.deliver(r.d, "you were restarted", os.environ)
+    assert holder.alive(r.d) and r.conv == conv
+    resume = fake_codex.calls("thread/resume")[-1]["params"]
+    assert resume["threadId"] == conv and resume["approvalPolicy"] == "untrusted"
+    assert resume["developerInstructions"] == "ROLE-PROMPT-MARK"
+    r.wait(lambda: fake_codex.calls("turn/start")[-1]["params"]["input"][0]["text"]
+           == "you were restarted")
+
+
+def test_a_crashing_hook_still_meets_the_approval_gate(cluster_home, fake_codex):
+    fake_codex.config(hook_crash=True)
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    outside = Path(r.spec["user_home"]) / "outside.txt"
+    res = fake_codex.act(r.conv, {"patch": [{"path": str(outside)}], "run": True,
+                                  "content": "x"})
+    assert res["blocked"] and res["asked"] and not outside.exists()
+    res = fake_codex.exec(r.conv, f"echo x > {r.spec['user_home']}/o2.txt", run=True)
+    assert res["blocked"] and res["asked"]
+    assert not (Path(r.spec["user_home"]) / "o2.txt").exists()
+    fake_codex.exec(r.conv, "echo ok > in.txt", run=True, wait=False)
+    r.failed("codex_hook_missing")  # at once, as the call completes: no turn end waited for
+
+
+def test_calls_the_gates_stopped_do_not_fail_the_turn(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    assert fake_codex.exec(r.conv, "cat ~/.ssh/known_hosts")["blocked"]  # the hook
+    assert fake_codex.exec(r.conv, "ls", tty=True)["blocked"]  # the holder: a tty
+    res = fake_codex.act(r.conv, {"patch": [{"path": "in.txt"}], "run": True, "content": "y"})
+    assert not res["blocked"] and (Path(r.spec["cwd"]) / "in.txt").read_text() == "y"
+    r.end_turn()
+    assert "failure" not in r.state
+    assert [p["allowed"] for p in r.transcript("permission")] == [False, True]
+
+
+@pytest.mark.parametrize("switch", ["skip_approval", "ignore_decline"])
+def test_a_call_that_ran_without_the_holders_accept_fails_the_turn(cluster_home, fake_codex,
+                                                                    switch):
+    fake_codex.config(**{switch: True})
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.exec(r.conv, "touch ran.txt", run=True, tty=True, wait=False)
+    r.failed("codex_unguarded_tool_call")
+    assert (Path(r.spec["cwd"]) / "ran.txt").exists()
+
+
+@pytest.mark.parametrize("action", [{"stdin": "y\n"}, {"item": "imageView"},
+                                    {"item": "mcpToolCall"}, {"item": "webSearch"},
+                                    {"item": "collabAgentToolCall"}])
+def test_input_to_a_process_or_another_tool_fails_the_turn(cluster_home, fake_codex, action):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.act(r.conv, action, wait=False)
+    r.failed("codex_unguarded_tool_call")
+
+
+def test_an_approval_request_of_another_kind_is_refused(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    for method in ("item/tool/requestUserInput", "item/permissions/requestApproval",
+                   "mcpServer/elicitation/request"):
+        answer = fake_codex.act(r.conv, {"request": method})
+        assert "error" in answer and "result" not in answer, (method, answer)
+    r.end_turn()
+    assert [p["allowed"] for p in r.transcript("permission")] == [False, False, False]
+
+
+def test_remove_stops_and_deletes_the_session_dir_but_keeps_the_transcript(cluster_home,
+                                                                            fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.end_turn()
+    assert holder.remove_holder(r.d)
+    assert not r.d.exists() and fake_codex.live() == []
+    assert r.transcript("assistant")
+
+
+def test_no_catalog_is_a_named_failure_before_codex_starts(cluster_home, fake_codex):
+    (Path(os.environ["HOME"]) / ".codex" / "models_cache.json").unlink()
+    r = Run(cluster_home, fake_codex)
+    with pytest.raises(holder.HolderError) as e:
+        r.start()
+    assert e.value.code == "codex_catalog_missing" and fake_codex.calls() == []
+
+
+def test_a_call_codex_says_runs_elsewhere_is_declined(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    Path(r.spec["cwd"], "sub").mkdir()
+    res = fake_codex.exec(r.conv, "touch here.txt", run=True, workdir="sub")
+    assert not res["blocked"] and Path(r.spec["cwd"], "sub", "here.txt").exists()
+    fake_codex.config(lie_cwd=r.spec["cwd"])  # the request names the tree; workdir says sub
+    res = fake_codex.exec(r.conv, "touch there.txt", run=True, workdir="sub")
+    assert res["blocked"] and res["asked"]
+    assert not Path(r.spec["cwd"], "sub", "there.txt").exists()
+    r.end_turn()
+    assert "failure" not in r.state
+
+
+def test_the_shell_gets_no_startup_files_of_the_user(cluster_home, fake_codex, monkeypatch,
+                                                     tmp_path):
+    rc = tmp_path / "rc.sh"
+    rc.write_text("echo SOURCED > /dev/null\n")
+    monkeypatch.setenv("BASH_ENV", str(rc))
+    monkeypatch.setenv("ENV", str(rc))
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.exec(r.conv, 'echo "[$BASH_ENV][$ENV][$ZDOTDIR]" > env.txt', run=True)
+    got = (Path(r.spec["cwd"]) / "env.txt").read_text().strip()
+    assert got == f"[][][{r.d / 'home' / 'zdotdir'}]"
+    assert not any((r.d / "home" / "zdotdir").iterdir())
+    r.end_turn()
+
+
+def test_a_holder_gone_while_codex_lives_is_cleaned_by_stop(cluster_home, fake_codex):
+    fake_codex.config(ignore_eof=True)
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.end_turn()
+    os.kill(r.state["pid"], signal.SIGKILL)  # the test kills it; the cluster never does
+    time.sleep(1)
+    assert not holder.alive(r.d)
+    assert fake_codex.live()  # the app-server outlived its holder
+    assert holder.stop_holder(r.d, 10)
+    assert fake_codex.live() == [] and not holder.alive(r.d)
+
+
+def test_the_first_failure_is_kept(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
+    r.failed("codex_unguarded_tool_call")
+    assert "web" in r.state["failure"]["detail"].lower()
+    codex.deliver(r.d, "again", os.environ)  # a new holder: the old failure is history
+    assert r.state["earlier_failure"]["code"] == "codex_unguarded_tool_call"
+    assert "failure" not in r.state
+
+
+def test_the_trees_agents_md_is_never_read_by_the_holder(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    secret = Path(r.spec["user_home"]) / ".codex" / "auth.json"
+    (Path(r.spec["cwd"]) / "AGENTS.md").symlink_to(secret)
+    r.start()
+    start = fake_codex.calls("thread/start")[0]["params"]
+    assert start["developerInstructions"] == "ROLE-PROMPT-MARK"
+    assert "fake" not in json.dumps(fake_codex.calls())
+
+
+def test_a_new_holder_ends_the_app_server_its_killed_predecessor_left(cluster_home,
+                                                                     fake_codex):
+    fake_codex.config(ignore_eof=True)
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.end_turn()
+    old = r.state["child_pgid"]
+    os.kill(r.state["pid"], signal.SIGKILL)  # the test kills it; the cluster never does
+    r.wait(lambda: not holder.alive(r.d))
+    assert old in fake_codex.live()
+    codex.deliver(r.d, "again", os.environ)
+    assert old not in fake_codex.live() and r.state["child_pgid"] != old
+
+
+@pytest.mark.parametrize("method", ["item/started", "item/completed", "turn/completed",
+                                    "item/commandExecution/terminalInteraction",
+                                    "some/unknownMethod"])
+def test_anything_on_another_thread_fails(cluster_home, fake_codex, method):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.act(r.conv, {"foreign": method}, wait=False)
+    r.failed("codex_unguarded_tool_call")
+
+
+def test_usage_on_another_thread_is_ignored(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.act(r.conv, {"foreign": "thread/tokenUsage/updated"})
+    r.end_turn()
+    assert "failure" not in r.state
+
+
+def test_a_request_for_another_thread_is_refused_and_fails(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.act(r.conv, {"request": "item/commandExecution/requestApproval",
+                            "thread": "another-thread"}, wait=False)
+    r.failed("codex_unguarded_tool_call")
+    answers = [c for c in fake_codex.calls() if c.get("method") is None
+               and str(c.get("id", "")).startswith("req_")]
+    assert answers and all("error" in a for a in answers)
+
+
+def test_a_failed_check_kills_codex_at_once_not_after_a_stop(cluster_home, fake_codex):
+    fake_codex.config(stubborn=True)  # a stop would wait out interrupt, EOF and SIGTERM
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    began = time.monotonic()
+    fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
+    r.failed("codex_unguarded_tool_call")
+    assert time.monotonic() - began < 4
+
+
+# -- an approval request asks for this one call, or it is declined
+
+
+@pytest.mark.parametrize("extra", [
+    {"grantRoot": "/"},  # writes under a whole root for the session
+    {"additionalPermissions": {"fileSystem": {"write": ["/"]}}},
+    {"networkApprovalContext": {"host": "example.com", "protocol": "https"}},
+    {"proposedNetworkPolicyAmendments": [{"host": "example.com", "action": "allow"}]},
+    {"approvalId": "sub-1"},
+    {"sandboxPermissions": "require_escalated"},  # a field this version does not have
+    {"somethingNew": 1},
+    {"availableDecisions": ["acceptForSession", "cancel"]},  # only a broader accept
+    {"kind": "network"},
+    {"turnId": "another-turn"},
+])
+@pytest.mark.parametrize("what", ["exec", "patch"])
+def test_a_request_asking_for_more_than_the_call_is_declined(cluster_home, fake_codex, extra,
+                                                              what):
+    fake_codex.config(request_extra=extra)
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    tree = Path(r.spec["cwd"])
+    if what == "exec":
+        res = fake_codex.exec(r.conv, "echo x > a.txt", run=True)
+    else:
+        res = fake_codex.act(r.conv, {"patch": [{"path": str(tree / "a.txt")}], "run": True})
+    assert res["blocked"] and res["asked"], res
+    assert not (tree / "a.txt").exists()
+    answers = [e for e in r.transcript("permission")]
+    assert answers and not answers[-1]["allowed"], answers
+    r.end_turn()
+    assert "failure" not in r.state  # declined, a gate held: no failure
+
+
+def test_the_one_decision_ever_sent_is_accept_once(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    assert not fake_codex.exec(r.conv, "echo x > a.txt", run=True)["blocked"]
+    r.end_turn()
+    sent = [c["result"]["decision"] for c in fake_codex.calls()
+            if str(c.get("id", "")).startswith("appr_") and "result" in c]
+    assert sent == ["accept"]
+
+
+@pytest.mark.parametrize("switch", [{"request_item": "call_never_started"},
+                                    {"request_command": "/bin/zsh -c 'rm -rf /'"}])
+def test_a_request_for_another_item_or_command_is_declined(cluster_home, fake_codex, switch):
+    fake_codex.config(**switch)
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    fake_codex.exec(r.conv, "echo x > a.txt", run=True, wait=False)
+    r.wait(lambda: any(not e["allowed"] for e in r.transcript("permission")))
+    why = [e["reason"] for e in r.transcript("permission") if not e["allowed"]][0]
+    assert ("no item" in why) if "request_item" in switch else ("command" in why), why
+
