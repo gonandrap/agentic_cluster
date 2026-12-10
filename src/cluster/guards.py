@@ -451,43 +451,107 @@ def _at_or_above_top(p: str, ctx: "Context") -> bool:
     return False
 
 
-#: `$NAME`, `${NAME...}` of a `harness.SHELL_VARS` name
-#: Programs that never run an argument as code, each with the option words it may carry
-#: (a full match; anything else, an abbreviated long option included, is judged as written).
+#: Programs that never run an argument as code, each with the option words it may carry:
+#: `(regex, takes)`, a full match of the option word, and the options whose next word is
+#: their value (anything else, an abbreviated long option included, is judged as written).
 #: For these alone a guard input named in quoted text is no use of it. The audit, by entry
-#: (options that run a program, read a file or write; how they are handled):
-#:   echo        none                                   -n -e -E only
-#:   grep/e/f    ugrep's --filter, --pager, --view,     short flags of no argument and -e
-#:               --config (run or load commands);       only; every long option out
-#:               GNU grep: -f FILE reads patterns
-#:   rg          --pre, --pre-glob, --hostname-bin run  the same short flags and -e only
-#:               programs; -z runs decompressors
+#: (options that run a program, read a file or write; what is kept), from the installed
+#: tools' help (ugrep 7.8.4 as `grep` here, BSD grep 2.6.0, rg 15.1.0, git's man pages):
+#:   echo        none                                   -n -e -E
+#:   grep/e/f    ugrep's --filter, --pager, --view,     short flags of no argument, -e,
+#:               --config (run or load commands);       -A/-B/-C N, --include=, --exclude=,
+#:               -f FILE reads patterns                 --exclude-dir= (globs: names only)
+#:   rg          --pre, --pre-glob, --hostname-bin run  the same short flags, -e, -A/-B/-C N,
+#:               programs; -z runs decompressors        -g GLOB, -t TYPE, --hidden
 #:   ls          none                                   any short flags
-#:   cat         none                                   -b -e -n -s -t -u -v only
-#:   git commit  hooks run the repo's own code (never   -m -a -q --amend --no-edit
-#:               the argument); -e/--edit an editor;    --allow-empty only
+#:   cat         none                                   -b -e -n -s -t -u -v
+#:   wc          --files0-from=F reads the names of     -c -l -m -w -L
+#:               the files to read from F (never judged)
+#:   cut         none                                   -b/-c/-f LIST, -d DELIM, -s, -n, -w
+#:   git commit  hooks run the repo's own code (never   -m[…] -a -q --amend --no-edit
+#:               the argument); -e/--edit an editor;    --allow-empty
 #:               -F/--template read files; -S gpg
-#:   git log     --ext-diff, --textconv run drivers;    -S… -G… --grep[=…] --oneline
-#:               -p may run a configured diff; a pager  -n… -<n> --all -i only
-#:               from config or the environment
+#:   git log     --ext-diff, --textconv run drivers;    -S… -G… --grep[=…] --oneline -n…
+#:               -p may run a configured diff; a pager  -<n> --all -i, --format=/--pretty=
+#:               from config or the environment;        without %G (the %G placeholders
+#:               --output=F writes F; --show-signature  run gpg to verify a signature)
+#:               and %G… run gpg
+#:   any other git subcommand, or a git option before one (`git -C x`): not listed
+#:   sort        --compress-program runs a program      not listed
+#:   uniq        writes its second operand, a write the not listed
+#:               path rules would judge as a read
+#: `--` ends the options: every word after it is an operand. An option's value is a word
+#: like any other, so it too must be plain (`_plain`).
+#: What each does with its stdin and its file operands, the ways a relaxed command's text
+#: reaches another command of the line (a pipe, a file a redirection wrote): echo, ls, git
+#: commit and git log (without --stdin, not listed) never read stdin; grep, rg, cat, wc,
+#: cut, head and tail read it, and their file operands, as data and print it or a count.
+#: None runs a file operand. A file a redirection writes is judged by the path rules (a
+#: write to `.git/hooks` or `.git/config` is refused), and every word of the line by them.
 #: Any assignment before a command (`GIT_PAGER=...`) makes the line not literal.
-_LITERAL_PROGRAMS: dict[str, str] = {
-    "echo": r"-[neE]+",
-    "grep": r"-[rRnilLcvwxEFshHoq]+|-e", "egrep": r"-[rRnilLcvwxEFshHoq]+|-e",
-    "fgrep": r"-[rRnilLcvwxEFshHoq]+|-e",
-    "rg": r"-[nilLcvwxFsHoq]+|-e",
-    "ls": r"-[A-Za-z1@]+",
-    "cat": r"-[benstuv]+",
+_GREP_OPTS = (r"-[rRnilLcvwxEFshHoq]+|-e|-[ABC]\d*|--(include|exclude|exclude-dir)=.+",
+              frozenset({"-e", "-A", "-B", "-C"}))
+_LITERAL_PROGRAMS: dict[str, tuple[str, frozenset[str]]] = {
+    "echo": (r"-[neE]+", frozenset()),
+    "grep": _GREP_OPTS, "egrep": _GREP_OPTS, "fgrep": _GREP_OPTS,
+    "rg": (r"-[nilLcvwxFsHoq]+|-e|-[ABC]\d*|-[gt]|--hidden",
+           frozenset({"-e", "-A", "-B", "-C", "-g", "-t"})),
+    "ls": (r"-[A-Za-z1@]+", frozenset()),
+    "cat": (r"-[benstuv]+", frozenset()),
+    "wc": (r"-[clmwL]+", frozenset()),
+    "cut": (r"-[bcf]([\d,-]+)?|-d.?|-[snw]+", frozenset({"-b", "-c", "-f", "-d"})),
 }
-_LITERAL_GIT = {
-    "commit": r"-m|-a|-q|-am|-qm|-aqm|--amend|--no-edit|--allow-empty",
-    "log": r"-S.*|-G.*|--grep(=.*)?|--oneline|-n\d*|-\d+|--all|-i",
+_LITERAL_GIT: dict[str, tuple[str, frozenset[str]]] = {
+    # `-m<message>` stuck: git takes the rest of the word as the message
+    "commit": (r"-(a|q|aq)?m.*|-a|-q|--amend|--no-edit|--allow-empty",
+               frozenset({"-m", "-am", "-qm", "-aqm"})),
+    "log": (r"-S.*|-G.*|--grep(=.*)?|--oneline|-n\d*|-\d+|--all|-i"
+            r"|--(format|pretty)=(?!.*%G).*", frozenset({"--grep", "-n"})),
 }
-#: The commands a line with a relaxed command may hold besides: none runs its input or a
-#: program named by an option of its own, whatever its options
-_LITERAL_LINE = frozenset({*_LITERAL_PROGRAMS, "git", "cd", "head", "tail"})
-#: Redirections a literal line may carry: to and from a plain file
+#: Commands a literal line may hold with any options: none of their options runs a program,
+#: reads a file as code or writes (`cd -P/-L/-e/-@`; `head`/`tail` `-n -c -q -v`, `tail`'s
+#: `-f -F --pid -s --retry` only wait and print)
+_LITERAL_FREE = frozenset({"cd", "head", "tail"})
+
+
+def _listed_command(words: list[str]) -> bool:
+    """`words` (the command's program word first) is one of `_LITERAL_FREE`, or a program of
+    `_LITERAL_PROGRAMS` or a `_LITERAL_GIT` git subcommand carrying only the option words
+    listed for it (a full match; the word after one of its `takes` is that option's value,
+    every word after `--` an operand). Every command of a literal line must pass: a relaxed
+    command's text reaches the others through a pipe or a file a redirection wrote (#80
+    review: `echo '…' | git rebase -x sh` ran it)"""
+    if not words:
+        return False
+    prog, args = words[0], words[1:]
+    if prog in _LITERAL_FREE:
+        return True
+    if prog == "git":
+        if not args or args[0] not in _LITERAL_GIT:
+            return False  # `git -C x …`, `git --exec-path=…`: a git option before it
+        (opts, takes), rest = _LITERAL_GIT[args[0]], args[1:]
+    elif prog in _LITERAL_PROGRAMS:
+        (opts, takes), rest = _LITERAL_PROGRAMS[prog], args
+    else:
+        return False
+    after_arg = False  # the word after an option that takes one: its value
+    for a in rest:
+        if a == "--" and not after_arg:
+            return True  # what follows is operands (`git log -- src`)
+        if a.startswith("-") and not after_arg:
+            if not re.fullmatch(opts, a):
+                return False
+            after_arg = a in takes
+        else:
+            after_arg = False
+    return True
+
+
+#: Redirections a literal line may carry: to and from a plain file, and a descriptor's copy
+#: (`>&2`, `2>&1`: a digit, no file)
 _LITERAL_REDIRECTS = frozenset({">", ">>", "<"})
+_LITERAL_DUPS = frozenset({">&", "<&"})
+#: `$NAME`, `${NAME...}` of a `harness.SHELL_VARS` name
 _SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
 
 
@@ -1707,7 +1771,7 @@ class _Checker:
         self.cluster_calls: list[tuple[int, Command, bool]] = []  # depth, command, wrapped
         self.cdpath = ctx.cdpath or "CDPATH" in top_src
         self.line: list[Command] = []  # the commands of the line being checked
-        self.line_src = ""  # its text
+        self.line_seps: list[str] = []  # the operators between its commands
         self.line_nested: list[str] = []  # its substitutions' bodies
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
@@ -1736,15 +1800,16 @@ class _Checker:
             if refusal:
                 return refusal
         here = cwd
-        outer = (self.line, self.line_src, self.line_nested)
-        self.line, self.line_src, self.line_nested = parsed.commands, src, parsed.nested
+        outer = (self.line, self.line_seps, self.line_nested)
+        self.line, self.line_seps, self.line_nested = (parsed.commands, parsed.separators,
+                                                       parsed.nested)
         try:
             for cmd in parsed.commands:
                 refusal, here = self.command(cmd, here, depth)
                 if refusal:
                     return refusal
         finally:
-            self.line, self.line_src, self.line_nested = outer
+            self.line, self.line_seps, self.line_nested = outer
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
         return None
@@ -1844,39 +1909,33 @@ class _Checker:
         """The command is a program of `_LITERAL_PROGRAMS` (or a `_LITERAL_GIT` git
         subcommand) as its program word, carrying only the option words listed for it, and
         the line runs no code any other way: no substitution or process substitution (none
-        parsed, and none of `$(`, a backtick, `<(`, `>(` in its text: both must hold), no
-        assignment, no word or redirection target the shell turns into another (`_plain`:
-        a glob, a brace, an expansion), a redirection only to or from a plain file, and
-        every command one of `_LITERAL_LINE`"""
+        parsed, and none of `$(`, a backtick, `<(`, `>(` in the line's unquoted text, the
+        parts of its words that expand and the operators between commands: both must
+        hold; single-quoted text and a quoted here-document run nothing), no assignment,
+        no word or redirection target the shell turns into another (`_plain`: a glob, a
+        brace, an expansion), a redirection only to or from a plain file or a descriptor's
+        copy, and every command of the line passing the same allowlist (`_listed_command`)"""
         if first != 0 or not words or words[0].opaque:
             return False
-        prog, args = words[0].text, [w.text for w in words[1:]]
-        if prog == "git":
-            if not args or args[0] not in _LITERAL_GIT:
-                return False
-            opts, rest = _LITERAL_GIT[args[0]], args[1:]
-            takes = {"commit": ("-m", "-am", "-qm", "-aqm"), "log": ("--grep", "-n")}[args[0]]
-        elif prog in _LITERAL_PROGRAMS:
-            opts, rest = _LITERAL_PROGRAMS[prog], args
-            takes = ("-e",) if prog in ("grep", "egrep", "fgrep", "rg") else ()
-        else:
+        if words[0].text in _LITERAL_FREE or not _listed_command([w.text for w in words]):
             return False
-        after_arg = False  # the word after an option that takes one (`takes`): an operand
-        for a in rest:
-            if a.startswith("-") and not after_arg:
-                if not re.fullmatch(opts, a):
-                    return False
-                after_arg = a in takes
-            else:
-                after_arg = False
-        if self.line_nested or any(t in self.line_src for t in ("$(", "`", "<(", ">(")):
+        if self.line_nested:
+            return False
+        unquoted = [*self.line_seps, *(h for c in self.line for h in c.heredoc_live),
+                    *(w.expanding for c in self.line
+                      for w in [*c.words, *(r.target for r in c.redirects)])]
+        if any(t in u for u in unquoted for t in ("$(", "`", "<(", ">(")):
             return False
         for c in self.line:
-            if not c.words or c.words[0].text not in _LITERAL_LINE:
+            # every command, not the relaxed one alone (#80 review: `echo '…' | git rebase
+            # -x sh` ran the text): no command of the line reads its input or a file as code
+            if not c.words or not _listed_command([w.text for w in c.words]):
                 return False
             if not all(_plain(w) for w in c.words):
                 return False
-            if any(r.op not in _LITERAL_REDIRECTS or not _plain(r.target)
+            if any(not _plain(r.target) or not (
+                    r.op in _LITERAL_REDIRECTS
+                    or (r.op in _LITERAL_DUPS and r.target.text.isdigit()))
                    for r in c.redirects):
                 return False
         return True
