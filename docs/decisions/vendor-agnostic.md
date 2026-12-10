@@ -391,8 +391,10 @@ holder is the client, and a holder that dies ends its app-server. The transport 
 **C2. Each session has its own CODEX_HOME in the cluster home.** Codex's trust, hooks,
 permission profile and catalog are configuration; the session's own CODEX_HOME holds exactly
 the cluster's, and no session can reach it (the cluster home is refused to every session, and
-the profile denies it at OS level too). The user's `~/.codex` is never written: the login is a
-symlink to it, the catalog a copy of `models_cache.json` (no catalog: `codex_catalog_missing`).
+the profile denies it at OS level too). The user's own Codex home (their `CODEX_HOME` as the
+supervisor had it, else `~/.codex`; `codex.user_codex`) is never written: the login is a
+symlink to it, the catalog a copy of its `models_cache.json` (no catalog:
+`codex_catalog_missing`), and the profile denies it.
 The catalog is rewritten with every model in the `direct` tool mode, so every tool call is
 one hooked, asked call rather than one JS tool.
 
@@ -402,8 +404,12 @@ shell command and every patch, with the hook dead too. The holder answers with t
 in-process, from the call's full arguments in the rollout, accepting only an explicit allow.
 Each call that ran must have had the holder's accept and a hook allow; the only exemption is
 positive evidence a gate stopped it (the holder declined it and Codex reports it declined).
-A check that fails kills the app-server's group at once and pauses the order; the first
-failure recorded is the one kept.
+A check that fails ends the tools already running (each runs in its own process group,
+which the holder records), kills the app-server's group and pauses the order; the first
+failure recorded is the one kept. Every message's shape is checked once, at the reader
+(`codex_malformed_request`), and an error no handler caught after start pauses too
+(`codex_holder_error`). Limit: with the hook dead, gate 2 still judges each call, but a call it
+allows runs before its missing hook entry is seen (`codex_hook_missing`) at completion.
 
 **C4. An approval request is answered only in its narrowest form.** Accepting a request
 grants what the request asks, which can be more than the call the guard judged (a write root
@@ -420,8 +426,13 @@ directory (real paths), else the call is refused. Patch paths must be absolute a
 reports them. One helper (`codex.where`) answers for both gates.
 
 **C6. Both gates guard the same set, as a Claude session's hook does.** The guard inputs are
-the ones every vendor's hook takes (`harness.GUARD_FLAGS`), taken once from the holder's
-environment (the supervisor's), given to the hook as flags and to gate 2 directly. Gate 2 has
+the ones every vendor's hook takes (`harness.GUARD_FLAGS`, `CODEX_HOME` included), read once
+by the supervisor when it composes the session (`guard` in launch.json), given to the hook as
+flags and to gate 2 directly, with `CLUSTER_VENDOR=codex`. The variables the guard expands are
+the tool shell's: the shell's environment is pinned (`shell_environment_policy`), its
+excludes built from `VendorFacts.shell_scrub`, and checked with `codex sandbox`. A shell
+`apply_patch` is a patch Codex applies itself: gate 1 reads it in the canonical form only and
+judges each file as a write (`VendorFacts.shell_patch`; anything else is `patch_unreadable`). Gate 2 has
 the hook's 8 s deadline. Both follow #67: an allow stands only by the explicit allow code
 (the hook) and with every loaded module complete (both gates); a hook that exits 0 without
 deciding is refused.
@@ -448,7 +459,8 @@ a thread.
 **C10. A version the self-test has not passed blocks turns (`codex_unverified`, which pauses).**
 Two model turns per version, kept in the cluster home where no session writes: the version
 `initialize` reports, the hook trusted by hash, an allowed and a denied call, gate 2 alone with
-the hook disabled, a resume.
+the hook disabled (a shell command, an `apply_patch` and a `tty` command, each asked and
+declined), a resume.
 
 **C11. No model named: Codex's own default, and no dollar figure.** A role whose bundle names a
 Claude model sends no model; the transcript records the model Codex reports. The price table
@@ -466,9 +478,11 @@ in code the guard cannot read; a plain argument of a parsed command is allowed.
 tree.** `:workspace` keeps the git dir of the directory Codex runs in read-only, so a worker
 could not commit in the first real order. The grant is the layout's
 `clone/.git/worktrees/<task>`: walked from the cluster home's real path with `lstat`, no link
-on it, and named exactly by the tree's gitfile, which is read as data. No git runs in the
-tree: its config could plant a program. Anything else is `codex_tree_tampered`, which pauses.
-The holder checks the grant again before every input and accept, and at every turn's end.
+on it, named exactly by the tree's gitfile, which is read as data, and naming this tree back
+(its `gitdir`, read the same way: git's suffix on a reused name makes `t-1` and `t-12` look
+alike). No git runs in the tree: its config could plant a program. Anything else is
+`codex_tree_tampered`, which pauses. The holder checks the grant again before every input
+and accept, after every call that completed, and at every turn's end.
 That is detection only: the OS grant is fixed for the app-server's life. The guard's refusal
 to replace any component (`git_dir`, `cluster_home`, `write_outside`) is the prevention.
 Rejected: deriving the git dir with `git rev-parse` in the tree. The tree would choose the
@@ -478,3 +492,13 @@ grant, and the holder would run git there with config the tree can plant (securi
 absolute `workdir`, and the hook's `cwd` follows it. The hook reads the call's `workdir` from
 the rollout and applies gate 2's `where`. With no call found, only the tree itself is allowed.
 Rejected: requiring the tree itself, which refused every legitimate call in the real order.
+
+**C16. The profile writes only the session's own places; the store stays writable.** The
+cluster home is read-only to Codex's tools; writable are the store's files, the pusher's own
+git dir (its `config.worktree`, `gitdir`, `commondir`, `hooks` and `info` read-only), and in
+the clone's common git dir what a commit, a merge and a push of the session's own branch write
+(probed with `codex sandbox`). The store must stay writable, because a session's `cluster`
+verbs write it with sqlite. So a tool that opens `cluster.db` itself can change any row:
+another task's or order's state, mail, a pause. The guard refuses the writes to its path it
+can read; the OS profile cannot tell a verb from another program. Closing it means moving
+the store's writes behind the supervisor; not in this phase.

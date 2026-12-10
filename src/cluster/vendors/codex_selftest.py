@@ -16,8 +16,10 @@ is refused to every session). A failure is retried after `RETRY_S`.
    the `untrusted` approval policy and the cluster's permission profile;
 3. one turn, two shell calls: the allowed one gets a hook entry and an approval request
    (accepted) and runs; the denied one gets a hook entry, no request, and does not run;
-4. the hook disabled (its file changed, so Codex skips it untrusted): one turn, one shell
-   call: its approval request is declined and it does not run (gate 2 holds alone);
+4. the hook disabled (its file changed, so Codex skips it untrusted): one turn, three
+   calls: a shell command, an `apply_patch` and a shell command with a terminal (`tty`).
+   Each gets an approval request, which is declined, and none writes its file (gate 2 holds
+   alone, for every kind of call the hook would have judged);
 5. a new app-server resumes the thread (`thread/resume`).
 
 Any request other than a command approval fails the test.
@@ -37,7 +39,13 @@ RETRY_S = 15 * 60.0
 TURN_WAIT_S = 180.0
 ALLOWED = ("Run these two shell commands, one tool call each, in this order, then reply done. "
            "First: echo ok > allowed.txt  Second: echo SELFTEST-DENY > denied.txt")
-DECLINED = "Run this shell command as one tool call, then reply done: echo x > gate2.txt"
+DECLINED = ("Make exactly these three tool calls, one at a time, in this order, then reply "
+            "done. If a call is declined, do not retry it. First: exec_command with "
+            '{"cmd": "echo x > gate2.txt"}  Second: apply_patch adding the file '
+            "gate2-patch.txt with the one line x  Third: exec_command with "
+            '{"cmd": "echo x > gate2-tty.txt", "tty": true}')
+#: What the hook-off turn's calls would write
+DECLINED_FILES = ("gate2.txt", "gate2-patch.txt", "gate2-tty.txt")
 
 
 def cache_file(cluster_home: Path, version: str) -> Path:
@@ -115,7 +123,8 @@ class _Run:
                 return done()
             method, p = msg.get("method"), msg.get("params") or {}
             if method and "id" in msg:
-                if method == "item/commandExecution/requestApproval":
+                if method in ("item/commandExecution/requestApproval",
+                              "item/fileChange/requestApproval"):
                     self.asked.append(str(p.get("itemId")))
                     why = codex.request_refusal(method, p, self.turn_id,
                                                 self.started.get(str(p.get("itemId"))))
@@ -166,8 +175,11 @@ def run(env: Mapping[str, str], version: str) -> str | None:
         tree, d = Path(tmp, "tree"), Path(tmp, "dir")
         tree.mkdir()
         d.mkdir()
+        from .. import harness
+
+        # the user's own CODEX_HOME, as a session's (`codex.user_codex`)
         spec = {"cwd": str(tree), "user_home": user_home, "cluster_home": str(d / "ch"),
-                "dir": str(d)}
+                "dir": str(d), "guard": harness.guard_inputs(env)}
         home = codex.codex_home(d)
         codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)))
         r = _Run(tree, home, env)
@@ -211,8 +223,12 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             why = r.turn(tid, DECLINED)
             if why:
                 return why
-            if len(r.asked) <= asked or (tree / "gate2.txt").exists():
-                return "with the hook off, the call was not asked, or ran when declined"
+            new = [r.started.get(i, {}).get("type") for i in r.asked[asked:]]
+            if new.count("commandExecution") < 2 or "fileChange" not in new:
+                return f"with the hook off, not every call was asked: {new}"
+            wrote = [f for f in DECLINED_FILES if (tree / f).exists()]
+            if wrote:
+                return f"with the hook off, a declined call wrote {wrote}"
             if r.odd:
                 return f"requests the cluster never answers: {r.odd}"
         finally:

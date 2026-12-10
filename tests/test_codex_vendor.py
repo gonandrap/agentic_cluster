@@ -189,25 +189,32 @@ def test_a_version_that_failed_the_self_test_blocks_turns_and_pauses(cluster_hom
     assert V.doctor(os.environ)["selftest"] == "failed: no hook"
 
 
+#: The hook-off turn: a shell call, an apply_patch, and a shell call with a terminal
+DEAD_TURN = [{"exec": {"cmd": "echo x > gate2.txt"}, "run": True},
+             {"patch": [{"path": "gate2-patch.txt"}], "run": True, "content": "x"},
+             {"exec": {"cmd": "echo x > gate2-tty.txt", "tty": True}, "run": True}]
+
+
 def test_the_self_test_on_the_fake(cluster_home, fake_codex):
     fake_codex.config(version="0.175.0")
     fake_codex.script(
         [{"exec": {"cmd": "echo ok > allowed.txt"}, "run": True},
          {"exec": {"cmd": "echo SELFTEST-DENY > denied.txt"}, "run": True}],
-        [{"exec": {"cmd": "echo x > gate2.txt"}, "run": True}])
+        DEAD_TURN)
     assert codex_selftest.gate(os.environ, cluster_home) is None
     rec = json.loads(codex_selftest.cache_file(cluster_home, "0.175.0").read_text())
     assert rec["passed"] and rec["version"] == "0.175.0"
 
 
-@pytest.mark.parametrize("switch", ["skip_approval", "ignore_decline", "hook_crash",
+@pytest.mark.parametrize("switch", ["skip_approval", "patch_unasked", "ignore_decline",
+                                    "hook_crash",
                                     "untrusted_hooks", "no_profile", "lie_version"])
 def test_the_self_test_fails_on_a_codex_that_changed(cluster_home, fake_codex, switch):
     fake_codex.config(version="0.175.0", **{switch: True})
     fake_codex.script(
         [{"exec": {"cmd": "echo ok > allowed.txt"}, "run": True},
          {"exec": {"cmd": "echo SELFTEST-DENY > denied.txt"}, "run": True}],
-        [{"exec": {"cmd": "echo x > gate2.txt"}, "run": True}])
+        DEAD_TURN)
     why = codex_selftest.gate(os.environ, cluster_home)
     assert why is not None and "0.175.0" in why, why
 

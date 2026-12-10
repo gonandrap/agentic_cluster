@@ -262,6 +262,8 @@ class Server:
                     while rid not in self.answers:
                         self.cv.wait(0.1)
                     res = self.answers.pop(rid)
+            elif "raw" in act:  # one message exactly as given (a malformed one)
+                self.send(act["raw"])
             elif "foreign" in act:  # a notification naming another thread
                 self.send({"method": act["foreign"], "params": {
                     "threadId": "another-thread", "item": {"type": "commandExecution",
@@ -391,7 +393,9 @@ class Server:
              "diff": content}
             for c in changes]}
         self.note("item/started", {"item": item})
-        if not self.ask("item/fileChange/requestApproval", {"itemId": call, "reason": None}):
+        # `patch_unasked`: a version that applies patches without asking
+        if not _config().get("patch_unasked") and \
+                not self.ask("item/fileChange/requestApproval", {"itemId": call, "reason": None}):
             self.note("item/completed", {"item": {**item, "status": "declined"}})
             return {"blocked": True, "asked": True, "id": call}
         if run:

@@ -11,7 +11,8 @@ the `Rpc` class: the only part that knows the transport) in the session's tree w
   guard inputs (`harness.guard_inputs`, the same ones gate 2 uses); `initialize`;
   `hooks/list`, trusts the cluster's hook (`[hooks.state] trusted_hash`) and lists again: it
   must be listed trusted and enabled with the cluster's command; `thread/start` with the role
-  prompt and the tree's AGENTS.md (`developerInstructions`), or `thread/resume` of the stored
+  prompt as `developerInstructions` (AGENTS.md is not injected: the role note has the model
+  read it through the guarded shell), or `thread/resume` of the stored
   thread: the thread must run with the `untrusted` approval policy and the cluster's
   permission profile. Any of these not so is `codex_unverified`, which pauses the order;
 - each inbox message starts a turn (`turn/start`, model and effort), or joins the running one
@@ -81,7 +82,40 @@ END_WAIT_S = 1.0
 #: session failure: the supervisor treats it as a crashed session
 PAUSING = frozenset({"codex_unguarded_tool_call", "codex_hook_missing", "codex_unverified",
                      "codex_turn_failed", "codex_malformed_request", "codex_catalog_missing",
-                     "codex_tree_tampered"})
+                     "codex_tree_tampered", "codex_holder_error"})
+
+#: The members of a message's `params` the holder reads as objects
+OBJECT_PARAMS = ("item", "turn", "tokenUsage")
+
+
+def malformed(msg: Mapping[str, Any]) -> str | None:
+    """THE shape check, at the single reader, before any handler reads the message: why it is
+    not one the holder can read, or None. A request's or a notification's `method` a string,
+    a request's `id` a string or an integer, `params` absent or an object, and its
+    `OBJECT_PARAMS` absent or objects"""
+    if "method" not in msg:
+        return None  # an answer: matched by its id, read by the request's owner
+    if not isinstance(msg["method"], str):
+        return f"method is a {type(msg['method']).__name__}"
+    if "id" in msg and (isinstance(msg["id"], bool) or not isinstance(msg["id"], (str, int))):
+        return f"{msg['method']}: id is a {type(msg['id']).__name__}"
+    params = msg.get("params")
+    if params is None:
+        return None
+    if not isinstance(params, dict):
+        return f"{msg['method']}: params is a {type(params).__name__}"
+    for k in OBJECT_PARAMS:
+        if params.get(k) is not None and not isinstance(params[k], dict):
+            return f"{msg['method']}: params.{k} is a {type(params[k]).__name__}"
+    return None
+
+
+def uncaught(e: BaseException, *, started: bool) -> tuple[str, str]:
+    """The failure an error no handler caught is: before the session runs, a start that
+    failed (`start_failed`, the supervisor's to retry); after, `codex_holder_error`, which
+    pauses: a message of Codex may have caused it, and a holder that cannot read what Codex
+    does guards nothing"""
+    return ("codex_holder_error" if started else "start_failed", f"{type(e).__name__}: {e}")
 
 
 #: Notifications that carry no execution: ignored when they name another thread than the
@@ -211,6 +245,7 @@ class Holder(holder.Base):
         # the tool process groups seen below the app-server: pgid -> its leader's start time
         self.tool_groups: dict[int, str | None] = {}
         self.tracked_at = 0.0
+        self.started = False  # setup done: an uncaught error is then `codex_holder_error`
 
     def track_tools(self) -> None:
         """Record every process group below the app-server other than its own (`ps`), with
@@ -406,6 +441,12 @@ class Holder(holder.Base):
             return
         if msg is None:
             raise Failure("codex_exited", f"codex exited ({self.rpc.p.poll()})")
+        why = malformed(msg)
+        if why is not None:
+            self.record({"type": "permission", "request": str(msg.get("method"))[:100],
+                         "allowed": False, "reason": f"malformed: {why}"})
+            self.fail("codex_malformed_request", why)
+            return
         if "method" in msg and "id" in msg:
             self.on_request(msg)
         elif "method" in msg:
@@ -426,6 +467,7 @@ class Holder(holder.Base):
 
     def run(self) -> None:
         self.setup()
+        self.started = True
         while not self.stopping:
             if (self.d / "stop").exists():
                 return
@@ -710,7 +752,7 @@ def main(_verb: str, argv: list[str]) -> int:
         print(f"codex-holder: {e}", file=sys.stderr)
         h.ended(e.code, e.detail)
     except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
-        h.ended("start_failed", f"{type(e).__name__}: {e}")
+        h.ended(*uncaught(e, started=h.started))
         raise
     finally:
         try:
