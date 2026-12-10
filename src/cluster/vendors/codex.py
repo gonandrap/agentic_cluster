@@ -159,7 +159,7 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
     network for pushes; Codex's own state of every session and `~/.codex` unreadable"""
     user_home = str(spec["user_home"]).rstrip("/")
     deny = [f"{user_home}/.codex", str(codex_root(spec["cluster_home"]))]
-    gitdir = _own_git_dir(spec)
+    gitdir = own_git_dir(spec)
     lines = [
         f"model_catalog_json = {_toml(str(home / CATALOG_FILE))}",
         "check_for_update_on_startup = false",
@@ -190,50 +190,81 @@ GITFILE_MAX = 4096
 _WORKTREE_NAME = r"{task}[0-9]*"
 
 
-def _own_git_dir(spec: Mapping[str, Any]) -> str | None:
+def real_dirs_below(root: str, parts: Sequence[str]) -> str | None:
+    """`root` (a real path) joined with `parts`, each component checked with `lstat` from
+    the top down: a real directory, never a link, and no `.`, `..` or `/` in a name. None
+    when any is not. Every path of the session's profile that is not fixed is built with it"""
+    path = root
+    for part in parts:
+        if part in ("", ".", "..") or "/" in part or "\0" in part:
+            return None
+        path = os.path.join(path, part)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+    return path
+
+
+def _tampered(detail: str) -> holder.HolderError:
+    return holder.HolderError("codex_tree_tampered", detail)
+
+
+def own_git_dir(spec: Mapping[str, Any]) -> str | None:
     """The git dir of a pusher's worktree (worker, integrator), granted writable by the
     profile: `:workspace` keeps the git dir of the directory Codex runs in read-only (seen on
-    0.174.0: `git commit` could not create `index.lock`). Nothing of it comes from the tree:
-    the path is the one the cluster made (`layout`: the clone's `.git/worktrees/<task>`),
-    and the tree's `.git` gitfile, read as data (no link, a regular small file; no git is
-    run in the tree), must name exactly that directory. Anything else is
-    `codex_tree_tampered`. None for a session that does not commit"""
-    from .. import guards, layout
+    0.174.0: `git commit` could not create `index.lock`). Nothing of it comes from the tree,
+    and no git is run in it:
+    - the path is the one the cluster made, from its layout: `<cluster home>/clusters/<id>/
+      clone/.git/worktrees/<task>` (git's numeric suffix on a reused name allowed), with
+      every component below the cluster home's real path a real directory, never a link
+      (`real_dirs_below`), and outside the cluster's Codex state and `~/.codex`;
+    - the tree is `<cluster home>/clusters/<id>/wt/<task>`, built the same way;
+    - the tree's `.git` gitfile, read as data (O_NOFOLLOW, a regular file of at most 4 KiB),
+      must name that directory exactly.
+    Anything else is `codex_tree_tampered`. None for a session that does not commit, or a
+    tree with no `.git` (less, never more). The holder checks it again before every turn"""
+    from .. import guards
 
     if spec.get("role") not in guards.PUSHERS:
         return None
+    home = os.path.realpath(str(spec["cluster_home"]))
+    cid = str(spec["cluster_id"])
     cwd = str(spec["cwd"])
     task = os.path.basename(cwd.rstrip("/"))
-    home = Path(str(spec["cluster_home"]))
-    expected_tree = layout.worktrees_dir(str(spec["cluster_id"]), home) / task
-    if os.path.realpath(cwd) != os.path.realpath(expected_tree):
-        raise holder.HolderError("codex_tree_tampered",
-                                 f"{cwd} is not the worktree the cluster made")
-    parent = os.path.realpath(layout.clone_dir(str(spec["cluster_id"]), home) / ".git"
-                              / "worktrees")
+    if not os.path.lexists(cwd):
+        return None  # no tree yet: nothing to grant
+    tree = real_dirs_below(home, ["clusters", cid, "wt", task])
+    if tree is None or os.path.realpath(cwd) != tree:
+        raise _tampered(f"{cwd} is not the worktree the cluster made, or a link is on its path")
     try:
-        fd = os.open(os.path.join(cwd, ".git"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(os.path.join(tree, ".git"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return None  # no git dir at all: nothing to grant (less, never more)
+        return None
     except OSError as e:
-        raise holder.HolderError("codex_tree_tampered", f"{cwd}/.git: {e}") from None
+        raise _tampered(f"{tree}/.git: {e}") from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > GITFILE_MAX:
-            raise holder.HolderError("codex_tree_tampered",
-                                     f"{cwd}/.git is not a worktree's gitfile")
+            raise _tampered(f"{tree}/.git is not a worktree's gitfile")
         text = os.read(fd, GITFILE_MAX + 1).decode("utf-8", "replace")
     finally:
         os.close(fd)
     m = re.fullmatch(r"gitdir: (/[^\n]+)\n?", text)
-    named = os.path.realpath(m.group(1)) if m else ""
-    if not (m and os.path.dirname(named) == parent and re.fullmatch(
-            _WORKTREE_NAME.format(task=re.escape(task)), os.path.basename(named))
-            and os.path.isdir(named) and not os.path.islink(m.group(1))):
-        raise holder.HolderError(
-            "codex_tree_tampered",
-            f"{cwd}/.git names {text.strip()[:200]!r}, not its git dir under {parent}")
-    return named
+    name = os.path.basename(m.group(1).rstrip("/")) if m else ""
+    if not re.fullmatch(_WORKTREE_NAME.format(task=re.escape(task)), name):
+        raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not its own git dir")
+    expected = real_dirs_below(home, ["clusters", cid, "clone", ".git", "worktrees", name])
+    state = os.path.realpath(str(codex_root(home)))
+    user_codex = os.path.realpath(os.path.join(str(spec["user_home"]), ".codex"))
+    assert m is not None
+    if (expected is None or os.path.realpath(m.group(1)) != expected
+            or any(expected == d or expected.startswith(d + "/") for d in (state, user_codex))):
+        raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not the git dir the "
+                        "cluster made (a link on its path, or another directory)")
+    return expected
 
 
 def hook_command(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
