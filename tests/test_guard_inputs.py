@@ -76,11 +76,16 @@ def supervisor(request, monkeypatch, tmp_path):
 
 
 def test_a_claude_and_an_agy_session_guard_the_same_places(cluster_home, supervisor):
+    """The same places, but for the skill roots other vendors own too: those are refused to
+    agy's own sessions only (`VendorFacts.session_roots`)"""
     _, home, _ = supervisor
     claude = guarded(claude_env(cluster_home, home))
     gate1, gate2 = agy_envs(cluster_home, home)
-    assert guarded(gate1) == claude
-    assert guarded(gate2) == claude
+    shared = harness.VENDOR_FACTS["agy"].session_roots
+    for g in (guarded(gate1), guarded(gate2)):
+        assert g[:5] == claude[:5] and g[6:] == claude[6:]
+        assert tuple(r for r in g[5] if r not in shared) == claude[5]
+        assert set(shared) <= set(g[5])
 
 
 CASES = [
