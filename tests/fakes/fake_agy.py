@@ -194,9 +194,9 @@ class Server:
                 if act.get("_result") and not Path(act["_result"]).exists():
                     _report(act["_result"], res)
             elif "raw" in act:
+                if act.get("_result"):  # first: the holder may kill agy as the message lands
+                    _report(act["_result"], {})
                 self.send(act["raw"])
-                if act.get("_result"):
-                    Path(act["_result"]).write_text("{}")
             elif "exit" in act:
                 if act.get("_result"):
                     Path(act["_result"]).write_text("{}")
@@ -386,11 +386,17 @@ class FakeAgy:
         os.replace(tmp, d / f"{name}.json")
         result = d / f"{name}.result"
         deadline = time.monotonic() + timeout
+        gone_at = None
         while not result.exists():
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"fake agy did not run {cmd}")
+            # every fake agy ended (the holder killed it): the command is never run, which
+            # is an error now, not a wait for the timeout
+            gone_at = (gone_at or time.monotonic()) if not self.live() else None
+            if gone_at is not None and time.monotonic() - gone_at >= 3.0 \
+                    and not result.exists():
+                raise RuntimeError(f"fake agy ended without running {cmd}")
             time.sleep(0.02)
-        time.sleep(0.02)
         return json.loads(result.read_text())
 
     def tool(self, conv: str, name: str, args: dict[str, Any], run: bool = False,
