@@ -180,15 +180,35 @@ its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux,
 the same split as on macOS.
 
 An expansion that can reach any place, `$HOME` included, without the guard seeing where is refused
-(`path_unreadable`). That covers `${NAME<op>...}` (`${HOME%/}`, `${HOME:+$HOME}`, `${x:-y}`,
-`${a[1]}`, `${!x}`), `~-`, an array's value, and any variable assigned one of these (`x=...`,
-`export x=...`). `~+` is read as `$PWD` is. It is
-refused in the arguments of any program but a printer (`echo`, `printf`, `print`, `test`, `[`,
-`:`) and in any redirection target. So `cat ${HOME%/}/.ssh/id_ed25519` and
-`a=(~/.ssh/id_ed25519); cat $a` are refused, while `echo ${x:-default}` stays allowed. A plain
-`$x` or `$(...)` whose value is unknown stays as on main: allowed as a read, refused as a write
-target on a line naming a guarded place. The cost of refusing it too was measured on 17,017 Bash
-commands from local transcripts: 876 (5.1%) read through such a word. That choice is open.
+(`path_unreadable`). That covers:
+- `${NAME<op>...}`: `${HOME%/}`, `${HOME:+$HOME}`, `${x:-y}`, `${a[1]}`, `${!x}`;
+- `~+` and `~-`, which follow every `cd`, `pushd` and `popd` on the line;
+- an array's value;
+- any name the line sets to a value the guard cannot see.
+
+A name counts as set unseen when it is assigned a word the guard cannot read (`x=$(...)`,
+`x=$y`, `x=${HOME%/}`, `export x=...`, `for x in $(...)`). It also counts when the line can set
+it in a way the lexer does not follow. That means the name appears where a name can be set (a
+whole word, before `=`, `+=` or `[`, or in `${x:=` / `${x=`) more often than the line's plain
+assignments and `for x in` explain it. `read x`, `printf -v x`, `print -v x`, `mapfile x`,
+`getopts o x`, `eval x=...`, `: ${x:=...}` and a mention in a string all count. Such a name is
+unseen on the whole line, before its assignment too, because a loop runs it again. One function
+(`assigns`) knows the forms the lexer follows; every other form makes the name unseen.
+`X=1 cmd` and `env X=1 cmd` set nothing in the shell.
+
+These words are refused in the arguments of any program but a printer that cannot assign, and in
+any redirection target. The printers are `echo`, `printf`, `print`, `test`, `[` and `:`. A printer
+can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
+or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
+zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
+`printf -v x %s ${HOME%/}/.ssh/id_ed25519; cat $x` are refused. `echo ${x:-default}` and
+`: "${FOO:?missing}"` stay allowed.
+
+A plain `$x` or `$(...)` whose value is unknown stays as on main when nothing on the line sets
+it: allowed as a read, refused as a write target on a line naming a guarded place. The same holds
+for relative paths and `$PWD` after a directory change the guard cannot read (`cd $x`). Refusing
+those reads too was measured on 17,017 Bash commands from local transcripts: 876 (5.1%) read
+through such a word. That choice is open.
 
 **V20. A recursive reader that follows links has every link under its roots read by its real
 path.** The readers known to follow are:
@@ -290,16 +310,29 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   (`cluster hook` on its command line). When the CLI process cannot be found, a literal pid is
   refused. Refused too: `0`, `1`, a negative pid, `$PPID`, `$$`, any word the guard cannot read,
   and targets from stdin (`pgrep x | xargs kill`).
-- `systemctl` and `launchctl` are allowed only with a subcommand that reads (`status`, `show`,
-  `cat`, `is-*`, `list-*`; `list`, `print`, `print-disabled`, `blame`, `version`, `help`). Any
-  other subcommand may stop, restart or signal a service, and the supervisor may run as one.
-- `gdb`, `lldb`, `dtrace`, `sample` and `spindump` are refused outright (`process_attach`),
-  because their attach forms cannot be told apart cheaply (`gdb prog 1234`, commands on stdin).
-  `strace`, `ltrace` and `dtruss` are refused with `-p`, `--attach` or `-n`, and allowed when
-  they run their own command.
-- In code the guard cannot parse, only call-shaped uses are refused: `kill(`, `killpg(`,
-  `.kill(`, `kill` before a signal or a target (`kill -9 $PPID`, `kill 9, -1`), and `pkill`,
-  `killall`, `xkill`. The bare word stays allowed (`kill = 1`, "kill the flaky test").
+- `systemctl` and `launchctl` are allowed only when their first argument is a subcommand that
+  reads. For `systemctl` that is `status`, `show`, `cat`, `is-*`, `list-*` or `--version`. For
+  `launchctl` it is `list`, `print`, `print-disabled`, `blame`, `version` or `help`. Only
+  `--user`, `--system` and `--no-pager` may come before it: they take no value, so they cannot
+  shift the subcommand. After a read subcommand nothing more is judged (`status stop` asks about
+  a unit). Any other subcommand may stop, restart or signal a service, and the supervisor may run
+  as one.
+- `gdb`, `lldb`, `dtrace`, `dtruss`, `strace`, `ltrace`, `sample` and `spindump` can attach to a
+  running process (`process_attach`). Their options are not parsed. They are allowed only as
+  `<tool> <program> [plain words]`. Each of these refuses them:
+  - an option word;
+  - an unreadable word;
+  - an all-digit word (a pid);
+  - an input redirection or here-document;
+  - a pipe on the line (commands on stdin);
+  - no argument at all.
+
+  `sample` and `spindump` always take a target process, so they are refused outright.
+- In code the guard cannot parse (`python -c`, `sh -c` it cannot read, a piped heredoc), the
+  whole words `kill`, `killpg`, `pkill`, `killall`, `killall5`, `xkill`, `skill` and `snice` are
+  refused, whatever follows. A call shape is too easy to respell
+  (`subprocess.run(["kill", ...])`, `kill -- -1`). In a command the guard parses, the word as a
+  plain argument stays allowed (`grep -r kill src`, `git commit -m "kill the flaky test"`).
 
 This rule hardens the obvious spellings; it is not a boundary. A script file calling `os.kill`,
 `signal`/`psutil` APIs, `os.system` with a computed string, `npx kill-port`, `osascript` quitting

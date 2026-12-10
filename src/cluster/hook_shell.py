@@ -23,6 +23,7 @@ plain POSIX sh. A bash array assignment `x=(a b)` makes `x` unknown.
 """
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 #: Stands in a word for an expansion whose value the lexer cannot know
@@ -125,14 +126,76 @@ def assignment(text: str) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
+_LOOP = "\x02"  # the value of a `for` variable over readable words: one of them, not known
+_RESERVED_LEAD = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{",
+                            "time"})
+_ASSIGN_NAME = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]]*\])?\+?=(.*)", re.S)
+
+
+def prefix_assigns(words: list[Word]) -> list[str]:
+    """Names set for one command only: `NAME=value` words before its program, and after `env`
+    and its options; they leave the shell's variables as they were"""
+    i = 0
+    while i < len(words) and words[i].text in _RESERVED_LEAD:
+        i += 1
+    names = []
+    while i < len(words) and assignment(words[i].text):
+        names.append((assignment(words[i].text) or ("", ""))[0])
+        i += 1
+    if i == len(words):
+        return []  # all assignments: `assigns` sets them in the shell
+    if words[i].text == "env":
+        i += 1
+        while i < len(words) and (words[i].text.startswith("-") or assignment(words[i].text)):
+            m = assignment(words[i].text)
+            if m:
+                names.append(m[0])
+            i += 1
+    return names
+
+
+def assigns(words: list[Word]) -> list[tuple[str, str]]:
+    """The names a simple command sets and the values it sets them to, in the two shapes the
+    lexer follows: `NAME=value ...` alone or after a typeset-family word (`export`, `local`...),
+    and `for NAME in words` (value `_LOOP`, or OPAQUE when a word is unreadable). Any other way
+    to set a name (`read`, `printf -v`, `${x:=y}`, `mapfile`, `getopts`...) is found by
+    `unseen_names` instead, and makes the name unseen for the whole line"""
+    i = 0
+    while i < len(words) and words[i].text in _RESERVED_LEAD:
+        i += 1
+    words = words[i:]
+    if not words:
+        return []
+    if (words[0].text == "for" and len(words) >= 3 and words[2].text == "in"
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1].text)):
+        unreadable = any(OPAQUE in w.text for w in words[3:])
+        return [(words[1].text, OPAQUE if unreadable else _LOOP)]
+    if words[0].text in _TYPESET_WORDS:
+        out = []
+        for w in words[1:]:
+            m = _ASSIGN_NAME.fullmatch(w.text)
+            if m:
+                out.append((m.group(1), m.group(2) or ""))
+        return out
+    if all(assignment(w.text) for w in words):
+        return [assignment(w.text) or ("", "") for w in words]
+    return []
+
+
 class _Lexer:
-    def __init__(self, src: str, variables: dict[str, str], untracked: frozenset[str]):
+    def __init__(self, src: str, variables: dict[str, str], untracked: frozenset[str],
+                 hidden: frozenset[str] = frozenset()):
         self.s = src
         self.n = len(src)
         self.i = 0
         self.vars = {k: v for k, v in variables.items() if k not in untracked}
         self.untracked = untracked
-        self.hidden: set[str] = set()  # variables assigned a HIDDEN value
+        # names whose value is unseen: assigned a word the lexer cannot read, or set in a way
+        # it cannot follow (`unseen_names`); a use of one is HIDDEN
+        self.hidden: set[str] = set(hidden)
+        self.ever_hidden: set[str] = set(hidden)
+        self.unseen: frozenset[str] = frozenset()
+        self.assigned: Counter[str] = Counter()  # how often `assigns` saw each name set
         self.commands: list[Command] = []
         self.nested: list[str] = []
         self.separators: list[str] = []
@@ -185,25 +248,19 @@ class _Lexer:
         cmd = self.cmd
         if cmd.words or cmd.redirects or cmd.heredocs:
             self.commands.append(cmd)
-            # `NAME=value` alone sets a shell variable later words may expand
-            if cmd.words and all(assignment(w.text) for w in cmd.words):
-                for w in cmd.words:
-                    name, value = assignment(w.text) or ("", "")
-                    self.hidden.discard(name)
-                    if HIDDEN_MARK in value:
-                        self.hidden.add(name)
-                        self.vars.pop(name, None)
-                    elif OPAQUE in value or name in self.untracked:
-                        self.vars.pop(name, None)
-                    else:
-                        self.vars[name] = value
-            elif cmd.words and cmd.words[0].text in _TYPESET_WORDS:
-                # `export X=${HOME%/}`: X is unseen from here on, as a plain `X=...` would be
-                for w in cmd.words[1:]:
-                    m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]]*\])?\+?=", w.text)
-                    if m and HIDDEN_MARK in w.text:
-                        self.hidden.add(m.group(1))
-                        self.vars.pop(m.group(1), None)
+            for name in prefix_assigns(cmd.words):
+                self.assigned[name] += 1  # `X=1 cmd`, `env X=1 cmd`: the command's only
+            for name, value in assigns(cmd.words):
+                self.assigned[name] += 1
+                self.hidden.discard(name)
+                if OPAQUE in value or name in self.unseen:
+                    self.hidden.add(name)  # `x=$(...)`, `x=${HOME%/}`, `for x in $(...)`
+                    self.ever_hidden.add(name)
+                    self.vars.pop(name, None)
+                elif name in self.untracked or value == _LOOP:
+                    self.vars.pop(name, None)
+                else:
+                    self.vars[name] = value
         self.cmd = Command()
         self.separators.append(sep)
 
@@ -246,10 +303,12 @@ class _Lexer:
                 nxt = s[self.i + 1] if self.i + 1 < n else ""
                 after = s[self.i + 2] if self.i + 2 < n else ""
                 if nxt in _TILDE_END:
-                    self.add(self.vars.get("HOME", OPAQUE))
+                    self.add(self.vars.get("HOME", HIDDEN if "HOME" in self.hidden
+                                           else OPAQUE))
                 elif nxt in "+-" and after in _TILDE_END:
-                    # `~+` is `$PWD`, read as `$PWD` is; `~-` the previous directory: unseen
-                    self.add(self.vars["PWD"] if nxt == "+" and "PWD" in self.vars else HIDDEN)
+                    # `~+` / `~-`: the working directory, the previous one; unseen, as the
+                    # line may change directory before the word is read
+                    self.add(HIDDEN)
                     self.i += 1
                 else:
                     # `~name`: another user's home, or a zsh named directory (`d=...; ~d`),
@@ -610,8 +669,34 @@ def parse(src: str, variables: dict[str, str] | None = None,
           untracked: frozenset[str] = frozenset()) -> Parsed:
     """Split a command line; ParseError when it cannot be split with confidence. A name in
     `untracked` never expands to a value: the line may set it in a way the lexer cannot follow
-    (a loop, `read`, `export`, a second assignment)"""
-    return _Lexer(src, variables or {}, untracked).run()
+    (a loop, `read`, `export`, a second assignment). A name the line sets to a value it cannot
+    see is HIDDEN everywhere on the line, before its assignment too (a loop runs it again)"""
+    lexer = _Lexer(src, variables or {}, untracked)
+    parsed = lexer.run()
+    unseen = unseen_names(src, untracked, lexer.assigned)
+    if lexer.ever_hidden or unseen:
+        lexer = _Lexer(src, variables or {}, untracked, frozenset(lexer.ever_hidden | unseen))
+        lexer.unseen = unseen
+        parsed = lexer.run()
+    return parsed
+
+
+def unseen_names(src: str, untracked: frozenset[str],
+                 assigned: Counter[str]) -> frozenset[str]:
+    """Names the line expands that appear bare more often than `assigns` saw them set (or at
+    all, when seeded and `untracked`): the rest may set them in a way the lexer does not follow
+    (`read NAME`, `printf -v NAME`, `${NAME:=x}`, `mapfile NAME`, `getopts o NAME`,
+    `eval NAME=...`, a mention in a string). Their value is unseen"""
+    out = set()
+    for name in set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", src)) | untracked:
+        e = re.escape(name)
+        # where a name can be set: a whole word, quoted or not (`read x`, `getopts o 'x'`),
+        # before `=`, `+=` or `[` (`x=`, `eval x=`, `((x=1))`), or `${x:=` / `${x=`
+        settable = len(re.findall(rf"(?:(?<=^)|(?<=[\s;&|(`'\"\\])){e}(?=$|[\s;&|)`'\"=+\[])",
+                                  src)) + len(re.findall(rf"\$\{{{e}:?=", src))
+        if settable > assigned[name]:
+            out.add(name)
+    return frozenset(out)
 
 
 def unstable_names(src: str, seeded: frozenset[str] = frozenset()) -> frozenset[str]:

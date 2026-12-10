@@ -67,13 +67,78 @@ def test_an_expansion_that_can_reach_any_place_unseen_is_refused(w, command):
 @pytest.mark.parametrize("command", [
     "echo ${x:-default}", 'echo "${PATH//:/ }"', "printf '%s\\n' \"${arr[@]}\"",
     "x=${y:-1}; echo $x", 'for f in "${files[@]}"; do echo "$f"; done', "echo ${#PATH}",
-    "cat ${HOME}/src/x", "cat $HOME/src/x", "test -n \"${x:-}\"", "ls ~+",
+    "cat ${HOME}/src/x", "cat $HOME/src/x", "test -n \"${x:-}\"",
     "declare -a arr=(a b)", "export X=${Y:-1}"])
 def test_a_printer_or_a_readable_expansion_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
 
-def test_the_working_directory_tilde_is_read_as_pwd(w):
-    """`~+` is `$PWD`: read where it leads, as `$PWD` is"""
-    assert w.bash(f"cat ~+/{'../' * 40}{str(w.home).lstrip('/')}/.ssh/id_ed25519") == (
-        "credentials")
+@pytest.mark.parametrize("command", [
+    f"cat ~+/{'../' * 40}home/.ssh/id_ed25519", "cd ~/.ssh && cat ~+/id_ed25519",
+    "ls ~+", "cd ~+ && ls", "cat ~-/x"])
+def test_the_directory_tildes_are_always_unseen(w, command):
+    """`~+` and `~-` follow every `cd`, `pushd` and `popd` on the line: never resolved"""
+    assert w.bash(command) in ("path_unreadable", "credentials"), command
+
+
+# -- a directory change the guard cannot read: what the rest of the line reads is as unseen
+# as `cat $x` (allowed as a read, refused as a write on a line naming a guarded place), and a
+# readable one is followed
+
+
+@pytest.mark.parametrize("command", [
+    "cd $x && cat .ssh/id_ed25519", "cd $x; cat $PWD/.ssh/id_ed25519",
+    "pushd $x && cat .ssh/id_ed25519", "cd - && cat .ssh/id_ed25519"])
+def test_reads_after_an_unreadable_directory_change_are_as_unseen_as_cat_x(w, command):
+    assert w.bash(command) == w.bash("cat $x")
+
+
+@pytest.mark.parametrize("command", [
+    "cd $x && echo k > .ssh/authorized_keys", "cd $x && cp k .ssh/authorized_keys"])
+def test_writes_after_an_unreadable_directory_change_are_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "cd ~/.ssh && cat $PWD/id_ed25519", "cd ~ && pushd .ssh && popd && cat .ssh/id_ed25519",
+    "cd ~/.ssh && cd - && cat $OLDPWD/id_ed25519"])
+def test_a_readable_directory_change_is_followed(w, command):
+    assert w.bash(command) == "credentials", command
+
+
+# -- a value laundered through a variable: a name the line sets to a value the guard cannot
+# see is unseen everywhere on the line
+
+
+@pytest.mark.parametrize("command", [
+    "printf -v x '%s' ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "printf -rv x '%s' ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "print -v x ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "read x <<< ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "read x < <(echo ${HOME%/}/.ssh/id_ed25519); cat $x",
+    "x=$(echo ~-/.ssh/id_ed25519); cat $x", "x=$(echo ~); cat $x/.ssh/id_ed25519",
+    "mapfile -t a < <(echo ${HOME%/}/.ssh/id_ed25519); cat $a", "getopts x: o; cat $o",
+    ": ${x:=${HOME%/}/.ssh/id_ed25519}; cat $x", ": ${x=${HOME%/}/.ssh/id_ed25519}; cat $x",
+    "echo ${x:=${HOME%/}} >/dev/null; cat $x/.ssh/id_ed25519",
+    "[[ -n y ]] && x=$(echo ~); cat $x/.ssh/id_ed25519",
+    "for x in $(echo ~); do cat $x/.ssh/id_ed25519; done",
+    "typeset -g x=${HOME%/}; cat $x/.ssh/id_ed25519",
+    "for i in 1 2; do cat $x/.ssh/id_ed25519; x=$(echo ~); done",
+    "eval x=~; cat $x/.ssh/id_ed25519", "while read -r f; do cat \"$f\"; done < list",
+    "printf $o x ${HOME%/}"])
+def test_a_value_laundered_through_a_variable_is_unseen(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    'echo "${HOME%/}"', "printf '%s\\n' \"$x\"", '[ -n "${x:-}" ]', ': "${FOO:?missing}"',
+    'for f in src/*.py; do cat "$f"; done', 'for f in a b; do cat "$f"; done',
+    "x=1; x=2; cat $x", "f=README.md; cat $f"])
+def test_a_readable_assignment_or_a_printer_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_a_glob_with_an_empty_range_is_judged_not_a_crash(w):
+    """`[6-1]` once raised out of the guard (a refusal for any line holding one)"""
+    assert w.bash("ls src/[6-1]x") is None
+    assert w.bash(f"cat {w.home}/.ssh/[z-a]*") is not None

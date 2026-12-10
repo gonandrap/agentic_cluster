@@ -221,8 +221,9 @@ RULES: dict[str, str] = {
     "pinned_hooks": "the cluster's pinned hooks",
     "cluster_home": "the cluster home outside the session's own area",
     "write_outside": "a write outside the session's worktree and /tmp",
-    "path_unreadable": "a write whose target the guard cannot read, on a line naming a "
-                       "guarded path",
+    "path_unreadable": "a path the guard cannot read: a write target on a line naming a "
+                       "guarded path, or an argument an expansion can point anywhere unseen "
+                       "(`${x%/}`, `~+`, a name set by `read`, `$(...)` or `printf -v`)",
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
     "signal_sender": "a signal to processes the guard cannot name, or that this session did "
@@ -662,7 +663,10 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
                 part += re.escape(c)
             i += 1
         out.append(part)
-    return re.compile("/".join(out), re.IGNORECASE)
+    try:
+        return re.compile("/".join(out), re.IGNORECASE)
+    except re.error:  # `[6-1]`: a range no character is in; the shells match nothing with it
+        return re.compile(r"(?!)")
 
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
@@ -870,11 +874,10 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"find-(generic|internet)-password|dump-keychain", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
     # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`)
-    # call-shaped only: `kill(`, `killpg(`, `.kill(`, and `kill` before a signal or a target
-    # (`kill -9 $PPID`, `kill 9, -1`), not the bare word (`kill = 1`, "kill the test")
-    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill)(?![\w-])|"
-                                 r"(?<![\w-])kill(?:pg)?\s*\(|"
-                                 r"(?<![\w-])kill\s+(?:-\w+\s+)*(?:-?\d|\$|%|`)", re.I)),
+    # the whole word, whatever follows: a call shape is too easy to respell
+    # (`subprocess.run(["kill", ...])`, `kill -- -1`)
+    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
+                                 r"(?![\w-])", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
 )
@@ -985,6 +988,19 @@ _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "gtar", "zip", "7z", "
                         "rsync", "scp", "rgrep", "fd", "fdfind", "du", "tree", "cpio", "pax",
                         "bsdtar"})
 #: Programs that only print or compare their arguments: an unseen expansion there reads nothing
+def _cannot_assign(words: list[Word]) -> bool:
+    """A printer that sets no variable: not `printf -v` / `print -v` (also in a cluster of
+    options) and no assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`) in its words"""
+    if _fold(words[0].text) not in _PRINTERS:
+        return False
+    if _fold(words[0].text) in ("printf", "print") and (
+            (len(words) > 1 and words[1].text.startswith(OPAQUE))  # `printf $opt name ...`
+            or any(re.fullmatch(r"-[A-Za-z]*v[A-Za-z]*", w.text) for w in words[1:])):
+        return False
+    return not any(re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?=|\$\(\(.*[^=!<>]=[^=]", w.raw)
+                   for w in words[1:])
+
+
 _PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
 #: Programs whose operands are only paths: a brace word there is read as its paths
 _PATH_ONLY = frozenset({"cp", "mv", "mkdir", "touch", "rm", "rmdir", "ls", "cat", "tac", "head",
@@ -1096,13 +1112,17 @@ _PATTERN_KILLERS = frozenset({"pkill", "killall", "killall5", "xkill", "skill", 
 #: stop, restart or signal a service (the supervisor may run as one)
 _SYSTEMCTL_READ = frozenset({"status", "show", "cat", "is-active", "is-enabled", "is-failed",
                              "list-units", "list-unit-files", "list-timers",
-                             "list-dependencies"})
+                             "list-dependencies", "--version"})
+#: The only options allowed before the subcommand: they take no value, so they cannot shift it
+_SYSTEMCTL_LEAD = frozenset({"--user", "--system", "--no-pager"})
 _LAUNCHCTL_READ = frozenset({"list", "print", "print-disabled", "blame", "version", "help"})
-#: Debuggers and samplers whose arguments or command scripts can attach to any process: refused
-#: outright, telling their attach forms apart is not cheap (`gdb prog 1234`, commands on stdin)
-_ATTACHERS = frozenset({"gdb", "lldb", "dtrace", "sample", "spindump"})
-#: Tracers that run a command, or attach with an option: refused with the option
-_TRACERS = {"strace": ("-p", "--attach"), "ltrace": ("-p",), "dtruss": ("-p", "-n")}
+#: Debuggers, tracers and samplers: each can attach to a running process. Their options are
+#: not parsed: allowed only as `<tool> <program> [plain words]`, with no option, no word the
+#: guard cannot read, no all-digit word (a pid) and no input (commands on stdin)
+_ATTACHERS = frozenset({"gdb", "lldb", "dtrace", "dtruss", "strace", "ltrace", "sample",
+                        "spindump"})
+#: Of those, the ones whose first argument is always a target process: refused outright
+_SAMPLERS = frozenset({"sample", "spindump"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -1665,6 +1685,7 @@ class _Checker:
         self.cluster_calls: list[tuple[int, Command, bool]] = []  # depth, command, wrapped
         self.cdpath = ctx.cdpath or "CDPATH" in top_src
         self.line: list[Command] = []  # the commands of the line being checked
+        self.line_piped = False  # a pipe on that line: a command's stdin may be another's
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
     # entry
@@ -1690,6 +1711,8 @@ class _Checker:
                 return refusal
         here = cwd
         outer, self.line = self.line, parsed.commands
+        outer_piped, self.line_piped = self.line_piped, any(
+            sep.startswith("|") for sep in parsed.separators)
         try:
             for cmd in parsed.commands:
                 refusal, here = self.command(cmd, here, depth)
@@ -1697,6 +1720,7 @@ class _Checker:
                     return refusal
         finally:
             self.line = outer
+            self.line_piped = outer_piped
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
         return None
@@ -1847,7 +1871,7 @@ class _Checker:
         # and as a redirection target
         if first is not None and (
                 any(HIDDEN_MARK in r.target.text for r in cmd.redirects)
-                or (_fold(words[first].text) not in _PRINTERS
+                or (not _cannot_assign(words[first:])
                     and any(HIDDEN_MARK in w.text and not (
                         words[first].text in _TYPESET and _assigned(w.text))
                         for w in words[first + 1:]))):
@@ -2023,21 +2047,21 @@ class _Checker:
                                    for w in args):
             return Refusal("signal_sender", "fuser -k"), cwd
         if prog in ("systemctl", "launchctl"):
-            sub = next((w for w in args if w.opaque or not w.text.startswith("-")), None)
-            if sub is None:
-                if prog == "launchctl" and args:
-                    return Refusal("signal_sender", f"launchctl {args[0].raw}"), cwd
-                return None, cwd  # `systemctl`, `systemctl --version`: list or print
-            if sub.opaque or _fold(sub.text) not in (
-                    _SYSTEMCTL_READ if prog == "systemctl" else _LAUNCHCTL_READ):
-                return Refusal("signal_sender", f"{prog} {sub.raw}: not a read"), cwd
-        if prog in _ATTACHERS:
+            # the subcommand is the first word, after at most the valueless options; after a
+            # read subcommand nothing more is judged (`status stop` asks about a unit)
+            i = 0
+            while (prog == "systemctl" and i < len(args) and not args[i].opaque
+                   and args[i].text in _SYSTEMCTL_LEAD):
+                i += 1
+            if i < len(args) and (args[i].opaque or _fold(args[i].text) not in (
+                    _SYSTEMCTL_READ if prog == "systemctl" else _LAUNCHCTL_READ)):
+                return Refusal("signal_sender", f"{prog} {args[i].raw}: not a read"), cwd
+        if prog in _ATTACHERS and (
+                prog in _SAMPLERS or not args or cmd.heredocs
+                or any(r.op.startswith("<") for r in cmd.redirects)
+                or self.line_piped
+                or any(w.opaque or w.text.startswith("-") or w.text.isdigit() for w in args)):
             return Refusal("process_attach", prog), cwd
-        if prog in _TRACERS and any(
-                w.opaque or w.text.split("=", 1)[0] in _TRACERS[prog]
-                or any(w.text.startswith(o) and o != "--attach" for o in _TRACERS[prog])
-                for w in args):
-            return Refusal("process_attach", f"{prog} attached to a process"), cwd
         if prog == "claude" or "claude/versions/" in _fold(head.text):
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd

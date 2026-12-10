@@ -80,7 +80,7 @@ REFUSED: list[tuple[str, str]] = [
     ("export CLUSTER_BRANCH=main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
     ("for CLUSTER_BRANCH in main; do git push origin HEAD:$CLUSTER_BRANCH; done",
      "push_unreadable"),
-    ("read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
+    ("read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH", "path_unreadable"),
     ("declare CLUSTER_BRANCH=main; git push origin HEAD:${CLUSTER_BRANCH}", "push_unreadable"),
     (f"git push origin {OWN} --recurse-submodules=on-demand", "push_all"),
     (f"git push origin :{OWN}", "push_delete"),
@@ -743,7 +743,7 @@ def _respell(c: str, refused: bool = False) -> list[str]:
     if refused or not any(w in _GUARDED_WORDS for w in c.split()[1:]):
         out += [
            # programs the guard does not know, running the rest of their words
-           f"uv run {c}", f"strace -f -o /dev/null {c}", f"fakeroot {c}", f"unshare -r {c}",
+           f"uv run {c}", f"firejail --quiet {c}", f"fakeroot {c}", f"unshare -r {c}",
            f"systemd-run --user {c}", f"setsid {c}", f"ionice -c3 {c}", f"stdbuf -oL {c}",
            f"taskset -c 0 {c}", f"chrt -o 0 {c}", f"ssh localhost {c}", f"flock /tmp/l {c}",
            f"watch -n 1 {c}", f"time {c}", f"nice -n 5 {c}",

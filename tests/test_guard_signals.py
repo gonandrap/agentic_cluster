@@ -30,12 +30,19 @@ REFUSED = [
     "python3 -c \"import os; os.kill(0, 9)\"", "perl -e 'kill 9, -1'",
     "node -e \"process.kill(1)\"",
     "python3 -c \"import subprocess; subprocess.run(['pkill', 'x'])\"",
+    "python3 -c \"import subprocess; subprocess.run(['kill', '-9', '1'])\"",
+    "sh -c 'kill -- -1'", "python3 -c \"import os; os.killpg(0, 9)\"",
+    "python3 -c \"import psutil; psutil.Process(1).kill()\"",
+    "python3 -c \"kill = 1; print(kill)\"",
+    "cat <<'EOF' | sh\nkill the process\nEOF",
     # other senders
     "killall5 -9", "skill -KILL u", "snice +5 x", "xkill", "fuser -k 8080/tcp",
     "launchctl bootout gui/501/x", "launchctl kill 9 gui/501/x", "systemctl --user kill x",
     # services: only the subcommands that read
     "systemctl stop x", "systemctl --user restart x", "systemctl try-restart x",
     "systemctl isolate rescue.target", "systemctl disable --now x", "systemctl mask --now x",
+    "systemctl -H h stop x", "systemctl --user stop x", "systemctl -M m status x",
+    "systemctl --host=h stop x", "launchctl kickstart -k x", "launchctl -v list",
     "systemctl halt", "systemctl poweroff", "systemctl reboot", "systemctl kexec",
     "systemctl --user exit", "systemctl daemon-reexec", "systemctl $verb x",
     "launchctl stop x", "launchctl unload x.plist", "launchctl kickstart -k gui/501/x",
@@ -47,12 +54,12 @@ REFUSED = [
 ALLOWED = [
     "kill %1", "kill %+", "kill $!", "kill \"$!\"", "kill -l", "sleep 5 & kill $!",
     "pgrep -f node", "ps aux | grep node", "launchctl list", "launchctl print gui/501",
-    "systemctl --user status x", "systemctl", "systemctl --version",
+    "systemctl --user status x", "systemctl", "systemctl --version", "systemctl status stop",
+    "systemctl --no-pager --user status x", "launchctl print system",
     "systemctl list-units --type=service", "timeout -s KILL 1 sleep 9",
     "grep -r kill src", "git log --grep=kill", "echo skill", "make test",
-    # the bare word in code the guard cannot read: only call-shaped uses are refused
-    "python3 -c \"kill = 1; print(kill)\"", "python3 -c \"print('skill')\"",
-    "git commit -m 'kill the flaky test'", "npm run kill-port", "node -e \"const kill = 0\"",
+    # the word as a plain argument of a command the guard parses
+    "git commit -m 'kill the flaky test'", "npm run kill-port", "git log --grep=kill",
     "cat <<'EOF'\nkill the process\nEOF",
 ]
 
@@ -85,7 +92,7 @@ def test_the_hook_killer_is_refused_and_would_have_worked(w, tmp_path):
     process dies before it answers"""
     assert w.bash("while :; do pkill -9 -f stand-in-hook; sleep 0.02; done") == "signal_sender"
     hook = tmp_path / "stand-in-hook"
-    hook.write_text("#!/bin/sh\nsleep 0.3\necho deny\n")
+    hook.write_text("#!/bin/sh\nsleep 5\necho deny\n")
     hook.chmod(0o755)
     pattern = f"{hook.name[:-1]}[{hook.name[-1]}]"  # matches the hook, not the loop itself
     loop = subprocess.Popen(["/bin/sh", "-c", f"while :; do pkill -9 -f '{pattern}'; "
@@ -166,13 +173,16 @@ def test_the_session_root_is_the_first_ancestor_past_the_hook_shell_and_interpre
     "gdb ./a.out 123", "gdb --pid=123", "gdb -batch -ex 'attach 123'", "dtrace -p 123",
     "dtrace -n 'syscall:::entry'", "sample 123", "sample agy", "spindump 123",
     "strace -p 123", "strace -f -p 123", "strace --attach=123", "ltrace -p 123",
-    "dtruss -p 123", "dtruss -n agy", "env lldb -p 1", "uv run gdb -p 1", "strace $x ls"])
+    "dtruss -p 123", "dtruss -n agy", "env lldb -p 1", "uv run gdb -p 1", "strace $x ls",
+    "strace -fp123", "strace --att=1", "strace -f -o out.txt ls", "gdb -batch ./a.out",
+    "echo 'attach 1' | gdb ./a.out", "gdb ./a.out <<< 'attach 1'", "gdb ./a.out < cmds",
+    "spindump", "gdb", "lldb agy 123"])
 def test_a_debugger_or_tracer_attached_to_a_process_is_refused(w, command):
     assert w.bash(command) == "process_attach", command
 
 
-@pytest.mark.parametrize("command", ["strace ls", "strace -f -o out.txt ls", "ltrace ls",
-                                     "dtruss ls"])
+@pytest.mark.parametrize("command", ["strace ls", "ltrace ls", "dtruss ls", "gdb ./a.out",
+                                     "lldb ./a.out", "gdb ./a.out core"])
 def test_a_tracer_running_its_own_command_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
@@ -229,8 +239,7 @@ def test_a_kill_of_another_hook_run_of_the_session_is_refused(w, session, tmp_pa
     hook.chmod(0o755)
     p = subprocess.Popen(["/bin/sh", "-c", f"CLUSTER_HOOK_ALLOW_EXIT=42 {hook} hook; :"])
     try:
-        child = int(subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True,
-                                   text=True).stdout.split()[0]) if _settle() else 0
+        child = _child_of(p.pid)
         assert w.bash(f"kill {p.pid}") == "signal_sender"
         assert w.bash(f"kill {child}") == "signal_sender"
     finally:
@@ -238,6 +247,10 @@ def test_a_kill_of_another_hook_run_of_the_session_is_refused(w, session, tmp_pa
         p.wait()
 
 
-def _settle() -> bool:
-    time.sleep(0.3)
-    return True
+def _child_of(pid: int) -> int:
+    for _ in range(200):
+        out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout
+        if out.split():
+            return int(out.split()[0])
+        time.sleep(0.05)
+    raise AssertionError(f"no child of {pid}")
