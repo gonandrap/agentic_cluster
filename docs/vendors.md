@@ -134,7 +134,9 @@ The holder:
     path, and no directory is put in front of PATH for a `zsh -f` wrapper: a directory owned
     by the user agy runs as cannot be made unwritable to its sessions (`chmod` undoes it),
     and a program planted there would run unguarded. PATH loses the entries a session may
-    write by rule (relative ones, the cluster home, the temp dirs: `agy.safe_path`). A
+    write: empty and relative ones, and every entry, by its spelling or real path, where the
+    guard would let the session write (its tree, `/tmp`, ...: `agy.safe_path` asks the guard,
+    one source). agy's PATH is fixed at its start. A
     startup file planted in the `ZDOTDIR` is planted by one tool call and read by a later
     one; the holder's check after every call's result ends agy before its next call
     (above). The directory is under the session directory (`vendor_dir` to every session)

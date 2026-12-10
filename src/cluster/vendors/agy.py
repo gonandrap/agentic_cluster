@@ -48,6 +48,8 @@ from . import Vendor
 if TYPE_CHECKING:
     import sqlite3
 
+    from .. import guards
+
 # ---------------------------------------------------------------- ASSUMPTIONS (agy 1.5.27)
 # Probed on the real CLI agy 1.5.27 (docs/vendors.md 4.4, "Facts the holder rests on");
 # `scripts/probes/vendor_smoke.py agy` checks each again, and the holder's self-test
@@ -421,7 +423,8 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 ZDOTDIR = "zdotdir"
 
 
-def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
+def session_env(base: Mapping[str, str], d: Path,
+                guard: "guards.Context | None" = None) -> dict[str, str]:
     """The environment `agy acp` runs with, and so every shell its `run_command` starts:
     the supervisor's less `harness.SCRUB_ENV` (as for a `claude` session: `CLUSTER_*`,
     `BASH_ENV`, `ENV`, ...), with auto-update off and `ZDOTDIR` an empty directory of the
@@ -433,25 +436,29 @@ def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
     z = d / ZDOTDIR
     fresh_dir(z)
     env["ZDOTDIR"] = str(z)
-    env["PATH"] = os.pathsep.join(safe_path(env.get("PATH", os.defpath), d.parents[2]))
+    env["PATH"] = os.pathsep.join(safe_path(env.get("PATH", os.defpath), guard))
     return env
 
 
-def safe_path(path: str, cluster_home: Path) -> list[str]:
-    """`path`'s entries less those a session may write by rule: relative ones (the tree),
-    the cluster home (every tree is in it) and the temp dirs. agy's tool shells, and agy
-    itself, look up programs there (agy runs `zsh -c` with `zsh` from PATH: probe
-    e2e-evidence-acp/fixes/shell-probe), so a program planted in one would run unguarded"""
-    import tempfile
+def safe_path(path: str, guard: "guards.Context | None") -> list[str]:
+    """`path`'s entries less those a session may write: empty and relative ones (the tree,
+    the cwd), and every entry where the guard (`guard`, the session's own context) would let
+    the session write a file, by its spelling or by its real path (a link in `~/bin` to the
+    tree). One source: the guard's own write area (the tree, the temp dirs, ...), so a kept
+    entry is one where a write is refused. agy's tool shells, and agy itself, look up
+    programs there (agy runs `zsh -c` with `zsh` from PATH: probe
+    e2e-evidence-acp/fixes/shell-probe), so a program planted in one would run unguarded.
+    agy's PATH is fixed at its start: no later change to check"""
+    from .. import guards
 
-    unsafe = {os.path.realpath(p) for p in (cluster_home, tempfile.gettempdir(), "/tmp",
-                                             os.environ.get("TMPDIR") or "/tmp")}
     out = []
     for e in path.split(os.pathsep):
         if not e.startswith("/"):
             continue
-        real = os.path.realpath(e)
-        if any(real == u or real.startswith(u.rstrip("/") + "/") for u in unsafe):
+        if guard is not None and any(
+                guards.decide("Write", {"file_path": f"{x.rstrip('/')}/git", "content": ""},
+                              guard).refusal is None
+                for x in dict.fromkeys((e, os.path.realpath(e)))):
             continue
         out.append(e)
     return out

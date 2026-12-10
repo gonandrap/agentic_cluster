@@ -337,7 +337,10 @@ class Holder:
         for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
             files[name].write_text(text)
             self.config_hash[name] = hashlib.sha256(text.encode()).hexdigest()
-        env = agy.session_env(os.environ, self.d)
+        from .. import guards
+
+        # PATH keeps no entry the session may write (the guard's own write area)
+        env = agy.session_env(os.environ, self.d, guards.context(self.env(), s["cwd"]))
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})

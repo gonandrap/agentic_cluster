@@ -430,22 +430,34 @@ def test_an_edit_below_the_top_is_allowed_and_at_the_top_refused(tmp_path):
         assert (r.rule if r else None) == want, path
 
 
-def test_agys_path_holds_no_directory_a_session_may_write(tmp_path):
+def test_agys_path_holds_no_directory_a_session_may_write(cluster_home, tmp_path):
     """#69 security review: agy runs `zsh -c` with `zsh` from PATH, and so every program its
-    shells run: no PATH entry is relative, in the cluster home (the trees) or a temp dir. No
-    directory is put in front of it (a same-user directory cannot be made unwritable)"""
-    ch = tmp_path / "ch"
-    d = ch / "agy" / CID / "s-0000aaaa"
-    d.mkdir(parents=True)
-    tree = ch / "clusters" / CID / "wt" / "t-1"
-    tree.mkdir(parents=True)
+    shells run. A PATH entry where the guard lets the session write is dropped, by its
+    spelling or its real path; the guard's write area is the one source. Every kept entry
+    is one where the guard refuses a write"""
     import tempfile
 
-    tmp = tempfile.gettempdir()
-    base = {"PATH": os.pathsep.join(["/usr/bin", ".", "bin", f"{tree}/bin", str(ch),
-                                     f"{tmp}/x", "/tmp/y", "/bin"])}
-    env = agy.session_env(base, d)
-    assert env["PATH"].split(os.pathsep) == ["/usr/bin", "/bin"]
+    s = spec(cluster_home)
+    tree = Path(s["cwd"])
+    (tree / "bin").mkdir(parents=True, exist_ok=True)
+    home = Path(s["user_home"])
+    (home / "bin").mkdir(parents=True, exist_ok=True)
+    link = home / "bin" / "intree"
+    link.symlink_to(tree / "bin")
+    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    # the guard's write area: the tree, `/tmp`, `/var/tmp`, `/dev/shm`; `$TMPDIR` and the
+    # cluster home are refused to the session (`write_outside`, `cluster_home`): kept
+    kept = ["/usr/bin", f"{tmp}/x", "/private/tmp/x", f"{cluster_home}/clusters",
+            str(home / ".local" / "bin"), "/bin"]
+    dropped = [f"{tree}/bin", ".", "", "bin", "/tmp/x", "/var/tmp/x", str(link)]
+    d = tmp_path / "s"
+    d.mkdir()
+    ctx = _ctx(s)
+    env = agy.session_env({"PATH": os.pathsep.join([kept[0], *dropped, *kept[1:]])}, d, ctx)
+    assert env["PATH"].split(os.pathsep) == kept
+    for e in kept:  # tied: a write in a kept entry is refused to an agy session
+        r = guards.decide("Write", {"file_path": f"{e}/git", "content": ""}, ctx).refusal
+        assert r is not None, e
 
 
 
