@@ -688,6 +688,10 @@ class VendorFacts:
     #: Paths at a tree's top level the CLI loads configuration from (a name, or
     #: `<dir>/<name>`): created by no session while the CLI is installed (`vendor_config`)
     tree_roots: tuple[str, ...] = ()
+    #: Programs this CLI's tool shell runs itself as a file patch (Codex: `apply_patch`, its
+    #: patch format read from the argument or a here-document): every file the patch names is
+    #: a write, judged by the guard as one (`patch_programs`)
+    shell_patch: tuple[str, ...] = ()
     #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
     #: of its shell's environment, and so never expanded by the guard for its sessions
     shell_scrub: tuple[str, ...] = ()
@@ -722,6 +726,7 @@ VENDOR_FACTS = {
     "codex": VendorFacts(cli="codex", home_dirs=(".codex",), state_dirs=("codex",),
                          logins=(".codex/auth.json",), tree_roots=(".codex",),
                          env_dirs=("CODEX_HOME",), env_logins=("auth.json",),
+                         shell_patch=("apply_patch", "applypatch"),
                          shell_scrub=("CODEX_HOME",)),
 }
 

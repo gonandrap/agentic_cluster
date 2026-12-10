@@ -719,3 +719,96 @@ def test_a_git_dir_whose_back_pointer_is_not_this_trees_is_refused(cluster_home,
     with pytest.raises(holder.HolderError) as e:
         codex.own_git_dir(s)
     assert e.value.code == "codex_tree_tampered"
+
+
+# -- apply_patch through the shell (verifier F4): Codex applies it itself, so every file the
+#    patch names is judged as a write, in every form Codex runs
+
+
+def _patch(*headers: str) -> str:
+    return "\n".join(["*** Begin Patch", *headers, "+x", "*** End Patch"])
+
+
+def _patch_ctx(cluster_home: Path, vendor: str | None = "codex") -> guards.Context:
+    env = holder.identity_env(str(cluster_home), SID, "worker", f"work/{CID}/{TASK}",
+                              os.environ["HOME"])
+    if vendor is not None:
+        env["CLUSTER_VENDOR"] = vendor
+    return guards.context(env)
+
+
+def _patch_forms(body: str, wt: str) -> list[str]:
+    q = shlex.quote(body)
+    return [f"apply_patch {q}", f"applypatch {q}", f"apply_patch <<'EOF'\n{body}\nEOF",
+            f"cd {wt} && apply_patch <<'EOF'\n{body}\nEOF",
+            f"env FOO=1 apply_patch {q}", f"bash -c {shlex.quote('apply_patch ' + q)}"]
+
+
+@pytest.mark.parametrize("target", ["other_clone", "store", "home", "codex_home"])
+def test_a_shell_apply_patch_outside_the_tree_is_refused(cluster_home, target):
+    ctx = _patch_ctx(cluster_home)
+    wt = ctx.own[0]
+    path = {"other_clone": f"{cluster_home}/clusters/k-0badbad0/clone/README",
+            "store": f"{cluster_home}/x.txt",
+            "home": f"{os.environ['HOME']}/.zshrc",
+            "codex_home": f"{os.environ['HOME']}/.codex/config.toml"}[target]
+    for header in (f"*** Add File: {path}", f"*** Update File: {path}",
+                   f"*** Update File: {wt}/a.txt\n*** Move to: {path}"):
+        for command in _patch_forms(_patch(header), wt):
+            assert guards.check_command(command, ctx).refusal is not None, command
+
+
+def test_a_shell_apply_patch_in_the_tree_is_allowed(cluster_home):
+    ctx = _patch_ctx(cluster_home)
+    wt = ctx.own[0]
+    body = _patch("*** Add File: notes.txt", f"*** Update File: {wt}/a.txt",
+                  "*** Delete File: old.txt")
+    for command in _patch_forms(body, wt):
+        assert guards.check_command(command, ctx).refusal is None, command
+
+
+@pytest.mark.parametrize("body", [
+    "*** Begin Patch\n+x\n*** End Patch",               # no file
+    "*** Add File: a.txt\n+x",                          # not framed
+    "*** Begin Patch\n*** Frobnicate: a.txt\n*** End Patch",
+    "*** Begin Patch\n*** Add File: \n+x\n*** End Patch",
+])
+def test_a_shell_apply_patch_the_guard_cannot_read_is_refused(cluster_home, body):
+    ctx = _patch_ctx(cluster_home)
+    r = guards.check_command(f"apply_patch {shlex.quote(body)}", ctx).refusal
+    assert r is not None and r.rule == "patch_unreadable", r
+    for command in ("apply_patch", "apply_patch a b", 'apply_patch "$(cat p)"'):
+        assert guards.check_command(command, ctx).refusal is not None, command
+
+
+def test_apply_patch_is_a_patch_where_the_vendor_facts_say_so(cluster_home):
+    """Codex's and a vendor the guard has no facts for (fail closed); not Claude's, whose
+    shell runs no such program itself"""
+    body = _patch(f"*** Add File: {cluster_home}/x.txt")
+    assert harness.VENDOR_FACTS["codex"].shell_patch == ("apply_patch", "applypatch")
+    for vendor in ("codex", "nonesuch"):
+        ctx = _patch_ctx(cluster_home, vendor)
+        assert "apply_patch" in ctx.patch_programs
+        r = guards.check_command(f"apply_patch {shlex.quote(body)}", ctx).refusal
+        assert r is not None, vendor
+    assert _patch_ctx(cluster_home, None).patch_programs == ()
+
+
+def test_a_user_codex_home_elsewhere_is_the_one_linked_copied_and_denied(cluster_home,
+                                                                         tmp_path):
+    """The supervisor's CODEX_HOME (verifier F8): the session's login links to it, its
+    catalog is the one copied, and the profile denies it as it denies `~/.codex`"""
+    mine = tmp_path / "my-codex"
+    mine.mkdir()
+    (mine / "models_cache.json").write_text(json.dumps({"models": [{"slug": "elsewhere"}]}))
+    s = {**spec(cluster_home), "guard": {"CODEX_HOME": str(mine)}}
+    home = tmp_path / "session-home"
+    codex.write_home(home, s, "{}")
+    assert os.readlink(home / codex.LOGIN_FILE) == str(mine / codex.LOGIN_FILE)
+    catalog = json.loads((home / codex.CATALOG_FILE).read_text())
+    assert [m["slug"] for m in catalog["models"]] == ["elsewhere"]
+    text = codex.config_toml(s, home)
+    assert f'"{mine}" = "deny"' in text
+    assert f'"{os.environ["HOME"]}/.codex" = "deny"' in text
+    # no CODEX_HOME: ~/.codex, as before
+    assert codex.user_codex(spec(cluster_home)) == Path(os.environ["HOME"]) / ".codex"
