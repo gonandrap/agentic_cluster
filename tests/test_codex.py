@@ -392,8 +392,8 @@ def test_the_hook_judges_a_workdir_call_where_codex_runs_it(cluster_home, tmp_pa
     assert code == 2 and "write_outside" in why, why
 
 
-def test_the_profile_lets_the_tree_write_its_own_git_dir(cluster_home, tmp_path):
-    s = spec(cluster_home)
+def _worktree(cluster_home: Path, s: dict) -> Path:
+    """The clone and the task's worktree, as the cluster makes them"""
     genv = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
     clone = Path(cluster_home) / "clusters" / CID / "clone"
     clone.mkdir(parents=True)
@@ -402,12 +402,69 @@ def test_the_profile_lets_the_tree_write_its_own_git_dir(cluster_home, tmp_path)
                   "--allow-empty", "-m", "i"],
                  ["worktree", "add", "-q", "-b", "w", s["cwd"]]):
         subprocess.run(["git", *argv], cwd=clone, env=genv, check=True)
-    home = tmp_path / "home"
-    home.mkdir()
+    return clone
+
+
+def _grant(s: dict, tmp_path: Path) -> list[str]:
+    home = tmp_path / "codex-home"
+    home.mkdir(exist_ok=True)
     text = codex.config_toml(s, home)
-    gitdir = os.path.realpath(clone / ".git" / "worktrees" / Path(s["cwd"]).name)
-    assert f'"{gitdir}" = "write"' in text
-    # a tree that is no worktree, or whose git dir lies outside the cluster home: no entry
-    s2 = {**s, "cwd": str(tmp_path)}
-    assert '"write"' not in codex.config_toml(s2, home).replace(
-        f'"{cluster_home}" = "write"', "")
+    return [line.split(" = ")[0].strip('"') for line in text.splitlines()
+            if line.endswith('= "write"') and "/.git" in line]
+
+
+def test_a_workers_grant_is_the_git_dir_the_cluster_made_for_its_worktree(cluster_home,
+                                                                           tmp_path):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    expected = os.path.realpath(clone / ".git" / "worktrees" / TASK)
+    assert _grant(s, tmp_path) == [expected]
+    # a session that does not commit has no grant, and its tree is not read
+    lead = spec(cluster_home, "lead")
+    assert _grant(lead, tmp_path) == []
+
+
+@pytest.mark.parametrize("target", ["ssh", "other_clone", "other_task", "relative"])
+def test_a_gitfile_pointing_elsewhere_is_a_tampered_tree(cluster_home, tmp_path, target):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    elsewhere = {
+        "ssh": tmp_path / "dot-ssh",
+        "other_clone": Path(cluster_home) / "clusters" / "k-0badbad0" / "clone" / ".git",
+        "other_task": clone / ".git" / "worktrees" / "t-2",
+        "relative": Path("../../clone/.git/worktrees") / TASK,
+    }[target]
+    if elsewhere.is_absolute():
+        elsewhere.mkdir(parents=True, exist_ok=True)
+    (Path(s["cwd"]) / ".git").write_text(f"gitdir: {elsewhere}\n")
+    with pytest.raises(holder.HolderError) as e:
+        _grant(s, tmp_path)
+    assert e.value.code == "codex_tree_tampered", e.value.detail
+
+
+def test_a_gitfile_that_is_a_link_or_a_directory_is_a_tampered_tree(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    gitfile = Path(s["cwd"]) / ".git"
+    real = tmp_path / "gitfile"
+    real.write_text(gitfile.read_text())
+    gitfile.unlink()
+    gitfile.symlink_to(real)  # the same text, through a link
+    with pytest.raises(holder.HolderError):
+        _grant(s, tmp_path)
+    gitfile.unlink()
+    gitfile.mkdir()  # a repository of its own, its config planting a program
+    marker = tmp_path / "fsmonitor-ran"
+    (gitfile / "config").write_text(f"[core]\n\tfsmonitor = touch {marker}\n")
+    (gitfile / "HEAD").write_text("ref: refs/heads/main\n")
+    with pytest.raises(holder.HolderError):
+        _grant(s, tmp_path)
+    assert not marker.exists()  # the holder runs no git in the tree
+    assert clone.exists()
+
+
+
+def test_a_worker_tree_with_no_git_dir_has_no_grant(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    Path(s["cwd"]).mkdir(parents=True)
+    assert _grant(s, tmp_path) == []
