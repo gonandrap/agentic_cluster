@@ -151,16 +151,10 @@ class Rpc:
 
 
 def app_server_env(spec: Mapping[str, Any], home: Path) -> dict[str, str]:
-    """The app-server's environment: the holder's, scrubbed as a Claude session's is (no
-    `BASH_ENV`, `ENV`, CLUSTER_*, ...), the session's identity (what the `cluster` verbs a
-    session runs see), its CODEX_HOME, and zsh's startup directory (empty)"""
-    from .. import harness
-
-    env = harness.scrub_env(os.environ)
-    env.update({k: v for k, v in holder.spec_env(spec).items()
-                if k in ("CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
+    """The app-server's environment (`codex.app_server_env`: one source with the guard's
+    facts of its tool shell)"""
+    env = codex.app_server_env(os.environ, spec)
     env["CODEX_HOME"] = str(home)
-    env["ZDOTDIR"] = str(codex.zdotdir(home))
     return env
 
 
