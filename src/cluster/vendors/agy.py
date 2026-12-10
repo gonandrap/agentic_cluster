@@ -762,13 +762,17 @@ class Agy(Vendor):
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
         """The version these facts were verified on, and the installed version's self-test
-        for this guard: `passed`, `failed: <why>` (turns blocked), or `not run` (the
-        supervisor starts it when an agy order would start)"""
+        for this guard: `passed`, `failed: <why>` (turns blocked; `failed: gave up after <n>
+        inconclusive runs: <why>` once `INCONCLUSIVE_RUNS` of them came in a row),
+        `inconclusive: <why>` (the order waits, retried), or `not run` (the supervisor starts it
+        when an agy order would start)"""
         from .. import home
-        from .agy_selftest import guard_hash, state
+        from .agy_selftest import _given_up, guard_hash, state
 
         version, rec = state(env, Path(_home(env) or home.cluster_home()))
         verdict = ("not run" if not rec else "passed" if rec.get("passed")
+                   else f"failed: gave up after {rec.get('runs')} inconclusive runs: "
+                        f"{rec.get('detail')}" if _given_up(rec)
                    else f"inconclusive: {rec.get('detail')}" if rec.get("inconclusive")
                    else f"failed: {rec.get('detail')}")
         return {"verified_version": VERIFIED_VERSION, "selftest": verdict,

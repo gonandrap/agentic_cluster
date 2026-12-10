@@ -386,7 +386,11 @@ reports another version than the verdict's, pauses the order (`agy_unverified`) 
 warning: a release that stopped loading the hook would otherwise run unguarded. A run that
 says nothing about the gates (an error, a timeout, a model that did not follow the prompt) is
 inconclusive: kept apart from a failure, so one flaky model turn never blocks a version for 15
-minutes; the order waits and the run is retried after 5.
+minutes; the order waits and the run is retried after 5, with nothing started before then. A
+hook deny that agy ignored (it asked permission for the denied call) is a failure, not a model
+that did not follow the prompt: gate 1 is broken whatever gate 2 did. Three inconclusive runs in
+a row count as a failure and pause the order (`agy_unverified`): a cause that does not clear (no
+login, no quota) must not leave an order waiting for good.
 `verified_version` is the version the facts were checked on. It is shown, not enforced; the
 self-test is the gate.
 
