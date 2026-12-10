@@ -811,8 +811,12 @@ def test_agys_shells_read_none_of_the_users_startup_files(cluster_home, fake_agy
     r = Run(cluster_home, fake_agy)
     r.start()
     res = fake_agy.tool(r.conv, "run_command", {"CommandLine": (
-        'echo "z=$ZDOTDIR b=${BASH_ENV-unset} e=${ENV-unset}"; ls -A "$ZDOTDIR" | wc -l')},
-        run=True)
+        'printf z=; printenv ZDOTDIR; echo "b=${BASH_ENV-unset} e=${ENV-unset}"')}, run=True)
+    # (`printenv`: `$ZDOTDIR` itself is expanded by the guard, and names the agy state)
     z = r.d / agy.ZDOTDIR
-    assert res["output"].split() == [f"z={z}", "b=unset", "e=unset", "0"], res
+    assert "output" in res and res["output"].split() == [f"z={z}", "b=unset", "e=unset"], res
+    assert list(z.iterdir()) == []
+    # the session cannot list or write it: `$ZDOTDIR` is expanded, and it is agy state
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": 'ls -A "$ZDOTDIR"'}, run=True)
+    assert res["blocked"] and "vendor_dir" in str(res.get("reason")), res
     r.end_turn()
