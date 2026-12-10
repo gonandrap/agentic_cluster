@@ -390,10 +390,18 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   `lldb` and its servers (`lldb-server`, `lldb-dap`, `debugserver`), `rr`, `dlv`,
   `radare2`/`r2`, `frida` and its tools, `jdb` and the JVM attach tools (`jcmd`, `jstack`,
   `jmap`, `jinfo`, `jhsdb`), `pyrasite`, `memray`, `reptyr`, `gcore`, `py-spy`, `austin`,
-  `dtrace`, `bpftrace`, `perf`, `sample` and `spindump`. Also `python -m pdb` and
-  `node inspect`. `-m` is read as CPython reads it: `-mpdb`, `-m` at the end of a short-flag
-  group (`-Im pdb`), after `-W`/`-X` values; `-c`, a script, `-` or `--` ends the options, and
-  a word the guard cannot read in option position is refused. The same reading now applies to
+  `dtrace`, `bpftrace`, `perf`, `sample` and `spindump`. Also `node inspect`, and as
+  `python -m` every name of that list (`-` read as `_`: `-m py_spy`) and the debuggers that
+  are modules only (`pdb`, `bdb`, `ipdb`, `pudb`, `debugpy`, `pydevd`, `frida_tools`);
+  `-m trace` stays allowed. `-m` is read as CPython reads it: `-mpdb`, `-m` at the end of a
+  short-flag group (`-Im pdb`), after `-W`/`-X` values; `-c`, a script, `-` or `--` ends the
+  options, and a word the guard cannot read in option position is refused. Only the options
+  `python3 --help-all` lists (3.12) are known. On any other option, and on every PyPy option
+  (no table), the guard does not guess whether it takes a value: every later `-m` form is
+  judged, and a later word it cannot read is refused. A launcher that runs a tool by name is
+  judged as that tool: `uvx gdb`, `uv run gdb`, `pipx run memray`, `npx frida`, `pnpm dlx
+  frida`, a package spec (`uvx memray@1.0`), and `python -m pipx run` / `python -m uv run`.
+  The same reading now applies to
   `python -m cluster` and `python -m jarvis` (`python -Im cluster`, `python -mcluster` were
   allowed on main). `inspect` is node's first word that is not an option; with an option before
   it, `inspect` anywhere later is refused. Each attaches to a running process or runs commands from a

@@ -411,6 +411,10 @@ def test_every_attach_tool_is_refused_as_a_program_and_as_a_word_in_code(w):
         assert rx.search(f"subprocess.run(['{name}', 'x'])"), name
     for call in guards._ATTACH_CALLS:
         assert rx.search(f"x.{call}(1)"), call
+    for name in sorted(guards._ATTACH_ALWAYS):
+        # and as a module: a tool added to the program list is refused as `python -m` too
+        module = name.replace("-", "_")
+        assert w.bash(f"python3 -m {module} x") == "process_attach", module
 
 
 @pytest.mark.parametrize("command", [
@@ -456,3 +460,43 @@ def test_python_m_is_read_as_cpython_reads_it(w, command, rule):
     "python -W ignore x.py", "python3 -", "python3 -- -m"])
 def test_python_m_after_the_script_or_code_is_an_argument(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -m memray attach 1", "python3 -m debugpy --listen 1 --pid 1", "python3 -m pydevd",
+    "python3 -m pyrasite 1 x.py", "python3 -m frida_tools.repl -p 1", "python3 -m py_spy dump",
+    "python3 -m austin -p 1", "python3 -m pudb x.py", "python3 -m ipdb x.py",
+    "python3 -m bdb x.py", "python3 -m PDB x.py"])
+def test_an_attach_tool_or_debugger_run_as_a_module_is_refused(w, command):
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", [
+    "pypy3 --jit off -m pdb x", "pypy3 -X track-resources -m pdb", "python3 --unknown v -m pdb",
+    "python3 -Q new -m pdb", "python3 --unknown v -Im pdb", "python3 --unknown v -mpdb",
+    "python3 --check-hash-based-pycs always -m pdb x"])
+def test_an_option_the_parser_does_not_know_does_not_hide_a_later_m(w, command):
+    """An option outside CPython's own table (and every PyPy option: no table) may take the
+    next word as its value: every later `-m` is judged, not guessed past"""
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", ["pypy3 --jit off $m", "python3 --unknown \"$v\" x.py"])
+def test_an_unreadable_word_after_an_unknown_option_is_refused(w, command):
+    assert w.bash(command) == "program_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -m trace --count x.py", "pypy3 x.py", "pypy3 --jit off x.py",
+    "python3 --unknown v x.py"])
+def test_a_module_or_script_with_no_attach_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "uvx gdb x", "uv run gdb x", "uv tool run gdb x", "pipx run memray attach 1",
+    "npx frida -p 1", "pnpm dlx frida", "uvx memray@1.0 attach 1", "pipx run 'gdb==1' x",
+    "python3 -m pipx run memray attach 1", "python3 -m uv run gdb x",
+    "uvx --from x memray attach 1"])
+def test_a_launcher_running_an_attach_tool_by_name_is_refused(w, command):
+    assert w.bash(command) == "process_attach", command

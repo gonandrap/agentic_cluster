@@ -1682,41 +1682,72 @@ def _safe_key(key: str) -> bool:
     return k in _SAFE_KEYS or k.startswith(_SAFE_KEY_PREFIX)
 
 
-#: CPython's short options that take a value: the rest of the group, or the next word
+#: CPython's options, from `python3 --help-all` (3.12): the short flags with no value, those
+#: that take one (the rest of the group, or the next word), and the long options. Any other
+#: option, and every option of another interpreter (PyPy: no table), is unknown
+_PY_FLAGS = frozenset("bBdEhiIOPqsSuvVx?")
 _PY_VALUE_FLAGS = frozenset("WX")
-#: CPython's long options that take a value as the next word
+_PY_LONG = frozenset({"--help", "--help-env", "--help-xoptions", "--help-all", "--version"})
 _PY_VALUE_LONG = frozenset({"--check-hash-based-pycs"})
+#: Modules refused as `python -m`: every attach tool's name as a module (`py-spy` is
+#: `py_spy`), and the debuggers that are modules only (pdb's command language, or an attach)
+_ATTACH_MODULES = frozenset({n.replace("-", "_") for n in _ATTACH_ALWAYS} | {
+    "pdb", "bdb", "ipdb", "pudb", "debugpy", "pydevd", "pyrasite", "frida_tools"})
 
 
-def _python_module(args: list[Word]) -> str | None:
-    """The module `python -m` runs, read as CPython reads its options: `-m mod`, `-mmod`, `-m`
-    at the end of a short-flag group (`-Im mod`, `-ISmmod`); `-c`, a script, `-` or `--`
-    ends the options. OPAQUE inside when the guard cannot read a word on the way; None when
-    no `-m`"""
+#: Modules that run another tool by name (`python -m pipx run gdb`, `python -m uv run gdb`)
+_LAUNCHER_MODULES = frozenset({"pipx", "uv"})
+
+
+def _python_modules(prog: str, args: list[Word]) -> list[str]:
+    """The modules `python -m` may run, read as CPython reads its options: `-m mod`, `-mmod`,
+    `-m` at the end of a short-flag group (`-Im mod`), after `-W`/`-X` values; `-c`, a
+    script, `-` or `--` ends the options. On an option it does not know exactly (any for an
+    interpreter other than CPython), it does not guess what follows: every later `-m` form is
+    taken. OPAQUE stands for a word it cannot read where an option may be"""
+    known = re.fullmatch(r"python[0-9.]*", _fold(prog)) is not None
+    out: list[str] = []
     k = 0
     while k < len(args):
         t = args[k].text
         if t.startswith(OPAQUE) or (t.startswith("-") and OPAQUE in t):
-            return OPAQUE  # it may be an option (`$f` holding `-mcluster`)
+            return [*out, OPAQUE]  # it may be an option (`$f` holding `-mcluster`)
         if t in ("-", "--") or not t.startswith("-"):
-            return None
+            return out
         if t.startswith("--"):
+            if not known or t.split("=", 1)[0] not in _PY_LONG | _PY_VALUE_LONG:
+                return out + _scan_modules(args[k + 1:])
             k += 2 if t in _PY_VALUE_LONG else 1
             continue
         for j, c in enumerate(t[1:], 1):
-            if c in "cm":
-                if c == "c":
-                    return None
+            if c == "c":
+                return out
+            if c == "m":
                 rest = t[j + 1:]
-                if rest:
-                    return rest
-                return args[k + 1].text if k + 1 < len(args) else None
+                return out + [rest if rest else (args[k + 1].text if k + 1 < len(args)
+                                                 else "")]
             if c in _PY_VALUE_FLAGS:
                 if j + 1 == len(t):
                     k += 1  # the value is the next word
                 break
+            if not known or c not in _PY_FLAGS:
+                return out + _scan_modules(args[k + 1:])
         k += 1
-    return None
+    return out
+
+
+def _scan_modules(args: list[Word]) -> list[str]:
+    """After an option the parser does not know: every `-m` form in the words left (`-m mod`,
+    `-mmod`, a short group ending in `m`), and OPAQUE for a word it cannot read"""
+    out: list[str] = []
+    for k, w in enumerate(args):
+        t = w.text
+        if OPAQUE in t:
+            out.append(OPAQUE)
+        elif t.startswith("-") and not t.startswith("--") and "m" in t[1:]:
+            rest = t[t.index("m", 1) + 1:]
+            out.append(rest if rest else (args[k + 1].text if k + 1 < len(args) else ""))
+    return out
 
 
 def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
@@ -1891,6 +1922,17 @@ def _text_arg(prog: str, args: list[Word], j: int) -> bool:
         return False
     options = dict(harness.VENDOR_FACTS["agy"].text_args).get(prog, ())
     return "" in options or (j > 0 and args[j - 1].text in options)
+
+
+def _tool_of_spec(text: str) -> str | None:
+    """The tool a package spec names, when its name is a guarded program: `memray@1.0`,
+    `gdb==1`, `frida>=16` (a scoped npm name, `@scope/x`, is left as it is)"""
+    if OPAQUE in text or text.startswith("@"):
+        return None
+    m = re.match(r"([A-Za-z0-9._-]+)(?:@|==|>=|<=|~=|!=|>|<)", text)
+    if m and m.group(1) != text and _guarded_program(m.group(1)):
+        return m.group(1)
+    return None
 
 
 def _guarded_program(text: str) -> bool:
@@ -2440,7 +2482,9 @@ class _Checker:
         if prog in _SHELLS:
             return self.shell_program(prog, args, cmd, cwd, depth, tail_opaque), cwd
         if _INTERPRETERS.fullmatch(prog):
-            return self.interpreter(prog, args, cmd), cwd
+            return self.interpreter(
+                prog, args, cmd,
+                lambda rest, module: self.later_words(rest, cmd, cwd, depth, module)), cwd
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
@@ -2584,6 +2628,12 @@ class _Checker:
                     if refusal:
                         return refusal
                 continue
+            spec = _tool_of_spec(w.text)
+            if spec is not None:
+                # a launcher's package spec names the tool it runs (`uvx memray@1.0`,
+                # `pipx run memray==1.0`): judged as that tool
+                w = dataclasses.replace(w, text=spec)
+                args = [*args[:j], w, *args[j + 1:]]
             if (_guarded_program(w.text) or _ruled_program(w.text)
                     or (not w.opaque and _fold(w.text) in _DATA)):
                 # the command from here on is the known program's: its rules read the rest;
@@ -2858,23 +2908,33 @@ class _Checker:
         rule = mention_rule(self.top_src, self.ctx)
         return Refusal(rule, f"{prog} reading its script from stdin") if rule else None
 
-    def interpreter(self, prog: str, args: list[Word], cmd: Command) -> Refusal | None:
+    def interpreter(self, prog: str, args: list[Word], cmd: Command,
+                    later: "Callable[[list[Word], str], Refusal | None] | None" = None,
+                    ) -> Refusal | None:
         ctx = self.ctx
         if re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)):
-            module = _python_module(args)
-            if module is not None:
+            modules = _python_modules(prog, args)
+            for module in modules:
                 if OPAQUE in module:
                     return Refusal("program_unreadable", f"{prog} -m with a module the guard "
                                    "cannot read")
-                name = module.split(".")[0]
+                name = module.split(".")[0].replace("-", "_").casefold()
                 if name == "cluster":
                     return Refusal("cluster_not_simple", f"{prog} -m cluster")
                 if name == "jarvis":
                     return Refusal("jarvis")
-                if name == "pdb":
-                    # attaches to a running process (`-p`, Python 3.14) and runs commands from
-                    # stdin and `.pdbrc` in the home or the working directory
-                    return Refusal("process_attach", f"{prog} -m pdb")
+                if name in _ATTACH_MODULES:
+                    # attaches to a running process or runs a debugger's command language
+                    # (pdb: `-p` on Python 3.14, stdin, `.pdbrc`)
+                    return Refusal("process_attach", f"{prog} -m {module}")
+            launcher = modules[-1].split(".")[0] if modules else ""
+            if launcher in _LAUNCHER_MODULES and later is not None:
+                # `python -m pipx run memray`: a launcher module runs a tool by name; the words
+                # after it are read as an unknown program's, as `pipx run memray` is
+                at = next((k for k, w in enumerate(args) if w.text.endswith(modules[-1])), -1)
+                refusal = later(args[at + 1:], launcher)
+                if refusal:
+                    return refusal
         if re.fullmatch(r"node(js)?", _fold(prog)):
             # node's debugger client attaches to a running node (`-p <pid>`, `host:port`). It
             # is the first word that is not an option; an option before it may take a value,
