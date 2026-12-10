@@ -342,6 +342,26 @@ def test_a_guard_input_named_in_text_that_does_not_expand_is_allowed(tmp_path, c
     "echo '$ZDOTDIR' | sh", "echo 'cat $GH_CONFIG_DIR/hosts.yml' | bash",
     # a value that holds the name, run again
     "x='$ZDOTDIR'; eval \"cat $x\"",
+    # a listed program on a line that runs code another way (484b93b review, 1)
+    "echo '$ZDOTDIR' > >(sh)", "cat <(sh -c 'cat $ZDOTDIR/.zshenv')",
+    "grep x <(echo '$ZDOTDIR')", "echo '$ZDOTDIR' $(true)", "echo '$ZDOTDIR' `true`",
+    "echo '$ZDOTDIR' > $OUT", "echo '$ZDOTDIR' 2>&1", "grep '$ZDOTDIR' f | sort",
+    "GIT_PAGER='sh -c x' git log -S'$ZDOTDIR'", "PAGER='sh -c x' git log -S'$ZDOTDIR'",
+    # an option of a listed program that runs a program or reads a file (review, 2)
+    "grep '$ZDOTDIR' f | sort --compress-program=sh", "grep --filter=sh '$ZDOTDIR' f",
+    "grep --pager '$ZDOTDIR' f", "rg --hostname-bin=sh '$ZDOTDIR'",
+    "rg --pre-glob '*' '$ZDOTDIR'", "rg --pre=sh '$ZDOTDIR'", "rg -z '$ZDOTDIR'",
+    "git log --ext -S'$ZDOTDIR'", "git log --textc -S'$ZDOTDIR'",
+    "git commit --template '$ZDOTDIR'", "git commit -e -m '$ZDOTDIR'",
+    "git commit -F '$ZDOTDIR'",
+    # a word the shell turns into another before the program reads it: a glob or a brace
+    # can become an option (a file named `--pre=sh` in the tree), a variable any word
+    "rg '$ZDOTDIR' *", "grep '$ZDOTDIR' ?re*", "grep '$ZDOTDIR' [-]*",
+    "rg '$ZDOTDIR' {--pre=sh,x}", "v=--pre=sh; rg '$ZDOTDIR' $v",
+    "v=--pre=sh; rg '$ZDOTDIR' \"$v\"", "v=--pre=sh; rg '$ZDOTDIR' ${v}",
+    "echo '$ZDOTDIR' > f*", "grep -e '$ZDOTDIR' -e *",
+    # the cost: a glob operand is a glob, whatever it matches
+    "grep -rn '$ZDOTDIR' src/*.py",
 ])
 def test_a_guard_input_in_text_that_expands_or_is_run_again_is_refused(tmp_path, command):
     """The fail-closed side: everywhere else the word as written (quotes included) and every

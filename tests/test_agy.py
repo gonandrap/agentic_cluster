@@ -368,6 +368,10 @@ def _rule(command: str, ctx: guards.Context) -> str | None:
     "strace agy", "doas agy", "chroot / agy", "unshare agy", "uv run agy",
     "foo agy", "foo ./agy", "foo /opt/x/agy", "foo ~/bin/agy", "pytest -k agy ./agy",
     "rg --pre agy x", "rg --pre=agy x",
+    # a text position judged on words the shell turns into others (a file named
+    # `SHELL=agy` or `--eval=...` in the tree makes make run it)
+    "make * agy", "make ?* agy", "v=x; make $v agy",
+    "pytest * -k agy", "pytest -k agy *",
     # #69 round 4: launchers the owner listed
     "tmux new -d agy", "screen -dm agy", "expect -c 'spawn agy'", "dtach -n /tmp/s agy",
     "arch -arm64 agy", "xcrun agy", "sandbox-exec -n no-network agy",
