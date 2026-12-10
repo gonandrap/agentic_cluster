@@ -231,6 +231,7 @@ RULES: dict[str, str] = {
                   "~/.gemini)",
     "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
                      ".agents, .agent, _agents, _agent)",
+    "patch_unreadable": "a file patch whose files the guard cannot read",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -323,6 +324,9 @@ class Context:
     #: `harness.SHELL_VARS` names the guard has no value for and the vendor does not scrub:
     #: a word using one is refused
     shell_unknown: tuple[str, ...] = ()
+    #: Programs the session's vendor runs as a file patch (`VendorFacts.shell_patch`; a vendor
+    #: the guard has no facts for: every vendor's): each file a patch names is a write
+    patch_programs: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -421,6 +425,8 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
                        if k not in unset and env.get(k, "").startswith("/"))
     shell_unknown = tuple(k for k in harness.SHELL_VARS
                           if k not in unset and k not in dict(shell_vars))
+    patch_programs = facts.shell_patch if facts is not None else tuple(dict.fromkeys(
+        p for f in harness.VENDOR_FACTS.values() for p in f.shell_patch))
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -432,10 +438,34 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
-        shell_unknown=shell_unknown,
+        shell_unknown=shell_unknown, patch_programs=patch_programs,
         tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found)
 
 
+
+
+#: A file header of the patch format (`*** Add File: <path>`)
+_PATCH_FILE = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (.*)")
+
+
+def _patch_targets(body: str) -> list[tuple[bool, str]]:
+    """(removed, path) for every file a patch names; [] when it is not one (framed by
+    `*** Begin Patch` and `*** End Patch`, a file header before any hunk line, no empty
+    path)"""
+    lines = body.strip("\n").split("\n")
+    if len(lines) < 2 or lines[0].strip() != "*** Begin Patch" \
+            or lines[-1].strip() != "*** End Patch":
+        return []
+    targets: list[tuple[bool, str]] = []
+    for line in lines[1:-1]:
+        if line.startswith("***") and line.strip() != "*** End of File":
+            m = _PATCH_FILE.fullmatch(line.rstrip())
+            if not m or not m.group(2).strip():
+                return []
+            targets.append((m.group(1) == "Delete File", m.group(2).strip()))
+        elif not targets:
+            return []
+    return targets
 
 
 def _at_or_above_top(p: str, ctx: "Context") -> bool:
@@ -1759,6 +1789,27 @@ class _Checker:
             return Refusal("cluster_not_simple")
         return None
 
+    def patch(self, prog: str, args: list[Word], cmd: Command, cwd: str) -> Refusal | None:
+        """A file patch the vendor applies itself (`ctx.patch_programs`): its body is the one
+        argument or the here-document; every file it adds, updates, deletes or moves to is
+        judged as a write from `cwd`. A body the guard cannot read is refused"""
+        if len(args) == 1 and not cmd.heredocs:
+            body = args[0].text
+        elif not args and len(cmd.heredocs) == 1:
+            body = cmd.heredocs[0]
+        else:
+            return Refusal("patch_unreadable", f"{prog}: not one argument or one here-document")
+        if OPAQUE in body:
+            return Refusal("patch_unreadable", f"{prog}: a body the guard cannot read")
+        targets = _patch_targets(body)
+        if not targets:
+            return Refusal("patch_unreadable", f"{prog}: not a patch the guard can read")
+        for removed, path in targets:
+            refusal = self.write_target(Word(path, path), cwd, removed=removed)
+            if refusal:
+                return refusal
+        return None
+
     def write_target(self, w: Word, cwd: str, removed: bool = False) -> Refusal | None:
         """`removed`: the path goes away (`rm`, `rmdir`, `unlink`, `git rm`, a move's
         source), so removing a vendor root is allowed; creating one never is"""
@@ -2013,6 +2064,8 @@ class _Checker:
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
+        if prog in ctx.patch_programs:
+            return self.patch(prog, args, cmd, cwd), cwd
         if prog == "claude" or "claude/versions/" in _fold(head.text):
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd

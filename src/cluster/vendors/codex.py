@@ -166,7 +166,8 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
     workspace's (the tree writable), plus the cluster home (the store, the clone's git) and
     network for pushes; Codex's own state of every session and `~/.codex` unreadable"""
     user_home = str(spec["user_home"]).rstrip("/")
-    deny = [f"{user_home}/.codex", str(codex_root(spec["cluster_home"]))]
+    deny = list(dict.fromkeys([f"{user_home}/.codex", str(user_codex(spec)),
+                               str(codex_root(spec["cluster_home"]))]))
     writes = profile_writes(spec)
     lines = [
         f"model_catalog_json = {_toml(str(home / CATALOG_FILE))}",
@@ -270,10 +271,11 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not its own git dir")
     expected = real_dirs_below(home, ["clusters", cid, "clone", ".git", "worktrees", name])
     state = os.path.realpath(str(codex_root(home)))
-    user_codex = os.path.realpath(os.path.join(str(spec["user_home"]), ".codex"))
+    users = {os.path.realpath(os.path.join(str(spec["user_home"]), ".codex")),
+             os.path.realpath(user_codex(spec))}
     assert m is not None
     if (expected is None or os.path.realpath(m.group(1)) != expected
-            or any(expected == d or expected.startswith(d + "/") for d in (state, user_codex))):
+            or any(expected == d or expected.startswith(d + "/") for d in (state, *users))):
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not the git dir the "
                         "cluster made (a link on its path, or another directory)")
     back = _read_small(os.path.join(expected, "gitdir"))
@@ -399,25 +401,36 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
                       indent=2, sort_keys=True) + "\n"
 
 
+def user_codex(spec: Mapping[str, Any]) -> Path:
+    """The user's own Codex home: their `CODEX_HOME` as the supervisor had it (the launch's
+    guard inputs, `harness.GUARD_FLAGS`), else `~/.codex`. Its login is the one a session's
+    CODEX_HOME links to, its catalog the one copied; the profile denies it"""
+    g = spec.get("guard")
+    v = g.get("CODEX_HOME") if isinstance(g, Mapping) else None
+    if isinstance(v, str) and v.startswith("/"):
+        return Path(v)
+    return Path(str(spec["user_home"])) / ".codex"
+
+
 def write_home(home: Path, spec: Mapping[str, Any], hooks: str) -> None:
     """The session's CODEX_HOME: the login linked to the user's (never copied), the catalog
     from the user's `models_cache.json` with every model direct, config and hooks.
     `codex_catalog_missing` when the user's Codex has no catalog (run `codex` once)"""
-    user_codex = Path(str(spec["user_home"])) / ".codex"
+    users = user_codex(spec)
     try:
-        cache = json.loads((user_codex / MODELS_CACHE).read_text())
+        cache = json.loads((users / MODELS_CACHE).read_text())
         models = [{**m, "tool_mode": DIRECT} for m in cache["models"] if isinstance(m, dict)]
         if not models:
             raise ValueError("no model")
     except (OSError, ValueError, KeyError, TypeError) as e:
-        raise holder.HolderError("codex_catalog_missing", f"{user_codex / MODELS_CACHE}: {e}; "
+        raise holder.HolderError("codex_catalog_missing", f"{users / MODELS_CACHE}: {e}; "
                                  "run `codex` once so it writes its model catalog") from None
     home.mkdir(parents=True, exist_ok=True)
     zdotdir(home).mkdir(exist_ok=True)
     link = home / LOGIN_FILE
     if not link.is_symlink():
         link.unlink(missing_ok=True)
-        link.symlink_to(user_codex / LOGIN_FILE)
+        link.symlink_to(users / LOGIN_FILE)
     holder.write_json(home / CATALOG_FILE, {"models": models})
     (home / "hooks.json").write_text(hooks)
     (home / "config.toml").write_text(config_toml(spec, home))
