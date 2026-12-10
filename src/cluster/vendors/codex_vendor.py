@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Codex as a vendor (docs/vendors.md 5): the adapter the core calls. Sessions run on the holder
 (`codex_holder.py`); the facts it rests on are `codex.py`'s ASSUMPTIONS"""
 
@@ -48,16 +49,14 @@ class Codex(Vendor):
     background_wait = False
     live_resume = True
 
-    @property
-    def tree_roots(self) -> tuple[str, ...]:  # type: ignore[override]
-        """`.codex`: Codex loads a trusted project's configuration from it (the cluster runs no
-        tree trusted; the user's own Codex may)"""
-        return (".codex",)
+    #: `.codex`: Codex loads a trusted project's configuration from it (the cluster runs no
+    #: tree trusted; the user's own Codex may)
+    tree_roots = (".codex",)
 
-    def guarded_dirs(self, cluster_home: str, home: str) -> list[str]:
+    def guarded_dirs(self, cluster_home: str, home: str, env: Mapping[str, str]) -> list[str]:
         return [f"{cluster_home.rstrip('/')}/{codex.STATE_DIR}", f"{home.rstrip('/')}/.codex"]
 
-    def login_files(self, home: str) -> list[str]:
+    def login_files(self, home: str, env: Mapping[str, str]) -> list[str]:
         return [f"{home.rstrip('/')}/.codex/{codex.LOGIN_FILE}"]
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
@@ -229,3 +228,8 @@ def holder_row(d: Path) -> roster.Row | None:
 
 
 VENDOR = Codex()
+
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the hooks then allow nothing (`hook.complete`)
+END_OF_MODULE = True

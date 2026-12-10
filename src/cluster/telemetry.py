@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Review-efficiency telemetry per PR and per round of an order (design 2.5, `cluster report`)
 
 Everything here is derived from what the store already keeps; nothing is written. Finished
@@ -624,3 +625,7 @@ def _usd_sum(values: Iterable[float | None]) -> float | None:
     for v in values:
         acc = prices.add(acc, v)
     return acc
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

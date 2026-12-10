@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """How the supervisor starts sessions: one place for the flags it passes (`Runtime`), the
 merge queue's session seam (`SessionsAdapter`, `queuestate.Sessions`), and what a start that
 failed for a reason outside the session means for its order (`note_start_failure`).
@@ -76,7 +77,8 @@ def hook_selftest(cluster_bin: str, env: Mapping[str, str] | None = None,
         entries = harness.hook_entries(
             cluster_bin, str(home), SELFTEST_SESSION, role="worker",
             branch=f"work/{SELFTEST_CLUSTER}/{SELFTEST_TASK}", user_home=user_home,
-            config_dir=f"{user_home.rstrip('/')}/.claude")
+            config_dir=f"{user_home.rstrip('/')}/.claude",
+            guard=harness.guard_inputs(os.environ if env is None else env))
         command = entries["PreToolUse"][0]["hooks"][0]["command"]
         base = harness.scrub_env(dict(os.environ if env is None else env))
         cases = {
@@ -344,3 +346,7 @@ class SessionsAdapter:
         if not kept:
             worktrees.remove_task_worktree(conn, order_id, task_id,
                                            config=self.rt.claude_config, home=self.rt.home)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

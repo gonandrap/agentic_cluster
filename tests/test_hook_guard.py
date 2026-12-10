@@ -136,7 +136,7 @@ REFUSED: list[tuple[str, str]] = [
     ("'git' push origin main", "push_other_branch"),
     ("g''it pu\"sh\" origin ma\\in", "push_other_branch"),
     ("git push origin $'\\x6dain'", "push_other_branch"),
-    ("git push origin m{a,b}in", "push_other_branch"),
+    ("git push origin m{a,b}in", "push_unreadable"),
     ("git send-pack origin main", "push_plumbing"),
     ("git send-pack https://github.com/o/r HEAD:refs/heads/main", "push_plumbing"),
     ("git http-push https://x main", "push_plumbing"),

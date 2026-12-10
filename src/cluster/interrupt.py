@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """A child that did not finish, and this process's own stop request
 
 A `git` or `gh` killed by a signal (the service manager stopping the unit, an OOM kill, a
@@ -44,3 +45,7 @@ def stopping() -> bool:
 def reset() -> None:
     """A new loop in this process (tests run several): no stop requested"""
     _stop.clear()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

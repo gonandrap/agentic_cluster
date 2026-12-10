@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Workspace trust: the cluster's only write outside `$CLUSTER_HOME` (design 3.3)
 
 **Fact (probes, A):** `claude --bg` refuses an untrusted git directory. Before a session starts
@@ -293,3 +294,7 @@ def ensure_trusted(conn: sqlite3.Connection, order_id: str,
         isinstance(data.get("projects", {}).get(p), dict)
         and data["projects"][p].get(KEY) is True for p in rows), home)
     return added
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

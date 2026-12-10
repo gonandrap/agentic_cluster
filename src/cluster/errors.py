@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Errors a verb returns as `{ok: false, error, ...}` (design 2)"""
 
 from typing import Any
@@ -36,3 +37,7 @@ class IllegalTransition(ValueError):
     def __init__(self, machine: str, frm: str, to: str) -> None:
         super().__init__(f"{machine}: {frm} -> {to} is not a legal transition")
         self.machine, self.frm, self.to = machine, frm, to
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

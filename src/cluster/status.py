@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`status` (design 2.5): what the client, the lead and the UI read
 
 Never settings, env, prompts or transcript text.
@@ -167,3 +168,7 @@ def _status(conn: sqlite3.Connection, project: str | None,
     return {"ok": True, "contract": CONTRACT,
             "as_of": None if as_of is None else float(as_of[0]),
             "projects": {p: _project(conn, p, order_id, loop, lead) for p in projects}}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

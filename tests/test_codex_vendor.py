@@ -40,7 +40,7 @@ def test_registered_with_its_declarations():
     assert not V.background_wait and V.live_resume
     assert V.check_model("gpt-5.6-luna") and not V.check_model("opus")
     assert V.role_model("opus") == "" and V.role_model("gpt-6-luna") == "gpt-6-luna"
-    dirs, roots, logins = vendors.guarded("/ch", "/home/u")
+    dirs, roots, logins, _ = vendors.guarded("/ch", ["/home/u"], {})
     assert {"/ch/codex", "/home/u/.codex"} <= set(dirs)
     assert ".codex" in roots and "/home/u/.codex/auth.json" in logins
 

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The Codex self-test: Codex turns run only on a version it passed (docs/vendors.md 5.5)
 
 Codex updates on the user's machine, and a release could stop running the hook, stop asking
@@ -211,3 +212,8 @@ def run(env: Mapping[str, str], version: str) -> str | None:
         finally:
             r2.rpc.close()
     return None
+
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the hooks then allow nothing (`hook.complete`)
+END_OF_MODULE = True
