@@ -1,0 +1,452 @@
+"""What a holder vendor's pieces share (docs/vendors.md 5.1): the session directory a holder
+process owns, its start, message delivery, stop and remove; and, inside a holder, the one
+failure path, the in-process hooks, the pause and the transcript. Codex uses it; agy has its
+own copies (its holder was reworked in review meanwhile) and can move onto it.
+
+A holder is one process per session, `cluster <vendor>-holder <dir>`, that runs the vendor's
+long-lived mode and speaks its protocol. Its session directory `<dir>` holds:
+
+    launch.json   what the holder runs: identity, tree, model, effort, role prompt
+    state.json    what the holder reports: pid, the vendor's session id, busy/idle, a failure
+                  (the first one wins), `pause_pending` (a pause the store refused)
+    lock          held (flock) by the live holder alone: the session's liveness. Never passed
+                  to the vendor process (a CLI passes the fds it inherits on to its tools)
+    inbox/        messages for the session, one file each (`post`)
+    stop          asks the holder to stop
+    hooks.log     the tool call ids the PreToolUse hook saw (the holder's per-turn check)
+
+The vendor's session id is `state.json`'s `conversation_id`; the vendor process the holder
+started is `child_pgid` (its own process group) and `child_started` (its start time): a holder
+killed by SIGKILL leaves it running, and `reap_child` ends it (at a stop, and before a new
+holder starts another on the same directory).
+"""
+
+import fcntl
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+START_WAIT_S = 120.0
+STOP_GRACE_S = 20.0
+#: Gate 2's guard decision has the hook's deadline: past it, declined
+GATE_DEADLINE_S = 8.0
+#: How long a pause is retried (a busy store) before it is left to the supervisor
+PAUSE_RETRY_S = 30.0
+#: What the guard reads from the environment besides the identity (`guards.context`): taken
+#: once from the holder's own environment (the supervisor's) and given to both gates, so the
+#: hook and gate 2 guard the same set as a Claude session's hook
+GUARD_ENV_KEYS = ("CLAUDE_CONFIG_DIR", "CLUSTER_CONFIG_DIR", "XDG_CONFIG_HOME", "TMPDIR",
+                  "GH_CONFIG_DIR")
+
+
+class HolderError(Exception):
+    """A holder that could not start or take a message: a named failure"""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+def identity_env(cluster_home: str, session: str, role: str, branch: str,
+                 user_home: str) -> dict[str, str]:
+    """What the guard decides by (`guards.context`): the session's identity"""
+    return {"CLUSTER_HOME": cluster_home, "CLUSTER_SESSION": session, "CLUSTER_ROLE": role,
+            "CLUSTER_BRANCH": branch, "CLUSTER_USER_HOME": user_home, "HOME": user_home}
+
+
+def guard_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """The `GUARD_ENV_KEYS` of `environ` that are absolute paths"""
+    return {k: environ[k] for k in GUARD_ENV_KEYS if environ.get(k, "").startswith("/")}
+
+
+def spec_env(spec: Mapping[str, Any]) -> dict[str, str]:
+    """What the guard decides by for the session a launch spec describes: its `guard_env`
+    (written by the holder at its start), then its identity"""
+    extra = spec.get("guard_env") or {}
+    return {**{k: str(v) for k, v in extra.items() if k in GUARD_ENV_KEYS},
+            **identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
+                           str(spec["role"]), str(spec["branch"]), str(spec["user_home"]))}
+
+
+def cluster_argv(cluster_bin: str) -> list[str]:
+    """`cluster` as the composed `cluster_bin` names it when that is an executable path, else
+    this Python running the package (isolated: the tree's files are never imported)"""
+    if os.path.isabs(cluster_bin) and os.access(cluster_bin, os.X_OK):
+        return [cluster_bin]
+    return [sys.executable, "-I", "-m", "cluster"]
+
+
+def within_deadline(fn: Callable[[], str | None], what: str) -> str | None:
+    """`fn()` (a gate's answer: None allows) under `GATE_DEADLINE_S`; past it, a refusal. The
+    thread is left to finish on its own; its answer is never used"""
+    box: list[str | None] = []
+    t = threading.Thread(target=lambda: box.append(fn()), daemon=True)
+    t.start()
+    t.join(GATE_DEADLINE_S)
+    if not box:
+        return f"over_budget: {what} did not decide within {GATE_DEADLINE_S:g}s"
+    return box[0]
+
+
+# -- the session directory
+
+
+def alive(d: Path) -> bool:
+    """A holder holds the session's lock"""
+    try:
+        fd = os.open(d / "lock", os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def take_lock(d: Path, wait: float = 2.0) -> int | None:
+    """The session's lock for this holder's whole life (never inherited: a child is spawned
+    without it); None when another holder holds the session"""
+    fd = os.open(d / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+    return fd
+
+
+def post(d: Path, text: str) -> None:
+    """A message for the session: one inbox file, written whole (temp file and rename)"""
+    inbox = d / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    name = f"{time.time_ns():020d}-{os.getpid()}"
+    tmp = inbox / f".{name}.tmp"
+    tmp.write_text(text)
+    os.replace(tmp, inbox / f"{name}.msg")
+
+
+def start_holder(d: Path, launch: Mapping[str, Any], prompt: str, env: Mapping[str, str], *,
+                 cli: str, verb: str) -> None:
+    """Write the launch, post the first prompt, start the holder; return once the vendor gave
+    its session id"""
+    if alive(d):
+        raise HolderError("start_failed", f"a holder already runs for {d.name}")
+    _write_launch(d, launch, conversation=None)
+    post(d, prompt)
+    _spawn(d, launch, env, cli=cli, verb=verb)
+    _wait(d, lambda s: bool(s.get("conversation_id")), verb)
+
+
+def deliver(d: Path, message: str, env: Mapping[str, str], *, cli: str, verb: str,
+            launch: Mapping[str, Any] | None = None, conversation: str | None = None) -> None:
+    """A message for the session (with a new launch, when given). No live holder: one is
+    started, which resumes the vendor's session; return once it is ready"""
+    if launch is not None:
+        _write_launch(d, launch, conversation)
+    post(d, message)
+    if not alive(d):
+        state = read_json(d / "state.json")
+        state.pop("ready_at", None)
+        earlier = state.pop("failure", None)  # the last holder's: never read as this start's
+        if earlier:
+            state["earlier_failure"] = earlier
+        write_json(d / "state.json", state)
+        _spawn(d, read_json(d / "launch.json"), env, cli=cli, verb=verb)
+        _wait(d, lambda s: bool(s.get("ready_at")), verb)
+
+
+def stop_holder(d: Path, wait: float) -> bool:
+    """Ask the holder to stop (it ends the turn and its own child); True once its lock is free
+    and the child's process group is empty. A holder that died (SIGKILL) leaves its child
+    running: that group is ended here"""
+    if alive(d):
+        (d / "stop").write_text("")
+        deadline = time.monotonic() + max(wait, 0.0)
+        while alive(d):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    return reap_child(d)
+
+
+def start_time(pid: int) -> str | None:
+    """A live process's start time, as `ps` prints it (None: no such process). The one place
+    a holder reads `ps`: telling the recorded child from a later process with its pid"""
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=5, env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.strip() or None
+
+
+def _group_live(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False  # a group of another user: not the child a holder started
+    return True
+
+
+def reap_child(d: Path, grace: float = 5.0) -> bool:
+    """End what is left of the child a holder started (`child_pgid`, `child_started`): its
+    process group, SIGTERM then SIGKILL. True once the group is empty, or is proven not that
+    child's: a group whose leader runs with another start time is another group. A live group
+    whose leader's start time is not known is taken as the child's, and ended"""
+    state = read_json(d / "state.json")
+    pgid, started = state.get("child_pgid"), state.get("child_started")
+    if not isinstance(pgid, int) or pgid <= 1 or not _group_live(pgid):
+        return True
+    leader = start_time(pgid)
+    if isinstance(started, str) and leader is not None and leader != started:
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+        deadline = time.monotonic() + grace
+        while _group_live(pgid):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        else:
+            return True
+    return not _group_live(pgid)
+
+
+def remove_holder(d: Path) -> bool:
+    """Stop, then delete the session directory (the vendor's state in it included); the
+    transcript is kept (usage is counted after a remove)"""
+    if not stop_holder(d, STOP_GRACE_S):
+        return False
+    shutil.rmtree(d, ignore_errors=True)
+    return not d.exists()
+
+
+def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str], *, cli: str,
+           verb: str) -> None:
+    """`cluster <verb> <dir>`, detached in its own session; the holder takes its lock or exits
+    (another holder runs)"""
+    if shutil.which(cli, path=env.get("PATH")) is None:
+        raise HolderError("cli_missing", f"{cli} is not on PATH")
+    (d / "stop").unlink(missing_ok=True)
+    with open(d / "holder.log", "ab") as log:
+        subprocess.Popen([*cluster_argv(str(launch.get("cluster_bin") or "")), verb, str(d)],
+                         cwd=str(d), env=dict(env), stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=log, start_new_session=True)
+
+
+def _wait(d: Path, ready: Callable[[dict[str, Any]], bool], verb: str) -> None:
+    """Until `ready(state)`, or the holder's failure; a holder that never comes is stopped"""
+    deadline = time.monotonic() + START_WAIT_S
+    seen_alive = False
+    while True:
+        state = read_json(d / "state.json")
+        failure = state.get("failure")
+        if isinstance(failure, dict) and not alive(d):
+            raise HolderError(str(failure.get("code") or "start_failed"),
+                              str(failure.get("detail") or ""))
+        if ready(state) and alive(d):
+            return
+        seen_alive = seen_alive or alive(d)
+        if time.monotonic() >= deadline or (seen_alive and not alive(d)):
+            stop_holder(d, STOP_GRACE_S)
+            raise HolderError("start_failed", f"the {verb} did not start: "
+                              + _tail(d / "holder.log"))
+        time.sleep(0.05)
+
+
+def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) -> None:
+    """The launch; a new holder's earlier failure is kept as `earlier_failure`, never read as
+    this start's"""
+    d.mkdir(parents=True, exist_ok=True)
+    state = read_json(d / "state.json")
+    if conversation:
+        state["conversation_id"] = conversation
+    earlier = state.pop("failure", None)
+    if earlier:
+        state["earlier_failure"] = earlier
+    write_json(d / "launch.json", dict(spec))
+    write_json(d / "state.json", state)
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_json(path: Path, data: Mapping[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def _tail(path: Path) -> str:
+    try:
+        return path.read_text()[-300:].strip()
+    except OSError:
+        return ""
+
+
+def hook_log(d: str | Path) -> dict[str, str]:
+    """`hooks.log`: tool call id -> the hook's decision (the last line for an id)"""
+    hooked: dict[str, str] = {}
+    try:
+        for line in (Path(d) / "hooks.log").read_text().splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                hooked[parts[0]] = parts[2]
+    except OSError:
+        pass
+    return hooked
+
+
+def mail_of(post_tool_output: str) -> list[str]:
+    """The mail a PostToolUse delivered (its `additionalContext` lines)"""
+    found = []
+    for line in post_tool_output.splitlines():
+        try:
+            context = json.loads(line)["hookSpecificOutput"]["additionalContext"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if isinstance(context, str) and context:
+            found.append(context)
+    return found
+
+
+# -- inside a holder
+
+
+class Base:
+    """A holder's state, transcript and its ONE failure path. A subclass sets `pausing` (the
+    failures that pause the order: a gate or a check failed, or the vendor is unverified;
+    anything else is a session failure the supervisor treats as a crash) and `kill_child`"""
+
+    pausing: frozenset[str] = frozenset()
+    name = "holder"
+
+    def __init__(self, d: Path) -> None:
+        self.d = d
+        self.spec: dict[str, Any] = read_json(d / "launch.json")
+        self.state: dict[str, Any] = read_json(d / "state.json")
+        earlier = self.state.pop("failure", None)  # a previous holder's: kept, never reused
+        if earlier:
+            self.state["earlier_failure"] = earlier
+        self.stopping = False
+
+    def save(self, **fields: Any) -> None:
+        self.state.update(fields)
+        write_json(self.d / "state.json", self.state)
+
+    def record(self, entry: Mapping[str, Any]) -> None:
+        """One canonical transcript line"""
+        path = Path(self.spec["transcript"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps({**entry, "timestamp": datetime.now(UTC).isoformat()}) + "\n")
+
+    def hook(self, session_id: str | None, event: str, extra: Mapping[str, Any]) -> str:
+        """The canonical hook `event` in-process (PostToolUse, Stop); its stdout"""
+        from .. import hook
+
+        payload = {"hook_event_name": event, "session_id": session_id,
+                   "cwd": self.spec["cwd"], "transcript_path": self.spec["transcript"],
+                   "agent_type": f"cluster-{self.spec['role']}", **extra}
+        out, err = io.StringIO(), io.StringIO()
+        hook.run([event], json.dumps(payload), spec_env(self.spec), out, err,
+                 check_agent=hook._check_agent)
+        if err.getvalue():
+            print(f"hook {event}: {err.getvalue().strip()}", file=sys.stderr)
+        return out.getvalue()
+
+    def record_failure(self, code: str, detail: str) -> bool:
+        """THE place a failure is recorded: `state.json`, atomically; the first one of this
+        holder wins, a later one is listed after it and never replaces it. True when this one
+        is the recorded one"""
+        failure = {"code": code, "detail": detail[:300], "at": time.time(),
+                   "holder": os.getpid()}
+        if self.state.get("failure"):
+            later = list(self.state.get("later_failures") or [])[:9]
+            self.save(later_failures=[*later, failure])
+            return False
+        self.save(failure=failure)
+        return True
+
+    def fail(self, code: str, detail: str) -> None:
+        """A failed check: recorded, the child's process group killed at once, the order
+        paused when the failure is a pausing one"""
+        first = self.record_failure(code, detail)
+        self.stopping = True
+        self.kill_child()
+        if first and code in self.pausing:
+            self.pause_retried(code, detail)
+
+    def kill_child(self) -> None:
+        raise NotImplementedError
+
+    def pause_retried(self, reason: str, detail: str) -> None:
+        """`pause`, retried for `PAUSE_RETRY_S`; still failing: `pause_pending` in
+        `state.json`, which the supervisor acts on"""
+        deadline = time.monotonic() + PAUSE_RETRY_S
+        wait = 0.2
+        while True:
+            try:
+                self.pause(reason, detail)
+                self.save(pause_pending=None)
+                return
+            except Exception as e:  # noqa: BLE001 - the store may be busy; retried, then left
+                if time.monotonic() >= deadline:
+                    self.save(pause_pending={"code": reason, "detail": detail[:300],
+                                             "error": f"{type(e).__name__}: {e}"[:300]})
+                    print(f"{self.name}: pause failed: {e}", file=sys.stderr)
+                    return
+                time.sleep(wait)
+                wait = min(wait * 2, 3.0)
+
+    def pause(self, reason: str, detail: str) -> None:
+        """Pause the session's order (`reason`), with one event naming the failure"""
+        from .. import commands_apply as capply
+        from .. import db, events, home
+        from ..orders import order_row
+
+        path = home.db_path(Path(self.spec["cluster_home"]))
+        if not path.is_file():
+            return  # no store: never created here
+        conn = db.connect(path)
+        try:
+            with db.write(conn):
+                row = conn.execute("SELECT order_id FROM sessions WHERE session_id = ?",
+                                   (self.spec["session_id"],)).fetchone()
+                if row is None:
+                    return
+                events.append_for_order(conn, "guard_refused", row["order_id"],
+                                        session_id=self.spec["session_id"], rule=reason,
+                                        tool=None, detail=detail[:300])
+                capply.pause_order(conn, order_row(conn, row["order_id"]), reason, db.now(),
+                                   {"detail": detail[:300]})
+        finally:
+            conn.close()
