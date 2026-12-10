@@ -128,19 +128,45 @@ reads the arguments as git's and as gh's to find a push or a merge, and that gue
 main. `[[ ... ]]` is a test and a `for`/`select` list is a list of words: neither has a program,
 and their substitutions are checked as commands.
 
-**V18. A brace expansion is never judged by the words it makes.** Whether a word holds one is
-read from its source as the shell quotes it, in one pass: an unquoted `{` with an unquoted `,` or
-`..` before its `}` (`{a,b}`, `{1..3}`, a later group after an unbalanced `{` too). A quoted or
-escaped brace or comma, gh's own `{owner}` and `${x,,}` are none. The guard does not emulate the
-expansion to decide what runs: emulating the shell is where guard and shell disagree. So:
-- it is refused in the program word, in any word a wrapper or runner takes for a program
-  (`env`, `command`, `exec`, `xargs`, `find -exec`...), in gh's words and git's subcommand
-  (`program_unreadable`, `gh_unreadable`, `git_unreadable`), and anywhere in what a shell `-c`
-  or `eval` runs (`generated_code`);
-- in an unknown program's arguments it is read like an unreadable word: refused on a line naming
-  a guarded action (`uv run {g,x}it push`), allowed otherwise (`uv run pytest tests/{a,b}.py`);
-- as a path argument (`cp a.py{,.bak}`, `mkdir -p src/{a,b}`), each variant is read as a path,
-  as on main, with quoted braces expanded too (a superset of the shell's).
+**V18. A brace expansion is judged only where the guard makes it exactly.** Whether a word
+holds one is read from its source as the shell quotes it, in one pass: an unquoted `{` with an
+unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`). Only an unescaped, unquoted `$` right
+before a `{` opens a parameter (`${x,,}` is none, `\${a,b}` is one: bash and zsh print `$a $b`).
+What is inside `$(...)`, `$((...))` or backquotes is a command of its own, checked on its own.
+A quoted or escaped brace or comma, gh's own `{owner}`, awk's `'{print $1}'` and find's `{}` are
+none. As defense in depth, a word with an unquoted, unescaped `{` that is neither a brace
+expansion nor proven literal is refused (`path_unreadable`). Proven literal, as checked in bash
+3.2 and `zsh -f`: a `{` with no unquoted `}` after it (`{a,b`), and a group with no `,` and no
+`..` anywhere in its source, quoted or not (`{}`, `{a}`, `{owner}`). So `{a','b}` is refused
+though both shells print `{a,b}`. Emulating the shell
+where it cannot be done exactly is where guard and shell disagree. The guard expands a brace
+only from plain source: no quote, escape, `$` or backquote, balanced braces nested at most 8
+deep. It handles `,` lists and `a..b` sequences of numbers or letters, reads a group with
+neither as literal, and makes at most 1,024 words. A step (`{1..5..2}`) or zero padding
+(`{01..03}`) is refused: bash 3.2 leaves them literal and zsh makes them. `~` is read in each word
+after the brace step, as bash and zsh do (`{~/x,y}` is `$HOME/x` and `y`). `~name`, `~+` and
+`~-` there are not read. A brace it cannot make exactly is never judged by an approximation.
+Then:
+- In the program word, and in any word a wrapper or runner takes for a program, a brace is
+  refused (`program_unreadable`). In what a shell `-c`, `eval` or `env -S` runs, it is refused
+  too (`generated_code`).
+- Every word is read as a path in each word its brace makes, for any program. So
+  `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
+  refused (`credentials`). A word whose brace the guard cannot make exactly is refused for any
+  program (`path_unreadable`): `cat {~/.ssh/id_ed25519,"x,y"}`, `cat {$HOME/x,y}`,
+  `cp f {a\,b}`, `cat {x{a,b}`.
+- A brace in a redirection target is refused: zsh writes to every word it makes (multios), and
+  bash refuses the redirection.
+- A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
+  are replaced by the words the brace makes, and each is judged as if written plainly: option,
+  read and write alike (`rm {-rf,/}` is `rm -rf /`).
+- Elsewhere a brace word is a word the guard cannot read, as `$x` is. Its text keeps only the
+  literal part before the first `{` (`--no-{verify,x}` is `--no-` and something unknown).
+  Every check that needs a readable word then applies: git's and gh's verbs, push refs
+  (`push_unreadable`), `security`'s command, option words. Refusing checks also try every
+  word the brace makes (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's
+  verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
+  judged as above.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
@@ -224,6 +250,13 @@ has a size. Over any of them the call is refused (`over_budget`). A watchdog thr
 holds the hook's deadline (`guards.HOOK_DEADLINE_S`): it writes the refusal and exits 2 even when
 the decision is stuck in a system call no signal interrupts (a hung network mount, an automount
 listed by a glob such as `/*/*`).
+
+The upgrade swap hold (#67: the hook command waits, at most 15 s, while `upgrade.swap` is present)
+is a shell prefix that runs before the hook process starts. The watchdog starts inside
+`hook.main`, so the hold never counts against the deadline. A call held longer than 8 s is
+decided normally once the new package is in place. The hold does not lift the deadline either:
+the guard's own run still has its full 8 s. The watchdog's refusal exits 2, which the
+allow-exit protocol (`CLUSTER_HOOK_ALLOW_EXIT`) reads as a refusal.
 
 **V25. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
 the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clusters>/<id>/wt/

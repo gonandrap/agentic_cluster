@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Who is calling a session verb (design 2.2, 3.7)
 
 A session cannot be trusted to state its own role. PreToolUse writes a `verb_calls` record
@@ -273,3 +274,7 @@ def require_role(conn: sqlite3.Connection, caller: Caller, verb: str,
     if caller.role not in allowed:
         record_refusal(conn, verb, "verb_role", caller.session_id, now)
         raise VerbError("role_refused", role=caller.role, verb=verb, allowed=sorted(allowed))
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

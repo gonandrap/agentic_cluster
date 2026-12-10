@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Session CLIs ("vendors", docs/vendors.md): the interface the core calls a session's CLI
 through, and the registry it picks one from by `orders.vendor` / `sessions.vendor`
 
@@ -178,3 +179,6 @@ def for_teardown(row: Any) -> Vendor | None:
     found = REGISTERED.get(row["vendor"] or DEFAULT)
     return None if found is None else found()
 
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

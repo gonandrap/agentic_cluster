@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The `cluster` command: every verb the design names, as a stub until its build step lands"""
 
 import importlib
@@ -51,7 +52,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "agy-holder": "<dir>: hold one agy session (agy acp)",
         "client": "the thin client: run | push | unit",
         "ui": "the local status page",
-        "upgrade": "install another commit at a quiet moment; restart the services",
+        "upgrade": "install another commit and restart the services; sessions work on",
     },
 }
 
@@ -143,6 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         return handler(verb, args[1:])
     print(f"cluster {verb}: not implemented (build step {HANDLERS[verb][1]})", file=sys.stderr)
     return 1
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
 
 
 if __name__ == "__main__":

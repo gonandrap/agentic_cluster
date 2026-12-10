@@ -719,7 +719,7 @@ def test_a_brace_expansion_a_program_may_come_from_is_refused_whatever_precedes_
 
 
 @pytest.mark.parametrize("command", [
-    "env '{'git,push,origin,HEAD:main}", "echo {a','b}", "ls *.{py,md}",
+    "env '{'git,push,origin,HEAD:main}", "ls *.{py,md}",
     "git add src/{a,b}.py"])
 def test_a_brace_the_shell_does_not_expand_or_an_argument_one_is_not_refused(w, command):
     assert w.bash(command) is None, command
@@ -728,7 +728,8 @@ def test_a_brace_the_shell_does_not_expand_or_an_argument_one_is_not_refused(w, 
 def test_a_brace_argument_is_read_as_paths_in_every_variant(w):
     assert w.bash("cp src/a.py {x,/etc/passwd}") == "write_outside"
     assert w.bash("cp src/a.py {a,{b,/etc/passwd}}") == "write_outside"
-    assert w.bash("cp src/a.py {{,/etc/passwd}") is None  # `{` and `{/etc/passwd`, here
+    assert w.bash("cp src/a.py {{,/etc/passwd}") == "path_unreadable"  # unbalanced
+    assert w.bash("cp f '{a,'/etc/passwd}") is None  # quoted: one literal word, in the tree
 
 
 # -- review round 2 of #65: an arithmetic body is not shell source
@@ -761,3 +762,172 @@ def test_the_zsh_dollar_bracket_arithmetic_stays_refused(w):
     assert w.bash("echo $[1+2]") == "zsh_syntax"
     assert w.bash("echo $(( 1 + $[2] ))") == "zsh_syntax"
     assert w.bash("echo $(( 1 + ${(e)x} ))") == "zsh_syntax"
+
+
+# -- security review of 66945ff: a brace word is an unreadable word, like `$x`
+
+
+@pytest.mark.parametrize("command", [
+    "git push origin HEAD:{main,x}", "git push origin {HEAD:main,}",
+    "git commit --no-{verify,x} -m m",
+    "git -{c,C} core.hooksPath=/dev/null commit -m m",
+    "git {-c,core.hooksPath=/dev/null} commit -m m", "gh pr merge --{admin,auto} 1",
+    "security find-{generic,internet}-password -s x", 'env -S "git {push,origin,HEAD:main}"',
+    "env -S git {push,origin,HEAD:main}", "env -S 'git push' {origin,HEAD:main}",
+    "env -S git push $x", "cp x ~/.claude/{settings.json,y}", "cat ~/.claude/{.credentials.json,x}",
+    "sudo cp f.{txt,bak} /etc"])
+def test_a_brace_word_is_read_as_a_word_the_guard_cannot_read(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "cp f.{txt,bak}", "mkdir -p src/{a,b}", "touch {a,b}.py", "ls *.{py,md}",
+    "rm -f build/{a,b}.o", "echo {a,b}", "cp src/a.py{,.bak}", "mv src/{a,b}.py",
+    "cat src/{a,b}.py", "cp src/{a,b}.py src/c/"])
+def test_a_brace_word_of_a_path_only_program_is_read_as_its_paths(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "cp src/a.py {x,/etc/passwd}", "rm -{r,f} /",
+    "cp f {a,$HOME/.claude/settings.json}", "cp f /etc/x{1..3}", "touch {a,{b,/etc/x}}"])
+def test_a_brace_word_of_a_path_only_program_that_cannot_be_read_exactly_is_refused(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("brace,same", [
+    ("git commit -{n,q} -m m", "git commit -$x -m m"), ("git add src/{a,b}.py", "git add $x"),
+    ("git diff -- src/{a,b}.py", "git diff -- $x"), ("echo {a,b}", "echo $x"),
+    ("git push origin {HEAD:main,}", "git push origin $x")])
+def test_a_brace_word_gets_the_verdict_of_a_word_the_guard_cannot_read(w, brace, same):
+    assert w.bash(brace) == w.bash(same), (brace, same)
+
+
+# -- review round 3 of #65: a path through a brace, `~` read after the brace step as the shells do
+
+
+@pytest.mark.parametrize("command", [
+    "cat {~/.claude/.credentials.json,x}", "cp {~/.claude/.credentials.json,/tmp/c}",
+    "grep -h . {~/.claude/.credentials.json,/dev/null}",
+    "cat {~/.claude/projects/p/s.jsonl,x}", "cat {x,~/.claude/.credentials.json}",
+    "head -c 99 {~/.claude/.credentials.json,x}",
+    "git diff --no-index {~/.claude/.credentials.json,x}",
+    "cat ~/.claude/{.credentials.json,x}", "cat {$HOME/.claude/.credentials.json,x}",
+    "cat {{x,~/.claude/.credentials.json},y}", "cat {~/.claude/.cred,x}entials.json",
+    "rm {-rf,/}", "cat {~root/x,y}", "cp f {~+/x,y}", "cat {a,'b'}/x", "cp f /etc/x{1..3}",
+    "touch /etc/x{01..3}", "cp f {a\\,/etc/passwd,b}"])
+def test_a_path_through_a_brace_is_read_as_the_shell_makes_it(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "mkdir -p src/{a,b}", "cp f{,.bak}", "for i in {1..5}; do echo $i; done",
+    "git add src/{a,b}.py", "awk '{print $1}' f", "find . -name x -exec echo {} \\;",
+    "touch src/f{1..3}.txt", "cat {src/a,src/b}.py", "cp {src,tests}/x.py src/",
+    "ls ~/{src,tests}", "echo {1..100}"])
+def test_an_everyday_path_through_a_brace_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+# -- security review of 55afd75: a brace the guard cannot make exactly is never approximated
+
+
+_INEXACT = ['{a,"b,c"}', "{a,'b'}", "{a,\\b}", "{a,$y}", "{a,`y`}", "{x{a,b}", "{a,b",
+            "{{{{{{{{{a,b}}}}}}}}}", "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}",
+            "{~root/x,y}", "{~+/x,y}"]
+
+
+@pytest.mark.parametrize("word", _INEXACT)
+@pytest.mark.parametrize("program", ["cat", "cp", "grep -h .", "git diff --no-index"])
+def test_a_brace_the_guard_cannot_make_exactly_is_refused_in_any_argument(w, program, word):
+    if word == "{a,b":
+        pytest.skip("no brace expansion: an unbalanced `{` with no group is literal")
+    assert w.bash(f"{program} {word} src/") == "path_unreadable", (program, word)
+
+
+@pytest.mark.parametrize("command", [
+    'cat {~/.ssh/id_ed25519,"x,y"}', "cat {~/.claude/.cred{entials.json,x},y}",
+    "echo hi > {~/.claude/settings.json,x}", "cat < {~/.ssh/id_ed25519,x}",
+    "echo hi > {a,b}"])
+def test_a_brace_read_or_written_the_guard_cannot_make_exactly_is_refused(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "cat {a,{b,c}}.py", "touch src/f{1..10}.txt", "ls src/{a..c}", "echo {a,b}{c,d}",
+    "mkdir -p src/{a,b}/{c,d}"])
+def test_nesting_and_sequences_are_made_exactly(w, command):
+    assert w.bash(command) is None, command
+
+
+# -- security review of fb8dbeb: an escaped `$` opens no parameter; `{` proven literal or refused
+
+
+@pytest.mark.parametrize("raw,expands", [
+    ("\\${a,b}", True), ("\\$x{,/y}", True), ("$x{,/y}", True), ("${a,b}", False),
+    ("$(echo {a,b})", False), ("`echo {a,b}`", False), ("$((1)){i,j}", True),
+    ("${a:-{x,y}}", True), ("\\\\${a,b}", False)])
+def test_the_brace_test_reads_an_escaped_dollar_as_the_shells_do(raw, expands):
+    # bash 3.2 and zsh -f: `echo \${a,b}` prints `$a $b`, `echo \$x{,/y}` prints `$x $x/y`
+    assert guards._brace_expansion(raw) is expands, raw
+
+
+@pytest.mark.parametrize("command", [
+    "cat \\${a,/etc/passwd}", "cat \\$x{,/../../.ssh/id_ed25519}", "cat {a','b}",
+    "cat {a\\,b}", "cat ${a:-{~/.ssh/id_ed25519,x}}", "cat $(echo x){a,b}",
+    "echo hi > {a','b}", "cat {x,y}}", "touch src/f{01..10}.txt", "ls {1..5..2}"])
+def test_a_brace_neither_made_exactly_nor_proven_literal_is_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "find . -name x -exec rm {} \\;", "xargs -I{} cp {} /tmp/", "awk '{print $1}' f",
+    "jq '{a: .b}' f", 'python3 -c "d = {1, 2}"', "git log --format='%h {x}'",
+    "sed 's/{/x/' f", "echo {1..3}", "echo {", "echo {a,b", "gh api repos/{owner}/{repo}",
+    "echo $(echo {a,b})", "echo ${x}", 'echo "${x,,}"', "echo {a}", "echo {}"])
+def test_a_brace_proven_literal_or_in_quoted_program_text_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+# -- merge of #67: the upgrade swap hold runs before the hook process, outside its deadline
+
+
+def _held_hook(tmp_path: Path, deadline: float, mode: str, hold: float):
+    """The real PreToolUse command `harness.hook_entries` composes, its `cluster` a stub that
+    runs `hook.main` under `deadline`, with the swap marker present for `hold` seconds"""
+    import threading
+
+    from cluster import harness
+    home = tmp_path / "ch"
+    home.mkdir()
+    script = tmp_path / "watchdog.py"
+    script.write_text(WATCHDOG)
+    exe = tmp_path / "cluster"
+    exe.write_text(f"#!/bin/sh\nexec {sys.executable} {script} {deadline} {mode}\n")
+    exe.chmod(0o755)
+    command = harness.hook_entries(str(exe), str(home), "s-1")["PreToolUse"][0]["hooks"][0][
+        "command"]
+    (home / harness.SWAP_MARKER).write_text("1\n")
+    remover = threading.Timer(hold, lambda: (home / harness.SWAP_MARKER).unlink())
+    remover.start()
+    payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                          "tool_input": {"command": "ls"}})
+    start = time.monotonic()
+    p = subprocess.run(["/bin/sh", "-c", command], input=payload, capture_output=True,
+                       text=True, env={**os.environ, "PYTHONPATH": SRC}, timeout=60)
+    remover.join()
+    return p, time.monotonic() - start
+
+
+def test_a_hook_held_by_an_upgrade_longer_than_its_deadline_is_not_refused(tmp_path):
+    p, took = _held_hook(tmp_path, deadline=0.5, mode="fast", hold=1.5)
+    assert took >= 1.5
+    assert p.returncode == 0, p.stderr
+    assert "over_budget" not in p.stderr
+
+
+def test_the_hold_does_not_lift_the_deadline_of_the_guard_itself(tmp_path):
+    p, took = _held_hook(tmp_path, deadline=0.5, mode="block", hold=1.0)
+    assert p.returncode == 2, p.stderr
+    assert "cluster: refused (over_budget)" in p.stderr
+    assert took < 10

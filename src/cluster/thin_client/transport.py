@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """How the client reaches the cluster and GitHub: public verbs and `gh`, nothing else
 
 The client stands in for a future external client, so it never opens the store: every read
@@ -114,3 +115,7 @@ class GhCli:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return 127, "", str(exc)
         return p.returncode, p.stdout, p.stderr
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

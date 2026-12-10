@@ -103,6 +103,13 @@ def cluster_home(tmp_path, monkeypatch) -> Path:
         monkeypatch.delenv(var)
     home = tmp_path / "cluster-home"
     monkeypatch.setenv("CLUSTER_HOME", str(home))
+    # the process table `units.claude_in_units` reads: empty, unless a test fakes one (the
+    # host's own `claude` processes never decide a test)
+    from cluster import units
+
+    proc = tmp_path / "fake-proc"
+    proc.mkdir(exist_ok=True)
+    monkeypatch.setattr(units, "PROC_ROOT", proc)
     return home
 
 

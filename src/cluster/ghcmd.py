@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Every `gh` call the merge queue makes, through one thin wrapper (design 3.10)
 
 - argv only, never a shell; `--repo <owner/name>` is always added here and may not be passed in;
@@ -270,3 +271,7 @@ def required_checks(rollup: list[dict[str, Any]] | None, names: Sequence[str]
     failing = [n for n in names if states.get(n) == "fail"]
     waiting = [n for n in names if states.get(n) != "pass" and n not in failing]
     return ("red" if failing else "pending" if waiting else "green"), failing, waiting
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

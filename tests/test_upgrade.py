@@ -14,7 +14,7 @@ import pytest
 import rows
 
 from cluster import commands_apply as ca
-from cluster import db, doctor, procs, schema, units, upgrade
+from cluster import db, doctor, harness, procs, schema, units, upgrade
 from cluster.cli import main
 
 OLD = "a" * 40
@@ -53,6 +53,19 @@ class FakeHost:
         self.keeps_old: set[str] = set()
         self.pid = {u: 100 + i for i, u in enumerate((SUP, CLI, UI))}
         self.runs = {u: commit for u in self.units}  # the commit each unit's process runs
+        #: the staged build (`env UV_TOOL_DIR=... uv tool install`): seconds it takes, the
+        #: commits whose stage fails, and the commits staged so far
+        self.stage_s = 0.0
+        self.fail_stage: set[str] = set()
+        self.staged: list[str] = []
+        #: whether `upgrade.swap` was present during each live install, by commit
+        self.marker_seen: dict[str, bool] = {}
+        self.home: Path | None = None
+        #: the schema version the staged build's interpreter reports
+        self.target_schema: int | None = schema.SCHEMA_VERSION
+        #: a stage writes a uv tool directory on disk (an entry point, `direct_url.json`),
+        #: each entry point a script printing its commit: `cluster_bin` can be flipped to it
+        self.real_stage = False
 
     def sleep(self, seconds: float) -> None:
         self.t += seconds
@@ -110,11 +123,32 @@ class FakeHost:
                     self.tick_at = self.t + 1
                 return 0, "", ""
             raise AssertionError(argv)
+        if argv[0] == "env":
+            assert argv[1].startswith("UV_TOOL_DIR=") and argv[2].startswith("UV_TOOL_BIN_DIR=")
+            assert argv[3:7] == ["uv", "tool", "install", "--force"]
+            assert "/versions/" in argv[1]
+            sha = argv[7].rsplit("@", 1)[1]
+            self.t += self.stage_s  # the download and the build
+            self.hook(f"stage {sha}")
+            if sha in self.fail_stage:
+                return 1, "", "network unreachable"
+            self.staged.append(sha)
+            if self.real_stage:
+                fake_tool_dir(Path(argv[1].split("=", 1)[1]), Path(argv[2].split("=", 1)[1]),
+                              FULL.get(sha, sha))
+            return 0, "", ""
+        if argv[0].endswith("/bin/python"):
+            assert "/versions/" in argv[0] and "schema.SCHEMA_VERSION" in argv[-1]
+            if self.target_schema is None:
+                return 1, "", "ModuleNotFoundError: No module named 'cluster'"
+            return 0, f"{self.target_schema}\n", ""
         if argv[0] == "uv":
             assert argv[:4] == ["uv", "tool", "install", "--force"]
             spec = argv[4]
             assert spec.startswith(f"git+{URL}@")
             sha = spec.rsplit("@", 1)[1]
+            if self.home is not None:
+                self.marker_seen[sha] = (self.home / "upgrade.swap").exists()
             self.hook(f"install {sha}")
             if sha in self.fail_install:
                 return 1, "", "resolution failed"
@@ -155,6 +189,35 @@ class FakeHost:
         return self.up(SUP) and self.up(CLI)
 
 
+#: short commit -> the full one a stage records (`direct_url.json`)
+FULL = {NEW[:9]: NEW}
+
+
+#: commits staged as packages from before the explicit-allow hook protocol
+PRE_PROTOCOL: set[str] = set()
+
+
+def fake_tool_dir(tools: Path, bin_dir: Path, commit: str) -> None:
+    """What `uv tool install` writes: the package's env with its entry point and
+    `direct_url.json`, and the entry point's symlink in the bin directory; the package's
+    `hook.py` starts with the protocol header unless the commit is in `PRE_PROTOCOL`"""
+    env = tools / upgrade.TOOL_NAME
+    site = env / "lib" / "python3.12" / "site-packages"
+    info = site / "agentic_cluster-0.1.0.dist-info"
+    info.mkdir(parents=True)
+    (site / "cluster").mkdir()
+    (site / "cluster" / "hook.py").write_text(
+        ("" if commit in PRE_PROTOCOL else harness.PROTOCOL_HEADER + "\n") + '"""hook"""\n')
+    (info / "direct_url.json").write_text(json.dumps(
+        {"url": URL, "vcs_info": {"vcs": "git", "commit_id": commit}}))
+    entry = env / "bin" / "cluster"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(f"#!/bin/sh\necho {commit}\n")
+    entry.chmod(0o755)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "cluster").symlink_to(entry)
+
+
 def once(fn: Callable[[], None]) -> Callable[[], None]:
     done: list[int] = []
 
@@ -174,6 +237,7 @@ def interrupt(signum: int = signal.SIGTERM) -> Callable[[], None]:
 
 
 def run(host: FakeHost, cluster_home: Path, **opts: Any) -> dict[str, Any]:
+    host.home = cluster_home
     return upgrade.upgrade(upgrade.Options(poll_s=10, **opts), host,
                            cluster_bin="/opt/bin/cluster", root=cluster_home,
                            version=("0.1.0", host.commit), url=URL)
@@ -216,9 +280,13 @@ def test_upgrade_stops_client_then_supervisor_installs_and_starts_them_back(stor
                                      "o-2": {"state": "ready_for_main", "paused": None}}
     assert r["after"]["changed"] == []
     assert [s["step"] for s in r["steps"]] == [
-        "recorded", "quiet", "stopped", "stopped", "backed_up", "installed", "version",
-        "started", "started", "verified"]
+        "recorded", "staged", "stopping", "stopped", "stopped", "backed_up", "installed",
+        "version", "started", "started", "verified"]
     assert r["backup"] == str(cluster_home / f"store-before-upgrade-{OLD[:12]}.db")
+    assert host.staged == [NEW] and host.marker_seen == {NEW: True}
+    assert not (cluster_home / "upgrade.swap").exists()
+    assert list((cluster_home / "versions").iterdir()) == []
+    assert r["working_at_stop"] == [] and r["outage_s"] is not None
 
 
 def test_a_ui_unit_is_restarted_and_a_hand_run_ui_on_old_code_is_reported(store,
@@ -238,7 +306,8 @@ def test_dry_run_changes_nothing_and_lists_the_commands(store, cluster_home):
     host = FakeHost()
     r = run(host, cluster_home, dry_run=True)
     assert r["ok"] and r["dry_run"] and host.side_effects() == []
-    assert r["plan"] == [
+    assert r["plan"][0].startswith(f"UV_TOOL_DIR={cluster_home}/versions/{NEW}/tools uv")
+    assert r["plan"][1:] == [
         f"systemctl --user kill --kill-whom=main --signal=SIGTERM {CLI}",
         f"systemctl --user kill --kill-whom=main --signal=SIGTERM {SUP}",
         f"uv tool install --force git+{URL}@{NEW}",
@@ -281,9 +350,11 @@ def test_it_waits_for_quiet_and_a_lead_in_cluster_wait_counts_as_quiet(store, cl
 
     host.sleep = sleep  # type: ignore[method-assign]
     host.t = db.now()
-    r = run(host, cluster_home)
+    r = run(host, cluster_home, wait_quiet_min=25)
     assert r["ok"], r
     assert len(slept) >= 3 and host.commit == NEW
+    assert [s["step"] for s in r["steps"]][:4] == ["recorded", "staged", "quiet", "stopping"]
+    assert r["working_at_stop"] == []  # the lead in `cluster wait` is not acting
 
 
 def test_no_quiet_moment_in_time_touches_nothing(store, cluster_home):
@@ -310,7 +381,7 @@ def test_busy_again_after_the_stop_starts_both_back_and_keeps_waiting(store, clu
         real(s)
 
     host.sleep = calm_later  # type: ignore[method-assign]
-    r = run(host, cluster_home)
+    r = run(host, cluster_home, wait_quiet_min=25)
     assert r["ok"], r
     steps = [s["step"] for s in r["steps"]]
     assert steps.index("busy_after_stop") < steps.index("installed")

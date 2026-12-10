@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """An order's lifetime split into phases, each net of paused time (design 2.5 "Order phases")
 
 `partition(...)` places every second from the order's push to its end (now while it runs) in
@@ -612,3 +613,7 @@ def aggregate(costs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "overall": _block([c["phases"] for c in objs]),
             "projects": {p: _block([c["phases"] for c in objs if c["project"] == p])
                          for p in projects}}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
