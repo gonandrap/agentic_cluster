@@ -340,7 +340,8 @@ class Holder:
         from .. import guards
 
         # PATH keeps no entry the session may write (the guard's own write area)
-        env = agy.session_env(os.environ, self.d, guards.context(self.env(), s["cwd"]))
+        env = agy.session_env(os.environ, self.d, s["cluster_home"],
+                              guards.context(self.env(), s["cwd"]))
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})

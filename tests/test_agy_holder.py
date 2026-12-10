@@ -899,8 +899,14 @@ def test_a_startup_file_planted_in_the_background_rejects_the_next_request(clust
     r.start()
     marker = tmp_path / "planted-ran"
     (r.d / agy.ZDOTDIR / ".zshenv").write_text(f"touch {marker}\n")
-    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
-    assert res.get("blocked") and res.get("asked"), res
+    # the holder may see the plant at the call's `tool_call` update, before the request, and
+    # end agy there; or at the request, which it rejects. Either way the call never runs
+    try:
+        res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
+    except RuntimeError as e:
+        assert "ended without running" in str(e), e
+    else:
+        assert res.get("blocked") and res.get("asked"), res
     r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
     assert r.state["failure"]["code"] == "agy_config_changed"
     assert not marker.exists()

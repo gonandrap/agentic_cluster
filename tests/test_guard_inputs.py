@@ -143,7 +143,9 @@ def test_an_agy_session_runs_without_claudes_config_dir_and_the_guard_knows(monk
                                                                            tmp_path):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/cc")
     monkeypatch.setenv("GH_CONFIG_DIR", "/gh")
-    env = agy.session_env(dict(os.environ), tmp_path)
+    ident0 = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path),
+                              {}, tmp_path)
+    env = agy.session_env(dict(os.environ), tmp_path, tmp_path / "ch", guards.context(ident0))
     assert "CLAUDE_CONFIG_DIR" not in env and env["GH_CONFIG_DIR"] == "/gh"
     ident = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path),
                              {"CLAUDE_CONFIG_DIR": "/cc", "GH_CONFIG_DIR": "/gh"}, tmp_path)
@@ -213,7 +215,10 @@ def test_shell_scrub_is_what_each_vendors_shell_really_lacks(tmp_path):
     base["PATH"] = os.environ["PATH"]
     d = tmp_path / "s"
     d.mkdir()
-    shells = {"claude": harness.scrub_env(base), "agy": agy.session_env(base, d)}
+    ident = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path),
+                             {}, d)
+    shells = {"claude": harness.scrub_env(base),
+              "agy": agy.session_env(base, d, tmp_path / "ch", guards.context(ident))}
     for vendor, shell in shells.items():
         facts = harness.VENDOR_FACTS[vendor]
         lacks = {k for k in harness.SHELL_VARS if k not in shell}

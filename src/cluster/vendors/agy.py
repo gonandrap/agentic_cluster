@@ -422,8 +422,8 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 ZDOTDIR = "zdotdir"
 
 
-def session_env(base: Mapping[str, str], d: Path,
-                guard: "guards.Context | None" = None) -> dict[str, str]:
+def session_env(base: Mapping[str, str], d: Path, cluster_home: str | Path,
+                guard: "guards.Context") -> dict[str, str]:
     """The environment `agy acp` runs with, and so every shell its `run_command` starts:
     the supervisor's less `harness.SCRUB_ENV` (as for a `claude` session: `CLUSTER_*`,
     `BASH_ENV`, `ENV`, ...), with auto-update off and `ZDOTDIR` an empty directory of the
@@ -436,7 +436,7 @@ def session_env(base: Mapping[str, str], d: Path,
     fresh_dir(z)
     env["ZDOTDIR"] = str(z)
     env["PATH"] = os.pathsep.join(safe_path(env.get("PATH", os.defpath), guard,
-                                            d.parents[2]))  # `<home>/agy/k-*/s-*`
+                                            cluster_home))
     return env
 
 
