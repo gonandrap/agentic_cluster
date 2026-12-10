@@ -224,9 +224,14 @@ CID = "k-0123abcd"
 
 @pytest.mark.parametrize("gate", [0, 1])
 def test_a_codex_session_guards_the_same_places(cluster_home, supervisor, gate):
+    """The same places, but for the tree roots: a Codex session's own CLI's (`.codex`) are
+    refused to it whether or not `codex` is on the guard's PATH; to other sessions only where
+    it is (`harness.cli_installed`)"""
     _, home, _ = supervisor
-    assert guarded(codex_envs(cluster_home, home)[gate]) == \
-        guarded(claude_env(cluster_home, home))
+    g = guarded(codex_envs(cluster_home, home)[gate])
+    claude = guarded(claude_env(cluster_home, home))
+    assert g[:5] == claude[:5] and g[6:] == claude[6:]
+    assert set(g[5]) == set(claude[5]) | set(harness.VENDOR_FACTS["codex"].tree_roots)
 
 
 @pytest.mark.parametrize("gate", [0, 1])

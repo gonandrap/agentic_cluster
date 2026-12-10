@@ -9,6 +9,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -652,13 +653,16 @@ def test_reap_child_ends_the_tool_groups_the_holder_recorded(tmp_path):
     d.mkdir()
     tool = _own_group(tmp_path, "late")
     other = _own_group(tmp_path, "other")
+    for p in (tool, other):  # its parent reaps it (a zombie still holds a group on Linux)
+        threading.Thread(target=p.wait, daemon=True).start()
     try:
         time.sleep(0.3)
         holder.write_json(d / "state.json", {"child_groups": [
             [tool.pid, holder.start_time(tool.pid)],
             [other.pid, "Thu Jan  1 00:00:00 1970"]]})  # a later process with that pid
         assert holder.reap_child(d, grace=2.0)
-        assert tool.wait(5) != 0
+        tool.wait(5)
+        assert tool.returncode is not None and tool.returncode != 0
         assert other.poll() is None  # proven not the recorded group: left alone
     finally:
         for p in (tool, other):
