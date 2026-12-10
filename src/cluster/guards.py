@@ -437,69 +437,95 @@ def _under(p: str, root: str) -> bool:
     return p == root or p.startswith(root.rstrip("/") + "/")
 
 
-def _key(text: str, ctx: Context) -> str:
-    """The comparison key of every refusal rule: the text itself, or on a host whose volumes
-    ignore case and Unicode normalization (macOS) its NFC case-folded form. Folding can only
-    make a refusal match more spellings; no allow is ever decided on it"""
-    return unicodedata.normalize("NFC", text).casefold() if ctx.fold else text
+def _fold_nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def _fold_nfd(text: str) -> str:
+    return unicodedata.normalize("NFD", text).casefold()
+
+
+def _same(text: str) -> str:
+    return text
+
+
+def _keys(ctx: Context) -> tuple[Callable[[str], str], ...]:
+    """The comparison keys of the refusal rules: the text exactly, and on a host whose volumes
+    ignore case and Unicode normalization (macOS, `Context.fold`) also its case-folded NFC
+    and NFD forms. A refusal holds when ANY key matches, so folding is additive: it only
+    makes a refusal match more spellings, never fewer, and no allow is decided on it"""
+    return (_same, _fold_nfc, _fold_nfd) if ctx.fold else (_same,)
+
+
+def _within(p: str, root: str, ctx: Context) -> bool:
+    """`p` is `root` or lies under it, under any comparison key"""
+    return any(_under(k(p), k(root)) for k in _keys(ctx))
 
 
 def _denied(p: str, roots: Iterable[str], ctx: Context) -> bool:
-    """`p` lies in one of the refused `roots`, compared by `_key`"""
-    k = _key(p, ctx)
-    return any(_under(k, _key(r, ctx)) for r in roots)
+    """`p` lies in one of the refused `roots`, under any comparison key"""
+    return any(_within(p, r, ctx) for r in roots)
 
 
 def _names(rx: re.Pattern[str], text: str, ctx: Context) -> bool:
-    """A guarded-name pattern found in the text, or in its folded form"""
-    return bool(rx.search(text) or (ctx.fold and rx.search(_key(text, ctx))))
+    """A guarded-name pattern found in the text under any comparison key"""
+    return any(rx.search(k(text)) for k in _keys(ctx))
 
 
 def _credentials(p: str, ctx: Context) -> bool:
-    k = _key(p, ctx)
-    return any(_denied(p, (f"{h}/.config/gh", f"{h}/.ssh"), ctx) or k in (
-        _key(f"{h}/.git-credentials", ctx), _key(f"{h}/.netrc", ctx))
+    return any(_denied(p, (f"{h}/.config/gh", f"{h}/.ssh"), ctx) or any(
+        k(p) in (k(f"{h}/.git-credentials"), k(f"{h}/.netrc")) for k in _keys(ctx))
         for h in ctx.home_forms) or _denied(
         p, [d + "/credentials" for d in ctx.git_config_dirs], ctx)
 
 
+def _component_rule(key: str) -> str | None:
+    """The rule a guarded path component breaks (`.claude`, `.git`, `.mcp.json`...)"""
+    comps = key.split("/")
+    for i, c in enumerate(comps):
+        rest = [x for x in comps[i + 1:] if x]
+        if c == ".claude":
+            if not rest or rest[0].startswith("settings"):
+                return "claude_settings"
+            if rest[0] == "agents" and len(rest) > 1 and rest[1].startswith("cluster-"):
+                return "claude_config"
+        elif c == ".git":
+            if rest and rest[0].startswith("config"):
+                return "git_config"
+            if rest and rest[0] == "hooks":
+                return "git_hooks"
+            if len(rest) >= 3 and rest[0] == "worktrees" and rest[2].startswith("config"):
+                return "git_config"
+            return "git_dir"
+        elif c in (".mcp.json", ".claude.json") and not rest:
+            return "claude_config"
+        elif c == ".gitconfig" and not rest:
+            return "git_global_config"
+    return None
+
+
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
-    """The rule an absolute (or opaque-prefixed) path breaks, if any. Every refusal compares
-    by `_key`; the own-area exemption and the write area compare the path exactly, after
-    every refusal has had its turn, so folding never turns a refusal into an allow"""
+    """The rule an absolute (or opaque-prefixed) path breaks, if any. Every refusal holds
+    under any comparison key (`_keys`); the own-area exemption and the write area compare
+    the path exactly, after every refusal has had its turn, so folding never turns a refusal
+    into an allow"""
     if _denied(p, ctx.transcripts, ctx):
         return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
     if write:
-        comps = _key(p, ctx).split("/")
-        for i, c in enumerate(comps):
-            rest = [x for x in comps[i + 1:] if x]
-            if c == ".claude":
-                if not rest or rest[0].startswith("settings"):
-                    return "claude_settings"
-                if rest[0] == "agents" and len(rest) > 1 and rest[1].startswith("cluster-"):
-                    return "claude_config"
-            elif c == ".git":
-                if rest and rest[0].startswith("config"):
-                    return "git_config"
-                if rest and rest[0] == "hooks":
-                    return "git_hooks"
-                if len(rest) >= 3 and rest[0] == "worktrees" and rest[2].startswith("config"):
-                    return "git_config"
-                return "git_dir"
-            elif c in (".mcp.json", ".claude.json") and not rest:
-                return "claude_config"
-            elif c == ".gitconfig" and not rest:
-                return "git_global_config"
+        for k in _keys(ctx):
+            rule = _component_rule(k(p))
+            if rule:
+                return rule
         if _denied(p, ctx.claude_dirs, ctx):
             return "claude_config"
-        if _denied(p, ctx.git_config_dirs, ctx) or _key(p, ctx) in {
-                _key(g, ctx) for g in _ETC_GITCONFIG}:
+        if _denied(p, ctx.git_config_dirs, ctx) or any(
+                k(p) == k(g) for k in _keys(ctx) for g in _ETC_GITCONFIG):
             return "git_global_config"
     for ch in ctx.cluster_home_forms:
-        if _denied(p, (ch,), ctx):
-            if _denied(p, (ch + "/hooks",), ctx):
+        if _within(p, ch, ctx):
+            if _within(p, ch + "/hooks", ctx):
                 return "pinned_hooks"
             # the exemption is exact: `wt/T1` is not the own `wt/t1` on a case-sensitive volume
             if not any(_under(p, o) for o in ctx.own):
@@ -512,7 +538,7 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
     return None
 
 
-def _glob_regex(pattern: str) -> re.Pattern[str]:
+def _glob_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
     out = []
     for comp in pattern.split("/"):
         part = "(?!\\.)" if comp[:1] in ("*", "?", "[") else ""
@@ -535,7 +561,7 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
                 part += re.escape(c)
             i += 1
         out.append(part)
-    return re.compile("/".join(out))
+    return re.compile("/".join(out), flags)
 
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
@@ -569,9 +595,18 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
     for variant in (_braces(text) if "{" in text else [text]):
         p = _resolve(variant, cwd)
         if glob and any(ch in p for ch in "*?["):
-            rx = _glob_regex(_key(p.replace(OPAQUE, "*"), ctx))
+            pattern = p.replace(OPAQUE, "*")
+            try:
+                # the exact match, and where the volumes fold one ignoring case on each
+                # normalization form; folding the pattern itself would change its classes
+                matchers = [(_glob_regex(pattern), _same)] + [
+                    (_glob_regex(unicodedata.normalize(form, pattern), re.IGNORECASE),
+                     functools.partial(unicodedata.normalize, form))
+                    for form in (("NFC", "NFD") if ctx.fold else ())]
+            except re.error:
+                return "path_unreadable"
             for probe in _probes(ctx, cwd):
-                if rx.fullmatch(_key(probe, ctx)):
+                if any(rx.fullmatch(norm(probe)) for rx, norm in matchers):
                     rule = path_rule(probe, ctx, write)
                     if rule:
                         return rule
@@ -633,8 +668,7 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     for rule, rx in _MENTIONS:
         if _names(rx, text, ctx) if rule in _PATH_MENTIONS else rx.search(text):
             return rule
-    k = _key(text, ctx)
-    if any(_key(ch, ctx) in k for ch in ctx.cluster_home_forms):
+    if any(k(ch) in k(text) for k in _keys(ctx) for ch in ctx.cluster_home_forms):
         return "cluster_home"
     if _GIT.search(text) and _PUSH.search(text):
         return "push_unreadable"
@@ -1306,8 +1340,7 @@ class _Checker:
                     return Refusal("transcripts", f"{prog} on an unreadable path")
                 continue
             for q in (p, os.path.realpath(p)):
-                k = _key(q, self.ctx)
-                if any(_under(_key(t, self.ctx), k) for t in self.ctx.transcripts) or _denied(
+                if any(_within(t, q, self.ctx) for t in self.ctx.transcripts) or _denied(
                         q, self.ctx.transcripts, self.ctx):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
         return None
@@ -1931,7 +1964,7 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 recursive = tool_name in ("Grep", "Glob") or cut < len(p)
                 if (_denied(p, ctx.transcripts, ctx)
                         or _denied(os.path.realpath(p), ctx.transcripts, ctx)
-                        or (recursive and any(_under(_key(t, ctx), _key(prefix or "/", ctx))
+                        or (recursive and any(_within(t, prefix or "/", ctx)
                                               for t in ctx.transcripts))):
                     return Decision(Refusal("transcripts", tool_name))
         return Decision()

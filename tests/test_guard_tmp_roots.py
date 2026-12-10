@@ -550,3 +550,72 @@ def test_darwin_case_variants_of_a_real_cluster_home_are_refused():
             assert _bash(f"echo x > {top}/cluster.db", c) == "cluster_home"
         assert _write(f"{d}/CFG/settings.json", c) == "claude_config"
         assert _write(f"{ch}/clusters/{CID}/wt/{TID}/a.py", c) is None
+
+
+# -- folding is additive: whatever the exact comparison refuses stays refused with it on
+
+
+def _both(layout, monkeypatch, ch: str) -> tuple[guards.Context, guards.Context]:
+    """The same session without folding (Linux) and with it (macOS)"""
+    monkeypatch.setattr(sys, "platform", "linux")
+    exact = _ctx(layout, ch=ch, CLAUDE_CONFIG_DIR=f"{layout['tmp']}/cfg")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    folded = _ctx(layout, ch=ch, CLAUDE_CONFIG_DIR=f"{layout['tmp']}/cfg")
+    assert folded.fold and not exact.fold
+    return exact, folded
+
+
+def test_a_glob_class_keeps_its_meaning_when_folding(layout, monkeypatch):
+    names, _ = _protected(layout)
+    exact, folded = _both(layout, monkeypatch, f"{names['given']}/ch")
+    for pattern in ("[!A-Z]luster.db", "[^A-Z]luster.db", "[!X]luster.db", "[a-c]luster.db",
+                    "[A-c]luster.db", "c[!L]uster.db", "*.db"):
+        command = f"cat {names['given']}/ch/{pattern}"
+        assert _bash(command, exact) == "cluster_home", pattern
+        assert _bash(command, folded) == "cluster_home", pattern
+    # folding adds: a class in another case reaches the database too
+    assert _bash(f"cat {names['given']}/ch/[C]luster.db", exact) is None
+    assert _bash(f"cat {names['given']}/ch/[C]luster.db", folded) == "cluster_home"
+
+
+def test_an_unreadable_glob_is_refused(layout, monkeypatch):
+    exact, folded = _both(layout, monkeypatch, f"{layout['tmp']}/ch")
+    for c in (exact, folded):
+        assert _bash(f"cat {layout['tmp']}/ch/[z-a]x", c) == "path_unreadable"
+
+
+def test_a_combining_mark_after_the_home_does_not_hide_it(layout, monkeypatch):
+    ch = f"{layout['tmp']}/che"
+    exact, folded = _both(layout, monkeypatch, ch)
+    for text in (f"open('{ch}́')", f"open('{ch}́/x')", f"x={ch}̧́"):
+        assert guards.mention_rule(text, exact) == "cluster_home", ascii(text)
+        assert guards.mention_rule(text, folded) == "cluster_home", ascii(text)
+
+
+def test_folding_refuses_everything_the_exact_comparison_refuses(layout, monkeypatch):
+    names, _ = _protected(layout)
+    g, r = names["given"], names["real"]
+    exact, folded = _both(layout, monkeypatch, f"{g}/ch")
+    paths = [f"{top}/{rel}" for top in (g, r) for rel, _ in PROTECTED]
+    paths += [f"{g}/ch/hooks/x́", f"{g}/ch́/cluster.db", f"{g}/ché/x",
+              f"{g}/ch/clusters/{CID}/wt/{TID}/.claude/settings.json",
+              f"{g}/ch/clusters/{CID}/wt/{TID}/.git/hooks/pre-push",
+              f"{layout['home']}/.ssh/id", f"{layout['home']}/.bashrc", "/etc/gitconfig"]
+    commands = [f"echo x > {p}" for p in paths] + [f"cat {p}" for p in paths] + [
+        f"ln {g}/ch/hooks/session/pre-push {g}/hl", f"ln -s {g}/ch/hooks {g}/l",
+        f"cp /etc/hosts {g}/ch/cluster.db", f"grep -r x {g}/cfg",
+        f"cat {g}/ch/[!A-Z]luster.db", f"cat {g}/cfg/projects/[!A-Z]/s.jsonl",
+        f"python3 -c \"open('{g}/ch́/x','w')\""]
+    refused = 0
+    for p in paths:
+        for tool in ("Write", "Read"):
+            before = guards.decide(tool, {"file_path": p, "content": "x"}, exact).refusal
+            after = guards.decide(tool, {"file_path": p, "content": "x"}, folded).refusal
+            if before:
+                refused += 1
+                assert after, (tool, ascii(p))
+    for command in commands:
+        if _bash(command, exact):
+            refused += 1
+            assert _bash(command, folded), ascii(command)
+    assert refused > 40
