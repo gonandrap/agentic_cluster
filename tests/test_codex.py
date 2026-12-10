@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -1119,3 +1120,64 @@ def test_a_pid_reused_between_the_scan_and_the_kill_is_left_alone(tmp_path, monk
     finally:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
+
+
+# -- verifier pass 3: the mark is matched exactly, in the environment only
+
+
+@pytest.mark.parametrize("how", ["argv", "value_after_space", "value_prefix"])
+def test_a_mark_outside_an_exact_environment_entry_is_not_the_sessions(tmp_path, how):
+    """The mark in a process's arguments, or inside another variable's value, is not the
+    session's: such a process is never signalled by mark"""
+    mark = os.urandom(16).hex()
+    want = f"{holder.MARK_ENV}={mark}"
+    env = {k: v for k, v in os.environ.items() if k != holder.MARK_ENV}
+    argv = [sys.executable, "-c", "import time; time.sleep(30)"]
+    if how == "argv":
+        argv.append(want)
+    elif how == "value_after_space":
+        env["FOO"] = f"a {want}"
+    else:
+        env[holder.MARK_ENV] = f"{mark}x"
+    p = subprocess.Popen(argv, env=env)
+    try:
+        time.sleep(0.3)
+        assert p.pid not in holder.marked(mark)
+        assert holder.sweep_marked(mark, grace=0.3)
+        assert p.poll() is None
+    finally:
+        p.kill()
+        p.wait(5)
+
+
+def test_an_exact_environment_entry_is_the_sessions(tmp_path):
+    mark = os.urandom(16).hex()
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                         env={**os.environ, holder.MARK_ENV: mark})
+    try:
+        time.sleep(0.3)
+        assert holder.marked(mark) == [p.pid]
+    finally:
+        p.kill()
+        p.wait(5)
+
+
+@pytest.mark.parametrize("content", [f"ref: refs/heads/work/{CID}/t-0000beef\n", "x\n",
+                                     "0" * 39 + "\n", ""])
+def test_an_own_ref_that_is_not_an_object_id_is_tampering(cluster_home, tmp_path, content):
+    """Verifier pass 3: the own ref file written as a symref to another task's branch (or
+    anything but an object id) would move that branch on the next commit"""
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    (clone / ".git" / "refs" / "heads" / "work" / CID / TASK).write_text(content)
+    with pytest.raises(holder.HolderError) as e:
+        codex.config_toml(s, tmp_path)
+    assert e.value.code == "codex_tree_tampered"
+
+
+def test_an_own_ref_that_is_an_object_id_is_granted(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    ref = clone / ".git" / "refs" / "heads" / "work" / CID / TASK
+    assert re.fullmatch(r"[0-9a-f]{40}\n", ref.read_text())
+    assert os.path.realpath(ref) in [p for p, m in _modes(s, tmp_path).items() if m == "write"]

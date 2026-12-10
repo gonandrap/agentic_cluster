@@ -288,10 +288,41 @@ def _orphan_cwds(since: float | None = None) -> dict[int, str]:
     return out
 
 
+def _darwin_environ(pid: int) -> list[bytes] | None:
+    """A process's environment entries exactly, as the kernel keeps them (macOS
+    `KERN_PROCARGS2`: argc, the executable path, argv, then the environment, NUL-separated);
+    None when it cannot be read (another user's process, a platform binary's, gone)"""
+    import ctypes
+    import ctypes.util
+
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+    except (OSError, AttributeError, ValueError):
+        return None
+    data = buf.raw[:size.value]
+    argc = int.from_bytes(data[:4], sys.byteorder)
+    _path, sep, rest = data[4:].partition(b"\0")
+    if not sep:
+        return None
+    parts = rest.lstrip(b"\0").split(b"\0")
+    if len(parts) < argc:
+        return None
+    return [p for p in parts[argc:] if p]
+
+
 def marked(mark: str, roots: tuple[str, ...] = (), since: float | None = None) -> list[int]:
     """The session's processes that left every recorded group and parent: every process of
-    this user whose environment holds `MARK_ENV=<mark>` (`/proc/<pid>/environ` on Linux, `ps
-    -E` elsewhere; macOS shows no environment of its own platform binaries, `/bin/sleep`),
+    this user (its uid) with an environment entry exactly `MARK_ENV=<mark>`: never the mark in
+    its arguments or inside another variable's value (`/proc/<pid>/environ` on Linux; on
+    macOS `ps -E` picks the candidates and the kernel's own copy, `_darwin_environ`, decides:
+    one that cannot be read is not taken; macOS hides a platform binary's, `/bin/sleep`),
     and every daemon (parent init) whose working directory is inside one of `roots` (the
     session's tree, its temp dir), started after `since` when given. Never this process"""
     me = os.getpid()
@@ -304,6 +335,8 @@ def marked(mark: str, roots: tuple[str, ...] = (), since: float | None = None) -
                 if not d.name.isdigit() or int(d.name) == me:
                     continue
                 try:
+                    if d.stat().st_uid != os.getuid():
+                        continue
                     env = (d / "environ").read_bytes()
                 except OSError:
                     continue
@@ -311,13 +344,17 @@ def marked(mark: str, roots: tuple[str, ...] = (), since: float | None = None) -
                     found.add(int(d.name))
         else:
             try:
-                p = subprocess.run(["ps", "-A", "-E", "-ww", "-o", "pid=,command="],
+                p = subprocess.run(["ps", "-A", "-E", "-ww", "-o", "pid=,uid=,command="],
                                    capture_output=True, timeout=10,
                                    env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
                 for line in p.stdout.decode("utf-8", "replace").splitlines():
-                    pid, _, rest = line.strip().partition(" ")
-                    if pid.isdigit() and int(pid) != me and want in rest.split(" "):
-                        found.add(int(pid))
+                    f = line.split(None, 2)
+                    if len(f) < 3 or not f[0].isdigit() or int(f[0]) == me \
+                            or f[1] != str(os.getuid()) or want not in f[2]:
+                        continue
+                    env_ = _darwin_environ(int(f[0]))
+                    if env_ is not None and want.encode() in env_:
+                        found.add(int(f[0]))
             except (OSError, subprocess.SubprocessError):
                 pass
     tops = tuple(os.path.realpath(r) for r in roots if r)
