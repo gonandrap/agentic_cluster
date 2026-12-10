@@ -26,7 +26,7 @@ import json
 import os
 import re
 import shlex
-import subprocess
+import stat
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -184,24 +184,56 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
     return "\n".join(lines)
 
 
+#: The most a worktree's gitfile (`gitdir: <path>`) is read of
+GITFILE_MAX = 4096
+#: A worktree's git dir name in the clone: the task's, or git's own suffix on a reused name
+_WORKTREE_NAME = r"{task}[0-9]*"
+
+
 def _own_git_dir(spec: Mapping[str, Any]) -> str | None:
-    """The tree's own git dir (a worktree's `.git/worktrees/<name>` in the clone), as a real
-    path, when it lies in the cluster home outside Codex's state: `:workspace` keeps the git
-    dir of the directory Codex runs in read-only (seen on 0.174.0: `git commit` could not
-    create `index.lock`), so the profile names it writable. None for any other tree"""
+    """The git dir of a pusher's worktree (worker, integrator), granted writable by the
+    profile: `:workspace` keeps the git dir of the directory Codex runs in read-only (seen on
+    0.174.0: `git commit` could not create `index.lock`). Nothing of it comes from the tree:
+    the path is the one the cluster made (`layout`: the clone's `.git/worktrees/<task>`),
+    and the tree's `.git` gitfile, read as data (no link, a regular small file; no git is
+    run in the tree), must name exactly that directory. Anything else is
+    `codex_tree_tampered`. None for a session that does not commit"""
+    from .. import guards, layout
+
+    if spec.get("role") not in guards.PUSHERS:
+        return None
+    cwd = str(spec["cwd"])
+    task = os.path.basename(cwd.rstrip("/"))
+    home = Path(str(spec["cluster_home"]))
+    expected_tree = layout.worktrees_dir(str(spec["cluster_id"]), home) / task
+    if os.path.realpath(cwd) != os.path.realpath(expected_tree):
+        raise holder.HolderError("codex_tree_tampered",
+                                 f"{cwd} is not the worktree the cluster made")
+    parent = os.path.realpath(layout.clone_dir(str(spec["cluster_id"]), home) / ".git"
+                              / "worktrees")
     try:
-        p = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=str(spec["cwd"]),
-                           capture_output=True, text=True, timeout=10,
-                           env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
-    except (OSError, subprocess.SubprocessError):
-        return None
-    out = p.stdout.strip() if p.returncode == 0 else ""
-    gitdir = os.path.realpath(out) if out else ""
-    home = os.path.realpath(str(spec["cluster_home"]))
-    state = os.path.realpath(str(codex_root(home)))
-    if not gitdir.startswith(home + "/") or gitdir.startswith(state + "/"):
-        return None
-    return gitdir
+        fd = os.open(os.path.join(cwd, ".git"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None  # no git dir at all: nothing to grant (less, never more)
+    except OSError as e:
+        raise holder.HolderError("codex_tree_tampered", f"{cwd}/.git: {e}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > GITFILE_MAX:
+            raise holder.HolderError("codex_tree_tampered",
+                                     f"{cwd}/.git is not a worktree's gitfile")
+        text = os.read(fd, GITFILE_MAX + 1).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
+    m = re.fullmatch(r"gitdir: (/[^\n]+)\n?", text)
+    named = os.path.realpath(m.group(1)) if m else ""
+    if not (m and os.path.dirname(named) == parent and re.fullmatch(
+            _WORKTREE_NAME.format(task=re.escape(task)), os.path.basename(named))
+            and os.path.isdir(named) and not os.path.islink(m.group(1))):
+        raise holder.HolderError(
+            "codex_tree_tampered",
+            f"{cwd}/.git names {text.strip()[:200]!r}, not its git dir under {parent}")
+    return named
 
 
 def hook_command(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
