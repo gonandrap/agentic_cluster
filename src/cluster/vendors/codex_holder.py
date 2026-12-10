@@ -11,7 +11,8 @@ the `Rpc` class: the only part that knows the transport) in the session's tree w
   guard inputs (`harness.guard_inputs`, the same ones gate 2 uses); `initialize`;
   `hooks/list`, trusts the cluster's hook (`[hooks.state] trusted_hash`) and lists again: it
   must be listed trusted and enabled with the cluster's command; `thread/start` with the role
-  prompt and the tree's AGENTS.md (`developerInstructions`), or `thread/resume` of the stored
+  prompt as `developerInstructions` (AGENTS.md is not injected: the role note has the model
+  read it through the guarded shell), or `thread/resume` of the stored
   thread: the thread must run with the `untrusted` approval policy and the cluster's
   permission profile. Any of these not so is `codex_unverified`, which pauses the order;
 - each inbox message starts a turn (`turn/start`, model and effort), or joins the running one
