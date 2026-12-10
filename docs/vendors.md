@@ -48,7 +48,7 @@ The interface holds only what the core calls and Claude does now:
 | `classify(text, rc)` | the start-failure error for the CLI's output | `sessions.classify` |
 | `doctor(env)` | more fields of the vendor's `doctor` line | none |
 | `role_model(bundle_model)` | the model a role runs when the order names none | the bundle's |
-| `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items at once instead of after `lead_unread_s` | True |
+| `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items after `lead_wake_floor_s`, doubled after each wake that left them unread, up to `lead_unread_s` (decisions V33) | True |
 | `live_resume` | a live idle session takes a resume's message as it runs. False: a resume stops its process first | False |
 | `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
 

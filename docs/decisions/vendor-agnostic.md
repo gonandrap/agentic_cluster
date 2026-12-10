@@ -354,6 +354,9 @@ self-test is the gate.
 
 **V33. A lead on agy ends its turns and is woken; it never waits in the background.** agy runs no
 background command, and a lead looping on `cluster wait` would spend a turn per poll. The role
-prompt gets a short note for agy. The supervisor wakes an idle agy lead with waiting items at once
-(`background_wait` False), and a resume of a live idle agy session only adds to its inbox
-(`live_resume` True), so a wake does not restart agy.
+prompt gets a short note for agy. The supervisor wakes an idle agy lead with waiting items after
+`lead_wake_floor_s` (30 s; `background_wait` False), not after `lead_unread_s`. A wake that left
+the same items unread (the lead's digest cursor did not move) doubles that wait, up to
+`lead_unread_s`; reading them starts over. So a lead that ignores its items costs a turn per
+30 s, 60 s, 120 s, ... instead of one per tick. A resume of a live idle agy session only adds to
+its inbox (`live_resume` True), so a wake does not restart agy.
