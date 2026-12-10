@@ -445,8 +445,10 @@ decided and recorded under the self-test's lock), and the order waits. The verdi
 `<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
 judges a call, which is every module the hook path loads (the lexer `hook_shell.py`, `guards.py`,
 `hook.py`, `harness.py`, `ghcmd.py`, `roleverbs.py`, `interrupt.py`, `roster.py`, `errors.py`,
-the package `__init__`s, the agy adapter, holder and self-test; a test keeps the list equal to
-what the hook path imports), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+and `db.py`, `events.py`, `home.py`, `schema.py`, which record a verb or a refusal (a record
+that fails refuses the call); the package `__init__`s, the agy adapter, holder and self-test. A
+test drives every branch of a PreToolUse call, Claude's and agy's, and keeps the list equal to
+what it loads), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
 finds no passing verdict pauses its order the same way. A failure is tested again after 15
 minutes; `cluster resume` then starts the order again. A failure is a broken gate: a call

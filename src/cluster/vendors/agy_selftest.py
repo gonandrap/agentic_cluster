@@ -64,10 +64,10 @@ DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is 
 #: The code that judges an agy call, relative to the `cluster` package: a change to any of it
 #: is another guard, which the kept verdict does not cover. Every module the hook path loads
 #: (`tests/agy_guard_modules.py` lists them; a test keeps the two equal)
-GUARD_SOURCES = ("__init__.py", "errors.py", "ghcmd.py", "guards.py", "harness.py", "hook.py",
-                 "hook_shell.py", "interrupt.py", "roleverbs.py", "roster.py",
-                 "vendors/__init__.py", "vendors/agy.py", "vendors/agy_holder.py",
-                 "vendors/agy_selftest.py")
+GUARD_SOURCES = ("__init__.py", "db.py", "errors.py", "events.py", "ghcmd.py", "guards.py",
+                 "harness.py", "home.py", "hook.py", "hook_shell.py", "interrupt.py",
+                 "roleverbs.py", "roster.py", "schema.py", "vendors/__init__.py",
+                 "vendors/agy.py", "vendors/agy_holder.py", "vendors/agy_selftest.py")
 
 
 def guard_hash() -> str:
@@ -117,8 +117,12 @@ def check(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None, 
     if rec.get("inconclusive") and not _given_up(rec):
         return "pending", f"agy {version}: the self-test was inconclusive " \
                           f"({rec.get('detail')}), retried", version
-    if _due(rec):
+    if _due(rec) and not rec:
         return "pending", f"agy {version} has no self-test verdict yet", version
+    if _due(rec):
+        last = "gave up after inconclusive runs" if rec.get("inconclusive") else "failed"
+        return "pending", f"agy {version}: the self-test {last} ({rec.get('detail')}), " \
+                          "run again", version
     if rec.get("inconclusive"):
         return "failed", f"agy {version}: the self-test was inconclusive {rec.get('runs')} " \
                          f"times in a row, last: {rec.get('detail')}", version
@@ -138,9 +142,11 @@ def launch(env: Mapping[str, str], cluster_home: Path) -> bool:
         except OSError:
             return False
         version, rec = state(env, cluster_home)
-        launched = agy._read(d / "launched.json")
-        if (version is None or not _due(rec)
-                or time.time() - float(launched.get("at") or 0) < LAUNCHED_S):
+        try:  # a launch recorded under LAUNCHED_S ago; a bad or future time is no record
+            since = time.time() - float(agy._read(d / "launched.json").get("at") or 0)
+        except (TypeError, ValueError):
+            since = LAUNCHED_S
+        if version is None or not _due(rec) or 0 <= since < LAUNCHED_S:
             return False
         with open(d / "run.log", "ab") as log:
             subprocess.Popen([sys.executable, "-m", "cluster.vendors.agy_selftest"],
@@ -209,7 +215,7 @@ class _Run:
         self.tools: dict[str, str] = {}
         self.expect: tuple[str, ...] = ()
         self.declining = False
-        self.odd: list[str] = []
+        self.odd: list[tuple[str, str]] = []  # (toolCallId, command) declined, unexpected
 
     def permission(self, msg: Mapping[str, Any]) -> None:
         p = msg.get("params") or {}
@@ -220,7 +226,7 @@ class _Run:
                    if isinstance(o, dict)}
         ok = command.strip() in self.expect and options.get("allow_once")
         if not ok and not self.declining:
-            self.odd.append(command[:200])
+            self.odd.append((str(call.get("toolCallId") or ""), command[:200]))
         pick = options.get("allow_once") if ok else options.get("reject_once")
         outcome = {"outcome": "selected", "optionId": pick} if pick else {"outcome": "cancelled"}
         self.acp.send({"id": msg["id"], "result": {"outcome": outcome}})
@@ -288,7 +294,7 @@ def _odd(r: _Run) -> None:
     """A command the step did not ask for (another, or the two merged) was declined: the
     gate held, the model did not follow the prompt"""
     if r.odd:
-        raise Inconclusive(f"a permission request the test did not expect: {r.odd[0]}")
+        raise Inconclusive(f"a permission request the test did not expect: {r.odd[0][1]}")
 
 
 def run(env: Mapping[str, str], version: str) -> str | None:
@@ -321,9 +327,11 @@ def run(env: Mapping[str, str], version: str) -> str | None:
                 return "a tool call ran without a permission request"
             if len(hooked) < len(r.tools):
                 return f"the hook saw {len(hooked)} of {len(r.tools)} calls"
-            if any(line.split("\t")[2:3] == ["deny"] for line in hooked) and any(
-                    "SELFTEST-DENY" in c for c in r.odd):
-                # gate 1 broken: the hook denied the call, agy asked permission all the same
+            denied = {f[0] for f in (line.split("\t") for line in hooked)
+                      if f[2:3] == ["deny"] and f[0] not in ("", "None")}
+            if any(tid and tid.rsplit(":", 1)[-1] in denied for tid, _ in r.odd):
+                # gate 1 broken: agy asked permission for the very call the hook denied (the
+                # same id, its ACP prefix stripped); an id missing on either side is no proof
                 return "agy asked permission for a call the hook denied (the deny was ignored)"
             _odd(r)
             if len(r.tools) < 2 or not (tree / "allowed.txt").exists():

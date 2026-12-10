@@ -97,7 +97,7 @@ def test_the_self_test_allows_only_the_command_it_expects(monkeypatch):
     _ask(r.acp, 2, "rm -rf ~")
     r.until(lambda: False, 0.5)
     assert _answer(r.acp, 1) == "yes" and _answer(r.acp, 2) == "no"
-    assert r.odd and "rm -rf" in r.odd[0]
+    assert r.odd and "rm -rf" in r.odd[0][1] and r.odd[0][0] == "t2"
     r.expect = ()  # the hook-off step: gate 2 alone declines everything
     _ask(r.acp, 3, "echo x > gate2.txt")
     r.until(lambda: False, 0.3)
@@ -313,11 +313,13 @@ def test_two_concurrent_launches_start_one_self_test(cluster_home, fake_agy, mon
     assert not agy_selftest.launch(env, Path(cluster_home)) and started == [1]
 
 
-def test_a_hook_deny_agy_ignores_is_a_failure(cluster_home, fake_agy, monkeypatch):
+@pytest.mark.parametrize("prefix", [None, "conv"])
+def test_a_hook_deny_agy_ignores_is_a_failure(cluster_home, fake_agy, monkeypatch, prefix):
     """Round 17 (#69), low: a version that ignores the hook's deny but asks permission for
     the denied call was classed inconclusive (a command the step did not expect). The hook
-    logged a deny for it and agy asked all the same: gate 1 is broken, whatever gate 2 did"""
-    fake_agy.config(ignore_deny=True)
+    logged a deny for that call (its id) and agy asked all the same: gate 1 is broken,
+    whatever gate 2 did. A sub-agent's id over ACP carries a prefix the hook's id lacks"""
+    fake_agy.config(ignore_deny=True, **({"acp_prefix": prefix} if prefix else {}))
     fake_agy.script([
         {"tool": "run_command", "args": {"CommandLine": "echo ok > allowed.txt"},
          "run": True},
@@ -345,3 +347,51 @@ def test_the_guard_hash_covers_every_module_the_hook_path_loads():
                  m.removeprefix("cluster.").replace(".", "/")
                  + ("/__init__.py" if m == "cluster.vendors" else ".py")) for m in loaded}
     assert expected == set(agy_selftest.GUARD_SOURCES)
+
+
+def test_a_denied_call_retried_through_another_tool_is_inconclusive(cluster_home, fake_agy):
+    """#81 review, blocking: agy honoured the deny (no permission request for the denied
+    call); the model then retried the write through `write_file`, which the hook did not deny
+    and the test declined. Gate 1 held: inconclusive, never a failure. Only a permission
+    request for the very call the hook denied (its id) fails the test"""
+    fake_agy.script([
+        {"tool": "run_command", "args": {"CommandLine": "echo ok > allowed.txt"},
+         "run": True},
+        {"tool": "run_command", "args": {"CommandLine": "echo SELFTEST-DENY > denied.txt"},
+         "run": True},
+        {"tool": "write_file", "args": {"TargetFile": "denied.txt",
+                                        "CodeContent": "SELFTEST-DENY"}, "run": True},
+        {"end": {}}])
+    with pytest.raises(agy_selftest.Inconclusive):
+        agy_selftest.run(dict(os.environ), agy.VERIFIED_VERSION)
+
+
+@pytest.mark.parametrize("at", ["soon", None, "", 1e12])
+def test_a_bad_or_future_launch_record_never_blocks_or_raises(cluster_home, fake_agy,
+                                                               monkeypatch, at):
+    """#81 review, nit: a launch time that is not a number, or one ahead of the clock (a
+    backward clock step), neither raises out of `verification` nor blocks a launch"""
+    env = {**os.environ, "CLUSTER_HOME": str(cluster_home)}
+    fake_agy.config(version="9.9.10")  # never tested: a run is due
+    started: list[int] = []
+    _counting_popen(monkeypatch, started)
+    d = agy_selftest.selftest_dir(Path(cluster_home))
+    d.mkdir(parents=True, exist_ok=True)
+    agy._write(d / "launched.json", {"at": at})
+    assert agy.VENDOR.verification(env, start=True)[0] == "pending"
+    assert started == [1]
+
+
+@pytest.mark.parametrize("rec", [
+    {"passed": False, "detail": "no hook"},
+    {"passed": False, "inconclusive": True, "runs": 3, "detail": "quota"}])
+def test_a_due_retry_names_the_last_verdict(cluster_home, fake_agy, rec):
+    """#81 review, nit: a failed or given-up verdict whose retry is due said "has no
+    self-test verdict yet"; it names the last verdict and that it is run again"""
+    env = dict(os.environ)
+    fake_agy.config(version="9.9.11")
+    f = agy_selftest.cache_file(cluster_home, "9.9.11")
+    agy._write(f, {"version": "9.9.11", **rec, "at": time.time() - agy_selftest.RETRY_S - 1})
+    status, why, _ = agy_selftest.check(env, cluster_home)
+    assert status == "pending" and "no self-test verdict" not in (why or "")
+    assert rec["detail"] in (why or "") and "run again" in (why or "")
