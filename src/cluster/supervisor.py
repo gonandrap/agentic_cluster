@@ -648,16 +648,21 @@ class Supervisor:
         for name in vendors.names():
             v = vendors.get(name)
             for short_id, session_id, reason, detail in v.pending_pauses(env):
-                row = conn.execute("SELECT session_id, order_id FROM sessions WHERE"
-                                   " session_id = ?", (session_id,)).fetchone()
-                if row is not None:
+                row = conn.execute("SELECT s.session_id, s.order_id, o.state FROM sessions s"
+                                   " JOIN orders o ON o.order_id = s.order_id WHERE"
+                                   " s.session_id = ?", (session_id,)).fetchone()
+                if row is not None and row["state"] in NON_TERMINAL_ORDER:
                     with db.write(conn):
-                        events.append_for_order(conn, "guard_refused", row["order_id"], ts=now,
-                                                session_id=row["session_id"], rule=reason,
-                                                tool=None, detail=detail[:300])
-                        capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
-                                              now)
-                    out[row["order_id"]] = {"paused": reason, "session": row["session_id"]}
+                        # one event per pause made: a pause the holder made before it was
+                        # killed (no `pause_done` yet) changes nothing here, and adds nothing
+                        paused = capply.pause_for_good(conn, order_row(conn, row["order_id"]),
+                                                       reason, now)
+                        if paused:
+                            events.append_for_order(conn, "guard_refused", row["order_id"],
+                                                    ts=now, session_id=row["session_id"],
+                                                    rule=reason, tool=None, detail=detail[:300])
+                    if paused:
+                        out[row["order_id"]] = {"paused": reason, "session": row["session_id"]}
                 v.pause_taken(short_id, env)
         return out
 

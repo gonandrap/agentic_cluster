@@ -244,3 +244,41 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
     turn_ended_now()
     w.tick(advance=floor + 1)
     assert wakes() == seen + 1
+
+
+@pytest.mark.parametrize("before", ["terminal", "paused_by_client", "replayed"])
+def test_a_pending_pause_that_changes_nothing_adds_no_event(w, before):
+    """#69 round 3, N2: the `pauses` stage writes `guard_refused` only with a pause it made:
+    not for a terminal order, not for one already paused for good, and not again for a pause
+    the holder made before it was killed (no `pause_done`): one event per pause"""
+    from cluster import commands_apply as capply
+    from cluster import db, events
+    from cluster.orders import order_row
+
+    lead = _running_lead(w)
+    d = w.dir(lead)
+    _killed(d)
+    oid = w.order()["order_id"]
+    code = "agy_unguarded_tool_call"
+    with db.write(w.conn):
+        if before == "terminal":
+            w.conn.execute("UPDATE orders SET state = 'cancelled' WHERE order_id = ?", (oid,))
+        elif before == "paused_by_client":
+            capply.pause_order(w.conn, order_row(w.conn, oid), "client", w.now)
+        else:  # what the holder did before it was killed
+            assert capply.pause_for_good(w.conn, order_row(w.conn, oid), code, w.now)
+            events.append_for_order(w.conn, "guard_refused", oid, session_id=lead, rule=code,
+                                    tool=None, detail="run_command: x")
+    state = agy._read(d / "state.json")
+    state["failure"] = {"code": code, "detail": "run_command: x", "at": time.time(),
+                        "holder": state["pid"]}
+    agy._write(d / "state.json", state)
+    seen = len(w.events("guard_refused"))
+    assert w.tick().stages["pauses"] == {}
+    assert len(w.events("guard_refused")) == seen
+    assert agy.pending_pause(d) is None  # taken: not looked at again
+    want = {"terminal": ("cancelled", None), "paused_by_client": ("paused", "client"),
+            "replayed": ("paused", code)}[before]
+    assert w.order()["state"] == want[0]
+    if want[1] is not None:
+        assert w.order()["reason"] == want[1]

@@ -250,13 +250,14 @@ class Holder:
                                    (self.spec["session_id"],)).fetchone()
                 if row is None:
                     return
-                events.append_for_order(conn, "guard_refused", row["order_id"],
-                                        session_id=self.spec["session_id"], rule=reason,
-                                        tool=None, detail=detail[:300])
                 # for good: an order paused for a reason the supervisor lifts by itself
-                # (a usage limit) takes this one, so the limit's reset does not resume it
-                capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
-                                      db.now())
+                # (a usage limit) takes this one, so the limit's reset does not resume it.
+                # The event only with a pause made (the supervisor's `pauses` stage alike)
+                if capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
+                                         db.now()):
+                    events.append_for_order(conn, "guard_refused", row["order_id"],
+                                            session_id=self.spec["session_id"], rule=reason,
+                                            tool=None, detail=detail[:300])
         finally:
             conn.close()
 
