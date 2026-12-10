@@ -93,9 +93,9 @@ class Word:
     # an array assignment's elements (`a=(x y)`): each is judged as a path word, the name
     # itself stays unknown
     elements: tuple["Word", ...] = ()
-    # the source text of the word's parts that expand (`$...` unquoted or in double quotes,
-    # never single-quoted or `$'...'` text or an escaped `$`); None for a word the guard made
-    # itself: then `raw`, all of it, counts
+    # the source text of the word's parts that expand (`$...` and backticks, unquoted or in
+    # double quotes, never single-quoted or `$'...'` text or an escaped `$`); None for a word
+    # the guard made itself: then `raw`, all of it, counts
     live: str | None = None
 
     @property
@@ -608,6 +608,7 @@ class _Lexer:
             raise ParseError("unclosed backtick")
         self.nest("".join(body))
         self.add(OPAQUE)
+        self.live.append(s[self.i:j + 1])  # it expands, unquoted or in double quotes
         self.i = j + 1
 
     def arithmetic(self, body: str, loop: bool = False) -> bool:

@@ -49,7 +49,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "harness": "add <dir>: install a harness bundle",
         "hook": "the sessions' hook entry point",
         "agy-hook": "the agy sessions' hook entry point (docs/vendors.md 4)",
-        "agy-holder": "<dir>: hold one agy session (agy acp)",
+        "agy-holder": "<dir>: hold one agy session (agy acp); started by the supervisor",
         "client": "the thin client: run | push | unit",
         "ui": "the local status page",
         "upgrade": "install another commit and restart the services; sessions work on",

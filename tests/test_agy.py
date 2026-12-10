@@ -14,7 +14,7 @@ import pytest
 from test_agy_holder import CID, SID, Run, spec
 
 from cluster import guards, harness, sessions
-from cluster.vendors import agy
+from cluster.vendors import agy, agy_selftest
 
 SRC = str(Path(__file__).resolve().parent.parent / "src")
 
@@ -49,7 +49,7 @@ def test_model_effort_and_role_model():
     assert v.check_model("gemini-3.8-flash") and not v.check_model("opus")
     assert v.role_model("opus") == agy.DEFAULT_MODEL
     assert v.role_model("gemini-3.1-pro") == "gemini-3.1-pro"
-    assert v.efforts == ("low", "medium", "high")
+    assert v.efforts == ("low", "medium", "high") and not v.background_wait
 
 
 # -- the guard, for every session whatever its vendor
@@ -209,6 +209,28 @@ def test_a_holder_failure_is_the_named_session_error(cluster_home, fake_agy):
     assert e.value.code == "vendor_files_in_tree"
 
 
+def test_a_version_that_failed_the_self_test_blocks_turns(cluster_home, fake_agy):
+    fake_agy.config(version="9.9.9")
+    f = agy_selftest.cache_file(cluster_home, "9.9.9")
+    agy._write(f, {"version": "9.9.9", "passed": False, "detail": "no hook", "at": time.time()})
+    r = Run(cluster_home, fake_agy)
+    with pytest.raises(sessions.StartFailed) as e:
+        _start(r)
+    assert e.value.code == "agy_unverified" and "no hook" in e.value.detail
+    assert fake_agy.calls() == []
+    assert agy.VENDOR.doctor(os.environ)["selftest"] == "failed: no hook"
+
+
+def test_the_roster_skips_a_vendor_with_no_cli_and_no_live_session(conn, tmp_path,
+                                                                    monkeypatch):
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    assert sessions.read_roster(os.environ, conn) == []  # neither claude nor agy here
+    with pytest.raises(Exception, match="claude"):
+        sessions.read_roster(os.environ)  # without the store: every vendor is read
+
+
 @pytest.mark.parametrize("vendor", ["claude", "agy"])
 def test_a_recursive_reader_at_the_home_or_root_keeps_the_original_rule(cluster_home, vendor):
     # one ancestor check (`_read_roots`) for the file tools and the shell: the vendor dirs are
@@ -346,6 +368,10 @@ def _rule(command: str, ctx: guards.Context) -> str | None:
     "strace agy", "doas agy", "chroot / agy", "unshare agy", "uv run agy",
     "foo agy", "foo ./agy", "foo /opt/x/agy", "foo ~/bin/agy", "pytest -k agy ./agy",
     "rg --pre agy x", "rg --pre=agy x",
+    # a text position judged on words the shell turns into others (a file named
+    # `SHELL=agy` or `--eval=...` in the tree makes make run it)
+    "make * agy", "make ?* agy", "v=x; make $v agy",
+    "pytest * -k agy", "pytest -k agy *",
     # #69 round 4: launchers the owner listed
     "tmux new -d agy", "screen -dm agy", "expect -c 'spawn agy'", "dtach -n /tmp/s agy",
     "arch -arm64 agy", "xcrun agy", "sandbox-exec -n no-network agy",

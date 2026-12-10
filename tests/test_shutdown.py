@@ -271,7 +271,7 @@ def test_the_loop_records_itself_and_stops_after_the_stage_in_flight(conn, monke
     monkeypatch.setattr(sv, "_checkpoint", stop_at)
     last = loop.run(max_ticks=50)
     assert loop.ticks == 1 and last is not None and "fuse" in last.stages
-    assert last.skipped[0] == "reconcile"
+    assert last.skipped[0] == sv.STAGES[sv.STAGES.index("guards") + 1]
     [[rec]] = seen
     assert rec["kind"] == "supervisor"
     assert procs.listed(live_only=False) == []  # removed on exit
