@@ -452,14 +452,42 @@ def _at_or_above_top(p: str, ctx: "Context") -> bool:
 
 
 #: `$NAME`, `${NAME...}` of a `harness.SHELL_VARS` name
-#: Programs that never run an argument as code (fail closed: a program that can, by any
-#: flag, is not here, or its flag is checked in `Check._literal_line`). For these alone a
-#: guard input named in quoted text is no use of it
-_LITERAL_PROGRAMS = frozenset({"echo", "grep", "egrep", "fgrep", "rg", "ls", "cat", "git"})
-#: git's subcommands among them: their message and search arguments are text
-_LITERAL_GIT = frozenset({"commit", "log"})
-#: The commands a line with a relaxed command may hold besides: none runs its input
-_LITERAL_LINE = _LITERAL_PROGRAMS | {"cd", "head", "tail", "wc", "sort", "uniq", "cut"}
+#: Programs that never run an argument as code, each with the option words it may carry
+#: (a full match; anything else, an abbreviated long option included, is judged as written).
+#: For these alone a guard input named in quoted text is no use of it. The audit, by entry
+#: (options that run a program, read a file or write; how they are handled):
+#:   echo        none                                   -n -e -E only
+#:   grep/e/f    ugrep's --filter, --pager, --view,     short flags of no argument and -e
+#:               --config (run or load commands);       only; every long option out
+#:               GNU grep: -f FILE reads patterns
+#:   rg          --pre, --pre-glob, --hostname-bin run  the same short flags and -e only
+#:               programs; -z runs decompressors
+#:   ls          none                                   any short flags
+#:   cat         none                                   -b -e -n -s -t -u -v only
+#:   git commit  hooks run the repo's own code (never   -m -a -q --amend --no-edit
+#:               the argument); -e/--edit an editor;    --allow-empty only
+#:               -F/--template read files; -S gpg
+#:   git log     --ext-diff, --textconv run drivers;    -S… -G… --grep[=…] --oneline
+#:               -p may run a configured diff; a pager  -n… -<n> --all -i only
+#:               from config or the environment
+#: Any assignment before a command (`GIT_PAGER=...`) makes the line not literal.
+_LITERAL_PROGRAMS: dict[str, str] = {
+    "echo": r"-[neE]+",
+    "grep": r"-[rRnilLcvwxEFshHoq]+|-e", "egrep": r"-[rRnilLcvwxEFshHoq]+|-e",
+    "fgrep": r"-[rRnilLcvwxEFshHoq]+|-e",
+    "rg": r"-[nilLcvwxFsHoq]+|-e",
+    "ls": r"-[A-Za-z1@]+",
+    "cat": r"-[benstuv]+",
+}
+_LITERAL_GIT = {
+    "commit": r"-m|-a|-q|-am|-qm|-aqm|--amend|--no-edit|--allow-empty",
+    "log": r"-S.*|-G.*|--grep(=.*)?|--oneline|-n\d*|-\d+|--all|-i",
+}
+#: The commands a line with a relaxed command may hold besides: none runs its input or a
+#: program named by an option of its own, whatever its options
+_LITERAL_LINE = frozenset({*_LITERAL_PROGRAMS, "git", "cd", "head", "tail"})
+#: Redirections a literal line may carry: to and from a plain file
+_LITERAL_REDIRECTS = frozenset({">", ">>", "<"})
 _SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
 
 
@@ -1668,6 +1696,8 @@ class _Checker:
         self.cluster_calls: list[tuple[int, Command, bool]] = []  # depth, command, wrapped
         self.cdpath = ctx.cdpath or "CDPATH" in top_src
         self.line: list[Command] = []  # the commands of the line being checked
+        self.line_src = ""  # its text
+        self.line_nested: list[str] = []  # its substitutions' bodies
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
     # entry
@@ -1695,14 +1725,15 @@ class _Checker:
             if refusal:
                 return refusal
         here = cwd
-        outer, self.line = self.line, parsed.commands
+        outer = (self.line, self.line_src, self.line_nested)
+        self.line, self.line_src, self.line_nested = parsed.commands, src, parsed.nested
         try:
             for cmd in parsed.commands:
                 refusal, here = self.command(cmd, here, depth)
                 if refusal:
                     return refusal
         finally:
-            self.line = outer
+            self.line, self.line_src, self.line_nested = outer
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
         return None
@@ -1799,23 +1830,43 @@ class _Checker:
     # one simple command
 
     def _literal_line(self, words: list[Word], first: int | None) -> bool:
-        """The command is a program of `_LITERAL_PROGRAMS` as its program word (no
-        assignment, wrapper or runner before it), with no flag of it that runs a program, and
-        every command of the line is one of `_LITERAL_LINE` (nothing reads its output as
-        code: `echo '$X' | sh` is not one)"""
+        """The command is a program of `_LITERAL_PROGRAMS` (or a `_LITERAL_GIT` git
+        subcommand) as its program word, carrying only the option words listed for it, and
+        the line runs no code any other way: no substitution or process substitution (none
+        parsed, and none of `$(`, a backtick, `<(`, `>(` in its text: both must hold), no
+        assignment, no unknown word or redirection target, a redirection only to or from a
+        plain file, and every command one of `_LITERAL_LINE`"""
         if first != 0 or not words or words[0].opaque:
             return False
         prog, args = words[0].text, [w.text for w in words[1:]]
-        if prog not in _LITERAL_PROGRAMS:
+        if prog == "git":
+            if not args or args[0] not in _LITERAL_GIT:
+                return False
+            opts, rest = _LITERAL_GIT[args[0]], args[1:]
+            takes = {"commit": ("-m", "-am", "-qm", "-aqm"), "log": ("--grep", "-n")}[args[0]]
+        elif prog in _LITERAL_PROGRAMS:
+            opts, rest = _LITERAL_PROGRAMS[prog], args
+            takes = ("-e",) if prog in ("grep", "egrep", "fgrep", "rg") else ()
+        else:
             return False
-        if prog == "git" and (not args or args[0] not in _LITERAL_GIT
-                              or any(a.startswith(("--exec", "--ext-diff", "--textconv",
-                                                   "-c")) for a in args)):
+        after_arg = False  # the word after an option that takes one (`takes`): an operand
+        for a in rest:
+            if a.startswith("-") and not after_arg:
+                if not re.fullmatch(opts, a):
+                    return False
+                after_arg = a in takes
+            else:
+                after_arg = False
+        if self.line_nested or any(t in self.line_src for t in ("$(", "`", "<(", ">(")):
             return False
-        if prog == "rg" and any(a.startswith("--pre") for a in args):
-            return False
-        return all(c.words and not c.words[0].opaque and c.words[0].text in _LITERAL_LINE
-                   for c in self.line)
+        for c in self.line:
+            if not c.words or c.words[0].text not in _LITERAL_LINE:
+                return False
+            if any(w.opaque for w in c.words):
+                return False
+            if any(r.op not in _LITERAL_REDIRECTS or r.target.opaque for r in c.redirects):
+                return False
+        return True
 
     def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
         ctx = self.ctx
