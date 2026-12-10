@@ -1,6 +1,7 @@
 """Smoke-check the agy adapter's assumptions against the real CLI (docs/vendors.md 4.4).
 
     uv run python scripts/probes/vendor_smoke.py agy [--model M] [--keep] [--scratch DIR]
+    uv run python scripts/probes/vendor_smoke.py codex --models-cache F [--keep] [--scratch DIR]
 
 Needs the real `agy` on PATH and logged in. Spends seven small turns (effort low). Never run by
 the test suite. Everything happens in a scratch directory: a tree, a file outside it, and a
@@ -136,6 +137,11 @@ def text_of(updates: list[dict[str, Any]]) -> str:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["codex"]:  # docs/vendors.md 5.6: its own module
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import codex_smoke
+
+        return codex_smoke.main(sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("vendor", choices=["agy"])
     ap.add_argument("--model", default="gemini-3.8-flash")
