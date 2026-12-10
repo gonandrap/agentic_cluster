@@ -36,7 +36,9 @@ background, end your turn instead: the cluster wakes you with a message when som
 waiting; then run `cluster wait --timeout 10` once in the foreground, handle what it prints and
 end your turn again. Never run `cluster wait` in a loop. Every shell command and every patch is
 checked before it runs; a refused one says why. Run commands without a terminal (no tty) and
-never write to a running process's input. If the repository has an AGENTS.md, read it with
+never write to a running process's input. Commands already run in your working directory:
+give no `workdir`, and use paths relative to it (`cd sub && ...` for a subdirectory); never
+retype the working directory's absolute path. If the repository has an AGENTS.md, read it with
 `cat AGENTS.md` before you start: it holds the project's notes for agents (the cluster does not
 load it for you).
 """

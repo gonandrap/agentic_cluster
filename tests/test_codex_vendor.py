@@ -211,3 +211,10 @@ def test_doctor_reports_the_model_catalog(fake_codex):
     assert V.doctor(os.environ)["models_cache"] == "1 models"
     (Path(os.environ["HOME"]) / ".codex" / "models_cache.json").unlink()
     assert V.doctor(os.environ)["models_cache"].startswith("missing")
+
+
+def test_the_role_note_tells_the_model_to_give_no_workdir():
+    """On 0.174.0 the model mistyped the long absolute tree path in `workdir` twice in real
+    orders (both gates judged it where it pointed; the call failed, no work was done)"""
+    assert "give no `workdir`" in codex_vendor.ROLE_NOTE
+
