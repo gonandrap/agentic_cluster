@@ -533,3 +533,15 @@ def test_agy_installed_outside_the_hooks_path_counts(tmp_path, monkeypatch):
     harness.cli_installed.cache_clear()
     assert _rule("mkdir .agents", _rules_ctx(tmp_path, False)) == "vendor_config"
     assert harness.cli_installed("agy", "/nonexistent")
+
+
+@pytest.mark.parametrize("vendor", ["claude", "agy"])
+@pytest.mark.parametrize("command", [
+    "a=(~/.gemini/oauth_creds.json); cat $a", "a=(~/.gemini/oauth_creds.json); cat ${a[1]}",
+    "a=(x ~/.gemini/oauth_creds.json); cat ${a[@]}", "typeset -a a=(~/.gemini/.env); cat $a",
+])
+def test_an_array_holding_agys_login_is_refused(cluster_home, vendor, command):
+    """#65's array rule (merged from guard-tightenings) with agy's login files: every
+    session, whatever its vendor"""
+    s = spec(cluster_home)
+    assert _bash(s, command, vendor) is not None, command
