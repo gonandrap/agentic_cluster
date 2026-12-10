@@ -56,6 +56,7 @@ It signals only the groups it recorded, each proven by its leader's start time.
 import json
 import os
 import queue
+import secrets
 import signal
 import subprocess
 import sys
@@ -316,6 +317,9 @@ class Holder(holder.Base):
         self.tool_groups: dict[int, str | None] = {}
         self.tracked_at = 0.0
         self.started = False  # setup done: an uncaught error is then `codex_holder_error`
+        self.mark = ""  # this session's `holder.MARK_ENV` value, once set up
+        self.roots: list[str] = []
+        self.since: float | None = None
 
     def track_tools(self) -> None:
         """Record every process group below the app-server other than its own (`ps`), with
@@ -347,13 +351,17 @@ class Holder(holder.Base):
             self.save(child_groups=[[g, s] for g, s in sorted(self.tool_groups.items())])
 
     def end_tools(self) -> None:
-        """A failure's end of the tools: what the app-server is asked to end (no answer
-        waited for), stdin closed, `END_WAIT_S` at most; then the app-server's group and every
-        recorded tool group killed"""
+        """A failure's end of the tools, the kill first: every recorded tool group and every
+        process carrying the session's mark (`sweep`) SIGKILLed at once, no grace; then what
+        the app-server is asked to end (no answer waited for), stdin closed, `END_WAIT_S` at
+        most; the app-server's group killed, and the tools and the mark once more. What could
+        not be verified gone is recorded (`tools_unverified`)"""
         rpc = self.rpc
         if rpc is None:
             return
         self.track_tools()
+        self.kill_tool_groups(polite=False)
+        self.sweep()
         try:
             if rpc.running() and self.tid:
                 if self.turn.get("id"):
@@ -369,11 +377,20 @@ class Holder(holder.Base):
         except subprocess.TimeoutExpired:
             pass
         rpc.kill()
-        self.kill_tool_groups()
+        ok = self.kill_tool_groups(polite=False)
+        if not (self.sweep() and ok):
+            self.save(tools_unverified="codex_tools_unverified")
 
-    def kill_tool_groups(self) -> None:
+    def kill_tool_groups(self, polite: bool = True) -> bool:
+        ok = True
         for pgid, started in sorted(self.tool_groups.items()):
-            holder.reap_group(pgid, started, grace=0.2)
+            ok = holder.reap_group(pgid, started, grace=0.2, polite=polite) and ok
+        return ok
+
+    def sweep(self) -> bool:
+        """Every process carrying this session's mark, or a daemon in its tree or temp dir
+        (`holder.sweep_marked`), SIGKILLed; True once none is left"""
+        return holder.sweep_marked(self.mark, tuple(self.roots), grace=1.0, since=self.since)
 
     def kill_child(self) -> None:
         self.end_tools()
@@ -438,7 +455,16 @@ class Holder(holder.Base):
         if not holder.reap_child(self.d):
             raise Failure("codex_still_running", "the app-server of an earlier holder did "
                           "not end")
-        self.rpc = Rpc([codex.CLI, "app-server"], str(s["cwd"]), app_server_env(s, home),
+        # this session's mark (the last one's was swept just above, from `state.json`), in
+        # the app-server's environment: every tool inherits it. Saved before it starts
+        self.mark = secrets.token_hex(16)
+        self.roots = [r for r in (os.path.realpath(str(s["cwd"])), codex.session_tmp(s)) if r]
+        self.since = time.time()
+        self.save(tool_mark=self.mark, tool_roots=self.roots, tool_since=self.since,
+                  tools_unverified=None)
+        env = app_server_env(s, home)
+        env[holder.MARK_ENV] = self.mark
+        self.rpc = Rpc([codex.CLI, "app-server"], str(s["cwd"]), env,
                        open(self.d / "codex.stderr", "ab"))
         # recorded before the app-server gets any request: the next holder or a stop must be
         # able to tell this group, and a group it cannot tell is ended
@@ -780,7 +806,9 @@ class Holder(holder.Base):
             pass  # the app-server is gone: what it reported is checked by `main`
         self.track_tools()
         rpc.close()
-        self.kill_tool_groups()
+        ok = self.kill_tool_groups()
+        if not (self.sweep() and ok):
+            self.save(tools_unverified="codex_tools_unverified")
 
 
 def _error_code(error: Any) -> str:
