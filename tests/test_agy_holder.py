@@ -307,10 +307,11 @@ def test_a_call_that_ends_after_the_turn_is_accounted_for(cluster_home, fake_agy
     r.start()
     fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
     r.end_turn()
-    time.sleep(1)
-    assert "failure" not in r.state  # allowed by both gates: accounted for
+    # the late end recorded and checked (the holder handles it before the next prompt)
+    r.wait(lambda: any(x.get("late") for x in r.transcript("tool")))
     agy.post(r.d, "next")
     r.wait(lambda: r.state.get("status") == "busy")
+    assert "failure" not in r.state  # allowed by both gates: accounted for
     fake_agy.config(skip_permission=True)
     fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
     fake_agy.end_turn(r.conv, {})
