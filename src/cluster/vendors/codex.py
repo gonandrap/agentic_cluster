@@ -232,7 +232,10 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
       (`real_dirs_below`), and outside the cluster's Codex state and `~/.codex`;
     - the tree is `<cluster home>/clusters/<id>/wt/<task>`, built the same way;
     - the tree's `.git` gitfile, read as data (O_NOFOLLOW, a regular file of at most 4 KiB),
-      must name that directory exactly.
+      must name that directory exactly;
+    - and that directory's back-pointer (`gitdir`, read the same way) must name this tree's
+      `.git`: the suffix git puts on a reused name makes `t-1` and `t-12` look alike, and only
+      the back-pointer tells the task's own git dir from another task's.
     Anything else is `codex_tree_tampered`. None for a session that does not commit, or a
     tree with no `.git` (less, never more). The holder checks it again before every turn"""
     from .. import guards
@@ -273,7 +276,27 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
             or any(expected == d or expected.startswith(d + "/") for d in (state, user_codex))):
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not the git dir the "
                         "cluster made (a link on its path, or another directory)")
+    back = _read_small(os.path.join(expected, "gitdir"))
+    if back is None or os.path.realpath(back.strip()) != os.path.join(tree, ".git"):
+        raise _tampered(f"{expected} is another worktree's git dir: its gitdir names "
+                        f"{(back or '').strip()[:200]!r}, not {tree}/.git")
     return expected
+
+
+def _read_small(path: str) -> str | None:
+    """A regular file of at most `GITFILE_MAX` bytes, read as data (O_NOFOLLOW); None when it
+    is not one"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > GITFILE_MAX:
+            return None
+        return os.read(fd, GITFILE_MAX + 1).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
 
 
 #: The store's files a session's `cluster` verbs write (sqlite in WAL mode creates the last

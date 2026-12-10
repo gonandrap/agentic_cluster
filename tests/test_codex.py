@@ -670,3 +670,52 @@ def test_reap_child_ends_the_tool_groups_the_holder_recorded(tmp_path):
                 os.killpg(p.pid, signal.SIGKILL)
             p.wait(5)
     assert not (tmp_path / "late").exists()
+
+
+# -- another task's git dir whose name extends this one's (verifier F3: `t-1` was granted
+#    `worktrees/t-12`)
+
+
+@pytest.mark.parametrize("other", ["t-12", "t-10", "t-1x"])
+def test_another_tasks_git_dir_is_never_granted(cluster_home, tmp_path, other):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    git = clone / ".git" / "worktrees"
+    o = git / other
+    o.mkdir()
+    (o / "gitdir").write_text(f"{cluster_home}/clusters/{CID}/wt/{other}/.git\n")
+    (Path(s["cwd"]) / ".git").write_text(f"gitdir: {o}\n")
+    with pytest.raises(holder.HolderError) as e:
+        codex.own_git_dir(s)
+    assert e.value.code == "codex_tree_tampered"
+
+
+def test_a_suffixed_git_dir_of_this_tree_is_granted(cluster_home):
+    """git's own suffix on a reused name (`t-12` for task t-1): granted when its back-pointer
+    names this tree"""
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    g = clone / ".git" / "worktrees"
+    (g / TASK).rename(g / f"{TASK}2")
+    (Path(s["cwd"]) / ".git").write_text(f"gitdir: {g / (TASK + '2')}\n")
+    assert codex.own_git_dir(s) == os.path.realpath(g / f"{TASK}2")
+
+
+@pytest.mark.parametrize("bad", ["link", "missing", "other"])
+def test_a_git_dir_whose_back_pointer_is_not_this_trees_is_refused(cluster_home, tmp_path,
+                                                                    bad):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    back = clone / ".git" / "worktrees" / TASK / "gitdir"
+    if bad == "link":
+        real = tmp_path / "gitdir"
+        real.write_text(back.read_text())
+        back.unlink()
+        back.symlink_to(real)
+    elif bad == "missing":
+        back.unlink()
+    else:
+        back.write_text(f"{tmp_path}/elsewhere/.git\n")
+    with pytest.raises(holder.HolderError) as e:
+        codex.own_git_dir(s)
+    assert e.value.code == "codex_tree_tampered"
