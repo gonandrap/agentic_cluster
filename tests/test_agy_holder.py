@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -700,3 +701,60 @@ def test_wait_reads_the_failure_the_holder_recorded_as_it_ended(tmp_path, monkey
     with pytest.raises(agy.HolderError) as e:
         agy._wait(tmp_path, lambda s: False)
     assert e.value.code == "vendor_files_in_tree"
+
+
+def _sleeper(ignore_term: bool = False) -> subprocess.Popen:
+    code = ("import signal,time\n"
+            + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+            + "time.sleep(60)\n")
+    return subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+
+
+def test_a_live_group_with_no_recorded_start_time_is_ended(tmp_path):
+    """Security review: an unknown start time is no proof of another process"""
+    p = _sleeper(ignore_term=True)
+    try:
+        agy._write(tmp_path / "state.json", {"agy_pgid": p.pid})
+        assert agy.reap_agy(tmp_path, grace=2.0)
+        assert p.wait(5) is not None
+    finally:
+        p.kill()
+
+
+def test_a_group_that_will_not_empty_is_refused(tmp_path, monkeypatch):
+    agy._write(tmp_path / "state.json", {"agy_pgid": 424242})
+    monkeypatch.setattr(agy, "_group_live", lambda _g: True)
+    monkeypatch.setattr(agy, "start_time", lambda _p: None)
+    monkeypatch.setattr(agy.os, "killpg", lambda g, sig: None)
+    assert not agy.reap_agy(tmp_path, grace=0.2)
+
+
+def _holder(cluster_home, tmp_path):
+    from cluster.vendors import agy_holder
+
+    s = spec(cluster_home)
+    (Path(s["cwd"]) / ".git").mkdir(parents=True, exist_ok=True)
+    d = tmp_path / "s"
+    d.mkdir()
+    agy._write(d / "launch.json", s)
+    return agy_holder, agy_holder.Holder(d)
+
+
+def test_a_holder_does_not_start_agy_beside_an_old_one(cluster_home, tmp_path, monkeypatch,
+                                                         fake_agy):
+    mod, h = _holder(cluster_home, tmp_path)
+    monkeypatch.setattr(agy, "reap_agy", lambda *_a: False)
+    with pytest.raises(mod.Failure) as e:
+        h.setup()
+    assert e.value.code == "agy_still_running" and "agy_still_running" in mod.PAUSING
+    assert fake_agy.live() == []
+
+
+def test_an_agy_whose_start_time_cannot_be_read_is_ended(cluster_home, tmp_path, monkeypatch,
+                                                         fake_agy):
+    mod, h = _holder(cluster_home, tmp_path)
+    monkeypatch.setattr(agy, "start_time", lambda _p: None)
+    with pytest.raises(mod.Failure) as e:
+        h.setup()
+    assert e.value.code == "agy_unrecorded"
+    assert fake_agy.live() == [] and h.acp is not None and h.acp.p.wait(5) is not None
