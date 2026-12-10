@@ -179,6 +179,17 @@ cluster home. A temporary root never covers the cluster home: one made under `/t
 its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see
 the same split as on macOS.
 
+An expansion that can reach any place, `$HOME` included, without the guard seeing where is refused
+(`path_unreadable`). That covers `${NAME<op>...}` (`${HOME%/}`, `${HOME:+$HOME}`, `${x:-y}`,
+`${a[1]}`, `${!x}`), `~-`, an array's value, and any variable assigned one of these (`x=...`,
+`export x=...`). `~+` is read as `$PWD` is. It is
+refused in the arguments of any program but a printer (`echo`, `printf`, `print`, `test`, `[`,
+`:`) and in any redirection target. So `cat ${HOME%/}/.ssh/id_ed25519` and
+`a=(~/.ssh/id_ed25519); cat $a` are refused, while `echo ${x:-default}` stays allowed. A plain
+`$x` or `$(...)` whose value is unknown stays as on main: allowed as a read, refused as a write
+target on a line naming a guarded place. The cost of refusing it too was measured on 17,017 Bash
+commands from local transcripts: 876 (5.1%) read through such a word. That choice is open.
+
 **V20. A recursive reader that follows links has every link under its roots read by its real
 path.** The readers known to follow are:
 - `grep -R`/`-S` (BSD grep's `-S`, macOS's default) and the same in `egrep`, `fgrep`, `rgrep`
@@ -264,3 +275,35 @@ the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clus
 one of that name is left. The git dir must still be one of the clone's worktrees. The task's tree
 may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the
 `work/<cluster>/*` rule.
+
+**V26. A session signals only processes it started, and attaches to none.** A CLI fails open
+when its hook process dies by a signal: agy lets the call run on a hook error or timeout. Claude
+Code blocks only on exit 2. The cluster's PreToolUse wrapper turns a killed hook into exit 2.
+But a kill of the wrapper shell itself (`pkill -f 'cluster hook'` matches its command line)
+leaves no exit 2, and Claude Code documents any other end as a non-blocking error. So:
+- `pkill`, `killall`, `killall5`, `xkill`, `skill`, `snice` and `fuser -k` are refused whatever
+  their arguments: a pattern or a name cannot be judged (`signal_sender`).
+- `kill` is allowed only for a job (`%1`, `%+`, `%name`), `$!`, or a literal pid this session
+  started. That pid must be a descendant of the session's CLI process. The CLI is the first
+  ancestor of the hook process that is neither a shell nor the hook's interpreter, read from one
+  `ps` snapshot. The pid must also not be one of the hook's own ancestors, nor a hook run
+  (`cluster hook` on its command line). When the CLI process cannot be found, a literal pid is
+  refused. Refused too: `0`, `1`, a negative pid, `$PPID`, `$$`, any word the guard cannot read,
+  and targets from stdin (`pgrep x | xargs kill`).
+- `systemctl` and `launchctl` are allowed only with a subcommand that reads (`status`, `show`,
+  `cat`, `is-*`, `list-*`; `list`, `print`, `print-disabled`, `blame`, `version`, `help`). Any
+  other subcommand may stop, restart or signal a service, and the supervisor may run as one.
+- `gdb`, `lldb`, `dtrace`, `sample` and `spindump` are refused outright (`process_attach`),
+  because their attach forms cannot be told apart cheaply (`gdb prog 1234`, commands on stdin).
+  `strace`, `ltrace` and `dtruss` are refused with `-p`, `--attach` or `-n`, and allowed when
+  they run their own command.
+- In code the guard cannot parse, only call-shaped uses are refused: `kill(`, `killpg(`,
+  `.kill(`, `kill` before a signal or a target (`kill -9 $PPID`, `kill 9, -1`), and `pkill`,
+  `killall`, `xkill`. The bare word stays allowed (`kill = 1`, "kill the flaky test").
+
+This rule hardens the obvious spellings; it is not a boundary. A script file calling `os.kill`,
+`signal`/`psutil` APIs, `os.system` with a computed string, `npx kill-port`, `osascript` quitting
+an app and `launchctl` through another program are not seen. The boundary is structural. For agy,
+the holder cancels the turn at the first tool call that lacks its hook entry, and gate 2 still
+asks for shell and writes with the hook dead. For Claude Code, a killed wrapper is the open issue
+named above.
