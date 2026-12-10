@@ -233,8 +233,10 @@ RULES: dict[str, str] = {
                      "not start (pkill, killall, kill of 0, a negative pid, $PPID, $$, a "
                      "computed pid, a pid outside the session): it could stop the hook that "
                      "guards every session; kill a job (%1), $! or a pid this session started",
-    "process_attach": "a debugger or tracer attached to a running process: it could change "
-                      "what the hook that guards every session decides",
+    "process_attach": "a debugger, tracer or injector that can attach to a running process "
+                      "or run commands from its own command language (stdin, init files): it "
+                      "could change or stop the hook that guards every session; a tracer "
+                      "(strace, ltrace, dtruss) running its own program is allowed",
     "claude_child": "an unharnessed claude session: in code the guard cannot read, the name "
                     "counts wherever it stands; put such code in a file",
     "agy_child": "an unharnessed agy session: in code the guard cannot read, the name counts "
@@ -702,6 +704,23 @@ def _in_write_area(p: str, ctx: Context) -> bool:
     return any(_under(p, a) and (not inside or _under(a, ch)) for a in ctx.write_area)
 
 
+def trusted_program(name: str, path: str, ctx: Context) -> str | None:
+    """`name` on `path` as the hook runs it: only from absolute directories no session can
+    write (none in the write area, the cluster home or a temporary root, by their real paths
+    too), so a session cannot plant a program the hook then runs; None when there is none"""
+    for d in path.split(os.pathsep):
+        if not d.startswith("/"):
+            continue
+        real = os.path.realpath(d)
+        if any(_in_write_area(x, ctx) or _under(x, ctx.cluster_home)
+               or any(_under(x, t) for t in TMP_ROOTS) for x in (d, real)):
+            continue
+        exe = os.path.join(d, name)
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+    return None
+
+
 #: A login wherever it lies (Claude's MCP OAuth tokens)
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
@@ -1032,6 +1051,9 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # (`subprocess.run(["kill", ...])`, `kill -- -1`)
     ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
                                  r"(?![\w-])", re.I)),
+    # a debugger with a command language (`shell`, `platform shell`) in code the guard cannot
+    # read (`subprocess.run(["lldb", ...])`)
+    ("process_attach", re.compile(r"(?<![\w-])(?:gdb|lldb)(?![\w-])", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
     ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
@@ -1046,7 +1068,8 @@ _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|agy|filter-branch|p?kill|killall5?)\b", re.I)
+                           r"jarvis|claude|agy|filter-branch|p?kill|killall5?|gdb|lldb)\b",
+                           re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.agents?\b|"
                             r"\b_agents?\b|settings|\bhooks\b|\bconfig\b|"
@@ -1273,29 +1296,58 @@ def _brace_paths(w: Word, home: str) -> list[str] | None:
 
 
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
+#: Debuggers, injectors and kernel tracers refused outright: each attaches to a running
+#: process or runs commands from a command language the guard cannot see (stdin from any
+#: enclosing redirection, an init file under `$HOME` or `$XDG_CONFIG_HOME`, a script): gdb
+#: and lldb (`shell`, `platform shell`), rr (gdb), radare2, frida, jdb, pyrasite, reptyr,
+#: gcore, py-spy, dtrace (`-c`, `system()`), bpftrace (`system()`, `signal()`), perf
+#: (`-p`, `perf script`), sample and spindump (their argument is always a process)
+_ATTACH_ALWAYS = frozenset({"gdb", "gdb-multiarch", "lldb", "rr", "r2", "radare2", "frida",
+                            "frida-trace", "frida-kill", "frida-discover", "jdb", "pyrasite",
+                            "reptyr", "gcore", "py-spy", "dtrace", "bpftrace", "perf",
+                            "sample", "spindump"})
+#: Tracers allowed only as `<tool> <program> [plain words]` (the program judged as a command):
+#: no option, no word the guard cannot read, no all-digit word (a pid) and no input. None of
+#: them reads commands: strace and dtruss read no init file, and ltrace's config files
+#: (`-F`, `~/.ltrace.conf`) declare prototypes only
+_ATTACHERS = frozenset({"strace", "ltrace", "dtruss"})
+#: Service, session and message-bus control and terminal multiplexers: allowed only with a
+#: subcommand of their read set (`_READ_SUBCOMMANDS`); a bus message can stop a unit
+#: (`dbus-send ... StopUnit`), a multiplexer can type into or run commands in another
+#: session's pane (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`)
+_SIGNAL_ALWAYS = frozenset({"dbus-send", "gdbus"})
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "jarvis", "cluster", "send-pack",
                                "receive-pack", "upload-pack", "security", "kill", "pkill",
                                "killall", "killall5", "xkill", "skill", "snice", "fuser",
-                               "launchctl", "systemctl", "gdb", "lldb", "dtrace", "sample",
-                               "spindump", "strace", "ltrace", "dtruss"})
+                               "launchctl", "systemctl", "loginctl", "busctl", "tmux",
+                               "screen", *_SIGNAL_ALWAYS, *_ATTACH_ALWAYS, *_ATTACHERS})
 #: Programs that signal processes chosen by a pattern or a name: what they reach cannot be
 #: judged, so they are refused whatever their arguments
 _PATTERN_KILLERS = frozenset({"pkill", "killall", "killall5", "xkill", "skill", "snice"})
-#: The only `systemctl` and `launchctl` subcommands allowed: they read; every other one may
-#: stop, restart or signal a service (the supervisor may run as one)
-_SYSTEMCTL_READ = frozenset({"status", "show", "cat", "is-active", "is-enabled", "is-failed",
-                             "list-units", "list-unit-files", "list-timers",
-                             "list-dependencies", "--version"})
-#: The only options allowed before the subcommand: they take no value, so they cannot shift it
+#: The only subcommands allowed of the programs that control services, login sessions, the
+#: message bus and terminal multiplexers: they read (systemctl's from its man page: every
+#: `is-*`, `list-*`, `show`, `status`, `cat`, `show-environment`); every other one may stop,
+#: restart or signal a service (the supervisor may run as one), kill a user's processes or
+#: type into another session's pane. A fixed set, never a pattern
+_READ_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "systemctl": frozenset({
+        "status", "show", "cat", "is-active", "is-enabled", "is-failed", "is-system-running",
+        "list-units", "list-unit-files", "list-timers", "list-dependencies", "list-jobs",
+        "list-sockets", "list-automounts", "list-paths", "list-machines", "show-environment",
+        "--version"}),
+    "launchctl": frozenset({"list", "print", "print-disabled", "blame", "version", "help"}),
+    "loginctl": frozenset({"list-sessions", "session-status", "show-session", "list-users",
+                           "user-status", "show-user", "list-seats", "seat-status",
+                           "show-seat", "--version"}),
+    "busctl": frozenset({"list", "status", "tree", "introspect", "get-property", "--version"}),
+    # no server is started by these; a format (`-F '#(cmd)'`) is refused below
+    "tmux": frozenset({"ls", "list-sessions", "list-windows", "list-panes", "list-clients",
+                       "has-session", "has"}),
+    "screen": frozenset({"-ls", "-list", "-v", "--version"}),
+}
+#: The only options allowed before systemctl's subcommand: they take no value, so they cannot
+#: shift it
 _SYSTEMCTL_LEAD = frozenset({"--user", "--system", "--no-pager"})
-_LAUNCHCTL_READ = frozenset({"list", "print", "print-disabled", "blame", "version", "help"})
-#: Debuggers, tracers and samplers: each can attach to a running process. Their options are
-#: not parsed: allowed only as `<tool> <program> [plain words]`, with no option, no word the
-#: guard cannot read, no all-digit word (a pid) and no input (commands on stdin)
-_ATTACHERS = frozenset({"gdb", "lldb", "dtrace", "dtruss", "strace", "ltrace", "sample",
-                        "spindump"})
-#: Of those, the ones whose first argument is always a target process: refused outright
-_SAMPLERS = frozenset({"sample", "spindump"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -1673,19 +1725,34 @@ def _kill_rule(args: list[Word], tail_opaque: bool) -> Refusal | None:
             continue
         return Refusal("signal_sender", f"kill {w.raw}")
     if pids:
-        outside = [p for p in pids if not _session_started(p)]
-        if outside:
-            return Refusal("signal_sender", f"kill {outside[0]}: not a process this session "
+        outside = _first_outside(pids)
+        if outside is not None:
+            return Refusal("signal_sender", f"kill {outside}: not a process this session "
                            "started")
     return None
 
 
+#: Where `ps` is: absolute paths only, never the hook's PATH (the hook runs in the session's
+#: tree, and a relative PATH entry would let the session plant a `ps`). macOS has `/bin/ps`;
+#: Linux has `/bin/ps` (procps, or `/bin` a link to `/usr/bin`) or `/usr/bin/ps`
+PS_PATHS = ("/bin/ps", "/usr/bin/ps")
+
+
+def _ps() -> str | None:
+    return next((p for p in PS_PATHS if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
 @_fail_closed
 def _process_table() -> dict[int, tuple[int, str]] | None:
-    """pid: (parent pid, command line) of every process, from one `ps` run"""
+    """pid: (parent pid, command line) of every process, from one `ps` run. `-ww`: procps
+    cuts the command at `$COLUMNS` without it, and the hook-run marker could be cut off"""
+    ps = _ps()
+    if ps is None:
+        return None
     try:
-        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True,
-                             text=True, timeout=3).stdout
+        out = subprocess.run([ps, "-ww", "-A", "-o", "pid=,ppid=,command="],
+                             capture_output=True, text=True, timeout=3,
+                             stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     table: dict[int, tuple[int, str]] = {}
@@ -1696,8 +1763,11 @@ def _process_table() -> dict[int, tuple[int, str]] | None:
     return table or None
 
 
-#: A hook command line: a process running one, or the shell that wraps it, is never a target
-_HOOK_LINE = re.compile(r"(?:^|[\s/])cluster\s+hook\b|CLUSTER_HOOK_ALLOW_EXIT")
+#: A hook command line: a process running one, or the shell that wraps it, is never a target.
+#: Every vendor's hook verb: `cluster hook` (Claude), `cluster agy-hook` and any later
+#: `cluster <vendor>-hook` (the vendor facts carry no hook command, so the verb's shape)
+_HOOK_LINE = re.compile(r"(?:^|[\s/])cluster\s+(?:[a-z][a-z0-9]*-)?hook\b|"
+                        r"CLUSTER_HOOK_ALLOW_EXIT")
 
 
 def _program_name(command_line: str) -> str:
@@ -1728,14 +1798,27 @@ def session_root(table: dict[int, tuple[int, str]]) -> tuple[int, set[int]] | No
 
 
 @_fail_closed
+def _first_outside(pids: list[int]) -> int | None:
+    """The first of `pids` this session did not start (`_session_started`), from one process
+    snapshot for them all; None when it started every one"""
+    table = _process_table()
+    found = session_root(table) if table is not None else None
+    for pid in pids:
+        if table is None or found is None or not _started(pid, table, found):
+            return pid
+    return None
+
+
+@_fail_closed
 def _session_started(pid: int) -> bool:
     """Whether `pid` is a descendant of the session's CLI process, and none of the hook's own
     ancestors (the CLI, the shell running the hook) nor another hook run (a parallel call)"""
-    table = _process_table()
-    if table is None or pid not in table:
-        return False
-    found = session_root(table)
-    if found is None:
+    return _first_outside([pid]) is None
+
+
+def _started(pid: int, table: dict[int, tuple[int, str]],
+             found: tuple[int, set[int]]) -> bool:
+    if pid not in table:
         return False
     root, own = found
     if pid in own:
@@ -2315,23 +2398,40 @@ class _Checker:
             return Refusal("jarvis"), cwd
         if prog in _PATTERN_KILLERS:
             return Refusal("signal_sender", f"{prog} signals processes by pattern or name"), cwd
+        if prog in _SIGNAL_ALWAYS:
+            return Refusal("signal_sender", f"{prog} sends bus messages (a unit's stop)"), cwd
+        if prog in _ATTACH_ALWAYS:
+            return Refusal("process_attach", prog), cwd
         if prog == "kill":
             return _kill_rule(args, tail_opaque), cwd
         if prog == "fuser" and any(w.opaque or (w.text.startswith("-") and "k" in w.text)
                                    for w in args):
             return Refusal("signal_sender", "fuser -k"), cwd
-        if prog in ("systemctl", "launchctl"):
+        if prog in _READ_SUBCOMMANDS:
             # the subcommand is the first word, after at most the valueless options; after a
             # read subcommand nothing more is judged (`status stop` asks about a unit)
             i = 0
             while (prog == "systemctl" and i < len(args) and not args[i].opaque
                    and args[i].text in _SYSTEMCTL_LEAD):
                 i += 1
-            if i < len(args) and (args[i].opaque or _fold(args[i].text) not in (
-                    _SYSTEMCTL_READ if prog == "systemctl" else _LAUNCHCTL_READ)):
-                return Refusal("signal_sender", f"{prog} {args[i].raw}: not a read"), cwd
+            why = None
+            if i < len(args) and (args[i].opaque
+                                  or _fold(args[i].text) not in _READ_SUBCOMMANDS[prog]):
+                why = f"{prog} {args[i].raw}: not a read"
+            elif prog in ("tmux", "screen") and (
+                    i >= len(args) or any(w.opaque or "#(" in w.text or w.text.startswith("-F")
+                                          or (prog == "screen" and w.text.startswith("-"))
+                                          for w in args[i + 1:])):
+                # bare `tmux`/`screen` starts a session; a format runs `#(cmd)`
+                why = f"{prog}: a session or a format"
+            if why:
+                # a command line it runs is judged first, for its own reason
+                # (`tmux new 'git push'`)
+                inner = (self.later_words(args, cmd, cwd, depth, prog)
+                         if prog in ("tmux", "screen") else None)
+                return inner or Refusal("signal_sender", why), cwd
         if prog in _ATTACHERS and (
-                prog in _SAMPLERS or not args or cmd.heredocs
+                not args or cmd.heredocs
                 or any(r.op.startswith("<") for r in cmd.redirects)
                 or self.line_piped
                 or any(w.opaque or w.text.startswith("-") or w.text.isdigit() for w in args)):
@@ -2716,6 +2816,14 @@ class _Checker:
                     return Refusal("cluster_not_simple", f"{prog} -m cluster")
                 if module == "jarvis":
                     return Refusal("jarvis")
+                if module == "pdb":
+                    # attaches to a running process (`-p`, Python 3.14) and runs commands from
+                    # stdin and `.pdbrc` in the home or the working directory
+                    return Refusal("process_attach", f"{prog} -m pdb")
+        if (_fold(prog).startswith("node") and args and not args[0].opaque
+                and args[0].text == "inspect"):
+            # node's debugger client: attaches to a running node (`-p <pid>`, `host:port`)
+            return Refusal("process_attach", f"{prog} inspect")
         code = [args[k + 1].text for k, w in enumerate(args[:-1])
                 if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
                                              w.text.startswith("--") and w.text[-1:] in "ce"

@@ -413,9 +413,13 @@ def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context) -> list[str]:
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": ctx.home, "LC_ALL": "C",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_TERMINAL_PROMPT": "0"}
+    # never a `git` the session could have planted (a relative PATH entry, its own tree)
+    git = guards.trusted_program("git", env["PATH"], ctx)
+    if git is None:
+        return []
     try:
         proc = subprocess.run(
-            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+            [git, "--no-optional-locks", "-c", "core.fsmonitor=false",
              "-c", f"core.hooksPath={os.devnull}", "-c", "core.untrackedCache=false",
              "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all",
              "--ignore-submodules=all"],

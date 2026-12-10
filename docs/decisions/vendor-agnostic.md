@@ -341,50 +341,83 @@ one of that name is left. The git dir must still be one of the clone's worktrees
 may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the
 `work/<cluster>/*` rule.
 
-**V30. A session signals only processes it started, and attaches to none.** A CLI fails open
+**V35. A session signals only processes it started, and attaches to none.** A CLI fails open
 when its hook process dies by a signal: agy lets the call run on a hook error or timeout. Claude
 Code blocks only on exit 2. The cluster's PreToolUse wrapper turns a killed hook into exit 2.
 But a kill of the wrapper shell itself (`pkill -f 'cluster hook'` matches its command line)
 leaves no exit 2, and Claude Code documents any other end as a non-blocking error. So:
 - `pkill`, `killall`, `killall5`, `xkill`, `skill`, `snice` and `fuser -k` are refused whatever
-  their arguments: a pattern or a name cannot be judged (`signal_sender`).
+  their arguments: a pattern or a name cannot be judged (`signal_sender`). So are `dbus-send`
+  and `gdbus`: a bus message can stop a unit.
 - `kill` is allowed only for a job (`%1`, `%+`, `%name`), `$!`, or a literal pid this session
   started. That pid must be a descendant of the session's CLI process. The CLI is the first
-  ancestor of the hook process that is neither a shell nor the hook's interpreter, read from one
-  `ps` snapshot. The pid must also not be one of the hook's own ancestors, nor a hook run
-  (`cluster hook` on its command line). When the CLI process cannot be found, a literal pid is
-  refused. Refused too: `0`, `1`, a negative pid, `$PPID`, `$$`, any word the guard cannot read,
-  and targets from stdin (`pgrep x | xargs kill`).
-- `systemctl` and `launchctl` are allowed only when their first argument is a subcommand that
-  reads. For `systemctl` that is `status`, `show`, `cat`, `is-*`, `list-*` or `--version`. For
-  `launchctl` it is `list`, `print`, `print-disabled`, `blame`, `version` or `help`. Only
-  `--user`, `--system` and `--no-pager` may come before it: they take no value, so they cannot
-  shift the subcommand. After a read subcommand nothing more is judged (`status stop` asks about
-  a unit). Any other subcommand may stop, restart or signal a service, and the supervisor may run
-  as one.
-- `gdb`, `lldb`, `dtrace`, `dtruss`, `strace`, `ltrace`, `sample` and `spindump` can attach to a
-  running process (`process_attach`). Their options are not parsed. They are allowed only as
-  `<tool> <program> [plain words]`. Each of these refuses them:
-  - an option word;
-  - an unreadable word;
-  - an all-digit word (a pid);
-  - an input redirection or here-document;
-  - a pipe on the line (commands on stdin);
-  - no argument at all.
+  ancestor of the hook process that is neither a shell nor the hook's interpreter. All the pids
+  of one `kill` are judged on one process snapshot, and the check stops at the first pid outside
+  the session. The snapshot comes from `ps -ww` run by an absolute path (`/bin/ps`, else
+  `/usr/bin/ps`), never from the hook's PATH: the hook runs in the session's tree, and a planted
+  `ps` could make any pid look like the session's. `-ww` keeps procps from cutting the command
+  line at `$COLUMNS`. The pid must also not be one of the hook's own ancestors, nor a hook run
+  of any vendor (`cluster hook`, `cluster agy-hook`, any `cluster <name>-hook` on its command
+  line: the vendor facts carry no hook command, so the verb's shape is matched). When the CLI
+  process cannot be found, a literal pid is refused. Refused too: `0`, `1`, a negative pid,
+  `$PPID`, `$$`, any word the guard cannot read, and targets from stdin
+  (`pgrep x | xargs kill`).
+- `systemctl`, `launchctl`, `loginctl`, `busctl`, `tmux` and `screen` are allowed only when
+  their first argument is a subcommand that reads, from a fixed set, never a pattern:
+  - `systemctl`: `status`, `show`, `cat`, `show-environment`, `--version`, and from its man page
+    every `is-*` verb (`is-active`, `is-enabled`, `is-failed`, `is-system-running`) and every
+    `list-*` verb (`list-units`, `list-unit-files`, `list-timers`, `list-dependencies`,
+    `list-jobs`, `list-sockets`, `list-automounts`, `list-paths`, `list-machines`). Only
+    `--user`, `--system` and `--no-pager` may come before it: they take no value, so they cannot
+    shift the subcommand.
+  - `launchctl`: `list`, `print`, `print-disabled`, `blame`, `version`, `help`.
+  - `loginctl`: `list-sessions`, `session-status`, `show-session`, `list-users`, `user-status`,
+    `show-user`, `list-seats`, `seat-status`, `show-seat`, `--version`.
+  - `busctl`: `list`, `status`, `tree`, `introspect`, `get-property`, `--version`.
+  - `tmux`: `ls`, `list-sessions`, `list-windows`, `list-panes`, `list-clients`,
+    `has-session`; no format (`-F`, `#(...)` runs a command). `screen`: `-ls`, `-list`, `-v`,
+    with no other option.
 
-  `sample` and `spindump` always take a target process, so they are refused outright.
+  After a read subcommand nothing more is judged (`status stop` asks about a unit). Any other
+  subcommand may stop, restart or signal a service (the supervisor may run as one), kill a
+  user's processes, or type into or run a command in another session's pane
+  (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`).
+- Debuggers, injectors and kernel tracers are refused outright (`process_attach`), by any path,
+  wrapper or spelling: `gdb`, `lldb`, `rr`, `radare2`/`r2`, `frida` and its tools, `jdb`,
+  `pyrasite`, `reptyr`, `gcore`, `py-spy`, `dtrace`, `bpftrace`, `perf`, `sample`, `spindump`,
+  `python -m pdb` and `node inspect`. Each attaches to a running process or runs commands from a
+  command language the guard cannot see. `gdb` and `lldb` read commands from any stdin (an
+  enclosing redirection: `{ lldb x; } < c`, `exec < c`, a loop's `done < c`) and from init files
+  under `$HOME` or `$XDG_CONFIG_HOME`; their `shell` and `platform shell` then run anything.
+  `dtrace` runs commands with `-c` and `system()`, `bpftrace` with `system()`, and `perf script`
+  runs scripts. In code the guard cannot parse, the whole words `gdb` and `lldb` are refused too.
+- `strace`, `ltrace` and `dtruss` keep a plain form, `<tool> <program> [plain words]`, and the
+  program is judged as a command (`strace pkill x` is refused). None of them reads commands:
+  `strace` and `dtruss` read no init file, and `ltrace`'s config (`-F`, `~/.ltrace.conf`)
+  declares prototypes only. Each of these refuses them: an option word (`-p`, `-e inject`,
+  `-F`); an unreadable word; an all-digit word (a pid); an input redirection or here-document; a
+  pipe on the line; no argument at all.
 - In code the guard cannot parse (`python -c`, `sh -c` it cannot read, a piped heredoc), the
   whole words `kill`, `killpg`, `pkill`, `killall`, `killall5`, `xkill`, `skill` and `snice` are
   refused, whatever follows. A call shape is too easy to respell
   (`subprocess.run(["kill", ...])`, `kill -- -1`). In a command the guard parses, the word as a
   plain argument stays allowed (`grep -r kill src`, `git commit -m "kill the flaky test"`).
+- The hook itself runs `git` (the touched paths after a call) only from an absolute PATH
+  directory no session writes: not the write area, the cluster home or a temporary root.
 
-This rule hardens the obvious spellings; it is not a boundary. A script file calling `os.kill`,
-`signal`/`psutil` APIs, `os.system` with a computed string, `npx kill-port`, `osascript` quitting
-an app and `launchctl` through another program are not seen. The boundary is structural. For agy,
-the holder cancels the turn at the first tool call that lacks its hook entry, and gate 2 still
-asks for shell and writes with the hook dead. For Claude Code, a killed wrapper is the open issue
-named above.
+This rule hardens the obvious spellings; it is not a boundary. Not covered:
+- script files (`sh /tmp/k.sh`, `python3 k.py`, a file an interpreter reads on stdin);
+- `make` and other build tools running recipes;
+- `at`, `batch` and `crontab`;
+- `os.kill`, `signal` or `psutil` APIs in a script file, and `os.system` with a computed string;
+- `npx kill-port`;
+- `osascript` quitting an app;
+- `launchctl` through another program;
+- `node --inspect` on the session's own program.
+
+The boundary is structural. For agy, the holder cancels the turn at the first tool call that
+lacks its hook entry, and gate 2 still asks for shell and writes with the hook dead. For Claude
+Code, a killed wrapper is the open issue named above.
 
 ## agy
 

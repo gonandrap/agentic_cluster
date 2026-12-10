@@ -1,4 +1,4 @@
-"""Signal senders (decision V30): a session must not stop the hook that guards it, nor another
+"""Signal senders (decision V35): a session must not stop the hook that guards it, nor another
 session's. A CLI fails open when its hook process dies (agy: an error or a timeout lets the call
 run; Claude Code: an exit other than 2 is a non-blocking error), so a loop of `pkill -f hook`
 would turn every guard off. `pkill`, `killall` and kin are refused whatever their pattern;
@@ -7,6 +7,7 @@ would turn every guard off. `pkill`, `killall` and kin are refused whatever thei
 import os
 import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -47,6 +48,13 @@ REFUSED = [
     "systemctl --user exit", "systemctl daemon-reexec", "systemctl $verb x",
     "launchctl stop x", "launchctl unload x.plist", "launchctl kickstart -k gui/501/x",
     "launchctl remove x", "launchctl $verb x", "launchctl -x",
+    # session, bus and multiplexer control (#73 review): only the subcommands that read
+    "loginctl kill-user me", "loginctl terminate-session 1", "loginctl $v x",
+    "busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 x StopUnit s x",
+    "busctl set-property a b c d", "dbus-send --system --dest=x /x a.b", "gdbus call -e x",
+    "tmux send-keys -t 0 'pkill x' Enter", "tmux pipe-pane -t 0 x", "tmux new -d 'x'",
+    "tmux", "tmux -f x.conf ls", "tmux ls -F '#(pkill x)'", "tmux list-panes -F x",
+    "screen -X stuff x", "screen -dm x", "screen", "screen -ls -X stuff x",
     # the everyday cost
     "pkill -f \"npm run dev\"", "killall node",
 ]
@@ -57,6 +65,9 @@ ALLOWED = [
     "systemctl --user status x", "systemctl", "systemctl --version", "systemctl status stop",
     "systemctl --no-pager --user status x", "launchctl print system",
     "systemctl list-units --type=service", "timeout -s KILL 1 sleep 9",
+    "systemctl is-system-running", "systemctl list-jobs", "systemctl show-environment",
+    "systemctl list-sockets", "loginctl list-sessions", "loginctl show-user me",
+    "busctl list", "busctl introspect a /b", "tmux ls", "tmux list-panes -a", "screen -ls",
     "grep -r kill src", "git log --grep=kill", "echo skill", "make test",
     # the word as a plain argument of a command the guard parses
     "git commit -m 'kill the flaky test'", "npm run kill-port", "git log --grep=kill",
@@ -121,15 +132,65 @@ def session(monkeypatch):
 
 def test_a_kill_of_a_process_the_session_started_is_allowed(w, session):
     child = subprocess.Popen(["sleep", "30"])
-    grandchild = subprocess.Popen(["/bin/sh", "-c", "sleep 30; :"])
+    # a grandchild: the `sleep` the shell starts (the shell itself is a child)
+    shell = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & echo $!; wait"],
+                             stdout=subprocess.PIPE, text=True)
+    assert shell.stdout is not None
+    grandchild = int(shell.stdout.readline())
     try:
+        assert _child_of(shell.pid) == grandchild
         assert w.bash(f"kill {child.pid}") is None
         assert w.bash(f"kill -9 {child.pid}") is None
-        assert w.bash(f"kill -s TERM {grandchild.pid}") is None
+        assert w.bash(f"kill -s TERM {grandchild}") is None
     finally:
-        for p in (child, grandchild):
-            p.kill()
-            p.wait()
+        os.kill(grandchild, signal.SIGKILL)  # the shell's `wait` then ends and reaps it
+        shell.wait(timeout=10)
+        child.kill()
+        child.wait()
+
+
+def test_a_kill_of_many_pids_takes_one_process_snapshot(w, session, monkeypatch):
+    """40 pids: one `ps` run for them all, well inside the hook's deadline"""
+    calls = []
+    real = guards._process_table
+    monkeypatch.setattr(guards, "_process_table", lambda: calls.append(1) or real())
+    kids = [subprocess.Popen(["sleep", "30"]) for _ in range(40)]
+    try:
+        start = time.monotonic()
+        assert w.bash("kill " + " ".join(str(k.pid) for k in kids)) is None
+        assert time.monotonic() - start < guards.HOOK_DEADLINE_S / 4
+        assert len(calls) == 1
+        calls.clear()
+        started = []
+        real_started = guards._started
+        monkeypatch.setattr(guards, "_started",
+                            lambda *a: started.append(a[0]) or real_started(*a))
+        assert w.bash(f"kill {kids[0].pid} 999999 {kids[1].pid}") == "signal_sender"
+        assert len(calls) == 1 and started == [kids[0].pid, 999999]  # stops at the first
+    finally:
+        for k in kids:
+            k.kill()
+            k.wait()
+
+
+def test_ps_is_run_by_an_absolute_path_with_wide_output(monkeypatch, tmp_path):
+    """Never the hook's PATH (a session could plant a `ps`); `-ww` keeps the hook marker"""
+    planted = tmp_path / "ps"
+    planted.write_text("#!/bin/sh\necho '1 0 x'\n")
+    planted.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:.:{os.environ['PATH']}")
+    seen = []
+    real = subprocess.run
+
+    def run(argv, *a, **k):
+        seen.append(argv)
+        return real(argv, *a, **k)
+
+    monkeypatch.setattr(guards.subprocess, "run", run)
+    table = guards._process_table()
+    assert table is not None and os.getpid() in table
+    assert seen[0][0] in guards.PS_PATHS and seen[0][1] == "-ww"
+    assert all(p.startswith("/") for p in guards.PS_PATHS)
 
 
 def test_a_kill_of_a_process_the_session_did_not_start_is_refused(w, session):
@@ -181,10 +242,63 @@ def test_a_debugger_or_tracer_attached_to_a_process_is_refused(w, command):
     assert w.bash(command) == "process_attach", command
 
 
-@pytest.mark.parametrize("command", ["strace ls", "ltrace ls", "dtruss ls", "gdb ./a.out",
-                                     "lldb ./a.out", "gdb ./a.out core"])
+@pytest.mark.parametrize("command", ["strace ls", "ltrace ls", "dtruss ls", "strace ./a.out",
+                                     "ltrace ./a.out x y"])
 def test_a_tracer_running_its_own_command_stays_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "strace pkill x", "ltrace kill 1234", "strace sh -c 'kill 0'", "dtruss killall node"])
+def test_the_program_a_tracer_runs_is_judged(w, command):
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    # the owner's routes: stdin from an enclosing redirection, a session-written init file
+    "{ lldb /bin/ls; } < /tmp/c", "(gdb ./a.out) < c", "exec < c; gdb ./a.out",
+    "for i in 1 2; do gdb ./a.out; done < c", "HOME=/tmp/h lldb /bin/ls",
+    "XDG_CONFIG_HOME=/tmp/x gdb ./a.out", "gdb ./a.out", "lldb ./a.out", "gdb ./a.out core",
+    # any path form, wrapper or spelling, as the pattern killers
+    "/usr/bin/gdb ./a.out", "./lldb x", "env gdb ./a.out", "nice lldb x", "sudo gdb x",
+    "sh -c 'gdb ./a.out'", "'gdb' ./a.out", "g\\db ./a.out", "uv run lldb x",
+    "python3 -c \"import subprocess; subprocess.run(['lldb', 'x'])\"",
+    # the sweep: a command language, an attach or an injection
+    "rr record ./a.out", "rr replay", "r2 ./a.out", "radare2 -d 123", "frida -p 1",
+    "frida-trace -p 1", "jdb -attach 8000", "pyrasite 123 x.py", "reptyr 123", "gcore 123",
+    "py-spy dump --pid 123", "py-spy record -- python3 x.py", "dtrace foo",
+    "dtrace -c 'sh -c x'", "bpftrace x.bt", "perf stat ./a.out", "perf record -p 1",
+    "python3 -m pdb x.py", "python -m pdb -p 123", "node inspect x.js",
+    "node inspect -p 123", "gdb-multiarch x"])
+def test_a_debugger_with_a_command_language_is_refused_outright(w, command):
+    """`gdb` and `lldb` read commands from any stdin and from init files under `$HOME` and
+    `$XDG_CONFIG_HOME` (`shell`, `platform shell`): refused outright (#73 review)"""
+    assert w.bash(command) == "process_attach", command
+
+
+def test_the_real_session_root_is_found_end_to_end(tmp_path):
+    """No stand-in: the real process table. A stand-in CLI (`fakecli`, a link to /bin/sh)
+    starts a shell that runs the guard's own lookup; the root is the CLI, a background child
+    of the CLI is the session's, and the CLI itself is not a target"""
+    from test_guard_tightenings import SRC
+
+    cli = tmp_path / "fakecli"
+    cli.symlink_to("/bin/sh")
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\nfrom cluster import guards\nt = guards._process_table()\n"
+        "r = guards.session_root(t)\nprint(r[0] if r else 0)\n"
+        "print(int(guards._session_started(int(sys.argv[1]))))\n"
+        "print(int(guards._session_started(r[0] if r else 1)))\n")
+    script = (f"echo $$; sleep 30 & k=$!; /bin/sh -c '\"$0\" \"$1\" \"$2\"; :' {sys.executable} "
+              f"{probe} $k; kill $k; :")
+    p = subprocess.run([str(cli), "-c", script], capture_output=True, text=True, timeout=30,
+                       env={**os.environ, "PYTHONPATH": SRC})
+    assert p.returncode == 0, p.stderr
+    cli_pid, root, child, own = p.stdout.split()
+    assert root == cli_pid
+    assert (child, own) == ("1", "0")
+
 
 
 # -- what a killed Claude hook gives: the wrapper fails closed, but not when it dies itself
@@ -234,12 +348,13 @@ def test_a_killed_wrapper_ends_without_the_refusal_code(tmp_path):
     assert p.wait(timeout=10) == -signal.SIGKILL
 
 
-def test_a_kill_of_another_hook_run_of_the_session_is_refused(w, session, tmp_path):
-    """A parallel tool call's hook is a descendant of the session too"""
+@pytest.mark.parametrize("verb", ["hook", "agy-hook", "codex-hook"])
+def test_a_kill_of_another_hook_run_of_the_session_is_refused(w, session, tmp_path, verb):
+    """A parallel tool call's hook is a descendant of the session too, whatever the vendor"""
     hook = tmp_path / "cluster"
     hook.write_text("#!/bin/sh\nsleep 30\n")
     hook.chmod(0o755)
-    p = subprocess.Popen(["/bin/sh", "-c", f"CLUSTER_HOOK_ALLOW_EXIT=42 {hook} hook; :"])
+    p = subprocess.Popen(["/bin/sh", "-c", f"{hook} {verb} --home x; :"])
     try:
         child = _child_of(p.pid)
         assert w.bash(f"kill {p.pid}") == "signal_sender"
@@ -256,3 +371,21 @@ def _child_of(pid: int) -> int:
             return int(out.split()[0])
         time.sleep(0.05)
     raise AssertionError(f"no child of {pid}")
+
+
+def test_the_hook_runs_git_only_from_a_place_no_session_writes(w, tmp_path):
+    """`hook.touched_paths` runs `git`: never one from a relative PATH entry, the write area,
+    the cluster home or a temporary root (a planted `git` would run as the hook)"""
+    ctx = w.ctx()
+    planted = []
+    for d in (w.wt / "bin", w.ch / "bin"):
+        d.mkdir(parents=True)
+        exe = d / "git"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+        planted.append(str(d))
+    real = guards.trusted_program("git", os.environ["PATH"], ctx)
+    assert real is not None and real.startswith("/")
+    path = os.pathsep.join([".", "bin", *planted, "/tmp", os.environ["PATH"]])
+    assert guards.trusted_program("git", path, ctx) == real
+    assert guards.trusted_program("git", os.pathsep.join(planted), ctx) is None
