@@ -820,3 +820,26 @@ def test_agys_shells_read_none_of_the_users_startup_files(cluster_home, fake_agy
     res = fake_agy.tool(r.conv, "run_command", {"CommandLine": 'ls -A "$ZDOTDIR"'}, run=True)
     assert res["blocked"] and "vendor_dir" in str(res.get("reason")), res
     r.end_turn()
+
+
+def test_the_adapter_looks_in_the_cluster_home_its_env_names(cluster_home, fake_agy,
+                                                             monkeypatch, tmp_path):
+    """#69 round 1, item 12: `roster`, `stop`, `remove` and `doctor` use the `env` given, not
+    this process's cluster home: stop must not report a live holder stopped"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    other = tmp_path / "other-home"
+    other.mkdir()
+    monkeypatch.setenv("CLUSTER_HOME", str(other))  # this process's home is another one
+    env = {**os.environ, "CLUSTER_HOME": str(cluster_home)}
+    assert [x.short_id for x in agy.VENDOR.roster(env)] == [r.short]
+    assert agy.VENDOR.roster(os.environ) == []
+    from cluster.vendors import agy_selftest
+
+    agy._write(agy_selftest.cache_file(cluster_home, "1.5.27"), {"passed": True})
+    assert agy.VENDOR.doctor(env)["selftest"] == "passed"
+    assert agy.VENDOR.doctor(os.environ)["selftest"] == "not run"
+    assert agy.alive(r.d)
+    assert agy.VENDOR.stop(r.short, env, 20)
+    assert not agy.alive(r.d) and fake_agy.live() == []
+    assert agy.VENDOR.remove(r.short, env) and not r.d.exists()

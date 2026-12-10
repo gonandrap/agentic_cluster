@@ -688,7 +688,7 @@ class Agy(Vendor):
         from .. import home
         from .agy_selftest import state
 
-        version, rec = state(env, home.cluster_home())
+        version, rec = state(env, Path(_home(env) or home.cluster_home()))
         verdict = ("not run" if not rec else "passed" if rec.get("passed")
                    else f"failed: {rec.get('detail')}")
         return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
@@ -768,7 +768,7 @@ class Agy(Vendor):
                ) -> tuple[str | None, str]:
         """A live holder takes the message in its inbox (a prompt; mid-turn, agy injects it).
         No live holder: one is started that loads the conversation (`session/load`)"""
-        d = find_by_conversation(session_id)
+        d = find_by_conversation(session_id, _home(env))
         launch = None
         if full is not None:
             spec = dict(full.settings)
@@ -784,16 +784,16 @@ class Agy(Vendor):
         return True  # every holder start reads launch.json, which the cluster wrote
 
     def stop(self, short_id: str, env: Mapping[str, str], wait: float) -> bool:
-        d = find_by_short(short_id)
+        d = find_by_short(short_id, _home(env))
         return d is None or stop_holder(d, wait)
 
     def remove(self, short_id: str, env: Mapping[str, str]) -> bool:
-        d = find_by_short(short_id)
+        d = find_by_short(short_id, _home(env))
         return d is None or remove_holder(d)
 
     def roster(self, env: Mapping[str, str]) -> list[roster.Row]:
         rows = []
-        for d in sorted(agy_root().glob("k-*/s-*")):
+        for d in sorted(agy_root(_home(env)).glob("k-*/s-*")):
             row = holder_row(d)
             if row is not None:
                 rows.append(row)
@@ -801,7 +801,7 @@ class Agy(Vendor):
 
     def pending_pauses(self, env: Mapping[str, str]) -> list[tuple[str, str, str, str]]:
         out = []
-        for d in sorted(agy_root().glob("k-*/s-*")):
+        for d in sorted(agy_root(_home(env)).glob("k-*/s-*")):
             p = pending_pause(d)
             if p is not None:
                 sid = str(_read(d / "launch.json").get("session_id") or "")
@@ -809,7 +809,7 @@ class Agy(Vendor):
         return out
 
     def pause_taken(self, short_id: str, env: Mapping[str, str]) -> None:
-        d = find_by_short(short_id)
+        d = find_by_short(short_id, _home(env))
         if d is not None:
             pause_done(d)
 
@@ -861,6 +861,13 @@ def pause_done(d: Path) -> None:
     state = _read(d / "state.json")
     state["pause_done"] = True
     _write(d / "state.json", state)
+
+
+def _home(env: Mapping[str, str]) -> str | None:
+    """The cluster home `env` names (the adapter's every lookup is in it); None: this
+    process's own (`home.cluster_home`)"""
+    h = env.get("CLUSTER_HOME", "")
+    return h if h.startswith("/") else None
 
 
 def holder_row(d: Path) -> roster.Row | None:
