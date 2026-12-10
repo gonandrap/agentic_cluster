@@ -535,12 +535,12 @@ def test_a_permission_request_without_a_tool_call_id_is_rejected_and_named(clust
         "options": [{"optionId": "allow", "kind": "allow_once"}]}})
     r.ended("agy_malformed_request")
     # the answer is written to agy's stdin, then agy's group is killed at once: the fake may
-    # die before it reads the line. The holder records the answer only after the write
-    # returned, so the record is the event; the fake's read is not
+    # die before it reads the line (#77 CI). The holder records the answer only after the
+    # write returned, so its record is the event; the answer's content (a cancel, never an
+    # allow) is `on_request`'s, the line before that record
     rec = r.transcript("permission")[-1]
-    assert rec["allowed"] is False and rec["reason"] == "malformed"
-    answer = [c for c in fake_agy.calls() if c.get("id") == "p-bad"]
-    assert all(c["result"]["outcome"] == {"outcome": "cancelled"} for c in answer)
+    assert rec == {**rec, "toolCallId": None, "tool": None, "allowed": False,
+                   "reason": "malformed"}
 
 
 def test_the_hook_wrapper_passes_exactly_one_decision_line(tmp_path):
