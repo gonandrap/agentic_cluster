@@ -154,7 +154,8 @@ Then:
   `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
   refused (`credentials`). A word whose brace the guard cannot make exactly is refused for any
   program (`path_unreadable`): `cat {~/.ssh/id_ed25519,"x,y"}`, `cat {$HOME/x,y}`,
-  `cp f {a\,b}`, `cat {x{a,b}`.
+  `cp f {a\,b}`, `cat {x{a,b}`. A printer's too (`echo {a..e..2}`): its output can feed a
+  reader (`cat $(echo {...})`, `| xargs cat`).
 - A brace in a redirection target is refused: zsh writes to every word it makes (multios), and
   bash refuses the redirection.
 - A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
@@ -167,6 +168,27 @@ Then:
   word the brace makes (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's
   verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
   judged as above.
+
+An array is judged element by element where it is assigned, and used only when known
+exactly. The elements of `a=(...)`, `a+=(...)` and a typeset-family `a=(...)` are read as
+argument words, and each is judged as a path there: `a=(~/.ssh/id_ed25519)` is refused
+(`credentials`). The array is known when both of these hold:
+- the line sets the name in no other way: not a second assignment, `a[1]=`, `a+=`, `read`,
+  `mapfile`, `unset`, `for a`, nor anything else that makes the name untracked;
+- every element is a plain path word (no quote, space, glob, brace or expansion; `~` only as
+  `~` or `~/...`).
+
+A use makes the elements as words only when it is a whole word in one of these shapes:
+- `"${a[@]}"`, `${a[@]}`, `$a` or `${a}`: every element. That is zsh's `$a`, a superset of
+  bash's.
+- `${a[N]}`: only for a one-element array, because bash counts from 0 and zsh from 1.
+
+Each word made is then judged as a written word: `files=(a.py b.py); pytest "${files[@]}"`
+and `cmd=(pytest -q); "${cmd[@]}"` stay allowed. Every other use is refused where a path is
+judged (any argument but a literal printer's, any redirection target: `path_unreadable`), and
+in the program word (`program_unreadable`). Examples: a prefix or suffix (`$a/.ssh`),
+`"${a[*]}"`, `${a[-1]}`, a slice, an operator, or an array not known exactly. Main refused
+such lines only when their text named a guarded place.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use

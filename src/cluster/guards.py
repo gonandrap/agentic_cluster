@@ -1047,6 +1047,11 @@ def _tilde(v: str, home: str) -> str | None:
     return home + v[1:] if v == "~" or v.startswith("~/") else None
 
 
+#: Programs that judge no path, written literally: an unreadable word in their arguments is
+#: printed, not read
+_PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
+
+
 def _brace_paths(w: Word, home: str) -> list[str] | None:
     """The words a brace word makes, exactly as the shell makes them, `~` read in each; None
     when the guard cannot make them exactly"""
@@ -1639,7 +1644,8 @@ class _Checker:
         # (and in any word a wrapper or runner takes for a program, `program`)
         if first is not None and not listing and brace_expansion(words[first].raw):
             return Refusal("program_unreadable", "a brace expansion in the program word"), cwd
-        for k, w in enumerate(words):
+        # an array assignment's elements are judged as argument words are
+        for k, w in enumerate([*words, *(e for v in words for e in v.elements)]):
             if k == first and "/" not in w.text:
                 continue
             texts = [w.text]
@@ -1656,6 +1662,18 @@ class _Checker:
                                       glob=w.glob or any(c in text for c in "*?["))
                     if rule:
                         return Refusal(rule), cwd
+        # an array the guard cannot read element by element: refused where a path is judged
+        # (any argument but a printer's, any redirection target)
+        if first is not None and not listing and words[first].unseen:
+            return Refusal("program_unreadable", "an array the guard cannot read exactly in "
+                           "the program word"), cwd
+        if (any(r.target.unseen for r in cmd.redirects if r.op != "<<<")
+                or any(w.unseen for k, w in enumerate(words) if k != first and not (
+                    first is not None and _fold(words[first].text) in _PRINTERS
+                    and words[first].raw == words[first].text))):
+            return Refusal("path_unreadable", "an array the guard cannot read element by "
+                           "element (`read -a`, `mapfile`, an element it cannot make "
+                           "exactly)"), cwd
         for r in cmd.redirects:
             if r.op == "<<<":
                 continue

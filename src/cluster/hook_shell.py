@@ -77,6 +77,11 @@ class Word:
     text: str  # dequoted, known expansions applied, OPAQUE where unknown
     raw: str   # the source text of the word
     glob: bool = False  # an unquoted `*`, `?` or `[`: the shell expands it
+    # an array assignment's elements (`a=(x y)`), each judged as a path word
+    elements: tuple["Word", ...] = ()
+    # an array the guard cannot read element by element (`read -a`, an element it cannot
+    # make exactly): refused where a path must be judged
+    unseen: bool = False
 
     @property
     def opaque(self) -> bool:
@@ -118,6 +123,14 @@ def assignment(text: str) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
+#: A use of an array as a whole word whose words the guard can make exactly: `"${a[@]}"`,
+#: `${a[@]}`, `$a`, `${a}` (every element: zsh's `$a`, a superset of bash's), `${a[N]}`
+_ARRAY_USE = re.compile(r'(?P<q>"?)\$(?:\{(?P<n>[A-Za-z_]\w*)(?:\[(?P<i>@|\d+)\])?\}|'
+                        r'(?P<m>[A-Za-z_]\w*))(?P=q)')
+#: An element the guard reads exactly: a plain path word, `~` only as `~` or `~/...`
+_PLAIN_ELEMENT = re.compile(r"(?:~(?=/|$))?[\w./@%+,:=-]*")
+
+
 class _Lexer:
     def __init__(self, src: str, variables: dict[str, str], untracked: frozenset[str]):
         self.s = src
@@ -137,6 +150,10 @@ class _Lexer:
         self.heredocs: list[tuple[str, bool, bool, Command]] = []  # delim, strip, expand, cmd
         self.quoted_in_word = False
         self.glob_in_word = False
+        # name: its elements, or None when the guard cannot read them exactly
+        self.arrays: dict[str, tuple[Word, ...] | None] = {}
+        self.array_parts: list[str] = []  # names of arrays the word being made uses
+        self.elements: tuple[Word, ...] = ()  # of the array assignment in this word
 
     # -- words
 
@@ -156,10 +173,20 @@ class _Lexer:
     def end_word(self) -> None:
         if not self.started:
             return
-        word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word)
+        word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word,
+                    self.elements)
+        words = self.array_words(word)
         quoted = self.quoted_in_word
         self.buf, self.started, self.quoted_in_word = [], False, False
         self.glob_in_word = False
+        self.array_parts, self.elements = [], ()
+        if self.pending_heredoc is None and self.pending_redirect is None and words:
+            self.cmd.words.extend(words)
+            return
+        if words is not None and len(words) != 1:
+            word.unseen = True  # a redirection to several words, or to none
+        elif words:
+            word = words[0]
         if self.pending_heredoc is not None:
             strip = self.pending_heredoc == "<<-"
             self.pending_heredoc = None
@@ -169,6 +196,20 @@ class _Lexer:
             self.pending_redirect = None
         else:
             self.cmd.words.append(word)
+
+    def array_words(self, word: Word) -> list[Word] | None:
+        """The words a word using an array makes; None when it uses none. Only a whole-word
+        use in an exact shape (`_ARRAY_USE`) of an array known exactly makes its elements
+        (`${a[N]}` only of a one-element array: bash and zsh number them apart); any other is
+        one word marked `unseen`"""
+        if not self.array_parts:
+            return None
+        m = _ARRAY_USE.fullmatch(word.raw)
+        name = m and (m.group("n") or m.group("m"))
+        els = self.arrays.get(name) if name and self.array_parts == [name] else None
+        if m is None or els is None or (m.group("i") or "@").isdigit() and len(els) != 1:
+            return [Word(word.text, word.raw, word.glob, unseen=True)]
+        return [Word(e.text, word.raw) for e in els]
 
     def end_command(self, sep: str) -> None:
         self.end_word()
@@ -331,6 +372,23 @@ class _Lexer:
             raise ZshSyntax("a zsh expansion in an array")
         if _ARRAY_ZSH.search(re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", "", body)):
             raise ZshSyntax("`=prog` or `~name` in an array")
+        # the elements, read as the words of a command line: `~`, variables, quotes as an
+        # argument word has them; braces and globs are left to the guard, as for an argument
+        inner = _Lexer(body, self.vars, self.untracked)
+        inner.arrays = self.arrays
+        parsed = inner.run()
+        if any(c.redirects or c.heredocs for c in parsed.commands):
+            raise ParseError("a redirection in an array")
+        elements = tuple(w for c in parsed.commands for w in c.words)
+        # known only when the line sets the name in no other way (`untracked`: a second
+        # assignment, `a[1]=`, `a+=`, `read -a`, `for a`, `unset a`...) and every element is a
+        # plain path word
+        m = _ARRAY.fullmatch("".join(self.buf))
+        name = m.group(1) if m else ""
+        exact = "+=" not in (m.group(0) if m else "+=") and name not in self.untracked and all(
+            OPAQUE not in w.text and _PLAIN_ELEMENT.fullmatch(w.raw) for w in elements)
+        self.arrays[name] = elements if exact else None
+        self.elements = elements
         self.add(OPAQUE)
         self.i = end + 1
 
@@ -376,7 +434,14 @@ class _Lexer:
             if end < 0:
                 raise ParseError("unclosed ${")
             inner = s[i + 2:end]
-            if _NAME.fullmatch(inner) and inner in self.vars:
+            use = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(\[)?", inner)
+            if use and (use.group(1) in self.arrays or use.group(2)):
+                # an array, or a subscript: what it makes is judged in `array_words`
+                self.array_parts.append(use.group(1))
+                if "$" in inner or "`" in inner:
+                    self.nest(inner)
+                self.add(OPAQUE, quoted=in_dq)
+            elif _NAME.fullmatch(inner) and inner in self.vars:
                 self.add(self.vars[inner], quoted=in_dq)
             else:
                 if "$" in inner or "`" in inner:
@@ -393,7 +458,11 @@ class _Lexer:
             m = _NAME.match(s, i + 1)
             if m:
                 name = m.group(0)
-                self.add(self.vars[name] if name in self.vars else OPAQUE, quoted=in_dq)
+                if name in self.arrays:
+                    self.array_parts.append(name)
+                    self.add(OPAQUE, quoted=in_dq)
+                else:
+                    self.add(self.vars[name] if name in self.vars else OPAQUE, quoted=in_dq)
                 self.i = m.end()
             elif nxt and (nxt.isdigit() or nxt in "@*#?$!-"):
                 self.add(OPAQUE, quoted=in_dq)
@@ -602,7 +671,8 @@ def unstable_names(src: str, seeded: frozenset[str] = frozenset()) -> frozenset[
     for name in names:
         e = re.escape(name)
         total = len(re.findall(rf"(?<![A-Za-z0-9_]){e}(?![A-Za-z0-9_])", src))
-        refs = len(re.findall(rf"\$(?:{e}(?![A-Za-z0-9_])|\{{{e}\}})", src))
+        # a use: `$a`, `${a}`, `${a[...]}`, `${#a}`, `${#a[...]}` sets nothing
+        refs = len(re.findall(rf"\$(?:{e}(?![A-Za-z0-9_])|\{{#?{e}[}}\[])", src))
         bare = total - refs
         if bare == 0:
             continue
