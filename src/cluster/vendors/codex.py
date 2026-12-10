@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -158,6 +159,7 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
     network for pushes; Codex's own state of every session and `~/.codex` unreadable"""
     user_home = str(spec["user_home"]).rstrip("/")
     deny = [f"{user_home}/.codex", str(codex_root(spec["cluster_home"]))]
+    gitdir = _own_git_dir(spec)
     lines = [
         f"model_catalog_json = {_toml(str(home / CATALOG_FILE))}",
         "check_for_update_on_startup = false",
@@ -176,9 +178,30 @@ def config_toml(spec: Mapping[str, Any], home: Path) -> str:
         f"[permissions.{PROFILE}]", 'extends = ":workspace"', "",
         f"[permissions.{PROFILE}.filesystem]",
         f"{_toml(str(spec['cluster_home']))} = \"write\"",
+        *([f"{_toml(gitdir)} = \"write\""] if gitdir else []),
         *(f"{_toml(p)} = \"deny\"" for p in deny), "",
         f"[permissions.{PROFILE}.network]", "enabled = true", ""]
     return "\n".join(lines)
+
+
+def _own_git_dir(spec: Mapping[str, Any]) -> str | None:
+    """The tree's own git dir (a worktree's `.git/worktrees/<name>` in the clone), as a real
+    path, when it lies in the cluster home outside Codex's state: `:workspace` keeps the git
+    dir of the directory Codex runs in read-only (seen on 0.174.0: `git commit` could not
+    create `index.lock`), so the profile names it writable. None for any other tree"""
+    try:
+        p = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=str(spec["cwd"]),
+                           capture_output=True, text=True, timeout=10,
+                           env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = p.stdout.strip() if p.returncode == 0 else ""
+    gitdir = os.path.realpath(out) if out else ""
+    home = os.path.realpath(str(spec["cluster_home"]))
+    state = os.path.realpath(str(codex_root(home)))
+    if not gitdir.startswith(home + "/") or gitdir.startswith(state + "/"):
+        return None
+    return gitdir
 
 
 def hook_command(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
@@ -336,7 +359,17 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any]) -> tuple[
         if SELFTEST_DENY in json.dumps(payload.get("tool_input")):
             return 2, "self-test deny"
         return 0, ""
-    cwd = where(flags.get("--cwd"), payload.get("cwd"), None)
+    # Codex reports the directory the call runs in (its `workdir`, seen on 0.174.0); the
+    # call's own workdir, from the rollout the holder names, must make that same directory
+    # from the tree. No call found: only the tree itself
+    workdir = None
+    rollout = holder.read_json(Path(flags["--dir"]) / "state.json").get("rollout") \
+        if flags.get("--dir") else None
+    if isinstance(rollout, str) and rollout and payload.get("tool_name") == SHELL_TOOL:
+        found = rollout_call(rollout, str(payload.get("tool_use_id") or ""), wait=1.0)
+        if found is not None and isinstance(found.get("arguments"), dict):
+            workdir = found["arguments"].get("workdir")
+    cwd = where(flags.get("--cwd"), payload.get("cwd"), workdir)
     if cwd is None:
         return 2, (f"cluster: refused (malformed): the call runs in {payload.get('cwd')!r}, "
                    "not in the session's directory")

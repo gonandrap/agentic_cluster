@@ -409,3 +409,22 @@ def test_a_request_for_another_item_or_command_is_declined(cluster_home, fake_co
     why = [e["reason"] for e in r.transcript("permission") if not e["allowed"]][0]
     assert ("no item" in why) if "request_item" in switch else ("command" in why), why
 
+
+def test_a_call_with_a_workdir_runs_where_both_gates_judged_it(cluster_home, fake_codex):
+    """codex 0.174.0 sends an absolute workdir on every call and reports it as the hook's cwd
+    and the request's: a subdirectory of the tree runs; a write elsewhere is refused"""
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    tree = Path(r.spec["cwd"])
+    (tree / "sub").mkdir()
+    res = fake_codex.exec(r.conv, "pwd > here.txt", run=True, workdir=str(tree / "sub"))
+    assert not res["blocked"], res
+    assert (tree / "sub" / "here.txt").read_text().strip() == os.path.realpath(tree / "sub")
+    outside = tree.parent / "elsewhere"
+    outside.mkdir()
+    res = fake_codex.exec(r.conv, "echo x > f.txt", run=True, workdir=str(outside))
+    assert res["blocked"] and not res["asked"], res  # the hook refused it
+    assert not (outside / "f.txt").exists()
+    r.end_turn()
+    assert "failure" not in r.state
+

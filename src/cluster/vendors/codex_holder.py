@@ -299,7 +299,9 @@ class Holder(holder.Base):
         if profile.get("id") != codex.PROFILE:
             raise Failure("codex_unverified", f"permission profile {profile!r}")
         self.model = str(s.get("model") or got.get("model") or "unknown")
-        self.save(conversation_id=self.tid, model=self.model, status="idle",
+        # the hook reads a call's workdir from the rollout (`codex.hook_decide`)
+        self.save(conversation_id=self.tid, rollout=self.rollout, model=self.model,
+                  status="idle",
                   ready_at=time.time())
 
     # -- the loop
