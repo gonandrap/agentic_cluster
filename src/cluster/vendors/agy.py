@@ -123,6 +123,13 @@ STOP_GRACE_S = 20.0
 # -- the session directory
 
 
+#: The failures that pause the order (a gate or check failed; agy did something it must not).
+#: Anything else (agy exited, a start that failed) is a session failure: the supervisor
+#: treats it as a crashed Claude session (resumed, within the role's respawns)
+PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
+                     "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
+                     "agy_tool_call_reused", "agy_still_running"})
+
 #: The cluster's agy state, a directory of the cluster home
 STATE_DIR = FACTS.state_dirs[0]
 
@@ -371,7 +378,8 @@ def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) ->
     state = _read(d / "state.json")
     if conversation:
         state["conversation_id"] = conversation
-    state.pop("failure", None)
+    for k in ("failure", "later_failures", "pause_pending", "pause_done"):
+        state.pop(k, None)
     _write(d / "launch.json", dict(spec))
     _write(d / "state.json", state)
 
@@ -767,6 +775,20 @@ class Agy(Vendor):
                 rows.append(row)
         return rows
 
+    def pending_pauses(self, env: Mapping[str, str]) -> list[tuple[str, str, str, str]]:
+        out = []
+        for d in sorted(agy_root().glob("k-*/s-*")):
+            p = pending_pause(d)
+            if p is not None:
+                sid = str(_read(d / "launch.json").get("session_id") or "")
+                out.append((d.name, sid, *p))
+        return out
+
+    def pause_taken(self, short_id: str, env: Mapping[str, str]) -> None:
+        d = find_by_short(short_id)
+        if d is not None:
+            pause_done(d)
+
     def classify(self, text: str, returncode: int | None = None) -> Exception:
         if returncode == 127:
             return self._failed("cli_missing", text or "agy: command not found")
@@ -793,6 +815,28 @@ class Agy(Vendor):
             fn(*args, **kwargs)
         except HolderError as e:
             raise self._failed(e.code, e.detail) from None
+
+
+def pending_pause(d: Path) -> tuple[str, str] | None:
+    """(code, detail) of a pausing failure an ended holder recorded and did not get to pause
+    the order for: its pause failed (`pause_pending`), or it ended between the record and the
+    pause. None while the holder runs (it is still retrying), and once the pause is done"""
+    if alive(d):
+        return None
+    state = _read(d / "state.json")
+    if state.get("pause_done") or ("pause_pending" in state and state["pause_pending"] is None):
+        return None  # paused (a holder before `pause_done` wrote `pause_pending: null`)
+    for f in (state.get("pause_pending"), state.get("failure")):
+        if isinstance(f, dict) and f.get("code") in PAUSING:
+            return str(f["code"]), str(f.get("detail") or "")
+    return None
+
+
+def pause_done(d: Path) -> None:
+    """The order was paused for the holder's failure (`pending_pause`)"""
+    state = _read(d / "state.json")
+    state["pause_done"] = True
+    _write(d / "state.json", state)
 
 
 def holder_row(d: Path) -> roster.Row | None:

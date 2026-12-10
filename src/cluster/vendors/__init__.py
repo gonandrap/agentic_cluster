@@ -143,6 +143,17 @@ class Vendor(ABC):
     def remove(self, short_id: str, env: Mapping[str, str]) -> bool:
         """Forget the session listed under `short_id`; True once the roster no longer lists it"""
 
+    def pending_pauses(self, env: Mapping[str, str]) -> list[tuple[str, str, str, str]]:
+        """(short id, cluster session id, reason, detail) per ended session whose process
+        recorded a failure that pauses its order and could not pause it (the store was busy;
+        it was killed between the two): the supervisor pauses the order (`stage_pauses`).
+        Claude: none, its hook pauses in the store directly"""
+        return []
+
+    def pause_taken(self, short_id: str, env: Mapping[str, str]) -> None:
+        """The supervisor paused the order for `short_id`'s pending pause"""
+        return None
+
     @abstractmethod
     def roster(self, env: Mapping[str, str]) -> list[roster.Row]:
         """Every session the CLI knows, as roster rows (`roster.RosterError` on failure)"""
