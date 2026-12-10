@@ -271,10 +271,13 @@ may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone its
 session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
 stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
 into prompts, answers permission requests, writes the transcript and ends turns. It does not host
-several sessions, restart agy, snapshot process trees or read `ps`. Liveness is the flock on the
-session's lock file, held by the holder and inherited by its agy, so a session is alive until
-both have exited and never gets a second agy on its gemini dir. When a holder dies, the next
-resume starts a new one, which loads the conversation (`session/load`).
+several sessions, restart agy or snapshot process trees; it reads `ps` only for the start
+time of the one agy it recorded. Liveness is the flock on the
+session's lock file, held by the holder and never passed to agy: agy hands the fds it
+inherits to its tools, which could then hold or release the lock. A holder that died may leave
+its agy running; the next holder ends that agy's process group (recorded with its leader's
+start time) before it starts one, so one gemini dir never has two agy. When a holder dies, the
+next resume starts a new one, which loads the conversation (`session/load`).
 
 **V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
 `force_ask` makes agy send a permission request for the call, and the holder answers it with the

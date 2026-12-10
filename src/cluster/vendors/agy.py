@@ -10,8 +10,8 @@ outside every tree, inside the cluster home (which the guard refuses every sessi
 
     launch.json   what the holder runs: identity, tree, model, effort, role prompt (written here)
     state.json    what the holder reports: pid, conversation id, busy/idle, a failure
-    lock          held (flock) by the live holder and its agy: the session's liveness
-    holder.lock   held by the holder alone (a holder gone while its agy lives: an orphan)
+    lock          held (flock) by the live holder alone: the session's liveness. Never passed
+                  to agy: agy passes the fds it inherits on to its tools' processes (4.4)
     inbox/        messages for the session, one file each (`post`); the holder prompts them
     stop          asks the holder to stop (cancel, close, then signals to its own child)
     hooks.log     the tool call ids the PreToolUse hook saw (the holder's per-turn check)
@@ -33,6 +33,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -164,10 +165,10 @@ def find_by_conversation(conversation_id: str,
     return None
 
 
-def alive(d: Path, lock: str = "lock") -> bool:
-    """A holder, or the agy it started, holds the session's lock"""
+def alive(d: Path) -> bool:
+    """A holder holds the session's lock"""
     try:
-        fd = os.open(d / lock, os.O_RDONLY)
+        fd = os.open(d / "lock", os.O_RDONLY)
     except OSError:
         return False
     try:
@@ -226,36 +227,64 @@ def deliver(d: Path, message: str, env: Mapping[str, str], *,
 
 def stop_holder(d: Path, wait: float) -> bool:
     """Ask the holder to stop (it cancels the turn, closes agy's stdin, then signals its own
-    child); True once its lock is free. agy holds the lock too (the holder passes it on): a
-    holder that died while its agy lives is gone, so agy's process group is killed here"""
-    if not alive(d):
-        return True
-    (d / "stop").write_text("")
-    deadline = time.monotonic() + max(wait, 0.0)
-    while alive(d):
-        if not _holder_running(d):
-            _kill_orphan(d)
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
+    child); True once its lock is free and agy's process group is empty. A holder that died
+    (SIGKILL) leaves its agy running: that group is ended here"""
+    if alive(d):
+        (d / "stop").write_text("")
+        deadline = time.monotonic() + max(wait, 0.0)
+        while alive(d):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    return reap_agy(d)
+
+
+def start_time(pid: int) -> str | None:
+    """A live process's start time, as `ps` prints it (None: no such process). The one place
+    the cluster reads `ps`: telling the recorded agy from a later process with its pid"""
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=5, env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.strip() or None
+
+
+def _group_live(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False  # a group of another user: not the agy the holder started
     return True
 
 
-def _holder_running(d: Path) -> bool:
-    """The holder holds `holder.lock` too, which agy does not inherit"""
-    return alive(d, "holder.lock")
-
-
-def _kill_orphan(d: Path) -> None:
-    """The holder is gone and the lock is still held: by agy, which inherited it. Its group
-    (agy started it as its own session) is killed. Only while the lock is held, which proves
-    agy (the group's leader) still runs, so the group id is not reused"""
-    pgid = _read(d / "state.json").get("agy_pgid")
-    if isinstance(pgid, int) and pgid > 1 and alive(d):
+def reap_agy(d: Path, grace: float = 5.0) -> bool:
+    """End what is left of the agy a holder started (`agy_pgid`, `agy_started` in its state):
+    its process group, SIGTERM then SIGKILL. True once the group is empty, or is not that
+    agy's: a group id is a pid that is not reused while the group has a member, so a group
+    whose leader runs with another start time is another group"""
+    state = _read(d / "state.json")
+    pgid, started = state.get("agy_pgid"), state.get("agy_started")
+    if not isinstance(pgid, int) or pgid <= 1 or not _group_live(pgid):
+        return True
+    leader = start_time(pgid)
+    if leader is not None and leader != started:
+        return True
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
         try:
-            os.killpg(pgid, 9)
+            os.killpg(pgid, sig)
         except OSError:
             pass
+        deadline = time.monotonic() + wait
+        while _group_live(pgid):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        else:
+            return True
+    return not _group_live(pgid)
 
 
 def remove_holder(d: Path) -> bool:

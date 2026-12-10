@@ -542,29 +542,69 @@ def test_the_reject_exemption_needs_agys_own_reject_text(cluster_home, tmp_path)
         assert (h.check({"tools": {"c1": seen}}) is None) is ok, raw
 
 
-def test_a_call_that_failed_with_no_output_did_not_run(cluster_home, fake_agy):
-    """Verifier: with the hook dead, a write agy itself failed, unasked and with no output,
-    is no unguarded call"""
+def test_a_call_agy_failed_by_itself_is_no_proof_it_did_not_run(cluster_home, fake_agy):
+    """Security review: with the hook dead, a write agy failed with no output and no
+    permission request carries no gate's evidence; it is flagged (a dead hook pauses)"""
     fake_agy.config(hook_crash=True)
     r = Run(cluster_home, fake_agy)
     r.start()
     fake_agy.tool(r.conv, "write_file", {"Path": "/elsewhere/x", "Content": ""},
                   fail_none=True)
-    r.end_turn()
-    assert "failure" not in r.state
+    r.ended("agy_unguarded_tool_call")
 
 
-def test_agy_holds_the_session_lock_and_an_orphan_is_ended_by_stop(cluster_home, fake_agy):
-    """#70 nit 8: a SIGKILLed holder leaves agy alive; the session stays alive (no second
-    agy on its gemini dir) and `stop_holder` ends the orphan's group"""
+def test_only_a_gates_own_evidence_exempts_a_failed_call(cluster_home, tmp_path):
+    h = _holder_with_turn(cluster_home, tmp_path)
+    (h.d / "hooks.log").write_text("c2\tsearch_web\tdeny\n")
+    h.rejected.add((1, "c1", "write_file"))
+    rejected = ('permission check failed for write_file "/x": user denied permission for '
+                'write_file(/x)')
+    cases = (("c1", "write_file", rejected, True),  # the holder's reject, agy's reject text
+             ("c2", "search_web", "tool call denied by pre-tool hook: x", True),  # hook deny
+             ("c1", "write_file", None, False),  # rejected, but not agy's reject text
+             ("c3", "write_file", None, False),  # no gate stopped it: no evidence
+             ("c3", "write_file", rejected, False))  # the text alone, with no reject of ours
+    for tid, name, raw, ok in cases:
+        seen = {"name": name, "status": "failed", "raw": raw, "turn": 1}
+        assert (h.check({"tools": {tid: seen}}) is None) is ok, (tid, raw)
+
+
+def test_an_orphaned_agy_is_ended_by_stop(cluster_home, fake_agy):
+    """#70 nit 8: a SIGKILLed holder leaves agy running (here one that ignores SIGTERM);
+    `stop_holder` ends its process group"""
     fake_agy.config(hang=True)
     r = Run(cluster_home, fake_agy)
     r.start()
     os.kill(r.state["pid"], signal.SIGKILL)
-    time.sleep(0.5)
-    assert fake_agy.live() and agy.alive(r.d)  # agy lives on, holding the lock
+    r.wait(lambda: not agy.alive(r.d))
+    assert fake_agy.live()  # the holder is gone, its agy is not
     assert agy.stop_holder(r.d, 10)
-    r.wait(lambda: fake_agy.live() == [])
+    assert fake_agy.live() == []
+
+
+def test_a_new_holder_ends_the_old_agy_before_it_starts_one(cluster_home, fake_agy):
+    """#70 nit 8: never two agy on one gemini dir; the old agy's async commands go with it.
+    The holder's lock is not inherited by agy: it is free once the holder is gone"""
+    fake_agy.config(hang=True)  # the old agy outlives its stdin
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    old = fake_agy.live()
+    os.kill(r.state["pid"], signal.SIGKILL)
+    r.wait(lambda: not agy.alive(r.d))
+    assert fake_agy.live() == old
+    agy.deliver(r.d, "next", os.environ)
+    new = fake_agy.live()
+    assert len(new) == 1 and new != old
+
+
+def test_a_group_whose_leader_is_another_process_is_not_signalled(tmp_path, monkeypatch):
+    """The recorded agy's pid, reused by a later process: its start time differs"""
+    agy._write(tmp_path / "state.json", {"agy_pgid": os.getpgid(0),
+                                         "agy_started": "Thu Jan  1 00:00:00 1970"})
+    sent = []
+    monkeypatch.setattr(agy.os, "killpg", lambda g, sig: sent.append(sig))
+    assert agy.reap_agy(tmp_path)
+    assert sent == [0]  # only the liveness probe
 
 
 def test_the_inbox_skips_what_is_not_a_regular_file_and_prompts_once(cluster_home, fake_agy):

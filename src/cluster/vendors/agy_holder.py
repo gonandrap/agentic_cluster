@@ -32,9 +32,10 @@ in the session's tree and speaks ACP to it:
   SIGTERM to agy, and only last SIGKILL to agy's process group.
 
 It does not restart agy: when agy exits, the holder exits; the supervisor starts a new one,
-which loads the conversation. It never reads `ps`, never signals a process it did not start.
-agy inherits the lock, so the session stays alive (and no second agy starts on its gemini dir)
-until agy has exited too.
+which loads the conversation. It signals no process outside agy's process group. The lock is
+the holder's alone (agy passes inherited fds on to its tools); before it starts agy, the
+holder ends what is left of the previous holder's agy (`agy.reap_agy`), so one gemini dir
+never has two agy.
 """
 
 import fcntl
@@ -82,15 +83,14 @@ class Failure(Exception):
 
 
 class Acp:
-    """A JSON-RPC client of one `agy acp` child: one JSON object per line each way. agy gets
-    the holder's lock fd: the session is alive until agy has exited too"""
+    """A JSON-RPC client of one `agy acp` child: one JSON object per line each way. agy runs
+    in its own process group and gets no fd but its stdio (it passes what it inherits on to
+    its tools' processes, docs/vendors.md 4.4)"""
 
-    def __init__(self, argv: list[str], cwd: str, env: Mapping[str, str], stderr: IO[Any],
-                 lock_fd: int | None = None):
+    def __init__(self, argv: list[str], cwd: str, env: Mapping[str, str], stderr: IO[Any]):
         self.p = subprocess.Popen(argv, cwd=cwd, env=dict(env), stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=stderr, text=True, bufsize=1,
-                                  start_new_session=True,
-                                  pass_fds=(lock_fd,) if lock_fd is not None else ())
+                                  start_new_session=True)
         self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.next_id = 0
         self.lock = threading.Lock()
@@ -131,9 +131,8 @@ class Acp:
 
 
 class Holder:
-    def __init__(self, d: Path, lock_fd: int | None = None) -> None:
+    def __init__(self, d: Path) -> None:
         self.d = d
-        self.lock_fd = lock_fd
         self.spec = agy._read(d / "launch.json")
         self.state = agy._read(d / "state.json")
         earlier = self.state.pop("failure", None)  # a previous holder's: kept, never reused
@@ -322,9 +321,14 @@ class Holder:
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
+        # the agy of a holder that died (SIGKILL) may still run, with its async commands:
+        # ended before a second agy starts on the same gemini dir
+        if not agy.reap_agy(self.d):
+            raise Failure("agy_still_running", "the agy of an earlier holder did not end")
         self.acp = Acp([agy.CLI, "acp", "--gemini-dir", str(g), agy.NO_DEFAULTS], str(tree),
-                       env, open(self.d / "agy.stderr", "ab"), self.lock_fd)
-        self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid, status="starting")
+                       env, open(self.d / "agy.stderr", "ab"))
+        self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid,
+                  agy_started=agy.start_time(self.acp.p.pid), status="starting")
         init = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
             "clientInfo": {"name": "cluster", "version": "1"}})
@@ -590,12 +594,11 @@ class Holder:
             mine = [e[2] for e in entries[mark:]
                     if e[0] in (tid, _plain_id(tid)) and e[1] == name]
             key = (turn, tid, name)
-            # agy reports a call that ran with a structured `rawOutput` (`output`,
-            # `exit_code`); a call that did not run is `failed` with agy's own text, or no
-            # output at all
+            # exempt only on positive evidence that a gate stopped it: agy reports a call that
+            # ran with a structured `rawOutput` (`output`, `exit_code`); one a gate stopped is
+            # `failed` with agy's own text for that gate. A call agy failed by itself, with no
+            # output or any other text, is no evidence that it did not run
             if seen["status"] == "failed" and key not in self.allowed:
-                if raw is None:
-                    continue  # failed before it ran: no output
                 if (key in self.rejected and isinstance(raw, str)
                         and raw.startswith(agy.PERMISSION_FAILED)
                         and agy.PERMISSION_DENIED in raw):
@@ -721,9 +724,7 @@ def main(_verb: str, argv: list[str]) -> int:
             if time.monotonic() >= deadline:
                 return 0  # another holder holds the session
             time.sleep(0.05)
-    own = os.open(d / "holder.lock", os.O_RDWR | os.O_CREAT, 0o600)  # agy never gets it
-    fcntl.flock(own, fcntl.LOCK_EX)
-    holder = Holder(d, fd)
+    holder = Holder(d)
     signal.signal(signal.SIGTERM, lambda *_: setattr(holder, "stopping", True))
     try:
         holder.run()

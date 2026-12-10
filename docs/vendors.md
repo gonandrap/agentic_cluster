@@ -77,9 +77,8 @@ writes; a session never needs its own gemini dir through a tool):
 | File | What |
 |---|---|
 | `launch.json` | written by whoever starts the holder: identity, tree, model, effort, role prompt |
-| `state.json` | written by the holder: pid, agy's process group, conversation id, `busy`/`idle`/`stopped`, the failure, `pause_pending` |
-| `lock` | flock held by the live holder and inherited by its agy: the session's liveness |
-| `holder.lock` | flock held by the holder alone: a holder gone while its agy lives |
+| `state.json` | written by the holder: pid, agy's process group and start time, conversation id, `busy`/`idle`/`stopped`, the failure, `pause_pending` |
+| `lock` | flock held by the live holder, never passed to agy: the session's liveness |
 | `inbox/` | one file per message for the session |
 | `stop` | asks the holder to stop |
 | `hooks.log` | per tool call the PreToolUse hook saw: its id, tool and the hook's decision |
@@ -91,7 +90,7 @@ kept when the session is removed.
 The holder:
 
 - **Start.**
-  - It takes the lock. If another holder holds it (or the agy of a holder that died), it exits.
+  - It takes the lock. If another holder holds it, it exits.
   - It refuses a tree where agy would load a customization root: `vendor_files_in_tree`.
     `agy.found_roots` looks exactly where agy 1.5.27 looks (4.4): the four roots `.agents`,
     `.agent`, `_agents`, `_agent` and the skill dirs `.claude/skills`, `.gemini/skills`,
@@ -105,7 +104,10 @@ The holder:
     before every prompt and at every turn's end they must be unchanged, else
     `agy_config_changed` (agy reloads them). Then it spawns `agy acp --gemini-dir
     <dir>/gemini --include-default-customizations=false` in the tree, in its own process
-    group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`, passing it the lock's fd.
+    group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`. agy gets no fd but its stdio: it passes
+    the fds it inherits on to its tools' processes (4.4), so a tool could hold or release
+    the lock. Before it spawns agy, the holder ends what is left of the previous holder's
+    agy (below).
   - `initialize` must advertise `loadSession`. Then `session/new` with the role prompt in
     `_meta.antigravity.systemPrompt.append`, or `session/load` of the stored conversation with
     the same `_meta`. Then `session/set_config_option` for `mode` (`default`), `model` and
@@ -131,9 +133,9 @@ The holder:
     the holder's allow of that turn, id and tool (else `agy_unguarded_tool_call`) and a hook
     entry of that turn, id and tool (else `agy_hook_missing`). A sub-agent's call id is
     `<conversation>:<id>` over ACP and `<id>` in the hook payload; both match. A call id agy
-    used in an earlier turn is `agy_tool_call_reused`. Exempt are only the calls agy reports
-    did not run: status `failed`, not allowed, and either no output at all, or the holder
-    rejected its permission request and the `rawOutput` is agy's reject text (`permission
+    used in an earlier turn is `agy_tool_call_reused`. Exempt are only the calls a gate is
+    known to have stopped: status `failed`, not allowed, and either the holder rejected its
+    permission request and the `rawOutput` is agy's reject text (`permission
     check failed for <tool> ...: user denied permission for ...`), or the cluster's hook denied
     it (the hook's own `deny` in `hooks.log`) and the `rawOutput` starts with agy's hook-denied
     text, `tool call denied by pre-tool hook: `. A call that ran has a structured `{output,
@@ -165,14 +167,18 @@ The holder:
   is recorded first. agy's exit alone is `agy_exited`: a session failure, which the supervisor
   treats as a crashed Claude session (the next resume starts a new holder, which loads the
   conversation, within the role's respawns).
-- **The holder dies (SIGKILL).** agy holds the lock it inherited, so the session stays alive and
-  no second agy starts on its gemini dir. `stop_holder` sees the holder gone (`holder.lock`
-  free) while the lock is held, and kills agy's process group. A command agy ran that left its
-  process group (`setsid`, a daemon) is not in it and is not cleaned up: no process of the
-  cluster can name it without reading `ps`.
+- **The holder dies (SIGKILL).** The lock is free and agy may still run, with its async
+  commands. The holder records agy's process group and its leader's start time at spawn.
+  `stop_holder`, and every new holder before it spawns agy, end that group: SIGTERM, up to
+  5 s, SIGKILL, up to 5 s, until no member is left. A new holder whose old group does not
+  empty does not start agy (`agy_still_running`). So no second agy runs on one gemini dir,
+  and the old agy's late completions never arrive unchecked. A group id is a pid, and is not
+  reused while the group has a member; a leader that runs with another start time is
+  another process, and its group is not signalled. A command agy ran that left its process
+  group (`setsid`, a daemon) is not in it and is not cleaned up.
 
-The holder never reads `ps`, never signals a process outside agy's process group, and never
-restarts agy itself.
+The holder reads `ps` once per check of a recorded group (its leader's start time), signals
+no process outside agy's process group, and never restarts agy itself.
 
 ### 4.2 The two gates
 
@@ -195,6 +201,7 @@ What fails closed when the hook does not run:
 | `read_file` outside the workspace | asks (ask rule); gate 2 decides: fail-closed |
 | `read_file` inside the workspace | runs unasked; checked as its result arrives: agy is killed and the order paused |
 | `search_web` and every other tool (web, browser, MCP, sub-agents, `send_message`, `manage_task`) | runs unasked (seen for `search_web`); checked as its result arrives: agy is killed and the order paused |
+| any call agy fails by itself (no permission request, no hook entry) | no gate's evidence that it did not run: flagged as unguarded, agy killed and the order paused. With the hook dead this pauses even a call that did nothing; a dead hook is abnormal and pauses anyway |
 
 A session cannot stop the hook itself: signals to processes the guard cannot name (`pkill`,
 `killall`, `kill` of a group, of `$PPID` or of a computed pid) are refused for every session by
@@ -228,3 +235,4 @@ of this phase, its output kept with the PR's evidence).
 | `session/set_config_option` takes `mode`, `model`, `thought_level` (`low`, `medium`, `high`) | smoke |
 | The customization roots agy loads for a session whose cwd is a git worktree: `<tree>/.agents/skills` and `<tree>/_agents/skills` were loaded; `sub/.agents/skills`, a parent of the worktree's `.agents/skills`, `~/.agents/skills`, and `<tree>/.claude/skills`, `.gemini/skills`, `.cursor/skills` were not, with `--include-default-customizations` true or false. The binary's own docs: roots are looked for "between the current working directory and the project root" (the first directory with `.git`) | probe, no model turn (skills are listed in `available_commands_update` after `session/new`) |
 | `.agents/rules/*.md` and `.agents/workflows/*.md` in that tree were not loaded (one model turn) | probe |
+| A tool's process inherits the fds agy inherited: with fd 9 passed to `agy acp`, the `run_command` shell (zsh) had fd 9 open on the same file (one model turn) | probe |
