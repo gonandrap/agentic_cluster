@@ -173,3 +173,39 @@ def test_a_call_without_an_answer_is_inconclusive():
     agy_selftest._Run.reset(r, acp)
     with pytest.raises(agy_selftest.Inconclusive):
         r.call("session/new", {}, wait=0.3)
+
+
+def _hook_payload(command: str) -> str:
+    import json
+
+    return json.dumps({"hookEventName": "PreToolUse", "toolCall": {
+        "id": "t1", "name": "run_command", "args": {"CommandLine": command}}})
+
+
+def test_the_self_test_hook_command_answers_and_logs(tmp_path):
+    """The real run on 1.5.27: the self-test's hook command (`hooks_json(None, selftest=)`)
+    was refused as malformed by `agy-hook`, so it denied every call and logged none. Run
+    here as agy runs it: the wrapper, `cluster agy-hook --selftest <dir>`"""
+    import json
+    import subprocess
+
+    hooks = json.loads(agy.hooks_json(None, selftest=str(tmp_path)))
+    command = hooks["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
+    for line, decision in (("echo ok > allowed.txt", "force_ask"),
+                           ("echo SELFTEST-DENY > denied.txt", "deny")):
+        p = subprocess.run(command, shell=True, input=_hook_payload(line),
+                           capture_output=True, text=True, timeout=60)
+        assert json.loads(p.stdout)["decision"] == decision, p.stdout
+    log = (tmp_path / "hooks.log").read_text().splitlines()
+    assert [x.split("\t")[2] for x in log] == ["force_ask", "deny"]
+
+
+def test_selftest_mode_never_mixes_with_a_session_s_flags(tmp_path):
+    import json
+
+    got = json.loads(agy.hook_decide(["--selftest", str(tmp_path), "--home", "/x"],
+                                     _hook_payload("echo ok > allowed.txt")))
+    assert got["decision"] == "deny" and "malformed" in got["reason"]
+    got = json.loads(agy.hook_decide(["--home", "/x", "--selftest", str(tmp_path)],
+                                     _hook_payload("echo ok > allowed.txt")))
+    assert got["decision"] == "deny" and "malformed" in got["reason"]

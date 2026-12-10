@@ -677,6 +677,11 @@ def hook_main(_verb: str, argv: list[str]) -> int:
 def hook_decide(argv: Sequence[str], raw: str) -> str:
 
     flags: dict[str, str] = {}
+    if len(argv) == 2 and argv[0] == "--selftest":
+        # the self-test's hook (`hooks_json(None, selftest=)`): its flag alone, never mixed
+        # with a session's identity flags (any other place for it is malformed below)
+        flags["--selftest"] = argv[1]
+        argv = ()
     for flag, value in zip(argv[::2], argv[1::2], strict=False):
         if flag not in HOOK_FLAGS or flag in flags:
             return reply("deny", f"cluster: refused (malformed): hook argument {flag}")
