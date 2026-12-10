@@ -251,14 +251,21 @@ def _orphan_cwds(since: float | None = None) -> dict[int, str]:
     out: dict[int, str] = {}
     proc = Path("/proc")
     if (proc / "self" / "stat").exists():
+        boot = None
+        try:  # a process's start: boot time plus its `starttime` field (clock ticks)
+            boot = next(float(x.split()[1]) for x in (proc / "stat").read_text().splitlines()
+                        if x.startswith("btime "))
+        except (OSError, StopIteration, ValueError, IndexError):
+            pass
+        tick = os.sysconf("SC_CLK_TCK")
         for d in proc.iterdir():
             if not d.name.isdigit() or int(d.name) == me:
                 continue
             try:
-                stat_ = (d / "stat").read_text()
-                ppid = int(stat_.rsplit(")", 1)[1].split()[1])
-                # the directory's time is the process's start (close enough: 2 s)
-                if ppid == 1 and (since is None or d.stat().st_ctime >= since - 2):
+                fields = (d / "stat").read_text().rsplit(")", 1)[1].split()
+                ppid, started = int(fields[1]), int(fields[19])
+                late = since is None or boot is None or boot + started / tick >= since - 2
+                if ppid == 1 and late:
                     out[int(d.name)] = os.readlink(d / "cwd")
             except (OSError, ValueError, IndexError):
                 continue
