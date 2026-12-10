@@ -1,0 +1,525 @@
+"""OpenAI Codex (`codex`) sessions on Codex's own long-lived mode, `codex app-server` over stdio
+(docs/vendors.md section 5)
+
+A client must stay connected for every turn (the approval gate is a request from the
+app-server to its client), so each session has one thin holder process (`cluster codex-holder
+<dir>`, `codex_holder.py`) that runs one `codex app-server` and speaks its JSON-RPC. Everything
+the cluster keeps for a Codex session is in its session directory
+`<CLUSTER_HOME>/codex/<cluster_id>/<session_id>/` (the files `holder.py` names), outside every
+tree, inside the cluster home (which the guard refuses every session), plus:
+
+    home/         the session's own CODEX_HOME: config.toml, hooks.json, the login link,
+                  the model catalog; Codex's threads (rollouts) are written here
+
+The canonical transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<session_id>.jsonl`.
+
+The two gates: the hook (`cluster codex-hook`) refuses with exit 2; Codex runs a call when the
+hook fails, so it is not the gate that holds. The approval policy `untrusted` makes Codex ask
+for every shell command and every patch; the holder answers each request with the guard
+in-process, from the call's full arguments (`approve_command`, `approve_changes`), and accepts
+only an explicit allow.
+"""
+
+import io
+import json
+import os
+import re
+import shlex
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from . import holder
+
+# ---------------------------------------------------------------- ASSUMPTIONS (codex 0.174.0)
+# Probed on the real CLI (docs/vendors.md 5.6); `scripts/probes/vendor_smoke.py codex` checks
+# them again.
+
+CLI = "codex"
+#: `codex --version` prints `codex-cli X.Y.Z`
+VERSION_TEXT = re.compile(r"codex-cli (\d+\.\d+\.\d+)")
+#: The approval policy that asks for every shell command and every patch, `ls` included
+APPROVAL = "untrusted"
+#: The user's Codex login and the model catalog Codex fetched, in `~/.codex`
+LOGIN_FILE = "auth.json"
+MODELS_CACHE = "models_cache.json"
+#: The catalog copy the session runs with: every model in the direct tool mode (one call per
+#: tool, each hooked) rather than the models' own code mode (one JS tool)
+CATALOG_FILE = "model_catalog.json"
+DIRECT = "direct"
+#: The permission profile the session's config defines and names default; `thread/start` and
+#: `thread/resume` report it as `activePermissionProfile`
+PROFILE = "cluster"
+#: The hook timeout Codex honours, seconds; a hook that fails or times out FAILS OPEN
+HOOK_TIMEOUT_S = 30
+#: Tools and what the cluster reads of them. PreToolUse names the shell `Bash` (`command`)
+#: and the patch tool `apply_patch` (`command`: the patch text)
+SHELL_TOOL = "Bash"
+PATCH_TOOL = "apply_patch"
+#: `exec_command`'s arguments, from the rollout (the hook and the approval request show only
+#: the command). `tty` is refused: a tty process takes `write_stdin`, which no gate sees
+EXEC_TOOL = "exec_command"
+EXEC_ARG_KEYS = frozenset({"cmd", "workdir", "yield_time_ms", "max_output_tokens",
+                           "sandbox_permissions", "justification", "prefix_rule", "shell",
+                           "login", "tty"})
+SANDBOX_PERMISSIONS = (None, "use_default")
+SHELLS = frozenset({"/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/usr/bin/bash",
+                    "/usr/bin/zsh", "sh", "bash", "zsh", "dash"})
+#: The approval request's command is `<shell> -lc <cmd>` (a login shell) or `<shell> -c
+#: <cmd>`; its `cwd` is absolute (a real path). The config asks for no login shell
+#: (`allow_login_shell = false`); a shell must source none of the user's startup files: zsh
+#: reads them from `ZDOTDIR`, which the session's config points at an empty directory, so zsh
+#: may be a login shell; bash and sh only `-c` (a login bash reads `~/.bash_profile`; a plain
+#: one reads `BASH_ENV`, which the session's shells never get)
+SHELL_FLAGS: dict[str, tuple[str, ...]] = {"zsh": ("-c", "-lc"), "bash": ("-c",),
+                                           "sh": ("-c",), "dash": ("-c",)}
+#: Patch markers, matched trimmed and in any case (Codex trims each line)
+PATCH_FILE = re.compile(r"\*\*\*\s*(add|update|delete) file\s*:\s*(.+)", re.IGNORECASE)
+PATCH_MOVE = re.compile(r"\*\*\*\s*move to\s*:\s*(.+)", re.IGNORECASE)
+PATCH_MARK = re.compile(r"\*\*\*\s*(begin patch|end patch|end of file)\s*", re.IGNORECASE)
+#: Item types a turn may hold; any other (a tool the cluster never allows: `imageView`,
+#: `webSearch`, `mcpToolCall`, `collabAgentToolCall`, ...) fails the per-turn check
+TALK_ITEMS = frozenset({"userMessage", "agentMessage", "reasoning", "plan", "hookPrompt",
+                        "contextCompaction"})
+TOOL_ITEMS = frozenset({"commandExecution", "fileChange"})
+
+# ------------------------------------------------------------------------ END OF ASSUMPTIONS
+
+#: The cluster's Codex state, a directory of the cluster home
+STATE_DIR = "codex"
+HOLDER_VERB = "codex-holder"
+#: The tree's AGENTS.md: Codex does not load an untrusted project's, and the cluster does not
+#: inject it (sessions write it; no unguarded read of the tree). The role note tells the model
+#: to read it itself, through the guarded shell (docs/decisions, "AGENTS.md on Codex")
+AGENTS_FILE = "AGENTS.md"
+
+
+def codex_root(cluster_home: str | Path | None = None) -> Path:
+    from .. import layout
+
+    return layout.home_dir(Path(cluster_home) if cluster_home else None) / STATE_DIR
+
+
+def session_dir(cluster_home: str | Path, cluster_id: str, session_id: str) -> Path:
+    return codex_root(cluster_home) / cluster_id / session_id
+
+
+def transcript_path(cluster_home: str | Path, cluster_id: str, session_id: str) -> Path:
+    return codex_root(cluster_home) / cluster_id / "transcripts" / f"{session_id}.jsonl"
+
+
+def codex_home(d: Path) -> Path:
+    return d / "home"
+
+
+def find_by_short(short_id: str) -> Path | None:
+    found = sorted(codex_root().glob(f"k-*/{short_id}")) if short_id else []
+    return found[0] if found else None
+
+
+def find_by_conversation(thread_id: str) -> Path | None:
+    for d in sorted(codex_root().glob("k-*/s-*")):
+        if holder.read_json(d / "state.json").get("conversation_id") == thread_id:
+            return d
+    return None
+
+
+def start_holder(d: Path, launch: Mapping[str, Any], prompt: str,
+                 env: Mapping[str, str]) -> None:
+    holder.start_holder(d, launch, prompt, env, cli=CLI, verb=HOLDER_VERB)
+
+
+def deliver(d: Path, message: str, env: Mapping[str, str], *,
+            launch: Mapping[str, Any] | None = None, conversation: str | None = None) -> None:
+    holder.deliver(d, message, env, cli=CLI, verb=HOLDER_VERB, launch=launch,
+                   conversation=conversation)
+
+
+# -- the session's CODEX_HOME
+
+
+def _toml(v: Any) -> str:
+    return json.dumps(v)  # a JSON string, bool or list of strings is valid TOML
+
+
+def zdotdir(home: Path) -> Path:
+    """An empty directory: zsh's startup files are read from it, not from the user's home"""
+    return home / "zdotdir"
+
+
+def config_toml(spec: Mapping[str, Any], home: Path) -> str:
+    """The session's `config.toml`: the tree untrusted (its `.codex/` and AGENTS.md are not
+    loaded), every tool the cluster does not gate off, and a permission profile: the
+    workspace's (the tree writable), plus the cluster home (the store, the clone's git) and
+    network for pushes; Codex's own state of every session and `~/.codex` unreadable"""
+    user_home = str(spec["user_home"]).rstrip("/")
+    deny = [f"{user_home}/.codex", str(codex_root(spec["cluster_home"]))]
+    lines = [
+        f"model_catalog_json = {_toml(str(home / CATALOG_FILE))}",
+        "check_for_update_on_startup = false",
+        "allow_login_shell = false",
+        'web_search = "disabled"',
+        f"default_permissions = {_toml(PROFILE)}",
+        "",
+        "[history]", 'persistence = "none"', "",
+        "[features]", "hooks = true", "memories = false", "apps = false", "plugins = false",
+        "view_image = false", "shell_snapshot = false", "",
+        "[agents]", "enabled = false", "",
+        "[shell_environment_policy]",
+        'exclude = ["CODEX_HOME", "CODEX_API_KEY", "BASH_ENV", "ENV"]',
+        f"set = {{ ZDOTDIR = {_toml(str(zdotdir(home)))} }}", "",
+        f"[projects.{_toml(str(spec['cwd']))}]", 'trust_level = "untrusted"', "",
+        f"[permissions.{PROFILE}]", 'extends = ":workspace"', "",
+        f"[permissions.{PROFILE}.filesystem]",
+        f"{_toml(str(spec['cluster_home']))} = \"write\"",
+        *(f"{_toml(p)} = \"deny\"" for p in deny), "",
+        f"[permissions.{PROFILE}.network]", "enabled = true", ""]
+    return "\n".join(lines)
+
+
+def hook_command(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
+    """The PreToolUse command: `cluster codex-hook` with the session's identity, under
+    `/bin/sh`, so that any failure of it is exit 2 (Codex runs a call whose hook fails)"""
+    if selftest is not None:
+        flags, cbin = ["--selftest", selftest], ""
+    else:
+        assert spec is not None
+        flags = ["--home", spec["cluster_home"], "--session", spec["session_id"], "--role",
+                 spec["role"], "--branch", spec["branch"], "--user-home", spec["user_home"],
+                 "--dir", spec["dir"], "--cwd", spec["cwd"]]
+        for key, value in sorted((spec.get("guard_env") or {}).items()):
+            if key in holder.GUARD_ENV_KEYS:
+                flags += [env_flag(key), str(value)]
+        cbin = str(spec.get("cluster_bin") or "")
+    inner = shlex.join([*holder.cluster_argv(cbin), "codex-hook", *flags])
+    script = (f"{inner}; rc=$?; [ $rc -eq 0 ] && exit 0; [ $rc -eq 2 ] || "
+              f"echo 'cluster: refused: the cluster hook failed' >&2; exit 2")
+    return f"/bin/sh -c {shlex.quote(script)}"
+
+
+def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
+    entry = {"type": "command", "command": hook_command(spec, selftest=selftest),
+             "timeout": HOOK_TIMEOUT_S}
+    return json.dumps({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [entry]}]}},
+                      indent=2, sort_keys=True) + "\n"
+
+
+def write_home(home: Path, spec: Mapping[str, Any], hooks: str) -> None:
+    """The session's CODEX_HOME: the login linked to the user's (never copied), the catalog
+    from the user's `models_cache.json` with every model direct, config and hooks.
+    `codex_catalog_missing` when the user's Codex has no catalog (run `codex` once)"""
+    user_codex = Path(str(spec["user_home"])) / ".codex"
+    try:
+        cache = json.loads((user_codex / MODELS_CACHE).read_text())
+        models = [{**m, "tool_mode": DIRECT} for m in cache["models"] if isinstance(m, dict)]
+        if not models:
+            raise ValueError("no model")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise holder.HolderError("codex_catalog_missing", f"{user_codex / MODELS_CACHE}: {e}; "
+                                 "run `codex` once so it writes its model catalog") from None
+    home.mkdir(parents=True, exist_ok=True)
+    zdotdir(home).mkdir(exist_ok=True)
+    link = home / LOGIN_FILE
+    if not link.is_symlink():
+        link.unlink(missing_ok=True)
+        link.symlink_to(user_codex / LOGIN_FILE)
+    holder.write_json(home / CATALOG_FILE, {"models": models})
+    (home / "hooks.json").write_text(hooks)
+    (home / "config.toml").write_text(config_toml(spec, home))
+
+
+def trust_toml(hooks: Sequence[Mapping[str, Any]]) -> str:
+    """`[hooks.state]` entries trusting the hooks `hooks/list` reported (key, currentHash)"""
+    out = ""
+    for h in hooks:
+        key, digest = h.get("key"), h.get("currentHash")
+        if isinstance(key, str) and isinstance(digest, str):
+            out += f"\n[hooks.state.{_toml(key)}]\ntrusted_hash = {_toml(digest)}\n"
+    return out
+
+
+# -- gate 1: the hook
+
+
+def parse_patch(text: Any, cwd: str) -> list[str]:
+    """The paths a patch adds, updates, deletes or moves to (relative ones from `cwd`);
+    ValueError for a line starting `***` that is no marker the cluster reads"""
+    if not isinstance(text, str):
+        raise ValueError("a patch that is not text")
+    paths = []
+    for line in text.splitlines():
+        t = line.strip()
+        if not t.startswith("***"):
+            continue
+        m = PATCH_FILE.fullmatch(t) or PATCH_MOVE.fullmatch(t)
+        if m:
+            paths.append(os.path.join(cwd, m.groups()[-1].strip()))
+        elif not PATCH_MARK.fullmatch(t):
+            raise ValueError(f"a patch line the cluster does not read: {t[:80]!r}")
+    if not paths:
+        raise ValueError("a patch that names no file")
+    return paths
+
+
+def translate(tool: Any, tool_input: Any, cwd: str) -> list[tuple[str, dict[str, Any]]]:
+    """The canonical (tool, input) calls of one Codex PreToolUse; ValueError for a tool or an
+    input the cluster does not read"""
+    if not isinstance(tool_input, dict):
+        raise ValueError(f"{tool}: an input that is not an object")
+    if tool == SHELL_TOOL:
+        if set(tool_input) != {"command"} or not isinstance(tool_input["command"], str):
+            raise ValueError(f"Bash with an input the cluster does not read: {sorted(tool_input)}")
+        return [("Bash", {"command": tool_input["command"]})]
+    if tool == PATCH_TOOL:
+        return [("Write", {"file_path": p, "content": ""})
+                for p in parse_patch(tool_input.get("command"), cwd)]
+    raise ValueError(f"the codex tool {tool!r} is not one the cluster allows")
+
+
+def env_flag(key: str) -> str:
+    """The hook flag carrying one of `holder.GUARD_ENV_KEYS`"""
+    return "--env-" + key.lower().replace("_", "-")
+
+
+#: The hook flags `hook_command` writes
+HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir", "--cwd",
+              "--selftest", *(env_flag(k) for k in holder.GUARD_ENV_KEYS))
+#: The self-test hook's marker: a command naming it is refused
+SELFTEST_DENY = "SELFTEST-DENY"
+
+
+def hook_main(_verb: str, argv: list[str]) -> int:
+    """`cluster codex-hook <flags>`: gate 1. Exit 0 allows, exit 2 refuses (the reason on
+    stderr). The guard's hard deadline (`guards.HOOK_DEADLINE_S`) holds through a watchdog
+    thread, stdin read included"""
+    from .. import guards, hook
+
+    done = hook.watchdog(guards.HOOK_DEADLINE_S)
+    try:
+        raw = sys.stdin.read()
+        code, reason = hook_decide(argv, raw)
+    except BaseException as e:  # noqa: BLE001 - refuse on anything
+        code, reason = 2, f"cluster: refused (internal): {type(e).__name__}: {e}"
+    if code != 0:
+        print(reason, file=sys.stderr, flush=True)
+    done()
+    return 0 if code == 0 else 2
+
+
+def hook_decide(argv: Sequence[str], raw: str) -> tuple[int, str]:
+    flags: dict[str, str] = {}
+    for flag, value in zip(argv[::2], argv[1::2], strict=False):
+        if flag not in HOOK_FLAGS or flag in flags:
+            return 2, f"cluster: refused (malformed): hook argument {flag}"
+        flags[flag] = value
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
+        return 2, "cluster: refused (malformed): not a PreToolUse tool call"
+    code, reason = _hook_answer(flags, payload)
+    log = flags.get("--selftest") or flags.get("--dir")
+    if log:  # the holder's check reads it: the call id, the tool, this hook's decision
+        with open(Path(log) / "hooks.log", "a") as f:
+            f.write(f"{payload.get('tool_use_id')}\t{payload.get('tool_name')}\t"
+                    f"{'allow' if code == 0 else 'deny'}\n")
+    return code, reason
+
+
+def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any]) -> tuple[int, str]:
+    from .. import hook
+
+    if "--selftest" in flags:
+        if SELFTEST_DENY in json.dumps(payload.get("tool_input")):
+            return 2, "self-test deny"
+        return 0, ""
+    cwd = where(flags.get("--cwd"), payload.get("cwd"), None)
+    if cwd is None:
+        return 2, (f"cluster: refused (malformed): the call runs in {payload.get('cwd')!r}, "
+                   "not in the session's directory")
+    try:
+        calls = translate(payload.get("tool_name"), payload.get("tool_input"), cwd)
+    except ValueError as e:
+        return 2, f"cluster: refused (vendor_tool): {e}"
+    env = {**{k: flags[env_flag(k)] for k in holder.GUARD_ENV_KEYS if env_flag(k) in flags},
+           **holder.identity_env(flags["--home"], flags["--session"], flags["--role"],
+                                 flags["--branch"], flags["--user-home"])}
+    for tool, tool_input in calls:
+        canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("session_id"),
+                     "cwd": cwd, "tool_use_id": payload.get("tool_use_id"), "tool_name": tool,
+                     "tool_input": tool_input}
+        out, err = io.StringIO(), io.StringIO()
+        if hook.pre_tool_use(canonical, env, out, err) != 0:
+            return 2, err.getvalue().strip() or "cluster: refused"
+        if "updatedInput" in out.getvalue():
+            return 2, ("cluster: refused (malformed): a bundle step rewrote the call, which "
+                       "codex cannot take")
+    return 0, ""
+
+
+# -- gate 2: the holder's answer to an approval request
+
+
+def rollout_call(path: str | Path, call_id: str, wait: float = 2.0) -> dict[str, Any] | None:
+    """The function call `call_id` as the rollout holds it (written before Codex asks), its
+    arguments parsed; None when it is not there within `wait`"""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            lines = Path(path).read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in reversed(lines):
+            try:
+                p = json.loads(line).get("payload") or {}
+            except (ValueError, AttributeError):
+                continue
+            if p.get("type") == "function_call" and p.get("call_id") == call_id:
+                try:
+                    args = json.loads(p.get("arguments") or "")
+                except ValueError:
+                    return None
+                return {"name": p.get("name"), "arguments": args}
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def where(thread_cwd: Any, reported: Any, workdir: Any) -> str | None:
+    """Where a call runs, for both gates: the directory Codex reports (absolute), when it is
+    the one the session's thread directory and the call's `workdir` (relative to it, or
+    absolute) make, compared as real paths; None (refused) when either is missing or they
+    differ"""
+    if not isinstance(thread_cwd, str) or not os.path.isabs(thread_cwd):
+        return None
+    if not isinstance(reported, str) or not os.path.isabs(reported):
+        return None
+    if workdir is not None and (not isinstance(workdir, str) or not workdir):
+        return None
+    made = os.path.normpath(os.path.join(thread_cwd, workdir or ""))
+    if os.path.realpath(made) != os.path.realpath(reported):
+        return None
+    return reported
+
+
+def _decide(spec: Mapping[str, Any], tool: str, tool_input: dict[str, Any],
+            cwd: str) -> str | None:
+    """The guard's decision under the hook's deadline (`holder.GATE_DEADLINE_S`)"""
+    from .. import guards
+
+    def decide() -> str | None:
+        try:
+            decision = guards.decide(tool, tool_input,
+                                     guards.context(holder.spec_env(spec), cwd))
+        except Exception as e:  # noqa: BLE001 - anything unexpected declines
+            return f"{type(e).__name__}: {e}"
+        if decision.refusal is not None:
+            return f"{decision.refusal.rule}: {decision.refusal.reason}"
+        return None
+
+    return holder.within_deadline(decide, "the guard")
+
+
+#: An approval request's keys the cluster reads, per method (codex 0.174.0's schema,
+#: `CommandExecutionRequestApprovalParams`, `FileChangeRequestApprovalParams`). A key not
+#: here is declined: it may widen what `accept` grants
+REQUEST_KEYS = {
+    "item/commandExecution/requestApproval": frozenset({
+        "threadId", "turnId", "itemId", "startedAtMs", "kind", "environmentId", "approvalId",
+        "command", "cwd", "commandActions", "reason", "availableDecisions",
+        "additionalPermissions", "networkApprovalContext", "proposedExecpolicyAmendment",
+        "proposedNetworkPolicyAmendments"}),
+    "item/fileChange/requestApproval": frozenset({
+        "threadId", "turnId", "itemId", "startedAtMs", "reason", "grantRoot"}),
+}
+#: Fields that make `accept` grant more than this one call: any value but null (or empty) is
+#: declined. `approvalId` set is a sub-command of a call (zsh's exec bridge), not the call
+ESCALATIONS = ("additionalPermissions", "networkApprovalContext", "grantRoot", "approvalId",
+               "proposedNetworkPolicyAmendments")
+#: The one decision the holder ever sends for an approval: this call, once. Never
+#: `acceptForSession` or an amendment (which Codex proposes on every command and the cluster
+#: never takes)
+ACCEPT = "accept"
+
+
+def request_refusal(method: str, p: Mapping[str, Any], turn_id: Any,
+                    seen: Mapping[str, Any] | None) -> str | None:
+    """The approval request's own form, before the guard judges the call: None when the
+    request asks for this one call only, in the open turn, for an item seen in it; else why
+    it is declined. `seen` is the turn's item of the request's `itemId`"""
+    odd = sorted(set(p) - REQUEST_KEYS[method])
+    if odd:
+        return f"the request has fields the cluster does not read: {', '.join(odd)}"
+    wide = [k for k in ESCALATIONS if p.get(k) not in (None, [], {})]
+    if wide:
+        return f"the request asks for more than this call: {', '.join(wide)}"
+    if p.get("kind", "command") != "command" or p.get("environmentId") not in (None, "local"):
+        return f"a {p.get('kind')} request in environment {p.get('environmentId')!r}"
+    offered = p.get("availableDecisions")
+    if offered is not None and ACCEPT not in offered:
+        return "the request does not offer accepting this call once"
+    if not turn_id or p.get("turnId") != turn_id:
+        return f"the request is for turn {p.get('turnId')!r}, not the open one"
+    if seen is None:
+        return f"no item {p.get('itemId')!r} started in this turn"
+    if method == "item/commandExecution/requestApproval" and (
+            seen.get("type") != "commandExecution" or seen.get("command") != p.get("command")):
+        return "the request's command is not its item's"
+    if method == "item/fileChange/requestApproval" and seen.get("type") != "fileChange":
+        return "the request's item is not a file change"
+    return None
+
+
+def approve_command(spec: Mapping[str, Any], call: Mapping[str, Any] | None, command: Any,
+                    cwd: Any) -> str | None:
+    """Gate 2 for a shell command: None accepts; anything else is why it is declined. `call`
+    is the rollout's (`rollout_call`); `command` and `cwd` the approval request's"""
+    if call is None:
+        return "the call is not in the rollout"
+    args = call.get("arguments")
+    if call.get("name") != EXEC_TOOL or not isinstance(args, dict):
+        return f"{call.get('name')!r} is not a shell call the cluster reads"
+    odd = sorted(set(args) - EXEC_ARG_KEYS)
+    if odd:
+        return f"exec_command with arguments the cluster does not read: {odd}"
+    if args.get("tty"):
+        return "exec_command with tty (its input would reach no gate)"
+    if args.get("sandbox_permissions") not in SANDBOX_PERMISSIONS:
+        return "exec_command asking to leave the sandbox"
+    if args.get("shell") is not None and args.get("shell") not in SHELLS:
+        return f"exec_command with the shell {args.get('shell')!r}"
+    cmd, workdir = args.get("cmd"), args.get("workdir")
+    if not isinstance(cmd, str) or (workdir is not None and not isinstance(workdir, str)):
+        return "exec_command without a command line"
+    try:
+        words = shlex.split(command) if isinstance(command, str) else []
+    except ValueError:
+        words = []
+    if len(words) != 3 or words[0] not in SHELLS or words[2] != cmd:
+        return "the approval request does not run the call's command"
+    if words[1] not in SHELL_FLAGS.get(os.path.basename(words[0]), ()):
+        return f"{words[0]} {words[1]} would source the user's startup files"
+    here = where(spec.get("cwd"), cwd, workdir)
+    if here is None:
+        return (f"the call runs in {cwd!r}, not where the session's directory and its workdir "
+                f"{workdir!r} make")
+    return _decide(spec, "Bash", {"command": cmd}, here)
+
+
+def approve_changes(spec: Mapping[str, Any], changes: Any, cwd: str) -> str | None:
+    """Gate 2 for a patch: every path it adds, updates, deletes or moves to, as a write"""
+    if not isinstance(changes, list) or not changes:
+        return "a patch whose changes were not reported"
+    for c in changes:
+        kind = (c or {}).get("kind") if isinstance(c, dict) else None
+        paths = [c.get("path")] if isinstance(c, dict) else [None]
+        if isinstance(kind, dict) and kind.get("move_path"):
+            paths.append(kind["move_path"])
+        for p in paths:
+            if not isinstance(p, str) or not os.path.isabs(p):
+                return f"a patch change whose path is not absolute: {p!r}"
+            why = _decide(spec, "Write", {"file_path": p, "content": ""}, cwd)
+            if why is not None:
+                return why
+    return None
+

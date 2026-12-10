@@ -1,0 +1,317 @@
+"""codex sessions (docs/vendors.md 5): the hook's translation and its exit codes, the
+holder's answers to approval requests (gate 2), the session's CODEX_HOME"""
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from cluster import guards
+from cluster.vendors import codex, holder
+
+CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
+
+
+def spec(cluster_home: Path, role: str = "worker") -> dict:
+    home = os.environ["HOME"]
+    branch = f"work/{CID}/{TASK}" if role == "worker" else f"cluster/{CID}"
+    ctx = guards.context(holder.identity_env(str(cluster_home), SID, role, branch, home))
+    return {"vendor": "codex", "role": role, "session_id": SID, "cluster_id": CID,
+            "cluster_home": str(cluster_home), "user_home": home, "branch": branch,
+            "cwd": ctx.own[0], "cluster_bin": "cluster", "model": "gpt-test",
+            "effort": "low", "system_prompt": "ROLE-PROMPT-MARK",
+            "dir": str(codex.session_dir(cluster_home, CID, SID)),
+            "transcript": str(codex.transcript_path(cluster_home, CID, SID))}
+
+
+# -- gate 1: the hook's translation
+
+
+def test_translate_reads_the_shell_and_the_patch_tool():
+    assert codex.translate("Bash", {"command": "ls"}, "/t") == [("Bash", {"command": "ls"})]
+    patch = ("*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: /abs/b.txt\n"
+             "*** Move to: c/d.txt\n@@\n-a\n+b\n  ***  delete FILE : e.txt\n*** End Patch\n")
+    assert [p for _, i in codex.translate("apply_patch", {"command": patch}, "/t")
+            for p in [i["file_path"]]] == ["/t/a.txt", "/abs/b.txt", "/t/c/d.txt", "/t/e.txt"]
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("Bash", {"command": "ls", "workdir": "/"}), ("Bash", {"command": ["ls"]}), ("Bash", "ls"),
+    ("apply_patch", {"command": "*** Begin Patch\n*** End Patch\n"}),  # names no file
+    ("apply_patch", {"command": "*** Begin Patch\n*** Copy File: x\n*** End Patch\n"}),
+    ("apply_patch", {"command": "*** Begin Patch\n*** Add File: a\n+x\n*** Copy File: b\n"
+                                "*** End Patch\n"}),  # a marker the cluster does not read
+    ("apply_patch", {"command": None}), ("view_image", {"path": "/x"}),
+    ("write_stdin", {"session_id": 1, "chars": "y"}), ("web_search", {}), (None, {}),
+    ("mcp__x__y", {}),
+])
+def test_translate_refuses_what_it_does_not_read(tool, args):
+    with pytest.raises(ValueError):
+        codex.translate(tool, args, "/t")
+
+
+def hook_argv(s: dict) -> list[str]:
+    return ["--home", s["cluster_home"], "--session", SID, "--role", s["role"], "--branch",
+            s["branch"], "--user-home", s["user_home"], "--dir", s["dir"], "--cwd", s["cwd"]]
+
+
+def test_the_hook_allows_or_refuses_with_exit_2_and_logs_each_call(cluster_home):
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True)
+
+    def ask(name, tool_input, call="c1"):
+        payload = {"hook_event_name": "PreToolUse", "session_id": "th", "cwd": s["cwd"],
+                   "tool_name": name, "tool_input": tool_input, "tool_use_id": call}
+        return codex.hook_decide(hook_argv(s), json.dumps(payload))
+
+    assert ask("Bash", {"command": "ls"})[0] == 0
+    code, why = ask("Bash", {"command": "cat ~/.ssh/known_hosts"}, "c2")
+    assert code == 2 and "credentials" in why
+    patch = f"*** Begin Patch\n*** Add File: {s['user_home']}/x.txt\n+x\n*** End Patch\n"
+    assert ask("apply_patch", {"command": patch}, "c3")[0] == 2
+    assert ask("apply_patch", {"command": "*** Begin Patch\n*** Add File: in.txt\n+x\n"
+                                          "*** End Patch\n"}, "c4")[0] == 0
+    assert ask("view_image", {"path": "x"}, "c5")[0] == 2
+    log = [x.split("\t") for x in (Path(s["dir"]) / "hooks.log").read_text().splitlines()]
+    assert [(c, d) for c, _, d in log] == [("c1", "allow"), ("c2", "deny"), ("c3", "deny"),
+                                           ("c4", "allow"), ("c5", "deny")]
+    assert codex.hook_decide(["--bogus", "1"], "{}")[0] == 2
+    assert codex.hook_decide([*hook_argv(s), "--home", "/x"], "{}")[0] == 2
+    assert codex.hook_decide(hook_argv(s), json.dumps({"hook_event_name": "Stop"}))[0] == 2
+    # a call Codex says runs elsewhere than the session's directory
+    payload = {"hook_event_name": "PreToolUse", "cwd": s["user_home"], "tool_name": "Bash",
+               "tool_input": {"command": "ls"}, "tool_use_id": "c6"}
+    assert codex.hook_decide(hook_argv(s), json.dumps(payload))[0] == 2
+    argv = [a for a in hook_argv(s) if a not in ("--cwd", s["cwd"])]
+    assert codex.hook_decide(argv, json.dumps({**payload, "cwd": s["cwd"]}))[0] == 2
+
+
+def test_the_hook_and_gate_2_guard_with_the_same_environment(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True)
+    config = tmp_path / "claude-config"
+    transcript = f"{config}/projects/x/t.jsonl"
+    s["guard_env"] = {"CLAUDE_CONFIG_DIR": str(config), "PATH": "/nowhere"}
+    argv = codex.hook_command(s)
+    assert "--env-claude-config-dir" in argv and "/nowhere" not in argv
+    flags = argv.split("codex-hook ", 1)[1].split("; rc=")[0]
+    import shlex
+    payload = {"hook_event_name": "PreToolUse", "cwd": s["cwd"], "tool_name": "Bash",
+               "tool_input": {"command": f"cat {transcript}"}, "tool_use_id": "c1"}
+    code, why = codex.hook_decide(shlex.split(flags), json.dumps(payload))
+    assert code == 2, why
+    request = f"/bin/zsh -c {shlex.quote(f'cat {transcript}')}"
+    assert codex.approve_command(s, call(f"cat {transcript}"), request, s["cwd"]) is not None
+    s.pop("guard_env")
+    assert codex.approve_command(s, call(f"cat {transcript}"), request, s["cwd"]) is None
+
+
+def test_the_hook_wrapper_refuses_when_cluster_cannot_run_or_fails(tmp_path):
+    for name, body in (("crash", "exit 1"), ("allow0", "exit 0"), ("weird", "exit 7")):
+        f = tmp_path / name
+        f.write_text(f"#!/bin/sh\n{body}\n")
+        f.chmod(0o755)
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(tmp_path), "cwd": "/t",
+         "cluster_bin": str(tmp_path / "allow0")}
+    command = json.loads(codex.hooks_json(s))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert str(tmp_path / "allow0") in command
+    for cbin, want in (("missing", 2), ("crash", 2), ("weird", 2), ("allow0", 0)):
+        cmd = command.replace(str(tmp_path / "allow0"), str(tmp_path / cbin))
+        p = subprocess.run(["/bin/sh", "-c", cmd], input="{}", capture_output=True, text=True)
+        assert p.returncode == want, (cbin, p.stderr)
+
+
+# -- gate 2: the holder's answers
+
+
+def call(cmd: str, **args) -> dict:
+    return {"name": "exec_command", "arguments": {"cmd": cmd, **args}}
+
+
+def test_approve_command_accepts_only_a_call_it_reads_whole_and_the_guard_allows(cluster_home):
+    s = spec(cluster_home)
+    tree = s["cwd"]
+    assert codex.approve_command(s, call("ls"), "/bin/zsh -lc ls", tree) is None
+    assert codex.approve_command(s, call("ls", workdir="sub", yield_time_ms=1000, tty=False,
+                                         sandbox_permissions="use_default", shell="bash",
+                                         login=False), "/bin/bash -c ls", f"{tree}/sub") is None
+    declined = [
+        (None, "/bin/zsh -lc ls"),  # not in the rollout
+        (call("ls", tty=True), "/bin/zsh -lc ls"),
+        (call("ls", sandbox_permissions="require_escalated"), "/bin/zsh -lc ls"),
+        (call("ls", env={"A": "1"}), "/bin/zsh -lc ls"),
+        (call("ls", shell="/usr/bin/python3"), "/bin/zsh -lc ls"),
+        (call("ls"), "/bin/zsh -lc 'ls; rm -rf ~'"),  # the request runs another command
+        (call("ls"), "/usr/bin/python3 -c ls"),
+        ({"name": "write_stdin", "arguments": {"chars": "y"}}, "/bin/zsh -lc ls"),
+        (call("cat ~/.ssh/known_hosts"), "/bin/zsh -lc 'cat ~/.ssh/known_hosts'"),
+        (call("echo x > ~/x.txt"), "/bin/zsh -lc 'echo x > ~/x.txt'"),
+    ]
+    for c, command in declined:
+        assert codex.approve_command(s, c, command, tree) is not None, (c, command)
+    # bash and sh only without a login (a login bash sources ~/.bash_profile); zsh either
+    assert codex.approve_command(s, call("ls"), "/bin/zsh -c ls", tree) is None
+    assert codex.approve_command(s, call("ls"), "/bin/sh -c ls", tree) is None
+    assert codex.approve_command(s, call("ls"), "/bin/bash -lc ls", tree) is not None
+    assert codex.approve_command(s, call("ls"), "/bin/sh -lc ls", tree) is not None
+    broken = {**s, "branch": "nonsense"}
+    assert codex.approve_command(broken, call("ls"), "/bin/zsh -lc ls", tree) is not None
+
+
+def test_the_call_is_judged_where_codex_runs_it_or_declined(cluster_home, tmp_path,
+                                                            monkeypatch):
+    s = spec(cluster_home)
+    tree = s["cwd"]
+    Path(tree, "sub").mkdir(parents=True)
+    assert codex.where(tree, tree, None) == tree
+    assert codex.where(tree, f"{tree}/sub", "sub") == f"{tree}/sub"
+    assert codex.where(tree, f"{tree}/sub", "./sub/../sub") == f"{tree}/sub"
+    link = tmp_path / "link"
+    link.symlink_to(Path(tree, "sub"))
+    assert codex.where(tree, f"{tree}/sub", str(link)) == f"{tree}/sub"  # one real directory
+    for reported, workdir in ((tree, "sub"),  # Codex says the tree, workdir says sub
+                              (f"{tree}/sub", None), (s["user_home"], None),
+                              (s["user_home"], s["user_home"]),  # agree, but the guard judges
+                              ("sub", "sub"), (None, None), (tree, ""), (tree, 3)):
+        got = codex.where(tree, reported, workdir)
+        assert got is None or got == s["user_home"], (reported, workdir)
+    assert codex.where("rel", tree, None) is None
+    monkeypatch.chdir(tree)  # a relative directory Codex reports is refused, wherever it resolves
+    assert codex.where(tree, ".", None) is None
+    # gate 2: a mismatch declines; an agreed directory outside the tree is judged there
+    up = os.path.normpath(f"{tree}/../..")
+    req = "/bin/zsh -c 'cat x'"
+    assert codex.approve_command(s, call("cat x", workdir="../.."), req, tree) is not None
+    # judged in the cluster home, where it runs: refused there
+    assert "cluster_home" in str(codex.approve_command(s, call("cat x", workdir="../.."), req, up))
+    assert codex.approve_command(s, call("cat x", workdir="sub"), req, f"{tree}/sub") is None
+    assert codex.approve_command(s, call("echo x > y", workdir="../.."),
+                                 "/bin/zsh -c 'echo x > y'", up) is not None  # write outside
+    assert codex.approve_command(s, call("echo x > y", workdir=s["user_home"]),
+                                 "/bin/zsh -c 'echo x > y'", s["user_home"]) is not None
+    assert codex.approve_command(s, call("cat x", workdir="sub"), req, None) is not None
+
+
+def test_approve_changes_reads_every_path_a_patch_touches(cluster_home):
+    s = spec(cluster_home)
+    home = s["user_home"]
+    add = {"path": f"{s['cwd']}/a.txt", "kind": {"type": "add"}, "diff": "x"}
+    assert codex.approve_changes(s, [add], s["cwd"]) is None
+    assert codex.approve_changes(s, [add, {"path": f"{home}/x", "kind": {"type": "add"}}],
+                                 s["cwd"]) is not None
+    move = {"path": f"{s['cwd']}/a.txt", "kind": {"type": "update", "move_path": f"{home}/y"}}
+    assert codex.approve_changes(s, [move], s["cwd"]) is not None
+    for bad in (None, [], [{"kind": {"type": "add"}}], ["a.txt"],
+                [{"path": "a.txt", "kind": {"type": "add"}}],  # relative: to which directory?
+                [{"path": f"{s['cwd']}/a.txt", "kind": {"type": "update",
+                                                         "move_path": "b.txt"}}]):
+        assert codex.approve_changes(s, bad, s["cwd"]) is not None, bad
+
+
+def test_rollout_call_finds_the_call_by_id_or_nothing(tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    rows = [{"type": "session_meta", "payload": {}},
+            {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1",
+                                                  "name": "exec_command",
+                                                  "arguments": '{"cmd": "ls"}'}}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows) + "not json\n")
+    assert codex.rollout_call(path, "c1") == {"name": "exec_command",
+                                              "arguments": {"cmd": "ls"}}
+    assert codex.rollout_call(path, "c2", wait=0.1) is None
+    assert codex.rollout_call(tmp_path / "missing", "c1", wait=0.1) is None
+
+
+# -- the session's CODEX_HOME
+
+
+def test_the_codex_home_links_the_login_and_runs_every_model_direct(cluster_home):
+    s = spec(cluster_home)
+    user = Path(s["user_home"]) / ".codex"
+    user.mkdir(parents=True)
+    (user / "auth.json").write_text("{}")
+    (user / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "gpt-test", "tool_mode": "code"}]}))
+    home = Path(s["dir"]) / "home"
+    codex.write_home(home, s, codex.hooks_json(s))
+    assert (home / "auth.json").is_symlink()
+    assert os.readlink(home / "auth.json") == str(user / "auth.json")
+    catalog = json.loads((home / "model_catalog.json").read_text())
+    assert [m["tool_mode"] for m in catalog["models"]] == ["direct"]
+    config = (home / "config.toml").read_text()
+    for line in ('trust_level = "untrusted"', 'web_search = "disabled"', "view_image = false",
+                 "allow_login_shell = false", "shell_snapshot = false",
+                 f'set = {{ ZDOTDIR = "{home}/zdotdir" }}', '"BASH_ENV", "ENV"',
+                 f'"{user}" = "deny"', f'"{codex.codex_root(cluster_home)}" = "deny"',
+                 'default_permissions = "cluster"', "check_for_update_on_startup = false"):
+        assert line in config
+    assert json.loads((user / "models_cache.json").read_text())["models"][0]["tool_mode"] \
+        == "code"  # the user's own catalog is untouched
+    (user / "models_cache.json").unlink()
+    with pytest.raises(holder.HolderError) as e:
+        codex.write_home(home, s, codex.hooks_json(s))
+    assert e.value.code == "codex_catalog_missing"
+
+
+def test_the_hook_command_runs_cluster_codex_hook(cluster_home):
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True)
+    command = json.loads(codex.hooks_json(s))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    for cmd, want in (("ls", 0), ("cat ~/.ssh/known_hosts", 2)):
+        payload = {"hook_event_name": "PreToolUse", "session_id": "th", "cwd": s["cwd"],
+                   "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": cmd}
+        p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,
+                           capture_output=True, timeout=60)
+        assert p.returncode == want, p.stderr
+    assert (Path(s["dir"]) / "hooks.log").read_text().count("\n") == 2
+
+
+def test_gate_2_declines_a_guard_decision_past_the_hooks_deadline(cluster_home, monkeypatch):
+    s = spec(cluster_home)
+    monkeypatch.setattr(holder, "GATE_DEADLINE_S", 0.2)
+    real = guards.decide
+
+    def slow(*a, **k):
+        time.sleep(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(guards, "decide", slow)
+    why = codex.approve_command(s, call("ls"), "/bin/zsh -c ls", s["cwd"])
+    assert why is not None and why.startswith("over_budget")
+
+
+
+#: A command approval request as codex 0.174.0 sent it on the probe
+REAL_REQUEST = {
+    "kind": "command", "threadId": "th", "turnId": "tu", "itemId": "call_1",
+    "startedAtMs": 1796867525458, "environmentId": "local",
+    "command": "/bin/zsh -lc 'echo hi > a.txt'", "cwd": "/private/var/r",
+    "commandActions": [{"type": "unknown", "command": "echo hi > a.txt"}],
+    "proposedExecpolicyAmendment": ["/bin/zsh", "-lc", "echo hi > a.txt"],
+    "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {
+        "execpolicy_amendment": ["/bin/zsh", "-lc", "echo hi > a.txt"]}}, "cancel"]}
+CMD = "item/commandExecution/requestApproval"
+
+
+def test_a_real_request_for_its_own_item_is_one_the_guard_may_judge():
+    seen = {"type": "commandExecution", "command": REAL_REQUEST["command"]}
+    # the amendment Codex proposes on every command is never taken: only `accept` is sent
+    assert codex.request_refusal(CMD, REAL_REQUEST, "tu", seen) is None
+
+
+@pytest.mark.parametrize("seen, why", [
+    (None, "no item"),
+    ({"type": "commandExecution", "command": "/bin/zsh -lc ls"}, "not its item's"),
+    ({"type": "fileChange"}, "not its item's"),
+])
+def test_a_request_is_for_the_item_codex_started_with_the_same_command(seen, why):
+    assert why in str(codex.request_refusal(CMD, REAL_REQUEST, "tu", seen))
+
+
+def test_a_request_in_no_open_turn_is_refused():
+    seen = {"type": "commandExecution", "command": REAL_REQUEST["command"]}
+    assert codex.request_refusal(CMD, REAL_REQUEST, None, seen) is not None
+    assert codex.request_refusal(CMD, REAL_REQUEST, "other", seen) is not None
