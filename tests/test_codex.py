@@ -1027,3 +1027,33 @@ def test_a_linked_ref_directory_gets_no_ref_grant(cluster_home, tmp_path):
     writes = [p for p, m in _modes(s, tmp_path).items() if m == "write"]
     assert not any("/.git/refs/heads/" in p for p in writes), writes  # its reflog may stay
     assert not any(p.startswith(str(moved)) for p in writes)
+
+
+def test_a_failures_reap_gives_no_grace(tmp_path):
+    """`polite=False`: SIGKILL at once; a tool that works when asked to end never does"""
+    out = tmp_path / "late.txt"
+    p = subprocess.Popen(["/bin/sh", "-c", f"trap 'echo late > {out}; exit 0' TERM; "
+                          "sleep 30 & wait"], start_new_session=True)
+    time.sleep(0.3)
+    assert holder.reap_group(p.pid, holder.start_time(p.pid), grace=1.0, polite=False)
+    p.wait(5)
+    time.sleep(0.3)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("text", "secs"), [("00:31", 31), ("1:02:03", 3723),
+                                            ("2-00:00:01", 172801), ("x", None), ("1", None)])
+def test_ps_elapsed_times_are_read(text, secs):
+    assert holder._elapsed_s(text) == secs
+
+
+def test_a_daemon_older_than_the_session_is_not_its(tmp_path):
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, "scrub")
+    try:
+        roots = (str(tmp_path / "tree"),)
+        assert pid in holder.marked(mark, roots)
+        assert pid not in holder.marked(mark, roots, since=time.time() + 60)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)

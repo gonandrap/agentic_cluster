@@ -227,9 +227,23 @@ def _group_live(pgid: int) -> bool:
 MARK_ENV = "CLUSTER_SESSION_MARK"
 
 
-def _orphan_cwds() -> dict[int, str]:
+def _elapsed_s(text: str) -> int | None:
+    """`ps`'s `etime`, `[[dd-]hh:]mm:ss`, in seconds"""
+    days, _, rest = text.strip().rpartition("-")
+    parts = rest.split(":")
+    if not (1 < len(parts) <= 3 and all(x.isdigit() for x in parts)) or (
+            days and not days.isdigit()):
+        return None
+    secs = 0
+    for x in parts:
+        secs = secs * 60 + int(x)
+    return secs + int(days or 0) * 86400
+
+
+def _orphan_cwds(since: float | None = None) -> dict[int, str]:
     """pid -> working directory of this user's processes whose parent is init (1): what a
-    daemon becomes. `/proc` on Linux; `ps` and `lsof` elsewhere (macOS)"""
+    daemon becomes; with `since` (epoch seconds), only those started after it. `/proc` on
+    Linux; `ps` and `lsof` elsewhere (macOS)"""
     me = os.getpid()
     out: dict[int, str] = {}
     proc = Path("/proc")
@@ -240,17 +254,25 @@ def _orphan_cwds() -> dict[int, str]:
             try:
                 stat_ = (d / "stat").read_text()
                 ppid = int(stat_.rsplit(")", 1)[1].split()[1])
-                if ppid == 1:
+                # the directory's time is the process's start (close enough: 2 s)
+                if ppid == 1 and (since is None or d.stat().st_ctime >= since - 2):
                     out[int(d.name)] = os.readlink(d / "cwd")
             except (OSError, ValueError, IndexError):
                 continue
         return out
     env = {"PATH": "/bin:/usr/bin:/usr/sbin", "LC_ALL": "C"}
     try:
-        ps = subprocess.run(["ps", "-x", "-o", "pid=,ppid="], capture_output=True, text=True,
-                            timeout=10, env=env)
-        pids = [ln.split()[0] for ln in ps.stdout.splitlines()
-                if len(ln.split()) == 2 and ln.split()[1] == "1" and ln.split()[0] != str(me)]
+        ps = subprocess.run(["ps", "-x", "-o", "pid=,ppid=,etime="], capture_output=True,
+                            text=True, timeout=10, env=env)
+        age = None if since is None else time.time() - since + 2
+        pids = []
+        for ln in ps.stdout.splitlines():
+            f = ln.split()
+            if len(f) != 3 or f[1] != "1" or f[0] == str(me):
+                continue
+            el = _elapsed_s(f[2])
+            if age is None or el is None or el <= age:
+                pids.append(f[0])
         if not pids:
             return out
         ls = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(pids)],
@@ -266,12 +288,12 @@ def _orphan_cwds() -> dict[int, str]:
     return out
 
 
-def marked(mark: str, roots: tuple[str, ...] = ()) -> list[int]:
+def marked(mark: str, roots: tuple[str, ...] = (), since: float | None = None) -> list[int]:
     """The session's processes that left every recorded group and parent: every process of
     this user whose environment holds `MARK_ENV=<mark>` (`/proc/<pid>/environ` on Linux, `ps
     -E` elsewhere; macOS shows no environment of its own platform binaries, `/bin/sleep`),
     and every daemon (parent init) whose working directory is inside one of `roots` (the
-    session's tree, its temp dir). Never this process"""
+    session's tree, its temp dir), started after `since` when given. Never this process"""
     me = os.getpid()
     found: set[int] = set()
     if mark and len(mark) >= 16:
@@ -300,7 +322,7 @@ def marked(mark: str, roots: tuple[str, ...] = ()) -> list[int]:
                 pass
     tops = tuple(os.path.realpath(r) for r in roots if r)
     if tops:
-        for pid, cwd in _orphan_cwds().items():
+        for pid, cwd in _orphan_cwds(since).items():
             real = os.path.realpath(cwd)
             if any(real == t or real.startswith(t + "/") for t in tops):
                 found.add(pid)
@@ -308,11 +330,12 @@ def marked(mark: str, roots: tuple[str, ...] = ()) -> list[int]:
     return sorted(found)
 
 
-def sweep_marked(mark: str, roots: tuple[str, ...] = (), grace: float = 1.0) -> bool:
+def sweep_marked(mark: str, roots: tuple[str, ...] = (), grace: float = 1.0,
+                 since: float | None = None) -> bool:
     """SIGKILL every process `marked` finds; True once none is left within `grace`"""
     deadline = time.monotonic() + grace
     while True:
-        pids = marked(mark, roots)
+        pids = marked(mark, roots, since)
         if not pids:
             return True
         for pid in pids:
@@ -321,7 +344,7 @@ def sweep_marked(mark: str, roots: tuple[str, ...] = (), grace: float = 1.0) -> 
             except OSError:
                 pass
         if time.monotonic() >= deadline:
-            return not marked(mark, roots)
+            return not marked(mark, roots, since)
         time.sleep(0.05)
 
 
@@ -343,20 +366,24 @@ def reap_child(d: Path, grace: float = 5.0) -> bool:
         ok = reap_group(pgid, started, grace) and ok
     mark = state.get("tool_mark")
     roots = tuple(r for r in state.get("tool_roots") or [] if isinstance(r, str))
+    since = state.get("tool_since")
+    since = float(since) if isinstance(since, (int, float)) else None
     if isinstance(mark, str) or roots:
-        ok = sweep_marked(mark if isinstance(mark, str) else "", roots, min(grace, 2.0)) and ok
+        ok = sweep_marked(mark if isinstance(mark, str) else "", roots, min(grace, 2.0),
+                          since) and ok
     return ok
 
 
-def reap_group(pgid: Any, started: Any, grace: float = 5.0) -> bool:
-    """`reap_child` for one group (`pgid`, its leader's recorded start time)"""
+def reap_group(pgid: Any, started: Any, grace: float = 5.0, polite: bool = True) -> bool:
+    """`reap_child` for one group (`pgid`, its leader's recorded start time): SIGTERM, `grace`,
+    SIGKILL; `polite=False` (a failure's end): SIGKILL at once, no tool gets a grace"""
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1 \
             or pgid == os.getpgid(0) or not _group_live(pgid):
         return True
     leader = start_time(pgid)
     if isinstance(started, str) and leader is not None and leader != started:
         return True
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    for sig in (signal.SIGTERM, signal.SIGKILL) if polite else (signal.SIGKILL,):
         try:
             os.killpg(pgid, sig)
         except OSError:
