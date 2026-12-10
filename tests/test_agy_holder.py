@@ -19,6 +19,24 @@ from cluster import guards
 from cluster.vendors import agy
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
+#: Every test here ends within this, or fails by name (a hang is never a cancelled CI job)
+TEST_DEADLINE_S = 150.0
+
+
+@pytest.fixture(autouse=True)
+def _deadline():
+    """A test past `TEST_DEADLINE_S` fails with a `TimeoutError` where it waits (the fake's
+    fixture then ends every fake agy and holder it left)"""
+    def over(*_: object) -> None:
+        raise TimeoutError(f"the test ran over {TEST_DEADLINE_S:.0f}s")
+
+    old = signal.signal(signal.SIGALRM, over)
+    signal.setitimer(signal.ITIMER_REAL, TEST_DEADLINE_S)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def spec(cluster_home: Path, role: str = "worker") -> dict:
