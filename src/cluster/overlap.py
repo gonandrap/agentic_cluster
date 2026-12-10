@@ -18,6 +18,7 @@ onto the current head and requiring green CI (3.10).
 
 import os
 import posixpath
+import re
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -135,31 +136,49 @@ def _git(worktree: Path, *args: str) -> str:
     return proc.stdout.decode("utf-8", "surrogateescape")
 
 
+#: A `--name-status` status: one letter, with a score for a rename or a copy
+_STATUS = re.compile(r"[ADMTUXB]|[RC][0-9]{1,3}")
+
+
 def _name_status(out: str) -> set[str]:
-    """`git diff --name-status -z`: a status token, then one path (two for R and C)"""
+    """`git diff --name-status -z`: a status token, then one path (two for R and C).
+    Anything else is a `GitError`: output this cannot read is no answer"""
     tokens = out.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
     paths: set[str] = set()
     i = 0
-    while i < len(tokens) and tokens[i]:
+    while i < len(tokens):
         status = tokens[i]
+        if not _STATUS.fullmatch(status):
+            raise GitError(f"git diff: unreadable status {status[:20]!r}")
         width = 2 if status[:1] in ("R", "C") else 1
-        paths.update(t for t in tokens[i + 1:i + 1 + width] if t)
+        names = tokens[i + 1:i + 1 + width]
+        if len(names) != width or not all(names):
+            raise GitError("git diff: a status without its paths")
+        paths.update(names)
         i += 1 + width
     return paths
 
 
 def _porcelain(out: str) -> set[str]:
-    """`git status --porcelain=v1 -z`: `XY path`, then the original path for a rename/copy"""
+    """`git status --porcelain=v1 -z`: `XY path`, then the original path for a rename/copy.
+    Anything else is a `GitError`: output this cannot read is no answer"""
     tokens = out.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
     paths: set[str] = set()
     i = 0
-    while i < len(tokens) and tokens[i]:
+    while i < len(tokens):
         entry = tokens[i]
+        if len(entry) < 4 or entry[2] != " ":
+            raise GitError(f"git status: unreadable entry {entry[:20]!r}")
         paths.add(entry[3:])
         i += 1
         if "R" in entry[:2] or "C" in entry[:2]:
-            if i < len(tokens) and tokens[i]:
-                paths.add(tokens[i])
+            if i >= len(tokens) or not tokens[i]:
+                raise GitError("git status: a rename without its source")
+            paths.add(tokens[i])
             i += 1
     return paths
 
@@ -222,9 +241,15 @@ def refresh_from_worktree(conn: sqlite3.Connection, task_id: str, worktree: Path
     Raises `BaseMissing` / `GitError` as `worktree_paths` does, before writing anything.
     A read git could not keep inert or that did not finish (`harness.UnsafeGit`) records the
     task as touching everything (never as nothing), and pauses its order with the failure's
-    code when that is one of `harness.UNSAFE_GIT_PAUSES`"""
+    code when that is one of `harness.UNSAFE_GIT_PAUSES`. A git that failed or printed what
+    this cannot read (`GitError`, `BaseMissing` too: a session can delete the base ref) also
+    records everything, then the error is raised for the caller to log"""
     try:
         paths = worktree_paths(worktree, base)
+    except GitError:
+        with db.write(conn):
+            record_paths(conn, task_id, [EVERYTHING], session_id, worktree=worktree)
+        raise
     except harness.UnsafeGit as e:
         from . import commands_apply
 

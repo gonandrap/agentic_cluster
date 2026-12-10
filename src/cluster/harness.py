@@ -881,6 +881,22 @@ _CHECKED = "^(filter\\.|" + "|".join(re.escape(k.lower()) + "$" for k, _ in _INE
 #: The environment names that would add configuration of their own
 _CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG", "GIT_DIR",
                "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+#: The environment names that point git at other files than the tree's own (another git dir,
+#: index, object store, work tree or namespace), or make it write a trace: never passed on
+_REDIRECT_ENV = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+                 "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+                 "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_SHALLOW_FILE",
+                 "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND",
+                 "GIT_PAGER", "GIT_EDITOR", "GIT_ASKPASS", "GIT_PROXY_COMMAND")
+
+
+def _scrubbed(env: Mapping[str, str]) -> dict[str, str]:
+    """`env` without anything that adds configuration, redirects git or traces it"""
+    return {k: v for k, v in env.items()
+            if k not in _CONFIG_ENV and k not in _REDIRECT_ENV
+            and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE"))}
+
+
 #: The longest one configuration read may take
 INERT_CONFIG_TIMEOUT_S = 5.0
 
@@ -996,6 +1012,7 @@ def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
       killed.
     Every program git could run here is named by a file no session writes (the guard's
     rules, and for Codex its OS profile): this is the second line. Raises `UnsafeGit`"""
+    env = _scrubbed(env)  # every read below, the first included, sees this one
     if not _git_version_ok(env.get("PATH") or os.defpath):
         raise UnsafeGit("git_too_old", "git reads no GIT_CONFIG_COUNT overrides (before 2.31)")
     names = _filter_names(root, env)

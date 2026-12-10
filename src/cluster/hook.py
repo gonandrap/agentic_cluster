@@ -397,9 +397,10 @@ EVERYTHING = "/*"
 def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context
                   ) -> tuple[list[str], str | None]:
     """Worktree-relative paths this call touched: a write tool's file, or after Bash the
-    worktree's changed and untracked names (one bounded `git status`; nothing on failure),
-    and the `harness.UnsafeGit` code when git could not be kept inert: then the call touched
-    everything (`EVERYTHING`), and the caller pauses the order"""
+    worktree's changed and untracked names (one bounded `git status`), and the
+    `harness.UnsafeGit` code when git could not be kept inert (the caller pauses the order).
+    A git that could not be kept inert, did not finish, exited non-zero or printed what this
+    cannot read is no answer: the call touched everything (`EVERYTHING`), never nothing"""
     if ctx.role not in guards.PUSHERS or not isinstance(tool_input, dict):
         return [], None
     root = ctx.own[0]
@@ -427,15 +428,17 @@ def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context
     except (OSError, subprocess.SubprocessError):
         return [EVERYTHING], None
     if proc.returncode != 0:
-        return [], None
+        return [EVERYTHING], None
     entries = proc.stdout.decode("utf-8", "replace").split("\0")
+    if entries and entries[-1] == "":
+        entries.pop()  # the last entry's terminator
     out: list[str] = []
     i = 0
     while i < len(entries) and len(out) < MAX_TOUCHED:
         entry = entries[i]
         i += 1
-        if len(entry) < 4:
-            continue
+        if len(entry) < 4 or entry[2] != " ":
+            return [EVERYTHING], None  # not `XY path`: unreadable
         out.append(entry[3:])
         if entry[0] in "RC" and i < len(entries):
             out.append(entries[i])  # the rename's source

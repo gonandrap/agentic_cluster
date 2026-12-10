@@ -269,3 +269,37 @@ def test_worktree_paths_missing_base_is_a_named_error(tmp_path):
     with pytest.raises(overlap.BaseMissing) as exc:
         overlap.worktree_paths(repo, "no-such-branch")
     assert exc.value.base == "no-such-branch" and isinstance(exc.value, overlap.GitError)
+
+
+
+@pytest.mark.parametrize("broken", ["index", "head", "base"])
+def test_a_worktree_read_that_fails_records_everything(tmp_path, conn, broken):
+    """A git that exits non-zero is no answer: the task touched everything, and the error
+    still reaches the caller (verifier, #78: the supervisor recorded no paths)"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    if broken == "index":
+        (repo / ".git" / "index").write_bytes(b"DIRC\x00\x00\x00\x09garbage")
+    elif broken == "head":
+        (repo / ".git" / "HEAD").unlink()
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    base = "no-such-base" if broken == "base" else "base"
+    with pytest.raises(overlap.GitError):
+        overlap.refresh_from_worktree(conn, "t-1", repo, base, session_id="s-1")
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+
+
+def test_unparsable_git_output_is_an_error():
+    for bad in ("Q\0a.py\0", "M\0"):
+        with pytest.raises(overlap.GitError):
+            overlap._name_status(bad)
+    for bad in ("?? \0", "XYZa.py\0", "a\0"):
+        with pytest.raises(overlap.GitError):
+            overlap._porcelain(bad)
+    assert overlap._name_status("M\0a.py\0R100\0b.py\0c.py\0") == {"a.py", "b.py", "c.py"}
+    assert overlap._porcelain(" M a.py\0R  c.py\0b.py\0") == {"a.py", "b.py", "c.py"}

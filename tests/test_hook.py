@@ -882,6 +882,10 @@ def test_end_to_end_through_the_fake_session(fake_claude: FakeClaude, tmp_path, 
                           capture_output=True, text=True, timeout=30,
                           env=out.process_env(os.environ))
     assert proc.returncode == 0, proc.stderr
+    # a task tree is a repository (made one only now: the fake asks no trust for a plain
+    # directory); a `git status` that fails reads as "everything"
+    subprocess.run(["git", "init", "-q", str(wt)], check=True,
+                   env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
 
     allowed = fake_claude.bash(name, "git status")
     assert not allowed.blocked, allowed.reason
@@ -923,3 +927,50 @@ def test_end_to_end_through_the_fake_session(fake_claude: FakeClaude, tmp_path, 
     assert row["state"] == "idle" and row["last_turn_at"] > 0
     assert row["usage"] is None  # record_usage's, not the hook's
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"src/x.py"}
+
+
+
+@pytest.mark.parametrize("broken", ["index", "head", "lock"])
+def test_post_a_git_status_that_fails_records_everything(env, wt, conn, broken):
+    """A git that exits non-zero (a corrupt index, no HEAD, a locked index) is no answer:
+    the call may have touched anything, never nothing (verifier, #78)"""
+    session_row(conn)
+    _repo(wt)
+    (wt / "b.py").write_text("b\n")
+    if broken == "index":
+        (wt / ".git" / "index").write_bytes(b"DIRC\x00\x00\x00\x09garbage")
+    elif broken == "head":
+        (wt / ".git" / "HEAD").unlink()  # no HEAD: not a repository to git
+    else:
+        (wt / ".git" / "index").write_bytes(b"not an index at all")
+        (wt / ".git" / "index.lock").write_text("")
+    ctx = guards.context(env)
+    paths, code = hook.touched_paths("Bash", {"command": "make"}, ctx)
+    assert paths == [hook.EVERYTHING] and code is None, paths
+
+
+def test_inert_git_scrubs_the_variables_that_redirect_git(wt, tmp_path, monkeypatch):
+    """GIT_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, the alternates, the namespace, the
+    work tree and GIT_TRACE*: none reaches git, the first configuration read included"""
+    _repo(wt)
+    seen = tmp_path / "seen"
+    _fake_git(tmp_path, monkeypatch,
+              f'open({str(seen)!r}, "a").write(" ".join(sorted(k for k in os.environ '
+              'if k.startswith("GIT_"))) + "\\n")')
+    trace = tmp_path / "trace"
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_DIR": str(tmp_path / "elsewhere"), "GIT_WORK_TREE": str(tmp_path),
+           "GIT_INDEX_FILE": str(tmp_path / "idx"),
+           "GIT_OBJECT_DIRECTORY": str(tmp_path / "obj"),
+           "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(tmp_path / "alt"),
+           "GIT_NAMESPACE": "ns", "GIT_TRACE": str(trace),
+           "GIT_TRACE2_EVENT": str(trace), "GIT_TRACE_PACKET": "1"}
+    harness.run_inert_git(str(wt), env, ["status", "--porcelain=v1", "-z"])
+    lines = seen.read_text().split("\n")
+    assert len([x for x in lines if x]) >= 3  # version, the reads, the run
+    for line in lines:
+        for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"):
+            assert k not in line.split(), (k, line)
+        assert "GIT_TRACE" not in line, line
+    assert not trace.exists()
