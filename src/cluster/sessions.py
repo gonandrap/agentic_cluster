@@ -1608,10 +1608,12 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
     sets: dict[str, Any] = {"transcript_offset": u.offset,
                             "usage": json.dumps(total, sort_keys=True)}
     start = row["start_context"]
-    if start is None and u.start_context is not None:
+    # a CLI that reports a turn's sum only (agy): no first call, no calls per wake (`n/a`)
+    per_call = vendors.per_call_usage(row["vendor"])
+    if per_call and start is None and u.start_context is not None:
         start = sets["start_context"] = u.start_context
     wake = u.last_wake
-    if wake is not None:
+    if wake is not None and per_call:
         sets.update(last_wake_calls=wake.api_calls, last_wake_reads=wake.first_call_reads)
     with db.write(conn):
         assignments = ", ".join(f"{k} = ?" for k in sets)

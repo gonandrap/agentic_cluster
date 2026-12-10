@@ -4,7 +4,8 @@ stdio shaped as agy 1.5.27 showed it (docs/vendors.md 4.4).
 The executable `tests/fakes/agy` runs `main()`; tests drive it through `FakeAgy`. State lives in
 the directory named by FAKE_AGY_STATE:
 
-    config.json     switches: {"version", "hook_crash": bool (the hook fails before it decides;
+    config.json     switches: {"version", "agent_version" (what `initialize` reports, when it
+                    differs from `--version`), "hook_crash": bool (the hook fails before it decides;
                     agy goes on, as it does when a hook fails: fail open),
                     "skip_permission": bool (tools run without a permission request: a
                     version that stopped asking),
@@ -112,7 +113,8 @@ class Server:
         if method == "initialize":
             result = {"protocolVersion": 1, "agentCapabilities": {
                 "loadSession": not _config().get("no_load_session")},
-                "agentInfo": {"name": "fake", "version": _config().get("version", "1.5.27")}}
+                "agentInfo": {"name": "fake", "version": _config().get(
+                    "agent_version", _config().get("version", "1.5.27"))}}
         elif method == "session/new":
             self.sid = str(uuid.uuid4())
             self.conv(self.sid).parent.mkdir(parents=True, exist_ok=True)

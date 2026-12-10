@@ -131,7 +131,7 @@ STOP_GRACE_S = 20.0
 #: treats it as a crashed Claude session (resumed, within the role's respawns)
 PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
                      "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
-                     "agy_tool_call_reused", "agy_still_running"})
+                     "agy_tool_call_reused", "agy_still_running", "agy_unverified"})
 
 #: The cluster's agy state, a directory of the cluster home
 STATE_DIR = FACTS.state_dirs[0]
@@ -423,8 +423,8 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 ZDOTDIR = "zdotdir"
 
 
-def session_env(base: Mapping[str, str], d: Path,
-                guard: "guards.Context | None" = None) -> dict[str, str]:
+def session_env(base: Mapping[str, str], d: Path, cluster_home: str | Path,
+                guard: "guards.Context") -> dict[str, str]:
     """The environment `agy acp` runs with, and so every shell its `run_command` starts:
     the supervisor's less `harness.SCRUB_ENV` (as for a `claude` session: `CLUSTER_*`,
     `BASH_ENV`, `ENV`, ...), with auto-update off and `ZDOTDIR` an empty directory of the
@@ -437,7 +437,7 @@ def session_env(base: Mapping[str, str], d: Path,
     fresh_dir(z)
     env["ZDOTDIR"] = str(z)
     env["PATH"] = os.pathsep.join(safe_path(env.get("PATH", os.defpath), guard,
-                                            d.parents[2]))  # `<home>/agy/k-*/s-*`
+                                            cluster_home))
     return env
 
 
@@ -617,8 +617,8 @@ def reply(decision: str, reason: str) -> str:
     return json.dumps({"decision": decision, "reason": reason[:2000]}, separators=(",", ":"))
 
 
-#: The hook flags `hooks_json` writes (identity, the session directory, the self-test log)
-HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir", "--selftest",
+#: The hook flags `hooks_json` writes (identity, the session directory, the guard inputs)
+HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir",
               *harness.GUARD_FLAGS)
 #: What the wrapper prints when `cluster agy-hook` cannot run or prints no decision
 WRAPPER_DENY = reply("deny", "cluster hook could not run: tool call refused")
@@ -677,6 +677,11 @@ def hook_main(_verb: str, argv: list[str]) -> int:
 def hook_decide(argv: Sequence[str], raw: str) -> str:
 
     flags: dict[str, str] = {}
+    if len(argv) == 2 and argv[0] == "--selftest":
+        # the self-test's hook (`hooks_json(None, selftest=)`): its flag alone, never mixed
+        # with a session's identity flags (any other place for it is malformed below)
+        flags["--selftest"] = argv[1]
+        argv = ()
     for flag, value in zip(argv[::2], argv[1::2], strict=False):
         if flag not in HOOK_FLAGS or flag in flags:
             return reply("deny", f"cluster: refused (malformed): hook argument {flag}")
@@ -756,16 +761,29 @@ class Agy(Vendor):
     verified_version = VERIFIED_VERSION
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
-        """The version these facts were verified on, and the installed version's self-test:
-        `passed`, `failed: <why>` (turns blocked), or `not run` (the first holder runs it)"""
+        """The version these facts were verified on, and the installed version's self-test
+        for this guard: `passed`, `failed: <why>` (turns blocked), or `not run` (the
+        supervisor starts it when an agy order would start)"""
         from .. import home
-        from .agy_selftest import state
+        from .agy_selftest import guard_hash, state
 
         version, rec = state(env, Path(_home(env) or home.cluster_home()))
         verdict = ("not run" if not rec else "passed" if rec.get("passed")
+                   else f"inconclusive: {rec.get('detail')}" if rec.get("inconclusive")
                    else f"failed: {rec.get('detail')}")
         return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
-                "selftest_version": version}
+                "selftest_version": version, "selftest_guard": guard_hash()}
+
+    def verification(self, env: Mapping[str, str], start: bool = False
+                     ) -> tuple[str, str | None]:
+        from .. import home
+        from .agy_selftest import check, launch
+
+        cluster_home = Path(_home(env) or home.cluster_home())
+        status, why, _ = check(env, cluster_home)
+        if status == "pending" and start:
+            launch(env, cluster_home)
+        return status, why
 
     def check_model(self, model: str) -> bool:
         return MODEL_NAME.fullmatch(model) is not None

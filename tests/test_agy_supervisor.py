@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from supfix import REPO, SupWorld, make
 
+from cluster import commands_apply as capply
 from cluster import layout, transcript
 from cluster.vendors import agy
 
@@ -88,10 +89,13 @@ def test_an_agy_order_goes_from_push_to_merged_and_its_sessions_are_cleaned(w, c
     w.until(lambda: w.task(t1)["state"] == "integrated")
 
     # the lead ends its turns, never waits in the background: items wake it at once
-    w.until(lambda: w.session(lead)["state"] == "working")
-    prompts = [c["params"]["prompt"][0]["text"] for c in w.fake.calls("session/prompt")
-               if c["params"]["sessionId"] == w.conv(lead)]
-    assert len(prompts) >= 2
+    # the row goes `working` when the wake is posted, before the holder's pre-prompt check
+    # and its prompt reach agy: the event is agy's second prompt itself
+    def prompts() -> list[str]:
+        return [c["params"]["prompt"][0]["text"] for c in w.fake.calls("session/prompt")
+                if c["params"]["sessionId"] == w.conv(lead)]
+
+    w.until(lambda: w.session(lead)["state"] == "working" and len(prompts()) >= 2)
 
     code, out = w.as_(lead, "complete", "--summary", "Done.")
     assert code == 0, out
@@ -304,3 +308,41 @@ def test_a_pending_pause_that_changes_nothing_adds_no_event(w, before):
     assert w.order()["state"] == want[0]
     if want[1] is not None:
         assert w.order()["reason"] == want[1]
+
+
+# -- the self-test verdict: read before a start, the test itself never inside one
+
+
+def test_an_agy_version_that_failed_the_self_test_pauses_the_order_before_any_start(
+        w, cluster_home):
+    from cluster.vendors import agy_selftest
+
+    w.fake.config(version="9.9.3")
+    agy._write(agy_selftest.cache_file(cluster_home, "9.9.3"),
+               {"version": "9.9.3", "passed": False, "detail": "no hook", "at": time.time()})
+    w.push("o-1", "--vendor", "agy")
+    # a `starting` order is held in place (`commands_apply.pause_order`)
+    w.until(lambda: capply.pause_reason(w.conn, w.order()) == "agy_unverified")
+    assert w.order()["state"] == "starting"
+    ev = [e for e in w.events("guard_refused") if e.get("rule") == "agy_unverified"]
+    assert len(ev) == 1 and "no hook" in ev[0]["detail"]
+    assert w.sessions_of("lead") == [] and w.fake.calls("initialize") == []
+    w.tick()
+    assert len([e for e in w.events("guard_refused") if e.get("rule") == "agy_unverified"]) == 1
+
+
+def test_an_agy_order_waits_for_the_self_test_started_in_the_background(w, cluster_home,
+                                                                       monkeypatch):
+    from cluster.vendors import agy_selftest
+
+    launched: list[Path] = []
+    monkeypatch.setattr(agy_selftest, "launch", lambda env, home: launched.append(home) or True)
+    w.fake.config(version="9.9.4")  # no verdict yet
+    w.push("o-1", "--vendor", "agy")
+    for _ in range(3):
+        w.tick()
+    assert w.order()["state"] == "starting" and launched
+    assert w.sessions_of("lead") == [] and w.fake.calls("initialize") == []
+    agy._write(agy_selftest.cache_file(cluster_home, "9.9.4"),
+               {"version": "9.9.4", "passed": True, "at": time.time()})
+    w.until(lambda: w.order()["state"] == "running" and w.sessions_of("lead") != [])

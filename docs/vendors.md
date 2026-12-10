@@ -118,7 +118,9 @@ The holder:
     repository that tracks one cannot run on agy: there is no allowance; removing it and
     resuming the order is the way out. (AGENTS.md and GEMINI.md are instructions
     agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
-  - The installed version must have passed the self-test (4.6), else `agy_unverified`.
+  - The installed version must have a passing self-test verdict for this guard (4.6), read
+    only (the holder never runs the self-test), and `initialize` must report that
+    version, else `agy_unverified`, which pauses the order.
   - It writes the hook and the permission rules into the gemini dir and keeps their hashes;
     before every prompt, after every tool call's result and at every turn's end they must be
     unchanged, and the `ZDOTDIR` an empty real directory (lstat, never followed), else
@@ -143,7 +145,10 @@ The holder:
     tools in the repo's `tests/fakes`, outside every temp root; nothing widens the filter.
     agy's PATH is fixed at its start. A
     startup file planted in the `ZDOTDIR` is planted by one tool call and read by a later
-    one; the holder's check after every call's result ends agy before its next call
+    one; the holder checks after every call's result and before it allows any permission
+    request, so a plant no result reported (a background command) still ends agy before
+    the next shell call runs: a shell call always asks permission (`run_command` is of the
+    execute kind), and a call that runs without a request (a read) starts no shell
     (above). The directory is under the session directory (`vendor_dir` to every session)
     and is made anew at each start without following a link
     (`agy.fresh_dir`: a link there is unlinked, never entered). agy gets no fd but its stdio: it passes
@@ -380,7 +385,12 @@ Any other variable is unknown where a path is judged (OPAQUE), never empty.
   path-qualified `agy` argument (`nice /x/agy`). A bare `agy` argument is a word only where
   `VendorFacts.text_args` says (`pytest -k agy`, `make agy`: a target, and what a Makefile runs
   is tree code, allowed for any target), installed or not; after any other program it is
-  run (`nice agy`, `tmux new -d agy`, `uv run agy`, `xargs agy`). The programs with rules
+  run (`nice agy`, `tmux new -d agy`, `uv run agy`, `xargs agy`). The cost is in every
+  session, Claude's too, installed or not: a runner's or task tool's `agy` is run, so
+  `uv run pytest -k 'agy and not slow'`, `uvx pytest -k agy`, `tox -e agy` and `just agy` are
+  refused (`agy_child`). A runner runs its argument (`uv run agy` must stay refused), so the
+  allowance names no runner. The way around: `pytest -k agy` directly, or a keyword that is
+  not the vendor's name (`-k acp`). The programs with rules
   of their own read it as data (`grep agy src`, `rg agy`, `git log --grep agy`, `echo agy`,
   `cat agy`). A word holding `agy` is not the name (`test_agy.py`, `agy.md`). `rg --pre`'s
   value is judged as a program. Only code the guard cannot parse depends on agy being
@@ -416,12 +426,31 @@ agy updates itself. A release could stop loading the hook from the gemini dir, o
 permission. Tool calls would then run unguarded while every unit test stays green. So a holder
 starts a session only on an agy version that passed the self-test through the real `agy acp`:
 
-1. `initialize` advertises `loadSession`.
+1. `initialize` advertises `loadSession` and reports, as `agentInfo.version`, the version
+   `agy --version` printed.
 2. One prompt, two shell calls. The allowed one makes a hook entry and a permission request, and
    runs. The denied one makes a hook entry and no permission request, and does not run.
 3. A `sleep 30` call, allowed, then `session/cancel`: the turn ends `cancelled`.
 4. A new `agy acp` loads the conversation.
+5. The hook off (an empty hooks file), one shell call. It must still ask permission. The test
+   declines it, and it must not run: gate 2 holds alone.
 
-It takes two model turns on `gemini-3.8-flash`, effort low. The verdict is cached per version in
-`<CLUSTER_HOME>/agy/selftest/<version>.json`. A failed version blocks turns (`agy_unverified`) and
-is tested again after 15 minutes. `cluster doctor` shows the verdict.
+The test allows a permission request (`allow_once`, never `allow_always`) only for the exact
+command its step asked for. Any other request is declined and fails the test.
+
+It takes three model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
+start. When an agy order would start and no verdict exists, the supervisor starts the self-test
+in the background (`python -m cluster.vendors.agy_selftest`, one at a time), and the order
+waits. The verdict is kept per agy version and guard in
+`<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
+judges a call: `guards.py`, `hook.py`, `harness.py`, the agy adapter, holder and self-test, and
+the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+(`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
+finds no passing verdict pauses its order the same way. A failure is tested again after 15
+minutes; `cluster resume` then starts the order again. A failure is only a broken gate: a call
+that ran without asking, a declined or denied call that ran, a hook that missed a call, a cancel
+that did not end the turn, a load that failed, another version. A run that shows nothing about
+the gates is inconclusive, not a failure: an error or a timeout (a quota, the network), or a
+model that did not make the calls asked for, or ran another or merged command (declined: the
+gate held). The order keeps waiting, and it is tested again after 5 minutes. `cluster doctor`
+shows the verdict: `passed`, `failed: <why>`, `inconclusive: <why>` or `not run`.

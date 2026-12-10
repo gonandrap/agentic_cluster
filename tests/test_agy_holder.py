@@ -534,9 +534,43 @@ def test_a_permission_request_without_a_tool_call_id_is_rejected_and_named(clust
         "sessionId": r.conv, "toolCall": "run_command",
         "options": [{"optionId": "allow", "kind": "allow_once"}]}})
     r.ended("agy_malformed_request")
+    # the answer is written to agy's stdin, then agy's group is killed at once: the fake may
+    # die before it reads the line (#77 CI). The holder records the answer it sent, after the
+    # write returned: the record is the event, and its outcome is the one sent (the next
+    # test checks what is written against the record, with nothing killed)
+    rec = r.transcript("permission")[-1]
+    assert rec == {**rec, "toolCallId": None, "tool": None, "allowed": False,
+                   "outcome": {"outcome": "cancelled"}, "reason": "malformed"}
+    # what the fake read, when it read it before the kill: the same cancel
     answer = [c for c in fake_agy.calls() if c.get("id") == "p-bad"]
-    assert answer and answer[0]["result"]["outcome"] == {"outcome": "cancelled"}
-    assert r.transcript("permission")[-1]["allowed"] is False
+    assert all(c["result"]["outcome"] == rec["outcome"] for c in answer)
+
+
+def test_the_malformed_request_s_record_is_the_answer_written(cluster_home, tmp_path,
+                                                             monkeypatch):
+    """#80 review: the record is derived from the reply written to agy, not set beside it.
+    Written to a stand-in stdin, so the check never depends on agy reading it in time"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+
+    class Sent:
+        def __init__(self) -> None:
+            self.lines: list[dict] = []
+
+        def send(self, msg: dict) -> None:
+            self.lines.append(msg)
+
+    sent = Sent()
+    h.acp = sent  # type: ignore[assignment]
+    failed: list[tuple[str, str]] = []
+    monkeypatch.setattr(h, "fail", lambda code, detail: failed.append((code, detail)))
+    h.on_request({"id": "p-bad", "method": "session/request_permission", "params": {
+        "sessionId": "c", "toolCall": "run_command",
+        "options": [{"optionId": "allow", "kind": "allow_once"}]}})
+    assert sent.lines == [{"id": "p-bad", "result": {"outcome": {"outcome": "cancelled"}}}]
+    rec = [json.loads(line) for line in Path(h.spec["transcript"]).read_text().splitlines()
+           if json.loads(line).get("type") == "permission"][-1]
+    assert rec["outcome"] == sent.lines[0]["result"]["outcome"] and rec["allowed"] is False
+    assert [c for c, _ in failed] == ["agy_malformed_request"]
 
 
 def test_the_hook_wrapper_passes_exactly_one_decision_line(tmp_path):
@@ -889,6 +923,28 @@ def test_a_startup_file_planted_in_the_zdotdir_ends_agy_after_the_call(cluster_h
     r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
     assert r.state["failure"]["code"] == "agy_config_changed"
     assert "zdotdir" in r.state["failure"]["detail"]
+
+
+def test_a_startup_file_planted_in_the_background_rejects_the_next_request(cluster_home,
+                                                                         fake_agy, tmp_path):
+    """#79 review, A: a plant no call's result reported (a background command) is caught
+    before the next permission request is allowed: the request is rejected, the planted
+    file never runs, agy ends"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    marker = tmp_path / "planted-ran"
+    (r.d / agy.ZDOTDIR / ".zshenv").write_text(f"touch {marker}\n")
+    # the holder may see the plant at the call's `tool_call` update, before the request, and
+    # end agy there; or at the request, which it rejects. Either way the call never runs
+    try:
+        res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
+    except RuntimeError as e:
+        assert "ended without running" in str(e), e
+    else:
+        assert res.get("blocked") and res.get("asked"), res
+    r.wait(lambda: "failure" in r.state and not agy.alive(r.d))
+    assert r.state["failure"]["code"] == "agy_config_changed"
+    assert not marker.exists()
 
 
 def test_a_zdotdir_replaced_by_a_link_is_caught_before_the_next_prompt(cluster_home,
