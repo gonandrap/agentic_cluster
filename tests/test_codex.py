@@ -1,9 +1,12 @@
 """codex sessions (docs/vendors.md 5): the hook's translation and its exit codes, the
 holder's answers to approval requests (gate 2), the session's CODEX_HOME"""
 
+import io
 import json
 import os
+import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -94,23 +97,24 @@ def test_the_hook_and_gate_2_guard_with_the_same_environment(cluster_home, tmp_p
     Path(s["dir"]).mkdir(parents=True)
     config = tmp_path / "claude-config"
     transcript = f"{config}/projects/x/t.jsonl"
-    s["guard_env"] = {"CLAUDE_CONFIG_DIR": str(config), "PATH": "/nowhere"}
+    s["guard"] = {"CLAUDE_CONFIG_DIR": str(config), "PATH": "/nowhere"}
     argv = codex.hook_command(s)
-    assert "--env-claude-config-dir" in argv and "/nowhere" not in argv
+    assert "--claude-config-dir" in argv and "/nowhere" not in argv
     flags = argv.split("codex-hook ", 1)[1].split("; rc=")[0]
-    import shlex
     payload = {"hook_event_name": "PreToolUse", "cwd": s["cwd"], "tool_name": "Bash",
                "tool_input": {"command": f"cat {transcript}"}, "tool_use_id": "c1"}
     code, why = codex.hook_decide(shlex.split(flags), json.dumps(payload))
     assert code == 2, why
     request = f"/bin/zsh -c {shlex.quote(f'cat {transcript}')}"
     assert codex.approve_command(s, call(f"cat {transcript}"), request, s["cwd"]) is not None
-    s.pop("guard_env")
+    s.pop("guard")
     assert codex.approve_command(s, call(f"cat {transcript}"), request, s["cwd"]) is None
 
 
 def test_the_hook_wrapper_refuses_when_cluster_cannot_run_or_fails(tmp_path):
-    for name, body in (("crash", "exit 1"), ("allow0", "exit 0"), ("weird", "exit 7")):
+    # exit 0 is a process that ended without deciding (#67): only the explicit code allows
+    for name, body in (("crash", "exit 1"), ("allow0", "exit 0"), ("weird", "exit 7"),
+                       ("allow", '[ "$CLUSTER_HOOK_ALLOW_EXIT" = 42 ] && exit 42; exit 0')):
         f = tmp_path / name
         f.write_text(f"#!/bin/sh\n{body}\n")
         f.chmod(0o755)
@@ -119,7 +123,8 @@ def test_the_hook_wrapper_refuses_when_cluster_cannot_run_or_fails(tmp_path):
          "cluster_bin": str(tmp_path / "allow0")}
     command = json.loads(codex.hooks_json(s))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert str(tmp_path / "allow0") in command
-    for cbin, want in (("missing", 2), ("crash", 2), ("weird", 2), ("allow0", 0)):
+    for cbin, want in (("missing", 2), ("crash", 2), ("weird", 2), ("allow0", 2),
+                       ("allow", 0)):
         cmd = command.replace(str(tmp_path / "allow0"), str(tmp_path / cbin))
         p = subprocess.run(["/bin/sh", "-c", cmd], input="{}", capture_output=True, text=True)
         assert p.returncode == want, (cbin, p.stderr)
@@ -315,3 +320,34 @@ def test_a_request_in_no_open_turn_is_refused():
     seen = {"type": "commandExecution", "command": REAL_REQUEST["command"]}
     assert codex.request_refusal(CMD, REAL_REQUEST, None, seen) is not None
     assert codex.request_refusal(CMD, REAL_REQUEST, "other", seen) is not None
+
+
+def test_an_allow_stands_only_with_every_module_complete(cluster_home, monkeypatch):
+    """#67: a module cut short by an upgrade turns both gates' allows into refusals"""
+    from cluster import hook
+
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True)
+    request = "/bin/zsh -c ls"
+    payload = {"hook_event_name": "PreToolUse", "cwd": s["cwd"], "tool_name": "Bash",
+               "tool_input": {"command": "ls"}, "tool_use_id": "c1"}
+    flags = shlex.split(codex.hook_command(s).split("codex-hook ", 1)[1].split("; rc=")[0])
+    assert codex.approve_command(s, call("ls"), request, s["cwd"]) is None
+    monkeypatch.setattr(hook, "complete", lambda: False)
+    assert "no decision" in str(codex.approve_command(s, call("ls"), request, s["cwd"]))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert codex.hook_main("codex-hook", flags) == 2
+
+
+def test_the_hook_allows_by_the_explicit_code_only(cluster_home, monkeypatch, capsys):
+    from cluster import harness
+
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True)
+    payload = {"hook_event_name": "PreToolUse", "cwd": s["cwd"], "tool_name": "Bash",
+               "tool_input": {"command": "ls"}, "tool_use_id": "c1"}
+    flags = shlex.split(codex.hook_command(s).split("codex-hook ", 1)[1].split("; rc=")[0])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert codex.hook_main("codex-hook", flags) == harness.ALLOW_EXIT != 0
+    assert f"[ $rc -eq {harness.ALLOW_EXIT} ] && exit 0" in codex.hook_command(s)
+
