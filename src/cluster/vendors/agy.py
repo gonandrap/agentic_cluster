@@ -34,6 +34,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -428,14 +429,30 @@ def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
     env = harness.scrub_env(base)
     env.update(NO_UPDATE)
     z = d / ZDOTDIR
-    z.mkdir(exist_ok=True)
-    for f in z.iterdir():  # empty: nothing a startup file could be
-        if f.is_dir() and not f.is_symlink():
-            shutil.rmtree(f, ignore_errors=True)
-        else:
-            f.unlink(missing_ok=True)
+    fresh_dir(z)
     env["ZDOTDIR"] = str(z)
     return env
+
+
+def fresh_dir(z: Path) -> None:
+    """`z` a new, empty, real directory (0700). Whatever is at `z` is removed without
+    following a link: a link (to the session's own tree, to `/tmp`) is unlinked, never
+    entered; a real directory goes with `shutil.rmtree`, which refuses a link as its root and
+    follows none below it (`rmtree.avoids_symlink_attacks`, required here). `z` is under the
+    session directory, which the guard refuses to every session (`vendor_dir`); this holds
+    even if something did write there"""
+    if not shutil.rmtree.avoids_symlink_attacks:  # pragma: no cover - Linux and macOS have it
+        raise OSError(f"{z}: this platform's rmtree can follow a link")
+    try:
+        st = os.lstat(z)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(z)
+        else:
+            os.unlink(z)  # a link, a file, a fifo: the entry itself, never its target
+    os.mkdir(z, 0o700)
 
 
 def identity_env(cluster_home: str, session: str, role: str, branch: str,
