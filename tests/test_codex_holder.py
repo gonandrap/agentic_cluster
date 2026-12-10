@@ -634,3 +634,35 @@ def test_a_killed_holders_running_command_is_ended_by_the_next_stop(cluster_home
     assert holder.stop_holder(r.d, 1)
     time.sleep(3.5)
     assert not (Path(r.spec["cwd"]) / "late.txt").exists()
+
+
+# -- a message of the wrong shape (verifier F5): one check at the single reader
+
+
+@pytest.mark.parametrize("raw", [
+    {"method": "item/completed", "params": ["x"]},
+    {"method": "item/completed", "params": "x"},
+    {"method": ["item/completed"], "params": {}},
+    {"method": "item/completed", "params": {"item": ["commandExecution"]}},
+    {"method": "item/started", "params": {"item": "x"}},
+    {"method": "turn/completed", "params": {"turn": "done"}},
+    {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": [1]}},
+    {"id": 7, "method": "item/commandExecution/requestApproval", "params": ["x"]},
+    {"id": [7], "method": "item/commandExecution/requestApproval", "params": {}},
+])
+def test_a_message_of_the_wrong_shape_is_a_malformed_request(cluster_home, fake_codex, raw):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.act(r.conv, {"raw": raw}, wait=False)
+    r.failed("codex_malformed_request")
+    assert "codex_malformed_request" in codex_holder.PAUSING
+
+
+def test_an_error_of_the_holder_after_start_is_a_pausing_failure():
+    """Never `start_failed` (a crash the supervisor treats as a session's) once the session
+    runs: an error after start may be one a message of Codex caused"""
+    code, detail = codex_holder.uncaught(RuntimeError("boom"), started=True)
+    assert code == "codex_holder_error" and "RuntimeError: boom" in detail
+    assert code in codex_holder.PAUSING
+    assert codex_holder.uncaught(RuntimeError("boom"), started=False)[0] == "start_failed"

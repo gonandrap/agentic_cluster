@@ -258,6 +258,8 @@ class Server:
                     while rid not in self.answers:
                         self.cv.wait(0.1)
                     res = self.answers.pop(rid)
+            elif "raw" in act:  # one message exactly as given (a malformed one)
+                self.send(act["raw"])
             elif "foreign" in act:  # a notification naming another thread
                 self.send({"method": act["foreign"], "params": {
                     "threadId": "another-thread", "item": {"type": "commandExecution",
