@@ -3,6 +3,7 @@
 (`harness.GUARD_FLAGS`) from one source, read when the session is composed"""
 
 import json
+import os
 import shlex
 from pathlib import Path
 
@@ -43,9 +44,10 @@ def agy_envs(cluster_home: Path, home: Path) -> tuple[dict[str, str], dict[str, 
     gate1 = agy.identity_env(flags["--home"], flags["--session"], flags["--role"],
                              flags["--branch"], flags["--user-home"],
                              {harness.GUARD_FLAGS[f]: v for f, v in flags.items()
-                              if f in harness.GUARD_FLAGS})
+                              if f in harness.GUARD_FLAGS}, flags.get("--dir"))
     gate2 = agy.identity_env(spec["cluster_home"], spec["session_id"], spec["role"],
-                             spec["branch"], spec["user_home"], spec.get("guard") or {})
+                             spec["branch"], spec["user_home"], spec.get("guard") or {},
+                             spec.get("dir"))
     return gate1, gate2
 
 
@@ -104,3 +106,69 @@ def test_the_configured_config_dirs_are_refused(cluster_home, supervisor, vendor
            "agy-gate2": lambda: agy_envs(cluster_home, home)[1]}[vendor]()
     d = guards.decide(tool, make(c, g), guards.context(env))
     assert d.refusal is not None and d.refusal.rule == rule, (vendor, tool, d)
+
+
+# -- the variables a session's shell has (#69 round 2, blocking 2)
+
+VAR_CASES = [
+    ("cat $GH_CONFIG_DIR/hosts.yml", "credentials", ("claude", "agy-gate1", "agy-gate2")),
+    ("cat ${GH_CONFIG_DIR}/config.yml", "credentials", ("claude", "agy-gate1", "agy-gate2")),
+    ("cat $CLAUDE_CONFIG_DIR/.credentials.json", "credentials", ("claude",)),
+    ("ls $CLAUDE_CONFIG_DIR/projects", "transcripts", ("claude",)),
+]
+
+
+@pytest.mark.parametrize("vendor", ["claude", "agy-gate1", "agy-gate2"])
+@pytest.mark.parametrize("command,rule,where", VAR_CASES)
+def test_a_guard_input_named_by_its_variable_is_refused(cluster_home, supervisor, vendor,
+                                                        command, rule, where):
+    """The guard expands the variables the session's shell has as the shell does; before,
+    `$GH_CONFIG_DIR/hosts.yml` was an unknown word, read and allowed (on main too)"""
+    mode, home, _ = supervisor
+    env = {"claude": lambda: claude_env(cluster_home, home),
+           "agy-gate1": lambda: agy_envs(cluster_home, home)[0],
+           "agy-gate2": lambda: agy_envs(cluster_home, home)[1]}[vendor]()
+    if mode == "unset" or vendor not in where:
+        pytest.skip("unset, or not in the session's shell: unknown to the guard (below)")
+    d = guards.check_command(command, guards.context(env)).refusal
+    assert d is not None and d.rule == rule, (vendor, command, d)
+
+
+def test_an_agy_session_runs_without_claudes_config_dir_and_the_guard_knows(monkeypatch,
+                                                                           tmp_path):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/cc")
+    monkeypatch.setenv("GH_CONFIG_DIR", "/gh")
+    env = agy.session_env(dict(os.environ), tmp_path)
+    assert "CLAUDE_CONFIG_DIR" not in env and env["GH_CONFIG_DIR"] == "/gh"
+    ident = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path),
+                             {"CLAUDE_CONFIG_DIR": "/cc", "GH_CONFIG_DIR": "/gh"}, tmp_path)
+    shell = dict(guards.context(ident).shell_vars)
+    # the guard still keeps every session from Claude's config dir; it does not expand
+    # the variable agy's shell does not have
+    assert shell == {"GH_CONFIG_DIR": "/gh", "ZDOTDIR": str(tmp_path / agy.ZDOTDIR)}
+    assert "/cc" in guards.context(ident).claude_dirs
+
+
+def test_an_agy_sessions_zdotdir_by_its_variable_is_refused(tmp_path):
+    ch = tmp_path / "ch"
+    d = agy.session_dir(ch, "k-0123abcd", SID)
+    ident = agy.identity_env(str(ch), SID, "worker", BRANCH, str(tmp_path / "home"), {}, d)
+    ctx = guards.context(ident)
+    for command in ("touch $ZDOTDIR/.zshrc", "rmdir $ZDOTDIR && ln -s $PWD $ZDOTDIR",
+                    "cat ${ZDOTDIR}/.zshenv"):
+        r = guards.check_command(command, ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", (command, r)
+
+
+@pytest.mark.parametrize("name", [*harness.SHELL_VARS, "FOO", "CLUSTER_CONFIG_DIR"])
+def test_a_variable_the_guard_does_not_know_is_unknown_never_empty(tmp_path, name):
+    """Where a path is judged, a variable with no value in the guard's context is OPAQUE:
+    `cat $X/.ssh/id` is never read as `/.ssh/id`"""
+    from cluster.hook_shell import OPAQUE, parse
+
+    ident = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path))
+    ident.pop("ZDOTDIR", None)
+    ctx = guards.context(ident)
+    assert name not in dict(ctx.shell_vars)
+    words = parse(f"cat ${name}/x ${{{name}}}/y", ctx.variables).commands[0].words
+    assert all(OPAQUE in w.text for w in words[1:]), [w.text for w in words]

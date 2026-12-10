@@ -660,6 +660,74 @@ GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLA
                "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME"}
 
 
+@dataclass(frozen=True)
+class VendorFacts:
+    """What the guard keeps every session from, for one vendor: plain data on the guard path
+    (the hook imports no vendor module). The adapter reads its own from here: one source"""
+
+    #: The executable
+    cli: str
+    #: Directories under the user's home: no session reads or writes them (`vendor_dir`)
+    home_dirs: tuple[str, ...] = ()
+    #: Directories under the cluster home: the same
+    state_dirs: tuple[str, ...] = ()
+    #: Login files under the user's home (`credentials`)
+    logins: tuple[str, ...] = ()
+    #: Configuration dirs under the user's home that hold a login (`.credentials.json`,
+    #: `.env`) and transcripts (`projects/`): Claude's kind (the guard's `claude_dirs`)
+    config_dirs: tuple[str, ...] = ()
+    #: Guard inputs (`GUARD_FLAGS`) whose value is one more such configuration dir
+    config_env: tuple[str, ...] = ()
+    #: Directory names in a tree the CLI loads configuration from: written by no session
+    tree_roots: tuple[str, ...] = ()
+    #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
+    #: of its shell's environment, and so never expanded by the guard for its sessions
+    shell_scrub: tuple[str, ...] = ()
+
+
+#: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
+#: (docs/vendors.md 4.4)
+VENDOR_FACTS = {
+    "claude": VendorFacts(cli="claude", config_dirs=(".claude",),
+                          config_env=("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")),
+    "agy": VendorFacts(cli="agy", home_dirs=(".gemini",), state_dirs=("agy",),
+                       logins=(".gemini/oauth_creds.json", ".gemini/google_accounts.json",
+                               ".gemini/.env"),
+                       tree_roots=(".agents", ".agent", "_agents", "_agent"),
+                       shell_scrub=("CLAUDE_CONFIG_DIR",)),
+}
+
+#: Guard inputs a session's shell has, with the value the guard got them as: the guard
+#: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset
+#: one stays unknown (OPAQUE), never empty. `CLUSTER_CONFIG_DIR` is not one: `CLUSTER_*` is
+#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's own (`agy.session_env`)
+SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR")
+
+
+def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, str]
+                   ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...],
+                              tuple[str, ...]]:
+    """(directories, tree roots, login files, configuration dirs) every session is kept from,
+    whatever its own vendor: the union of `VENDOR_FACTS` for each of the session's homes and
+    its guard inputs `env`"""
+    ch = cluster_home.rstrip("/")
+    dirs: list[str] = []
+    roots: list[str] = []
+    logins: list[str] = []
+    configs: list[str] = []
+    homes = [h.rstrip("/") for h in homes]
+    for f in VENDOR_FACTS.values():
+        roots += f.tree_roots
+        dirs += [f"{ch}/{d}" for d in f.state_dirs]
+        for h in homes:
+            dirs += [f"{h}/{d}" for d in f.home_dirs]
+            logins += [f"{h}/{x}" for x in f.logins]
+            configs += [f"{h}/{d}" for d in f.config_dirs]
+        configs += [env[k] for k in f.config_env if env.get(k, "").startswith("/")]
+    return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
+            tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
+
+
 def guard_inputs(environ: Mapping[str, str]) -> dict[str, str]:
     """The `GUARD_FLAGS` names set in `environ` to an absolute path"""
     return {k: environ[k] for k in GUARD_FLAGS.values() if environ.get(k, "").startswith("/")}

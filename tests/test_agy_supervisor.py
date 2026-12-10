@@ -2,8 +2,11 @@
 `gh`, the real holders and hooks): push to merged, the lead woken instead of waiting in the
 background, and the cleanup removing every agy session directory it owns"""
 
+import contextlib
 import json
+import os
 import shlex
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -114,10 +117,82 @@ def test_an_unguarded_tool_call_pauses_the_order(w):
     lead = w.lead()["session_id"]
     w.fake.config(skip_permission=True)
     w.fake.tool(w.conv(lead), "run_command", {"CommandLine": "true"})
-    w.fake.end_turn(w.conv(lead))
     deadline = time.monotonic() + 20
     while w.order()["state"] != "paused":
         assert time.monotonic() < deadline, w.order()["state"]
         time.sleep(0.05)
     assert w.order()["reason"] == "agy_unguarded_tool_call"
     assert any(e.get("rule") == "agy_unguarded_tool_call" for e in w.events("guard_refused"))
+
+
+def _killed(d: Path) -> None:
+    """The holder and its agy end with SIGKILL, as a holder killed mid-way would"""
+    state = agy._read(d / "state.json")
+    for f, pid in ((os.kill, state["pid"]), (os.killpg, state["agy_pgid"])):
+        with contextlib.suppress(OSError):
+            f(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 20
+    while agy.alive(d):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def _running_lead(w: AgyWorld) -> str:
+    w.push("o-1", "--vendor", "agy")
+    w.until(lambda: w.order()["state"] == "running" and w.sessions_of("lead") != [])
+    return w.lead()["session_id"]
+
+
+def test_a_pause_the_holder_recorded_and_did_not_make_is_made_by_the_supervisor(w):
+    lead = _running_lead(w)
+    d = w.dir(lead)
+    _killed(d)
+    # killed between the record and the pause: the failure is there, no pause was made
+    state = agy._read(d / "state.json")
+    state["failure"] = {"code": "agy_unguarded_tool_call", "detail": "run_command: x",
+                        "at": time.time(), "holder": state["pid"]}
+    agy._write(d / "state.json", state)
+    r = w.tick()
+    oid = w.order()["order_id"]
+    assert r.stages["pauses"] == {oid: {"paused": "agy_unguarded_tool_call", "session": lead}}
+    assert w.order()["state"] == "paused" and w.order()["reason"] == "agy_unguarded_tool_call"
+    assert any(e.get("rule") == "agy_unguarded_tool_call" and e.get("session_id") == lead
+               for e in w.events("guard_refused"))
+    assert agy.pending_pause(d) is None  # taken once: a resume is not paused again by it
+    assert w.tick().stages["pauses"] == {}
+
+
+def test_a_pause_left_pending_by_a_busy_store_is_made_by_the_supervisor(w):
+    lead = _running_lead(w)
+    d = w.dir(lead)
+    _killed(d)
+    state = agy._read(d / "state.json")
+    state["failure"] = {"code": "agy_exited", "detail": "", "at": time.time()}
+    state["pause_pending"] = {"code": "agy_hook_missing", "detail": "hook gone",
+                              "error": "OperationalError: database is locked"}
+    agy._write(d / "state.json", state)
+    w.tick()
+    assert w.order()["state"] == "paused" and w.order()["reason"] == "agy_hook_missing"
+
+
+def test_a_holder_that_paused_leaves_nothing_pending(w):
+    lead = _running_lead(w)
+    w.fake.config(skip_permission=True)
+    w.fake.tool(w.conv(lead), "run_command", {"CommandLine": "true"})
+    deadline = time.monotonic() + 20
+    while agy.alive(w.dir(lead)):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert w.order()["state"] == "paused"
+    assert agy.pending_pause(w.dir(lead)) is None
+
+
+def test_an_agy_that_hangs_is_killed_and_the_order_paused(w):
+    lead = _running_lead(w)
+    w.fake.config(skip_permission=True, hang=True)  # agy ignores SIGTERM and stdin's end
+    w.fake.tool(w.conv(lead), "run_command", {"CommandLine": "true"})
+    deadline = time.monotonic() + 20
+    while w.order()["state"] != "paused" or w.fake.live():
+        assert time.monotonic() < deadline, (w.order()["state"], w.fake.live())
+        time.sleep(0.05)
+    assert w.order()["reason"] == "agy_unguarded_tool_call"
