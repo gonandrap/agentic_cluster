@@ -281,3 +281,42 @@ def test_every_use_of_an_input_without_a_value_is_refused(tmp_path, command):
     ctx = guards.context(env, str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
     r = guards.check_command(command, ctx).refusal
     assert r is not None, command
+
+
+def _bare_ctx(tmp_path: Path) -> guards.Context:
+    """A Claude session whose environment has none of the guard inputs: each is unknown"""
+    home = tmp_path / "h"
+    env = {"CLUSTER_HOME": str(tmp_path / "ch"), "CLUSTER_SESSION": "s-0000aaaa",
+           "CLUSTER_ROLE": "worker", "CLUSTER_BRANCH": "work/k-0123abcd/t-1",
+           "CLUSTER_USER_HOME": str(home), "HOME": str(home)}
+    return guards.context(env, str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -m 'docs: $GH_CONFIG_DIR/hosts.yml is a login'",
+    "grep -rn '$XDG_CONFIG_HOME' src", "echo '${ZDOTDIR}'", "git log -S'$ZDOTDIR'",
+    'echo "\\$ZDOTDIR"', "echo \\$ZDOTDIR", "grep -n 'x${!y}' f", "echo $'$ZDOTDIR'",
+    "echo $'${!x}'", "cat <<'EOF' > notes.txt\n$ZDOTDIR/.zshenv ${!x}\nEOF",
+    "cat <<\"EOF\" > notes.txt\n$GH_CONFIG_DIR\nEOF",
+    "cat <<EOF > notes.txt\n\\$ZDOTDIR is literal here\nEOF",
+])
+def test_a_guard_input_named_in_text_that_does_not_expand_is_allowed(tmp_path, command):
+    """#79 review: only the parts of a word that expand are judged; single-quoted and `$'...'`
+    text, an escaped `$` and a quoted here-document's body name no value"""
+    r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
+    assert r is None, (command, r)
+
+
+@pytest.mark.parametrize("command", [
+    "cat 'a'$ZDOTDIR'b'", "cat \"$ZDOTDIR\"'lit'", "cat x\"${GH_CONFIG_DIR}\"",
+    "eval 'cat $ZDOTDIR/.zshenv'", "sh -c 'cat $GH_CONFIG_DIR/hosts.yml'",
+    "bash -lc 'cat $GH_CONFIG_DIR/hosts.yml'", "zsh -c 'cat ${ZDOTDIR}/.zshenv'",
+    "sh -c 'x=ZDOTDIR; cat ${!x}/.zshenv'", "eval \"cat \\$ZDOTDIR/.zshenv\"",
+    "sh <<'EOF'\ncat $ZDOTDIR/.zshenv\nEOF", "bash <<EOF\ncat \\$GH_CONFIG_DIR/hosts.yml\nEOF",
+    "cat <<EOF\n$ZDOTDIR/.zshenv\nEOF", "cat <<EOF > f\n${!x}\nEOF",
+])
+def test_a_guard_input_in_text_that_expands_or_is_run_again_is_refused(tmp_path, command):
+    """The fail-closed side: an expanding part of a mixed word, code handed to `eval` or a
+    shell (judged again as code, its quotes its own), an unquoted here-document's body"""
+    r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
+    assert r is not None, command
