@@ -131,16 +131,69 @@ class Failure(Exception):
         self.code, self.detail = code, detail
 
 
+#: The longest line the reader takes from the app-server, and the deepest nesting it parses
+MAX_LINE = 16 << 20
+MAX_DEPTH = 64
+
+
+class ReaderFailure:
+    """The reader's end when it could not read the app-server's output: the session's failure"""
+
+    def __init__(self, code: str, detail: str) -> None:
+        self.code, self.detail = code, detail
+
+
+def _too_deep(line: str, limit: int) -> bool:
+    """Nesting deeper than `limit` outside strings, counted without parsing"""
+    depth, in_str, esc = 0, False, False
+    for ch in line:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def read_line(raw: bytes) -> dict[str, Any]:
+    """One protocol line: UTF-8 (strict), at most `MAX_LINE` bytes and `MAX_DEPTH` deep, one
+    JSON object (no NaN or Infinity). ValueError says why it is not one"""
+    if len(raw) > MAX_LINE:
+        raise ValueError(f"a line over {MAX_LINE} bytes")
+    line = raw.decode("utf-8", "strict")  # UnicodeDecodeError is a ValueError
+    if _too_deep(line, MAX_DEPTH):
+        raise ValueError(f"nested over {MAX_DEPTH} deep")
+    msg = json.loads(line, parse_constant=_no_constant)
+    if not isinstance(msg, dict):
+        raise ValueError(f"a {type(msg).__name__}, not an object")
+    return msg
+
+
 class Rpc:
     """The transport: a JSON-RPC client of one `codex app-server` child over its stdio, one
-    JSON object per line each way. Messages arrive on `inbox` (None: the server is gone)"""
+    JSON object per line each way. Messages arrive on `inbox`; its last item is None (the
+    server is gone) or a `ReaderFailure` (a line it could not read: the session fails)"""
 
     def __init__(self, argv: list[str], cwd: str, env: Mapping[str, str],
                  stderr: IO[Any]) -> None:
         self.p = subprocess.Popen(argv, cwd=cwd, env=dict(env), stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=stderr, text=True, bufsize=1,
+                                  stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
                                   start_new_session=True)
-        self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self.inbox: queue.Queue[dict[str, Any] | ReaderFailure | None] = queue.Queue()
         self.next_id = 0
         self.lock = threading.Lock()
         threading.Thread(target=self._read, daemon=True).start()
@@ -153,20 +206,38 @@ class Rpc:
         return self.p.poll() is None
 
     def _read(self) -> None:
-        assert self.p.stdout is not None
-        for line in self.p.stdout:
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(msg, dict):
+        """Every line of stdout, read as bytes: a line that is not one JSON object
+        (`read_line`) is `codex_malformed_request`, an error of the reader itself
+        `codex_holder_error`; the end is always posted"""
+        end: ReaderFailure | None = None
+        try:
+            out = self.p.stdout
+            assert out is not None
+            while True:
+                raw = out.readline(MAX_LINE + 2)
+                if not raw:
+                    break  # EOF
+                if len(raw) > MAX_LINE + 1 or not raw.endswith(b"\n") and len(raw) > MAX_LINE:
+                    end = ReaderFailure("codex_malformed_request",
+                                        f"a line over {MAX_LINE} bytes")
+                    break
+                try:
+                    msg = read_line(raw.rstrip(b"\n"))
+                except (ValueError, RecursionError) as e:
+                    end = ReaderFailure("codex_malformed_request",
+                                        f"a line that is not one JSON object: {e}"[:300])
+                    break
                 self.inbox.put(msg)
-        self.inbox.put(None)  # EOF
+        except Exception as e:  # noqa: BLE001 - the reader's own error: the session's end
+            end = ReaderFailure("codex_holder_error", f"the reader failed: "
+                                f"{type(e).__name__}: {e}"[:300])
+        finally:
+            self.inbox.put(end)
 
     def send(self, obj: dict[str, Any]) -> None:
         assert self.p.stdin is not None
         with self.lock:
-            self.p.stdin.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+            self.p.stdin.write((json.dumps({"jsonrpc": "2.0", **obj}) + "\n").encode())
             self.p.stdin.flush()
 
     def request(self, method: str, params: dict[str, Any]) -> int:
@@ -425,6 +496,9 @@ class Holder(holder.Base):
             return
         if msg is None:
             raise Failure("codex_exited", f"codex exited ({self.rpc.p.poll()})")
+        if isinstance(msg, ReaderFailure):
+            self.fail(msg.code, msg.detail)
+            return
         why = malformed(msg)
         if why is not None:
             self.record({"type": "permission", "request": str(msg.get("method"))[:100],

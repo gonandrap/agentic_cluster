@@ -496,9 +496,10 @@ def test_a_grant_swapped_mid_turn_declines_the_next_approval_and_pauses(cluster_
     # the holder declines, then kills the group at once: the fake may write no result
     fake_codex.exec(r.conv, "echo b > b.txt", run=True, wait=False)
     r.failed("codex_tree_tampered")
+    # the outcome, whichever check saw the swap first (the after-call check can end the
+    # turn before the second approval is asked): no second command ran, the order pauses
     assert not (Path(r.spec["cwd"]) / "b.txt").exists()
-    last = r.transcript("permission")[-1]
-    assert not last["allowed"] and "not the git dir the cluster made" in last["reason"], last
+    assert all(not p["allowed"] for p in r.transcript("permission")[1:])
     assert "codex_tree_tampered" in codex_holder.PAUSING
 
 
@@ -666,3 +667,42 @@ def test_an_error_of_the_holder_after_start_is_a_pausing_failure():
     assert code == "codex_holder_error" and "RuntimeError: boom" in detail
     assert code in codex_holder.PAUSING
     assert codex_holder.uncaught(RuntimeError("boom"), started=False)[0] == "start_failed"
+
+
+# -- the reader itself (verifier pass 2, F5): bytes it cannot read end the session, named
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"method":"item/started","params":{"item":{"id":"\xff\xfe"}}}',
+    b'{"method":"item/started","params":{"item":{"id":"\xc0\xaf"}}}',  # overlong
+    b'{"method":"item/started","params":{"item":{"x":' + b"[" * 200000 + b"]" * 200000
+    + b"}}}",
+    b"{not json",
+    b"[1,2,3]",
+    b'"hi"',
+    b'{"method":"x","params":{"n":NaN}}',
+    b'{"id":' + b"9" * 5000 + b',"method":"x","params":{}}',
+    b'{"method":"item/started","params":{"item":{"id":"' + b"A" * (17 << 20) + b'"}}}',
+])
+def test_a_line_the_reader_cannot_read_is_a_named_failure(cluster_home, fake_codex, raw):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.act(r.conv, {"raw_bytes": raw.hex()}, wait=False)
+    r.failed("codex_malformed_request")
+
+
+def test_the_reader_posts_its_end_whatever_ends_it():
+    """An error inside the reader (not a line it rejects) still ends the session, named
+    `codex_holder_error`, never a holder left busy"""
+    class Boom:
+        def readline(self, n=-1):
+            raise RuntimeError("boom")
+
+    rpc = codex_holder.Rpc.__new__(codex_holder.Rpc)
+    rpc.inbox = __import__("queue").Queue()
+    rpc.p = type("P", (), {"stdout": Boom()})()
+    rpc._read()
+    end = rpc.inbox.get_nowait()
+    assert isinstance(end, codex_holder.ReaderFailure)
+    assert end.code == "codex_holder_error" and "boom" in end.detail
