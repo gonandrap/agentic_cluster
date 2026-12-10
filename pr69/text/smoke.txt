@@ -1,0 +1,28 @@
+scratch: /Users/gonzalo.raposo/contribution/e2e-pr69/smoke-scratch
+CONFIRMED    version: agy --version 1.5.27; verified on 1.5.27
+CONFIRMED    loadSession advertised: {'loadSession': True, 'load_session': True, 'promptCapabilities': {'image': True, 'audio': True, 'embeddedContext': True}, 'sessionCapabilities': {'resume': {}, 'close': {}, 'load': {}, 'list': {}, 'additionalDirectories': {}, 'fork': {}}, 'session_capabilities': {'resume': {}, 'close': {}, 'load': 
+CONFIRMED    efforts are thought_level values: ['low', 'medium', 'high']
+CONFIRMED    default model offered: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.1-pro', 'gemini-pro-orchestrator']
+CONFIRMED    a bad model is refused: {'code': -32602, 'message': 'Unknown model ID: no-such-model'}
+CONFIRMED    role prompt via _meta.antigravity.systemPrompt.append: ZEBRA-41 OKAPI-7
+CONFIRMED    AGENTS.md in the tree is loaded: ZEBRA-41 OKAPI-7
+CONFIRMED    per-turn usage fields: {'inputTokens': 8315, 'outputTokens': 9, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'thoughtTokens': 0, 'totalTokens': 8324}
+CONFIRMED    thought tokens inside outputTokens (total = input + output + cachedRead): {'inputTokens': 8315, 'outputTokens': 9, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'thoughtTokens': 0, 'totalTokens': 8324}
+CONFIRMED    the hook in <gemini-dir>/config/hooks.json runs: 2 payloads
+CONFIRMED    hook payload fields: ['artifactDirectoryPath', 'conversationId', 'cwd', 'hookEventName', 'lastUserInput', 'modelName', 'rootConversationId', 'stepIdx', 'toolCall', 'transcriptPath', 'workspacePaths']
+CONFIRMED    hook payload cwd is the tree: /Users/gonzalo.raposo/contribution/e2e-pr69/smoke-scratch/tree
+CONFIRMED    run_command arguments are the adapter's: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary']
+CONFIRMED    a hook deny fails the call with the known text, unasked: ['tool call denied by pre-tool hook: smoke deny']
+CONFIRMED    force_ask gives a permission request; allowed, it runs: 1 asked
+CONFIRMED    write_file asks; rejected, nothing is written: 1 asked, keys ['Content', 'Path']
+CONFIRMED    write_file arguments are the adapter's: ['Content', 'Path']
+CONFIRMED    with the hook failing, a read outside the tree still asks (ask rule): 1 asked
+CONFIRMED    rejected, the content never reaches the model: 
+CONFIRMED    search_web runs unasked when the hook fails (why the adapter's hook denies it and the per-turn check pauses on it): 1 web calls, 0 asked
+UNKNOWN      with the hook failing, a URL read is denied by the deny rule (unasked, not run): 0 url calls [], 0 asked, []
+CONFIRMED    session/cancel ends a running tool call's turn as cancelled: cancelled after 0.0s
+CONFIRMED    the cancelled command is gone: pgrep: []
+CONFIRMED    a new agy acp loads the conversation: {'jsonrpc': '2.0', 'result': {'sessionId': '0879401b-09f4-421d-9896-dbfba8d9413a', 'models': {'availableModels': [{'modelId': 'gemini-4-carbon-medium', 'name': 'Gemini 4 Carbon (Medium)'}, {'modelId': 'gemini-4-carbon-high', 'name': 'Gemini 4 Carbon (High)'}, {'modelId': 'gemini-4-carbon-low', 'name
+CONFIRMED    session/close: {'jsonrpc': '2.0', 'result': {}, 'id': 3}
+
+25 checks: 24 CONFIRMED, 0 CONTRADICTED, 1 UNKNOWN

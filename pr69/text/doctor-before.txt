@@ -1,0 +1,12 @@
+home        /Users/gonzalo.raposo/contribution/e2e-pr69/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr69/cluster-home/cluster.db (missing)
+schema      - (this cluster: 2)
+indexes     -
+version     0.1.0
+supervisor  last tick never
+client loop never_run, last tick never
+vendor      claude: claude 2.1.341 (Claude Code)
+vendor      codex: not available yet (codex at /opt/homebrew/bin/codex)
+vendor      agy: agy 1.5.27 (verified 1.5.27; self-test not run)
+problem: no store at /Users/gonzalo.raposo/contribution/e2e-pr69/cluster-home/cluster.db
+problem: the supervisor never ticked on this home

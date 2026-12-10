@@ -1,0 +1,6 @@
+~/.gemini sha256 of every file (find .gemini -type f | shasum -a 256)
+before:   212819 files, taken before any order (17:47)
+after:    212819 files, taken after teardown (18:05)
+diff before/after:        0 lines -> IDENTICAL
+full lists: gemini-before.sha, gemini-after.sha
+note: another job (86e847a5) ran its own agy acp probes with scratch --gemini-dir during this window; it did not change ~/.gemini either.

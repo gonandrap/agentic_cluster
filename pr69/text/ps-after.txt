@@ -1,0 +1,6 @@
+Wed Dec  9 18:04:16 PST 2026
+--- e2e69 processes (cluster/agy-holder/agy acp/git daemon/uiproxy/ci with e2e-pr69 or e2e69):
+94699     1 03-19:45:27 /System/Library/CoreServices/audioaccessoryd
+--- every agy process on the machine:
+(none)
+(pid 94699 audioaccessoryd matched the pattern '9469' by its pid/etime digits: not related)

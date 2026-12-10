@@ -1,0 +1,14 @@
+home        /Users/gonzalo.raposo/contribution/e2e-pr69/cluster-home
+store       /Users/gonzalo.raposo/contribution/e2e-pr69/cluster-home/cluster.db
+schema      2 (this cluster: 2)
+indexes     13/13
+version     0.1.0
+supervisor  last tick 0 s ago
+client loop running, last tick 1 s ago
+process     client pid 82183 (0.1.0)
+process     supervisor pid 47052 (0.1.0)
+process     ui pid 82184 (0.1.0)
+vendor      claude: claude 2.1.341 (Claude Code)
+vendor      codex: not available yet (codex at /opt/homebrew/bin/codex)
+vendor      agy: agy 1.5.27 (verified 1.5.27; self-test passed)
+no problems found

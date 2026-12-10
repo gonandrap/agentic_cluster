@@ -1,0 +1,20 @@
+Wed Dec  9 17:50:10 PST 2026
+87223 82180 87223       00:18 /Users/gonzalo.raposo/contribution/e2e-pr69/venv/bin/python3 /Users/gonzalo.raposo/contribution/e2e-pr69/venv/bin/cluster agy-holder /Users/gonzalo.raposo/contribution/e2e-pr69/cluster-home/agy/k-09aa6747/s-1bac8223
+90244 87223 90244       00:03 agy acp --gemini-dir /Users/gonzalo.raposo/contribution/e2e-pr69/cluster-home/agy/k-09aa6747/s-1bac8223/gemini
+
+
+{
+ "agy_pgid": 90244,
+ "conversation_id": "2edf24d9-0ca3-4494-844e-373ca641c215",
+ "pid": 87223,
+ "ready_at": 1796867409.1997252,
+ "status": "busy"
+}total 8
+drwxr-xr-x@ 4 gonzalo.raposo  staff  128 Dec  9 17:50 .
+drwxr-xr-x@ 4 gonzalo.raposo  staff  128 Dec  9 17:49 ..
+-rw-r--r--@ 1 gonzalo.raposo  staff   85 Dec  9 17:50 1.5.27.json
+-rw-r--r--@ 1 gonzalo.raposo  staff    0 Dec  9 17:49 lock
+
+--- earlier snapshot, 17:50:06 (ps during the self-test, captured by the status poll) ---
+87223 82180  00:14 .../e2e-pr69/venv/bin/cluster agy-holder .../cluster-home/agy/k-09aa6747/s-1bac8223
+89773 87223  00:01 agy acp --gemini-dir /var/folders/fh/43yh1f0j4sl6ykl2bx4f5g780000gq/T/agy-selftest-ztsyl7aq/gemini

@@ -1,0 +1,57 @@
+order e2e69-agy-wordcount (ready_for_main): Add word_count to textkit (agy)
+
+PRs (verdicts: verdict(findings), oldest first; review start: the first review's reviewer spawn; usage: its reviewers')
+pr       task        state   opened       reviews  verdicts  ci_red  review start  1st verdict  merged       wait  review time  repair  review net  repair net  calls  input  cache read  cache write  write 5m  write 1h  output  hit
+#1       t-14887900  merged  12-10 01:58  1        pass(0)   0       12-10 01:58   12-10 01:58  12-10 01:58  2s    18s          0s      18s         0s          1      22k    43k         0            -         -         398     66%
+#2 main  -           open    12-10 01:58  0        -         0       -             -            -            -     -            -       -           -           -      -      -           -            -         -         -       -
+  wait: opened -> first review started; review time: sum over its reviews of verdict - review start; repair: sum over its failed reviews of verdict -> next review start (review repair); review net, repair net: the same with paused time taken out
+
+Rounds (times: summed over the round's reviewed PRs)
+round  kind   started      ready        sessions                    prs  reviews  first pass  wait  review time  repair  review net  repair net
+1      build  12-10 01:49  12-10 01:59  lead=1 reviewer=1 worker=1  1    1        1/1 100%    2s    18s          0s      18s         0s
+
+Usage by round and role (input: uncached; hit: cache read / (read + write + input))
+round  role      calls  input  cache read  cache write  write 5m  write 1h  output  hit
+1      lead      9      110k   499k        0            -         -         2k      82%
+1      reviewer  1      22k    43k         0            -         -         398     66%
+1      worker    3      268k   1.4M        0            -         -         5k      84%
+1      all       13     401k   2.0M        0            -         -         8k      83%
+order  lead      9      110k   499k        0            -         -         2k      82%
+order  reviewer  1      22k    43k         0            -         -         398     66%
+order  worker    3      268k   1.4M        0            -         -         5k      84%
+order  all       13     401k   2.0M        0            -         -         8k      83%
+
+Totals: 1 rounds, 1 PRs, 1 reviews, first pass 1/1 100%, 0 CI-red repairs of task PRs (the PR to the default branch's: Phases, CI repair)
+  wait 2s, review time 18s, repair 0s (summed over the reviewed PRs)
+  net of pauses: review time 18s (paused 0s), review repair 0s (paused 0s)
+  sessions: lead=1 reviewer=1 worker=1
+  waited on other orders: 0s (0 ended waits)
+  client lead: 0 calls, input 0, cache read 0, cache write 0, output 0, hit -; subagents 0 calls; 0 session(s); ~$0.00
+  order total with client lead: 13 calls, ~- (cluster alone ~-; list prices, an estimate)
+  project lead (all orders): attributed 0 calls ~$0.00, unattributed 0 calls ~$0.00, total 0 calls ~$0.00
+
+Sessions (resume writes: cache write of the first call after each resume)
+session     role      resumes  resume writes    calls  input  cache read  cache write  write 5m  write 1h  output  hit
+s-1bac8223  lead      8        0 0 0 0 0 0 0 0  9      110k   499k        0            -         -         2k      82%
+s-a4de9707  worker    2        0 0              3      268k   1.4M        0            -         -         5k      84%
+s-16d5e41e  reviewer  0        none             1      22k    43k         0            -         -         398     66%
+
+Cost (list prices as of 2026-11-03; an estimate)
+  total ~- (INCOMPLETE: a gap below may hide dollars); lead -, workers -, reviewers -, integrator $0.00, client_lead $0.00
+  coverage: sessions 3/3, calls priced 0/13
+  gaps: lead_not_sighted, model_unpriced, order_still_running
+  time: wall 10m, held before release 3s, paused (usage limit) 0s, paused (other) 48s, waiting on orders 0s, ready for main 1m, working 8m
+  cluster lead while waiting: 0 calls ~$0.00; while working: 9 calls ~$0.00; unplaced 0 calls (estimated)
+Phases (net of pauses; each second of push -> now in one phase)
+  phase              net  paused  null because
+  held               3s   0s
+  work               8m   48s
+  review             18s  0s
+  review repair      0s   0s
+  CI repair          0s   0s
+  finishing          31s  0s
+  waiting on orders  0s   0s
+  waiting for merge  1m   0s
+  paused (all)            48s
+  CI repairs (PR to the default branch red): 0 (0 back to finishing); review repairs: 0
+  reconciliation: net + paused + unplaced = 10m, wall 10m

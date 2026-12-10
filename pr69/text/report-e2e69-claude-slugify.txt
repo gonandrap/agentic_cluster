@@ -1,0 +1,57 @@
+order e2e69-claude-slugify (ready_for_main): Add slugify to textkit (claude)
+
+PRs (verdicts: verdict(findings), oldest first; review start: the first review's reviewer spawn; usage: its reviewers')
+pr       task        state   opened       reviews  verdicts  ci_red  review start  1st verdict  merged       wait  review time  repair  review net  repair net  calls  input  cache read  cache write  write 5m  write 1h  output  hit
+#1       t-d36aa63b  merged  12-10 01:50  1        pass(0)   0       12-10 01:51   12-10 01:51  12-10 01:51  13s   22s          0s      22s         0s          6      12     27k         7k           0         7k        599     80%
+#2 main  -           open    12-10 01:51  0        -         0       -             -            -            -     -            -       -           -           -      -      -           -            -         -         -       -
+  wait: opened -> first review started; review time: sum over its reviews of verdict - review start; repair: sum over its failed reviews of verdict -> next review start (review repair); review net, repair net: the same with paused time taken out
+
+Rounds (times: summed over the round's reviewed PRs)
+round  kind   started      ready        sessions                    prs  reviews  first pass  wait  review time  repair  review net  repair net
+1      build  12-10 01:49  12-10 01:52  lead=1 reviewer=1 worker=1  1    1        1/1 100%    13s   22s          0s      22s         0s
+
+Usage by round and role (input: uncached; hit: cache read / (read + write + input))
+round  role      calls  input  cache read  cache write  write 5m  write 1h  output  hit
+1      lead      11     25     88k         16k          0         16k       1k      84%
+1      reviewer  6      12     27k         7k           0         7k        599     80%
+1      worker    4      8      30k         11k          0         11k       897     74%
+1      all       21     45     145k        34k          0         34k       3k      81%
+order  lead      11     25     88k         16k          0         16k       1k      84%
+order  reviewer  6      12     27k         7k           0         7k        599     80%
+order  worker    4      8      30k         11k          0         11k       897     74%
+order  all       21     45     145k        34k          0         34k       3k      81%
+
+Totals: 1 rounds, 1 PRs, 1 reviews, first pass 1/1 100%, 0 CI-red repairs of task PRs (the PR to the default branch's: Phases, CI repair)
+  wait 13s, review time 22s, repair 0s (summed over the reviewed PRs)
+  net of pauses: review time 22s (paused 0s), review repair 0s (paused 0s)
+  sessions: lead=1 reviewer=1 worker=1
+  waited on other orders: 0s (0 ended waits)
+  client lead: 0 calls, input 0, cache read 0, cache write 0, output 0, hit -; subagents 0 calls; 0 session(s); ~$0.00
+  order total with client lead: 21 calls, ~$0.18 (cluster alone ~$0.18; list prices, an estimate)
+  project lead (all orders): attributed 0 calls ~$0.00, unattributed 0 calls ~$0.00, total 0 calls ~$0.00
+
+Sessions (resume writes: cache write of the first call after each resume)
+session     role      resumes  resume writes  calls  input  cache read  cache write  write 5m  write 1h  output  hit
+s-3ae1c1eb  lead      1        485            11     25     88k         16k          0         16k       1k      84%
+s-6dc71564  worker    0        none           4      8      30k         11k          0         11k       897     74%
+s-0f716923  reviewer  0        none           6      12     27k         7k           0         7k        599     80%
+
+Cost (list prices as of 2026-11-03; an estimate)
+  total ~$0.18 (INCOMPLETE: a gap below may hide dollars); lead $0.09, workers $0.05, reviewers $0.04, integrator $0.00, client_lead $0.00
+  coverage: sessions 3/3, calls priced 21/21
+  gaps: lead_not_sighted, order_still_running
+  time: wall 10m, held before release 2s, paused (usage limit) 0s, paused (other) 0s, waiting on orders 0s, ready for main 8m, working 2m
+  cluster lead while waiting: 0 calls ~$0.00; while working: 11 calls ~$0.09; unplaced 0 calls (estimated)
+Phases (net of pauses; each second of push -> now in one phase)
+  phase              net  paused  null because
+  held               2s   0s
+  work               1m   0s
+  review             22s  0s
+  review repair      0s   0s
+  CI repair          0s   0s
+  finishing          32s  0s
+  waiting on orders  0s   0s
+  waiting for merge  8m   0s
+  paused (all)            0s
+  CI repairs (PR to the default branch red): 0 (0 back to finishing); review repairs: 0
+  reconciliation: net + paused + unplaced = 10m, wall 10m
