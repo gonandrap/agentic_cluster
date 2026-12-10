@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Workers outlive their merge; the lead reopens a merged task with its own worker (design 3.11)
 
 A worker whose PR merged into the integration branch is not ended any more: its task is
@@ -832,3 +833,7 @@ def delivered(conn: sqlite3.Connection, task_id: str, session_id: str | None, pr
                             task_id=task_id, session_id=rec.get("session_id"),
                             by_session_id=session_id, reopens=rec.get("n"),
                             from_pr=rec.get("from_pr"), pr=pr)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

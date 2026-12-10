@@ -1,4 +1,5 @@
-"""The agy self-test: agy turns run only on a version it passed (docs/vendors.md 4.5)
+# cluster hook protocol 1
+"""The agy self-test: agy turns run only on a version it passed (docs/vendors.md 4.6)
 
 agy updates itself, and a release could stop loading the hook from the gemini dir or stop
 asking permission, which would leave tool calls unguarded while every unit test stays green.
@@ -182,3 +183,7 @@ def run(env: Mapping[str, str]) -> str | None:
         finally:
             r2.close()
     return None
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

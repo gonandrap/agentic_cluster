@@ -1,5 +1,5 @@
 """A fake `agy` CLI for tests: `agy --version` and `agy acp --gemini-dir <G>`, an ACP server over
-stdio shaped as agy 1.5.27 showed it (docs/vendors.md 4.6).
+stdio shaped as agy 1.5.27 showed it (docs/vendors.md 4.4).
 
 The executable `tests/fakes/agy` runs `main()`; tests drive it through `FakeAgy`. State lives in
 the directory named by FAKE_AGY_STATE:
@@ -9,7 +9,10 @@ the directory named by FAKE_AGY_STATE:
                     "skip_permission": bool (tools run without a permission request: a
                     version that stopped asking),
                     "no_load_session": bool, "ignore_deny" / "ignore_reject": bool (a
-                    version that runs a call the hook denied or the client rejected)}
+                    version that runs a call the hook denied or the client rejected),
+                    "acp_prefix": str (call ids over ACP are `<prefix>:<id>`, the hook's
+                    `<id>`: a sub-agent's call), "hang": bool (ignores SIGTERM, a cancel
+                    and the end of its stdin)}
     script.jsonl    scripted turns, one per line, taken by the next prompt of any session:
                     {"actions": [...]}; a prompt with no script line opens a turn the test
                     drives through `ctl/<conversation id>/`
@@ -17,8 +20,10 @@ the directory named by FAKE_AGY_STATE:
     calls.jsonl     every ACP request and notification received
     pids/<pid>      the live fake processes (`kill_all`)
 
-An action: {"tool": name, "args": {...}, "run": bool} (run: really execute a run_command /
-write_file / read_file; otherwise "ok"), {"text": "..."}, {"end": {"usage": {...}}}. Tool
+An action: {"tool": name, "args": {...}, "run": bool, "id": str, "fail_none": bool} (run:
+really execute a run_command / write_file / read_file; otherwise "ok"; id: the call's id;
+fail_none: the call fails with no output, unasked), {"text": "..."}, {"end": {"usage":
+{...}}}, {"raw": {...}} (one message sent as is), {"exit": code} (agy exits mid-turn). Tool
 calls follow agy: the PreToolUse hook from `<G>/config/hooks.json` runs first (deny: the call
 fails, no permission request); a permission request follows for `force_ask` and for shell and
 edit tools; reject or cancel: not run. `session/cancel` kills a running tool and ends the turn
@@ -92,6 +97,8 @@ class Server:
                 self.cv.notify_all()
             return
         if method == "session/cancel":
+            if _config().get("hang"):
+                return
             with self.cv:
                 if self.turn is not None:
                     self.turn["cancelled"] = True
@@ -182,9 +189,19 @@ class Server:
                 break
             if "tool" in act:
                 res = self.tool(act["tool"], act.get("args") or {}, bool(act.get("run")),
-                                bool(act.get("late")))
+                                bool(act.get("late")), act.get("id"),
+                                bool(act.get("fail_none")))
                 if act.get("_result"):
                     Path(act["_result"]).write_text(json.dumps(res))
+            elif "raw" in act:
+                self.send(act["raw"])
+                if act.get("_result"):
+                    Path(act["_result"]).write_text("{}")
+            elif "exit" in act:
+                if act.get("_result"):
+                    Path(act["_result"]).write_text("{}")
+                (_state() / "pids" / str(os.getpid())).unlink(missing_ok=True)
+                os._exit(int(act["exit"]))
             elif "text" in act:
                 text += act["text"]
                 self.update({"sessionUpdate": "agent_message_chunk",
@@ -226,13 +243,18 @@ class Server:
         except (ValueError, IndexError):
             return None
 
-    def tool(self, name: str, args: dict[str, Any], run: bool,
-             late: bool = False) -> dict[str, Any]:
+    def tool(self, name: str, args: dict[str, Any], run: bool, late: bool = False,
+             given: str | None = None, fail_none: bool = False) -> dict[str, Any]:
         self.n += 1
-        tid = f"call_{os.getpid()}_{self.n}"
-        base = {"toolCallId": tid, "name": name, "args": args, "rawInput": args,
+        tid = given or f"call_{os.getpid()}_{self.n}"
+        prefix = _config().get("acp_prefix")
+        acp_id = f"{prefix}:{tid}" if prefix else tid
+        base = {"toolCallId": acp_id, "name": name, "args": args, "rawInput": args,
                 "kind": KIND.get(name, "other"), "title": name}
         self.update({"sessionUpdate": "tool_call", **base, "status": "in_progress"})
+        if fail_none:
+            self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed"})
+            return {"blocked": True, "reason": "failed", "asked": False}
         decision = self.hook(name, args, tid)
         if decision and decision.get("decision") == "deny" and not _config().get("ignore_deny"):
             out = f"tool call denied by pre-tool hook: {decision.get('reason')}"
@@ -242,7 +264,7 @@ class Server:
         ask = ((decision or {}).get("decision") == "force_ask"
                or base["kind"] in ("execute", "edit")) and not _config().get("skip_permission")
         if ask:
-            pid = f"perm_{tid}"
+            pid = f"perm_{acp_id}"
             self.update({"sessionUpdate": "tool_call_update", **base, "status": "pending"})
             self.send({"id": pid, "method": "session/request_permission", "params": {
                 "sessionId": self.sid, "toolCall": {"sessionUpdate": "tool_call", **base},
@@ -254,8 +276,10 @@ class Server:
                 ans = self.answers.pop(pid, {})
             outcome = (ans.get("result") or {}).get("outcome") or {}
             if outcome.get("optionId") != "allow" and not _config().get("ignore_reject"):
+                kind = {"run_command": "command"}.get(name, name)
                 self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed",
-                             "rawOutput": "user denied permission"})
+                             "rawOutput": f'permission check failed for {name} "x": user '
+                                          f"denied permission for {kind}(x)"})
                 return {"blocked": True, "reason": "permission", "asked": True}
         out, code = "ok", 0
         if run:
@@ -312,13 +336,15 @@ def main() -> int:
         me.unlink(missing_ok=True)
         os._exit(0)
 
-    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN if _config().get("hang") else bye)
     for line in sys.stdin:
         try:
             msg = json.loads(line)
         except ValueError:
             continue
         server.handle(msg)
+    while _config().get("hang"):
+        time.sleep(1)
     bye()
     return 0
 
@@ -357,10 +383,17 @@ class FakeAgy:
         return json.loads(result.read_text())
 
     def tool(self, conv: str, name: str, args: dict[str, Any], run: bool = False,
-             timeout: float = 20.0, late: bool = False) -> dict[str, Any]:
+             timeout: float = 20.0, late: bool = False, id: str | None = None,
+             fail_none: bool = False) -> dict[str, Any]:
         """One tool call in the open turn; `late`: its end is reported after the turn"""
-        return self._ctl(conv, {"tool": name, "args": args, "run": run, "late": late},
-                         timeout)
+        return self._ctl(conv, {"tool": name, "args": args, "run": run, "late": late,
+                                "id": id, "fail_none": fail_none}, timeout)
+
+    def raw(self, conv: str, msg: dict[str, Any], timeout: float = 20.0) -> None:
+        self._ctl(conv, {"raw": msg}, timeout)
+
+    def exit(self, conv: str, code: int = 3, timeout: float = 20.0) -> None:
+        self._ctl(conv, {"exit": code}, timeout)
 
     def end_turn(self, conv: str, usage: dict[str, int] | None = None,
                  timeout: float = 20.0) -> None:

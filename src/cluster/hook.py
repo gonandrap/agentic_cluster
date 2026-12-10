@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster hook`: the one hook every cluster session runs (design 3.7)
 
 Registered by the settings file (`harness.hook_entries`) for PreToolUse with no matcher,
@@ -50,7 +51,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
-from . import guards
+from . import guards, harness
 
 PRE, POST, STOP, STOP_FAILURE = "PreToolUse", "PostToolUse", "Stop", "StopFailure"
 EVENTS = (PRE, POST, STOP, STOP_FAILURE)
@@ -67,7 +68,7 @@ MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 #: `cluster hook --<flag> <value>`: the identity `harness.hook_entries` registers
 IDENTITY_FLAGS = {"--home": "CLUSTER_HOME", "--session": "CLUSTER_SESSION",
                   "--role": "CLUSTER_ROLE", "--branch": "CLUSTER_BRANCH",
-                  "--user-home": "CLUSTER_USER_HOME", "--config-dir": "CLUSTER_CONFIG_DIR"}
+                  "--user-home": "CLUSTER_USER_HOME", **harness.GUARD_FLAGS}
 
 
 def identity_env(argv: Sequence[str], environ: Mapping[str, str]
@@ -99,8 +100,41 @@ def identity_env(argv: Sequence[str], environ: Mapping[str, str]
     return rest, env
 
 
+#: `CLUSTER_HOOK_ALLOW_EXIT=<code>` (`harness.ALLOW_ENV`, set by the PreToolUse command
+#: `harness.hook_entries` composes): the exit code that means allow. The shell around it
+#: (`harness.fail_closed`) allows on that code, so a process that ends without deciding (a
+#: function or module cut short while an upgrade replaces the package returns None, and
+#: `sys.exit(None)` is 0) is refused
+ALLOW_ENV = "CLUSTER_HOOK_ALLOW_EXIT"
+MID_UPGRADE = ("cluster: refused (no decision): the hook ended without deciding; the cluster"
+               " is being upgraded or its install is broken: retry in a few seconds")
+
+
+#: Modules without the `END_OF_MODULE` line yet (never loaded by a hook): the check passes
+#: them; `tests/test_guard_truncation.py` holds every other module to the line
+NO_SENTINEL = frozenset({"cluster.ordercost", "cluster.report", "cluster.thin_client.leadcost"})
+
+
+def complete() -> bool:
+    """Every `cluster` module this process loaded ran to its last line (`END_OF_MODULE`): none
+    is a copy cut short"""
+    loaded = [(name, m) for name, m in list(sys.modules.items())
+              if name == "cluster" or name.startswith("cluster.")]
+    return bool(loaded) and all(getattr(m, "END_OF_MODULE", None) is True
+                                for name, m in loaded if name not in NO_SENTINEL)
+
+
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster hook [--home --session --role --branch] [<event>]`: the payload on stdin"""
+    """`cluster hook [--home --session --role --branch] [<event>]`: the payload on stdin.
+    With `CLUSTER_HOOK_ALLOW_EXIT=N` in the environment, an allow is N, and only after the
+    decision returned exactly 0 with every loaded module complete; anything else exits 2"""
+    allow_exit: int | None = None
+    if ALLOW_ENV in os.environ:  # read before `identity_env` drops the CLUSTER_* names
+        try:
+            allow_exit = int(os.environ[ALLOW_ENV])
+        except ValueError:
+            print(f"cluster: refused (malformed): {ALLOW_ENV} is not a code", file=sys.stderr)
+            return 2
     try:
         raw = sys.stdin.read()
     except Exception as e:  # noqa: BLE001 - fail closed, whatever the event
@@ -113,11 +147,19 @@ def main(verb: str, argv: list[str]) -> int:
         return 2 if _event_of(argv, raw) in (PRE, None) else 0
     done = watchdog(guards.HOOK_DEADLINE_S) if _maybe_pre(argv, raw) else None
     try:
-        return run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
+        code = run(rest, raw, env, sys.stdout, sys.stderr, check_agent=_check_agent)
     finally:
         if done is not None:
             sys.stdout.flush()
             done()
+    if allow_exit is None:
+        return code
+    if type(code) is int and code == 0 and complete():
+        return allow_exit
+    if type(code) is int and code == 2:
+        return 2
+    print(MID_UPGRADE, file=sys.stderr)
+    return 2
 
 
 def _maybe_pre(argv: Sequence[str], raw: str) -> bool:
@@ -516,3 +558,7 @@ def stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> guards.Contex
     finally:
         conn.close()
     return ctx if first else None
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

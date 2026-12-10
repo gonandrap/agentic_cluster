@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster client`: the thin client (design 4, build step 13)
 
     cluster client run [--once]          the loop: events, notices, PR polling, releases
@@ -351,3 +352,7 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
 
 
 __all__ = ["InProcessTransport", "main"]
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

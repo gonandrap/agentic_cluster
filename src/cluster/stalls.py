@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Stalled orders: live orders with no progress for a while, and what each waits on
 
 An order is **stalled** when it is `running` or `finishing`, not paused (nor held in place by a
@@ -275,3 +276,7 @@ def stalls(conn: sqlite3.Connection, after_s: float, *, project: str | None = No
             out.append(s)
     out.sort(key=lambda s: -s["minutes"])
     return out
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

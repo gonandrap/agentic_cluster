@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The CLI boundary: one printed object per verb and distinct exit codes (design 2)
 
 | Exit | Meaning | Printed |
@@ -73,3 +74,7 @@ def guarded(fn: Callable[[], dict[str, Any]], as_json: bool,
 def _internal(exc: BaseException) -> dict[str, Any]:
     traceback.print_exception(exc, file=sys.stderr)
     return {"ok": False, "error": "internal", "exception": type(exc).__name__}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
