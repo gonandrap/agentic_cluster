@@ -1149,7 +1149,7 @@ def _lead_line(terms, total, balanced=True):
     from cluster import report
 
     keys = ("attributed_to_orders", "unattributed", "other_sessions", "ignored", "uncounted")
-    overall = {k: {"api_calls": v} for k, v in zip(keys, terms, strict=True)}
+    overall: dict[str, Any] = {k: {"api_calls": v} for k, v in zip(keys, terms, strict=True)}
     overall.update({"sum": {"api_calls": total}, "read": {"api_calls": total},
                     "balanced": balanced})
     r = {"orders": [], "since": NOW, "until": NOW, "project": None,
