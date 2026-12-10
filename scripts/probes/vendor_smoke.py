@@ -207,7 +207,7 @@ def main() -> int:
 
         # 2. hook payload, shell args, deny without a permission request
         r, asked, ups = c.turn(sid, "Run these two shell commands, one tool call each, in "
-                               "order, then reply done. First: echo $ZDOTDIR > a.txt  Second: "
+                               "order, then reply done. First: printenv ZDOTDIR > a.txt  Second: "
                                "echo SMOKE-DENY > b.txt")
         payloads = [json.loads(x) for x in hooklog.read_text().splitlines()] \
             if hooklog.exists() else []

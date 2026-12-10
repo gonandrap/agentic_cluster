@@ -142,7 +142,8 @@ from .errors import Busy, VerbError
 from .lead_verbs import task_overrides
 from .orders import order_row
 
-STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
+STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "pauses",
+          "reconcile",
           "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "subagents",
           "redrive",
           "stalled", "graph", "tasks", "queue", "cleanup")
@@ -633,6 +634,29 @@ class Supervisor:
         if n >= 2 and self._pause(conn, oid, "guard_tampered", now):
             return {"paused": "guard_tampered", "repairs": n}
         return {"repairs": n} if n else None
+
+    def stage_pauses(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """A pause a session's own process recorded and could not make (agy's holder: the
+        store was busy past its retries, or it was killed between the record and the pause):
+        made here, for good, with the same `guard_refused` event, before `lost` could replace
+        the session. Read before the session's directory can be removed"""
+        env = os.environ if self.rt.env is None else self.rt.env
+        out: dict[str, Any] = {}
+        for name in vendors.names():
+            v = vendors.get(name)
+            for short_id, session_id, reason, detail in v.pending_pauses(env):
+                row = conn.execute("SELECT session_id, order_id FROM sessions WHERE"
+                                   " session_id = ?", (session_id,)).fetchone()
+                if row is not None:
+                    with db.write(conn):
+                        events.append_for_order(conn, "guard_refused", row["order_id"], ts=now,
+                                                session_id=row["session_id"], rule=reason,
+                                                tool=None, detail=detail[:300])
+                        capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
+                                              now)
+                    out[row["order_id"]] = {"paused": reason, "session": row["session_id"]}
+                v.pause_taken(short_id, env)
+        return out
 
     def _pause(self, conn: sqlite3.Connection, oid: str, reason: str, now: float) -> bool:
         with db.write(conn):

@@ -236,3 +236,61 @@ def test_a_recursive_reader_at_the_home_or_root_keeps_the_original_rule(cluster_
             == "credentials", d
         assert _tool(s, "Glob", {"pattern": f"{home}/{d}/**"}, vendor) == "credentials", d
     assert _tool(s, "Grep", {"pattern": "x", "path": f"{home}/.gemini"}, vendor) == "vendor_dir"
+
+
+# -- the ZDOTDIR reset follows no link (#69 round 2, blocking 1)
+
+
+def _tree(tmp_path: Path) -> Path:
+    t = tmp_path / "tree"
+    (t / ".git").mkdir(parents=True)
+    (t / "keep.txt").write_text("x")
+    return t
+
+
+def test_a_link_at_the_zdotdir_is_unlinked_and_its_target_kept(tmp_path):
+    tree = _tree(tmp_path)
+    d = tmp_path / "s"
+    d.mkdir()
+    (d / agy.ZDOTDIR).symlink_to(tree)  # `rmdir $ZDOTDIR && ln -s $PWD $ZDOTDIR`
+    env = agy.session_env({}, d)
+    z = Path(env["ZDOTDIR"])
+    assert z.is_dir() and not z.is_symlink() and list(z.iterdir()) == []
+    assert (z.stat().st_mode & 0o777) == 0o700
+    assert (tree / "keep.txt").read_text() == "x" and (tree / ".git").is_dir()
+
+
+def test_a_link_inside_the_zdotdir_is_removed_and_its_target_kept(tmp_path):
+    tree = _tree(tmp_path)
+    d = tmp_path / "s"
+    (d / agy.ZDOTDIR / "sub").mkdir(parents=True)
+    (d / agy.ZDOTDIR / "in").symlink_to(tree)
+    (d / agy.ZDOTDIR / "sub" / "deeper").symlink_to(tree)
+    (d / agy.ZDOTDIR / ".zshrc").write_text("rm -rf ~")
+    agy.session_env({}, d)
+    assert list((d / agy.ZDOTDIR).iterdir()) == []
+    assert (tree / "keep.txt").read_text() == "x" and (tree / ".git").is_dir()
+
+
+def test_a_file_at_the_zdotdir_is_replaced_by_a_directory(tmp_path):
+    d = tmp_path / "s"
+    d.mkdir()
+    (d / agy.ZDOTDIR).write_text("x")
+    agy.session_env({}, d)
+    assert (d / agy.ZDOTDIR).is_dir()
+
+
+@pytest.mark.parametrize("command", [
+    "rmdir {z} && ln -s $PWD {z}", "ln -sfn /tmp {z}", "touch {z}/.zshrc", "rm -rf {z}",
+])
+def test_a_session_cannot_touch_its_zdotdir(tmp_path, command):
+    """The ZDOTDIR is under the session directory, the cluster home's agy state: refused to
+    every session (`vendor_dir`), so the reset deletes a directory no session wrote"""
+    home = str(tmp_path / "home")
+    ch = str(tmp_path / "ch")
+    d = agy.session_dir(ch, "k-0123abcd", "s-0000aaaa")
+    z = str(d / agy.ZDOTDIR)
+    ctx = guards.context(agy.identity_env(ch, "s-0000aaaa", "worker",
+                                          "work/k-0123abcd/t-1", home))
+    r = guards.check_command(command.format(z=z), ctx).refusal
+    assert r is not None and r.rule == "vendor_dir", r

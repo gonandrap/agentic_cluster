@@ -151,7 +151,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import roleverbs
+from . import harness, roleverbs
 from .ghcmd import CI_SKIP
 from .hook_shell import (
     OPAQUE,
@@ -309,18 +309,22 @@ class Context:
     #: for refusing only
     guarded_real: tuple[tuple[str, str], ...] = ()
     #: Every registered vendor's own directories, read and written by no session
-    #: (`vendors.guarded`)
+    #: (`harness.vendor_guarded`)
     vendor_dirs: tuple[str, ...] = ()
     #: Directory names, at any depth, a vendor loads configuration from in a tree: written by
     #: no session
     vendor_roots: tuple[str, ...] = ()
     #: Every registered vendor's login files (`credentials`)
     vendor_logins: tuple[str, ...] = ()
+    #: (name, value) of the `harness.SHELL_VARS` the session's shell has
+    shell_vars: tuple[tuple[str, str], ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
-        return {"HOME": self.home, "CLUSTER_HOME": self.cluster_home, "PWD": self.cwd,
-                "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
+        """Every variable the guard expands, with the session shell's value; any other one is
+        unknown (OPAQUE) where a path is judged, never empty"""
+        return {**dict(self.shell_vars), "HOME": self.home, "CLUSTER_HOME": self.cluster_home,
+                "PWD": self.cwd, "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
                 "CLUSTER_SESSION": self.session}
 
 
@@ -365,11 +369,11 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     given_home = env.get("CLUSTER_USER_HOME", "")
     user_home = _norm(given_home) if given_home.startswith("/") else inherited
     homes = list(dict.fromkeys([user_home, inherited]))
-    from . import vendors  # the declarations of every vendor this install runs
-
-    # every vendor's declarations, from the session's guard inputs (`harness.GUARD_FLAGS`:
-    # the same for a Claude and an agy session of one supervisor)
-    vendor_dirs, vendor_roots, vendor_logins, config_dirs = vendors.guarded(ch, homes, env)
+    # every vendor's declarations (`harness.VENDOR_FACTS`: data, no vendor module on the
+    # hook's path), from the session's guard inputs (`harness.GUARD_FLAGS`: the same for a
+    # Claude and an agy session of one supervisor)
+    vendor_dirs, vendor_roots, vendor_logins, config_dirs = harness.vendor_guarded(
+        ch, homes, env)
     claude_dirs = [_norm(d) for d in config_dirs]
     git_dirs = [f"{h}/.config/git" for h in homes]
     gh_dirs = [f"{h}/.config/gh" for h in homes]
@@ -396,6 +400,10 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     # the directory the command really runs in (a link in the tree to another task's
     # worktree is that worktree), named as the rules name it
     here = _mapped(_place_realpath(here), real_roots)
+    facts = harness.VENDOR_FACTS.get(env.get("CLUSTER_VENDOR") or "claude")
+    unset = facts.shell_scrub if facts is not None else harness.SHELL_VARS
+    shell_vars = tuple((k, _norm(env[k])) for k in harness.SHELL_VARS
+                       if k not in unset and env.get(k, "").startswith("/"))
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -406,7 +414,7 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         # the agy state is in the cluster home: not a mark against the cluster home's own pair
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
-        vendor_logins=tuple(_norm(f) for f in vendor_logins))
+        vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars)
 
 
 @functools.lru_cache(maxsize=1024)

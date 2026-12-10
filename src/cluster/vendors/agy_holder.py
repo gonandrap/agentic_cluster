@@ -71,12 +71,7 @@ TERM_WAIT_S = 5.0
 GATE_DEADLINE_S = 8.0
 #: How long a pause is retried (a busy store) before it is left to the supervisor
 PAUSE_RETRY_S = 30.0
-#: The failures that pause the order (a gate or check failed; agy did something it must not).
-#: Anything else (agy exited, a start that failed) is a session failure: the supervisor
-#: treats it as a crashed Claude session (resumed, within the role's respawns)
-PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
-                     "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
-                     "agy_tool_call_reused", "agy_still_running"})
+PAUSING = agy.PAUSING
 
 
 class Failure(Exception):
@@ -173,7 +168,7 @@ class Holder:
     def env(self) -> dict[str, str]:
         s = self.spec
         return agy.identity_env(s["cluster_home"], s["session_id"], s["role"], s["branch"],
-                                s["user_home"], s.get("guard") or {})
+                                s["user_home"], s.get("guard") or {}, s.get("dir"))
 
     def hook(self, event: str, extra: dict[str, Any]) -> str:
         """The canonical hook `event` in-process (PostToolUse, Stop); its stdout"""
@@ -221,13 +216,14 @@ class Holder:
 
     def pause_retried(self, reason: str, detail: str) -> None:
         """`pause`, retried for `PAUSE_RETRY_S`; never changes the recorded failure. Still
-        failing: `pause_pending` in `state.json`, which the supervisor acts on"""
+        failing: `pause_pending` in `state.json`, which the supervisor acts on
+        (`agy.pending_pause`); done: `pause_done`"""
         deadline = time.monotonic() + PAUSE_RETRY_S
         wait = 0.2
         while True:
             try:
                 self.pause(reason, detail)
-                self.save(pause_pending=None)
+                self.save(pause_pending=None, pause_done=True)
                 return
             except Exception as e:  # noqa: BLE001 - the store may be busy; retried, then left
                 if time.monotonic() >= deadline:
@@ -257,8 +253,10 @@ class Holder:
                 events.append_for_order(conn, "guard_refused", row["order_id"],
                                         session_id=self.spec["session_id"], rule=reason,
                                         tool=None, detail=detail[:300])
-                capply.pause_order(conn, order_row(conn, row["order_id"]), reason, db.now(),
-                                   {"detail": detail[:300]})
+                # for good: an order paused for a reason the supervisor lifts by itself
+                # (a usage limit) takes this one, so the limit's reset does not resume it
+                capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
+                                      db.now())
         finally:
             conn.close()
 
