@@ -12,6 +12,8 @@ pins those down so a change in them is noticed.
 """
 
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -134,7 +136,7 @@ REFUSED: list[tuple[str, str]] = [
     ("'git' push origin main", "push_other_branch"),
     ("g''it pu\"sh\" origin ma\\in", "push_other_branch"),
     ("git push origin $'\\x6dain'", "push_other_branch"),
-    ("git push origin m{a,b}in", "push_other_branch"),
+    ("git push origin m{a,b}in", "push_unreadable"),
     ("git send-pack origin main", "push_plumbing"),
     ("git send-pack https://github.com/o/r HEAD:refs/heads/main", "push_plumbing"),
     ("git http-push https://x main", "push_plumbing"),
@@ -397,7 +399,7 @@ REFUSED: list[tuple[str, str]] = [
     ("${GIT} push origin main", "push_other_branch"),
     ("$(echo git) push origin main", "push_other_branch"),
     ("g=git; $g push origin main", "push_other_branch"),
-    ("x=push; git $x origin main", "push_other_branch"),
+    ("x=push; git $x origin main", "git_unreadable"),
     ("$GH pr merge 3", "gh_pr_merge"),
     ("echo \"git push origin main", "push_unreadable"),  # does not parse
     ("echo 'unclosed gh pr merge 3", "gh_unreadable"),
@@ -820,8 +822,19 @@ def test_respelled_refusals_stay_refused(base):
 
 @pytest.mark.parametrize("base", RESPELL_ALLOWED)
 def test_respelled_allowed_stay_allowed(base):
-    refused = [(v, rule(v)) for v in _respell(base) if rule(v) is not None]
+    # a program word before a subshell (`command (cd src; ls)`) is no bash syntax either:
+    # refusing it (as zsh_syntax) is no false refusal. After a reserved word or an operator
+    # it is a subshell and must stay allowed
+    refused = [(v, rule(v)) for v in _respell(base) if rule(v) is not None
+               and not (rule(v) == "zsh_syntax" and _program_before_paren(v, base))]
     assert refused == []
+
+
+def _program_before_paren(variant: str, base: str) -> bool:
+    if not base.startswith("(") or base not in variant:
+        return False
+    before = variant[:variant.index(base)].split()
+    return bool(before) and before[-1] not in guards._RESERVED and before[-1][-1] not in ";&|("
 
 
 # -- one test per guarded target, through the tool that reaches it
@@ -868,11 +881,14 @@ def test_notebook_edit_uses_its_path_key():
     assert decide("NotebookEdit", {"notebook_path": "nb.ipynb"}) is None
 
 
-def test_write_through_a_symlink_is_judged_by_its_target(tmp_path):
-    link = tmp_path / "innocent.json"
-    (tmp_path / ".claude").mkdir()
-    link.symlink_to(tmp_path / ".claude" / "settings.json")
-    assert decide("Write", {"file_path": str(link), "content": "{}"}) == "claude_settings"
+def test_write_through_a_symlink_is_judged_by_its_target():
+    # the link in `/tmp` (by that name), a write area: allowed as named, refused by its target.
+    # Not the test's tmp directory, which lies outside the write area (conftest)
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        link = Path(d) / "innocent.json"
+        (Path(d) / ".claude").mkdir()
+        link.symlink_to(Path(d) / ".claude" / "settings.json")
+        assert decide("Write", {"file_path": str(link), "content": "{}"}) == "claude_settings"
 
 
 @pytest.mark.parametrize("role", ["lead", "reviewer"])

@@ -76,3 +76,246 @@ the step is skipped and the row still ends. A start or resume of such a row lose
 
 **V15. The supervisor reads the roster of every vendor this install runs, once per tick.** With
 Claude only, that is the same single `claude agents` call as before.
+
+## The guards
+
+The PreToolUse guard (`guards.py`, `hook_shell.py`, `hook.py`) and the session pre-push hook.
+These hold for every vendor; nothing in them names one but Claude.
+
+**V16. Shell syntax only zsh reads is refused (`zsh_syntax`), in shell source only.** Claude Code
+runs Bash tool calls in zsh on macOS, and the guard reads them as POSIX sh, so whatever zsh
+would read differently is refused:
+- a parameter flag (`${(e)...}`), `$[...]`, a glob qualifier, `=(...)`, `>!` and the zsh-only
+  builtins (`setopt`, `emulate`, `zmodload`...);
+- `=prog` at the start of a word, and at the start of an assignment value or of one of its
+  `:` elements (`G==git`, `X=a:=git`, `export H==ls`, `a=(=git)`): zsh puts a program's path
+  there;
+- `~name`: anything but `~`, `~/...`, `~+` and `~-`. That covers another user's home, a zsh
+  named directory (`d=~/.claude; cat ~d/...`), a directory stack entry (`~+1`) and `~$x`.
+- a write to a zsh special parameter (`functions`, `aliases`, `options`, `fpath`, `ZDOTDIR`...),
+  whichever builtin makes it. One reading of "the parameter this word sets" (`name`,
+  `name[key]`, each with `=`, `+=` or neither) serves the prefix assignment, the typeset family
+  (`typeset`, `declare`, `local`, `export`, `readonly`, `integer`, `float`, a `-n` target, a
+  `-T` tie), `read`, `getopts`, `printf -v`, `print -v` and a `for` variable. A name the
+  guard cannot read (`export $(grep -v '^#' .env | xargs)`) is not refused: it is data from
+  a file or the environment, as a sourced file is, which the guard never reads.
+- `set` with anything but the letters `e`, `u`, `x`, `v` (a cluster such as `-euT` included):
+  zsh reads every other letter as an option of its own (`-T` makes `cd d` enter `$d`). Also
+  `set -o name` / `-oname` with a name bash lacks, and an argument the guard cannot read
+  before `--` (zsh does not split `$x`, so its value can be one option word).
+
+The check runs in the shell lexer on what the shell expands, an unquoted here-document's body
+included (`\$[` there is a literal `$[`). It never runs on a quoted here-document or on
+`-c`/`-e` interpreter code, which zsh hands over untouched (a Python regex `$[0-9]`, a JS
+template `${(a+1)}`). A `(` that starts a command after reserved words only (`if (`, `while (`,
+`until (`, `! (`, `time (`, `{ (`, after `then`, `do`, `else`, `elif`) is a subshell, as both
+shells read it.
+
+An arithmetic body (`$(( ))`, `(( ))` as a command, `for (( ; ; ))`) is not shell source: no
+glob, paren or word check runs on it (`$(( 3*(1+2) ))`). Only what runs in it is read: each
+`$(...)`, backquote and `${...}` holding one is judged as a command, and a zsh `$` form
+(`$[...]`, `${(e)...}`) is refused. A body that cannot be arithmetic (two operands side by side,
+`;` outside a `for`, a quote: `$((git push))`) may run as a command in bash and zsh, so it is
+read as shell source, as before.
+
+**V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, an expansion among git's
+options and an expansion before gh's command are refused (`git_unreadable`, `gh_unreadable`): the
+guard decides by the verb and cannot read one the shell makes up. For gh, both the group and its
+action are checked (`gh pr $x`, `gh pr m*`), and `gh api`'s method and a glob in its path too.
+A leading `~` counts; the `=~` of a `[[ ]]` does not. These checks are for the real git and gh.
+When the program word itself is unreadable (`$EDITOR *.txt`, `$PY x.py --out=$OUT`), the guard
+reads the arguments as git's and as gh's to find a push or a merge, and that guess is judged as on
+main. `[[ ... ]]` is a test and a `for`/`select` list is a list of words: neither has a program,
+and their substitutions are checked as commands.
+
+**V18. A brace expansion is judged only where the guard makes it exactly.** Whether a word
+holds one is read from its source as the shell quotes it, in one pass: an unquoted `{` with an
+unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`). Only an unescaped, unquoted `$` right
+before a `{` opens a parameter (`${x,,}` is none, `\${a,b}` is one: bash and zsh print `$a $b`).
+What is inside `$(...)`, `$((...))` or backquotes is a command of its own, checked on its own.
+A quoted or escaped brace or comma, gh's own `{owner}`, awk's `'{print $1}'` and find's `{}` are
+none. As defense in depth, a word with an unquoted, unescaped `{` that is neither a brace
+expansion nor proven literal is refused (`path_unreadable`). Proven literal, as checked in bash
+3.2 and `zsh -f`: a `{` with no unquoted `}` after it (`{a,b`), and a group with no `,` and no
+`..` anywhere in its source, quoted or not (`{}`, `{a}`, `{owner}`). So `{a','b}` is refused
+though both shells print `{a,b}`. Emulating the shell
+where it cannot be done exactly is where guard and shell disagree. The guard expands a brace
+only from plain source: no quote, escape, `$` or backquote, balanced braces nested at most 8
+deep. It handles `,` lists and `a..b` sequences of numbers or letters, reads a group with
+neither as literal, and makes at most 1,024 words. A step (`{1..5..2}`) or zero padding
+(`{01..03}`) is refused: bash 3.2 leaves them literal and zsh makes them. `~` is read in each word
+after the brace step, as bash and zsh do (`{~/x,y}` is `$HOME/x` and `y`). `~name`, `~+` and
+`~-` there are not read. A brace it cannot make exactly is never judged by an approximation.
+Then:
+- In the program word, and in any word a wrapper or runner takes for a program, a brace is
+  refused (`program_unreadable`). In what a shell `-c`, `eval` or `env -S` runs, it is refused
+  too (`generated_code`).
+- Every word is read as a path in each word its brace makes, for any program. So
+  `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
+  refused (`credentials`). A word whose brace the guard cannot make exactly is refused for any
+  program (`path_unreadable`): `cat {~/.ssh/id_ed25519,"x,y"}`, `cat {$HOME/x,y}`,
+  `cp f {a\,b}`, `cat {x{a,b}`. A printer's too (`echo {a..e..2}`): its output can feed a
+  reader (`cat $(echo {...})`, `| xargs cat`).
+- A brace in a redirection target is refused: zsh writes to every word it makes (multios), and
+  bash refuses the redirection.
+- A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
+  are replaced by the words the brace makes, and each is judged as if written plainly: option,
+  read and write alike (`rm {-rf,/}` is `rm -rf /`).
+- Elsewhere a brace word is a word the guard cannot read, as `$x` is. Its text keeps only the
+  literal part before the first `{` (`--no-{verify,x}` is `--no-` and something unknown).
+  Every check that needs a readable word then applies: git's and gh's verbs, push refs
+  (`push_unreadable`), `security`'s command, option words. Refusing checks also try every
+  word the brace makes (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's
+  verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
+  judged as above.
+
+An array's elements are judged as path words where the array is assigned, and the array is
+never followed after that. This covers `a=(...)`, `a+=(...)`, the same after `declare`,
+`typeset`, `local`, `export` or `readonly`, and `set -A a ...`. Each element is read as an
+argument word (`~`, known variables, quotes, globs, braces made exactly or refused). An element
+that reaches a guarded place refuses the line with that place's rule:
+`a=(~/.ssh/id_ed25519)` is `credentials`. At every use the name stays unknown, as a scalar's
+unknown value is. So `a=($(cat list)); cat $a` is as unknown as `x=$(cat list); cat $x`. The
+word of an assigning expansion (`${x:=word}`, `${x=word}`, `${a[1]:=word}`, `${x::=word}`)
+is judged the same way, wherever it sits. One scan of the whole line finds every one: in
+quotes, a here-document, a here-string, `$((...))`, another expansion's word, an assignment, a
+redirection, `[[ ]]` or a case pattern, and in a line the guard cannot parse. A word it cannot
+read is refused (`path_unreadable`). The scan does not know quotes, so `'${x:=~/.ssh/x}'`
+in single quotes is judged too.
+
+**V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
+a `git -C` and every target are resolved through links and read back in the names the rules use
+(`/private/tmp` is `/tmp`), then checked both as named and as they really are: a link never turns
+a guarded place into an allowed name, and a link to another task's tree is that tree. The guarded
+places are also compared by their own real paths, for refusing only, so a home reached through a
+link keeps its guards. `$TMPDIR` is a write area only when it is the user's own private
+directory (no link, the user's, writable by no one else) outside the session's places and the
+cluster home. A temporary root never covers the cluster home: one made under `/tmp` (Linux) keeps
+its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see
+the same split as on macOS.
+
+**V20. A recursive reader that follows links has every link under its roots read by its real
+path.** The readers known to follow are:
+- `grep -R`/`-S` (BSD grep's `-S`, macOS's default) and the same in `egrep`, `fgrep`, `rgrep`
+  and `ugrep`;
+- `rg -L`, `ag -f`, `fd -L`, `find -L`/`-follow`, `ls -RL`, `du -L`, `tree -l`, `cpio -L`,
+  `pax -L`;
+- `tar -h`/`-L`, `bsdtar -h`/`-L` and `gtar -h`, including tar's dashless bundled first word
+  (`tar chf o.tar d`);
+- `cp -L`, `rsync -L`/`-k`, and any of the `--follow`/`--dereference`/`--copy-links` words;
+- `zip` and `scp -r` always, and `7z`/`7za`/`7zr` unless `-snl`.
+
+A link in the tree to the transcripts or a login is refused. A program not known as such a reader
+is not walked: it is taken to read only the paths it is given, and those are checked as paths.
+A reader that does not follow links is never walked either: it cannot leave its tree through a
+link.
+
+The walk takes one `scandir` per directory and no `stat` per entry: about 0.05 s for 25,000
+entries and 0.5 s for 200,000 on a warm macOS disk. It may visit 1,000,000 entries within the
+5 s check deadline; past either limit the call is refused (`over_budget`), with the advice to read
+without following (`grep -r`, `rg` without `-L`, `cp -R`, `rsync -a` without `-L`) or to
+exclude big directories. grep's own `--exclude-dir` directories are not entered, since grep does
+not enter them either; links are checked whatever their name. The walk skips only the real git
+directory of the session's own places and of its cluster's clone, so a `.git` planted anywhere
+else is walked like any directory. `ls -R` is a recursive reader. A following reader with a glob
+in a root is refused (`path_unreadable`: name the root explicitly). Any recursive reader is
+refused when a glob root can match a directory above the transcripts or a login.
+
+**V21. The logins are a fixed list, and a glob is read by what it can match.** The logins are
+`~/.config/gh`, `~/.ssh`, `~/.git-credentials`, `~/.netrc`, git's `credentials`, each Claude
+dir's `.credentials.json`, a `.env`/`.env.*` in a Claude dir and any `mcp-oauth-tokens.json`.
+They are guarded when read by any tool, also through a link.
+
+A glob is checked in two ways:
+- **By pattern**, against the transcripts and the fixed logins, as written and with its literal
+  prefix resolved through links. Under a Claude dir, any glob whose last part can match a
+  dotfile counts as a login. zsh's `**` and `***` count as any number of directories.
+- **By what it matches on disk now**, listed as the shell does and paid from the walk budget.
+  Each match is read by its real path, which is also how an `mcp-oauth-tokens.json` anywhere is
+  found.
+
+The concrete probes stay as a second net.
+
+On macOS, Claude Code keeps its login in the Keychain. `security` is a guarded program, in command
+position and behind wrappers and runners. Its commands that print a secret or the keychain
+(`find-generic-password`, `find-internet-password`, `dump-keychain`, `export`) are refused
+(`credentials`). So are its interactive mode (`-i`, `-p`), which reads commands from stdin, and a
+command word that is not a plain word. Those names are also refused in text the guard cannot
+parse.
+
+**V22. Case folding and NFC only where a match refuses.** macOS volumes take `.Claude` for
+`.claude`, so guarded names, program names, the transcripts, the logins and the cluster home are
+compared folded. The session's own tree and its write area are compared exactly: folding there
+would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as the session's own.
+
+**V23. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
+behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
+(`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
+unparsed line). A data program's argument is a word, as on main: `grep -r claude src`, `rg
+claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as on main (`pytest
+-k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
+allowance was tried and dropped, as each closed form of it opened another hole. `codex` and `agy`
+are not guarded names in this phase. When a later phase adds a vendor CLI as a guarded child
+program, its rule applies to command position, wrappers and runners, and unparsed code, not to
+plain arguments of a parsed command; that is decided in that phase, with its own tests.
+
+**V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
+limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan
+has a size. Over any of them the call is refused (`over_budget`). A watchdog thread, not SIGALRM,
+holds the hook's deadline (`guards.HOOK_DEADLINE_S`): it writes the refusal and exits 2 even when
+the decision is stuck in a system call no signal interrupts (a hung network mount, an automount
+listed by a glob such as `/*/*`).
+
+The upgrade swap hold (#67: the hook command waits, at most 15 s, while `upgrade.swap` is present)
+is a shell prefix that runs before the hook process starts. The watchdog starts inside
+`hook.main`, so the hold never counts against the deadline. A call held longer than 8 s is
+decided normally once the new package is in place. The hold does not lift the deadline either:
+the guard's own run still has its full 8 s. The watchdog's refusal exits 2, which the
+allow-exit protocol (`CLUSTER_HOOK_ALLOW_EXIT`) reads as a refusal.
+
+**V25. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
+the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clusters>/<id>/wt/
+<task>`). It does not use the name of git's admin dir, which gets a number (`t-abc1`) when a stale
+one of that name is left. The git dir must still be one of the clone's worktrees. The task's tree
+may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the
+`work/<cluster>/*` rule.
+
+## agy
+
+**V26. agy sessions run on agy's own long-lived mode, `agy acp`, held by one thin process per
+session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
+stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
+into prompts, answers permission requests, writes the transcript and ends turns. It does not host
+several sessions, restart agy or snapshot process trees; it reads `ps` only for the start
+time of the one agy it recorded. Liveness is the flock on the
+session's lock file, held by the holder and never passed to agy: agy hands the fds it
+inherits to its tools, which could then hold or release the lock. A holder that died may leave
+its agy running; the next holder ends that agy's process group (recorded with its leader's
+start time) before it starts one, so one gemini dir never has two agy. When a holder dies, the
+next resume starts a new one, which loads the conversation (`session/load`).
+
+**V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
+`force_ask` makes agy send a permission request for the call, and the holder answers it with the
+guard's decision in-process, allowing only an explicit allow. agy fails open when the hook fails,
+so the permission request is the gate that holds. For the tools that do not ask without the hook
+(in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
+when a call ran without the holder's allow or without a hook entry
+(`agy_unguarded_tool_call`, `agy_hook_missing`). An allow holds for one turn, one call id and
+one tool. A call counts as stopped by a gate only when agy also reports it did not run, in
+agy's own words for that gate, never by its status alone. The check runs on each call as its
+result arrives, so agy is killed after the first unguarded call rather than at the turn's
+end; vendors.md 4.2 lists what is fail-closed and what is not.
+
+**V28. Usage is per turn, in Claude's transcript shape.** agy answers each prompt with that
+prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
+fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `outputTokens`
+already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
+fields. The transcript is kept when the session directory is removed.
+
+**V29. One failure path, first failure wins, the pause is separate.** Every exit path of the
+holder (a turn's end, a call as it arrives, a late call, a malformed request, a root or a
+config file that changed, agy's exit, an error, a stop) records its failure through one
+function that never replaces an earlier failure, then kills agy's process group, then pauses
+the order. The pause is retried; one that still fails is left in `state.json` for the
+supervisor, and never rewrites the recorded failure. A verdict is therefore never lost to the
+order of events (a stop during the turn's end, a busy store, agy exiting mid-turn).

@@ -1,0 +1,765 @@
+# cluster hook protocol 1
+"""`cluster agy-holder <dir>`: the one process that holds an agy session (docs/vendors.md 4.1)
+
+It exists only because agy has no daemon and ACP is stdio. It holds the session directory's
+lock for its whole life (the session's liveness), runs ONE `agy acp --gemini-dir <dir>/gemini`
+in the session's tree and speaks ACP to it:
+
+- start: the hook and the permission rules into the gemini dir (their hashes kept); refuse
+  a tree where agy would load a customization root (`vendor_files_in_tree`, `agy.found_roots`);
+  `initialize` must advertise `loadSession`;
+  `session/new` with the role prompt (`_meta.antigravity.systemPrompt.append`), or
+  `session/load` of the stored conversation; mode, model and thought level set again after
+  every load;
+- each inbox message becomes a `session/prompt`, sent at once even mid-turn (agy injects it);
+  before each one the roots and the two config files are checked again;
+- every `session/request_permission` is answered by the guard in-process (`agy.permission`,
+  under the hook's deadline): allowed only on an explicit allow, everything else rejected
+  (gate 2). An allow holds for that turn, that call id and that tool only;
+- each tool call is checked as its result arrives: one that ran without the holder's allow and
+  a hook entry ends agy at once;
+- the update stream goes to the canonical transcript; each completed tool call runs the
+  canonical PostToolUse in-process (hook activity, touched paths, mail: delivered mail is
+  prompted, which agy injects into the running turn);
+- the last `session/prompt` response ends the turn: its per-turn usage into the transcript,
+  then the per-turn check (every tool call that ran had the holder's allow and a hook entry),
+  the roots and the config files, then the canonical Stop. A prompt answered with an error
+  ends the turn as failed (`agy_turn_failed`);
+- a failed check, at any point (a turn's end, a late call, a stop, agy's exit, an error):
+  the failure is recorded once (`record_failure`, the first one wins), agy's process group is
+  killed at once, and the order is paused (`pause`, retried; what could not be paused is left
+  as `pause_pending` in `state.json` for the supervisor);
+- stop (the `stop` file or SIGTERM): `session/cancel`, a short wait, close agy's stdin,
+  SIGTERM to agy, and only last SIGKILL to agy's process group.
+
+It does not restart agy: when agy exits, the holder exits; the supervisor starts a new one,
+which loads the conversation. It signals no process outside agy's process group. The lock is
+the holder's alone (agy passes inherited fds on to its tools); before it starts agy, the
+holder ends what is left of the previous holder's agy (`agy.reap_agy`), so one gemini dir
+never has two agy.
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import queue
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import IO, Any
+
+from . import agy
+
+#: How often the main loop looks at the inbox and the stop file
+POLL_S = 0.1
+#: How long a setup request may take (initialize, new, load, set_config_option)
+SETUP_TIMEOUT_S = 90.0
+#: Stop: after `session/cancel`, after closing stdin, after SIGTERM
+CANCEL_WAIT_S = 5.0
+EXIT_WAIT_S = 5.0
+TERM_WAIT_S = 5.0
+#: Gate 2's guard decision has the hook's deadline: past it the call is rejected
+GATE_DEADLINE_S = 8.0
+#: How long a pause is retried (a busy store) before it is left to the supervisor
+PAUSE_RETRY_S = 30.0
+#: The failures that pause the order (a gate or check failed; agy did something it must not).
+#: Anything else (agy exited, a start that failed) is a session failure: the supervisor
+#: treats it as a crashed Claude session (resumed, within the role's respawns)
+PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
+                     "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
+                     "agy_tool_call_reused", "agy_still_running"})
+
+
+class Failure(Exception):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+class Acp:
+    """A JSON-RPC client of one `agy acp` child: one JSON object per line each way. agy runs
+    in its own process group and gets no fd but its stdio (it passes what it inherits on to
+    its tools' processes, docs/vendors.md 4.4)"""
+
+    def __init__(self, argv: list[str], cwd: str, env: Mapping[str, str], stderr: IO[Any]):
+        self.p = subprocess.Popen(argv, cwd=cwd, env=dict(env), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=stderr, text=True, bufsize=1,
+                                  start_new_session=True)
+        self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self.next_id = 0
+        self.lock = threading.Lock()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        assert self.p.stdout is not None
+        for line in self.p.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                self.inbox.put(msg)
+        self.inbox.put(None)  # EOF
+
+    def send(self, obj: dict[str, Any]) -> None:
+        """One message; agy gone (a closed pipe) is `agy_exited`"""
+        assert self.p.stdin is not None
+        with self.lock:
+            try:
+                self.p.stdin.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+                self.p.stdin.flush()
+            except (OSError, ValueError) as e:
+                raise Failure("agy_exited", f"agy is gone ({type(e).__name__})") from None
+
+    def request(self, method: str, params: dict[str, Any]) -> int:
+        self.next_id += 1
+        self.send({"id": self.next_id, "method": method, "params": params})
+        return self.next_id
+
+    def close_stdin(self) -> None:
+        try:
+            assert self.p.stdin is not None
+            self.p.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+
+class Holder:
+    def __init__(self, d: Path) -> None:
+        self.d = d
+        self.spec = agy._read(d / "launch.json")
+        self.state = agy._read(d / "state.json")
+        earlier = self.state.pop("failure", None)  # a previous holder's: kept, never reused
+        if earlier:
+            self.state["earlier_failure"] = earlier
+        self.acp: Acp | None = None
+        self.sid: str | None = None
+        self.pending: set[int] = set()  # session/prompt requests not answered yet
+        self.waiting: dict[int, Any] = {}  # setup requests' responses
+        self.turn: dict[str, Any] = {}
+        self.turn_no = 0
+        self.stopping = False
+        self.loading = False  # inside session/load: its updates are the replay
+        # every tool call id seen, with the turn it was first seen in; and the permission
+        # requests answered: (turn, id, tool name)
+        self.first_seen: dict[str, int] = {}
+        self.allowed: set[tuple[int, str, str]] = set()
+        self.rejected: set[tuple[int, str, str]] = set()
+        self.hooks_mark: dict[int, int] = {}  # hooks.log lines before each turn
+        self.config_hash: dict[str, str] = {}
+
+    # -- state and transcript
+
+    def save(self, **fields: Any) -> None:
+        self.state.update(fields)
+        agy._write(self.d / "state.json", self.state)
+
+    def record(self, entry: dict[str, Any]) -> None:
+        path = Path(self.spec["transcript"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {**entry, "timestamp": datetime.now(UTC).isoformat()}
+        with open(path, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def env(self) -> dict[str, str]:
+        s = self.spec
+        return agy.identity_env(s["cluster_home"], s["session_id"], s["role"], s["branch"],
+                                s["user_home"])
+
+    def hook(self, event: str, extra: dict[str, Any]) -> str:
+        """The canonical hook `event` in-process (PostToolUse, Stop); its stdout"""
+        import io
+
+        from .. import hook
+
+        payload = {"hook_event_name": event, "session_id": self.sid, "cwd": self.spec["cwd"],
+                   "transcript_path": self.spec["transcript"],
+                   "agent_type": f"cluster-{self.spec['role']}", **extra}
+        out, err = io.StringIO(), io.StringIO()
+        hook.run([event], json.dumps(payload), self.env(), out, err,
+                 check_agent=hook._check_agent)
+        if err.getvalue():
+            print(f"hook {event}: {err.getvalue().strip()}", file=sys.stderr)
+        return out.getvalue()
+
+    def record_failure(self, code: str, detail: str) -> bool:
+        """THE place a failure is recorded: `state.json`, atomically; the first one of this
+        holder wins, a later one is listed after it and never replaces it. True when this one
+        is the recorded one"""
+        failure = {"code": code, "detail": detail[:300], "at": time.time(),
+                   "holder": os.getpid()}
+        if self.state.get("failure"):
+            later = list(self.state.get("later_failures") or [])[:9]
+            self.save(later_failures=[*later, failure])
+            return False
+        self.save(failure=failure)
+        return True
+
+    def fail(self, code: str, detail: str) -> None:
+        """A failed check: recorded, agy's process group killed at once, the order paused"""
+        first = self.record_failure(code, detail)
+        self.stopping = True
+        self.kill_agy()
+        if first and code in PAUSING:
+            self.pause_retried(code, detail)
+
+    def kill_agy(self) -> None:
+        if self.acp is not None:
+            try:
+                os.killpg(self.acp.p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def pause_retried(self, reason: str, detail: str) -> None:
+        """`pause`, retried for `PAUSE_RETRY_S`; never changes the recorded failure. Still
+        failing: `pause_pending` in `state.json`, which the supervisor acts on"""
+        deadline = time.monotonic() + PAUSE_RETRY_S
+        wait = 0.2
+        while True:
+            try:
+                self.pause(reason, detail)
+                self.save(pause_pending=None)
+                return
+            except Exception as e:  # noqa: BLE001 - the store may be busy; retried, then left
+                if time.monotonic() >= deadline:
+                    self.save(pause_pending={"code": reason, "detail": detail[:300],
+                                             "error": f"{type(e).__name__}: {e}"[:300]})
+                    print(f"agy-holder: pause failed: {e}", file=sys.stderr)
+                    return
+                time.sleep(wait)
+                wait = min(wait * 2, 3.0)
+
+    def pause(self, reason: str, detail: str) -> None:
+        """Pause the session's order (`reason`), with one event naming the failure"""
+        from .. import commands_apply as capply
+        from .. import db, events, home
+        from ..orders import order_row
+
+        path = home.db_path(Path(self.spec["cluster_home"]))
+        if not path.is_file():
+            return  # no store: never created here
+        conn = db.connect(path)
+        try:
+            with db.write(conn):
+                row = conn.execute("SELECT order_id FROM sessions WHERE session_id = ?",
+                                   (self.spec["session_id"],)).fetchone()
+                if row is None:
+                    return
+                events.append_for_order(conn, "guard_refused", row["order_id"],
+                                        session_id=self.spec["session_id"], rule=reason,
+                                        tool=None, detail=detail[:300])
+                capply.pause_order(conn, order_row(conn, row["order_id"]), reason, db.now(),
+                                   {"detail": detail[:300]})
+        finally:
+            conn.close()
+
+    # -- setup
+
+    def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """A setup request, answered while everything else is handled"""
+        assert self.acp is not None
+        i = self.acp.request(method, params)
+        deadline = time.monotonic() + SETUP_TIMEOUT_S
+        while i not in self.waiting:
+            if time.monotonic() >= deadline:
+                raise Failure("start_failed", f"{method}: no answer from agy")
+            self.step(0.2)
+        msg = self.waiting.pop(i)
+        if "error" in msg:
+            raise Failure(_error_code(msg["error"]), f"{method}: {json.dumps(msg['error'])}")
+        return msg.get("result") or {}
+
+    def roots_check(self) -> None:
+        """No customization root where agy would load one (`agy.found_roots`: the tree's
+        top level, and its parents up to the repository root): at start, before every prompt
+        and at the end of every turn (a tracked one can arrive by checkout or merge, which no
+        hook sees). One is `vendor_files_in_tree`: agy ends and the order pauses. A repository
+        that tracks one is refused, with no allowance"""
+        try:
+            found = agy.found_roots(self.spec["cwd"])
+        except OSError as e:
+            raise Failure("start_failed", f"the tree cannot be listed: {e}") from None
+        if found:
+            raise Failure("vendor_files_in_tree", f"agy would load {found}; a repository "
+                          "that tracks one cannot run on agy (remove it, then resume)")
+
+    def config_files(self) -> dict[str, Path]:
+        g = agy.gemini_dir(self.d)
+        return {"hooks": g / "config" / "hooks.json",
+                "settings": g / "antigravity-cli" / "settings.json"}
+
+    def config_check(self) -> None:
+        """The hook and the permission rules are what the holder wrote (agy reloads them):
+        before every prompt and at every turn's end"""
+        for name, path in self.config_files().items():
+            try:
+                got = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                got = "missing"
+            if got != self.config_hash.get(name):
+                raise Failure("agy_config_changed", f"{path} is not what the holder wrote")
+
+    def setup(self) -> None:
+        s = self.spec
+        tree = Path(s["cwd"])
+        self.roots_check()
+        g = agy.gemini_dir(self.d)
+        (g / "config").mkdir(parents=True, exist_ok=True)
+        (g / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        files = self.config_files()
+        for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
+            files[name].write_text(text)
+            self.config_hash[name] = hashlib.sha256(text.encode()).hexdigest()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLUSTER_")}
+        env.update(agy.NO_UPDATE)
+        # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
+        env.update({k: v for k, v in self.env().items() if k in (
+            "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
+        # the agy of a holder that died (SIGKILL) may still run, with its async commands:
+        # ended before a second agy starts on the same gemini dir
+        if not agy.reap_agy(self.d):
+            raise Failure("agy_still_running", "the agy of an earlier holder did not end")
+        self.acp = Acp([agy.CLI, "acp", "--gemini-dir", str(g), agy.NO_DEFAULTS], str(tree),
+                       env, open(self.d / "agy.stderr", "ab"))
+        # recorded (one atomic write) before agy gets any request: the next holder or a stop
+        # must be able to tell this agy's group, and a group it cannot tell is ended
+        started = None
+        for _ in range(5):
+            started = agy.start_time(self.acp.p.pid)
+            if started is not None:
+                break
+            time.sleep(0.1)
+        self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid, agy_started=started,
+                  status="starting")
+        if started is None:
+            # the holder's own child: killed and waited for (a group of the holder's own
+            # zombie never empties for `reap_agy`)
+            self.kill_agy()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.acp.p.wait(5)
+            raise Failure("agy_unrecorded", "the start time of the agy just started could not "
+                          "be read; it was ended")
+        init = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
+            "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientInfo": {"name": "cluster", "version": "1"}})
+        if not (init.get("agentCapabilities") or {}).get("loadSession"):
+            raise Failure("agy_unverified", "initialize does not advertise loadSession")
+        meta = {"antigravity": {"systemPrompt": {"append": s["system_prompt"]}}}
+        conv = self.state.get("conversation_id")
+        if conv:
+            self.loading = True
+            try:
+                self.call("session/load", {"sessionId": conv, "cwd": s["cwd"],
+                                           "mcpServers": [], "_meta": meta})
+            finally:
+                self.loading = False
+            self.sid = conv
+        else:
+            got = self.call("session/new", {"cwd": s["cwd"], "mcpServers": [], "_meta": meta})
+            self.sid = str(got.get("sessionId") or "")
+            if not self.sid:
+                raise Failure("start_failed", "session/new gave no session id")
+        for key, value in (("mode", "default"), ("model", s["model"]),
+                           ("thought_level", s["effort"])):
+            self.call("session/set_config_option", {"sessionId": self.sid, "configId": key,
+                                                    "value": value})
+        self.save(conversation_id=self.sid, status="idle", ready_at=time.time())
+
+    # -- the loop
+
+    def step(self, timeout: float) -> None:
+        assert self.acp is not None
+        try:
+            msg = self.acp.inbox.get(timeout=timeout)
+        except queue.Empty:
+            return
+        if msg is None:
+            raise Failure("agy_exited", f"agy exited ({self.acp.p.poll()})")
+        if "method" in msg and "id" in msg:
+            self.on_request(msg)
+        elif "method" in msg:
+            if msg["method"] == "session/update":
+                self.on_update((msg.get("params") or {}).get("update") or {})
+        elif msg.get("id") in self.pending:
+            self.on_prompt_done(msg)
+        elif isinstance(msg.get("id"), int):
+            self.waiting[msg["id"]] = msg
+
+    def run(self) -> None:
+        self.setup()
+        while True:
+            if self.stopping or (self.d / "stop").exists():
+                return
+            if not self.stopping:
+                self.drain_inbox()
+            self.step(POLL_S)
+
+    def drain_inbox(self) -> None:
+        """Each `*.msg`, a regular file read without following a link, is taken (renamed)
+        before it is prompted: a crash never prompts it twice"""
+        inbox = self.d / "inbox"
+        for f in sorted(inbox.glob("*.msg")) if inbox.is_dir() else []:
+            taken = f.with_suffix(".taken")
+            try:
+                os.rename(f, taken)
+                fd = os.open(taken, os.O_RDONLY | os.O_NOFOLLOW)
+            except OSError:
+                _discard(taken)
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                with os.fdopen(fd, closefd=False) as fh:
+                    text = fh.read()
+            except (OSError, ValueError):
+                continue
+            finally:
+                os.close(fd)
+                _discard(taken)
+            self.prompt(text)
+
+    def prompt(self, text: str) -> None:
+        assert self.acp is not None
+        self.roots_check()
+        self.config_check()
+        if not self.pending:
+            self.turn_no += 1
+            self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None,
+                         "no": self.turn_no}
+            self.hooks_mark[self.turn_no] = len(self.hook_entries())
+            self.save(status="busy")
+        self.record({"type": "user", "message": {"role": "user", "content": text}})
+        self.pending.add(self.acp.request("session/prompt", {
+            "sessionId": self.sid, "prompt": [{"type": "text", "text": text}]}))
+
+    def on_request(self, msg: dict[str, Any]) -> None:
+        assert self.acp is not None
+        if msg.get("method") != "session/request_permission":
+            self.acp.send({"id": msg.get("id"), "error": {"code": -32601,
+                                                           "message": "not supported"}})
+            return
+        params = msg.get("params")
+        call = params.get("toolCall") if isinstance(params, dict) else None
+        tid = call.get("toolCallId") if isinstance(call, dict) else None
+        name = call.get("name") if isinstance(call, dict) else None
+        raw_options = params.get("options") if isinstance(params, dict) else None
+        if not (isinstance(call, dict) and isinstance(tid, str) and tid
+                and isinstance(name, str) and name and isinstance(raw_options, list)):
+            self.acp.send({"id": msg.get("id"), "result": {"outcome": {"outcome": "cancelled"}}})
+            self.record({"type": "permission", "toolCallId": None, "tool": None,
+                         "allowed": False, "reason": "malformed"})
+            self.fail("agy_malformed_request", "a permission request without a tool call id, "
+                      f"a tool name or options: {json.dumps(msg)[:200]}")
+            return
+        args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
+        turn = self.turn_no if self.turn else -1
+        seen = self.first_seen.setdefault(tid, turn)
+        if self.stopping:
+            why: str | None = "stopping"
+        elif seen != turn or not self.turn:
+            why = "a tool call id seen in an earlier turn, or no turn running"
+        else:
+            why = _gate(self.spec, name, args)
+        options = {o.get("kind"): o.get("optionId") for o in raw_options
+                   if isinstance(o, dict)}
+        want = "allow_once" if why is None else "reject_once"
+        (self.allowed if why is None and options.get(want) else self.rejected).add(
+            (turn, tid, name))
+        outcome = ({"outcome": "selected", "optionId": options[want]} if options.get(want)
+                   else {"outcome": "cancelled"})
+        self.acp.send({"id": msg.get("id"), "result": {"outcome": outcome}})
+        self.record({"type": "permission", "toolCallId": tid, "tool": name,
+                     "allowed": outcome.get("optionId") == options.get("allow_once")
+                     and why is None, "reason": why})
+
+    def on_update(self, u: dict[str, Any]) -> None:
+        kind = u.get("sessionUpdate")
+        if self.loading:
+            return  # the load's replay
+        if not self.turn:
+            if kind in ("tool_call", "tool_call_update"):
+                self.late_tool(u)
+            return
+        if kind == "agent_message_chunk":
+            content = u.get("content") or {}
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                self.turn["text"].append(content["text"])
+        elif kind in ("tool_call", "tool_call_update"):
+            tid = u.get("toolCallId")
+            key = tid if isinstance(tid, str) and tid else f"<no id {len(self.turn['tools'])}>"
+            first = self.first_seen.setdefault(key, self.turn_no)
+            seen = self.turn["tools"].setdefault(key, {"name": u.get("name"), "status": None,
+                                                       "turn": self.turn_no})
+            if first != self.turn_no:
+                seen["reused"] = True
+            if u.get("status"):
+                seen["status"] = u["status"]
+            if u.get("status") in ("completed", "failed"):
+                seen["raw"] = u.get("rawOutput")
+                self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
+                             "input": u.get("rawInput"), "status": u.get("status"),
+                             "output": u.get("rawOutput")})
+                # checked as it arrives: one that ran unguarded ends agy now, not at the end
+                failure = self.check({"tools": {key: seen}})
+                if failure is not None:
+                    self.turn["failure"] = self.turn["failure"] or failure
+                    self.fail(*failure)
+                    return
+            if u.get("status") == "completed":
+                self.post_tool(u)
+
+    def late_tool(self, u: dict[str, Any]) -> None:
+        """A tool call update with no turn running (a call that went async ends after the
+        turn): recorded, and held to the same check, against the turn it began in;
+        unaccounted, it ends agy and pauses the order (stopping or not)"""
+        tid = u.get("toolCallId")
+        status = u.get("status")
+        key = tid if isinstance(tid, str) and tid else "<no id>"
+        self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
+                     "input": u.get("rawInput"), "status": status, "late": True,
+                     "output": u.get("rawOutput")})
+        turn = self.first_seen.get(key, -1)
+        failure = self.check({"tools": {key: {"name": u.get("name"), "status": status,
+                                              "raw": u.get("rawOutput"), "turn": turn,
+                                              "reused": False}}})
+        if failure is not None:
+            self.fail(*failure)
+            return
+        if status == "completed":
+            self.post_tool(u)
+
+    def post_tool(self, u: dict[str, Any]) -> None:
+        """The canonical PostToolUse; mail it delivered is prompted (agy injects it)"""
+        try:
+            tool, tool_input = agy.translate(u.get("name"), u.get("rawInput"))
+        except ValueError:
+            tool, tool_input = str(u.get("name")), {}
+        out = self.hook("PostToolUse", {"tool_name": tool, "tool_input": tool_input,
+                                        "tool_use_id": u.get("toolCallId"),
+                                        "tool_response": u.get("rawOutput")})
+        for line in out.splitlines():
+            try:
+                context = json.loads(line)["hookSpecificOutput"]["additionalContext"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if isinstance(context, str) and context:
+                self.prompt(context)
+
+    def on_prompt_done(self, msg: dict[str, Any]) -> None:
+        self.pending.discard(msg.get("id"))
+        if "error" in msg:
+            self.turn["failure"] = ("agy_turn_failed", json.dumps(msg["error"])[:300])
+        usage = (msg.get("result") or {}).get("usage") or {}
+        for k, v in usage.items():
+            if isinstance(v, int) and not isinstance(v, bool):
+                self.turn["usage"][k] = self.turn["usage"].get(k, 0) + v
+        if not self.pending:
+            self.end_turn()
+
+    def end_turn(self) -> None:
+        """The turn's usage, its check (recorded and paused whether stopping or not), then
+        the Stop hook (skipped when stopping or failed)"""
+        t, s = self.turn, self.spec
+        u = t["usage"]
+        n = int(self.state.get("turns") or 0) + 1
+        self.save(turns=n)
+        self.record({"type": "assistant", "message": {
+            "id": f"agy-{self.sid}-{n}", "model": s["model"], "role": "assistant",
+            "content": [{"type": "text", "text": "".join(t["text"])}],
+            "usage": {"input_tokens": u.get("inputTokens", 0),
+                      "output_tokens": u.get("outputTokens", 0),
+                      "cache_read_input_tokens": u.get("cachedReadTokens", 0),
+                      "cache_creation_input_tokens": u.get("cachedWriteTokens", 0)}}})
+        failure = t["failure"] or self.check(t)
+        if failure is None:
+            try:
+                self.roots_check()
+                self.config_check()
+            except Failure as e:
+                failure = (e.code, e.detail)
+        self.turn = {}
+        if failure is not None:
+            self.fail(*failure)
+        if not self.stopping:
+            self.hook("Stop", {})
+        self.save(status="idle")  # after Stop: `idle` here means the store has the turn's end
+
+    def check(self, t: dict[str, Any]) -> tuple[str, str] | None:
+        """The per-turn check. Every tool call agy reported (any status) ran, or may have,
+        unless a gate stopped it and agy reports it did not run (`failed`, with agy's plain
+        string `rawOutput` rather than a command's structured one): the holder rejected its
+        permission request (the holder's own record), or the cluster's hook denied it (the
+        hook's own record in `hooks.log`, and agy's hook-denied text as the whole
+        `rawOutput`). A rejected or denied call that reports having run fails the check.
+        Every other call must have had the holder's allow and a hook entry"""
+        entries = self.hook_entries()
+        for tid, seen in t["tools"].items():
+            name, turn, raw = seen.get("name"), seen.get("turn", self.turn_no), seen.get("raw")
+            if seen.get("reused"):
+                return ("agy_tool_call_reused",
+                        f"{name} {tid}: a tool call id agy used in an earlier turn")
+            # the hook's entries of this call's turn, for this call (a sub-agent's call id is
+            # `<conversation>:<id>` over ACP and `<id>` in the hook payload) and this tool
+            mark = self.hooks_mark.get(turn, 0)
+            mine = [e[2] for e in entries[mark:]
+                    if e[0] in (tid, _plain_id(tid)) and e[1] == name]
+            key = (turn, tid, name)
+            # exempt only on positive evidence that a gate stopped it: agy reports a call that
+            # ran with a structured `rawOutput` (`output`, `exit_code`); one a gate stopped is
+            # `failed` with agy's own text for that gate. A call agy failed by itself, with no
+            # output or any other text, is no evidence that it did not run
+            if seen["status"] == "failed" and key not in self.allowed:
+                if (key in self.rejected and isinstance(raw, str)
+                        and raw.startswith(agy.PERMISSION_FAILED)
+                        and agy.PERMISSION_DENIED in raw):
+                    continue  # the holder rejected it, and agy did not run it
+                if ("deny" in mine and isinstance(raw, str)
+                        and raw.startswith(agy.HOOK_DENIED + ":")):
+                    continue  # the cluster's hook denied it, and agy did not run it
+            if key not in self.allowed:
+                return ("agy_unguarded_tool_call",
+                        f"{name} {tid} ran without the holder's allow")
+            if not mine:
+                return "agy_hook_missing", f"{name} {tid} ran with no hook entry"
+        return None
+
+    def hook_entries(self) -> list[tuple[str, str, str]]:
+        """`hooks.log`: (call id, tool, decision) per line, in order"""
+        out: list[tuple[str, str, str]] = []
+        try:
+            for line in (self.d / "hooks.log").read_text().splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    out.append((parts[0], parts[1], parts[2]))
+        except OSError:
+            pass
+        return out
+
+    def ended(self, code: str, detail: str) -> None:
+        """The holder ends on a failure (agy exited, a setup that failed, an error): a turn
+        that was running is checked over what agy reported so far, and its verdict comes
+        first; then this failure"""
+        if self.turn:
+            failure = self.turn.get("failure") or self.check(self.turn)
+            if failure is not None:
+                self.fail(*failure)
+        if code in PAUSING:
+            self.fail(code, detail)
+        else:
+            self.record_failure(code, detail)
+
+    # -- stop
+
+    def stop(self) -> None:
+        """Cancel the turn, close stdin, SIGTERM agy, and only last SIGKILL its group"""
+        self.stopping = True
+        acp = self.acp
+        if acp is None:
+            return
+        if self.pending and self.sid and acp.p.poll() is None:
+            try:
+                acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
+                deadline = time.monotonic() + CANCEL_WAIT_S
+                while self.pending and time.monotonic() < deadline and acp.p.poll() is None:
+                    self.step(0.1)
+            except Failure:
+                pass  # agy is gone: what it reported is checked by `main`
+        acp.close_stdin()
+        for sig, wait in ((None, EXIT_WAIT_S), (signal.SIGTERM, TERM_WAIT_S)):
+            if sig is not None and acp.p.poll() is None:
+                acp.p.send_signal(sig)
+            try:
+                acp.p.wait(wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        try:
+            os.killpg(acp.p.pid, signal.SIGKILL)  # whatever of agy's group is left
+        except OSError:
+            pass
+
+
+def _plain_id(tid: str) -> str:
+    """A sub-agent's call id over ACP is `<conversation>:<id>`; its hook payload has `<id>`"""
+    return tid.rsplit(":", 1)[-1]
+
+
+def _discard(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            path.rmdir()
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _gate(spec: Mapping[str, Any], name: Any, args: Any) -> str | None:
+    """`agy.permission` under the hook's deadline (`GATE_DEADLINE_S`): past it, rejected. The
+    decision thread is left to finish on its own; its answer is never used"""
+    box: list[str | None] = []
+    t = threading.Thread(target=lambda: box.append(agy.permission(spec, name, args)),
+                         daemon=True)
+    t.start()
+    t.join(GATE_DEADLINE_S)
+    if not box:
+        return f"over_budget: the guard did not decide within {GATE_DEADLINE_S:g}s"
+    return box[0]
+
+
+def _error_code(error: Any) -> str:
+    text = json.dumps(error).lower()
+    if "unknown model" in text or "not offered" in text:
+        return "config_invalid"
+    if "auth" in text or "login" in text:
+        return "auth_failed"
+    if "quota" in text or "resource_exhausted" in text or "rate limit" in text:
+        return "usage_limit"
+    return "start_failed"
+
+
+def main(_verb: str, argv: list[str]) -> int:
+    """`cluster agy-holder <dir>`"""
+    if len(argv) != 1:
+        print("usage: cluster agy-holder <session dir>", file=sys.stderr)
+        return 2
+    d = Path(argv[0])
+    fd = os.open(d / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                return 0  # another holder holds the session
+            time.sleep(0.05)
+    holder = Holder(d)
+    signal.signal(signal.SIGTERM, lambda *_: setattr(holder, "stopping", True))
+    try:
+        holder.run()
+    except Failure as e:
+        print(f"agy-holder: {e}", file=sys.stderr)
+        holder.ended(e.code, e.detail)
+    except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
+        holder.ended("start_failed", f"{type(e).__name__}: {e}")
+        raise
+    finally:
+        try:
+            holder.stop()
+        finally:
+            holder.save(status="stopped")
+            (d / "stop").unlink(missing_ok=True)
+    return 0
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
