@@ -734,10 +734,9 @@ a trusted project's `.codex/`; a tree runs untrusted in a session, so nothing be
 is loaded there either). `codex` is a guarded child CLI as `claude` and
 `agy` are (`codex_child`): refused as a program, behind wrappers and runners, and named in
 code the guard cannot read; a plain argument of a data program (`grep -r codex src`, `python3 -m
-pytest -k codex`) is not a session and is allowed; `codex --version` is allowed. An unknown
-program's bare `codex` is a word only where codex's `VendorFacts.text_args` say, which are
-agy's (`pytest -k codex`, `make codex`); everywhere else it is run (`uv run pytest -k codex`,
-`pytest codex`, `make * codex`), installed or not.
+pytest -k codex`) is not a session and is allowed; `codex --version` is allowed; `pytest -k
+codex` is refused as `pytest -k claude` is (V23): agy's `text_args`, which make `pytest -k
+agy` text, are agy's only for now.
 
 ### 5.5 The self-test
 

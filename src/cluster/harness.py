@@ -732,9 +732,7 @@ VENDOR_FACTS = {
                          logins=(".codex/auth.json",), tree_roots=(".codex",),
                          env_dirs=("CODEX_HOME",), env_logins=("auth.json",),
                          shell_patch=("apply_patch", "applypatch"),
-                         shell_scrub=("CODEX_HOME",),
-                         text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
-                                    ("make", ("",)))),
+                         shell_scrub=("CODEX_HOME",)),
 }
 
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'

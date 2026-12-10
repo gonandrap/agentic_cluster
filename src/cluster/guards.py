@@ -1743,17 +1743,15 @@ def _plain(w: Word) -> bool:
 
 
 def _text_arg(prog: str, args: list[Word], j: int) -> bool:
-    """`args[j]` is the bare word naming a vendor CLI (`agy`, `codex`) where the unknown
-    program `prog` reads it as text, by that vendor's `harness.VendorFacts.text_args`
-    (`pytest -k agy`): the only place an unknown program's CLI word is not run. Fail closed:
-    a list of the programs that run it could never be whole"""
+    """`args[j]` is the bare word `agy` where the unknown program `prog` reads it as text, by
+    `harness.VendorFacts.text_args` (`pytest -k agy`): the only place an unknown program's
+    `agy` is not run. Fail closed: a list of the programs that run it could never be whole"""
     w = args[j]
-    facts = None if w.opaque else harness.VENDOR_FACTS.get(_fold(w.text))
-    if facts is None or not facts.text_args:
+    if w.opaque or _fold(w.text) != "agy":
         return False
     if not all(_plain(a) for a in args):
         return False  # `make * agy`: a file named `SHELL=agy` makes make run it
-    options = dict(facts.text_args).get(prog, ())
+    options = dict(harness.VENDOR_FACTS["agy"].text_args).get(prog, ())
     return "" in options or (j > 0 and args[j - 1].text in options)
 
 
@@ -2344,8 +2342,8 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("agy_child"), cwd
-        # codex: refused wherever it is a program, installed or not (agy's install check is
-        # agy's only); its `text_args` are judged in `later_words`, as agy's
+        # codex: refused wherever it is a program, installed or not (agy's `text_args` and
+        # install check are agy's only, for now: #77)
         if prog == "codex":
             if args and all(w.text in ("--version", "-V", "-v", "--help", "-h") for w in args):
                 return None, cwd

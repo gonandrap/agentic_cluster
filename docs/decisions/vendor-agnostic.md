@@ -261,8 +261,8 @@ does to PATH. A bare `agy` argument of an unknown program is a word only where
 `VendorFacts.text_args` says (`pytest -k agy`, `make agy`), installed or not; behind a runner
 it is run (`uv run pytest -k agy` is refused, V34). Unparsed code is the one rule that depends
 on agy being installed. `codex` is a guarded child program too (`codex_child`, C13), refused
-wherever it is a program, installed or not. A bare `codex` argument of an unknown program is
-a word only where codex's own `text_args` say (`pytest -k codex`, `make codex`), as for agy.
+wherever it is a program, installed or not: agy's `text_args` and install check are agy's only
+for now, so `pytest -k codex` stays refused (#77).
 
 **V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child` in
 unparsed code and `vendor_config` need agy installed (`harness.cli_installed`), or an agy
@@ -500,9 +500,7 @@ terminals are cleaned at every turn's end: nothing runs between turns.
 
 **C13. `codex` is a guarded child CLI, and `.codex` a vendor root, for every session.** As for
 `claude` and `agy` (V23): refused in command position, behind wrappers and runners, and named
-in code the guard cannot read; a plain argument of a parsed command is allowed. An unknown
-program's bare `codex` is a word only where codex's `text_args` say, which are agy's (`pytest
--k codex`, `make codex`): the same allowance, judged by the same code (`guards._text_arg`).
+in code the guard cannot read; a plain argument of a parsed command is allowed.
 
 **C14. A pusher's own git dir is writable in the profile; the layout names it, never the
 tree.** `:workspace` keeps the git dir of the directory Codex runs in read-only, so a worker
