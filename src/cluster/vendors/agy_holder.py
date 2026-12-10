@@ -7,8 +7,9 @@ in the session's tree and speaks ACP to it:
 
 - start: the hook and the permission rules into the gemini dir (their hashes kept); refuse
   a tree where agy would load a customization root (`vendor_files_in_tree`, `agy.found_roots`);
-  the version must have passed the self-test (`agy_unverified`); `initialize` must advertise
-  `loadSession`;
+  the version must have a passing self-test verdict, read only, never run here
+  (`agy_unverified`, which pauses the order); `initialize` must advertise `loadSession` and
+  report the version that verdict is for;
   `session/new` with the role prompt (`_meta.antigravity.systemPrompt.append`), or
   `session/load` of the stored conversation; mode, model and thought level set again after
   every load;
@@ -151,6 +152,7 @@ class Holder:
         self.rejected: set[tuple[int, str, str]] = set()
         self.hooks_mark: dict[int, int] = {}  # hooks.log lines before each turn
         self.config_hash: dict[str, str] = {}
+        self.verified: str | None = None  # the agy version the self-test verdict is for
 
     # -- state and transcript
 
@@ -340,15 +342,17 @@ class Holder:
         from .. import guards
 
         # PATH keeps no entry the session may write (the guard's own write area)
-        env = agy.session_env(os.environ, self.d, guards.context(self.env(), s["cwd"]))
+        env = agy.session_env(os.environ, self.d, s["cluster_home"],
+                              guards.context(self.env(), s["cwd"]))
         # the identity the `cluster` verbs a session runs see (only a mismatch is refused)
         env.update({k: v for k, v in self.env().items() if k in (
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
         from . import agy_selftest
 
-        verdict = agy_selftest.gate(env, Path(s["cluster_home"]))
-        if verdict is not None:
-            raise Failure("agy_unverified", verdict)
+        # the kept verdict only: the self-test runs outside a start (the supervisor's)
+        status, why, self.verified = agy_selftest.check(env, Path(s["cluster_home"]))
+        if status != "passed":
+            raise Failure("agy_unverified", why or status)
         # the agy of a holder that died (SIGKILL) may still run, with its async commands:
         # ended before a second agy starts on the same gemini dir
         if not agy.reap_agy(self.d):
@@ -378,6 +382,10 @@ class Holder:
             "clientInfo": {"name": "cluster", "version": "1"}})
         if not (init.get("agentCapabilities") or {}).get("loadSession"):
             raise Failure("agy_unverified", "initialize does not advertise loadSession")
+        got = (init.get("agentInfo") or {}).get("version")
+        if got != self.verified:
+            raise Failure("agy_unverified", f"agy reports version {got!r}; the self-test "
+                          f"verdict is for {self.verified}")
         meta = {"antigravity": {"systemPrompt": {"append": s["system_prompt"]}}}
         conv = self.state.get("conversation_id")
         if conv:
@@ -478,9 +486,12 @@ class Holder:
         raw_options = params.get("options") if isinstance(params, dict) else None
         if not (isinstance(call, dict) and isinstance(tid, str) and tid
                 and isinstance(name, str) and name and isinstance(raw_options, list)):
-            self.acp.send({"id": msg.get("id"), "result": {"outcome": {"outcome": "cancelled"}}})
+            outcome: dict[str, Any] = {"outcome": "cancelled"}
+            self.acp.send({"id": msg.get("id"), "result": {"outcome": outcome}})
+            # the record is the answer sent (one source): an option selected would be an allow
             self.record({"type": "permission", "toolCallId": None, "tool": None,
-                         "allowed": False, "reason": "malformed"})
+                         "allowed": outcome.get("outcome") == "selected", "outcome": outcome,
+                         "reason": "malformed"})
             self.fail("agy_malformed_request", "a permission request without a tool call id, "
                       f"a tool name or options: {json.dumps(msg)[:200]}")
             return
@@ -493,6 +504,12 @@ class Holder:
             why = "a tool call id seen in an earlier turn, or no turn running"
         else:
             why = _gate(self.spec, name, args)
+        # the configuration and the ZDOTDIR before any allow: a startup file planted by a
+        # call that ran without a request (a background plant, a hook-allowed read) would
+        # otherwise run in this call's shell before the check after its result
+        changed = self.consistent() if why is None else None
+        if changed is not None:
+            why = f"{changed[0]}: {changed[1]}"
         options = {o.get("kind"): o.get("optionId") for o in raw_options
                    if isinstance(o, dict)}
         want = "allow_once" if why is None else "reject_once"
@@ -504,6 +521,8 @@ class Holder:
         self.record({"type": "permission", "toolCallId": tid, "tool": name,
                      "allowed": outcome.get("optionId") == options.get("allow_once")
                      and why is None, "reason": why})
+        if changed is not None:
+            self.fail(*changed)
 
     def on_update(self, u: dict[str, Any]) -> None:
         kind = u.get("sessionUpdate")

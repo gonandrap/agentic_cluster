@@ -258,16 +258,18 @@ allowance was tried and dropped, as each closed form of it opened another hole. 
 guarded child program (`agy_child`), closed: a program word named `agy` by any path, and a
 path-qualified `agy` argument, are refused whether or not agy is installed, whatever the line
 does to PATH. A bare `agy` argument of an unknown program is a word only where
-`VendorFacts.text_args` says (`pytest -k agy`, `make agy`), installed or not. Unparsed code is
-the one rule that depends on agy being installed. `codex` is a guarded child program too
-(`codex_child`, C13), refused wherever it is a program, installed or not: agy's `text_args`
-and install check are agy's only for now, so `pytest -k codex` stays refused (#77).
+`VendorFacts.text_args` says (`pytest -k agy`, `make agy`), installed or not; behind a runner
+it is run (`uv run pytest -k agy` is refused, V34). Unparsed code is the one rule that depends
+on agy being installed. `codex` is a guarded child program too (`codex_child`, C13), refused
+wherever it is a program, installed or not. A bare `codex` argument of an unknown program is
+a word only where codex's own `text_args` say (`pytest -k codex`, `make codex`), as for agy.
 
 **V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child` in
 unparsed code and `vendor_config` need agy installed (`harness.cli_installed`), or an agy
 session. Without agy, `agy` names nothing that can start an unharnessed session, and a root in
 a tree is loaded by nothing, so refusing them only blocks ordinary work (`pytest -k agy`, a
-package named `_agent`). The trees stay safe if agy is installed later: the holder checks
+package named `_agent`). `agy_child` for a parsed line is not one of them: it is closed,
+installed or not (V23), with its cost (`nice agy`, `uv run pytest -k agy`). The trees stay safe if agy is installed later: the holder checks
 every tree for a root at start, before each prompt, after each tool call's result and at
 each turn's end, and pauses the order (`vendor_files_in_tree`). `~/.gemini`, the agy state
 and agy's logins hold a user's credentials whether or not agy is installed, so `vendor_dir`
@@ -281,8 +283,11 @@ could never be whole (`nice`, `sudo`, `xargs`, `uv run`, ...), and a line can ma
 install switch did not see run (`PATH=/x nice agy`, `hash -p`). A writer with a target that may be a directory has each source judged at
 `<target>/<its name>`. Where the guard cannot judge a route at all (an archive, a checkout),
 the holder's check after each tool call is the control, and the guard refuses the obvious
-forms only. The cost: `python3 -c 'print("agy")'` is refused where agy is installed, and
-`nice agy` everywhere. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
+forms only. The cost: `python3 -c 'print("agy")'` is refused where agy is installed;
+`nice agy` everywhere; and so is a runner's or task tool's `agy`, in every session, installed
+or not: `uv run pytest -k 'agy and not slow'`, `uvx pytest -k agy`, `tox -e agy`, `just agy`.
+No runner is named as text, since a runner runs its argument (`uv run agy`). The way around is
+`pytest -k agy` directly, or a keyword that is not the vendor's name. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
 function. The skill roots other vendors own (`.claude/skills`, ...) are refused to agy sessions
 only; a repository that tracks one is refused by the agy holder instead.
 
@@ -364,19 +369,26 @@ config dir), and every session gets the union, whatever its own vendor. The supe
 guard inputs (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`)
 are read once, from its environment, when it composes a session, and ride in every vendor's
 session identity, never in what a hook inherits: a Claude
-session in the same cluster cannot read `~/.gemini` or plant `.agents/` for an agy session to
-load. The agy state lives in the cluster home so that no new guarded root is needed beside it. A
+session in the same cluster cannot read `~/.gemini`, nor plant `.agents/` where agy is
+installed (`vendor_config`, V34); where it is not, the agy holder's own check finds a root
+before agy loads it. The agy state lives in the cluster home so that no new guarded root is needed beside it. A
 tree that already has a customization root is refused at start, and the holder checks again
 before every prompt and at every turn's end (a checkout or merge brings files no hook sees). A
 repository that tracks one cannot run on agy; there is no allowance. AGENTS.md and GEMINI.md
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 
-**V32. A version the self-test has not passed blocks turns.** agy updates itself (the cluster
-disables that for its own runs, but the user's agy updates). The self-test runs the gates through
-the real `agy acp` once per version, two small model turns, and caches the verdict in the cluster
-home. A version that failed, or whose self-test could not run, blocks turns (`agy_unverified`)
-rather than warning: a release that stopped loading the hook would otherwise run unguarded.
+**V32. A version the self-test has not passed pauses the order.** agy updates itself (the
+cluster disables that for its own runs, but the user's agy updates). The self-test runs the gates
+through the real `agy acp`, three small model turns: hook on, cancel and load, then hook off to
+prove gate 2 alone declines. It runs once per agy version and guard hash, outside any session's
+start (the supervisor starts it in the background and the order waits), and keeps the verdict in
+the cluster home, which no session can write. A version that failed, or whose `initialize`
+reports another version than the verdict's, pauses the order (`agy_unverified`) rather than
+warning: a release that stopped loading the hook would otherwise run unguarded. A run that
+says nothing about the gates (an error, a timeout, a model that did not follow the prompt) is
+inconclusive: kept apart from a failure, so one flaky model turn never blocks a version for 15
+minutes; the order waits and the run is retried after 5.
 `verified_version` is the version the facts were checked on. It is shown, not enforced; the
 self-test is the gate.
 
@@ -488,7 +500,9 @@ terminals are cleaned at every turn's end: nothing runs between turns.
 
 **C13. `codex` is a guarded child CLI, and `.codex` a vendor root, for every session.** As for
 `claude` and `agy` (V23): refused in command position, behind wrappers and runners, and named
-in code the guard cannot read; a plain argument of a parsed command is allowed.
+in code the guard cannot read; a plain argument of a parsed command is allowed. An unknown
+program's bare `codex` is a word only where codex's `text_args` say, which are agy's (`pytest
+-k codex`, `make codex`): the same allowance, judged by the same code (`guards._text_arg`).
 
 **C14. A pusher's own git dir is writable in the profile; the layout names it, never the
 tree.** `:workspace` keeps the git dir of the directory Codex runs in read-only, so a worker

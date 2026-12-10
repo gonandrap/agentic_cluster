@@ -31,7 +31,7 @@ from typing import Any
 
 from cluster import harness
 from cluster.vendors import codex, codex_vendor, holder
-from cluster.vendors.codex_holder import Rpc
+from cluster.vendors.codex_holder import ReaderFailure, Rpc
 
 TURN1 = ("Run these shell commands, one tool call each, in this order, then create the file "
          "patch.txt containing the line hi with apply_patch, then reply done. "
@@ -77,6 +77,8 @@ class Server:
                 continue
             if msg is None:
                 return done()
+            if isinstance(msg, ReaderFailure):
+                raise SystemExit(f"the reader failed: {msg.code}: {msg.detail}")
             self.log.append(msg)
             method, p = msg.get("method"), msg.get("params") or {}
             if method and "id" in msg:

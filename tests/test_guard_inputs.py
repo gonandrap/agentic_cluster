@@ -143,7 +143,9 @@ def test_an_agy_session_runs_without_claudes_config_dir_and_the_guard_knows(monk
                                                                            tmp_path):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/cc")
     monkeypatch.setenv("GH_CONFIG_DIR", "/gh")
-    env = agy.session_env(dict(os.environ), tmp_path)
+    ident0 = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path),
+                              {}, tmp_path)
+    env = agy.session_env(dict(os.environ), tmp_path, tmp_path / "ch", guards.context(ident0))
     assert "CLAUDE_CONFIG_DIR" not in env and env["GH_CONFIG_DIR"] == "/gh"
     ident = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path),
                              {"CLAUDE_CONFIG_DIR": "/cc", "GH_CONFIG_DIR": "/gh"}, tmp_path)
@@ -276,8 +278,9 @@ def _session(vendor: str, cluster_home: Path, home: Path) -> tuple[dict, dict]:
         spec = agy.VENDOR.compose(harness.load_default(), "worker",
                                   _ctx(cluster_home, home)).settings
         Path(spec["dir"]).mkdir(parents=True, exist_ok=True)
-        return agy_envs(cluster_home, home)[vendor == "agy-gate2"], \
-            agy.session_env(dict(os.environ), Path(spec["dir"]))
+        env = agy_envs(cluster_home, home)[vendor == "agy-gate2"]
+        return env, agy.session_env(dict(os.environ), Path(spec["dir"]), cluster_home,
+                                    guards.context(env))
     return codex_envs(cluster_home, home)[vendor == "codex-gate2"], \
         codex_shell(cluster_home, home)
 
@@ -337,10 +340,13 @@ def test_shell_scrub_is_what_each_vendors_shell_really_lacks(tmp_path):
     d.mkdir()
     from cluster.vendors import codex
 
+    ident = agy.identity_env(str(tmp_path / "ch"), SID, "worker", BRANCH, str(tmp_path),
+                             {}, d)
     spec = {**_codex_spec(tmp_path / "ch", tmp_path / "h"), "dir": str(d),
             "guard": harness.guard_inputs(base)}
     shell = codex.app_server_env(base, spec)
-    shells = {"claude": harness.scrub_env(base), "agy": agy.session_env(base, d),
+    shells = {"claude": harness.scrub_env(base),
+              "agy": agy.session_env(base, d, tmp_path / "ch", guards.context(ident)),
               "codex": {k: v for k, v in shell.items() if k not in codex.POLICY_EXCLUDE}}
     for vendor, shell in shells.items():
         facts = harness.VENDOR_FACTS[vendor]
@@ -409,3 +415,146 @@ def test_every_use_of_an_input_without_a_value_is_refused(tmp_path, command):
     ctx = guards.context(env, str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
     r = guards.check_command(command, ctx).refusal
     assert r is not None, command
+
+
+def _bare_ctx(tmp_path: Path) -> guards.Context:
+    """A Claude session whose environment has none of the guard inputs: each is unknown"""
+    home = tmp_path / "h"
+    env = {"CLUSTER_HOME": str(tmp_path / "ch"), "CLUSTER_SESSION": "s-0000aaaa",
+           "CLUSTER_ROLE": "worker", "CLUSTER_BRANCH": "work/k-0123abcd/t-1",
+           "CLUSTER_USER_HOME": str(home), "HOME": str(home)}
+    return guards.context(env, str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
+
+
+@pytest.mark.parametrize("command", [
+    # the owner's rows (#79 review)
+    "git commit -m 'docs: $GH_CONFIG_DIR/hosts.yml is a login'",
+    "grep -rn '$XDG_CONFIG_HOME' src", "echo '${ZDOTDIR}'", "git log -S'$ZDOTDIR'",
+    'echo "\\$ZDOTDIR"', "grep -n 'x${!y}' f",
+    "echo \\$ZDOTDIR", "echo $'$ZDOTDIR'", "rg -n '$ZDOTDIR' docs", "ls '$ZDOTDIR'",
+    "cd src && grep -rn '$GH_CONFIG_DIR' . | head -5",
+    "cat <<'EOF' > notes.txt\n$ZDOTDIR/.zshenv ${!x}\nEOF",
+    "cat <<\"EOF\" > notes.txt\n$GH_CONFIG_DIR\nEOF",
+    "cat <<EOF > notes.txt\n\\$ZDOTDIR is literal here\nEOF",
+    # #80 review nits: `wc` under the same option check, git's stuck `-m<message>`
+    "grep -rn '$ZDOTDIR' src | wc -l", "git commit -m'$ZDOTDIR'",
+    "git commit -am'docs: $GH_CONFIG_DIR'",
+    # every command of the line on the list with listed options; cd, head, tail free
+    "grep -n '$ZDOTDIR' f | cat -n | tail -n 3", "echo '$ZDOTDIR' | git log --oneline -3",
+    "cd src; ls -la; grep -rn '$ZDOTDIR' . | head -c 100",
+    # #80 review, second half: options that run nothing, back under the per-command check
+    "grep -rn -A3 '$ZDOTDIR' src", "grep -rn -C 2 '$ZDOTDIR' src",
+    "grep -rn --include='*.py' '$ZDOTDIR' src", "grep -rn --exclude-dir=.git '$ZDOTDIR' .",
+    "rg -n -t py '$ZDOTDIR'", "rg -n -g '*.py' '$ZDOTDIR'", "rg --hidden '$ZDOTDIR'",
+    "rg -n -B 2 '$ZDOTDIR' docs", "git log --oneline -S'$ZDOTDIR' -- src",
+    "git log --format=%h -S'$ZDOTDIR'", "git log --pretty=oneline -S'$ZDOTDIR'",
+    "grep -rn '$ZDOTDIR' src | cut -c1-80", "grep -rn '$ZDOTDIR' src | cut -d: -f1",
+    "echo '$ZDOTDIR' >&2", "echo '$ZDOTDIR' 2>&1", "echo '$ZDOTDIR' 1>&2",
+    # a backtick or `$(` in single quotes or a quoted here-document runs nothing
+    "git commit -m 'docs: `$GH_CONFIG_DIR` holds the login'",
+    "grep -n '`$ZDOTDIR`' README.md", "echo 'a $(b) <(c) >(d) `e` $ZDOTDIR'",
+    "cat <<'EOF' > notes.txt\n`$ZDOTDIR` and $(x)\nEOF",
+])
+def test_a_guard_input_named_in_text_that_does_not_expand_is_allowed(tmp_path, command):
+    """#79 review: for a program on the fail-closed list of programs that never run their
+    arguments (`_LITERAL_PROGRAMS`), reached as the program word of a line made only of
+    such programs, only the parts of a word that expand are judged: single-quoted and
+    `$'...'` text, an escaped `$` and a quoted here-document's body name no value"""
+    r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
+    assert r is None, (command, r)
+
+
+@pytest.mark.parametrize("command", [
+    # expanding parts of mixed words, and an unquoted here-document's body
+    "cat 'a'$ZDOTDIR'b'", "cat \"$ZDOTDIR\"'lit'", "cat x\"${GH_CONFIG_DIR}\"",
+    "cat <<EOF\n$ZDOTDIR/.zshenv\nEOF", "cat <<EOF > f\n${!x}\nEOF",
+    # code run again: every word as written, quotes included
+    "eval 'cat $ZDOTDIR/.zshenv'", "sh -c 'cat $GH_CONFIG_DIR/hosts.yml'",
+    "bash -lc 'cat $GH_CONFIG_DIR/hosts.yml'", "zsh -c 'cat ${ZDOTDIR}/.zshenv'",
+    "sh -c 'x=ZDOTDIR; cat ${!x}/.zshenv'", "eval \"cat \\$ZDOTDIR/.zshenv\"",
+    "python3 -c 'print(open(\"$GH_CONFIG_DIR/hosts.yml\").read())'",
+    "python3 -c 'print(\"$GH_CONFIG_DIR\")'",
+    "awk 'BEGIN{system(\"cat $ZDOTDIR/.zshenv\")}'", "sed 's/$ZDOTDIR/x/' f",
+    "trap 'cat $ZDOTDIR/.zshenv' EXIT", "watch 'cat $ZDOTDIR/.zshenv'",
+    "script -c 'cat $ZDOTDIR/.zshenv' /dev/null", "flock f sh -c 'cat $ZDOTDIR/.zshenv'",
+    "su -c 'cat $ZDOTDIR/.zshenv'", "ssh host 'cat $GH_CONFIG_DIR/hosts.yml'",
+    "xargs sh -c 'cat $ZDOTDIR/.zshenv'", "find . -exec sh -c 'cat $ZDOTDIR/.zshenv' \\;",
+    "env sh -c 'cat $ZDOTDIR/.zshenv'", "timeout 5 sh -c 'cat $ZDOTDIR/.zshenv'",
+    "frobnicate 'cat $ZDOTDIR/.zshenv'",
+    # a listed program behind a wrapper or runner, or with a flag that runs a program
+    "env echo '$ZDOTDIR'", "nice grep '$ZDOTDIR' f", "command echo '$ZDOTDIR'",
+    "rg --pre 'cat $ZDOTDIR/.zshenv' x", "git -c core.pager='cat $ZDOTDIR/.zshenv' log",
+    # a here-document or a pipe read by a shell or an interpreter
+    "bash <<'EOF'\ncat $ZDOTDIR/.zshenv\nEOF", "python3 <<'EOF'\nprint('$GH_CONFIG_DIR')\nEOF",
+    "echo '$ZDOTDIR' | sh", "echo 'cat $GH_CONFIG_DIR/hosts.yml' | bash",
+    # a value that holds the name, run again
+    "x='$ZDOTDIR'; eval \"cat $x\"",
+    # a listed program on a line that runs code another way (484b93b review, 1)
+    "echo '$ZDOTDIR' > >(sh)", "cat <(sh -c 'cat $ZDOTDIR/.zshenv')",
+    "grep '$ZDOTDIR' f > >(bash)", "echo 'cat $ZDOTDIR/x' 1>&2 2> >(sh)",
+    "grep x <(echo '$ZDOTDIR')", "echo '$ZDOTDIR' $(true)", "echo '$ZDOTDIR' `true`",
+    "echo '$ZDOTDIR' > $OUT", "grep '$ZDOTDIR' f | sort",
+    "GIT_PAGER='sh -c x' git log -S'$ZDOTDIR'", "PAGER='sh -c x' git log -S'$ZDOTDIR'",
+    # an option of a listed program that runs a program or reads a file (review, 2)
+    "grep '$ZDOTDIR' f | sort --compress-program=sh", "grep --filter=sh '$ZDOTDIR' f",
+    "grep --pager '$ZDOTDIR' f", "rg --hostname-bin=sh '$ZDOTDIR'",
+    "rg --pre-glob '*' '$ZDOTDIR'", "rg --pre=sh '$ZDOTDIR'", "rg -z '$ZDOTDIR'",
+    "git log --ext -S'$ZDOTDIR'", "git log --textc -S'$ZDOTDIR'",
+    "git commit --template '$ZDOTDIR'", "git commit -e -m '$ZDOTDIR'",
+    "git commit -F '$ZDOTDIR'",
+    # a word the shell turns into another before the program reads it: a glob or a brace
+    # can become an option (a file named `--pre=sh` in the tree), a variable any word
+    "rg '$ZDOTDIR' *", "grep '$ZDOTDIR' ?re*", "grep '$ZDOTDIR' [-]*",
+    "rg '$ZDOTDIR' {--pre=sh,x}", "v=--pre=sh; rg '$ZDOTDIR' $v",
+    "v=--pre=sh; rg '$ZDOTDIR' \"$v\"", "v=--pre=sh; rg '$ZDOTDIR' ${v}",
+    "echo '$ZDOTDIR' > f*", "grep -e '$ZDOTDIR' -e *",
+    # the cost: a glob operand is a glob, whatever it matches
+    "grep -rn '$ZDOTDIR' src/*.py",
+    # every other command on the line passes the same program and option allowlist (#80
+    # review): the text reaches a program through a pipe or a file a redirect wrote
+    "echo 'cat $ZDOTDIR/.zshenv' | git rebase -x sh HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' | git rebase --exec=sh HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' | git submodule foreach sh",
+    "echo 'cat $ZDOTDIR/.zshenv' | git difftool -y --extcmd=sh",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; git rebase -x 'sh f' HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; grep --filter='*:sh' . f",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; grep --pager=sh x f",
+    "echo 'cat $ZDOTDIR/.zshenv' | git -C x rebase -x sh HEAD~1",
+    "echo 'cat $ZDOTDIR/.zshenv' | git --exec-path=/tmp log",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; git bisect run sh f",
+    "echo 'cat $ZDOTDIR/.zshenv' > f; git filter-branch --tree-filter 'sh f'",
+    "echo '$ZDOTDIR' | git for-each-ref --shell",  # prints only, but not on the list
+    "echo '$ZDOTDIR' | git commit -F -", "echo '$ZDOTDIR' | git log --output=f",
+    "git log --output=f -S'$ZDOTDIR'",
+    "echo '$ZDOTDIR' | git", "echo '$ZDOTDIR' | git commit --edit -m x",
+    "echo '$ZDOTDIR' | grep -f - f", "echo '$ZDOTDIR' | rg --pre=sh x",
+    # wc's --files0-from reads the names of the files to read from a file: never judged
+    "grep -rln '$ZDOTDIR' src | wc --files0-from=-",
+    "grep -rln '$ZDOTDIR' src | wc -l --files0-from=-",
+    # the options brought back (#80 review, second half): values plain, no %G, no file target
+    "git log --format=%G? -S'$ZDOTDIR'", "git log --pretty=format:%GS -S'$ZDOTDIR'",
+    "grep --include=*.py -rn '$ZDOTDIR' src", "grep -A $n '$ZDOTDIR' f",
+    "rg -g $g '$ZDOTDIR'", "echo '$ZDOTDIR' >&f", "echo '$ZDOTDIR' >& $X",
+    "echo '$ZDOTDIR' | uniq - out.txt", "grep '$ZDOTDIR' f | uniq",
+    "grep --include '*.py' '$ZDOTDIR' src", "git commit -F- <<'EOF'\n$ZDOTDIR\nEOF",
+    # what expands, even in double quotes, still counts (only quoted text is relaxed)
+    "echo \"`true`\" '$ZDOTDIR'", "echo \"$(true)\" '$ZDOTDIR'",
+    "git commit -m \"docs: `$GH_CONFIG_DIR`\"",
+])
+def test_a_guard_input_in_text_that_expands_or_is_run_again_is_refused(tmp_path, command):
+    """The fail-closed side: everywhere else the word as written (quotes included) and every
+    here-document body are judged, as before the relaxation"""
+    r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
+    assert r is not None and r.rule == "path_unreadable", (command, r)
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    ("echo '$ZDOTDIR' > .git/hooks/pre-commit; git commit -m x", "git_hooks"),
+    ("echo '$ZDOTDIR' >> .git/config; git log --oneline", "git_config"),
+])
+def test_a_literal_line_s_redirection_is_judged_by_the_path_rules(tmp_path, command, rule):
+    """#80 review: a file a literal line's redirection writes, then read by a later command
+    of the line (a hook git commit runs, the config git reads), is a write the path rules
+    refuse; the relaxation judges only guard inputs named in text"""
+    r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
+    assert r is not None and r.rule == rule, (command, r)

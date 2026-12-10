@@ -214,9 +214,11 @@ def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
     monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_AGY_STATE", str(state))
     fake = FakeAgy(state)
-    cache = agy.agy_root(cluster_home) / "selftest" / f"{agy.VERIFIED_VERSION}.json"
+    from cluster.vendors import agy_selftest
+
+    cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION)
     cache.parent.mkdir(parents=True)
-    cache.write_text(json.dumps({"passed": True}))
+    cache.write_text(json.dumps({"version": agy.VERIFIED_VERSION, "passed": True}))
     yield fake
     for d in agy.agy_root(cluster_home).glob("k-*/s-*"):
         (d / "stop").write_text("")

@@ -65,10 +65,40 @@ def test_guard_refuses_codex_wherever_it_refuses_claude(cluster_home):
             assert _bash(s, command) is not None, command
         assert _bash(s, f"python3 -c \"import os; os.system('{name} -p hi')\"") == want
         assert _bash(s, f"{name} exec hi") == want
-        # an unknown program's later words are read as a command, as for claude on main; agy's
-        # `text_args` make `pytest -k agy` text (agy-acp), not yet codex's (#77)
-        if name != "agy":
-            assert _bash(s, f"pytest -k {name}") == want
+        # an unknown program's later words are read as a command, as for claude on main;
+        # agy's and codex's `text_args` make `pytest -k <name>` text
+        assert _bash(s, f"pytest -k {name}") == (want if name == "claude" else None)
+
+
+TEXT_ARGS = ["pytest -k codex", "pytest -k codex tests/", "pytest -m codex", "py.test -k codex",
+             "make codex", "make -j2 codex",
+             # a wrapper (`nice`) runs the line it wraps, judged as that line; names fold
+             "nice pytest -k codex", "pytest -k CODEX"]
+STILL_RUN = ["uv run pytest -k codex", "pytest -k codex ./codex",
+             "pytest codex", "pytest -x codex", "foo -k codex", "make * codex", "make ?* codex",
+             "pytest * -k codex", "pytest -k codex *", "v=x; make $v codex", "xargs codex",
+             "nice codex", "foo codex", "make codex; codex exec hi", "pytest -k ./codex",
+             "pytest -k /opt/homebrew/bin/codex"]
+
+
+@pytest.mark.parametrize("command", TEXT_ARGS)
+def test_codex_is_text_where_its_text_args_say(cluster_home, command):
+    """codex's `VendorFacts.text_args` are agy's: an unknown program's `codex` is a word only
+    there (`pytest -k codex`); the same line with `agy` is judged the same"""
+    s = spec(cluster_home)
+    assert dict(harness.VENDOR_FACTS["codex"].text_args) == dict(
+        harness.VENDOR_FACTS["agy"].text_args)
+    assert _bash(s, command) is None
+    assert _bash(s, command.replace("codex", "agy").replace("CODEX", "AGY")) is None
+
+
+@pytest.mark.parametrize("command", STILL_RUN)
+def test_codex_is_run_everywhere_else(cluster_home, command):
+    """Fail closed: behind a runner, a path, another option, or words the shell turns into
+    others, an unknown program's `codex` is run"""
+    s = spec(cluster_home)
+    assert _bash(s, command) == "codex_child", command
+    assert _bash(s, command.replace("codex", "agy")) is not None, command
 
 
 def test_every_session_is_kept_from_the_codex_login_and_dirs(cluster_home):

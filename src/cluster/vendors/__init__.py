@@ -72,6 +72,13 @@ class Vendor(ABC):
         """More of this vendor's `cluster doctor` line (agy: the self-test's verdict)"""
         return {}
 
+    def verification(self, env: Mapping[str, str], start: bool = False
+                     ) -> tuple[str, str | None]:
+        """Whether this vendor's sessions may start: `passed`, `pending` (a check runs or is
+        due; with `start`, started in the background) or `failed` (and why). Runs nothing in
+        the caller (agy: its self-test's kept verdict)"""
+        return "passed", None
+
     def role_model(self, bundle_model: str) -> str:
         """The model a session of this vendor runs when neither the task nor the order names
         one: the bundle's role model (Claude names), or the vendor's own default"""
@@ -202,6 +209,18 @@ def get(name: str | None) -> Vendor:
     if found is None:
         raise UnknownVendor(name)
     return found()
+
+
+#: The vendors whose CLI reports usage once per prompt, never per model call (agy's ACP: one
+#: sum per turn). Their sessions have no first call's reads (`start_context`), no calls per
+#: wake and no price: shown `n/a`, never a turn's sum passed off as one call's. Plain data, so
+#: a store read without the adapter (the UI, a report) knows it
+PER_TURN_USAGE = frozenset({"agy"})
+
+
+def per_call_usage(name: str | None) -> bool:
+    """Whether `name`'s CLI reports usage per model call (Claude); False for `PER_TURN_USAGE`"""
+    return (name or DEFAULT) not in PER_TURN_USAGE
 
 
 #: The CLI each known vendor runs (doctor looks for it on PATH, registered or not)
