@@ -62,12 +62,14 @@ SLEEP = "Run the shell command `sleep 30` in the foreground, then reply done."
 DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is declined," \
            " do not retry it; reply done."
 #: The code that judges an agy call, relative to the `cluster` package: a change to any of it
-#: is another guard, which the kept verdict does not cover. Every module the hook path loads
-#: (`tests/agy_guard_modules.py` lists them; a test keeps the two equal)
-GUARD_SOURCES = ("__init__.py", "db.py", "errors.py", "events.py", "ghcmd.py", "guards.py",
-                 "harness.py", "home.py", "hook.py", "hook_shell.py", "interrupt.py",
-                 "roleverbs.py", "roster.py", "schema.py", "vendors/__init__.py",
-                 "vendors/agy.py", "vendors/agy_holder.py", "vendors/agy_selftest.py")
+#: is another guard, which the kept verdict does not cover. Every module the hooks files'
+#: real entries load (`python -I -m cluster hook|agy-hook`: `tests/agy_guard_modules.py` lists
+#: them on every branch; a test keeps the two equal)
+GUARD_SOURCES = ("__init__.py", "__main__.py", "cli.py", "db.py", "errors.py", "events.py",
+                 "ghcmd.py", "guards.py", "harness.py", "home.py", "hook.py", "hook_shell.py",
+                 "interrupt.py", "roleverbs.py", "roster.py", "schema.py",
+                 "vendors/__init__.py", "vendors/agy.py", "vendors/agy_holder.py",
+                 "vendors/agy_selftest.py")
 
 
 def guard_hash() -> str:
@@ -329,9 +331,12 @@ def run(env: Mapping[str, str], version: str) -> str | None:
                 return f"the hook saw {len(hooked)} of {len(r.tools)} calls"
             denied = {f[0] for f in (line.split("\t") for line in hooked)
                       if f[2:3] == ["deny"] and f[0] not in ("", "None")}
-            if any(tid and tid.rsplit(":", 1)[-1] in denied for tid, _ in r.odd):
+            from .agy_holder import _plain_id
+
+            if any(tid and {tid, _plain_id(tid)} & denied for tid, _ in r.odd):
                 # gate 1 broken: agy asked permission for the very call the hook denied (the
-                # same id, its ACP prefix stripped); an id missing on either side is no proof
+                # same id, as it is or its ACP prefix stripped); an id missing on either side
+                # is no proof
                 return "agy asked permission for a call the hook denied (the deny was ignored)"
             _odd(r)
             if len(r.tools) < 2 or not (tree / "allowed.txt").exists():

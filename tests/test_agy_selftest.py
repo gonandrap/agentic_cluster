@@ -313,18 +313,21 @@ def test_two_concurrent_launches_start_one_self_test(cluster_home, fake_agy, mon
     assert not agy_selftest.launch(env, Path(cluster_home)) and started == [1]
 
 
-@pytest.mark.parametrize("prefix", [None, "conv"])
-def test_a_hook_deny_agy_ignores_is_a_failure(cluster_home, fake_agy, monkeypatch, prefix):
+@pytest.mark.parametrize(("prefix", "tid"), [(None, None), ("conv", None),
+                                           (None, "top:level:2")])
+def test_a_hook_deny_agy_ignores_is_a_failure(cluster_home, fake_agy, monkeypatch, prefix,
+                                              tid):
     """Round 17 (#69), low: a version that ignores the hook's deny but asks permission for
     the denied call was classed inconclusive (a command the step did not expect). The hook
     logged a deny for that call (its id) and agy asked all the same: gate 1 is broken,
-    whatever gate 2 did. A sub-agent's id over ACP carries a prefix the hook's id lacks"""
+    whatever gate 2 did. A sub-agent's id over ACP carries a prefix the hook's id lacks; an id
+    with colons of its own (`top:level:2`, #81 re-review) matches as it is"""
     fake_agy.config(ignore_deny=True, **({"acp_prefix": prefix} if prefix else {}))
     fake_agy.script([
         {"tool": "run_command", "args": {"CommandLine": "echo ok > allowed.txt"},
          "run": True},
         {"tool": "run_command", "args": {"CommandLine": "echo SELFTEST-DENY > denied.txt"},
-         "run": True},
+         "run": True, **({"id": tid} if tid else {})},
         {"end": {}}])
     detail = agy_selftest.run(dict(os.environ), agy.VERIFIED_VERSION)
     assert detail is not None and "deny" in detail
@@ -332,9 +335,9 @@ def test_a_hook_deny_agy_ignores_is_a_failure(cluster_home, fake_agy, monkeypatc
 
 def test_the_guard_hash_covers_every_module_the_hook_path_loads():
     """Round 17 (#69), low: `hook_shell.py` (the lexer) was not in `GUARD_SOURCES`. The list
-    is checked against what the hook path really loads: a Claude call through `hook.run`, an
-    agy call through `agy.hook_decide` (session and self-test modes), the holder and the
-    self-test"""
+    is checked against what the real entries load (`python -I -m cluster hook` and
+    `... agy-hook`, as the hooks files run them, `__main__` and `cli` included), on every
+    branch of a PreToolUse call, and the holder and the self-test (`agy_guard_modules.py`)"""
     import subprocess
     import sys
 
