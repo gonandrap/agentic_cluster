@@ -72,6 +72,13 @@ class Vendor(ABC):
         """More of this vendor's `cluster doctor` line (agy: the self-test's verdict)"""
         return {}
 
+    def verification(self, env: Mapping[str, str], start: bool = False
+                     ) -> tuple[str, str | None]:
+        """Whether this vendor's sessions may start: `passed`, `pending` (a check runs or is
+        due; with `start`, started in the background) or `failed` (and why). Runs nothing in
+        the caller (agy: its self-test's kept verdict)"""
+        return "passed", None
+
     def role_model(self, bundle_model: str) -> str:
         """The model a session of this vendor runs when neither the task nor the order names
         one: the bundle's role model (Claude names), or the vendor's own default"""

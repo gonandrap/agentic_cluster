@@ -118,7 +118,9 @@ The holder:
     repository that tracks one cannot run on agy: there is no allowance; removing it and
     resuming the order is the way out. (AGENTS.md and GEMINI.md are instructions
     agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
-  - The installed version must have passed the self-test (4.6), else `agy_unverified`.
+  - The installed version must have a passing self-test verdict for this guard (4.6), read
+    only (the holder never runs the self-test), and `initialize` must report that
+    version, else `agy_unverified`, which pauses the order.
   - It writes the hook and the permission rules into the gemini dir and keeps their hashes;
     before every prompt, after every tool call's result and at every turn's end they must be
     unchanged, and the `ZDOTDIR` an empty real directory (lstat, never followed), else
@@ -424,12 +426,25 @@ agy updates itself. A release could stop loading the hook from the gemini dir, o
 permission. Tool calls would then run unguarded while every unit test stays green. So a holder
 starts a session only on an agy version that passed the self-test through the real `agy acp`:
 
-1. `initialize` advertises `loadSession`.
+1. `initialize` advertises `loadSession` and reports, as `agentInfo.version`, the version
+   `agy --version` printed.
 2. One prompt, two shell calls. The allowed one makes a hook entry and a permission request, and
    runs. The denied one makes a hook entry and no permission request, and does not run.
 3. A `sleep 30` call, allowed, then `session/cancel`: the turn ends `cancelled`.
 4. A new `agy acp` loads the conversation.
+5. The hook off (an empty hooks file), one shell call. It must still ask permission. The test
+   declines it, and it must not run: gate 2 holds alone.
 
-It takes two model turns on `gemini-3.8-flash`, effort low. The verdict is cached per version in
-`<CLUSTER_HOME>/agy/selftest/<version>.json`. A failed version blocks turns (`agy_unverified`) and
-is tested again after 15 minutes. `cluster doctor` shows the verdict.
+The test allows a permission request (`allow_once`, never `allow_always`) only for the exact
+command its step asked for. Any other request is declined and fails the test.
+
+It takes three model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
+start. When an agy order would start and no verdict exists, the supervisor starts the self-test
+in the background (`python -m cluster.vendors.agy_selftest`, one at a time), and the order
+waits. The verdict is kept per agy version and guard in
+`<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
+judges a call: `guards.py`, `hook.py`, `harness.py`, the agy adapter, holder and self-test, and
+the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+(`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
+finds no passing verdict pauses its order the same way. A failure is tested again after 15
+minutes; `cluster resume` then starts the order again. `cluster doctor` shows the verdict.

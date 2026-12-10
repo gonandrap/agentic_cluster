@@ -131,7 +131,7 @@ STOP_GRACE_S = 20.0
 #: treats it as a crashed Claude session (resumed, within the role's respawns)
 PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
                      "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
-                     "agy_tool_call_reused", "agy_still_running"})
+                     "agy_tool_call_reused", "agy_still_running", "agy_unverified"})
 
 #: The cluster's agy state, a directory of the cluster home
 STATE_DIR = FACTS.state_dirs[0]
@@ -756,16 +756,28 @@ class Agy(Vendor):
     verified_version = VERIFIED_VERSION
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
-        """The version these facts were verified on, and the installed version's self-test:
-        `passed`, `failed: <why>` (turns blocked), or `not run` (the first holder runs it)"""
+        """The version these facts were verified on, and the installed version's self-test
+        for this guard: `passed`, `failed: <why>` (turns blocked), or `not run` (the
+        supervisor starts it when an agy order would start)"""
         from .. import home
-        from .agy_selftest import state
+        from .agy_selftest import guard_hash, state
 
         version, rec = state(env, Path(_home(env) or home.cluster_home()))
         verdict = ("not run" if not rec else "passed" if rec.get("passed")
                    else f"failed: {rec.get('detail')}")
         return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
-                "selftest_version": version}
+                "selftest_version": version, "selftest_guard": guard_hash()}
+
+    def verification(self, env: Mapping[str, str], start: bool = False
+                     ) -> tuple[str, str | None]:
+        from .. import home
+        from .agy_selftest import check, launch
+
+        cluster_home = Path(_home(env) or home.cluster_home())
+        status, why, _ = check(env, cluster_home)
+        if status == "pending" and start:
+            launch(env, cluster_home)
+        return status, why
 
     def check_model(self, model: str) -> bool:
         return MODEL_NAME.fullmatch(model) is not None

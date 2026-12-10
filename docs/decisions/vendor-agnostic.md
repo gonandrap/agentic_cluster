@@ -376,11 +376,14 @@ repository that tracks one cannot run on agy; there is no allowance. AGENTS.md a
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 
-**V32. A version the self-test has not passed blocks turns.** agy updates itself (the cluster
-disables that for its own runs, but the user's agy updates). The self-test runs the gates through
-the real `agy acp` once per version, two small model turns, and caches the verdict in the cluster
-home. A version that failed, or whose self-test could not run, blocks turns (`agy_unverified`)
-rather than warning: a release that stopped loading the hook would otherwise run unguarded.
+**V32. A version the self-test has not passed pauses the order.** agy updates itself (the
+cluster disables that for its own runs, but the user's agy updates). The self-test runs the gates
+through the real `agy acp`, three small model turns: hook on, cancel and load, then hook off to
+prove gate 2 alone declines. It runs once per agy version and guard hash, outside any session's
+start (the supervisor starts it in the background and the order waits), and keeps the verdict in
+the cluster home, which no session can write. A version that failed, or whose `initialize`
+reports another version than the verdict's, pauses the order (`agy_unverified`) rather than
+warning: a release that stopped loading the hook would otherwise run unguarded.
 `verified_version` is the version the facts were checked on. It is shown, not enforced; the
 self-test is the gate.
 

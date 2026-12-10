@@ -525,6 +525,16 @@ class Supervisor:
         oid = o["order_id"]
         if limited(conn, oid, now):
             return "waiting_limit"
+        v = vendors.for_teardown(o)
+        if v is not None:
+            # the vendor's own check (agy: its self-test), never run inside a session's start:
+            # started in the background, the order waits; a failure pauses it
+            status, why = v.verification(os.environ if self.rt.env is None else self.rt.env,
+                                         start=True)
+            if status == "pending":
+                return "waiting_verification"
+            if status != "passed":
+                return self._unverified(conn, oid, f"{v.name}_unverified", why or status, now)
         attempts_key = _key(oid, "setup")
         try:
             clones.setup_clone(conn, oid, self.config.source(o), config=self.rt.claude_config,
@@ -556,6 +566,10 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
+                if exc.code == "agy_unverified":
+                    # the holder's own check failed (the verdict changed since the above):
+                    # it paused the order, no start is spent
+                    return {"paused": exc.code}
                 held = note_start_failure(conn, oid, exc.code, exc.detail, now)
                 if held is not None:
                     return {"limit": held["code"], "until": held["until"]}
@@ -568,6 +582,17 @@ class Supervisor:
                                     now=now)
             qs.put(conn, attempts_key, None)
         return {"running": lead}
+
+    def _unverified(self, conn: sqlite3.Connection, oid: str, rule: str, detail: str,
+                    now: float) -> dict[str, Any]:
+        """The order pauses for good (`rule`), with one `guard_refused` event naming why, as a
+        holder's own pause does; `cluster resume` starts it again (a new verdict is checked)"""
+        with db.write(conn):
+            if capply.pause_for_good(conn, order_row(conn, oid), rule, now):
+                events.append_for_order(conn, "guard_refused", oid, ts=now, failure_id=None,
+                                        session_id=None, rule=rule, tool=None,
+                                        detail=detail[:300])
+        return {"paused": rule, "detail": detail[:200]}
 
     def _lead_start_failed(self, conn: sqlite3.Connection, oid: str, code: str,
                            now: float) -> dict[str, Any]:

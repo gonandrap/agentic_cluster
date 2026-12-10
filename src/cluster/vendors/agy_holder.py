@@ -7,8 +7,9 @@ in the session's tree and speaks ACP to it:
 
 - start: the hook and the permission rules into the gemini dir (their hashes kept); refuse
   a tree where agy would load a customization root (`vendor_files_in_tree`, `agy.found_roots`);
-  the version must have passed the self-test (`agy_unverified`); `initialize` must advertise
-  `loadSession`;
+  the version must have a passing self-test verdict, read only, never run here
+  (`agy_unverified`, which pauses the order); `initialize` must advertise `loadSession` and
+  report the version that verdict is for;
   `session/new` with the role prompt (`_meta.antigravity.systemPrompt.append`), or
   `session/load` of the stored conversation; mode, model and thought level set again after
   every load;
@@ -151,6 +152,7 @@ class Holder:
         self.rejected: set[tuple[int, str, str]] = set()
         self.hooks_mark: dict[int, int] = {}  # hooks.log lines before each turn
         self.config_hash: dict[str, str] = {}
+        self.verified: str | None = None  # the agy version the self-test verdict is for
 
     # -- state and transcript
 
@@ -347,9 +349,10 @@ class Holder:
             "CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH")})
         from . import agy_selftest
 
-        verdict = agy_selftest.gate(env, Path(s["cluster_home"]))
-        if verdict is not None:
-            raise Failure("agy_unverified", verdict)
+        # the kept verdict only: the self-test runs outside a start (the supervisor's)
+        status, why, self.verified = agy_selftest.check(env, Path(s["cluster_home"]))
+        if status != "passed":
+            raise Failure("agy_unverified", why or status)
         # the agy of a holder that died (SIGKILL) may still run, with its async commands:
         # ended before a second agy starts on the same gemini dir
         if not agy.reap_agy(self.d):
@@ -379,6 +382,10 @@ class Holder:
             "clientInfo": {"name": "cluster", "version": "1"}})
         if not (init.get("agentCapabilities") or {}).get("loadSession"):
             raise Failure("agy_unverified", "initialize does not advertise loadSession")
+        got = (init.get("agentInfo") or {}).get("version")
+        if got != self.verified:
+            raise Failure("agy_unverified", f"agy reports version {got!r}; the self-test "
+                          f"verdict is for {self.verified}")
         meta = {"antigravity": {"systemPrompt": {"append": s["system_prompt"]}}}
         conv = self.state.get("conversation_id")
         if conv:
