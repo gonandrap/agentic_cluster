@@ -159,6 +159,17 @@ def test_a_link_outside_the_write_area_into_a_temp_root_stays_outside(layout):
         assert edit.refusal and edit.refusal.rule == "write_outside", rel
 
 
+def test_a_tool_write_with_dotdot_after_a_link_is_refused_if_either_reading_refuses(layout):
+    """`<tmp>/lnk/../x` with `lnk -> home/sub`: lexically the temp root's `x`, physically the
+    home's `x` (a tool resolving `..` after the link writes there): refused"""
+    c = _ctx(layout)
+    Path(layout["home"], "sub").mkdir()
+    Path(layout["tmp"], "lnk").symlink_to(f"{layout['home']}/sub")
+    assert _write(f"{layout['tmp']}/lnk/../x", c) == "write_outside"
+    assert _write(f"{layout['tmp']}/lnk/x", c) == "write_outside"
+    assert _write(f"{layout['tmp']}/x", c) is None
+
+
 def test_a_link_from_the_real_root_back_out_is_refused(layout):
     c = _ctx(layout)
     Path(layout["root"], "private", "tmp", "up").symlink_to("..")
