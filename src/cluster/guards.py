@@ -222,6 +222,9 @@ RULES: dict[str, str] = {
                        "guarded path",
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
+    "signal_sender": "a signal to processes the guard cannot name (pkill, killall, kill of 0, "
+                     "a negative pid, $PPID, $$ or a computed pid): it could stop the hook "
+                     "that guards every session; kill a job (%1), $! or a literal pid",
     "claude_child": "an unharnessed claude session: in code the guard cannot read, the name "
                     "counts wherever it stands; put such code in a file",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
@@ -860,6 +863,9 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"mcp-oauth-tokens\.json|\.credentials\.json", re.I)),
     ("credentials", re.compile(r"find-(generic|internet)-password|dump-keychain", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
+    # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`)
+    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
+                                 r"(?![\w-])", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
 )
@@ -873,7 +879,7 @@ _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|filter-branch)\b", re.I)
+                           r"jarvis|claude|filter-branch|p?kill|killall5?)\b", re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
@@ -1068,7 +1074,14 @@ def _brace_paths(w: Word, home: str) -> list[str] | None:
 
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
-                               "receive-pack", "upload-pack", "security"})
+                               "receive-pack", "upload-pack", "security", "kill", "pkill",
+                               "killall", "killall5", "xkill", "skill", "snice", "fuser",
+                               "launchctl", "systemctl"})
+#: Programs that signal processes chosen by a pattern or a name: what they reach cannot be
+#: judged, so they are refused whatever their arguments
+_PATTERN_KILLERS = frozenset({"pkill", "killall", "killall5", "xkill", "skill", "snice"})
+#: `launchctl` subcommands that stop or signal a service
+_LAUNCHCTL_KILL = frozenset({"kill", "bootout", "stop", "remove", "unload", "kickstart"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -1383,6 +1396,49 @@ def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
     if len(name) < 3 or not name.startswith("--"):
         return None
     return next((o for o in options if o.startswith(name)), None)
+
+
+#: A `kill` target the guard can name: a job (`%1`, `%+`, `%%`, `%name`) or `$!`, the last
+#: background job of the same shell
+_KILL_JOB = re.compile(r"%(?:\d+|[+%-]|[\w.][\w.-]*)")
+_KILL_LAST = frozenset({"$!", '"$!"', "${!}", '"${!}"'})
+
+
+def _kill_rule(args: list[Word], tail_opaque: bool) -> Refusal | None:
+    """`kill` only of targets the guard can name: a job, `$!`, or a literal pid above 1.
+    Refused: 0 (the process group), a negative pid (a group, -1: every process), `$PPID`, `$$`,
+    and any word it cannot read (`$(pgrep ...)`, `$x`, a glob), or targets from stdin
+    (`pgrep x | xargs kill`)"""
+    if tail_opaque:
+        return Refusal("signal_sender", "kill with targets the guard cannot read")
+    if args and not args[0].opaque and (args[0].text in ("-l", "-L", "--list", "--help")
+                                        or args[0].text.startswith("-l")):
+        return None  # lists signal names
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w.opaque:
+            break
+        if w.text == "--":
+            i += 1
+            break
+        if w.text in ("-s", "-n", "--signal"):
+            i += 2
+            continue
+        if i == 0 and w.text.startswith("-") and len(w.text) > 1:
+            i += 1  # the signal: `-9`, `-KILL`, `-SIGTERM`, `-s9`
+            continue
+        break
+    for w in args[i:]:
+        if w.raw in _KILL_LAST:
+            continue
+        if w.opaque or w.glob:
+            return Refusal("signal_sender", f"kill {w.raw}: a target the guard cannot read")
+        t = w.text
+        if _KILL_JOB.fullmatch(t) or (re.fullmatch(r"[1-9]\d*", t) and int(t) > 1):
+            continue
+        return Refusal("signal_sender", f"kill {w.raw}")
+    return None
 
 
 def _guarded_program(text: str) -> bool:
@@ -1848,6 +1904,18 @@ class _Checker:
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
+        if prog in _PATTERN_KILLERS:
+            return Refusal("signal_sender", f"{prog} signals processes by pattern or name"), cwd
+        if prog == "kill":
+            return _kill_rule(args, tail_opaque), cwd
+        if prog == "fuser" and any(w.opaque or (w.text.startswith("-") and "k" in w.text)
+                                   for w in args):
+            return Refusal("signal_sender", "fuser -k"), cwd
+        if prog == "systemctl" and any(w.opaque or _fold(w.text) == "kill" for w in args):
+            return Refusal("signal_sender", "systemctl kill"), cwd
+        if prog == "launchctl" and args and (args[0].opaque
+                                             or _fold(args[0].text) in _LAUNCHCTL_KILL):
+            return Refusal("signal_sender", f"launchctl {args[0].raw}"), cwd
         if prog == "claude" or "claude/versions/" in _fold(head.text):
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
