@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 import homeguard
 import pytest
+from fakes.fake_agy import FakeAgy
 from fakes.fake_claude import FakeClaude
 from fakes.fake_gh import FakeGh
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
@@ -17,7 +19,7 @@ from cluster import db
 from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
-BLOCKED = ("claude", "gh")
+BLOCKED = ("claude", "gh", "agy")
 SERIAL_RUN = "uv run pytest -n 0 -m serial"
 
 
@@ -186,3 +188,23 @@ def fake_gh(tmp_path, monkeypatch) -> FakeGh:
     monkeypatch.setenv("FAKE_GH_STATE", str(state))
     monkeypatch.delenv("GH_REPO", raising=False)
     return FakeGh(state)
+
+
+@pytest.fixture
+def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
+    """The fake `agy` first on PATH, with its own state. At the end every fake and every agy
+    holder of the test is gone"""
+    from cluster.vendors import agy
+
+    state = tmp_path / "fake-agy"
+    monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_AGY_STATE", str(state))
+    fake = FakeAgy(state)
+    yield fake
+    for d in agy.agy_root(cluster_home).glob("k-*/s-*"):
+        (d / "stop").write_text("")
+    fake.kill_all()
+    deadline = time.monotonic() + 20
+    while any(agy.alive(d) for d in agy.agy_root(cluster_home).glob("k-*/s-*")):
+        assert time.monotonic() < deadline, "an agy holder outlived its test"
+        time.sleep(0.05)

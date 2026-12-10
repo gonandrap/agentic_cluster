@@ -53,13 +53,13 @@ def test_several_redirection_targets_are_each_judged(w, command):
 @pytest.mark.parametrize("command", [
     "cat ${HOME%/}/.ssh/id_ed25519", "cat ${HOME:+$HOME}/.ssh/id_ed25519",
     'cat "${HOME:-x}/.claude/.credentials.json"',
-    "cat ~-/.ssh/id_ed25519", "a=(~/.ssh/id_ed25519); cat $a",
-    "x=${HOME%/}; cat $x/.ssh/id_ed25519", "declare -a a=(~/.ssh/id_ed25519); cat ${a[0]}",
-    "a=(~/.ssh/id_ed25519); cat ${a[@]}", "cat ${!x}", "cp ${HOME%/}/.ssh/id_ed25519 /tmp/k",
+    "cat ~-/.ssh/id_ed25519", "a=(~); cat $a/.ssh/id_ed25519",
+    "x=${HOME%/}; cat $x/.ssh/id_ed25519", "declare -a a=(~); cat ${a[0]}/.ssh/id_ed25519",
+    "a=(~); cat ${a[@]}/.ssh/id_ed25519", "cat ${!x}", "cp ${HOME%/}/.ssh/id_ed25519 /tmp/k",
     "env cat ${HOME%/}/.ssh/id_ed25519", "cat < ${HOME%/}/.ssh/id_ed25519",
     "echo x > ${HOME%/}/.ssh/authorized_keys", "ls ${d%/}", "cd ~-",
     "dd if=${HOME%/}/.ssh/id_ed25519", "export X=${HOME%/}; cat $X/.ssh/id_ed25519",
-    "declare X=${HOME:-}; cat $X/.ssh/id_ed25519", "local -a a=(~/.ssh/id_ed25519); cat $a"])
+    "declare X=${HOME:-}; cat $X/.ssh/id_ed25519", "local -a a=(~); cat $a/.ssh/id_ed25519"])
 def test_an_expansion_that_can_reach_any_place_unseen_is_refused(w, command):
     assert w.bash(command) == "path_unreadable", command
 
@@ -142,3 +142,11 @@ def test_a_glob_with_an_empty_range_is_judged_not_a_crash(w):
     """`[6-1]` once raised out of the guard (a refusal for any line holding one)"""
     assert w.bash("ls src/[6-1]x") is None
     assert w.bash(f"cat {w.home}/.ssh/[z-a]*") is not None
+
+
+@pytest.mark.parametrize("command", [
+    'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
+    'for f in "${files[@]}"; do cat "$f"; done', 'a=(src/*.py); wc -l "${a[@]}"'])
+def test_an_array_value_is_unseen_at_its_use(w, command):
+    """The cost of following no array: its value, used as an argument, is unseen"""
+    assert w.bash(command) == "path_unreadable", command

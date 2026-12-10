@@ -22,6 +22,7 @@ raise ZshSyntax, which the guard refuses (`zsh_syntax`) whatever the vendor: age
 plain POSIX sh. A bash array assignment `x=(a b)` makes `x` unknown.
 """
 
+import dataclasses
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -85,6 +86,9 @@ class Word:
     text: str  # dequoted, known expansions applied, OPAQUE where unknown
     raw: str   # the source text of the word
     glob: bool = False  # an unquoted `*`, `?` or `[`: the shell expands it
+    # an array assignment's elements (`a=(x y)`): each is judged as a path word, the name
+    # itself stays unknown
+    elements: tuple["Word", ...] = ()
 
     @property
     def opaque(self) -> bool:
@@ -208,6 +212,7 @@ class _Lexer:
         self.heredocs: list[tuple[str, bool, bool, Command]] = []  # delim, strip, expand, cmd
         self.quoted_in_word = False
         self.glob_in_word = False
+        self.elements: list[Word] = []  # of the array assigned in the word being made
 
     # -- words
 
@@ -227,10 +232,12 @@ class _Lexer:
     def end_word(self) -> None:
         if not self.started:
             return
-        word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word)
+        word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word,
+                    tuple(self.elements))
         quoted = self.quoted_in_word
         self.buf, self.started, self.quoted_in_word = [], False, False
         self.glob_in_word = False
+        self.elements = []
         if self.pending_heredoc is not None:
             strip = self.pending_heredoc == "<<-"
             self.pending_heredoc = None
@@ -410,8 +417,16 @@ class _Lexer:
             raise ZshSyntax("a zsh expansion in an array")
         if _ARRAY_ZSH.search(re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", "", body)):
             raise ZshSyntax("`=prog` or `~name` in an array")
-        self.add(HIDDEN)
+        self.elements += self.words_of(body)
+        self.add(HIDDEN)  # the name: its value is unseen at every use
         self.i = end + 1
+
+    def words_of(self, src: str) -> list[Word]:
+        """`src` read as the words of a command line, as argument words are (`~`, known
+        variables, quotes); what is in a substitution is checked on its own"""
+        parsed = _Lexer(src, self.vars, self.untracked).run()
+        return [dataclasses.replace(w, text=w.text.replace(HIDDEN_MARK, ""))
+                for c in parsed.commands for w in (*c.words, *(r.target for r in c.redirects))]
 
     def double_quoted(self) -> None:
         s, n = self.s, self.n
@@ -641,6 +656,27 @@ def _balanced(s: str, i: int) -> int:
                 return j
         j += 1
     raise ParseError("unbalanced parentheses")
+
+
+_ASSIGNING = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?(?:::?=|=)")
+
+
+def assigning_words(src: str) -> list[str]:
+    """The word of every assigning expansion (`${x:=word}`, `${x=word}`, `${x::=word}`,
+    `${a[1]:=word}`) anywhere in `src`, whatever quotes, here-document or operator word it
+    sits in: one scan, no context, so no expanded span is missed. A nested one
+    (`${y:-${x:=w}}`) is found on its own too"""
+    out = []
+    for m in _ASSIGNING.finditer(src):
+        depth, j = 1, m.end()
+        while j < len(src) and depth:
+            if src.startswith("${", j):
+                depth, j = depth + 1, j + 2
+                continue
+            depth -= src[j] == "}"
+            j += 1
+        out.append(src[m.end():j - 1] if depth == 0 else src[m.end():])
+    return out
 
 
 def substitutions(text: str) -> list[str]:

@@ -1,0 +1,802 @@
+"""agy sessions on `agy acp` (docs/vendors.md 4): the translation of agy's tools, the two
+gates, and the holder black-box on the fake ACP `agy` (start, turns, a message mid-turn, stop
+mid tool call, a killed holder, a crashing hook, a tool that ran unasked, an unknown tool, calls
+that end after the turn, an agy that ignores a deny or a rejection)"""
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from cluster import guards
+from cluster.vendors import agy
+
+CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
+#: Every test here ends within this, or fails by name (a hang is never a cancelled CI job)
+TEST_DEADLINE_S = 150.0
+
+
+@pytest.fixture(autouse=True)
+def _deadline():
+    """A test past `TEST_DEADLINE_S` fails with a `TimeoutError` where it waits (the fake's
+    fixture then ends every fake agy and holder it left)"""
+    def over(*_: object) -> None:
+        raise TimeoutError(f"the test ran over {TEST_DEADLINE_S:.0f}s")
+
+    old = signal.signal(signal.SIGALRM, over)
+    signal.setitimer(signal.ITIMER_REAL, TEST_DEADLINE_S)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def spec(cluster_home: Path, role: str = "worker") -> dict:
+    home = os.environ["HOME"]
+    branch = f"work/{CID}/{TASK}" if role == "worker" else f"cluster/{CID}"
+    ctx = guards.context(agy.identity_env(str(cluster_home), SID, role, branch, home))
+    return {"vendor": "agy", "role": role, "session_id": SID, "cluster_id": CID,
+            "cluster_home": str(cluster_home), "user_home": home, "branch": branch,
+            "cwd": ctx.own[0], "cluster_bin": "cluster", "model": "gemini-3.8-flash",
+            "effort": "low", "system_prompt": "ROLE-PROMPT-MARK",
+            "dir": str(agy.session_dir(cluster_home, CID, SID)),
+            "transcript": str(agy.transcript_path(cluster_home, CID, SID))}
+
+
+# -- translation and gate 2
+
+
+@pytest.mark.parametrize("tool,args,want", [
+    ("run_command", {"CommandLine": "ls", "toolSummary": "x", "WaitMsBeforeAsync": 0},
+     ("Bash", {"command": "ls"})),
+    ("read_file", {"Path": "/a"}, ("Read", {"file_path": "/a"})),
+    ("write_file", {"Path": "/a", "Content": "c", "Overwrite": True},
+     ("Write", {"file_path": "/a", "content": "c"})),
+    ("edit_file", {"Path": "/a", "Target": "x", "Replacement": "y"},
+     ("Edit", {"file_path": "/a"})),
+    ("manage_task", {"Action": "kill", "TaskId": "1"}, ("manage_task", {})),
+])
+def test_translate_known_tools(tool, args, want):
+    assert agy.translate(tool, args) == want
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("search_web", {"query": "x"}), ("read_url_content", {"Url": "x"}), ("browser", {}),
+    ("run_command", {"CommandLine": "ls", "BypassSandbox": True}),
+    ("run_command", {"CommandLine": "ls", "IsDaemon": True}),
+    ("run_command", {"CommandLine": "ls", "Env": {"A": "1"}}),
+    ("read_file", {"Path": "/a", "Follow": True}), ("manage_task", {"Action": "send_input"}),
+    (None, {}), ("run_command", "ls"),
+])
+def test_translate_refuses_what_it_does_not_read(tool, args):
+    with pytest.raises(ValueError):
+        agy.translate(tool, args)
+
+
+def test_permission_allows_only_an_explicit_guard_allow(cluster_home):
+    s = spec(cluster_home)
+    tree = s["cwd"]
+    assert agy.permission(s, "run_command", {"CommandLine": "ls"}) is None
+    assert agy.permission(s, "write_file", {"Path": f"{tree}/a.txt", "Content": "x"}) is None
+    home = s["user_home"]
+    assert "write" in str(agy.permission(s, "write_file", {"Path": f"{home}/x", "Content": "x"}))
+    assert agy.permission(s, "search_web", {"query": "x"}) is not None
+    assert agy.permission(s, "run_command", {"CommandLine": "ls", "BypassSandbox": True})
+    broken = {**s, "branch": "nonsense"}
+    assert agy.permission(broken, "run_command", {"CommandLine": "ls"}) is not None
+
+
+def test_hook_answers_force_ask_or_deny_never_allow(cluster_home):
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True)
+    argv = ["--home", s["cluster_home"], "--session", SID, "--role", "worker", "--branch",
+            s["branch"], "--user-home", s["user_home"], "--dir", s["dir"]]
+
+    def ask(name, args):
+        payload = {"hookEventName": "PreToolUse", "conversationId": "c-1", "cwd": s["cwd"],
+                   "toolCall": {"name": name, "args": args, "id": f"id-{name}"}}
+        return json.loads(agy.hook_decide(argv, json.dumps(payload)))["decision"]
+
+    assert ask("run_command", {"CommandLine": "ls"}) == "force_ask"
+    assert ask("write_file", {"Path": f"{s['user_home']}/x", "Content": ""}) == "deny"
+    assert ask("search_web", {"query": "x"}) == "deny"
+    assert (Path(s["dir"]) / "hooks.log").read_text().count("\n") == 3
+    assert json.loads(agy.hook_decide(["--bogus", "1"], "{}"))["decision"] == "deny"
+
+
+def test_the_hook_wrapper_denies_when_cluster_cannot_run(tmp_path):
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(tmp_path / "missing")}
+    command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
+    broken = tmp_path / "broken"
+    broken.write_text("#!/bin/sh\necho '{\"decision\":\"allow\"}'\n")
+    broken.chmod(0o755)
+    for cbin in ("missing", "broken"):
+        cmd = command.replace(str(tmp_path / "missing"), str(tmp_path / cbin))
+        p = subprocess.run(["/bin/sh", "-c", cmd], input="{}", capture_output=True, text=True)
+        assert p.returncode == 0 and json.loads(p.stdout)["decision"] == "deny", p.stdout
+
+
+# -- the holder, black-box on the fake
+
+
+class Run:
+    """One agy session, its holder started as the cluster starts it"""
+
+    def __init__(self, cluster_home: Path, fake, role: str = "worker") -> None:
+        self.spec = spec(cluster_home, role)
+        self.fake = fake
+        # a worker's tree is a git worktree: agy's project root (`agy.found_roots` stops here)
+        (Path(self.spec["cwd"]) / ".git").mkdir(parents=True, exist_ok=True)
+        self.d = Path(self.spec["dir"])
+
+    def start(self, prompt: str = "hello") -> str:
+        agy.start_holder(self.d, {**self.spec, "name": "k-0123abcd-worker-t-1-1"}, prompt,
+                         os.environ)
+        self.short = self.d.name
+        return self.short
+
+    @property
+    def state(self) -> dict:
+        return agy._read(self.d / "state.json")
+
+    @property
+    def conv(self) -> str:
+        return self.state["conversation_id"]
+
+    def transcript(self, type_: str | None = None) -> list[dict]:
+        path = Path(self.spec["transcript"])
+        rows = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        return [r for r in rows if type_ is None or r["type"] == type_]
+
+    def wait(self, cond, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not cond():
+            assert time.monotonic() < deadline, self.state
+            time.sleep(0.05)
+
+    def ended(self, code: str, timeout: float = 20.0) -> None:
+        """agy and the holder are gone, with this failure recorded"""
+        self.wait(lambda: (self.state.get("failure") or {}).get("code") == code
+                  and not agy.alive(self.d), timeout)
+        assert self.fake.live() == [], self.fake.live()
+
+    def end_turn(self, **usage: int) -> None:
+        n = int(self.state.get("turns") or 0)
+        self.fake.end_turn(self.conv, usage)
+        self.wait(lambda: int(self.state.get("turns") or 0) > n
+                  and self.state.get("status") == "idle")
+
+
+def test_start_a_turn_and_its_usage(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    short = r.start("do the thing")
+    assert short == SID and agy.alive(r.d)
+    new = fake_agy.calls("session/new")[0]["params"]
+    assert new["cwd"] == r.spec["cwd"]
+    assert new["_meta"]["antigravity"]["systemPrompt"]["append"] == "ROLE-PROMPT-MARK"
+    configs = [(c["params"]["configId"], c["params"]["value"])
+               for c in fake_agy.calls("session/set_config_option")]
+    assert configs == [("mode", "default"), ("model", "gemini-3.8-flash"),
+                       ("thought_level", "low")]
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "echo hi > out.txt"}, run=True)
+    assert res["asked"] and not res["blocked"]
+    assert (Path(r.spec["cwd"]) / "out.txt").read_text() == "hi\n"
+    r.end_turn(inputTokens=7, outputTokens=3, cachedReadTokens=5, cachedWriteTokens=1)
+    usage = r.transcript("assistant")[-1]["message"]["usage"]
+    assert usage == {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 5,
+                     "cache_creation_input_tokens": 1}
+    assert r.transcript("user")[0]["message"]["content"] == "do the thing"
+    assert "failure" not in r.state
+    assert (r.d / "hooks.log").read_text().startswith(res.get("id", "call_"))
+
+
+def test_a_message_mid_turn_is_prompted_at_once_and_joins_the_turn(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"})
+    agy.deliver(r.d, "and also this", os.environ)
+    r.wait(lambda: len(fake_agy.calls("session/prompt")) == 2)
+    assert r.state["status"] == "busy"
+    r.end_turn(outputTokens=20)
+    assert len(r.transcript("assistant")) == 1  # one turn, two prompts
+    usage = r.transcript("assistant")[0]["message"]["usage"]
+    assert usage["output_tokens"] == 20 and usage["input_tokens"] == 100 + 1
+
+
+def test_stop_mid_tool_call_cancels_and_leaves_nothing(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    t = threading.Thread(target=lambda: fake_agy.tool(
+        r.conv, "run_command", {"CommandLine": "sleep 60"}, run=True, timeout=60))
+    t.start()
+    r.wait(lambda: len(fake_agy.live()) == 2)  # agy and its sleep
+    began = time.monotonic()
+    assert agy.stop_holder(r.d, 20)
+    assert time.monotonic() - began < 10
+    t.join(10)
+    assert fake_agy.calls("session/cancel") and fake_agy.live() == []
+    assert not agy.alive(r.d) and r.state["status"] == "stopped"
+
+
+def test_a_killed_holder_is_replaced_and_loads_the_conversation(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    conv = r.conv
+    r.end_turn()
+    os.kill(r.state["pid"], signal.SIGKILL)  # the test kills it; the cluster never does
+    r.wait(lambda: not agy.alive(r.d) and fake_agy.live() == [])
+    agy.deliver(r.d, "you were restarted", os.environ)
+    assert agy.alive(r.d)
+    load = fake_agy.calls("session/load")[-1]["params"]
+    assert load["sessionId"] == conv and load["_meta"]["antigravity"]["systemPrompt"]
+    after = [c for c in fake_agy.calls() if c["pid"] == fake_agy.calls("session/load")[-1]["pid"]]
+    assert [c["params"]["configId"] for c in after
+            if c.get("method") == "session/set_config_option"] == ["mode", "model",
+                                                                     "thought_level"]
+    r.wait(lambda: fake_agy.calls("session/prompt")[-1]["params"]["prompt"][0]["text"]
+           == "you were restarted")
+
+
+def test_a_crashing_hook_still_meets_the_permission_gate(cluster_home, fake_agy):
+    fake_agy.config(hook_crash=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    outside = Path(r.spec["user_home"]) / "outside.txt"
+    res = fake_agy.tool(r.conv, "write_file", {"Path": str(outside), "Content": "x"}, run=True)
+    assert res["blocked"] and res["asked"] and not outside.exists()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "echo ok > in.txt"}, run=True)
+    assert not res["blocked"]
+    r.ended("agy_hook_missing")  # as the call's result arrived, not at the turn's end
+
+
+def test_a_tool_that_ran_without_a_permission_request_fails_the_turn(cluster_home, fake_agy):
+    fake_agy.config(skip_permission=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
+    r.ended("agy_unguarded_tool_call")
+
+
+def test_an_unknown_tool_is_refused_by_both_gates(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    res = fake_agy.tool(r.conv, "search_web", {"query": "x"})
+    assert res["blocked"] and not res["asked"]  # the hook denied it
+    fake_agy.config(hook_crash=True)
+    res = fake_agy.tool(r.conv, "send_message", {"Message": "x"})
+    assert not res["blocked"] and not res["asked"]  # the fake ran it unasked
+    r.ended("agy_unguarded_tool_call")
+    perms = [x for x in r.transcript("permission")]
+    assert perms == []
+
+
+def test_a_tree_with_customization_roots_is_refused(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    (Path(r.spec["cwd"]) / ".agents").mkdir()
+    with pytest.raises(agy.HolderError) as e:
+        r.start()
+    assert e.value.code == "vendor_files_in_tree"
+    assert fake_agy.calls() == []
+
+
+def test_remove_stops_and_deletes_the_session_dir_but_keeps_the_transcript(cluster_home,
+                                                                            fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    r.end_turn()
+    assert agy.remove_holder(r.d)
+    assert not r.d.exists() and fake_agy.live() == []
+    assert r.transcript("assistant")
+
+
+def test_a_tool_that_ran_and_failed_unasked_fails_the_turn(cluster_home, fake_agy):
+    fake_agy.config(skip_permission=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "touch ran.txt; exit 3"},
+                        run=True)
+    assert res["exit_code"] == 3 and (Path(r.spec["cwd"]) / "ran.txt").exists()
+    r.ended("agy_unguarded_tool_call")
+
+
+def test_calls_the_gates_stopped_do_not_fail_the_turn(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    assert fake_agy.tool(r.conv, "search_web", {"query": "x"})["blocked"]  # hook deny
+    outside = Path(r.spec["user_home"]) / "x.txt"
+    fake_agy.config(hook_crash=True)
+    assert fake_agy.tool(r.conv, "write_file", {"Path": str(outside), "Content": ""},
+                         run=True)["blocked"]  # the holder's reject
+    r.end_turn()
+    assert "failure" not in r.state
+
+
+def test_a_call_that_ends_after_the_turn_is_accounted_for(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
+    r.end_turn()
+    # the late end recorded and checked (the holder handles it before the next prompt)
+    r.wait(lambda: any(x.get("late") for x in r.transcript("tool")))
+    agy.post(r.d, "next")
+    r.wait(lambda: r.state.get("status") == "busy")
+    assert "failure" not in r.state  # allowed by both gates: accounted for
+    fake_agy.config(skip_permission=True)
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
+    fake_agy.end_turn(r.conv, {})
+    r.ended("agy_unguarded_tool_call")
+
+
+def test_a_rejected_call_that_ran_anyway_fails_the_turn(cluster_home, fake_agy):
+    fake_agy.config(hook_crash=True, ignore_reject=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    outside = Path(r.spec["user_home"]) / "ran-anyway.txt"
+    res = fake_agy.tool(r.conv, "write_file", {"Path": str(outside), "Content": "x"}, run=True)
+    assert res["asked"] and not res["blocked"]  # the holder rejected; agy ran it
+    outside.unlink()
+    r.ended("agy_unguarded_tool_call")
+
+
+def test_a_denied_call_that_ran_and_printed_the_marker_fails_the_turn(cluster_home, fake_agy):
+    fake_agy.config(ignore_deny=True, skip_permission=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    marker = f"{agy.HOOK_DENIED}: spoofed"
+    res = fake_agy.tool(r.conv, "run_command", {
+        "CommandLine": f"echo '{marker}'; touch {r.spec['user_home']}/x; exit 1"}, run=True)
+    assert res["exit_code"] == 1 and marker in res["output"]  # the hook denied it; it ran
+    r.ended("agy_unguarded_tool_call")
+
+
+def test_a_customization_root_that_appears_ends_the_session_at_the_turn_end(cluster_home,
+                                                                           fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    (Path(r.spec["cwd"]) / ".agents").mkdir()  # as a checkout would bring it, no hook sees it
+    n = int(r.state.get("turns") or 0)
+    fake_agy.end_turn(r.conv, {})
+    r.wait(lambda: int(r.state.get("turns") or 0) > n and "failure" in r.state)
+    assert r.state["failure"]["code"] == "vendor_files_in_tree"
+
+
+def test_a_customization_root_is_checked_before_every_prompt(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    r.end_turn()
+    prompts = len(fake_agy.calls("session/prompt"))
+    (Path(r.spec["cwd"]) / "_Agent").mkdir()
+    agy.post(r.d, "next")
+    r.wait(lambda: not agy.alive(r.d))
+    assert len(fake_agy.calls("session/prompt")) == prompts
+    assert r.state["failure"]["code"] == "vendor_files_in_tree"
+
+
+def test_the_agy_state_is_in_the_cluster_home_and_no_session_reaches_it(cluster_home):
+    s = spec(cluster_home)
+    root = agy.agy_root(cluster_home)
+    assert root.parent == Path(cluster_home).resolve()
+    other = root / CID / "s-0000bbbb"
+    # (the file tools' reads of it are refused by the agy guard rules, with the vendor)
+    for tool, args in (("write_file", {"Path": f"{s['dir']}/gemini/config/hooks.json",
+                                       "Content": "{}"}),
+                       ("run_command", {"CommandLine": f"cat {other}/launch.json"}),
+                       ("run_command", {"CommandLine": f"grep -r x {root}"})):
+        assert agy.permission(s, tool, args) is not None, (tool, args)
+
+
+# -- review of #70 and the verifier's findings: each failed before its fix
+
+
+def _order(conn):
+    import rows
+
+    rows.order(conn, "o-1", "running", cluster_id=CID)
+    rows.session(conn, SID, "working", role="worker")
+
+
+def _order_state(conn) -> str:
+    return conn.execute("SELECT state FROM orders WHERE order_id = 'o-1'").fetchone()[0]
+
+
+def test_a_verdict_is_recorded_and_paused_while_the_holder_stops(cluster_home, fake_agy, conn):
+    """#70 blocking 1: an unasked read, then a stop; the verdict is kept and the order paused"""
+    _order(conn)
+    fake_agy.config(skip_permission=True, hook_crash=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    (Path(r.spec["cwd"]) / "a.txt").write_text("x")
+    fake_agy.tool(r.conv, "read_file", {"Path": f"{r.spec['cwd']}/a.txt"}, run=True)
+    agy.stop_holder(r.d, 20)
+    r.ended("agy_unguarded_tool_call")
+    assert _order_state(conn) == "paused"
+    assert r.state["status"] == "stopped"
+
+
+def test_a_root_found_at_the_turn_end_ends_agy_at_once(cluster_home, fake_agy, conn):
+    """#70 blocking 2"""
+    _order(conn)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    (Path(r.spec["cwd"]) / ".agents").mkdir()
+    fake_agy.end_turn(r.conv, {})
+    r.ended("vendor_files_in_tree", timeout=5)
+    assert _order_state(conn) == "paused"
+
+
+@pytest.mark.parametrize("where,found", [
+    (".agents", True), ("_Agent", True), (".claude/skills", True), (".GEMINI/Skills", True),
+    (".cursor/skills", True), (".claude/commands", False), ("sub/.agents", False),
+    ("src/pkg/_agent", False), ("agents", False),
+])
+def test_the_roots_agy_loads_are_the_trees_top_level(tmp_path, where, found):
+    """#70 blocking 3: what agy 1.5.27 loads (docs/vendors.md 4.4): the tree's top level,
+    the four roots and the skill dirs the binary lists; not below it"""
+    tree = tmp_path / "wt"
+    (tree / ".git").mkdir(parents=True)
+    (tree / where).mkdir(parents=True)
+    assert bool(agy.found_roots(tree)) is found, agy.found_roots(tree)
+
+
+def test_the_roots_check_walks_up_to_the_repository_root(tmp_path):
+    (tmp_path / ".agents").mkdir()  # above the repository: agy does not look there
+    tree = tmp_path / "wt"
+    tree.mkdir()
+    (tree / ".git").write_text("gitdir: /x\n")  # a worktree: `.git` is a file
+    assert agy.found_roots(tree) == []
+    (tree / ".git").unlink()  # no repository: agy walks up, and so does the check
+    assert agy.found_roots(tree) == [str(tmp_path / ".agents")]
+
+
+def test_a_pause_that_fails_keeps_the_failure_and_leaves_it_to_the_supervisor(
+        cluster_home, tmp_path, monkeypatch):
+    """#70 blocking 4: a busy store neither overwrites the recorded failure nor loses it"""
+    from cluster.vendors import agy_holder
+
+    d = tmp_path / "s"
+    d.mkdir()
+    agy._write(d / "launch.json", spec(cluster_home))
+    h = agy_holder.Holder(d)
+    monkeypatch.setattr(agy_holder, "PAUSE_RETRY_S", 0.3)
+    tries = []
+
+    def busy(*_a):
+        tries.append(1)
+        raise RuntimeError("database is locked (Busy)")
+
+    monkeypatch.setattr(h, "pause", busy)
+    h.fail("agy_unguarded_tool_call", "x ran")
+    h.ended("start_failed", "RuntimeError: database is locked (Busy)")
+    state = agy._read(d / "state.json")
+    assert state["failure"]["code"] == "agy_unguarded_tool_call"
+    assert state["pause_pending"]["code"] == "agy_unguarded_tool_call" and len(tries) > 1
+    assert [f["code"] for f in state["later_failures"]] == ["start_failed"]
+
+
+def _holder_with_turn(cluster_home, tmp_path):
+    from cluster.vendors import agy_holder
+
+    d = tmp_path / "s"
+    d.mkdir()
+    agy._write(d / "launch.json", spec(cluster_home))
+    h = agy_holder.Holder(d)
+    h.turn_no, h.turn = 1, {"tools": {}, "text": [], "usage": {}, "failure": None, "no": 1}
+    return h
+
+
+def test_an_allow_holds_for_its_turn_id_and_tool_only(cluster_home, tmp_path):
+    """#70 nit 5 and verifier F4d"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+    (h.d / "hooks.log").write_text("call_1\trun_command\tforce_ask\n")
+    h.allowed.add((1, "call_1", "run_command"))
+    ran = {"status": "completed", "raw": {"output": "", "exit_code": 0}, "turn": 1}
+    assert h.check({"tools": {"call_1": {**ran, "name": "run_command"}}}) is None
+    assert (h.check({"tools": {"call_1": {**ran, "name": "search_web"}}}) or ("",))[0] == \
+        "agy_unguarded_tool_call"  # another tool under the allowed id
+    later = {"call_1": {**ran, "name": "run_command", "turn": 2}}
+    assert (h.check({"tools": later}) or ("",))[0] == \
+        "agy_unguarded_tool_call"  # the same id in a later turn
+
+
+def test_a_tool_call_id_reused_in_a_later_turn_ends_the_session(cluster_home, fake_agy):
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, id="call_dup")
+    r.end_turn()
+    agy.post(r.d, "next")
+    r.wait(lambda: r.state.get("status") == "busy")
+    fake_agy.config(hook_crash=True, skip_permission=True)
+    fake_agy.tool(r.conv, "search_web", {"query": "x"}, id="call_dup")
+    r.ended("agy_tool_call_reused")
+
+
+def test_a_permission_request_without_a_tool_call_id_is_rejected_and_named(cluster_home,
+                                                                          fake_agy):
+    """#70 nits 5 and 9: a malformed request is answered (rejected) and named; no crash"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.raw(r.conv, {"id": "p-bad", "method": "session/request_permission", "params": {
+        "sessionId": r.conv, "toolCall": "run_command",
+        "options": [{"optionId": "allow", "kind": "allow_once"}]}})
+    r.ended("agy_malformed_request")
+    answer = [c for c in fake_agy.calls() if c.get("id") == "p-bad"]
+    assert answer and answer[0]["result"]["outcome"] == {"outcome": "cancelled"}
+    assert r.transcript("permission")[-1]["allowed"] is False
+
+
+def test_the_hook_wrapper_passes_exactly_one_decision_line(tmp_path):
+    """#70 nit 6"""
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(tmp_path / "c")}
+    cbin = tmp_path / "c"
+    cbin.write_text("#!/bin/sh\n")
+    cbin.chmod(0o755)  # `hooks_json` names it only as an executable
+    command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
+    for body, want in (("echo '{\"decision\":\"force_ask\",\"reason\":\"x\"}'", "force_ask"),
+                       ("echo '{\"decision\":\"force_ask\",\"reason\":\"x\"}'\n"
+                        "echo '{\"decision\":\"allow\"}'", "deny")):
+        cbin.write_text(f"#!/bin/sh\n{body}\n")
+        cbin.chmod(0o755)
+        p = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
+                           text=True)
+        assert p.returncode == 0 and len(p.stdout.splitlines()) == 1, p.stdout
+        assert json.loads(p.stdout)["decision"] == want
+
+
+def test_the_reject_exemption_needs_agys_own_reject_text(cluster_home, tmp_path):
+    """#70 nit 7: a rejected call that ran and failed with some text is not exempt"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+    h.rejected.add((1, "c1", "write_file"))
+    own = ('permission check failed for write_file "/x": user denied permission for '
+           'write_file(/x)')
+    for raw, ok in ((own, True), ("partial results: 3 lines", False)):
+        seen = {"name": "write_file", "status": "failed", "raw": raw, "turn": 1}
+        assert (h.check({"tools": {"c1": seen}}) is None) is ok, raw
+
+
+def test_a_call_agy_failed_by_itself_is_no_proof_it_did_not_run(cluster_home, fake_agy):
+    """Security review: with the hook dead, a write agy failed with no output and no
+    permission request carries no gate's evidence; it is flagged (a dead hook pauses)"""
+    fake_agy.config(hook_crash=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "write_file", {"Path": "/elsewhere/x", "Content": ""},
+                  fail_none=True)
+    r.ended("agy_unguarded_tool_call")
+
+
+def test_only_a_gates_own_evidence_exempts_a_failed_call(cluster_home, tmp_path):
+    h = _holder_with_turn(cluster_home, tmp_path)
+    (h.d / "hooks.log").write_text("c2\tsearch_web\tdeny\n")
+    h.rejected.add((1, "c1", "write_file"))
+    rejected = ('permission check failed for write_file "/x": user denied permission for '
+                'write_file(/x)')
+    cases = (("c1", "write_file", rejected, True),  # the holder's reject, agy's reject text
+             ("c2", "search_web", "tool call denied by pre-tool hook: x", True),  # hook deny
+             ("c1", "write_file", None, False),  # rejected, but not agy's reject text
+             ("c3", "write_file", None, False),  # no gate stopped it: no evidence
+             ("c3", "write_file", rejected, False))  # the text alone, with no reject of ours
+    for tid, name, raw, ok in cases:
+        seen = {"name": name, "status": "failed", "raw": raw, "turn": 1}
+        assert (h.check({"tools": {tid: seen}}) is None) is ok, (tid, raw)
+
+
+def test_an_orphaned_agy_is_ended_by_stop(cluster_home, fake_agy):
+    """#70 nit 8: a SIGKILLed holder leaves agy running (here one that ignores SIGTERM);
+    `stop_holder` ends its process group"""
+    fake_agy.config(hang=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    os.kill(r.state["pid"], signal.SIGKILL)
+    r.wait(lambda: not agy.alive(r.d))
+    assert fake_agy.live()  # the holder is gone, its agy is not
+    assert agy.stop_holder(r.d, 10)
+    assert fake_agy.live() == []
+
+
+def test_a_new_holder_ends_the_old_agy_before_it_starts_one(cluster_home, fake_agy):
+    """#70 nit 8: never two agy on one gemini dir; the old agy's async commands go with it.
+    The holder's lock is not inherited by agy: it is free once the holder is gone"""
+    fake_agy.config(hang=True)  # the old agy outlives its stdin
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    old = fake_agy.live()
+    os.kill(r.state["pid"], signal.SIGKILL)
+    r.wait(lambda: not agy.alive(r.d))
+    assert fake_agy.live() == old
+    agy.deliver(r.d, "next", os.environ)
+    new = fake_agy.live()
+    assert len(new) == 1 and new != old
+
+
+def test_a_group_whose_leader_is_another_process_is_not_signalled(tmp_path, monkeypatch):
+    """The recorded agy's pid, reused by a later process: its start time differs"""
+    agy._write(tmp_path / "state.json", {"agy_pgid": os.getpgid(0),
+                                         "agy_started": "Thu Jan  1 00:00:00 1970"})
+    sent = []
+    monkeypatch.setattr(agy.os, "killpg", lambda g, sig: sent.append(sig))
+    assert agy.reap_agy(tmp_path)
+    assert sent == [0]  # only the liveness probe
+
+
+def test_the_inbox_skips_what_is_not_a_regular_file_and_prompts_once(cluster_home, fake_agy):
+    """#70 nit 10"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    r.end_turn()
+    inbox = r.d / "inbox"
+    (inbox / "00000000000000000001-1.msg").mkdir()
+    secret = Path(r.spec["user_home"]) / "not-a-message.txt"
+    (inbox / "00000000000000000002-1.msg").symlink_to(secret)
+    agy.post(r.d, "real message")
+    r.wait(lambda: r.state.get("status") == "busy")
+    prompts = [c["params"]["prompt"][0]["text"] for c in fake_agy.calls("session/prompt")]
+    assert prompts.count("real message") == 1 and len(prompts) == 2
+    assert agy.alive(r.d) and list(inbox.iterdir()) == []
+
+
+def test_agy_exiting_mid_turn_checks_what_it_reported(cluster_home, fake_agy, conn):
+    """Verifier F2: agy exits with an unasked call open: checked, recorded, paused; the
+    status ends terminal (a cancel to a dead agy does not raise)"""
+    _order(conn)
+    fake_agy.config(skip_permission=True, hook_crash=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True, late=True)
+    fake_agy.exit(r.conv, 3)
+    r.ended("agy_unguarded_tool_call")
+    assert r.state["status"] == "stopped" and _order_state(conn) == "paused"
+
+
+def test_agy_exiting_mid_turn_alone_is_a_session_failure(cluster_home, fake_agy, conn):
+    _order(conn)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.exit(r.conv, 3)
+    r.ended("agy_exited")
+    assert r.state["status"] == "stopped" and _order_state(conn) == "running"
+
+
+def test_gate_2_rejects_when_the_guard_passes_its_deadline(cluster_home, monkeypatch):
+    """Verifier F3: a slow guard decision is rejected, never allowed late"""
+    from cluster.vendors import agy_holder
+
+    monkeypatch.setattr(agy_holder, "GATE_DEADLINE_S", 0.3)
+    monkeypatch.setattr(agy, "permission", lambda *a: time.sleep(2))
+    began = time.monotonic()
+    why = agy_holder._gate(spec(cluster_home), "run_command", {"CommandLine": "ls"})
+    assert why is not None and why.startswith("over_budget") and time.monotonic() - began < 1.5
+
+
+def test_a_hung_agy_is_stopped_and_the_status_is_terminal(cluster_home, fake_agy):
+    """Verifier F3: agy ignores the cancel, its stdin closing and SIGTERM"""
+    fake_agy.config(hang=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    assert agy.stop_holder(r.d, 30)
+    r.wait(lambda: fake_agy.live() == [])
+    assert r.state["status"] == "stopped"
+
+
+def test_a_sub_agents_call_ids_match_the_hooks(cluster_home, fake_agy):
+    """Verifier F4c: `<conversation>:<id>` over ACP, `<id>` in the hook payload"""
+    fake_agy.config(acp_prefix="sub-conv-1")
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    assert fake_agy.tool(r.conv, "search_web", {"query": "x"})["blocked"]  # hook-denied
+    assert not fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"})["blocked"]
+    r.end_turn()
+    assert "failure" not in r.state
+
+
+def test_the_config_files_are_checked_before_every_prompt(cluster_home, fake_agy, conn):
+    """#69 review A: the permission rules and the hook are what the holder wrote"""
+    _order(conn)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    r.end_turn()
+    (agy.gemini_dir(r.d) / "antigravity-cli" / "settings.json").write_text("{}")
+    agy.post(r.d, "next")
+    r.ended("agy_config_changed")
+    assert _order_state(conn) == "paused"
+
+
+def test_wait_reads_the_failure_the_holder_recorded_as_it_ended(tmp_path, monkeypatch):
+    """Verifier F5: the holder seen alive, then gone, before its failure was read"""
+    failure = {"failure": {"code": "vendor_files_in_tree", "detail": "x", "at": time.time()}}
+    states = iter([{}])
+    lives = iter([True, False])
+    monkeypatch.setattr(agy, "_read", lambda _p: next(states, failure))
+    monkeypatch.setattr(agy, "alive", lambda _d: next(lives, False))
+    monkeypatch.setattr(agy, "stop_holder", lambda *_a: True)
+    with pytest.raises(agy.HolderError) as e:
+        agy._wait(tmp_path, lambda s: False)
+    assert e.value.code == "vendor_files_in_tree"
+
+
+def _orphan(ignore_term: bool = False) -> int:
+    """A process in its own group whose parent has exited, as the agy of a holder that died:
+    the pid (reaped by init once it dies, never a zombie of this test)"""
+    code = ("import signal,time\n"
+            + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+            + "time.sleep(60)\n")
+    starter = ("import subprocess,sys\n"
+               f"p = subprocess.Popen([sys.executable, '-c', {code!r}], start_new_session=True,"
+               " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
+               " stderr=subprocess.DEVNULL)\n"
+               "print(p.pid)\n")
+    out = subprocess.run([sys.executable, "-c", starter], capture_output=True, text=True,
+                         check=True, timeout=10)
+    return int(out.stdout)
+
+
+def test_a_live_group_with_no_recorded_start_time_is_ended(tmp_path):
+    """Security review: an unknown start time is no proof of another process"""
+    pid = _orphan(ignore_term=True)
+    try:
+        agy._write(tmp_path / "state.json", {"agy_pgid": pid})
+        assert agy.reap_agy(tmp_path, grace=2.0)
+        assert not agy._group_live(pid)  # gone (macOS may answer EPERM for a gone group)
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def test_a_group_that_will_not_empty_is_refused(tmp_path, monkeypatch):
+    agy._write(tmp_path / "state.json", {"agy_pgid": 424242})
+    monkeypatch.setattr(agy, "_group_live", lambda _g: True)
+    monkeypatch.setattr(agy, "start_time", lambda _p: None)
+    monkeypatch.setattr(agy.os, "killpg", lambda g, sig: None)
+    assert not agy.reap_agy(tmp_path, grace=0.2)
+
+
+def _holder(cluster_home, tmp_path):
+    from cluster.vendors import agy_holder
+
+    s = spec(cluster_home)
+    (Path(s["cwd"]) / ".git").mkdir(parents=True, exist_ok=True)
+    d = tmp_path / "s"
+    d.mkdir()
+    agy._write(d / "launch.json", s)
+    return agy_holder, agy_holder.Holder(d)
+
+
+def test_a_module_cut_short_turns_both_gates_into_refusals(cluster_home, monkeypatch):
+    """#67's convention: an allow stands only with every loaded module complete"""
+    from cluster import hook
+
+    s = spec(cluster_home)
+    (Path(s["cwd"])).mkdir(parents=True, exist_ok=True)
+    assert agy.permission(s, "run_command", {"CommandLine": "ls"}) is None
+    monkeypatch.setattr(hook, "complete", lambda: False)
+    assert (agy.permission(s, "run_command", {"CommandLine": "ls"}) or "").startswith(
+        "cluster: refused (no decision)")
+
+
+def test_a_holder_does_not_start_agy_beside_an_old_one(cluster_home, tmp_path, monkeypatch,
+                                                         fake_agy):
+    mod, h = _holder(cluster_home, tmp_path)
+    monkeypatch.setattr(agy, "reap_agy", lambda *_a: False)
+    with pytest.raises(mod.Failure) as e:
+        h.setup()
+    assert e.value.code == "agy_still_running" and "agy_still_running" in mod.PAUSING
+    assert fake_agy.live() == []
+
+
+def test_an_agy_whose_start_time_cannot_be_read_is_ended(cluster_home, tmp_path, monkeypatch,
+                                                         fake_agy):
+    mod, h = _holder(cluster_home, tmp_path)
+    monkeypatch.setattr(agy, "start_time", lambda _p: None)
+    with pytest.raises(mod.Failure) as e:
+        h.setup()
+    assert e.value.code == "agy_unrecorded"
+    assert fake_agy.live() == [] and h.acp is not None and h.acp.p.wait(5) is not None

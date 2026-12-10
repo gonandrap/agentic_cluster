@@ -1,4 +1,4 @@
-"""Signal senders (decision V26): a session must not stop the hook that guards it, nor another
+"""Signal senders (decision V30): a session must not stop the hook that guards it, nor another
 session's. A CLI fails open when its hook process dies (agy: an error or a timeout lets the call
 run; Claude Code: an exit other than 2 is a non-blocking error), so a loop of `pkill -f hook`
 would turn every guard off. `pkill`, `killall` and kin are refused whatever their pattern;
