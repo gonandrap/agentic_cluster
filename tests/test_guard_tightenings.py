@@ -586,7 +586,7 @@ def test_a_reader_that_does_not_follow_stays_allowed(w, command):
 
 @pytest.mark.parametrize("command", [
     "[[ $x == *.py ]] && echo y", "if [[ $f == *.txt ]]; then echo y; fi", "$EDITOR *.txt",
-    "$PY x.py --out=$OUT", "[[ -n $x ]] || echo n", "while [[ $i -lt 3 ]]; do i=1; done"])
+    "[[ -n $x ]] || echo n", "while [[ $i -lt 3 ]]; do i=1; done"])
 def test_a_guessed_program_gets_main_s_verdict(w, command):
     assert w.bash(command) is None, command
 

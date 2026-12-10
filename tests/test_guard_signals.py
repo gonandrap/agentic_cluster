@@ -324,15 +324,27 @@ def _wait_for(pattern: str) -> int:
     raise AssertionError(f"no process matches {pattern}")
 
 
+def _end_group(p: subprocess.Popen) -> None:
+    """Kill the test's process group (the wrapper, the hook and its `sleep`): no orphan"""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    p.wait()
+
+
 def test_a_killed_hook_process_is_a_refusal_through_the_wrapper(tmp_path):
     p = subprocess.Popen(["/bin/sh", "-c", _composed(tmp_path)], stdin=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True)
-    assert p.stdin is not None and p.stderr is not None
-    p.stdin.close()
-    hook = _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
-    os.kill(hook, signal.SIGKILL)
-    assert p.wait(timeout=10) == 2  # Claude Code: exit 2 blocks the tool call
-    assert "tool call refused" in p.stderr.read()
+                         stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        assert p.stdin is not None and p.stderr is not None
+        p.stdin.close()
+        hook = _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
+        os.kill(hook, signal.SIGKILL)
+        assert p.wait(timeout=10) == 2  # Claude Code: exit 2 blocks the tool call
+        assert "tool call refused" in p.stderr.read()
+    finally:
+        _end_group(p)
 
 
 def test_a_killed_wrapper_ends_without_the_refusal_code(tmp_path):
@@ -341,12 +353,15 @@ def test_a_killed_wrapper_ends_without_the_refusal_code(tmp_path):
     with no exit 2; Claude Code documents only exit 2 as blocking. The signal rule refuses the
     obvious spellings of such a kill; it is not the boundary"""
     p = subprocess.Popen(["/bin/sh", "-c", _composed(tmp_path)], stdin=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True)
-    assert p.stdin is not None
-    p.stdin.close()
-    _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
-    p.kill()
-    assert p.wait(timeout=10) == -signal.SIGKILL
+                         stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        assert p.stdin is not None
+        p.stdin.close()
+        _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
+        p.kill()
+        assert p.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        _end_group(p)
 
 
 @pytest.mark.parametrize("verb", ["hook", "agy-hook", "codex-hook"])
@@ -355,14 +370,14 @@ def test_a_kill_of_another_hook_run_of_the_session_is_refused(w, session, tmp_pa
     hook = tmp_path / "cluster"
     hook.write_text("#!/bin/sh\nsleep 30\n")
     hook.chmod(0o755)
-    p = subprocess.Popen(["/bin/sh", "-c", f"{hook} {verb} --home x; :"])
+    p = subprocess.Popen(["/bin/sh", "-c", f"{hook} {verb} --home x; :"],
+                         start_new_session=True)
     try:
         child = _child_of(p.pid)
         assert w.bash(f"kill {p.pid}") == "signal_sender"
         assert w.bash(f"kill {child}") == "signal_sender"
     finally:
-        p.kill()
-        p.wait()
+        _end_group(p)
 
 
 def _child_of(pid: int) -> int:
@@ -409,7 +424,9 @@ def test_every_attach_tool_is_refused_as_a_program_and_as_a_word_in_code(w):
     rx = dict(guards._MENTIONS)["process_attach"]
     for name in sorted(guards._ATTACH_ALWAYS):
         assert w.bash(f"{name} x") == "process_attach", name
-        assert rx.search(f"subprocess.run(['{name}', 'x'])"), name
+        # a generic name (`sample`, `perf`) is left to the program rule: `random.sample`
+        assert bool(rx.search(f"subprocess.run(['{name}', 'x'])")) == (
+            name not in guards._ATTACH_GENERIC), name
     for call in guards._ATTACH_CALLS:
         assert rx.search(f"x.{call}(1)"), call
     for name in sorted(guards._ATTACH_ALWAYS):
@@ -549,13 +566,15 @@ def test_a_launcher_spec_is_reduced_to_its_name(w, command):
 
 @pytest.mark.parametrize("command", [
     "uvx 'memray @ https://x/m.whl' attach 1", "uvx git+https://x/m#egg=memray",
-    "pipx run --spec git+ssh://h/m x", "npx https://x/t.tgz"])
+    "pipx run --spec git+ssh://h/m x", "npx https://x/t.tgz", "npx @x/frida@1",
+    "npx frida@npm:other", "npx npm:frida", "npx @scope/x", "npx github:u/r", "npx ./t.tgz"])
 def test_a_launcher_url_or_vcs_spec_is_refused(w, command):
     assert w.bash(command) == "program_unreadable", command
 
 
 @pytest.mark.parametrize("command", [
-    "uvx ruff check src/x.py", "uv run pytest -q tests", "npx @scope/x", "pipx run black ."])
+    "uvx ruff check src/x.py", "uv run pytest -q tests", "pipx run black .",
+    "uv run pytest tests/x.py::test_a", "uv run python -c 'print(1)'"])
 def test_a_launcher_running_a_plain_tool_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
@@ -572,7 +591,9 @@ def test_a_launcher_running_an_attach_tool_by_name_is_refused(w, command):
 @pytest.mark.parametrize("command", [
     "pnpx memray@1 attach 1", "pkgx gdb x", "mise exec -- gdb x", "poetry run gdb x",
     "conda run -n x gdb x", "poetry run Py_Spy dump", "hatch run 'memray==1' attach 1",
-    "pkgx --tool memray x"])
+    "pkgx --tool memray x", "uvx 'memray(>=1)' attach 1",
+    "pipx run 'memray; python_version>\"3\"' attach 1", "uvx 'memray >=1' attach",
+    "foo 'memray(>=1)'", "foo 'memray;x'", "foo memray,x"])
 def test_a_spec_after_any_program_is_judged_as_its_tool(w, command):
     """No launcher list keys the name check: only the URL refusal is the launchers' own"""
     assert w.bash(command) == "process_attach", command
@@ -583,3 +604,29 @@ def test_a_spec_after_any_program_is_judged_as_its_tool(w, command):
     "foo --grep=memray"])
 def test_a_word_that_is_no_spec_is_not_reduced(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "{ rust-lldb ./a.out; } < c", "rust-gdb x", "uvx rust-gdb", "lldb-18 x", "gdb-15 x",
+    "arm-none-eabi-gdb x", "x86_64-linux-gnu-gdb x", "pdb3 x.py", "ipdb3 x.py", "pudb3 x.py",
+    "pdb3.12 x.py", "python3 /usr/lib/python3.12/pdb.py x",
+    "python3 -c \"import subprocess; subprocess.run(['rust-gdb', 'x'])\""])
+def test_a_debugger_family_is_refused_by_any_prefix_or_suffix(w, command):
+    """One source (`_ATTACH_FAMILY`) for the program rule and the scan of code"""
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -c 'import random; print(random.sample(range(9), 2))'",
+    "node -e 'console.log(perf)'", "gdbus-codegen --help"])
+def test_an_attribute_or_a_generic_word_in_code_is_no_attach_tool(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "uv run GIT_WORK_TREE=/tmp/x git status", "uv run GIT_SSH=/tmp/ssh git fetch",
+    "uvx GIT_WORK_TREE=/tmp/x git status", "uv run -- GIT_DIR=/tmp/x git status",
+    "pipx run GIT_DIR=x git status"])
+def test_a_spec_check_only_adds_to_what_main_judges(w, command):
+    """The reduced name is judged on top of the word, never in its place"""
+    assert w.bash(command) == "git_env", command

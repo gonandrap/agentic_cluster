@@ -206,18 +206,44 @@ A name counts as set unseen when it is assigned a word the guard cannot read (`x
 it in a way the lexer does not follow. That means the name appears where a name can be set (a
 whole word, before `=`, `+=` or `[`, or in `${x:=` / `${x=`) more often than the line's plain
 assignments and `for x in` explain it. `read x`, `printf -v x`, `print -v x`, `mapfile x`,
-`getopts o x`, `eval x=...`, `: ${x:=...}` and a mention in a string all count. Such a name is
-unseen on the whole line, before its assignment too, because a loop runs it again. One function
-(`assigns`) knows the forms the lexer follows; every other form makes the name unseen.
-`X=1 cmd` and `env X=1 cmd` set nothing in the shell.
+`getopts o x`, `eval x=...`, `: ${x:=...}`, `let x`, `((x=1))`, `wait -p x`, `coproc x` and a
+quoted word that is the name (`read "x"`) all count. A mention inside a longer quoted string does
+not (`n=5; echo "n jobs"; seq $n`), unless the string runs something (`$(`, a backquote) or
+starts as an assignment. Such a name is unseen on the whole line, before its assignment too,
+because a loop runs it again. `X=1 cmd` and `env X=1 cmd` set nothing in the shell.
+
+The lexer never holds a wrong value: what it cannot hold exactly is unseen.
+- An append (`x+=v`), an element (`a[1]=v`) and a typeset-family word with any option
+  (`declare -i`, `-u`, `-l`, zsh's `-Z`...) make the name unseen.
+- A name set more than once, or in a way whose order the lexer does not follow (a branch, a
+  subshell, a pipeline, a function body), and a `for` variable: as a whole word its value is one
+  of the values the guard judged (unknown, as `$x` is); at a part of a word (`$x/.ssh`) it is
+  unseen. That holds only when one of its values can steer a path (a `/`, `~`, expansion, glob
+  or leading `.`): a name whose every value is a plain word (`for f in a b`, `n=1; n=2`) stays
+  unknown, as before.
+- Positional parameters (`$1`...`$9`, `${10}`, `$@`, `$*`) are always unseen: `set --`,
+  `shift`, a function call and `getopts` set them, and the guard follows none.
+- Names a command sets without `NAME=` are always unseen: `BASH_REMATCH`, `MATCH`, `match`,
+  `mbegin`/`mend`, `REPLY`/`reply`, `OPTARG`, `argv`.
+- After `source`, `.`, `eval`, `shopt`, `setopt`, `unsetopt`, `emulate`, `enable`, `builtin`,
+  `command`, `alias`, a nameref (`declare -n`, `typeset -n`, `local -n`), an `IFS` change or a
+  program word the guard cannot read, every name on the line is unseen.
+- A substitution starts from the names its line holds: exactly (`x=~; y=$(cat $x/.ssh/k)` is
+  refused as credentials), or unseen.
 
 These words are refused in the arguments of any program but a printer that cannot assign, and in
-any redirection target. The printers are `echo`, `printf`, `print`, `test`, `[` and `:`. A printer
+any redirection target, on every command form (a group, a subshell, a loop, `if`, `case`, a
+function body, `$(< ...)`, a command of assignments only). The printers are `echo`, `printf`,
+`print`, `test`, `[`, `:`, `true` and `false`. A printer is no exception when its output goes on:
+into a pipe (`echo ${HOME%/}/... | xargs cat`), a file other than `/dev/null` or a standard
+stream, or a substitution (`cat $(echo ${HOME%/})/.ssh/k`). A file test is none either: `test
+-e`, `[ -f`, `[[ -r` on an unseen word is refused. A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
 or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
 zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
 `printf -v x %s ${HOME%/}/.ssh/id_ed25519; cat $x` are refused. `echo ${x:-default}` and
-`: "${FOO:?missing}"` stay allowed.
+`: "${FOO:?missing}"` stay allowed. `cd ~-` is refused while `cd -` is allowed: `~-` is an
+unseen word wherever it appears, and `cd -` is a directory change the guard cannot read.
 
 A plain `$x` or `$(...)` whose value is unknown stays as on main when nothing on the line sets
 it: allowed as a read, refused as a write target on a line naming a guarded place. The same holds
@@ -383,9 +409,14 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   After a read subcommand nothing more is judged (`status stop` asks about a unit). Any other
   subcommand may stop, restart or signal a service (the supervisor may run as one), kill a
   user's processes, or type into or run a command in another session's pane
-  (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`).
+  (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`). `tmux new` is refused whatever it
+  runs: a session it starts outlives the tool call and can type into another pane. The cost is
+  small: 10 of 23,091 real commands use `tmux` or `screen`, and 1 of them is newly refused.
 - Debuggers, injectors, attach tools and kernel tracers are refused outright
-  (`process_attach`), by any path, wrapper or spelling, from one list (`_ATTACH_ALWAYS`):
+  (`process_attach`), by any path or wrapper, from one list (`_ATTACH_ALWAYS`) and the
+  debugger families (`_ATTACH_FAMILY`: any `*-gdb`, `gdb-*`, `*-lldb`, `lldb-*`, `pdb3`,
+  `pdb3.12`, `ipdb3`, `pudb3`, so `rust-gdb`, `rust-lldb`, `arm-none-eabi-gdb`, `gdb-15`,
+  `lldb-18`), and a debugger's own file run as a script (`python3 .../pdb.py`):
   `gdb` and its front ends and server (`gdbserver`, `cgdb`, `ddd`, `pwndbg`, `gef`, `udb`),
   `lldb` and its servers (`lldb-server`, `lldb-dap`, `debugserver`), `rr`, `dlv`,
   `radare2`/`r2`, `frida` and its tools, `jdb` and the JVM attach tools (`jcmd`, `jstack`,
@@ -408,7 +439,8 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   (see "Not covered"). Any program's later word that is a package spec is judged as the tool it
   names (`pnpx memray@1`, `poetry run Py_Spy`; after a launcher `--from=memray` too): the leading name, casefolded,
   `_` and `.` read as `-`. After a launcher (`uv`, `uvx`, `pipx`, `npx`, `bunx`, `bun`, `pnpm`,
-  `npm`, `yarn`) a URL or VCS spec is also refused.
+  `npm`, `yarn`) every word is read for its leading name, and a spec with no plain name (a
+  URL, VCS, `npm:`/`github:`/`file:` form, an npm scope or alias, a tarball) is refused.
   The same reading now applies to
   `python -m cluster` and `python -m jarvis` (`python -Im cluster`, `python -mcluster` were
   allowed on main). `inspect` is node's first word that is not an option; with an option before
@@ -417,9 +449,11 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   enclosing redirection: `{ lldb x; } < c`, `exec < c`, a loop's `done < c`) and from init files
   under `$HOME` or `$XDG_CONFIG_HOME`; their `shell` and `platform shell` then run anything.
   `dtrace` runs commands with `-c` and `system()`, `bpftrace` with `system()`, and `perf script`
-  runs scripts. In code the guard cannot parse, every name of the list is refused as a whole
-  word, and so are `remote_exec` (Python 3.14's `sys.remote_exec`), `_debugProcess` (node) and
-  `ptrace`.
+  runs scripts. In code the guard cannot parse, every name of the list and of the families is
+  refused as a whole word, except after a `.` (an attribute: `random.sample`) and except the
+  generic names `sample`, `perf`, `rr` and `gef`, which only the program rule refuses. So are
+  `remote_exec` (Python 3.14's `sys.remote_exec`), `_debugProcess` (node) and `ptrace`, also as
+  attributes.
 - `strace`, `ltrace` and `dtruss` keep a plain form, `<tool> <program> [plain words]`, and the
   program is judged as a command (`strace pkill x` is refused). None of them reads commands:
   `strace` and `dtruss` read no init file, and `ltrace`'s config (`-F`, `~/.ltrace.conf`)
@@ -440,6 +474,8 @@ This rule hardens the obvious spellings; it is not a boundary. Not covered:
   plugins (`pytest`, `pytest --pdb < cmds`). The command guard does not judge it, and nothing
   else in the guard does either. If such code kills the hook process, the result is the
   Claude Code residual named above: a killed wrapper is a non-blocking error;
+- packages a launcher fetches and runs (`uvx`, `npx`, `pipx run`...): a package named
+  anything can attach or signal. The name check stops only the direct, named use;
 - `make` and other build tools running recipes;
 - `at`, `batch` and `crontab`;
 - `os.kill`, `signal` or `psutil` APIs in a script file, and `os.system` with a computed string;

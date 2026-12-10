@@ -160,6 +160,7 @@ from .hook_shell import (
     OPAQUE,
     WRITE_REDIRECTS,
     Command,
+    Parsed,
     ParseError,
     Word,
     ZshSyntax,
@@ -1049,6 +1050,18 @@ _ATTACH_ALWAYS = frozenset({
 #: Names in code the guard cannot parse that attach by themselves: Python 3.14's
 #: `sys.remote_exec`, node's `process._debugProcess`, and `ptrace`
 _ATTACH_CALLS = ("remote_exec", "_debugProcess", "ptrace")
+#: The debugger families, by any prefix or suffix: `rust-gdb`, `arm-none-eabi-gdb`, `gdb-15`,
+#: `gdb-multiarch`, `rust-lldb`, `lldb-18`, `pdb3`, `pdb3.12`, `ipdb3`, `pudb3`
+_ATTACH_FAMILY = (r"(?:[A-Za-z0-9_.+]+-)*(?:gdb|lldb)(?:-[A-Za-z0-9_.+]+)*"
+                  r"|(?:i?pdb|pudb)[0-9.]*")
+#: Names of the list too generic to find in code (`random.sample`, `console.log(perf)`): the
+#: program rule still refuses them
+_ATTACH_GENERIC = frozenset({"sample", "perf", "rr", "gef"})
+
+
+def _attach_program(name: str) -> bool:
+    """An attach tool or debugger as a program name: the list, or a debugger family"""
+    return name in _ATTACH_ALWAYS or re.fullmatch(_ATTACH_FAMILY, name, re.I) is not None
 _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_settings", re.compile(r"\.claude[/\\]+settings", re.I)),
     ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)", re.I)),
@@ -1069,12 +1082,13 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # (`subprocess.run(["kill", ...])`, `kill -- -1`)
     ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
                                  r"(?![\w-])", re.I)),
-    # an attach tool in code the guard cannot read (`subprocess.run(["lldb", ...])`), every
-    # name of `_ATTACH_ALWAYS`, and the calls that attach by themselves
+    # an attach tool in code the guard cannot read (`subprocess.run(["lldb", ...])`): every
+    # name of `_ATTACH_ALWAYS` but the generic ones, a debugger family, not after a `.` (an
+    # attribute: `random.sample`); and the calls that attach by themselves, also as attributes
     ("process_attach", re.compile(
-        r"(?<![\w-])(?:" + "|".join(re.escape(n) for n in sorted(
-            _ATTACH_ALWAYS | set(_ATTACH_CALLS), key=len, reverse=True)) + r")(?![\w-])",
-        re.I)),
+        r"(?<![\w.-])(?:" + "|".join(re.escape(n) for n in sorted(
+            _ATTACH_ALWAYS - _ATTACH_GENERIC, key=len, reverse=True)) + "|" + _ATTACH_FAMILY
+        + r")(?![\w-])|(?<![\w-])(?:" + "|".join(_ATTACH_CALLS) + r")(?![\w-])", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
     ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
@@ -1219,6 +1233,11 @@ def _cannot_assign(words: list[Word]) -> bool:
 
 
 _PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
+#: The unary file tests of `test`, `[` and `[[`
+_FILE_TESTS = frozenset({"-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s",
+                         "-u", "-w", "-x", "-G", "-L", "-N", "-O", "-S", "-nt", "-ot", "-ef"})
+#: Redirection targets that keep nothing
+_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
 #: Programs whose operands are only paths: a brace word there is read as its paths
 _PATH_ONLY = frozenset({"cp", "mv", "mkdir", "touch", "rm", "rmdir", "ls", "cat", "tac", "head",
                         "tail", "less", "more", "wc", "stat", "file", "du", "tree", "ln",
@@ -1930,18 +1949,30 @@ _LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "npm"
 
 
 def _spec_name(text: str, launcher: bool) -> str | None:
-    """A later word (after a launcher, an `--opt=` value too) as the tool a package spec
-    names, whatever the program (`pnpx memray@1`, `poetry run Py_Spy`): the leading name,
-    casefolded, `_` and `.` read as `-`, when what follows it is a spec (`@`, `[`, `==`,
-    `>=`...) or nothing. OPAQUE for a URL or VCS spec after a launcher (`memray @ https://...`, `git+https://...`)"""
+    """A later word as the tool a package spec names: the leading name, casefolded, `_` and
+    `.` read as `-`. After a launcher any word (and an `--opt=` value) gives its leading name,
+    and OPAQUE when no plain name can be read from it: a scoped or aliased npm spec, a
+    `npm:`/`github:`/`file:`/URL/VCS form, a tarball. After any other program only a word whose
+    name is followed by a spec (`@`, `[`, `(`, `==`, `;`, `,`...) or by nothing is read
+    (`pnpx memray@1`, `poetry run Py_Spy`; not `gdb.sh`, `perf/x.py`)"""
     value = (text.split("=", 1)[1] if launcher and text.startswith("--") and "=" in text
              else text)
-    if launcher and re.search(r"://|^\s*[A-Za-z]+\+[A-Za-z]+:|@\s*[A-Za-z]+:", value):
+    if launcher and re.search(
+            r"^\s*@|(?:^|@)\s*(?:[a-z]+\+)?(?:npm|github|gitlab|bitbucket|gist|file|link|"
+            r"workspace|git|https?|ssh):|://|\.t(?:ar\.)?gz$", value, re.I):
         return OPAQUE
-    if re.search(r"\s", value.strip()):
-        return None  # a command line (`npx -c 'git push'`): judged as one, not as a spec
-    m = re.match(r"\s*([A-Za-z0-9._-]+)(?=$|[@\[=<>~!])", value)
-    return re.sub(r"[_.]", "-", m.group(1).casefold()) if m else None
+    if re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*=(?!=)", value):
+        return None  # an environment assignment (`uv run GIT_DIR=x git`): judged as one
+    m = re.match(r"\s*([A-Za-z0-9._-]+)" + ("" if launcher else r"(?=$|==|[@\[(<>~!;,])"), value)
+    if not m:
+        return None
+    name = m.group(1).casefold().replace("_", "-")
+    dotted = name.replace(".", "-")
+    # `.` is `-` in a package name (`Py.Spy`), but only to reach a listed name: a file name
+    # (`gdb.sh`) is no debugger family
+    name = dotted if dotted in _GUARDED_PROGRAMS else name
+    # `_` read as `-` must not make a `git-` program of another word (`GIT_LFS`)
+    return None if name.startswith("git-") and "_" in m.group(1) else name
 
 
 def _guarded_program(text: str) -> bool:
@@ -1949,8 +1980,8 @@ def _guarded_program(text: str) -> bool:
         return False
     text = _fold(text)
     b = posixpath.basename(text)
-    return (b in _GUARDED_PROGRAMS or b.startswith("git-") or "claude/versions/" in text
-            or "@anthropic-ai/claude-code" in text)
+    return (b in _GUARDED_PROGRAMS or _attach_program(b) or b.startswith("git-")
+            or "claude/versions/" in text or "@anthropic-ai/claude-code" in text)
 
 
 _RULED = (_WRITERS_ALL | _WRITERS_LAST | (_SHELLS - {".", "source"}) | _HTTP | _RECURSIVE
@@ -2074,17 +2105,21 @@ class _Checker:
 
     # entry
 
-    def shell(self, src: str, cwd: str, depth: int) -> Refusal | None:
+    def shell(self, src: str, cwd: str, depth: int,
+              enclosing: Parsed | None = None) -> Refusal | None:
         if depth > MAX_DEPTH:
             return Refusal("too_deep")
-        seeds = {**self.ctx.variables, "PWD": cwd}
+        # a substitution starts from the names its line holds: exactly, or unseen
+        seeds = {**self.ctx.variables, **(enclosing.names if enclosing else {}), "PWD": cwd}
+        hidden = enclosing.hidden if enclosing else frozenset()
         if OPAQUE in cwd:
             seeds.pop("PWD")
         refusal = self.assigned(src, seeds, cwd)  # parsed or not
         if refusal:
             return refusal
         try:
-            parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
+            parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)), hidden,
+                           enclosing.candidates if enclosing else frozenset())
         except ZshSyntax as e:
             return Refusal("zsh_syntax", str(e))
         except ParseError as e:
@@ -2093,7 +2128,9 @@ class _Checker:
             return Refusal(rule, f"unparsed: {e}") if rule else None
         # substitutions first: what they run is named more precisely than the outer word
         for body in parsed.nested:
-            refusal = self.shell(body, cwd, depth + 1)
+            # judged as on main, and again from the line's names: an added check only
+            refusal = (self.shell(body, cwd, depth + 1)
+                       or self.shell(body, cwd, depth + 1, parsed))
             if refusal:
                 return refusal
         here = cwd
@@ -2325,12 +2362,24 @@ class _Checker:
             return Refusal("path_unreadable", "an expansion that can name any place unseen "
                            "(`${NAME<op>...}`, `~+`, `~-`, an array value) in a "
                            "redirection"), cwd
+        # a file test is no print: `test -e`, `[ -f`, `[[ -r` on an unseen word asks the place
+        # whether it exists
+        texts = [w.text for w in cmd.words]
+        if {"test", "[", "[["} & set(texts) and any(
+                t in _FILE_TESTS and k + 1 < len(texts) and HIDDEN_MARK in texts[k + 1]
+                for k, t in enumerate(texts)):
+            return Refusal("path_unreadable", "an expansion that can name any place unseen "
+                           "in a file test"), cwd
         if not words or listing:
             return None, cwd
         # as an argument it is refused but a printer's or a typeset-family assignment
-        # (`declare a=(x)`: the name is then unseen where it is used; `dd if=...` is not one)
+        # (`declare a=(x)`: the name is then unseen where it is used; `dd if=...` is not one).
+        # A printer whose output goes on is no exception: into a pipe (`echo ... | xargs
+        # cat`), a file (`echo ... > list`) or a substitution (`$(echo ${HOME%/})`)
+        printed = (depth == 0 and not self.line_piped and not any(
+            r.op in WRITE_REDIRECTS and r.target.text not in _SINKS for r in cmd.redirects))
         if first is not None and (
-                not _cannot_assign(words[first:])
+                not (printed and _cannot_assign(words[first:]))
                 and any(HIDDEN_MARK in w.text and not (
                     words[first].text in _TYPESET and _assigned(w.text))
                     for w in words[first + 1:])):
@@ -2507,7 +2556,7 @@ class _Checker:
             return Refusal("signal_sender", f"{prog} signals processes by pattern or name"), cwd
         if prog in _SIGNAL_ALWAYS:
             return Refusal("signal_sender", f"{prog} sends bus messages (a unit's stop)"), cwd
-        if prog in _ATTACH_ALWAYS:
+        if _attach_program(prog):
             return Refusal("process_attach", prog), cwd
         if prog == "kill":
             return _kill_rule(args, tail_opaque), cwd
@@ -2645,12 +2694,18 @@ class _Checker:
                 continue
             tool = None if w.opaque else _spec_name(w.text, _fold(prog) in _LAUNCHERS)
             if tool == OPAQUE:
-                return Refusal("program_unreadable", f"{prog}: a URL or VCS package spec")
+                return Refusal("program_unreadable", f"{prog}: a package spec with no plain "
+                               "name (a URL, VCS, npm alias or scope)")
             if tool and tool != w.text and _guarded_program(tool):
-                # a launcher's package spec names the tool it runs (`uvx memray@1.0`,
-                # `pipx run --spec Py_Spy py-spy`): judged as that tool
-                w = dataclasses.replace(w, text=tool)
-                args = [*args[:j], w, *args[j + 1:]]
+                # a package spec names the tool it runs (`uvx memray@1.0`, `uvx 'memray >=1'`,
+                # `pipx run --spec Py_Spy py-spy`): judged as that tool too. An added check
+                # only: the word itself is still judged below, as on main
+                # a word with spaces brings its own words (`npx -c 'claude --version'`)
+                own = [Word(t, t) for t in w.text.split()[1:]]
+                refusal, _ = self.program([Word(tool, w.raw), *own, *args[j + 1:]], cmd, cwd,
+                                          depth, True, False)
+                if refusal:
+                    return refusal
             if (_guarded_program(w.text) or _ruled_program(w.text)
                     or (not w.opaque and _fold(w.text) in _DATA)):
                 # the command from here on is the known program's: its rules read the rest;
@@ -2948,6 +3003,11 @@ class _Checker:
                     ) -> Refusal | None:
         ctx = self.ctx
         if re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)):
+            for w in args:
+                stem = posixpath.basename(w.text).removesuffix(".py")
+                if w.text.endswith(".py") and _module_rule(stem):
+                    # a debugger's own file run as a script (`python3 .../pdb.py`)
+                    return _module_rule(stem)
             found = _python_module(prog, args)
             if found is not None:
                 module, after = found

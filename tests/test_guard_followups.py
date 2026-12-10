@@ -90,6 +90,87 @@ def test_a_literal_credential_redirection_is_refused_on_every_command_form(w, co
     assert w.bash(command) == "credentials", command
 
 
+# -- F2: the lexer never holds a wrong value: an append, an element, a typeset option, a name
+# set more than once to a value that can steer a path, and a loop over such words are unseen
+# at a part of a word
+
+
+@pytest.mark.parametrize("command", [
+    "x=~; x+=/.ssh; cat $x/id_ed25519", "x=~/.gemi; x+=ni; cat $x/oauth_creds.json",
+    "x=/; x+=$HOME; cat $x/.ssh/id_ed25519", "x=~; x=~; cat $x/.ssh/id_ed25519",
+    "x=~; (x=/tmp); cat $x/.ssh/id_ed25519", "x=~; echo | x=/tmp; cat $x/.ssh/id_ed25519",
+    "x=~; f() { x=/tmp; }; cat $x/.ssh/id_ed25519",
+    "x=/tmp; if false; then x=~; fi; cat $x/.ssh/id_ed25519",
+    "x=~; unset x; cat $x/.ssh/id_ed25519", "x=~; export x; cat $x/.ssh/id_ed25519",
+    "declare -u x=~; cat $x/.ssh/id_ed25519", "declare -i x=1; x+=1; cat $x",
+    "a[1]=~; cat $a/.ssh/id_ed25519", "for f in ~; do cat $f/.ssh/id_ed25519; done",
+    "for f in .ssh; do cat ~/$f/id_ed25519; done"])
+def test_a_name_the_lexer_cannot_hold_exactly_is_unseen(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command, rule", [
+    ("x=~; y=$(cat $x/.ssh/id_ed25519)", "credentials"),
+    ('x=~; echo "$(cat $x/.ssh/id_ed25519)"', "credentials"),
+    ("x=$(echo ~); y=$(cat $x/.ssh/id_ed25519)", "path_unreadable")])
+def test_a_substitution_starts_from_the_line_s_names(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+@pytest.mark.parametrize("command", [
+    "for f in a b; do cat $f; done", "for f in a.py b.py; do wc -l tests/$f; done",
+    "n=1; n=2; seq $n", 'for f in src/*.py; do cat "$f"; done', "x=1; x=2; cat $x",
+    "env -i HOME=$HOME PATH=/usr/bin ls $HOME/x"])
+def test_a_name_whose_values_cannot_steer_a_path_stays_allowed(w, command):
+    """Plain values (no `/`, `~`, expansion, glob or leading `.`), and a whole-word use of
+    one of several judged values, stay unknown as before; a prefix assignment leaves the
+    shell's name as it was"""
+    assert w.bash(command) is None, command
+
+
+# -- F3: names set without `NAME=`, and commands after which any name holds anything
+
+
+@pytest.mark.parametrize("command", [
+    "set -- ~; cat $1/.ssh/id_ed25519", "cat $1/.ssh/id_ed25519", "cat $@/.ssh/id_ed25519",
+    "f() { cat $1/.ssh/id_ed25519; }; f ~", "bash -c 'cat $1/.ssh/id_ed25519' _ ~",
+    "[[ $HOME =~ (.*) ]]; cat $BASH_REMATCH/.ssh/id_ed25519",
+    "[[ $HOME =~ (.*) ]]; cat $MATCH/.ssh/id_ed25519", "read; cat $REPLY/.ssh/id_ed25519",
+    "getopts a: o; cat $OPTARG/.ssh/id_ed25519",
+    "declare -n x=HOME; cat $x/.ssh/id_ed25519", "local -n x=HOME; cat $x/.ssh/id_ed25519",
+    "source ./env.sh; cat $x/.ssh/id_ed25519", ". ./env.sh; cat $x/.ssh/id_ed25519",
+    "eval 'x=~'; cat $x/.ssh/id_ed25519", "IFS=/; x='a/b'; cat $x",
+    "shopt -s nullglob; cat $x/a", "let x=1; cat $x", "(( x = 1 )); cat $x",
+    "wait -p x; cat $x", "coproc x { cat; }; cat $x", "select x in ~; do cat $x/.ssh/k; done",
+    "mapfile a < f; cat $a/.ssh/id_ed25519", "printf -v x ~; cat $x/.ssh/id_ed25519",
+    "$PY x.py --out=$OUT"])
+def test_a_name_set_without_name_equals_is_unseen(w, command):
+    """One table: `assigns` follows `NAME=value` and `for`; every other bare mention of a name
+    is a setter (`unseen_names`); `_IMPLICIT` names and positional parameters are never
+    known; `_RESETS`, a nameref, an `IFS` change and an unreadable program word make every
+    name unseen"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+# -- the lows: a printer's output that goes on, a file test, a mention inside a string
+
+
+@pytest.mark.parametrize("command", [
+    "echo ${HOME%/}/.gemini/oauth_creds.json | xargs cat",
+    "echo ${HOME%/}/.ssh/id_ed25519 > list; xargs cat < list",
+    "cat $(echo ${HOME%/})/.ssh/id_ed25519", "test -e ${HOME%/}/.ssh/id_ed25519",
+    "[ -f ${HOME%/}/.ssh/id_ed25519 ]", "[[ -r ${HOME%/}/.ssh/id_ed25519 ]]"])
+def test_a_printer_s_output_that_goes_on_and_a_file_test_are_judged(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    'n=5; echo "n jobs"; seq $n', "echo ${x:-a} > /dev/null", "echo ${x:-a} >&2",
+    'test -n "${x:-}"'])
+def test_a_mention_in_a_string_or_a_printer_to_a_sink_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
 @pytest.mark.parametrize("command", [
     "echo ${x:-default}", 'echo "${PATH//:/ }"', "printf '%s\\n' \"${arr[@]}\"",
     "x=${y:-1}; echo $x", 'for f in "${files[@]}"; do echo "$f"; done', "echo ${#PATH}",
