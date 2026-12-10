@@ -5,8 +5,10 @@ input to a running process, a tool the cluster never allows, other requests)"""
 
 import json
 import os
+import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -452,7 +454,7 @@ def _real_worktree(r: "Run") -> Path:
     for argv in (["init", "-q", "-b", "main"],
                  ["-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q",
                   "--allow-empty", "-m", "i"],
-                 ["worktree", "add", "-q", "-b", "w", str(tree)]):
+                 ["worktree", "add", "-q", "-b", str(r.spec["branch"]), str(tree)]):
         subprocess.run(["git", *argv], cwd=clone, env=genv, check=True)
     return clone
 
@@ -496,9 +498,10 @@ def test_a_grant_swapped_mid_turn_declines_the_next_approval_and_pauses(cluster_
     # the holder declines, then kills the group at once: the fake may write no result
     fake_codex.exec(r.conv, "echo b > b.txt", run=True, wait=False)
     r.failed("codex_tree_tampered")
+    # the outcome, whichever check saw the swap first (the after-call check can end the
+    # turn before the second approval is asked): no second command ran, the order pauses
     assert not (Path(r.spec["cwd"]) / "b.txt").exists()
-    last = r.transcript("permission")[-1]
-    assert not last["allowed"] and "not the git dir the cluster made" in last["reason"], last
+    assert all(not p["allowed"] for p in r.transcript("permission")[1:])
     assert "codex_tree_tampered" in codex_holder.PAUSING
 
 
@@ -666,3 +669,112 @@ def test_an_error_of_the_holder_after_start_is_a_pausing_failure():
     assert code == "codex_holder_error" and "RuntimeError: boom" in detail
     assert code in codex_holder.PAUSING
     assert codex_holder.uncaught(RuntimeError("boom"), started=False)[0] == "start_failed"
+
+
+# -- the reader itself (verifier pass 2, F5): bytes it cannot read end the session, named
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"method":"item/started","params":{"item":{"id":"\xff\xfe"}}}',
+    b'{"method":"item/started","params":{"item":{"id":"\xc0\xaf"}}}',  # overlong
+    b'{"method":"item/started","params":{"item":{"x":' + b"[" * 200000 + b"]" * 200000
+    + b"}}}",
+    b"{not json",
+    b"[1,2,3]",
+    b'"hi"',
+    b'{"method":"x","params":{"n":NaN}}',
+    b'{"id":' + b"9" * 5000 + b',"method":"x","params":{}}',
+    b'{"method":"item/started","params":{"item":{"id":"' + b"A" * (17 << 20) + b'"}}}',
+])
+def test_a_line_the_reader_cannot_read_is_a_named_failure(cluster_home, fake_codex, raw):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.act(r.conv, {"raw_bytes": raw.hex()}, wait=False)
+    r.failed("codex_malformed_request")
+
+
+def test_the_reader_posts_its_end_whatever_ends_it():
+    """An error inside the reader (not a line it rejects) still ends the session, named
+    `codex_holder_error`, never a holder left busy"""
+    class Boom:
+        def readline(self, n=-1):
+            raise RuntimeError("boom")
+
+    rpc = codex_holder.Rpc.__new__(codex_holder.Rpc)
+    rpc.inbox = __import__("queue").Queue()
+    rpc.p = type("P", (), {"stdout": Boom()})()
+    rpc._read()
+    end = rpc.inbox.get_nowait()
+    assert isinstance(end, codex_holder.ReaderFailure)
+    assert end.code == "codex_holder_error" and "boom" in end.detail
+
+
+# -- verifier pass 2, F1: a tool that left every group (fork, setsid, fork), and a failure
+#    that kills before it asks
+
+def _daemon_cmd(how: str) -> str:
+    """A double-forked daemon that writes late.txt after 3 s; `scrub`: it removes the
+    session's mark from its environment first (found by its working directory)"""
+    code = ("import os,sys,time\n"
+            "if os.fork(): os._exit(0)\n"
+            "os.setsid()\n"
+            "if os.fork(): os._exit(0)\n"
+            "n = os.open(os.devnull, os.O_RDWR)\n"
+            "[os.dup2(n, f) for f in (0, 1, 2)]\n"  # a daemon's: the shell's pipe let go
+            + ("os.environ.pop('CLUSTER_SESSION_MARK', None)\n"
+               "os.execv(sys.executable, [sys.executable, '-c', "
+               "'import time; time.sleep(3); open(\"late.txt\",\"w\").write(\"x\")'])\n"
+               if how == "scrub" else
+               "time.sleep(3); open('late.txt','w').write('x')\n"))
+    return f"{sys.executable} -c {shlex.quote(code)}"
+
+
+@pytest.mark.parametrize("how", ["plain", "scrub"])
+@pytest.mark.parametrize("end", ["failure", "stop", "killed"])
+def test_a_daemon_a_tool_left_is_ended(cluster_home, fake_codex, how, end):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.exec(r.conv, _daemon_cmd(how), run=True)
+    r.wait(lambda: r.transcript("permission"))
+    time.sleep(0.5)  # the daemon is on its own: no group of the app-server's has it
+    if end == "failure":
+        fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
+        r.failed("codex_unguarded_tool_call")
+    elif end == "stop":
+        assert holder.stop_holder(r.d, 10)
+    else:
+        os.kill(int(r.state["pid"]), signal.SIGKILL)
+        r.wait(lambda: not holder.alive(r.d))
+        assert holder.stop_holder(r.d, 1)
+    time.sleep(3.5)
+    assert not (Path(r.spec["cwd"]) / "late.txt").exists()
+
+
+def test_a_failure_kills_the_tools_before_it_asks_anything(cluster_home, fake_codex):
+    """A tool that does its work when asked to end (SIGTERM): on a failure it gets SIGKILL
+    first, never a grace (the polite end is a stop's only)"""
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.config(keep_tools=True)
+    fake_codex.exec(r.conv, "trap 'echo late > late.txt; exit 0' TERM; sleep 30 & wait",
+                    run=True, background=True)
+    r.wait(lambda: r.transcript("permission"))
+    r.wait(lambda: r.state.get("child_groups"))
+    fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
+    r.failed("codex_unguarded_tool_call")
+    time.sleep(1)
+    assert not (Path(r.spec["cwd"]) / "late.txt").exists()
+
+
+def test_the_tool_shell_carries_the_sessions_mark(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    fake_codex.exec(r.conv, 'printf %s "$CLUSTER_SESSION_MARK" > mark.txt', run=True)
+    r.wait(lambda: (Path(r.spec["cwd"]) / "mark.txt").exists())
+    mark = (Path(r.spec["cwd"]) / "mark.txt").read_text()
+    assert len(mark) == 32 and mark == r.state["tool_mark"]
+    assert r.state["tool_roots"][0] == os.path.realpath(r.spec["cwd"])

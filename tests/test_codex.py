@@ -537,7 +537,9 @@ def test_a_workers_profile_writes_its_tree_its_git_and_the_store_only(cluster_ho
     assert modes[str(cluster_home)] == "read"
     assert writes == sorted([
         *_store(cluster_home), f"{git}/worktrees/{TASK}", f"{git}/objects",
-        f"{git}/refs/heads/work/{CID}", f"{git}/logs/refs/heads/work/{CID}",
+        # its own branch's ref and reflog as files, never the cluster's `work/<cid>` dir
+        *(f"{git}/{base}/work/{CID}/{TASK}{x}" for base in ("refs/heads", "logs/refs/heads")
+          for x in ("", ".lock")),
         f"{git}/refs/remotes/origin", f"{git}/logs/refs/remotes/origin", f"{git}/FETCH_HEAD"])
     # inside the granted git dir, what git reads configuration or the common dir from: read
     for name in codex.GIT_DIR_READ:
@@ -849,3 +851,209 @@ def test_a_user_codex_home_elsewhere_is_the_one_linked_copied_and_denied(cluster
     assert f'"{os.environ["HOME"]}/.codex" = "deny"' in text
     # no CODEX_HOME: ~/.codex, as before
     assert codex.user_codex(spec(cluster_home)) == Path(os.environ["HOME"]) / ".codex"
+
+
+# -- a tool that left every group and parent (verifier pass 2, F1: fork, setsid, fork)
+
+DAEMON = """
+import os, sys, time
+if os.fork(): os._exit(0)
+os.setsid()
+if os.fork(): os._exit(0)
+if sys.argv[2] == "scrub":
+    os.environ.pop("CLUSTER_SESSION_MARK", None)
+    os.execv(sys.executable, [sys.executable, "-c", "import time; time.sleep(30)", sys.argv[3]])
+if sys.argv[2] == "away":
+    os.chdir("/")
+    os.environ.pop("CLUSTER_SESSION_MARK", None)
+    os.execv(sys.executable, [sys.executable, "-c", "import time; time.sleep(30)", sys.argv[3]])
+open(sys.argv[1], "w").write(str(os.getpid()))
+time.sleep(30)
+"""
+
+
+def _daemon(tmp_path: Path, mark: str, how: str) -> int:
+    pidfile = tmp_path / f"pid-{how}"
+    tree = tmp_path / "tree"
+    tree.mkdir(exist_ok=True)
+    env = {**os.environ, holder.MARK_ENV: mark}
+    tag = f"daemon-{mark[:12]}"  # the pid from a listing: it cannot write one after the exec
+    subprocess.run([sys.executable, "-c", DAEMON, str(pidfile), how, tag], cwd=tree, env=env,
+                   check=True)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if how == "plain" and pidfile.exists() and pidfile.read_text():
+            return int(pidfile.read_text())
+        if how != "plain":
+            out = subprocess.run(["pgrep", "-f", tag], capture_output=True,
+                                 text=True).stdout.split()
+            pids = [int(x) for x in out]
+            if pids:
+                return pids[-1]
+        time.sleep(0.05)
+    raise AssertionError("no daemon")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("how", ["plain", "scrub"])
+def test_reap_child_ends_a_daemon_that_left_every_group(tmp_path, how):
+    """`plain`: it keeps the session's mark in its environment; `scrub`: it removed the mark
+    but runs in the session's tree"""
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, how)
+    try:
+        assert os.getpgid(pid) != os.getpgid(0) and _alive(pid)
+        d = tmp_path / "session"
+        d.mkdir()
+        holder.write_json(d / "state.json", {"tool_mark": mark,
+                                             "tool_roots": [str(tmp_path / "tree")]})
+        assert holder.reap_child(d, grace=2.0)
+        deadline = time.monotonic() + 3
+        while _alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _alive(pid)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_daemon_without_the_mark_outside_the_session_is_the_residual(tmp_path):
+    """Removed the mark and left the tree: nothing the holder can read ties it to the session
+    (docs 5.1); `reap_child` does not claim more than it verified: this is not one it saw"""
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, "away")
+    try:
+        assert pid not in holder.marked(mark, (str(tmp_path / "tree"),))
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_reopened_tasks_profile_writes_its_own_branch_ref_only(cluster_home, tmp_path):
+    s = {**spec(cluster_home), "branch": f"work/{CID}/{TASK}-r2"}
+    clone = _worktree(cluster_home, spec(cluster_home))
+    subprocess.run(["git", "checkout", "-q", "-b", f"work/{CID}/{TASK}-r2"], cwd=s["cwd"],
+                   check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+    git = os.path.realpath(clone / ".git")
+    writes = [p for p, m in _modes(s, tmp_path).items() if m == "write"]
+    assert f"{git}/refs/heads/work/{CID}/{TASK}-r2" in writes
+    assert f"{git}/refs/heads/work/{CID}/{TASK}" not in writes
+    assert not any(p.endswith(f"/refs/heads/work/{CID}") for p in writes)
+
+
+def test_the_sessions_temp_dir_is_its_own(cluster_home, tmp_path):
+    """Its TMPDIR, writable in its profile, made by `write_home` under the cluster's layout
+    (pass 2: the temp dirs were shared)"""
+    s = spec(cluster_home)
+    _worktree(cluster_home, s)
+    home = tmp_path / "session-home"
+    user = Path(os.environ["HOME"]) / ".codex"
+    user.mkdir(parents=True, exist_ok=True)
+    (user / "models_cache.json").write_text(json.dumps({"models": [{"slug": "m"}]}))
+    codex.write_home(home, s, "{}")
+    tmp = codex.session_tmp(s)
+    real = os.path.realpath(cluster_home)
+    assert tmp == f"{real}/clusters/{CID}/tmp/{SID}" and os.path.isdir(tmp)
+    assert _modes(s, tmp_path)[tmp] == "write"
+    assert codex.app_server_env(os.environ, s)["TMPDIR"] == tmp
+    # a link on its path: no temp dir, no entry
+    other = {**s, "session_id": "s-0000bbbb"}
+    (tmp_path / "away").mkdir()
+    (Path(real) / "clusters" / CID / "tmp" / "s-0000bbbb").symlink_to(tmp_path / "away")
+    assert codex.session_tmp(other, create=True) is None
+
+
+def test_a_suffixed_git_dir_that_is_another_tasks_name_is_refused(cluster_home):
+    """`worktrees/t-12` whose back-pointer names t-1's tree, while task t-12's worktree
+    exists: the name is t-12's (verifier pass 2, F3 edge). The cluster records no git dir
+    name: a suffix is taken only when no task has it as its own name"""
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    g = clone / ".git" / "worktrees"
+    (g / TASK).rename(g / f"{TASK}2")
+    (Path(s["cwd"]) / ".git").write_text(f"gitdir: {g / (TASK + '2')}\n")
+    assert codex.own_git_dir(s)  # no task t-12: git's own suffix
+    (Path(cluster_home) / "clusters" / CID / "wt" / f"{TASK}2").mkdir()
+    with pytest.raises(holder.HolderError) as e:
+        codex.own_git_dir(s)
+    assert e.value.code == "codex_tree_tampered"
+
+
+# -- the own-ref grant is derived from the layout and the worktree, never from the row alone
+# (security review of the cross-task fix: the store, where the branch is read from, is
+# writable by a session)
+
+
+@pytest.mark.parametrize("branch", [
+    f"work/{CID}/t-0000beef",            # another task's
+    f"work/{CID}/{TASK}-r2",             # its reopen name, while its tree is on the first
+    f"work/k-0000dead/{TASK}",           # another cluster's
+    f"work/{CID}/{TASK}/x",              # extra segments
+    f"work/{CID}/..", f"work/{CID}/{TASK}/..", f"work/{CID}/../{TASK}",
+    f"work/{CID}/{TASK}-rx", f"cluster/{CID}", f"work/{CID}/", ""])
+def test_a_branch_the_tree_does_not_confirm_is_tampering(cluster_home, tmp_path, branch):
+    s = {**spec(cluster_home), "branch": branch}
+    _worktree(cluster_home, spec(cluster_home))
+    with pytest.raises(holder.HolderError) as e:
+        codex.config_toml(s, tmp_path)
+    assert e.value.code == "codex_tree_tampered"
+
+
+def test_a_worktree_on_another_branch_than_the_row_is_tampering(cluster_home, tmp_path):
+    """The row says the task's branch; the tree's HEAD names another task's"""
+    s = spec(cluster_home)
+    _worktree(cluster_home, s)
+    subprocess.run(["git", "checkout", "-q", "-b", f"work/{CID}/t-0000beef"], cwd=s["cwd"],
+                   check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+    with pytest.raises(holder.HolderError) as e:
+        codex.config_toml(s, tmp_path)
+    assert e.value.code == "codex_tree_tampered"
+
+
+def test_a_linked_ref_directory_gets_no_ref_grant(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    d = clone / ".git" / "refs" / "heads" / "work" / CID
+    moved = tmp_path / "moved-refs"
+    d.rename(moved)
+    d.symlink_to(moved)
+    writes = [p for p, m in _modes(s, tmp_path).items() if m == "write"]
+    assert not any("/.git/refs/heads/" in p for p in writes), writes  # its reflog may stay
+    assert not any(p.startswith(str(moved)) for p in writes)
+
+
+def test_a_failures_reap_gives_no_grace(tmp_path):
+    """`polite=False`: SIGKILL at once; a tool that works when asked to end never does"""
+    out = tmp_path / "late.txt"
+    p = subprocess.Popen(["/bin/sh", "-c", f"trap 'echo late > {out}; exit 0' TERM; "
+                          "sleep 30 & wait"], start_new_session=True)
+    time.sleep(0.3)
+    assert holder.reap_group(p.pid, holder.start_time(p.pid), grace=1.0, polite=False)
+    p.wait(5)
+    time.sleep(0.3)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("text", "secs"), [("00:31", 31), ("1:02:03", 3723),
+                                            ("2-00:00:01", 172801), ("x", None), ("1", None)])
+def test_ps_elapsed_times_are_read(text, secs):
+    assert holder._elapsed_s(text) == secs
+
+
+def test_a_daemon_older_than_the_session_is_not_its(tmp_path):
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, "scrub")
+    try:
+        roots = (str(tmp_path / "tree"),)
+        assert pid in holder.marked(mark, roots)
+        assert pid not in holder.marked(mark, roots, since=time.time() + 60)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)

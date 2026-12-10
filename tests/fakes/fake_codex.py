@@ -264,6 +264,10 @@ class Server:
                     res = self.answers.pop(rid)
             elif "raw" in act:  # one message exactly as given (a malformed one)
                 self.send(act["raw"])
+            elif "raw_bytes" in act:  # one line of these bytes (hex), as they are
+                with self.out:
+                    sys.stdout.buffer.write(bytes.fromhex(act["raw_bytes"]) + b"\n")
+                    sys.stdout.buffer.flush()
             elif "foreign" in act:  # a notification naming another thread
                 self.send({"method": act["foreign"], "params": {
                     "threadId": "another-thread", "item": {"type": "commandExecution",
