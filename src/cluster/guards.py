@@ -561,10 +561,20 @@ def _write_target_rule(p: str, raw: str, ctx: "Context") -> str | None:
     really is. Only "outside the write area" defers to the real path: a temporary root named
     by its real spelling (`/private/tmp/x`, `/private/var/folders/.../T/x` on macOS) is the
     root, judged by `_physical_rule` in the rules' names; every other refusal as written
-    stands"""
+    stands. The real path only allows what the name with just its parent resolved allows
+    too: a write acts on the last component itself (`mv`, `ln -sf`, `rm`, `sed -i` replace
+    or remove a link), so `~/.bashrc -> /tmp/t` stays outside"""
     rule = path_rule(p, ctx, write=True)
     if rule in (None, "write_outside") and OPAQUE not in p:
+        outside = rule == "write_outside"
         rule = _physical_rule(raw, ctx, write=True)
+        if rule is None and outside:
+            head, _, name = raw.rstrip("/").rpartition("/")
+            if name in ("", ".", ".."):
+                named = _realpath(raw)
+            else:
+                named = _realpath(head or "/").rstrip("/") + "/" + name
+            rule = path_rule(_mapped(named, ctx.real_roots), ctx, write=True)
     return rule
 
 

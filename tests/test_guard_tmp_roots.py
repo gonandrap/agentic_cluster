@@ -127,6 +127,31 @@ def test_a_link_inside_a_temp_root_is_judged_by_its_target(layout, root_key):
     assert _bash(f"echo '{{}}' > {base}/s", c) == "claude_settings"
 
 
+# -- the mirror: a link outside the write area that points into a temp root is the link, not
+#    its target, for a write that acts on the name (replace, remove, rewrite in place)
+
+
+def test_a_link_outside_the_write_area_into_a_temp_root_stays_outside(layout):
+    c = _ctx(layout)
+    home, tmp = layout["home"], layout["tmp"]
+    Path(tmp, "t").write_text("x")
+    Path(tmp, "d").mkdir()
+    Path(home, ".bashrc").symlink_to(f"{tmp}/t")
+    Path(home, "proj").symlink_to(f"{tmp}/d")
+    rc, proj = f"{home}/.bashrc", f"{home}/proj"
+    assert _write(rc, c) == "write_outside"
+    edit = guards.decide("Edit", {"file_path": rc, "old_string": "a", "new_string": "b"}, c)
+    assert edit.refusal and edit.refusal.rule == "write_outside"
+    for command in (f"mv {tmp}/a {rc}", f"ln -sf {tmp}/a {rc}", f"rm {rc}", f"unlink {rc}",
+                    f"sed -i '' s/a/b/ {rc}", f"cp -f {tmp}/a {rc}", f"install {tmp}/a {rc}",
+                    f"rsync {tmp}/a {rc}", f"echo x > {rc}",
+                    f"rm {proj}", f"ln -sfn {tmp}/a {proj}", f"mv -T {tmp}/a {proj}"):
+        assert _bash(command, c) == "write_outside", command
+    # through the dir link, a write lands in the temp root: as on main, not refused
+    assert _write(f"{proj}/f", c) is None
+    assert _bash(f"echo x > {proj}/f", c) is None
+
+
 def test_a_link_from_the_real_root_back_out_is_refused(layout):
     c = _ctx(layout)
     Path(layout["root"], "private", "tmp", "up").symlink_to("..")
