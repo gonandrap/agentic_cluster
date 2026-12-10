@@ -1057,3 +1057,65 @@ def test_a_daemon_older_than_the_session_is_not_its(tmp_path):
     finally:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
+
+
+# -- the sweep signals only the session's processes (pass 2, review of F1)
+
+
+def _orphan(tmp_path: Path, cwd: Path, tag: str) -> int:
+    """A daemon (parent init) of this user, with no mark, running in `cwd`"""
+    cwd.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k != holder.MARK_ENV}
+    subprocess.run([sys.executable, "-c", DAEMON, str(tmp_path / f"pid-{tag}"), "scrub", tag],
+                   cwd=cwd, env=env, check=True)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        out = subprocess.run(["pgrep", "-f", tag], capture_output=True, text=True).stdout
+        if out.split():
+            return int(out.split()[-1])
+        time.sleep(0.05)
+    raise AssertionError("no daemon")
+
+
+@pytest.mark.parametrize("where", ["elsewhere", "another_sessions_tree", "a_sibling_prefix"])
+def test_the_sweep_leaves_a_daemon_outside_the_session_alone(tmp_path, where):
+    """Parent init, same user, started after the session, no mark: outside the session's tree
+    and temp dir it is not the session's, whatever else it shares (`t-1` vs `t-12`)"""
+    since = time.time() - 1
+    tree = tmp_path / "wt" / "t-1"
+    tree.mkdir(parents=True)
+    cwd = {"elsewhere": tmp_path / "elsewhere", "another_sessions_tree": tmp_path / "wt" / "t-2",
+           "a_sibling_prefix": tmp_path / "wt" / "t-12"}[where]
+    tag = f"orphan-{os.urandom(6).hex()}"
+    pid = _orphan(tmp_path, cwd, tag)
+    try:
+        mark = os.urandom(16).hex()
+        assert pid not in holder.marked(mark, (str(tree),), since)
+        assert holder.sweep_marked(mark, (str(tree),), grace=0.5, since=since)
+        assert _alive(pid)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_pid_reused_between_the_scan_and_the_kill_is_left_alone(tmp_path, monkeypatch):
+    """The start time read before the signal is not the one read at the scan: another process
+    has that pid now, and it is not signalled"""
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, "plain")
+    try:
+        real = holder.start_time
+        seen: dict[int, int] = {}
+
+        def reused(p: int) -> str | None:
+            seen[p] = seen.get(p, 0) + 1
+            st = real(p)
+            # each read after the first: yet another process on that pid
+            return st if seen[p] == 1 or st is None else f"{st} #{seen[p]}"
+
+        monkeypatch.setattr(holder, "start_time", reused)
+        assert not holder.sweep_marked(mark, (), grace=0.3)
+        assert _alive(pid)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
