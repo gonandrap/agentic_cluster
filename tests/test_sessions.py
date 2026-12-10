@@ -10,7 +10,7 @@ import time
 import pytest
 from gitfix import new_cluster
 
-from cluster import db, events, harness, machines, roster, sessions, trust, worktrees
+from cluster import db, events, harness, machines, roster, sessions, trust, vendors, worktrees
 from cluster.errors import VerbError
 
 CID = "k-0000000a"
@@ -924,3 +924,22 @@ def test_start_context_is_set_by_the_first_read_that_sees_a_call(conn, idle_lead
         f.write(_assistant("m1", reads=500))
     sessions.record_usage(conn, sid)
     assert sessions.session_row(conn, sid)["start_context"] == 510
+
+
+def test_an_agy_session_keeps_no_per_call_numbers(conn, idle_lead, tmp_path):
+    """#69 review: agy's ACP reports one usage sum per prompt, never per model call, so the
+    first call's reads (`start_context`) and a wake's calls and first reads are unknown:
+    left null (shown `n/a`), not a turn's sum passed off as one call's"""
+    sid = idle_lead["session_id"]
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET vendor = 'agy' WHERE session_id = ?", (sid,))
+    path = tmp_path / "t.jsonl"
+    path.write_text(_user("go") + _assistant("m1", reads=1_400_000))
+    _point_at(conn, sid, path)
+    assert sessions.record_usage(conn, sid) is not None
+    row = sessions.session_row(conn, sid)
+    assert row["start_context"] is None
+    assert row["last_wake_calls"] is None and row["last_wake_reads"] is None
+    assert json.loads(row["usage"])["cache_read"] == 1_400_000  # the turn's sums are kept
+    assert not vendors.per_call_usage("agy")
+    assert vendors.per_call_usage("claude") and vendors.per_call_usage(None)

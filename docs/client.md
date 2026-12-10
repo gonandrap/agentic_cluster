@@ -167,7 +167,9 @@ model call (`src/cluster/thin_client/leadcost.py`):
   nothing. Each API call of the turn (a distinct `message.id`, not `<synthetic>`, not an API
   error) is split equally between its orders by the largest remainder: tokens, and calls kept as
   integer units (720720 per call), so every share sums back exactly; a call shared by three
-  orders shows 0.3333 calls each and the totals stay exact. A lead's turn naming none goes to its
+  orders shows 0.3333 calls each in the JSON and the totals stay exact. The text of `cluster
+  report` shows every call count whole: a count holding a share is rounded and marked `~`
+  (`~63 calls`), and under half a call reads `<1`. A lead's turn naming none goes to its
   project's `unattributed` bucket (split equally between the projects it leads). Attributed plus
   unattributed is therefore every call of the lead's transcripts, field by field. Subagent
   transcripts (`<session>/subagents/*.jsonl`) go wholly to the turn that spawned them: the turn
