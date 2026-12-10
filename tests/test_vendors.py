@@ -53,7 +53,7 @@ def test_the_interface_holds_only_what_the_core_calls():
                        "compose", "trust", "untrust", "ensure_trusted", "start", "resume",
                        "settings_carried", "stop", "remove", "roster", "classify",
                        "doctor", "role_model", "background_wait", "live_resume",
-                       "guarded_dirs", "tree_roots", "login_files", "config_dirs"}
+                       "facts"}
 
 
 def test_claude_adapter_is_todays_behaviour(tmp_path):

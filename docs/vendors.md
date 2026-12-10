@@ -50,7 +50,7 @@ The interface holds only what the core calls and Claude does now:
 | `role_model(bundle_model)` | the model a role runs when the order names none | the bundle's |
 | `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items at once instead of after `lead_unread_s` | True |
 | `live_resume` | a live idle session takes a resume's message as it runs. False: a resume stops its process first | False |
-| `guarded_dirs(cluster_home, home)`, `tree_roots`, `login_files(home)` | the CLI's own directories, in-tree configuration roots and login files; the guard keeps every session from them, whatever its vendor (`vendors.guarded`) | none |
+| `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
 
 Claude's shapes stay the internal formats: the roster row, the hook payload and exit protocol, the
 transcript. The Claude goldens (`tests/golden/launch-*.json`, `settings-*.json`) are unchanged.
@@ -98,7 +98,7 @@ kept when the session is removed.
 | `settings_carried`, trust | always carried (every holder reads `launch.json`); no trust store (the gemini dir is the cluster's) |
 | `background_wait`, `live_resume` | False, True |
 | `role_model` | the bundle's model when it names a Gemini model, else `gemini-4-carbon` |
-| `guarded_dirs`, `tree_roots`, `login_files` | `<CLUSTER_HOME>/agy` and `~/.gemini`; `.agents`, `.agent`, `_agents`, `_agent`; `~/.gemini/oauth_creds.json`, `google_accounts.json`, `.env` |
+| `facts` | `<CLUSTER_HOME>/agy` and `~/.gemini`; `.agents`, `.agent`, `_agents`, `_agent`; `~/.gemini/oauth_creds.json`, `google_accounts.json`, `.env` |
 | `efforts` | `low`, `medium`, `high` (agy's `thought_level`) |
 
 The holder:
@@ -298,8 +298,10 @@ request it cannot translate.
 
 Every session gets these rules, whatever its own vendor. Each registered adapter declares its
 directories, its in-tree configuration roots, its login files and its configuration dirs
-(`Vendor.guarded_dirs`, `tree_roots`, `login_files`, `config_dirs`); `guards.context` takes the
-union (`vendors.guarded`). Claude declares `~/.claude` and the config dir the supervisor runs
+(`harness.VENDOR_FACTS`, `Vendor.facts`); `guards.context` takes the union
+(`harness.vendor_guarded`). The facts are plain data in `harness`, on the hook's path: the
+guard imports no vendor module, so the hook loads only the modules its truncation check holds
+(`tests/test_guard_truncation.py`), and each adapter reads its own facts from there. Claude declares `~/.claude` and the config dir the supervisor runs
 it with (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`): its `.credentials.json` and `.env` are
 `credentials`, its `projects/` is `transcripts`, for every session.
 

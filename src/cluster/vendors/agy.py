@@ -52,12 +52,14 @@ if TYPE_CHECKING:
 # `scripts/probes/vendor_smoke.py agy` checks each again, and the holder's self-test
 # (`agy_selftest.py`) checks the gates per version.
 
+#: agy's guard facts (`harness.VENDOR_FACTS`: the guard reads them without this module)
+FACTS = harness.VENDOR_FACTS["agy"]
 #: The CLI
-CLI = "agy"
+CLI = FACTS.cli
 #: agy updates itself unless this is set
 NO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 #: The user's Gemini login files in `~/.gemini` (the OAuth login itself is in the keyring)
-GEMINI_LOGINS = ("oauth_creds.json", "google_accounts.json", ".env")
+GEMINI_LOGINS = tuple(x.removeprefix(".gemini/") for x in FACTS.logins)
 #: Directories agy loads customization from (hooks, MCP, rules, workflows, skills, agents):
 #: the four roots, and the skill directories the binary lists. agy looks for them in the
 #: session's cwd and in every parent up to the repository root, the first directory holding
@@ -66,7 +68,7 @@ GEMINI_LOGINS = ("oauth_creds.json", "google_accounts.json", ".env")
 #: loaded; under a sub-directory, under a parent of the worktree, and under `~/.agents` they
 #: are not. `.claude/skills`, `.gemini/skills` and `.cursor/skills` were not loaded by the
 #: probe; the binary lists them, so they are checked too. Compared case-folded
-CUSTOMIZATION_ROOTS = (".agents", ".agent", "_agents", "_agent")
+CUSTOMIZATION_ROOTS = FACTS.tree_roots
 SKILL_ROOTS = (".claude/skills", ".gemini/skills", ".cursor/skills")
 LOADED_ROOTS = CUSTOMIZATION_ROOTS + SKILL_ROOTS
 #: agy's own defaults besides the workspace's; passed as false (the probe saw no difference)
@@ -122,7 +124,7 @@ STOP_GRACE_S = 20.0
 
 
 #: The cluster's agy state, a directory of the cluster home
-STATE_DIR = "agy"
+STATE_DIR = FACTS.state_dirs[0]
 
 
 def agy_root(cluster_home: str | Path | None = None) -> Path:
@@ -331,29 +333,37 @@ def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str]) -> None:
 
 
 def _wait(d: Path, ready: Any) -> None:
-    """Until `ready(state)`, or the holder's failure; a holder that never comes is stopped"""
+    """Until `ready(state)`, or the holder's failure; a holder that never comes is stopped.
+    Liveness is read once a pass, and every way out that is not `ready` reads the failure
+    the holder recorded after it ended: a holder ending between two reads is not taken for
+    one that never started"""
     deadline = time.monotonic() + START_WAIT_S
     seen_alive = False
     while True:
+        live = alive(d)
         state = _read(d / "state.json")
-        failure = state.get("failure")
-        if isinstance(failure, dict) and float(failure.get("at") or 0) >= time.time() - \
-                START_WAIT_S - 5 and not alive(d):
-            raise HolderError(str(failure.get("code") or "start_failed"),
-                              str(failure.get("detail") or ""))
-        if ready(state) and alive(d):
+        if live and ready(state):
             return
-        seen_alive = seen_alive or alive(d)
-        if seen_alive and not alive(d):
-            # the holder ended: what it recorded decides (read after it ended, not before)
-            failure = _read(d / "state.json").get("failure")
-            if isinstance(failure, dict) and failure.get("code"):
-                raise HolderError(str(failure["code"]), str(failure.get("detail") or ""))
-        if time.monotonic() >= deadline or (seen_alive and not alive(d)):
+        seen_alive = seen_alive or live
+        ended = seen_alive and not live
+        if not live:
+            _raise_recorded(d, any_age=ended)
+        if ended or time.monotonic() >= deadline:
             stop_holder(d, STOP_GRACE_S)
+            _raise_recorded(d, any_age=True)
             raise HolderError("start_failed", "the agy holder did not start: "
                               + _tail(d / "holder.log"))
         time.sleep(0.05)
+
+
+def _raise_recorded(d: Path, any_age: bool) -> None:
+    """The holder's recorded failure, as a `HolderError`; one recorded before this start
+    (`_write_launch` clears the last) counts only from a holder seen in this start"""
+    failure = _read(d / "state.json").get("failure")
+    if not isinstance(failure, dict) or not failure.get("code"):
+        return
+    if any_age or float(failure.get("at") or 0) >= time.time() - START_WAIT_S - 5:
+        raise HolderError(str(failure["code"]), str(failure.get("detail") or ""))
 
 
 def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) -> None:
@@ -639,13 +649,6 @@ class Agy(Vendor):
     background_wait = False
     live_resume = True
     verified_version = VERIFIED_VERSION
-    tree_roots = CUSTOMIZATION_ROOTS
-
-    def guarded_dirs(self, cluster_home: str, home: str, env: Mapping[str, str]) -> list[str]:
-        return [f"{cluster_home.rstrip('/')}/{STATE_DIR}", f"{home.rstrip('/')}/.gemini"]
-
-    def login_files(self, home: str, env: Mapping[str, str]) -> list[str]:
-        return [f"{home.rstrip('/')}/.gemini/{n}" for n in GEMINI_LOGINS]
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
         """The version these facts were verified on, and the installed version's self-test:

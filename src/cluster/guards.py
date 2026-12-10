@@ -151,7 +151,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import roleverbs
+from . import harness, roleverbs
 from .ghcmd import CI_SKIP
 from .hook_shell import (
     OPAQUE,
@@ -307,7 +307,7 @@ class Context:
     #: for refusing only
     guarded_real: tuple[tuple[str, str], ...] = ()
     #: Every registered vendor's own directories, read and written by no session
-    #: (`vendors.guarded`)
+    #: (`harness.vendor_guarded`)
     vendor_dirs: tuple[str, ...] = ()
     #: Directory names, at any depth, a vendor loads configuration from in a tree: written by
     #: no session
@@ -363,11 +363,11 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     given_home = env.get("CLUSTER_USER_HOME", "")
     user_home = _norm(given_home) if given_home.startswith("/") else inherited
     homes = list(dict.fromkeys([user_home, inherited]))
-    from . import vendors  # the declarations of every vendor this install runs
-
-    # every vendor's declarations, from the session's guard inputs (`harness.GUARD_FLAGS`:
-    # the same for a Claude and an agy session of one supervisor)
-    vendor_dirs, vendor_roots, vendor_logins, config_dirs = vendors.guarded(ch, homes, env)
+    # every vendor's declarations (`harness.VENDOR_FACTS`: data, no vendor module on the
+    # hook's path), from the session's guard inputs (`harness.GUARD_FLAGS`: the same for a
+    # Claude and an agy session of one supervisor)
+    vendor_dirs, vendor_roots, vendor_logins, config_dirs = harness.vendor_guarded(
+        ch, homes, env)
     claude_dirs = [_norm(d) for d in config_dirs]
     git_dirs = [f"{h}/.config/git" for h in homes]
     gh_dirs = [f"{h}/.config/gh" for h in homes]

@@ -62,25 +62,11 @@ class Vendor(ABC):
     #: Whether a live, idle session takes a resume's message as it runs (agy's holder: an
     #: inbox). False (Claude): a resume first stops the session's process
     live_resume: bool = False
-    #: Directory names, at any depth in a tree, this CLI loads configuration from (hooks, MCP
-    #: servers, agents): no session of any vendor writes under one (the guard, `guarded`)
-    tree_roots: tuple[str, ...] = ()
-
-    def guarded_dirs(self, cluster_home: str, home: str, env: Mapping[str, str]) -> list[str]:
-        """This CLI's own state and configuration directories: no session of any vendor
-        reads or writes them (the guard, `guarded`). `env` holds the session's guard inputs
-        (`GUARD_INPUTS`)"""
-        return []
-
-    def config_dirs(self, home: str, env: Mapping[str, str]) -> list[str]:
-        """This CLI's configuration directories that hold a login (`.credentials.json`, `.env`)
-        and transcripts (`projects/`): refused to every session, as credentials and
-        transcripts (Claude's; the guard names them `claude_dirs`)"""
-        return []
-
-    def login_files(self, home: str, env: Mapping[str, str]) -> list[str]:
-        """This CLI's login files: refused as credentials to every session"""
-        return []
+    @property
+    def facts(self) -> harness.VendorFacts:
+        """What the guard keeps every session from for this CLI (`harness.VENDOR_FACTS`: the
+        one declaration, data on the guard's path)"""
+        return harness.VENDOR_FACTS[self.name]
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
         """More of this vendor's `cluster doctor` line (agy: the self-test's verdict)"""
@@ -180,26 +166,6 @@ def _agy() -> Vendor:
 
 #: The adapters this install has, by name (loaded on first use)
 REGISTERED = {"claude": _claude, "agy": _agy}
-
-
-def guarded(cluster_home: str, homes: Sequence[str], env: Mapping[str, str]
-            ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """What every session is kept from, whatever its own vendor: the union over this
-    install's adapters of their directories, in-tree configuration roots, login files and
-    configuration dirs, for each of the session's homes and its guard inputs (`env`)"""
-    dirs: list[str] = []
-    roots: list[str] = []
-    logins: list[str] = []
-    configs: list[str] = []
-    for load in REGISTERED.values():
-        v = load()
-        roots += v.tree_roots
-        for home in homes:
-            dirs += v.guarded_dirs(cluster_home, home, env)
-            logins += v.login_files(home, env)
-            configs += v.config_dirs(home, env)
-    return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
-            tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
 
 
 def names() -> tuple[str, ...]:
