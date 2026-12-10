@@ -863,6 +863,44 @@ def harness_verb(_verb: str, argv: list[str]) -> int:
 
     return boundary.guarded(body, as_json)
 
+
+#: What `inert_git` blanks in each filter driver the repository's configuration defines
+_FILTER_KEYS = (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))
+#: The longest `inert_git`'s configuration read may take
+INERT_CONFIG_TIMEOUT_S = 5.0
+
+
+def inert_git(root: str, env: Mapping[str, str]) -> list[str] | None:
+    """`git ... -C <root>`: the start of a git command line that runs no program the
+    repository at `root` configures, for git run on a session's tree outside any sandbox
+    (the hook's `git status`, the supervisor's overlap read). No fsmonitor, no hooks, no
+    attributes file of the user's, no optional locks, and every filter driver the
+    configuration `env` lets git see (`filter.<name>.*`, includes too) blanked: an empty
+    `clean`, `smudge` and `process` runs nothing, whatever `.gitattributes` or
+    `info/attributes` name. The names come from `git config`, which runs no program.
+    None when that read fails (the caller runs no git)"""
+    import subprocess
+
+    try:
+        p = subprocess.run(["git", "-C", root, "config", "-z", "--name-only", "--get-regexp",
+                            r"^filter\."], capture_output=True, env=dict(env),
+                           stdin=subprocess.DEVNULL, timeout=INERT_CONFIG_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode not in (0, 1):  # 1: no filter defined
+        return None
+    names = sorted({k.split(".", 1)[1].rsplit(".", 1)[0]
+                    for k in p.stdout.decode("utf-8", "surrogateescape").split("\0")
+                    if k.count(".") >= 2})
+    argv = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "-c", f"core.hooksPath={os.devnull}", "-c", "core.untrackedCache=false",
+            "-c", f"core.attributesFile={os.devnull}"]
+    for name in names:
+        argv += [x for key, value in _FILTER_KEYS
+                 for x in ("-c", f"filter.{name}.{key}={value}")]
+    return [*argv, "-C", root]
+
+
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)
 END_OF_MODULE = True

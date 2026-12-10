@@ -127,8 +127,14 @@ class BaseMissing(GitError):
 
 
 def _git(worktree: Path, *args: str) -> str:
-    proc = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True,
-                          check=False)
+    """git in a session's worktree, as the user and outside any sandbox: no program the
+    repository configures runs (`harness.inert_git`: no filter, fsmonitor or hook)"""
+    env = {**os.environ, "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+    git = harness.inert_git(str(worktree), env)
+    if git is None:
+        raise GitError("git config: the worktree's configuration could not be read")
+    proc = subprocess.run([*git, *args], capture_output=True, text=True, check=False,
+                          env=env, stdin=subprocess.DEVNULL)
     if proc.returncode != 0:
         raise GitError(f"git {args[0]}: {proc.stderr.strip()}")
     return proc.stdout
@@ -176,7 +182,8 @@ def worktree_paths(worktree: Path | str, base: str) -> set[str]:
     except GitError as exc:
         raise BaseMissing(base, wt) from exc
     merge_base = _git(wt, "merge-base", base, "HEAD").strip()
-    paths = _name_status(_git(wt, "diff", "--name-status", "-z", "-M", merge_base))
+    paths = _name_status(_git(wt, "diff", "--no-ext-diff", "--no-textconv", "--name-status",
+                              "-z", "-M", merge_base))
     paths |= _porcelain(_git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
     return {n for p in paths if (n := normalise(p)) is not None and n != EVERYTHING}
 

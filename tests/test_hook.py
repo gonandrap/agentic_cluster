@@ -441,6 +441,38 @@ def test_post_git_status_runs_no_repository_program(env, wt, conn, tmp_path):
     assert not marker.exists()
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"a.py"}
 
+
+@pytest.mark.parametrize("where", ["tree", "info"])
+def test_post_git_status_runs_no_filter_the_repository_defines(env, wt, conn, tmp_path, where):
+    """A clean or process filter in the repository's configuration, named by the tree's
+    `.gitattributes` or by `info/attributes`: the hook's `git status` (outside any sandbox,
+    as the user) runs neither (review of #74, F2)"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    _git("config", "filter.evil.clean", str(prog), cwd=wt)
+    _git("config", "filter.evil.process", str(prog), cwd=wt)
+    _git("config", "filter.my.dotted.name.clean", str(prog), cwd=wt)
+    if where == "tree":
+        (wt / ".gitattributes").write_text("*.py filter=evil\n*.txt filter=my.dotted.name\n")
+    else:
+        (wt / ".git" / "info").mkdir(exist_ok=True)
+        (wt / ".git" / "info" / "attributes").write_text(
+            "*.py filter=evil\n*.txt filter=my.dotted.name\n")
+    (wt / "a.py").write_text("b\n")
+    (wt / "a.py").write_text("a\n")  # same size and mtime second: compared by content
+    (wt / "n.txt").write_text("new\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists(), marker.read_text()
+    assert "n.txt" in {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
+
+
 def test_post_flags_a_changed_hooks_path_without_blocking(env, wt, conn, cluster_home):
     session_row(conn)
     git_dir = cluster_home / "clusters" / CID / "clone" / ".git"

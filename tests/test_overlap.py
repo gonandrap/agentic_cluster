@@ -177,6 +177,36 @@ def test_worktree_paths_committed_uncommitted_untracked_and_renames(tmp_path, co
     assert overlap.refresh_from_worktree(conn, "t-1", repo, "base") == 0  # idempotent
 
 
+@pytest.mark.parametrize("where", ["tree", "info"])
+def test_worktree_paths_runs_no_filter_the_repository_defines(tmp_path, where):
+    """The supervisor reads a session's worktree as the user, outside any sandbox: a filter
+    the repository's configuration defines never runs (review of #74, F2)"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "checkout", "-qb", "work")
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    _git(repo, "config", "filter.evil.clean", str(prog))
+    _git(repo, "config", "filter.evil.process", str(prog))
+    if where == "tree":
+        (repo / ".gitattributes").write_text("* filter=evil\n")
+    else:
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "attributes").write_text("* filter=evil\n")
+    (repo / "a.py").write_text("b\n")
+    (repo / "a.py").write_text("a\n")
+    (repo / "u.py").write_text("u\n")
+    paths = overlap.worktree_paths(repo, "base")
+    assert not marker.exists(), marker.read_text()
+    assert "u.py" in paths
+
+
 def test_worktree_paths_missing_base_is_a_named_error(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
