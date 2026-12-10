@@ -579,6 +579,106 @@ def test_no_session_writes_a_git_configuration_file(cluster_home, path, role):
         assert guards.decide(tool, tool_input, ctx).refusal is not None, (tool, tool_input)
 
 
+# -- `harness.run_inert_git` itself: a git that misbehaves
+
+
+def _fake_git(tmp_path, monkeypatch, body: str) -> None:
+    """A `git` first on PATH (Python): `body` runs first with `args` (argv[1:]) and `REAL`;
+    then it runs the real one with `args`"""
+    import shutil as _shutil
+
+    real = _shutil.which("git")
+    d = tmp_path / "fakebin"
+    d.mkdir()
+    (d / "git").write_text(f"#!{sys.executable}\nimport os, sys, subprocess, time\n"
+                           f"REAL = {real!r}\nargs = sys.argv[1:]\n{body}\n"
+                           "os.execv(REAL, [REAL, *args])\n")
+    (d / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{d}:{os.environ['PATH']}")
+    harness._git_version_ok.cache_clear()
+
+
+def _repo(wt):
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+
+
+def _inert(wt, **kw):
+    return harness.run_inert_git(str(wt), {"PATH": os.environ["PATH"],
+                                           "GIT_CONFIG_GLOBAL": os.devnull},
+                                 ["status", "--porcelain=v1", "-z"], **kw)
+
+
+def test_inert_git_refuses_a_git_too_old_for_the_env_form(wt, tmp_path, monkeypatch):
+    _repo(wt)
+    _fake_git(tmp_path, monkeypatch, 'if args[:1] == ["version"]:\n'
+                                     '    print("git version 2.30.9")\n'
+                                     '    sys.exit(0)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_too_old"
+
+
+def test_inert_git_refuses_a_git_that_ignores_the_env_form(wt, tmp_path, monkeypatch):
+    """The read-back catches it: a driver still resolves live"""
+    _repo(wt)
+    _git("config", "filter.evil.clean", "/bin/cat", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'os.environ.pop("GIT_CONFIG_COUNT", None)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe"
+
+
+def test_inert_git_refuses_when_a_fixed_override_does_not_hold(wt, tmp_path, monkeypatch):
+    """A git that drops `-c core.fsmonitor=false`: the read-back sees the repository's"""
+    _repo(wt)
+    _git("config", "core.fsmonitor", "/bin/true", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'if "core.fsmonitor=false" in args:\n'
+                                     '    i = args.index("core.fsmonitor=false")\n'
+                                     '    del args[i - 1:i + 1]')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe"
+
+
+def test_inert_git_checks_again_after_a_git_that_timed_out(wt, tmp_path, monkeypatch):
+    """git ran past its time and a driver appeared meanwhile: `git_config_changed`, and the
+    git's group is killed (its children too)"""
+    _repo(wt)
+    marker = tmp_path / "late"
+    _fake_git(tmp_path, monkeypatch, (
+        'if "status" in args:\n'
+        f'    subprocess.run([REAL, "-C", {str(wt)!r}, "config", "filter.late.clean", '
+        '"/bin/cat"])\n'
+        f'    subprocess.Popen(["/bin/sh", "-c", "sleep 3; touch {marker}"])\n'
+        '    time.sleep(30)'))
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt, timeout=1.0)
+    assert e.value.code == "git_config_changed"
+    time.sleep(3.5)
+    assert not marker.exists()
+
+
+def test_inert_git_names_a_git_that_timed_out(wt, tmp_path, monkeypatch):
+    _repo(wt)
+    _fake_git(tmp_path, monkeypatch, 'if "status" in args:\n    time.sleep(30)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt, timeout=1.0)
+    assert e.value.code == "git_read_incomplete"
+
+
+def test_post_a_git_that_timed_out_records_everything(env, wt, conn, tmp_path, monkeypatch):
+    """The hook reads an incomplete git as "everything may be touched", never as nothing"""
+    session_row(conn)
+    _repo(wt)
+    monkeypatch.setattr(hook, "STATUS_TIMEOUT_S", 1.0)
+    _fake_git(tmp_path, monkeypatch, 'if "status" in args:\n    time.sleep(30)')
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+
+
 def test_post_flags_a_changed_hooks_path_without_blocking(env, wt, conn, cluster_home):
     session_row(conn)
     git_dir = cluster_home / "clusters" / CID / "clone" / ".git"

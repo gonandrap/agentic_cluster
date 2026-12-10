@@ -422,10 +422,10 @@ def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context
         proc = harness.run_inert_git(
             root, env, ["status", "--porcelain=v1", "-z", "--untracked-files=all",
                         "--ignore-submodules=all"], timeout=STATUS_TIMEOUT_S)
-    except harness.UnsafeGit as e:
-        return [EVERYTHING], e.code
+    except harness.UnsafeGit as e:  # everything may have been touched
+        return [EVERYTHING], (e.code if e.code in harness.UNSAFE_GIT_PAUSES else None)
     except (OSError, subprocess.SubprocessError):
-        return [], None
+        return [EVERYTHING], None
     if proc.returncode != 0:
         return [], None
     entries = proc.stdout.decode("utf-8", "replace").split("\0")

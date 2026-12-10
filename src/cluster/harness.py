@@ -8,11 +8,14 @@ A bundle is a directory `{manifest.json, agents/<role>.md}`; installed bundles l
 `install_agents`, which read or write the files they name.
 """
 
+import contextlib
 import copy
+import functools
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -873,11 +876,18 @@ _INERT_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
                  ("core.untrackedCache", "false"), ("core.attributesFile", os.devnull),
                  ("diff.ignoreSubmodules", "all"), ("status.submoduleSummary", "false"),
                  ("submodule.recurse", "false"), ("fetch.recurseSubmodules", "false"))
+#: What the read-back reads: the fixed keys and every filter driver
+_CHECKED = "^(filter\\.|" + "|".join(re.escape(k.lower()) + "$" for k, _ in _INERT_CONFIG) + ")"
 #: The environment names that would add configuration of their own
 _CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG", "GIT_DIR",
                "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 #: The longest one configuration read may take
 INERT_CONFIG_TIMEOUT_S = 5.0
+
+
+#: The `UnsafeGit` codes that pause the order (a slow git, `git_read_incomplete`, only makes
+#: its caller read the task as touching everything)
+UNSAFE_GIT_PAUSES = ("git_config_unsafe", "git_config_changed", "git_too_old")
 
 
 class UnsafeGit(Exception):
@@ -892,10 +902,13 @@ class UnsafeGit(Exception):
         self.code, self.detail = code, detail
 
 
-def _config_entries(root: str, env: Mapping[str, str]) -> list[tuple[str, str]] | None:
-    """Every `filter.*` entry git sees at `root` (includes followed), in git's order"""
+def _config_entries(root: str, env: Mapping[str, str], fixed: Sequence[str] = (),
+                    pattern: str = r"^filter\.") -> list[tuple[str, str]] | None:
+    """Every entry matching `pattern` git sees at `root` (includes followed, with the `-c`
+    arguments `fixed`), in git's order"""
     try:
-        p = subprocess.run(["git", "-C", root, "config", "-z", "--get-regexp", r"^filter\."],
+        p = subprocess.run(["git", *fixed, "-C", root, "config", "-z", "--get-regexp",
+                            pattern],
                            capture_output=True, env=dict(env), stdin=subprocess.DEVNULL,
                            timeout=INERT_CONFIG_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
@@ -932,8 +945,7 @@ def _inert_env(env: Mapping[str, str], names: frozenset[str]) -> dict[str, str]:
     apart, so no name (`a=b`, dots, quotes) splits into another key"""
     out = {k: v for k, v in env.items()
            if k not in _CONFIG_ENV and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
-    pairs = [*_INERT_CONFIG, *((f"filter.{n}.{k}", v) for n in sorted(names)
-                               for k, v in _FILTER_KEYS)]
+    pairs = [(f"filter.{n}.{k}", v) for n in sorted(names) for k, v in _FILTER_KEYS]
     out["GIT_CONFIG_COUNT"] = str(len(pairs))
     for i, (k, v) in enumerate(pairs):
         out[f"GIT_CONFIG_KEY_{i}"], out[f"GIT_CONFIG_VALUE_{i}"] = k, v
@@ -942,40 +954,92 @@ def _inert_env(env: Mapping[str, str], names: frozenset[str]) -> dict[str, str]:
     return out
 
 
+#: The oldest git that reads `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` (2.31)
+GIT_ENV_CONFIG_MIN = (2, 31)
+
+
+@functools.lru_cache(maxsize=8)
+def _git_version_ok(path: str) -> bool:
+    """`git version` (the git `path` finds) is at least `GIT_ENV_CONFIG_MIN`; once per PATH"""
+    try:
+        p = subprocess.run(["git", "version"], capture_output=True, text=True,
+                           env={"PATH": path, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                           timeout=INERT_CONFIG_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    m = re.match(r"git version (\d+)\.(\d+)", p.stdout.strip())
+    return m is not None and (int(m[1]), int(m[2])) >= GIT_ENV_CONFIG_MIN
+
+
+def _fixed_args() -> list[str]:
+    """The fixed overrides as `-c` arguments: constants, so nothing splits them"""
+    return [x for k, v in _INERT_CONFIG for x in ("-c", f"{k}={v}")]
+
+
 def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
                   timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
     """`git --no-optional-locks -C <root> <args>` on a session's tree, as the user and
     outside any sandbox, running no program the repository configures (the hook's `git
     status`, the supervisor's overlap read):
-    - no fsmonitor, hooks, user attributes file, or submodule read (`_INERT_CONFIG`);
+    - the fixed overrides (`_INERT_CONFIG`: no fsmonitor, hooks, user attributes file or
+      submodule read) as `-c` arguments;
     - every filter driver the configuration defines, includes too, blanked (`clean`,
       `smudge`, `process` empty, `required` false), whatever `.gitattributes` or
-      `info/attributes` name. The names come from `git config`, which runs no program; the
-      overrides go through `GIT_CONFIG_KEY_n`, and are read back: each driver must resolve
-      blank, else no git runs (`git_config_unsafe`);
-    - read again after the run: a driver that appeared meanwhile may have run
-      (`git_config_changed`).
+      `info/attributes` name. The names come from `git config`, which runs no program; their
+      overrides go through `GIT_CONFIG_KEY_n` (key and value apart), so a git older than
+      2.31, which ignores them, runs nothing (`git_too_old`);
+    - read back with every override applied: each fixed key must resolve to its value and
+      every driver to blank, else no git runs (`git_config_unsafe`);
+    - the driver names read again after the run, whatever its end: a difference is
+      `git_config_changed` (a program the repository names may have run); a git that did not
+      finish (time limit, an error starting it) is `git_read_incomplete`, its process group
+      killed.
     Every program git could run here is named by a file no session writes (the guard's
     rules, and for Codex its OS profile): this is the second line. Raises `UnsafeGit`"""
+    if not _git_version_ok(env.get("PATH") or os.defpath):
+        raise UnsafeGit("git_too_old", "git reads no GIT_CONFIG_COUNT overrides (before 2.31)")
     names = _filter_names(root, env)
     if names is None:
         raise UnsafeGit("git_config_unsafe", "the configuration's filter drivers could not "
                         "be read")
     inert = _inert_env(env, names)
-    entries = _config_entries(root, inert)
+    fixed = _fixed_args()
+    entries = _config_entries(root, inert, fixed, _CHECKED)
     if entries is None:
         raise UnsafeGit("git_config_unsafe", "the overridden configuration could not be read")
     last = dict(entries)  # git lists in order: the last value of a key is the one it uses
-    live = sorted(k for k, v in last.items()
-                  if k.rsplit(".", 1)[-1] in ("clean", "smudge", "process") and v != "")
+    for k, v in _INERT_CONFIG:
+        if last.get(k.lower()) != v:
+            raise UnsafeGit("git_config_unsafe", f"{k} does not resolve to {v!r}")
+    live = sorted(k for k, v in last.items() if k.startswith("filter.")
+                  and k.rsplit(".", 1)[-1] in ("clean", "smudge", "process") and v != "")
     if live:
         raise UnsafeGit("git_config_unsafe", f"a filter driver stays live: {live[0]!r}")
-    proc = subprocess.run(["git", "--no-optional-locks", "-C", root, *args],
-                          capture_output=True, env=inert, stdin=subprocess.DEVNULL,
-                          timeout=timeout)
-    if _filter_names(root, env) != names:
-        raise UnsafeGit("git_config_changed", "a filter driver changed while git ran: a "
-                        "program the repository names may have run")
+    incomplete = None
+    proc = None
+    try:
+        p = subprocess.Popen(["git", *fixed, "--no-optional-locks", "-C", root, *args],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=inert,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=timeout)
+            proc = subprocess.CompletedProcess(p.args, p.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            incomplete = f"git {args[0] if args else ''} ran past {timeout} s"
+        finally:
+            if proc is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.SubprocessError):
+                    p.communicate(timeout=INERT_CONFIG_TIMEOUT_S)
+    except OSError as e:
+        incomplete = f"git did not start: {e}"
+    finally:
+        if _filter_names(root, env) != names:
+            raise UnsafeGit("git_config_changed", "a filter driver changed while git ran: "
+                            "a program the repository names may have run")
+    if proc is None:
+        raise UnsafeGit("git_read_incomplete", incomplete or "git did not finish")
     return proc
 
 

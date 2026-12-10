@@ -220,8 +220,9 @@ def refresh_from_worktree(conn: sqlite3.Connection, task_id: str, worktree: Path
                           base: str, session_id: str | None = None) -> int:
     """At a Stop: read the worktree (outside any transaction), then record its paths.
     Raises `BaseMissing` / `GitError` as `worktree_paths` does, before writing anything.
-    A read git could not keep inert (`harness.UnsafeGit`) records the task as touching
-    everything and pauses its order with the failure's code"""
+    A read git could not keep inert or that did not finish (`harness.UnsafeGit`) records the
+    task as touching everything (never as nothing), and pauses its order with the failure's
+    code when that is one of `harness.UNSAFE_GIT_PAUSES`"""
     try:
         paths = worktree_paths(worktree, base)
     except harness.UnsafeGit as e:
@@ -232,7 +233,7 @@ def refresh_from_worktree(conn: sqlite3.Connection, task_id: str, worktree: Path
             row = conn.execute("SELECT order_id FROM tasks WHERE task_id = ?",
                                (task_id,)).fetchone()
             order = commands_apply.order_row(conn, row[0]) if row is not None else None
-            if order is not None:
+            if order is not None and e.code in harness.UNSAFE_GIT_PAUSES:
                 commands_apply.pause_order(conn, order, e.code, db.now(),
                                            {"task_id": task_id, "detail": e.detail})
             return n
