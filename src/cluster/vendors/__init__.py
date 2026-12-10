@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Session CLIs ("vendors", docs/vendors.md): the interface the core calls a session's CLI
 through, and the registry it picks one from by `orders.vendor` / `sessions.vendor`
 
@@ -26,6 +27,8 @@ if TYPE_CHECKING:  # the store is never opened by importing this package
 DEFAULT = "claude"
 #: Every vendor name the design knows (docs/vendors.md), in the order they are listed
 KNOWN = ("claude", "codex", "agy")
+#: The guard inputs (`harness.GUARD_FLAGS`): one source for every vendor's session identity
+guard_inputs = harness.guard_inputs
 
 
 class UnknownVendor(VerbError):
@@ -63,12 +66,19 @@ class Vendor(ABC):
     #: servers, agents): no session of any vendor writes under one (the guard, `guarded`)
     tree_roots: tuple[str, ...] = ()
 
-    def guarded_dirs(self, cluster_home: str, home: str) -> list[str]:
+    def guarded_dirs(self, cluster_home: str, home: str, env: Mapping[str, str]) -> list[str]:
         """This CLI's own state and configuration directories: no session of any vendor
-        reads or writes them (the guard, `guarded`)"""
+        reads or writes them (the guard, `guarded`). `env` holds the session's guard inputs
+        (`GUARD_INPUTS`)"""
         return []
 
-    def login_files(self, home: str) -> list[str]:
+    def config_dirs(self, home: str, env: Mapping[str, str]) -> list[str]:
+        """This CLI's configuration directories that hold a login (`.credentials.json`, `.env`)
+        and transcripts (`projects/`): refused to every session, as credentials and
+        transcripts (Claude's; the guard names them `claude_dirs`)"""
+        return []
+
+    def login_files(self, home: str, env: Mapping[str, str]) -> list[str]:
         """This CLI's login files: refused as credentials to every session"""
         return []
 
@@ -172,20 +182,24 @@ def _agy() -> Vendor:
 REGISTERED = {"claude": _claude, "agy": _agy}
 
 
-def guarded(cluster_home: str, home: str) -> tuple[tuple[str, ...], tuple[str, ...],
-                                                     tuple[str, ...]]:
+def guarded(cluster_home: str, homes: Sequence[str], env: Mapping[str, str]
+            ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """What every session is kept from, whatever its own vendor: the union over this
-    install's adapters of their directories, in-tree configuration roots and login files"""
+    install's adapters of their directories, in-tree configuration roots, login files and
+    configuration dirs, for each of the session's homes and its guard inputs (`env`)"""
     dirs: list[str] = []
     roots: list[str] = []
     logins: list[str] = []
+    configs: list[str] = []
     for load in REGISTERED.values():
         v = load()
-        dirs += v.guarded_dirs(cluster_home, home)
         roots += v.tree_roots
-        logins += v.login_files(home)
+        for home in homes:
+            dirs += v.guarded_dirs(cluster_home, home, env)
+            logins += v.login_files(home, env)
+            configs += v.config_dirs(home, env)
     return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
-            tuple(dict.fromkeys(logins)))
+            tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
 
 
 def names() -> tuple[str, ...]:
@@ -228,3 +242,6 @@ def for_teardown(row: Any) -> Vendor | None:
     found = REGISTERED.get(row["vendor"] or DEFAULT)
     return None if found is None else found()
 
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

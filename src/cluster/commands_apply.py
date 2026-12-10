@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The supervisor's half of the mode-A client verbs (design 2 "Modes", 2.1, 2.4), and `purge`
 
 A mode-A verb was validated against the order's projected state when it was recorded
@@ -503,3 +504,7 @@ def purge_verb(verb: str, argv: list[str]) -> int:
             conn.close()
 
     return boundary.guarded(body, as_json)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

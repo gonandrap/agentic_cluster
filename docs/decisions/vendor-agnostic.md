@@ -128,19 +128,45 @@ reads the arguments as git's and as gh's to find a push or a merge, and that gue
 main. `[[ ... ]]` is a test and a `for`/`select` list is a list of words: neither has a program,
 and their substitutions are checked as commands.
 
-**V18. A brace expansion is never judged by the words it makes.** Whether a word holds one is
-read from its source as the shell quotes it, in one pass: an unquoted `{` with an unquoted `,` or
-`..` before its `}` (`{a,b}`, `{1..3}`, a later group after an unbalanced `{` too). A quoted or
-escaped brace or comma, gh's own `{owner}` and `${x,,}` are none. The guard does not emulate the
-expansion to decide what runs: emulating the shell is where guard and shell disagree. So:
-- it is refused in the program word, in any word a wrapper or runner takes for a program
-  (`env`, `command`, `exec`, `xargs`, `find -exec`...), in gh's words and git's subcommand
-  (`program_unreadable`, `gh_unreadable`, `git_unreadable`), and anywhere in what a shell `-c`
-  or `eval` runs (`generated_code`);
-- in an unknown program's arguments it is read like an unreadable word: refused on a line naming
-  a guarded action (`uv run {g,x}it push`), allowed otherwise (`uv run pytest tests/{a,b}.py`);
-- as a path argument (`cp a.py{,.bak}`, `mkdir -p src/{a,b}`), each variant is read as a path,
-  as on main, with quoted braces expanded too (a superset of the shell's).
+**V18. A brace expansion is judged only where the guard makes it exactly.** Whether a word
+holds one is read from its source as the shell quotes it, in one pass: an unquoted `{` with an
+unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`). Only an unescaped, unquoted `$` right
+before a `{` opens a parameter (`${x,,}` is none, `\${a,b}` is one: bash and zsh print `$a $b`).
+What is inside `$(...)`, `$((...))` or backquotes is a command of its own, checked on its own.
+A quoted or escaped brace or comma, gh's own `{owner}`, awk's `'{print $1}'` and find's `{}` are
+none. As defense in depth, a word with an unquoted, unescaped `{` that is neither a brace
+expansion nor proven literal is refused (`path_unreadable`). Proven literal, as checked in bash
+3.2 and `zsh -f`: a `{` with no unquoted `}` after it (`{a,b`), and a group with no `,` and no
+`..` anywhere in its source, quoted or not (`{}`, `{a}`, `{owner}`). So `{a','b}` is refused
+though both shells print `{a,b}`. Emulating the shell
+where it cannot be done exactly is where guard and shell disagree. The guard expands a brace
+only from plain source: no quote, escape, `$` or backquote, balanced braces nested at most 8
+deep. It handles `,` lists and `a..b` sequences of numbers or letters, reads a group with
+neither as literal, and makes at most 1,024 words. A step (`{1..5..2}`) or zero padding
+(`{01..03}`) is refused: bash 3.2 leaves them literal and zsh makes them. `~` is read in each word
+after the brace step, as bash and zsh do (`{~/x,y}` is `$HOME/x` and `y`). `~name`, `~+` and
+`~-` there are not read. A brace it cannot make exactly is never judged by an approximation.
+Then:
+- In the program word, and in any word a wrapper or runner takes for a program, a brace is
+  refused (`program_unreadable`). In what a shell `-c`, `eval` or `env -S` runs, it is refused
+  too (`generated_code`).
+- Every word is read as a path in each word its brace makes, for any program. So
+  `cat {~/.claude/.credentials.json,x}` and `grep -h . {~/.ssh/id_ed25519,/dev/null}` are
+  refused (`credentials`). A word whose brace the guard cannot make exactly is refused for any
+  program (`path_unreadable`): `cat {~/.ssh/id_ed25519,"x,y"}`, `cat {$HOME/x,y}`,
+  `cp f {a\,b}`, `cat {x{a,b}`.
+- A brace in a redirection target is refused: zsh writes to every word it makes (multios), and
+  bash refuses the redirection.
+- A path-only program's operands (`cp`, `mv`, `mkdir`, `touch`, `rm`, `ls`, `cat`, `head`...)
+  are replaced by the words the brace makes, and each is judged as if written plainly: option,
+  read and write alike (`rm {-rf,/}` is `rm -rf /`).
+- Elsewhere a brace word is a word the guard cannot read, as `$x` is. Its text keeps only the
+  literal part before the first `{` (`--no-{verify,x}` is `--no-` and something unknown).
+  Every check that needs a readable word then applies: git's and gh's verbs, push refs
+  (`push_unreadable`), `security`'s command, option words. Refusing checks also try every
+  word the brace makes (`--no-{verify,x}` is `no_verify`). Such a word gets its `$x` form's
+  verdict: `git add src/{a,b}.py` is allowed, as `git add $x` is on main, and its paths are
+  judged as above.
 
 **V19. Paths are decided where they really are.** The working directory, a `cd` (`-P` physical),
 a `git -C` and every target are resolved through links and read back in the names the rules use
@@ -225,6 +251,13 @@ holds the hook's deadline (`guards.HOOK_DEADLINE_S`): it writes the refusal and 
 the decision is stuck in a system call no signal interrupts (a hung network mount, an automount
 listed by a glob such as `/*/*`).
 
+The upgrade swap hold (#67: the hook command waits, at most 15 s, while `upgrade.swap` is present)
+is a shell prefix that runs before the hook process starts. The watchdog starts inside
+`hook.main`, so the hold never counts against the deadline. A call held longer than 8 s is
+decided normally once the new package is in place. The hold does not lift the deadline either:
+the guard's own run still has its full 8 s. The watchdog's refusal exits 2, which the
+allow-exit protocol (`CLUSTER_HOOK_ALLOW_EXIT`) reads as a refusal.
+
 **V25. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
 the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clusters>/<id>/wt/
 <task>`). It does not use the name of git's admin dir, which gets a number (`t-abc1`) when a stale
@@ -238,9 +271,13 @@ may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone its
 session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
 stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
 into prompts, answers permission requests, writes the transcript and ends turns. It does not host
-several sessions, restart agy, snapshot process trees or read `ps`. Liveness is the flock on the
-session's lock file, held by the holder for its whole life. When a holder dies, the next resume
-starts a new one, which loads the conversation (`session/load`).
+several sessions, restart agy or snapshot process trees; it reads `ps` only for the start
+time of the one agy it recorded. Liveness is the flock on the
+session's lock file, held by the holder and never passed to agy: agy hands the fds it
+inherits to its tools, which could then hold or release the lock. A holder that died may leave
+its agy running; the next holder ends that agy's process group (recorded with its leader's
+start time) before it starts one, so one gemini dir never has two agy. When a holder dies, the
+next resume starts a new one, which loads the conversation (`session/load`).
 
 **V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
 `force_ask` makes agy send a permission request for the call, and the holder answers it with the
@@ -248,9 +285,11 @@ guard's decision in-process, allowing only an explicit allow. agy fails open whe
 so the permission request is the gate that holds. For the tools that do not ask without the hook
 (in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
 when a call ran without the holder's allow or without a hook entry
-(`agy_unguarded_tool_call`, `agy_hook_missing`). A call counts as stopped by a gate only when
-agy also reports it did not run, never by its status text alone. That check is after the fact;
-vendors.md 4.2 lists what is fail-closed and what is not.
+(`agy_unguarded_tool_call`, `agy_hook_missing`). An allow holds for one turn, one call id and
+one tool. A call counts as stopped by a gate only when agy also reports it did not run, in
+agy's own words for that gate, never by its status alone. The check runs on each call as its
+result arrives, so agy is killed after the first unguarded call rather than at the turn's
+end; vendors.md 4.2 lists what is fail-closed and what is not.
 
 **V28. Usage is per turn, in Claude's transcript shape.** agy answers each prompt with that
 prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
@@ -258,7 +297,15 @@ fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `
 already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
 fields. The transcript is kept when the session directory is removed.
 
-**V29. No `--sandbox`.** Under ACP on agy 1.5.27, `--sandbox` refuses shell writes into the
+**V29. One failure path, first failure wins, the pause is separate.** Every exit path of the
+holder (a turn's end, a call as it arrives, a late call, a malformed request, a root or a
+config file that changed, agy's exit, an error, a stop) records its failure through one
+function that never replaces an earlier failure, then kills agy's process group, then pauses
+the order. The pause is retried; one that still fails is left in `state.json` for the
+supervisor, and never rewrites the recorded failure. A verdict is therefore never lost to the
+order of events (a stop during the turn's end, a busy store, agy exiting mid-turn).
+
+**V30. No `--sandbox`.** Under ACP on agy 1.5.27, `--sandbox` refuses shell writes into the
 session's own tree. This held with the tree given as `/var` or `/private/var`, with `--add-dir` for
 the tree, the clone's `.git` and the store, with `additionalDirectories` and
 `_meta.additionalRoots` on `session/new`, with `trustedWorkspaces` and with `write_file(..)` allow
@@ -266,11 +313,15 @@ rules. A worker could not commit (`index.lock` in the clone's `.git/worktrees`).
 writable, and the sandbox log showed `workspaceDirs=[]`. Read confinement therefore rests on the
 guard and on the ask rules, which make reads outside the workspace ask even when the hook fails.
 
-**V30. The cluster owns agy's whole configuration dir, and no session reaches any vendor's.**
+**V31. The cluster owns agy's whole configuration dir, and no session reaches any vendor's.**
 Each session's `--gemini-dir` is in its session directory under the cluster home, outside every
 tree. It holds the hook and the permission rules, and nothing of the user's `~/.gemini` (the
 login comes from the keyring). Each adapter declares its directories, its in-tree configuration
-roots and its login files, and every session gets the union, whatever its own vendor: a Claude
+roots, its login files and its configuration dirs (Claude: `~/.claude` and the configured
+config dir), and every session gets the union, whatever its own vendor. The supervisor's
+guard inputs (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`)
+are read once, from its environment, when it composes a session, and ride in every vendor's
+session identity, never in what a hook inherits: a Claude
 session in the same cluster cannot read `~/.gemini` or plant `.agents/` for an agy session to
 load. The agy state lives in the cluster home so that no new guarded root is needed beside it. A
 tree that already has a customization root is refused at start, and the holder checks again
@@ -279,7 +330,7 @@ repository that tracks one cannot run on agy; there is no allowance. AGENTS.md a
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 
-**V31. A version the self-test has not passed blocks turns.** agy updates itself (the cluster
+**V32. A version the self-test has not passed blocks turns.** agy updates itself (the cluster
 disables that for its own runs, but the user's agy updates). The self-test runs the gates through
 the real `agy acp` once per version, two small model turns, and caches the verdict in the cluster
 home. A version that failed, or whose self-test could not run, blocks turns (`agy_unverified`)
@@ -287,7 +338,7 @@ rather than warning: a release that stopped loading the hook would otherwise run
 `verified_version` is the version the facts were checked on. It is shown, not enforced; the
 self-test is the gate.
 
-**V32. A lead on agy ends its turns and is woken; it never waits in the background.** agy runs no
+**V33. A lead on agy ends its turns and is woken; it never waits in the background.** agy runs no
 background command, and a lead looping on `cluster wait` would spend a turn per poll. The role
 prompt gets a short note for agy. The supervisor wakes an idle agy lead with waiting items at once
 (`background_wait` False), and a resume of a live idle agy session only adds to its inbox

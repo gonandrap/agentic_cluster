@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Claude Code (`claude`), the default vendor: today's behaviour behind the `Vendor` interface
 
 Every method calls the code that did the job before vendors existed (`sessions`, `roster`,
@@ -25,6 +26,14 @@ class Claude(Vendor):
     name = "claude"
     cli = "claude"
     efforts = harness.EFFORTS
+
+    def config_dirs(self, home: str, env: Mapping[str, str]) -> list[str]:
+        """`~/.claude`, and the config dir the supervisor runs Claude with: its login
+        (`.credentials.json`) and its transcripts (`projects/`)"""
+        out = [f"{home.rstrip('/')}/.claude"]
+        out += [env[k] for k in ("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")
+                if env.get(k, "").startswith("/")]
+        return out
 
     def check_model(self, model: str) -> bool:
         from .. import sessions
@@ -122,3 +131,7 @@ class Claude(Vendor):
 
 
 VENDOR = Claude()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

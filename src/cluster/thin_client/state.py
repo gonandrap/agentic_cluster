@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The client's own state: `$CLUSTER_HOME/client/state.json`, written atomically
 
 One JSON object, read and rewritten under an exclusive `flock` on `client/state.lock`, then
@@ -192,3 +193,7 @@ def enqueue_learning(data: dict[str, Any], key: str, project: str | None,
     data["learnings"].append({"key": key, "project": project, "order_id": order_id,
                               "text": text, "attempts": 0, "next_try": 0.0, "error": None})
     return True
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

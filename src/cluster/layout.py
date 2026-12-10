@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Where a cluster's git trees live under `$CLUSTER_HOME`, and the names checked on the way in
 (design 3.1)
 
@@ -133,3 +134,7 @@ def ensure_clusters_dir(home: Path | None = None) -> Path:
         raise VerbError("bad_home", detail=f"{root} is inside the git checkout {owner}")
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Harness bundles (design 3.6): manifest validation, the role overlay, and composing one
 per-session settings file plus the launch flags for a role (3.4).
 
@@ -649,38 +650,130 @@ class Composed:
         return path
 
 
+#: The supervisor's environment names that move guarded places, and the hook flag each
+#: travels as: Claude's config dir (`--config-dir` is the cluster's name for it), gh's, the
+#: XDG config home. Read once, from the supervisor's environment, when a session is composed
+#: (`guard_inputs`), and carried in every vendor's session identity: the Claude hook's command
+#: line, the agy hook's command line and launch (gate 2). The one source both vendors' guards
+#: read, so a Claude and an agy session have the same guarded places
+GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLAUDE_CONFIG_DIR",
+               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME"}
+
+
+def guard_inputs(environ: Mapping[str, str]) -> dict[str, str]:
+    """The `GUARD_FLAGS` names set in `environ` to an absolute path"""
+    return {k: environ[k] for k in GUARD_FLAGS.values() if environ.get(k, "").startswith("/")}
+
+
+def guard_flags(guard: Mapping[str, str]) -> list[str]:
+    """`guard` (`guard_inputs`) as hook flags"""
+    out: list[str] = []
+    for flag, name in GUARD_FLAGS.items():
+        if guard.get(name, "").startswith("/"):
+            out += [flag, guard[name]]
+    return out
+
+
 def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                  session_id: str | None = None, *, role: str | None = None,
                  branch: str | None = None, user_home: str | None = None,
-                 config_dir: str | None = None) -> dict[str, list[dict[str, Any]]]:
+                 config_dir: str | None = None, guard: Mapping[str, str] | None = None
+                 ) -> dict[str, list[dict[str, Any]]]:
     """The settings file's only hooks: `cluster hook --home <home> --session <id> --role <r>
     --branch <b> --user-home <dir> --config-dir <dir>` on each event, so neither the hook's
     identity nor the paths it guards depend on the process environment (3.6): a `--bg`
     session's hooks run in the daemon's. PreToolUse has no matcher, so it sees every tool, Bash,
     file writes and `mcp__*` included (3.7)"""
     command = f"{_quote(cluster_bin)} hook"
+    wait = "" if cluster_home is None else swap_wait(cluster_home)
     for flag, value in (("home", cluster_home), ("session", session_id), ("role", role),
                         ("branch", branch), ("user-home", user_home),
                         ("config-dir", config_dir)):
         if value is not None:
             command += f" --{flag} {_quote(value)}"
+    rest = guard_flags({k: v for k, v in (guard or {}).items() if k != "CLUSTER_CONFIG_DIR"})
+    for flag, value in zip(rest[::2], rest[1::2], strict=True):
+        command += f" {flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
-                                "command": fail_closed(command) if event == "PreToolUse"
-                                else command}]}]
+                                "command": wait + (
+                                    fail_closed(command, cluster_bin, cluster_home)
+                                    if event == "PreToolUse" else command)}]}]
             for event in HOOK_EVENTS}
 
 
-#: What the PreToolUse command appends: the hook's own 0 (allow) and 2 (refuse) pass through
-#: with its stdout untouched; any other exit, 126/127 above all (the `cluster` binary removed
-#: or not executable mid-life, which Claude Code would treat as a non-blocking error and run
-#: the tool unguarded), becomes 2 with one line on stderr. PostToolUse/Stop stay fail-open
-FAIL_CLOSED = ('; c=$?; [ "$c" -eq 0 ] || [ "$c" -eq 2 ] || { echo "cluster hook could not'
-               ' run (exit $c): tool call refused" >&2; exit 2; }; exit "$c"')
+#: `$CLUSTER_HOME/upgrade.swap`: present while `cluster upgrade` runs `uv tool install --force`
+#: over the live package (`upgrade.swap_marker`), which empties the tool directory and fills
+#: it again in place: for about a second the `cluster` entry point is missing, then present
+#: before every module is
+SWAP_MARKER = "upgrade.swap"
+#: Each hook command first waits while the marker is there, at most this long (0.25 s steps)
+SWAP_WAIT_S = 15
+#: A marker older than this many minutes (an upgrade killed by SIGKILL) is not waited for
+SWAP_STALE_MIN = 2
 
 
-def fail_closed(command: str) -> str:
-    """The PreToolUse form of a hook command: fails closed when the command cannot run"""
-    return command + FAIL_CLOSED
+def swap_wait(cluster_home: str) -> str:
+    """The shell prefix of every hook command: while `upgrade.swap` is present (and fresh),
+    sleep, at most `SWAP_WAIT_S` seconds. It reads no stdin, so the payload reaches the hook.
+    Past the bound the hook runs anyway: a PreToolUse that cannot run is refused
+    (`FAIL_CLOSED`), never allowed"""
+    marker = _quote(f"{cluster_home.rstrip('/')}/{SWAP_MARKER}")
+    steps = SWAP_WAIT_S * 4
+    return (f'_w=0; while [ -e {marker} ] && [ -n "$(find {marker} -mmin -{SWAP_STALE_MIN}'
+            f' 2>/dev/null)" ] && [ "$_w" -lt {steps} ]; do sleep 0.25; _w=$((_w+1)); done; ')
+
+
+#: The exit code a PreToolUse hook gives for an allow when its command sets
+#: `ALLOW_ENV=ALLOW_EXIT`, and only for an explicit one (`hook.main`): not 0, which any
+#: process that ends without deciding also gives (a function cut short returns None, and
+#: `sys.exit(None)` is 0). An environment variable, not an argument: code from before this
+#: protocol drops every inherited `CLUSTER_*` name when the identity flags are given, so it
+#: is never handed something it would refuse as malformed
+ALLOW_EXIT = 42
+ALLOW_ENV = "CLUSTER_HOOK_ALLOW_EXIT"
+#: The first line of every module of a package that speaks the protocol
+#: (`tests/test_guard_truncation.py` holds each to it). A prefix of such a module, however
+#: short, that still imports has it; no module of an older package has it
+PROTOCOL_HEADER = "# cluster hook protocol 1"
+#: `$CLUSTER_HOME/run/hook-fallback`: one line (epoch seconds) per PreToolUse an older
+#: package answered; `cluster doctor` reports the last day's
+FALLBACK_FILE = "hook-fallback"
+
+
+def fail_closed(command: str, cluster_bin: str = "cluster",
+                cluster_home: str | None = None) -> str:
+    """The PreToolUse form of a hook command. `ALLOW_EXIT` becomes 0 (allow) and 2 stays 2
+    (refuse), stdout untouched. Exit 0 is an allow only on positive proof that a complete
+    package from before the protocol answered (`_PRE_PROTOCOL`): the package directory
+    beside the entry point `cluster_bin` resolves to has `cli.py` and `hook.py` and no module
+    whose line is `PROTOCOL_HEADER` (grep's own "no match", exit 1: an unreadable file or
+    folder, a file gone mid-scan, a grep without `--include` or no grep at all is no proof),
+    which no install of this code, complete or cut short, can show while it imports (`uv tool
+    install` empties the package directory before it fills it, so one install never mixes
+    versions). That allow is loud: a stderr line and a
+    `FALLBACK_FILE` line. Anything else becomes 2 with one line on stderr: 0 from this
+    code (it ended without deciding), 1 (an import failed), 126/127 (the binary removed or
+    not executable mid-life, which Claude Code would treat as a non-blocking error and run
+    the tool unguarded). PostToolUse/Stop stay fail-open"""
+    record = ""
+    if cluster_home is not None:
+        run_dir = _quote(f"{cluster_home.rstrip('/')}/run")
+        record = (f' mkdir -p {run_dir} 2>/dev/null; date +%s >>'
+                  f' {run_dir}/{FALLBACK_FILE} 2>/dev/null;')
+    pre = (f'_p=$(readlink -f "$(command -v {_quote(cluster_bin)})") &&'
+           ' _d=$(dirname "$(dirname "$_p")") &&'
+           ' for _k in "$_d"/lib/python*/site-packages/cluster; do :; done &&'
+           ' [ -f "$_k/cli.py" ] && [ -f "$_k/hook.py" ] &&'
+           f' {{ grep -rqsx --include="*.py" {_quote(PROTOCOL_HEADER)} "$_k"; [ "$?" -eq 1 ]; }}')
+    return (f"{ALLOW_ENV}={ALLOW_EXIT} {command}"
+            f'; c=$?; [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
+            f' if [ "$c" -eq 0 ] && {pre}; then'
+            ' echo "cluster hook: answered by an install from before the explicit-allow'
+            ' protocol: its exit 0 taken as allow (run cluster upgrade)" >&2;'
+            f'{record} exit 0; fi;'
+            ' echo "cluster hook could not run or decide (exit $c): tool call refused;'
+            ' retry it in a few seconds (a cluster upgrade may be replacing the hook)" >&2;'
+            ' exit 2')
 
 
 def _quote(word: str) -> str:
@@ -715,6 +808,7 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
            "CLUSTER_ROLE": role, "CLUSTER_BRANCH": ctx.branch}
     excludes = (memory_excludes(PurePosixPath(ctx.home), PurePosixPath(ctx.cluster_home))
                 if m["user_memory"] == "exclude" else [])
+    guard = guard_inputs(os.environ)  # the supervisor's (GUARD_FLAGS)
     cluster_part: dict[str, Any] = {
         "permissions": {"defaultMode": m["permission_mode"], "deny": list(spec["deny_tools"])},
         "autoCompactWindow": m["autocompact_window"],
@@ -734,7 +828,9 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
         "disableAllHooks": False,
         "hooks": hook_entries(ctx.cluster_bin, ctx.cluster_home, ctx.session_id, role=role,
                               branch=ctx.branch, user_home=ctx.home,
-                              config_dir=f"{ctx.home.rstrip('/')}/.claude"),
+                              config_dir=guard.get("CLUSTER_CONFIG_DIR",
+                                                   f"{ctx.home.rstrip('/')}/.claude"),
+                              guard=guard),
     }
     settings = deep_merge(deep_merge(m["settings"], spec["settings"]), cluster_part)
     # Replaced, not merged: nothing below the cluster may add to these
@@ -797,3 +893,7 @@ def harness_verb(_verb: str, argv: list[str]) -> int:
         return {"ok": True, "ref": load(dest).ref, "path": str(dest)}
 
     return boundary.guarded(body, as_json)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

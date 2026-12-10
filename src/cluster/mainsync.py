@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The default branch into the integration branch (design 3.10, "To main")
 
 When: at start (the branch was cut from the default branch, so this only records
@@ -175,3 +176,7 @@ def spawn_main_sync(ctx: Ctx, task_id: str) -> str | None:
                                 task_id=task_id, pr=None, cause="main_conflict",
                                 repairer_session_id=sid)
     return sid
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

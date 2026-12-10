@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Re-driving sessions that will not act by themselves (design 3.10 "Review re-drive", 3.2)
 
 A session whose turn ended with nothing done waits for a message that nobody sends: a reviewer
@@ -473,3 +474,7 @@ def _error_redrive(conn: sqlite3.Connection, s: sqlite3.Row, rec: dict[str, Any]
                                         "error": error, "told": None})
         qs.tell(conn, oid, CONTINUE.format(error=error), now, to=sid)
     return {"mailed": n + 1}
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

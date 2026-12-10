@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster inbox` (design 2.1, build step 13): what waits on the client, read from the store
 
 Client-owned open questions; orders `ready_for_main` (oldest pushed first, the order to merge
@@ -205,3 +206,7 @@ def inbox_verb(verb: str, argv: list[str]) -> int:
             conn.close()
 
     return boundary.guarded(body, ns.json)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True
