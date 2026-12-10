@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import guards
+from cluster import guards, harness
 from cluster.vendors import codex, holder
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
@@ -596,3 +596,38 @@ def test_both_gates_name_the_session_codex_to_the_guard(cluster_home, monkeypatc
     codex.hook_decide(flags, json.dumps(payload))
     assert seen and seen[0]["CLUSTER_VENDOR"] == "codex"
 
+
+
+def test_the_tool_shells_environment_is_pinned(cluster_home, tmp_path):
+    """Codex's `shell_environment_policy` decides what the tool shell inherits: pinned, so
+    it cannot differ from the guard's facts (`harness.VENDOR_FACTS["codex"].shell_scrub`)"""
+    config = codex.config_toml(spec(cluster_home), tmp_path)
+    sec = config.split("[shell_environment_policy]\n", 1)[1].split("\n\n", 1)[0]
+    assert 'inherit = "all"' in sec and "ignore_default_excludes = false" in sec
+    for name in codex.FACTS.shell_scrub:
+        assert f'"{name}"' in sec.split("exclude = ", 1)[1].split("\n", 1)[0]
+    assert codex.FACTS.shell_scrub == ("CODEX_HOME",)
+
+
+def test_the_sessions_own_codex_home_is_refused(cluster_home):
+    s = spec(cluster_home)
+    home = codex.codex_home(Path(s["dir"]))
+    ctx = guards.context(codex.gate_env(s))
+    for tool, tool_input in (("Read", {"file_path": f"{home}/auth.json"}),
+                             ("Bash", {"command": f"cat {home}/config.toml"}),
+                             ("Bash", {"command": "cat $ZDOTDIR/.zshenv"})):
+        d = guards.decide(tool, tool_input, ctx)
+        assert d.refusal is not None and d.refusal.rule == "vendor_dir", (tool_input, d)
+
+
+def test_a_user_codex_home_is_guarded_for_every_session(cluster_home, tmp_path):
+    user = tmp_path / "my-codex"
+    env = {**holder.identity_env(str(cluster_home), SID, "worker", f"work/{CID}/{TASK}",
+                                 os.environ["HOME"]), "CODEX_HOME": str(user)}
+    assert "--codex-home" in harness.GUARD_FLAGS
+    for vendor in ("claude", "agy", "codex"):
+        ctx = guards.context({**env, "CLUSTER_VENDOR": vendor})
+        r = guards.decide("Read", {"file_path": f"{user}/auth.json"}, ctx).refusal
+        assert r is not None and r.rule == "credentials", (vendor, r)
+        r = guards.decide("Read", {"file_path": f"{user}/sessions/x.jsonl"}, ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", (vendor, r)

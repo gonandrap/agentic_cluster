@@ -172,3 +172,122 @@ def test_a_variable_the_guard_does_not_know_is_unknown_never_empty(tmp_path, nam
     assert name not in dict(ctx.shell_vars)
     words = parse(f"cat ${name}/x ${{{name}}}/y", ctx.variables).commands[0].words
     assert all(OPAQUE in w.text for w in words[1:]), [w.text for w in words]
+
+
+# -- a Codex session: the same guarded places; the variables its shell has (security review of
+#    #74: CLUSTER_VENDOR=codex with no facts, or facts that do not match the shell, read
+#    `$GH_CONFIG_DIR/hosts.yml` as an unknown word)
+
+
+def _codex_spec(cluster_home: Path, home: Path) -> dict:
+    from cluster.vendors import codex, holder
+
+    branch = f"work/{CID}/t-1"
+    ctx = guards.context(holder.identity_env(str(cluster_home), SID, "worker", branch, str(home)))
+    return {"vendor": "codex", "role": "worker", "session_id": SID, "cluster_id": CID,
+            "cluster_home": str(cluster_home), "user_home": str(home), "branch": branch,
+            "cwd": ctx.own[0], "dir": str(codex.session_dir(cluster_home, CID, SID)),
+            "guard": harness.guard_inputs(os.environ)}
+
+
+def codex_envs(cluster_home: Path, home: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """What a Codex session's gate 1 (its hook's command line) and gate 2 (its launch, in the
+    holder) decide by"""
+    from cluster.vendors import codex
+
+    spec = _codex_spec(cluster_home, home)
+    argv = shlex.split(codex.hook_command(spec).split("codex-hook ", 1)[1].split("; rc=")[0])
+    flags = dict(zip(argv[::2], argv[1::2], strict=True))
+    return codex.hook_env(flags), codex.gate_env(spec)
+
+
+def codex_shell(cluster_home: Path, home: Path) -> dict[str, str]:
+    """The environment a Codex session's tool shell gets: the app-server's, less what the
+    pinned `shell_environment_policy` excludes, plus what it sets"""
+    from cluster.vendors import codex
+
+    spec = _codex_spec(cluster_home, home)
+    d = Path(spec["dir"])
+    env = codex.app_server_env(os.environ, spec)
+    shell = {k: v for k, v in env.items() if k not in codex.POLICY_EXCLUDE}
+    shell["ZDOTDIR"] = str(codex.zdotdir(codex.codex_home(d)))
+    return shell
+
+
+CID = "k-0123abcd"
+
+
+@pytest.mark.parametrize("gate", [0, 1])
+def test_a_codex_session_guards_the_same_places(cluster_home, supervisor, gate):
+    _, home, _ = supervisor
+    assert guarded(codex_envs(cluster_home, home)[gate]) == \
+        guarded(claude_env(cluster_home, home))
+
+
+@pytest.mark.parametrize("gate", [0, 1])
+def test_a_codex_gates_shell_variables_are_its_shells(cluster_home, supervisor, gate):
+    """One source: the variables the guard expands for a Codex session are exactly the
+    `SHELL_VARS` its tool shell has, with the same values"""
+    _, home, _ = supervisor
+    shell = codex_shell(cluster_home, home)
+    ctx = guards.context(codex_envs(cluster_home, home)[gate])
+    assert dict(ctx.shell_vars) == {k: guards._norm(shell[k]) for k in harness.SHELL_VARS
+                                    if k in shell}
+
+
+@pytest.fixture
+def every_input(monkeypatch, tmp_path):
+    """The supervisor runs with every guard input set to a directory of its own"""
+    home = tmp_path / "user"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in harness.GUARD_FLAGS.values():
+        monkeypatch.delenv(name, raising=False)
+    for name in ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME"):
+        (tmp_path / name).mkdir()
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.delenv("ZDOTDIR", raising=False)
+    return home
+
+
+VARS = ["cat $GH_CONFIG_DIR/hosts.yml", "cat ${XDG_CONFIG_HOME}/gh/hosts.yml",
+        "cat $CODEX_HOME/auth.json", "cat $CLAUDE_CONFIG_DIR/.credentials.json",
+        "cat $ZDOTDIR/.zshenv"]
+
+
+def _session(vendor: str, cluster_home: Path, home: Path) -> tuple[dict, dict]:
+    """(guard env, the session shell's environment) for one vendor's gate"""
+    if vendor == "claude":
+        return claude_env(cluster_home, home), harness.scrub_env(os.environ)
+    if vendor == "unknown":
+        return {**claude_env(cluster_home, home), "CLUSTER_VENDOR": "nonesuch"}, \
+            harness.scrub_env(os.environ)
+    if vendor.startswith("agy"):
+        spec = agy.VENDOR.compose(harness.load_default(), "worker",
+                                  _ctx(cluster_home, home)).settings
+        Path(spec["dir"]).mkdir(parents=True, exist_ok=True)
+        return agy_envs(cluster_home, home)[vendor == "agy-gate2"], \
+            agy.session_env(dict(os.environ), Path(spec["dir"]))
+    return codex_envs(cluster_home, home)[vendor == "codex-gate2"], \
+        codex_shell(cluster_home, home)
+
+
+@pytest.mark.parametrize("vendor", [
+    "claude", "agy-gate1", "agy-gate2", "codex-gate1", "codex-gate2",
+    pytest.param("unknown", marks=pytest.mark.xfail(
+        strict=True, reason="guards.context (agy-acp) reads an unknown CLUSTER_VENDOR as "
+        "every SHELL_VARS name unset: reported, fixed on agy-acp"))])
+def test_a_guarded_file_named_by_a_variable_the_shell_has_is_refused(cluster_home,
+                                                                     every_input, vendor):
+    env, shell = _session(vendor, cluster_home, every_input)
+    ctx = guards.context(env)
+    checked = []
+    for command in VARS:
+        name = command.split("$", 1)[1].strip("{").split("/", 1)[0].strip("}")
+        if name not in shell:
+            continue
+        checked.append(name)
+        r = guards.check_command(command, ctx).refusal
+        assert r is not None, (vendor, command)
+    assert {"GH_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME"} <= set(checked) or \
+        vendor.startswith("codex"), checked
