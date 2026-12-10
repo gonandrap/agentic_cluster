@@ -9,6 +9,7 @@ A bundle is a directory `{manifest.json, agents/<role>.md}`; installed bundles l
 """
 
 import copy
+import functools
 import json
 import os
 import re
@@ -657,7 +658,8 @@ class Composed:
 #: line, the agy hook's command line and launch (gate 2). The one source both vendors' guards
 #: read, so a Claude and an agy session have the same guarded places
 GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLAUDE_CONFIG_DIR",
-               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME"}
+               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME",
+               "--codex-home": "CODEX_HOME"}
 
 
 @dataclass(frozen=True)
@@ -678,11 +680,27 @@ class VendorFacts:
     config_dirs: tuple[str, ...] = ()
     #: Guard inputs (`GUARD_FLAGS`) whose value is one more such configuration dir
     config_env: tuple[str, ...] = ()
-    #: Directory names in a tree the CLI loads configuration from: written by no session
+    #: Guard inputs (`GUARD_FLAGS`) whose value is one more of its home dirs (`vendor_dir`,
+    #: as `home_dirs`): the CLI's own variable for it (Codex's `CODEX_HOME`)
+    env_dirs: tuple[str, ...] = ()
+    #: Login files under each `env_dirs` value (`credentials`)
+    env_logins: tuple[str, ...] = ()
+    #: Paths at a tree's top level the CLI loads configuration from (a name, or
+    #: `<dir>/<name>`): created by no session while the CLI is installed (`vendor_config`)
     tree_roots: tuple[str, ...] = ()
     #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
     #: of its shell's environment, and so never expanded by the guard for its sessions
     shell_scrub: tuple[str, ...] = ()
+    #: Where the bare CLI name is text, not a command: (program, options) means the word
+    #: right after one of `options` of an unknown program `program` (`pytest -k agy`). Fail
+    #: closed: everywhere else an unknown program's word `cli` is run (`make agy`, `nice agy`,
+    #: `uv run agy`), and a path to it (`./agy`) always. The programs with rules of their own
+    #: (`grep`, `rg`, `git log`, `echo`, `cat`, `ls`, ...) judge their arguments themselves
+    text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
+    #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
+    #: holding one (agy: `vendor_files_in_tree`)
+    session_roots: tuple[str, ...] = ()
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
@@ -693,15 +711,45 @@ VENDOR_FACTS = {
     "agy": VendorFacts(cli="agy", home_dirs=(".gemini",), state_dirs=("agy",),
                        logins=(".gemini/oauth_creds.json", ".gemini/google_accounts.json",
                                ".gemini/.env"),
-                       tree_roots=(".agents", ".agent", "_agents", "_agent"),
-                       shell_scrub=("CLAUDE_CONFIG_DIR",)),
+                       tree_roots=(".agents", ".agent", "_agents", "_agent",
+                                   ".claude/skills", ".gemini/skills", ".cursor/skills"),
+                       shell_scrub=("CLAUDE_CONFIG_DIR",),
+                       text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m"))),
+                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills")),
+    # Codex's tool shell runs without CODEX_HOME (its config's `shell_environment_policy`
+    # excludes it: `codex.POLICY_EXCLUDE`, built from this); probed on 0.174.0 with
+    # `codex sandbox` (docs/vendors.md)
+    "codex": VendorFacts(cli="codex", home_dirs=(".codex",), state_dirs=("codex",),
+                         logins=(".codex/auth.json",), tree_roots=(".codex",),
+                         env_dirs=("CODEX_HOME",), env_logins=("auth.json",),
+                         shell_scrub=("CODEX_HOME",)),
 }
+
+#: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
+#: bin dirs, and the user's own (under the session's user home)
+INSTALL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+HOME_INSTALL_DIRS = (".local/bin", "bin")
+
+
+@functools.lru_cache(maxsize=64)
+def cli_installed(cli: str, path: str, user_home: str = "") -> bool:
+    """`cli` is installed: an executable on `path` (the hook's PATH, which is the
+    supervisor's, where it resolves the CLI) or in an install dir (`INSTALL_DIRS`, and
+    `HOME_INSTALL_DIRS` under `user_home`). The one answer the guard uses (once per hook
+    process)"""
+    if shutil.which(cli, path=path) is not None:
+        return True
+    dirs = [*INSTALL_DIRS, *(f"{user_home.rstrip('/')}/{d}" for d in HOME_INSTALL_DIRS
+                             if user_home.startswith("/"))]
+    return any(os.path.isfile(f"{d}/{cli}") and os.access(f"{d}/{cli}", os.X_OK)
+               for d in dirs)
 
 #: Guard inputs a session's shell has, with the value the guard got them as: the guard
 #: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset
 #: one stays unknown (OPAQUE), never empty. `CLUSTER_CONFIG_DIR` is not one: `CLUSTER_*` is
-#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's own (`agy.session_env`)
-SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR")
+#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's and Codex's own (each
+#: session's empty one)
+SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR", "CODEX_HOME")
 
 
 def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, str]
@@ -724,6 +772,10 @@ def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, st
             logins += [f"{h}/{x}" for x in f.logins]
             configs += [f"{h}/{d}" for d in f.config_dirs]
         configs += [env[k] for k in f.config_env if env.get(k, "").startswith("/")]
+        for k in f.env_dirs:
+            if env.get(k, "").startswith("/"):
+                dirs.append(env[k].rstrip("/"))
+                logins += [f"{env[k].rstrip('/')}/{x}" for x in f.env_logins]
     return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
             tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
 

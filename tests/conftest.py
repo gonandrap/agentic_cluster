@@ -95,6 +95,19 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_machine_install_dirs(monkeypatch):
+    """Every test: a CLI is installed only if it is on the PATH the test gives (in-process
+    guards), never because this machine has it in `/opt/homebrew/bin`"""
+    from cluster import harness
+
+    monkeypatch.setattr(harness, "INSTALL_DIRS", ())
+    monkeypatch.setattr(harness, "HOME_INSTALL_DIRS", ())
+    harness.cli_installed.cache_clear()
+    yield
+    harness.cli_installed.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def cluster_home(tmp_path, monkeypatch) -> Path:
     """Every test gets its own `$CLUSTER_HOME`; nothing touches `~/.cluster`. Every other
     `CLUSTER_*` variable is removed: a suite run inside a cluster session (its settings put

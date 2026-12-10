@@ -1,10 +1,12 @@
 """codex sessions (docs/vendors.md 5): the hook's translation and its exit codes, the
 holder's answers to approval requests (gate 2), the session's CODEX_HOME"""
 
+import contextlib
 import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -12,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import guards
+from cluster import guards, harness
 from cluster.vendors import codex, holder
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
@@ -536,6 +538,9 @@ def test_a_workers_profile_writes_its_tree_its_git_and_the_store_only(cluster_ho
         *_store(cluster_home), f"{git}/worktrees/{TASK}", f"{git}/objects",
         f"{git}/refs/heads/work/{CID}", f"{git}/logs/refs/heads/work/{CID}",
         f"{git}/refs/remotes/origin", f"{git}/logs/refs/remotes/origin", f"{git}/FETCH_HEAD"])
+    # inside the granted git dir, what git reads configuration or the common dir from: read
+    for name in codex.GIT_DIR_READ:
+        assert modes[f"{git}/worktrees/{TASK}/{name}"] == "read", name
 
 
 @pytest.mark.parametrize("role", ["lead", "reviewer"])
@@ -596,3 +601,68 @@ def test_both_gates_name_the_session_codex_to_the_guard(cluster_home, monkeypatc
     codex.hook_decide(flags, json.dumps(payload))
     assert seen and seen[0]["CLUSTER_VENDOR"] == "codex"
 
+
+
+def test_the_tool_shells_environment_is_pinned(cluster_home, tmp_path):
+    """Codex's `shell_environment_policy` decides what the tool shell inherits: pinned, so
+    it cannot differ from the guard's facts (`harness.VENDOR_FACTS["codex"].shell_scrub`)"""
+    config = codex.config_toml(spec(cluster_home), tmp_path)
+    sec = config.split("[shell_environment_policy]\n", 1)[1].split("\n\n", 1)[0]
+    assert 'inherit = "all"' in sec and "ignore_default_excludes = false" in sec
+    for name in codex.FACTS.shell_scrub:
+        assert f'"{name}"' in sec.split("exclude = ", 1)[1].split("\n", 1)[0]
+    assert codex.FACTS.shell_scrub == ("CODEX_HOME",)
+
+
+def test_the_sessions_own_codex_home_is_refused(cluster_home):
+    s = spec(cluster_home)
+    home = codex.codex_home(Path(s["dir"]))
+    ctx = guards.context(codex.gate_env(s))
+    for tool, tool_input in (("Read", {"file_path": f"{home}/auth.json"}),
+                             ("Bash", {"command": f"cat {home}/config.toml"}),
+                             ("Bash", {"command": "cat $ZDOTDIR/.zshenv"})):
+        d = guards.decide(tool, tool_input, ctx)
+        assert d.refusal is not None and d.refusal.rule == "vendor_dir", (tool_input, d)
+
+
+def test_a_user_codex_home_is_guarded_for_every_session(cluster_home, tmp_path):
+    user = tmp_path / "my-codex"
+    env = {**holder.identity_env(str(cluster_home), SID, "worker", f"work/{CID}/{TASK}",
+                                 os.environ["HOME"]), "CODEX_HOME": str(user)}
+    assert "--codex-home" in harness.GUARD_FLAGS
+    for vendor in ("claude", "agy", "codex"):
+        ctx = guards.context({**env, "CLUSTER_VENDOR": vendor})
+        r = guards.decide("Read", {"file_path": f"{user}/auth.json"}, ctx).refusal
+        assert r is not None and r.rule == "credentials", (vendor, r)
+        r = guards.decide("Read", {"file_path": f"{user}/sessions/x.jsonl"}, ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", (vendor, r)
+
+
+# -- the tool process groups a holder recorded (review of #74, F1: Codex runs each command in
+#    a process group of its own, which outlived the kill of the app-server's group)
+
+
+def _own_group(tmp_path: Path, name: str) -> subprocess.Popen:
+    return subprocess.Popen(["/bin/sh", "-c", f"sleep 30; touch {tmp_path / name}"],
+                            start_new_session=True)
+
+
+def test_reap_child_ends_the_tool_groups_the_holder_recorded(tmp_path):
+    d = tmp_path / "s"
+    d.mkdir()
+    tool = _own_group(tmp_path, "late")
+    other = _own_group(tmp_path, "other")
+    try:
+        time.sleep(0.3)
+        holder.write_json(d / "state.json", {"child_groups": [
+            [tool.pid, holder.start_time(tool.pid)],
+            [other.pid, "Thu Jan  1 00:00:00 1970"]]})  # a later process with that pid
+        assert holder.reap_child(d, grace=2.0)
+        assert tool.wait(5) != 0
+        assert other.poll() is None  # proven not the recorded group: left alone
+    finally:
+        for p in (tool, other):
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait(5)
+    assert not (tmp_path / "late").exists()
