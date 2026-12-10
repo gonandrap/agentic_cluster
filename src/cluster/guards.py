@@ -320,6 +320,9 @@ class Context:
     vendor_logins: tuple[str, ...] = ()
     #: (name, value) of the `harness.SHELL_VARS` the session's shell has
     shell_vars: tuple[tuple[str, str], ...] = ()
+    #: `harness.SHELL_VARS` names the guard has no value for and the vendor does not scrub:
+    #: a word using one is refused
+    shell_unknown: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -410,10 +413,14 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
                                        for r in f.tree_roots
                                        if r not in f.session_roots
                                        or env.get("CLUSTER_VENDOR") == n))
+    # only a known vendor's own scrub list is unset in its shell: a vendor the guard has no
+    # facts for has every guard input expanded (fail closed), never "all unset"
     facts = harness.VENDOR_FACTS.get(env.get("CLUSTER_VENDOR") or "claude")
-    unset = facts.shell_scrub if facts is not None else harness.SHELL_VARS
+    unset = facts.shell_scrub if facts is not None else ()
     shell_vars = tuple((k, _norm(env[k])) for k in harness.SHELL_VARS
                        if k not in unset and env.get(k, "").startswith("/"))
+    shell_unknown = tuple(k for k in harness.SHELL_VARS
+                          if k not in unset and k not in dict(shell_vars))
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -425,6 +432,7 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
+        shell_unknown=shell_unknown,
         tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found)
 
 
@@ -439,6 +447,10 @@ def _at_or_above_top(p: str, ctx: "Context") -> bool:
                                                                             strict=False)):
             return True
     return False
+
+
+#: `$NAME`, `${NAME...}` of a `harness.SHELL_VARS` name
+_SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
 
 
 def _agy_anyway(head: "Word", cwd: str, line: str) -> bool:
@@ -1778,6 +1790,12 @@ class _Checker:
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
         # defense in depth: a `{` neither read as a brace expansion nor proven literal
         for w in [*words, *(r.target for r in cmd.redirects)]:
+            m = _SHELL_VAR_USE.search(w.raw)
+            if m and m.group(1) in ctx.shell_unknown:
+                # a guard input the session's shell may have and the guard has no value for:
+                # never an unknown prefix that lets the word through (`$ZDOTDIR/.zshenv`)
+                return Refusal("path_unreadable", f"${m.group(1)}: a value the guard does "
+                               "not have"), cwd
             if not brace_expansion(w.raw) and unproven_braces(w.raw):
                 return Refusal("path_unreadable", "a `{` the guard cannot read as literal or "
                                f"as a brace expansion ({w.raw[:40]})"), cwd

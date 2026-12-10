@@ -177,3 +177,84 @@ def test_a_variable_the_guard_does_not_know_is_unknown_never_empty(tmp_path, nam
     assert name not in dict(ctx.shell_vars)
     words = parse(f"cat ${name}/x ${{{name}}}/y", ctx.variables).commands[0].words
     assert all(OPAQUE in w.text for w in words[1:]), [w.text for w in words]
+
+
+CREDS = ("cat $GH_CONFIG_DIR/hosts.yml", "cat ${XDG_CONFIG_HOME}/gh/hosts.yml",
+         "cat $CLAUDE_CONFIG_DIR/.credentials.json")
+
+
+@pytest.mark.parametrize("vendor", ["claude", "agy", "nonesuch", ""])
+@pytest.mark.parametrize("command", CREDS)
+def test_a_guard_input_is_expanded_whatever_the_vendor_names(tmp_path, vendor, command):
+    """A vendor the guard has no facts for never has its guard inputs read as unset (an
+    unset name is no path prefix): `credentials`, as for Claude. agy's shell has no
+    `CLAUDE_CONFIG_DIR` (its `shell_scrub`): unset there, so that word names no login"""
+    from cluster import guards
+
+    home = tmp_path / "h"
+    env = {"CLUSTER_HOME": str(tmp_path / "ch"), "CLUSTER_SESSION": "s-0000aaaa",
+           "CLUSTER_ROLE": "worker", "CLUSTER_BRANCH": "work/k-0123abcd/t-1",
+           "CLUSTER_USER_HOME": str(home), "HOME": str(home),
+           "GH_CONFIG_DIR": str(tmp_path / "gh"), "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+           "CLAUDE_CONFIG_DIR": str(tmp_path / "cc")}
+    if vendor:
+        env["CLUSTER_VENDOR"] = vendor
+    ctx = guards.context(env, str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
+    r = guards.check_command(command, ctx).refusal
+    if vendor == "agy" and "CLAUDE_CONFIG_DIR" in command:
+        pytest.skip("unset in agy's shell (`shell_scrub`): `/.credentials.json`, no login")
+    assert r is not None and r.rule == "credentials", (vendor, command, r)
+
+
+def test_shell_scrub_is_what_each_vendors_shell_really_lacks(tmp_path):
+    """One source: a name the guard reads as unset (`shell_scrub`) is one the session's
+    shell really does not have; every other `SHELL_VARS` name reaches the shell"""
+    base = {k: f"/x/{k}" for k in harness.SHELL_VARS}
+    base["PATH"] = os.environ["PATH"]
+    d = tmp_path / "s"
+    d.mkdir()
+    shells = {"claude": harness.scrub_env(base), "agy": agy.session_env(base, d)}
+    for vendor, shell in shells.items():
+        facts = harness.VENDOR_FACTS[vendor]
+        lacks = {k for k in harness.SHELL_VARS if k not in shell}
+        assert lacks == set(facts.shell_scrub), vendor
+
+
+def test_a_sessions_environment_cannot_name_its_hooks_vendor(tmp_path):
+    """The Claude hook's identity is its command line: an inherited `CLUSTER_VENDOR` (or any
+    `CLUSTER_*`) is dropped, so a session cannot make its own hook's vendor unknown. agy's
+    hook and gate 2 take theirs from the launch the supervisor wrote (`agy.identity_env`)"""
+    from cluster import hook
+
+    _, env = hook.identity_env(["--home", str(tmp_path), "--session", "s-0000aaaa"],
+                               {"CLUSTER_VENDOR": "nonesuch", "GH_CONFIG_DIR": "/x"})
+    assert "CLUSTER_VENDOR" not in env
+    ident = agy.identity_env(str(tmp_path), "s-0000aaaa", "worker", "work/k-0123abcd/t-1",
+                             str(tmp_path / "h"))
+    assert ident["CLUSTER_VENDOR"] == "agy"
+
+
+@pytest.mark.parametrize("command", [
+    "echo x > $ZDOTDIR/.zshenv", "cp p ${ZDOTDIR}/.zshrc", "cp p ${ZDOTDIR:-x}/.zshenv",
+    "cat $GH_CONFIG_DIR/hosts.yml",
+])
+def test_a_guard_input_the_guard_has_no_value_for_is_refused(tmp_path, command):
+    """A Claude session whose environment has no ZDOTDIR (nor GH_CONFIG_DIR): the guard does
+    not know what the shell would expand, so the word is refused, never let through as an
+    unknown prefix"""
+    from cluster import guards
+
+    home = tmp_path / "h"
+    env = {"CLUSTER_HOME": str(tmp_path / "ch"), "CLUSTER_SESSION": "s-0000aaaa",
+           "CLUSTER_ROLE": "worker", "CLUSTER_BRANCH": "work/k-0123abcd/t-1",
+           "CLUSTER_USER_HOME": str(home), "HOME": str(home)}
+    ctx = guards.context(env, str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None, command
+    if ':-' in command:
+        return  # a default the guard does not expand: #73 (unseen values)
+    # with the value known: judged by it (ZDOTDIR in the user's home: outside the tree)
+    ctx = guards.context({**env, "ZDOTDIR": str(home / "zd"), "GH_CONFIG_DIR": str(home / "g")},
+                         str(tmp_path / "ch" / "clusters" / "k-0123abcd" / "wt" / "t-1"))
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None and r.rule != "path_unreadable", (command, r)
