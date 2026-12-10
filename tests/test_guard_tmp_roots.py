@@ -20,6 +20,8 @@ import pytest
 from cluster import guards
 
 CID, TID = "k-0000000a", "t-0000000b"
+#: The real `_user_temp`, before a fixture replaces it
+REAL_USER_TEMP = guards._user_temp
 
 
 @pytest.fixture
@@ -44,11 +46,13 @@ def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return paths
 
 
-def _ctx(paths: dict[str, str], role: str = "worker", **extra: str) -> guards.Context:
+def _ctx(paths: dict[str, str], role: str = "worker", ch: str | None = None, **extra: str
+         ) -> guards.Context:
     branch = f"work/{CID}/{TID}" if role in ("worker", "integrator") else f"cluster/{CID}"
-    env = {"CLUSTER_ROLE": role, "CLUSTER_SESSION": "s-00000001", "CLUSTER_HOME": paths["ch"],
+    ch = ch or paths["ch"]
+    env = {"CLUSTER_ROLE": role, "CLUSTER_SESSION": "s-00000001", "CLUSTER_HOME": ch,
            "CLUSTER_BRANCH": branch, "HOME": paths["home"], **extra}
-    base = f"{paths['ch']}/clusters/{CID}"
+    base = f"{ch}/clusters/{CID}"
     return guards.context(env, f"{base}/wt/{TID}" if role in ("worker", "integrator")
                           else f"{base}/clone")
 
@@ -191,6 +195,166 @@ def test_temp_roots_of_unlinked_roots_are_the_roots():
     assert guards.temp_roots(("/no/such/tmp",), None) == ("/no/such/tmp",)
 
 
+# -- the real _user_temp, run on every host with the platform faked: $TMPDIR never counts
+
+
+@pytest.fixture
+def fake_darwin(layout, monkeypatch):
+    """The real `_user_temp` on a faked macOS whose confstr names the layout's `T`"""
+    asked: list[int] = []
+
+    def confstr(name: int | str) -> str:
+        asked.append(name)  # type: ignore[arg-type]
+        return layout["user_t"] + "/"
+
+    monkeypatch.setattr(guards, "_user_temp", REAL_USER_TEMP)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "confstr", confstr)
+    monkeypatch.setattr(guards, "_DARWIN_FOLDERS", layout["folders"])
+    REAL_USER_TEMP.cache_clear()
+    yield asked
+    REAL_USER_TEMP.cache_clear()
+
+
+HOSTILE = {"TMPDIR": "{home}", "TMP": "{home}", "TEMP": "{home}"}
+
+
+def test_user_temp_asks_the_platform_and_ignores_the_environment(fake_darwin, layout,
+                                                                 monkeypatch):
+    for key, value in HOSTILE.items():
+        monkeypatch.setenv(key, value.format(**layout))
+    assert guards._user_temp() == layout["user_t"]
+    assert fake_darwin == [guards._CS_DARWIN_USER_TEMP_DIR]
+    c = _ctx(layout, **{k: v.format(**layout) for k, v in HOSTILE.items()})
+    assert _write(f"{layout['user_t']}/x", c) is None
+    assert _write(f"{layout['home']}/.bashrc", c) == "write_outside"
+    assert _bash(f"echo x > {layout['home']}/.bashrc", c) == "write_outside"
+
+
+def test_user_temp_without_confstr_does_not_fall_back_to_tmpdir(fake_darwin, layout,
+                                                               monkeypatch):
+    def broken(name: int | str) -> str:
+        raise ValueError("unrecognized configuration name")
+
+    monkeypatch.setattr(os, "confstr", broken)
+    monkeypatch.setenv("TMPDIR", layout["user_t"])
+    assert guards._user_temp() is None
+    assert _write(f"{layout['user_t']}/x", _ctx(layout)) == "write_outside"
+
+
+def test_user_temp_on_another_platform_is_none(fake_darwin, layout, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert guards._user_temp() is None
+
+
+def test_user_temp_replaced_by_a_link_is_refused(fake_darwin, layout):
+    t = Path(layout["user_t"])
+    t.rmdir()
+    t.symlink_to(layout["home"])
+    assert guards._user_temp() is None
+    assert _write(f"{layout['user_t']}/.bashrc", _ctx(layout)) == "write_outside"
+
+
+def test_user_temp_shared_or_not_ours_is_refused(fake_darwin, layout, monkeypatch):
+    Path(layout["user_t"]).chmod(0o777)
+    assert guards._user_temp() is None
+    Path(layout["user_t"]).chmod(0o700)
+    REAL_USER_TEMP.cache_clear()
+    monkeypatch.setattr(os, "getuid", lambda: 4242424)
+    assert guards._user_temp() is None
+
+
+@pytest.mark.parametrize("shape", ["ab/cd/C", "ab/T", "ab/cd/e/T"])
+def test_user_temp_of_another_shape_is_refused(fake_darwin, layout, monkeypatch, shape):
+    other = Path(layout["folders"], shape)
+    other.mkdir(parents=True, exist_ok=True, mode=0o700)
+    monkeypatch.setattr(os, "confstr", lambda name: str(other) + "/")
+    assert guards._user_temp() is None
+
+
+# -- every protected directory is known by both spellings: a write through the real path of a
+#    cluster home, config dir or transcripts dir given through a link is still refused
+
+
+def _protected(layout: dict[str, str]) -> tuple[dict[str, str], guards.Context]:
+    """A cluster home (`ch`) and a Claude config dir (`cfg`) under the symlinked `tmp`, given
+    through the link; `given` and `real` are the two spellings of `tmp`"""
+    given, real = layout["tmp"], f"{layout['root']}/private/tmp"
+    for d in ("ch/hooks/session", f"ch/clusters/{CID}/wt/{TID}",
+              f"ch/clusters/{CID}/wt/t-0000000c", "cfg/projects/p"):
+        Path(real, d).mkdir(parents=True)
+    Path(real, "ch", "cluster.db").write_text("")
+    Path(real, "cfg", "settings.json").write_text("{}")
+    names = {"given": given, "real": real}
+    return names, _ctx(layout, ch=f"{given}/ch", CLAUDE_CONFIG_DIR=f"{given}/cfg")
+
+
+PROTECTED = [("ch/hooks/session/pre-push", "pinned_hooks"), ("ch/cluster.db", "cluster_home"),
+             (f"ch/clusters/{CID}/wt/t-0000000c/a.py", "cluster_home"),
+             ("cfg/projects/p/s.jsonl", "transcripts"), ("cfg/settings.json", "claude_config")]
+
+
+@pytest.mark.parametrize("spelling", ["given", "real"])
+@pytest.mark.parametrize("rel, expected", PROTECTED)
+def test_a_protected_dir_under_a_temp_root_is_refused_in_both_spellings(layout, spelling, rel,
+                                                                       expected):
+    names, c = _protected(layout)
+    path = f"{names[spelling]}/{rel}"
+    assert _write(path, c) == expected
+    edit = guards.decide("Edit", {"file_path": path, "old_string": "a", "new_string": "b"}, c)
+    assert edit.refusal and edit.refusal.rule == expected
+    assert _bash(f"echo x > {path}", c) == expected
+    assert _bash(f"cp /dev/null {path}", c) == expected
+
+
+@pytest.mark.parametrize("spelling", ["given", "real"])
+def test_the_transcripts_dir_is_unreadable_in_both_spellings(layout, spelling):
+    names, c = _protected(layout)
+    path = f"{names[spelling]}/cfg/projects/p/s.jsonl"
+    read = guards.decide("Read", {"file_path": path}, c)
+    assert read.refusal and read.refusal.rule == "transcripts"
+    assert _bash(f"cat {path}", c) == "transcripts"
+    assert _bash(f"grep -r token {names[spelling]}/cfg", c) == "transcripts"
+
+
+def test_a_link_to_the_transcripts_is_unreadable(layout):
+    names, c = _protected(layout)
+    Path(layout["tmp"], "t").symlink_to(f"{names['real']}/cfg/projects")
+    assert _bash(f"cat {layout['tmp']}/t/p/s.jsonl", c) == "transcripts"
+    assert _bash(f"grep -r token {layout['tmp']}/t", c) == "transcripts"
+
+
+@pytest.mark.parametrize("spelling", ["given", "real"])
+def test_the_own_worktree_is_writable_in_both_spellings(layout, spelling):
+    names, c = _protected(layout)
+    path = f"{names[spelling]}/ch/clusters/{CID}/wt/{TID}/src/a.py"
+    assert _write(path, c) is None
+    assert _bash(f"echo x > {path}", c) is None
+
+
+def test_a_worktree_under_a_linked_parent_is_writable(layout):
+    """A home reached through a link (macOS `/home`, a symlinked data disk)"""
+    Path(layout["root"], "data", "u", ".cluster", "clusters", CID, "wt", TID).mkdir(
+        parents=True)
+    Path(layout["root"], "linkhome").symlink_to("data/u")
+    c = _ctx(layout, ch=f"{layout['root']}/linkhome/.cluster")
+    for top in (f"{layout['root']}/linkhome", f"{layout['root']}/data/u"):
+        path = f"{top}/.cluster/clusters/{CID}/wt/{TID}/a.py"
+        assert _write(path, c) is None, path
+        assert _bash(f"echo x > {path}", c) is None, path
+        assert _write(f"{top}/.cluster/cluster.db", c) == "cluster_home"
+
+
+def test_a_worktree_replaced_by_a_link_does_not_widen_the_area(layout):
+    names, c = _protected(layout)
+    wt = Path(names["real"], "ch", "clusters", CID, "wt", TID)
+    wt.rmdir()
+    wt.symlink_to(layout["home"])
+    c = _ctx(layout, ch=f"{names['given']}/ch")
+    assert _write(f"{names['given']}/ch/clusters/{CID}/wt/{TID}/.bashrc", c) == "write_outside"
+    assert _write(f"{layout['home']}/.bashrc", c) == "write_outside"
+
+
 # -- the real paths, on macOS only
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="macOS temp layout")
@@ -239,3 +403,21 @@ def test_darwin_a_link_in_tmp_to_outside_is_refused():
         os.symlink("/Users", f"{d}/out")
         assert _write(f"{d}/out/u/.bashrc", c) == "write_outside"
         assert _bash(f"echo x > {d}/out/u/.bashrc", c) == "write_outside"
+
+
+@darwin
+@pytest.mark.parametrize("where", ["/tmp", None])
+def test_darwin_a_cluster_home_in_a_temp_dir_is_refused_in_both_spellings(where):
+    with tempfile.TemporaryDirectory(dir=where) as d:
+        given = os.path.abspath(d)
+        real = os.path.realpath(d)
+        assert given != real
+        env = {"CLUSTER_ROLE": "worker", "CLUSTER_SESSION": "s-00000001",
+               "CLUSTER_HOME": given, "CLUSTER_BRANCH": f"work/{CID}/{TID}",
+               "HOME": "/Users/u", "CLAUDE_CONFIG_DIR": f"{given}/cfg"}
+        c = guards.context(env, f"{given}/clusters/{CID}/wt/{TID}")
+        for top in (given, real):
+            assert _write(f"{top}/hooks/session/pre-push", c) == "pinned_hooks"
+            assert _bash(f"echo x > {top}/cluster.db", c) == "cluster_home"
+            assert _write(f"{top}/cfg/projects/p/s.jsonl", c) == "transcripts"
+            assert _write(f"{top}/clusters/{CID}/wt/{TID}/a.py", c) is None

@@ -51,7 +51,11 @@ Refused, for every tool call of every cluster session (subagents included):
   home's Claude configuration (`~/.claude.json`, `~/.claude/**`) and git's global
   configuration (`~/.gitconfig`, `~/.config/git/**`, `$XDG_CONFIG_HOME/git/**`,
   `/etc/gitconfig`). Paths resolve against the working directory the line has reached by `cd`
-  (options skipped; CDPATH, `-` or an expansion make it unknown), through symlinks on disk;
+  (options skipped; CDPATH, `-` or an expansion make it unknown), and are judged both as
+  written and through symlinks on disk (reads too); every directory the guard protects or
+  allows is known by both spellings, as given and by its real path (a session's own
+  directory: its parent resolved, its last component as named, so a link put in its place
+  does not widen the area);
   an `ln` (or `cp -s|-l`) whose source is guarded is refused, since the link would be. A write
   whose target holds an unknown expansion, or a relative one after an unknown `cd`, is refused
   when the line names a guarded name.
@@ -240,6 +244,8 @@ TMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
 #: `_CS_DARWIN_USER_TEMP_DIR` from <unistd.h>, which `os.confstr_names` does not list
 _CS_DARWIN_USER_TEMP_DIR = 65537
 _DARWIN_FOLDERS = "/private/var/folders"
+#: git's system configuration, as named and by real path (`/private/etc` on macOS)
+_ETC_GITCONFIG = frozenset({"/etc/gitconfig", os.path.realpath("/etc/gitconfig")})
 _DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/fd",
             "/proc/self/fd")
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/nix", "/snap")
@@ -261,6 +267,18 @@ class Context:
     claude_dirs: tuple[str, ...] = ()
     git_config_dirs: tuple[str, ...] = ()
     cdpath: bool = False
+    #: Every spelling of the cluster home and the user's home: as given and by real path
+    #: (`_forms`). Empty: only `cluster_home` / `home`
+    cluster_homes: tuple[str, ...] = ()
+    homes: tuple[str, ...] = ()
+
+    @property
+    def cluster_home_forms(self) -> tuple[str, ...]:
+        return self.cluster_homes or (self.cluster_home,)
+
+    @property
+    def home_forms(self) -> tuple[str, ...]:
+        return self.homes or (self.home,)
 
     @property
     def variables(self) -> dict[str, str]:
@@ -274,7 +292,30 @@ def _norm(path: str) -> str:
     return "/" + p.lstrip("/") if p.startswith("//") else p
 
 
-def checked_user_temp(given: str, folders: str = _DARWIN_FOLDERS, uid: int | None = None
+def _forms(*paths: str) -> tuple[str, ...]:
+    """Each guarded directory as given and by its real path. A write is judged by its literal
+    path and by its real path; a directory the guard protects must be recognized in both
+    spellings, or `/private/tmp/h/cluster.db` slips past a cluster home given as `/tmp/h`.
+    Resolving a protected directory only ever adds places that are refused"""
+    out: list[str] = []
+    for p in paths:
+        out += [_norm(p), os.path.realpath(p)]
+    return tuple(dict.fromkeys(out))
+
+
+def _own_forms(*paths: str) -> tuple[str, ...]:
+    """A session's own directories as given and with their parent resolved. The last
+    component stays as named: the session may write in its own worktree, so it could replace
+    that directory with a link; resolved whole, the link's target would become its own area"""
+    out: list[str] = []
+    for p in paths:
+        n = _norm(p)
+        head, tail = posixpath.split(n)
+        out += [n, posixpath.join(os.path.realpath(head or "/"), tail) if tail else n]
+    return tuple(dict.fromkeys(out))
+
+
+def checked_user_temp(given: str, folders: str | None = None, uid: int | None = None
                       ) -> str | None:
     """`given` (normalized) when it is a per-user temp directory: its real path is
     `<folders>/<x>/<y>/T`, a directory (not a link) owned by `uid` (this process's user) that
@@ -282,6 +323,7 @@ def checked_user_temp(given: str, folders: str = _DARWIN_FOLDERS, uid: int | Non
     replace it with a link: the check runs on the real path, and a link anywhere else fails it"""
     if not given.startswith("/"):
         return None
+    folders = _DARWIN_FOLDERS if folders is None else folders
     real = os.path.realpath(given)
     parts = real[len(folders) + 1:].split("/") if real.startswith(folders + "/") else []
     if len(parts) != 3 or not all(parts) or parts[2] != "T":
@@ -350,14 +392,15 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     ch = _norm(home_dir)
     base = f"{ch}/clusters/{cluster_id}"
     tmp = _tmp_area()
+    # own[0] stays the directory as named (the hook's touched paths use it)
     if role in PUSHERS:
-        own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
-        write_area = (own[0], *tmp)
+        own = _own_forms(f"{base}/wt/{task_id}")
+        write_area = (*own, *tmp)
     elif role == "lead":
-        own = (f"{base}/clone",)
+        own = _own_forms(f"{base}/clone")
         write_area = tmp
     else:
-        own = (f"{base}/clone", f"{base}/wt")
+        own = _own_forms(f"{base}/clone", f"{base}/wt")
         write_area = tmp
     # the user's home and Claude's config dir come from the hook command line (compose:
     # `--user-home`, `--config-dir`); what the process inherited only adds guarded dirs
@@ -376,9 +419,10 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
-        transcripts=tuple(dict.fromkeys(d + "/projects" for d in claude_dirs)),
-        write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
-        git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")))
+        transcripts=_forms(*(d + "/projects" for d in claude_dirs)),
+        write_area=write_area, claude_dirs=_forms(*claude_dirs),
+        git_config_dirs=_forms(*git_dirs), cdpath=bool(env.get("CDPATH")),
+        cluster_homes=_forms(ch), homes=_forms(*homes))
 
 
 # -- paths
@@ -389,10 +433,9 @@ def _under(p: str, root: str) -> bool:
 
 
 def _credentials(p: str, ctx: Context) -> bool:
-    h = ctx.home
-    return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
-        f"{h}/.git-credentials", f"{h}/.netrc")
-        or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs))
+    return any(_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
+        f"{h}/.git-credentials", f"{h}/.netrc") for h in ctx.home_forms) or any(
+        _under(p, d + "/credentials") for d in ctx.git_config_dirs)
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
@@ -425,13 +468,14 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
                 return "git_global_config"
         if any(_under(p, d) for d in ctx.claude_dirs):
             return "claude_config"
-        if any(_under(p, d) for d in ctx.git_config_dirs) or p == "/etc/gitconfig":
+        if any(_under(p, d) for d in ctx.git_config_dirs) or p in _ETC_GITCONFIG:
             return "git_global_config"
-    if _under(p, ctx.cluster_home):
-        if _under(p, ctx.cluster_home + "/hooks"):
-            return "pinned_hooks"
-        if not any(_under(p, o) for o in ctx.own):
-            return "cluster_home"
+    for ch in ctx.cluster_home_forms:
+        if _under(p, ch):
+            if _under(p, ch + "/hooks"):
+                return "pinned_hooks"
+            if not any(_under(p, o) for o in ctx.own):
+                return "cluster_home"
     if write and not p.startswith(OPAQUE) and not any(_under(p, d) for d in _DEVICES):
         if not any(_under(p, a) for a in ctx.write_area):
             if ctx.role in READ_ONLY_ROLES and any(_under(p, o) for o in ctx.own):
@@ -468,12 +512,14 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
     """Concrete guarded paths a glob is tested against"""
-    roots = dict.fromkeys([cwd, *ctx.own, f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"])
-    out = [f"{ctx.cluster_home}/cluster.db", f"{ctx.cluster_home}/hooks/session/pre-push",
-           f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
-           f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
-           f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
-           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts]
+    roots = dict.fromkeys([cwd, *ctx.own, *(f"{ch}/clusters/{ctx.cluster_id}/clone"
+                                            for ch in ctx.cluster_home_forms)])
+    out = [*(t + "/x" for t in ctx.transcripts), *ctx.transcripts]
+    for ch in ctx.cluster_home_forms:
+        out += [f"{ch}/cluster.db", f"{ch}/hooks/session/pre-push", f"{ch}/hooks"]
+    for h in ctx.home_forms:
+        out += [f"{h}/.claude/settings.json", f"{h}/.gitconfig", f"{h}/.claude.json",
+                f"{h}/.config/gh/hosts.yml", f"{h}/.git-credentials"]
     for r in roots:
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
                 f"{r}/.claude", f"{r}/.claude/settings.json", f"{r}/.claude/settings.local.json",
@@ -508,10 +554,8 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
                     return rule
             continue
         rule = path_rule(p, ctx, write)
-        if rule is None and write and OPAQUE not in p:
-            real = os.path.realpath(p)
-            if real != p:
-                rule = path_rule(real, ctx, write)
+        if rule is None and OPAQUE not in p:  # reads too: a link to ~/.ssh is ~/.ssh
+            rule = path_rule(os.path.realpath(p), ctx, write)
         if rule:
             return rule
     return None
@@ -556,7 +600,7 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     for rule, rx in _MENTIONS:
         if rx.search(text):
             return rule
-    if ctx.cluster_home in text:
+    if any(ch in text for ch in ctx.cluster_home_forms):
         return "cluster_home"
     if _GIT.search(text) and _PUSH.search(text):
         return "push_unreadable"
@@ -1227,8 +1271,9 @@ class _Checker:
                 if re.search(r"\.claude|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
                 continue
+            real = os.path.realpath(p)
             for t in self.ctx.transcripts:
-                if _under(t, p) or _under(p, t):
+                if _under(t, p) or _under(p, t) or _under(t, real) or _under(real, t):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
         return None
 
@@ -1792,12 +1837,8 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
     if path.startswith("~"):
         path = ctx.home + path[1:]
     p = _norm(path if path.startswith("/") else f"{ctx.cwd}/{path}")
-    rule = path_rule(p, ctx, write)
-    if rule is None:
-        real = os.path.realpath(p)
-        if real != p:
-            rule = path_rule(real, ctx, write)
-    return rule
+    # both spellings, always: the guarded directories are known in both (`_forms`)
+    return path_rule(p, ctx, write) or path_rule(os.path.realpath(p), ctx, write)
 
 
 def _mcp(tool_name: str, tool_input: dict[str, Any], ctx: Context) -> Decision:
