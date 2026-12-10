@@ -270,7 +270,9 @@ was not paused or held in place, `paused_s` the rest since `since`. One source w
 `stall_minutes` (default 30) of unpaused time carries, additive, `stalled: {since, minutes,
 waiting_on, detail}` (3.10 "Stalls": the same as `cluster doctor`'s `stalls`). `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
-last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes}`.
+last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes, vendor,
+per_call_usage}`. `per_call_usage` is false for a vendor that reports usage once per turn,
+never per model call (agy): its `start_context` and `last_wake_*` stay null, shown `n/a`.
 Never settings, env, prompts or transcript text. A session's `usage` (its running totals) keeps
 cache hits and misses apart: `input` (uncached), `cache_read` (hits), `cache_write` (misses
 written) with `cache_write_5m` / `cache_write_1h` (the transcript's `cache_creation` split),
