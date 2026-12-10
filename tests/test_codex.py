@@ -1,10 +1,12 @@
 """codex sessions (docs/vendors.md 5): the hook's translation and its exit codes, the
 holder's answers to approval requests (gate 2), the session's CODEX_HOME"""
 
+import contextlib
 import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -634,3 +636,33 @@ def test_a_user_codex_home_is_guarded_for_every_session(cluster_home, tmp_path):
         assert r is not None and r.rule == "credentials", (vendor, r)
         r = guards.decide("Read", {"file_path": f"{user}/sessions/x.jsonl"}, ctx).refusal
         assert r is not None and r.rule == "vendor_dir", (vendor, r)
+
+
+# -- the tool process groups a holder recorded (review of #74, F1: Codex runs each command in
+#    a process group of its own, which outlived the kill of the app-server's group)
+
+
+def _own_group(tmp_path: Path, name: str) -> subprocess.Popen:
+    return subprocess.Popen(["/bin/sh", "-c", f"sleep 30; touch {tmp_path / name}"],
+                            start_new_session=True)
+
+
+def test_reap_child_ends_the_tool_groups_the_holder_recorded(tmp_path):
+    d = tmp_path / "s"
+    d.mkdir()
+    tool = _own_group(tmp_path, "late")
+    other = _own_group(tmp_path, "other")
+    try:
+        time.sleep(0.3)
+        holder.write_json(d / "state.json", {"child_groups": [
+            [tool.pid, holder.start_time(tool.pid)],
+            [other.pid, "Thu Jan  1 00:00:00 1970"]]})  # a later process with that pid
+        assert holder.reap_child(d, grace=2.0)
+        assert tool.wait(5) != 0
+        assert other.poll() is None  # proven not the recorded group: left alone
+    finally:
+        for p in (tool, other):
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait(5)
+    assert not (tmp_path / "late").exists()

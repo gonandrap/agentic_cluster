@@ -19,7 +19,9 @@ long-lived mode and speaks its protocol. Its session directory `<dir>` holds:
 The vendor's session id is `state.json`'s `conversation_id`; the vendor process the holder
 started is `child_pgid` (its own process group) and `child_started` (its start time): a holder
 killed by SIGKILL leaves it running, and `reap_child` ends it (at a stop, and before a new
-holder starts another on the same directory).
+holder starts another on the same directory). A vendor that runs each tool in a process group
+of its own (Codex) has its holder record those groups as `child_groups` ([pgid, start time]
+of each): `reap_child` ends them too, and is True only once none is left.
 """
 
 import fcntl
@@ -213,13 +215,26 @@ def _group_live(pgid: int) -> bool:
 
 
 def reap_child(d: Path, grace: float = 5.0) -> bool:
-    """End what is left of the child a holder started (`child_pgid`, `child_started`): its
-    process group, SIGTERM then SIGKILL. True once the group is empty, or is proven not that
-    child's: a group whose leader runs with another start time is another group. A live group
-    whose leader's start time is not known is taken as the child's, and ended"""
+    """End what is left of the child a holder started (`child_pgid`, `child_started`) and of
+    the tool process groups it recorded (`child_groups`): each group, SIGTERM then SIGKILL.
+    True once every one is empty, or is proven not the recorded one: a group whose leader
+    runs with another start time is another group. A live group whose leader's start time is
+    not known is taken as the recorded one, and ended"""
     state = read_json(d / "state.json")
-    pgid, started = state.get("child_pgid"), state.get("child_started")
-    if not isinstance(pgid, int) or pgid <= 1 or not _group_live(pgid):
+    groups = [(state.get("child_pgid"), state.get("child_started"))]
+    for g in state.get("child_groups") or []:
+        if isinstance(g, list) and len(g) == 2:
+            groups.append((g[0], g[1]))
+    ok = True
+    for pgid, started in groups:
+        ok = reap_group(pgid, started, grace) and ok
+    return ok
+
+
+def reap_group(pgid: Any, started: Any, grace: float = 5.0) -> bool:
+    """`reap_child` for one group (`pgid`, its leader's recorded start time)"""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1 \
+            or pgid == os.getpgid(0) or not _group_live(pgid):
         return True
     leader = start_time(pgid)
     if isinstance(started, str) and leader is not None and leader != started:
