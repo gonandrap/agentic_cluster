@@ -468,3 +468,39 @@ def test_a_worker_tree_with_no_git_dir_has_no_grant(cluster_home, tmp_path):
     s = spec(cluster_home)
     Path(s["cwd"]).mkdir(parents=True)
     assert _grant(s, tmp_path) == []
+
+
+@pytest.mark.parametrize("component", ["clusters", "cluster", "clone", "dotgit", "worktrees",
+                                       "gitdir", "wt", "tree"])
+def test_a_link_anywhere_on_the_granted_path_is_a_tampered_tree(cluster_home, tmp_path,
+                                                                component):
+    """Each component from the cluster home down is a real directory: one moved away and
+    replaced by a link to it (the same content) is refused, never followed"""
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    path = {"clusters": Path(cluster_home) / "clusters", "cluster": clone.parent,
+            "clone": clone, "dotgit": clone / ".git", "worktrees": clone / ".git" / "worktrees",
+            "gitdir": clone / ".git" / "worktrees" / TASK, "wt": clone.parent / "wt",
+            "tree": Path(s["cwd"])}[component]
+    moved = tmp_path / "moved"
+    path.rename(moved)
+    path.symlink_to(moved)
+    with pytest.raises(holder.HolderError) as e:
+        _grant(s, tmp_path)
+    assert e.value.code == "codex_tree_tampered"
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm {wt}/.git", "echo 'gitdir: /x' > {wt}/.git", "ln -sf /x {wt}/.git", "mv .git g",
+    "rm -rf .git", "ln -s /x {cl}/.git/worktrees/t-1/foo", "rm -rf {cl}/.git/worktrees",
+    "echo x > {cl}/.git/worktrees/t-1/gitdir", "mv {cl}/.git {cl}/g",
+    "ln -s /x {ch}/clusters/k-0123abcd/wt", "rm -rf {ch}/clusters"])
+def test_the_guard_refuses_a_worker_replacing_any_component_of_the_grant(cluster_home, cmd):
+    """The grant is checked when the profile is built and before every turn; between, the
+    guard (both gates) keeps a worker from swapping a component for a link"""
+    s = spec(cluster_home)
+    ch = str(cluster_home)
+    cl = f"{ch}/clusters/{CID}/clone"
+    ctx = guards.context(holder.identity_env(ch, SID, "worker", s["branch"], s["user_home"]))
+    d = guards.decide("Bash", {"command": cmd.format(wt=s["cwd"], cl=cl, ch=ch)}, ctx)
+    assert d.refusal is not None, cmd
