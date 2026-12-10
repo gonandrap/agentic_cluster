@@ -250,7 +250,18 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
                 "row": {k: row.get(k) for k in ("state", "last_turn_at", "events_after_at",
                                                  "waiting_since", "last_hook_at")},
                 "mail": w.results[-1].as_dict()["stages"].get("mail"),
-                "holder": agy._read(w.dir(lead) / "state.json")}, default=str))
+                "holder": agy._read(w.dir(lead) / "state.json"),
+                "has_items": waitverb.has_items(w.conn, lead),
+                "events_after": row.get("events_after"), "created_at": row.get("created_at"),
+                "cursor": waitverb.floor_cursor(w.conn, w.session(lead)),
+                "events": [tuple(e) for e in w.conn.execute(
+                    "SELECT id, type, ts FROM events WHERE order_id = ? ORDER BY id DESC"
+                    " LIMIT 8", (w.order()["order_id"],))],
+                "lead_wakes": sv.qs.get(w.conn, sv._key(w.order()["order_id"], "lead_wakes")),
+                "spent": w.sup._spent, "over": w.sup._over(w.order()["order_id"]),
+                "limited": sv.limited(w.conn, w.order()["order_id"], w.now),
+                "unread_s": w.sup._unread_s(w.conn, w.order(), w.session(lead))},
+                default=str))
         seen += 1
         w.end_turn(lead)  # the lead ends the turn without reading its items
         turn_ended_now()

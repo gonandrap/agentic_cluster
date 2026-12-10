@@ -139,9 +139,15 @@ class Run:
         self.d = Path(self.spec["dir"])
 
     def start(self, prompt: str = "hello") -> str:
+        """The holder runs and agy has the first prompt. `start_holder` returns at the
+        conversation id, before the holder's check before the prompt: a tree change made
+        then would race that check, not land in the turn"""
+        n = len(self.fake.calls("session/prompt"))
         agy.start_holder(self.d, {**self.spec, "name": "k-0123abcd-worker-t-1-1"}, prompt,
                          os.environ)
         self.short = self.d.name
+        self.wait(lambda: len(self.fake.calls("session/prompt")) > n
+                  or not agy.alive(self.d))
         return self.short
 
     @property
