@@ -3005,7 +3005,9 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
     raw = path if path.startswith("/") else f"{ctx.cwd}/{path}"
     p = _norm(raw)
     if write:
-        return _write_target_rule(p, raw, ctx)
+        # the file tools take `..` lexically (`lnk/../f` is the `f` beside `lnk`), so the
+        # write is judged where the tool puts it, not where the kernel would
+        return _write_target_rule(p, p, ctx)
     rule = path_rule(p, ctx, write)
     if rule is None:
         rule = _physical_rule(raw, ctx, write)

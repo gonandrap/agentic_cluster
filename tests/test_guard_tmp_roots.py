@@ -150,6 +150,13 @@ def test_a_link_outside_the_write_area_into_a_temp_root_stays_outside(layout):
     # through the dir link, a write lands in the temp root: as on main, not refused
     assert _write(f"{proj}/f", c) is None
     assert _bash(f"echo x > {proj}/f", c) is None
+    # the file tools take `..` lexically: `proj/../.zshrc` is the home's `.zshrc`, not a file
+    # beside the link's target (where the kernel would put a shell write)
+    for rel in ("../.zshrc", "../.config/x"):
+        assert _write(f"{proj}/{rel}", c) == "write_outside", rel
+        edit = guards.decide("Edit", {"file_path": f"{proj}/{rel}", "old_string": "a",
+                                      "new_string": "b"}, c)
+        assert edit.refusal and edit.refusal.rule == "write_outside", rel
 
 
 def test_a_link_from_the_real_root_back_out_is_refused(layout):
