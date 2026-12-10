@@ -114,7 +114,6 @@ def test_an_unguarded_tool_call_pauses_the_order(w):
     lead = w.lead()["session_id"]
     w.fake.config(skip_permission=True)
     w.fake.tool(w.conv(lead), "run_command", {"CommandLine": "true"})
-    w.fake.end_turn(w.conv(lead))
     deadline = time.monotonic() + 20
     while w.order()["state"] != "paused":
         assert time.monotonic() < deadline, w.order()["state"]

@@ -190,9 +190,9 @@ class Server:
             if "tool" in act:
                 res = self.tool(act["tool"], act.get("args") or {}, bool(act.get("run")),
                                 bool(act.get("late")), act.get("id"),
-                                bool(act.get("fail_none")))
-                if act.get("_result"):
-                    Path(act["_result"]).write_text(json.dumps(res))
+                                bool(act.get("fail_none")), act.get("_result"))
+                if act.get("_result") and not Path(act["_result"]).exists():
+                    _report(act["_result"], res)
             elif "raw" in act:
                 self.send(act["raw"])
                 if act.get("_result"):
@@ -244,7 +244,18 @@ class Server:
             return None
 
     def tool(self, name: str, args: dict[str, Any], run: bool, late: bool = False,
-             given: str | None = None, fail_none: bool = False) -> dict[str, Any]:
+             given: str | None = None, fail_none: bool = False,
+             result: str | None = None) -> dict[str, Any]:
+        """One tool call. Its result goes to the test (`result`) before agy reports the
+        call's end: the holder may kill agy as that report arrives"""
+
+        def end(res: dict[str, Any], update: dict[str, Any] | None) -> dict[str, Any]:
+            if result:
+                _report(result, res)
+            if update is not None:
+                self.update(update)
+            return res
+
         self.n += 1
         tid = given or f"call_{os.getpid()}_{self.n}"
         prefix = _config().get("acp_prefix")
@@ -253,14 +264,14 @@ class Server:
                 "kind": KIND.get(name, "other"), "title": name}
         self.update({"sessionUpdate": "tool_call", **base, "status": "in_progress"})
         if fail_none:
-            self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed"})
-            return {"blocked": True, "reason": "failed", "asked": False}
+            return end({"blocked": True, "reason": "failed", "asked": False},
+                       {"sessionUpdate": "tool_call_update", **base, "status": "failed"})
         decision = self.hook(name, args, tid)
         if decision and decision.get("decision") == "deny" and not _config().get("ignore_deny"):
             out = f"tool call denied by pre-tool hook: {decision.get('reason')}"
-            self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed",
-                         "rawOutput": out})
-            return {"blocked": True, "reason": decision.get("reason"), "asked": False}
+            return end({"blocked": True, "reason": decision.get("reason"), "asked": False},
+                       {"sessionUpdate": "tool_call_update", **base, "status": "failed",
+                        "rawOutput": out})
         ask = ((decision or {}).get("decision") == "force_ask"
                or base["kind"] in ("execute", "edit")) and not _config().get("skip_permission")
         if ask:
@@ -277,10 +288,10 @@ class Server:
             outcome = (ans.get("result") or {}).get("outcome") or {}
             if outcome.get("optionId") != "allow" and not _config().get("ignore_reject"):
                 kind = {"run_command": "command"}.get(name, name)
-                self.update({"sessionUpdate": "tool_call_update", **base, "status": "failed",
-                             "rawOutput": f'permission check failed for {name} "x": user '
-                                          f"denied permission for {kind}(x)"})
-                return {"blocked": True, "reason": "permission", "asked": True}
+                return end({"blocked": True, "reason": "permission", "asked": True},
+                           {"sessionUpdate": "tool_call_update", **base, "status": "failed",
+                            "rawOutput": f'permission check failed for {name} "x": user '
+                                         f"denied permission for {kind}(x)"})
         out, code = "ok", 0
         if run:
             out, code = self.execute(name, args)
@@ -288,11 +299,11 @@ class Server:
         final = {"sessionUpdate": "tool_call_update", **base,
                  "status": "failed" if failed else "completed",
                  "rawOutput": {"output": out, "exit_code": code}}
+        res = {"blocked": False, "asked": ask, "output": out, "exit_code": code}
         if late:
             self.deferred.append(final)
-        else:
-            self.update(final)
-        return {"blocked": False, "asked": ask, "output": out, "exit_code": code}
+            return end(res, None)
+        return end(res, final)
 
     def execute(self, name: str, args: dict[str, Any]) -> tuple[str, int]:
         path = Path(self.cwd, str(args.get("Path") or ""))
@@ -418,6 +429,13 @@ class FakeAgy:
         for pid in self.live():
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
+
+
+def _report(path: str, res: dict[str, Any]) -> None:
+    """A control's result, written whole (the test polls for the file)"""
+    tmp = Path(path).with_suffix(".tmp-result")
+    tmp.write_text(json.dumps(res))
+    os.replace(tmp, path)
 
 
 def _read(path: Path) -> dict[str, Any]:
