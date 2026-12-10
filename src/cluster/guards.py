@@ -296,6 +296,8 @@ class Context:
     write_area: tuple[str, ...] = TMP_ROOTS
     claude_dirs: tuple[str, ...] = ()
     git_config_dirs: tuple[str, ...] = ()
+    #: gh's config dirs (`~/.config/gh`, `$XDG_CONFIG_HOME/gh`, `$GH_CONFIG_DIR`): its login
+    gh_config_dirs: tuple[str, ...] = ()
     cdpath: bool = False
     #: (real path, path as named) of the session's places whose real path differs (`/tmp` is
     #: `/private/tmp` on macOS): a real path is read back in the names the rules use
@@ -361,13 +363,19 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     given_home = env.get("CLUSTER_USER_HOME", "")
     user_home = _norm(given_home) if given_home.startswith("/") else inherited
     homes = list(dict.fromkeys([user_home, inherited]))
-    claude_dirs = [f"{h}/.claude" for h in homes]
-    for key in ("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR"):
-        if env.get(key, "").startswith("/"):
-            claude_dirs.append(_norm(env[key]))
+    from . import vendors  # the declarations of every vendor this install runs
+
+    # every vendor's declarations, from the session's guard inputs (`harness.GUARD_FLAGS`:
+    # the same for a Claude and an agy session of one supervisor)
+    vendor_dirs, vendor_roots, vendor_logins, config_dirs = vendors.guarded(ch, homes, env)
+    claude_dirs = [_norm(d) for d in config_dirs]
     git_dirs = [f"{h}/.config/git" for h in homes]
+    gh_dirs = [f"{h}/.config/gh" for h in homes]
     if env.get("XDG_CONFIG_HOME", "").startswith("/"):
         git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
+        gh_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/gh")
+    if env.get("GH_CONFIG_DIR", "").startswith("/"):
+        gh_dirs.append(_norm(env["GH_CONFIG_DIR"]))
     # TMPDIR (macOS: /var/folders/.../T) is a write area as /tmp is, when it is the user's
     # own private directory and lies neither at nor above the session's places nor in the
     # cluster home
@@ -379,13 +387,9 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
             write_area = (*write_area, t)
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
     transcripts = [d + "/projects" for d in claude_dirs]
-    from . import vendors  # the declarations of every vendor this install runs
-
-    vendor_dirs, vendor_roots, vendor_logins = vendors.guarded(ch, user_home)
     vendor_dirs = tuple(_norm(d) for d in vendor_dirs)
-    guarded = [*transcripts, *claude_dirs, *git_dirs,
-               *(f"{h}/{n}" for h in homes for n in (".ssh", ".config/gh", ".git-credentials",
-                                                      ".netrc"))]
+    guarded = [*transcripts, *claude_dirs, *git_dirs, *gh_dirs,
+               *(f"{h}/{n}" for h in homes for n in (".ssh", ".git-credentials", ".netrc"))]
     real_roots = _real_roots(ch, [*own, *write_area], guarded)
     # the directory the command really runs in (a link in the tree to another task's
     # worktree is that worktree), named as the rules name it
@@ -396,6 +400,7 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         transcripts=tuple(dict.fromkeys(transcripts)),
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
         git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
+        gh_config_dirs=tuple(dict.fromkeys(gh_dirs)),
         # the agy state is in the cluster home: not a mark against the cluster home's own pair
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
@@ -586,7 +591,8 @@ def _credentials(p: str, ctx: Context) -> bool:
     p, ctx = _fold(p), _folded(ctx)
     h = ctx.home
     name = p.rsplit("/", 1)[-1]
-    return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
+    return (_under(p, f"{h}/.config/gh") or any(_under(p, d) for d in ctx.gh_config_dirs)
+            or _under(p, f"{h}/.ssh") or p in (
         f"{h}/.git-credentials", f"{h}/.netrc")
         or name in LOGIN_FILES
         or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs)
@@ -599,7 +605,8 @@ def _credentials(p: str, ctx: Context) -> bool:
 def _login_files(ctx: Context) -> list[str]:
     """The fixed login paths"""
     h = ctx.home
-    return [f"{h}/.config/gh", f"{h}/.ssh", f"{h}/.git-credentials", f"{h}/.netrc",
+    return [f"{h}/.config/gh", *ctx.gh_config_dirs, f"{h}/.ssh", f"{h}/.git-credentials",
+            f"{h}/.netrc",
             *(d + "/credentials" for d in ctx.git_config_dirs),
             *(d + "/.credentials.json" for d in ctx.claude_dirs), *ctx.vendor_logins]
 

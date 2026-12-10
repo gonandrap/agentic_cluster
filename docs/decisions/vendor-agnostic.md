@@ -317,7 +317,11 @@ guard and on the ask rules, which make reads outside the workspace ask even when
 Each session's `--gemini-dir` is in its session directory under the cluster home, outside every
 tree. It holds the hook and the permission rules, and nothing of the user's `~/.gemini` (the
 login comes from the keyring). Each adapter declares its directories, its in-tree configuration
-roots and its login files, and every session gets the union, whatever its own vendor: a Claude
+roots, its login files and its configuration dirs (Claude: `~/.claude` and the configured
+config dir), and every session gets the union, whatever its own vendor. The supervisor's
+guard inputs (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`)
+are read once, from its environment, when it composes a session, and ride in every vendor's
+session identity, never in what a hook inherits: a Claude
 session in the same cluster cannot read `~/.gemini` or plant `.agents/` for an agy session to
 load. The agy state lives in the cluster home so that no new guarded root is needed beside it. A
 tree that already has a customization root is refused at start, and the holder checks again

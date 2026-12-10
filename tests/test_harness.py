@@ -317,7 +317,9 @@ def _golden(name: str, data) -> None:
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_compose_snapshot(role):
+def test_compose_snapshot(role, monkeypatch):
+    for var in harness.GUARD_FLAGS.values():  # the golden files hold no machine's paths
+        monkeypatch.delenv(var, raising=False)
     bundle = harness.load_default()
     out = harness.compose(bundle, role, ctx(role))
     assert out.settings_text == json.dumps(out.settings, indent=2, sort_keys=True) + "\n"
@@ -332,7 +334,9 @@ def test_compose_snapshot(role):
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_compose_invariants(role):
+def test_compose_invariants(role, monkeypatch):
+    for var in harness.GUARD_FLAGS.values():  # the golden files hold no machine's paths
+        monkeypatch.delenv(var, raising=False)
     m = manifest()
     out = harness.compose(harness.load_default(), role, ctx(role))
     s = out.settings

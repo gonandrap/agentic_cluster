@@ -396,10 +396,14 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 
 
 def identity_env(cluster_home: str, session: str, role: str, branch: str,
-                 user_home: str) -> dict[str, str]:
-    """What the guard decides by (`guards.context`): the session's identity"""
-    return {"CLUSTER_HOME": cluster_home, "CLUSTER_SESSION": session, "CLUSTER_ROLE": role,
-            "CLUSTER_BRANCH": branch, "CLUSTER_USER_HOME": user_home, "HOME": user_home}
+                 user_home: str, guard: Mapping[str, str] | None = None) -> dict[str, str]:
+    """What the guard decides by (`guards.context`): the session's identity, and the guard
+    inputs the supervisor composed it with (`vendors.guard_inputs`, in `launch.json`)"""
+    from . import guard_inputs
+
+    return {**guard_inputs(guard or {}), "CLUSTER_HOME": cluster_home,
+            "CLUSTER_SESSION": session, "CLUSTER_ROLE": role, "CLUSTER_BRANCH": branch,
+            "CLUSTER_USER_HOME": user_home, "HOME": user_home}
 
 
 def translate(tool: Any, args: Any) -> tuple[str, dict[str, Any]]:
@@ -448,7 +452,8 @@ def permission(spec: Mapping[str, Any], tool: Any, args: Any) -> str | None:
     try:
         name, tool_input = translate(tool, args)
         env = identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
-                           str(spec["role"]), str(spec["branch"]), str(spec["user_home"]))
+                           str(spec["role"]), str(spec["branch"]), str(spec["user_home"]),
+                           spec.get("guard") or {})
         decision = guards.decide(name, tool_input, guards.context(env, spec.get("cwd")))
     except Exception as e:  # noqa: BLE001 - anything unexpected rejects
         return f"{type(e).__name__}: {e}"
@@ -462,7 +467,8 @@ def reply(decision: str, reason: str) -> str:
 
 
 #: The hook flags `hooks_json` writes (identity, the session directory, the self-test log)
-HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir", "--selftest")
+HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir", "--selftest",
+              *harness.GUARD_FLAGS)
 #: What the wrapper prints when `cluster agy-hook` cannot run or prints no decision
 WRAPPER_DENY = reply("deny", "cluster hook could not run: tool call refused")
 
@@ -478,7 +484,7 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
         assert spec is not None
         flags = ["--home", spec["cluster_home"], "--session", spec["session_id"], "--role",
                  spec["role"], "--branch", spec["branch"], "--user-home", spec["user_home"],
-                 "--dir", spec["dir"]]
+                 "--dir", spec["dir"], *harness.guard_flags(spec.get("guard") or {})]
         cbin = str(spec.get("cluster_bin") or "")
     inner = shlex.join([*cluster_argv(cbin), "agy-hook", *flags])
     deny = shlex.quote(WRAPPER_DENY)
@@ -548,7 +554,8 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
     except ValueError as e:
         return reply("deny", f"cluster: refused (vendor_tool): {e}")
     env = identity_env(flags["--home"], flags["--session"], flags["--role"], flags["--branch"],
-                       flags["--user-home"])
+                       flags["--user-home"], {harness.GUARD_FLAGS[f]: v for f, v in flags.items()
+                                              if f in harness.GUARD_FLAGS})
     canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("conversationId"),
                  "cwd": payload.get("cwd"), "tool_use_id": call.get("id"), "tool_name": tool,
                  "tool_input": tool_input}
@@ -595,10 +602,10 @@ class Agy(Vendor):
     verified_version = VERIFIED_VERSION
     tree_roots = CUSTOMIZATION_ROOTS
 
-    def guarded_dirs(self, cluster_home: str, home: str) -> list[str]:
+    def guarded_dirs(self, cluster_home: str, home: str, env: Mapping[str, str]) -> list[str]:
         return [f"{cluster_home.rstrip('/')}/{STATE_DIR}", f"{home.rstrip('/')}/.gemini"]
 
-    def login_files(self, home: str) -> list[str]:
+    def login_files(self, home: str, env: Mapping[str, str]) -> list[str]:
         return [f"{home.rstrip('/')}/.gemini/{n}" for n in GEMINI_LOGINS]
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
@@ -638,14 +645,18 @@ class Agy(Vendor):
 
         if ctx.role != role:
             raise ValueError(f"context is for {ctx.role!r}, not {role!r}")
-        ident = identity_env(ctx.cluster_home, ctx.session_id, role, ctx.branch, ctx.home)
+        from . import guard_inputs
+
+        guard = guard_inputs(os.environ)  # the supervisor's: the one source (GUARD_INPUTS)
+        ident = identity_env(ctx.cluster_home, ctx.session_id, role, ctx.branch, ctx.home,
+                             guard)
         g = guards.context(ident)
         effort = ctx.effort or bundle.roles[role]["effort"]
         model = ctx.model or self.role_model(bundle.roles[role]["model"])
         spec = {"vendor": self.name, "role": role, "session_id": ctx.session_id,
                 "cluster_id": g.cluster_id, "cluster_home": ctx.cluster_home,
                 "user_home": ctx.home, "branch": ctx.branch, "cwd": g.own[0],
-                "cluster_bin": ctx.cluster_bin,
+                "cluster_bin": ctx.cluster_bin, "guard": guard,
                 "model": model if self.check_model(model) else DEFAULT_MODEL,
                 "effort": effort if effort in EFFORTS else "high",
                 "system_prompt": bundle.agents[role].prompt + ROLE_NOTE,
@@ -758,3 +769,7 @@ def holder_row(d: Path) -> roster.Row | None:
 
 
 VENDOR = Agy()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

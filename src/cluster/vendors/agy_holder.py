@@ -171,7 +171,7 @@ class Holder:
     def env(self) -> dict[str, str]:
         s = self.spec
         return agy.identity_env(s["cluster_home"], s["session_id"], s["role"], s["branch"],
-                                s["user_home"])
+                                s["user_home"], s.get("guard") or {})
 
     def hook(self, event: str, extra: dict[str, Any]) -> str:
         """The canonical hook `event` in-process (PostToolUse, Stop); its stdout"""
@@ -747,3 +747,7 @@ def main(_verb: str, argv: list[str]) -> int:
             holder.save(status="stopped")
             (d / "stop").unlink(missing_ok=True)
     return 0
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

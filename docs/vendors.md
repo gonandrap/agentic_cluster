@@ -291,8 +291,21 @@ request it cannot translate.
 ### 4.5 The guard
 
 Every session gets these rules, whatever its own vendor. Each registered adapter declares its
-directories, its in-tree configuration roots and its login files (`Vendor.guarded_dirs`,
-`tree_roots`, `login_files`); `guards.context` takes the union (`vendors.guarded`):
+directories, its in-tree configuration roots, its login files and its configuration dirs
+(`Vendor.guarded_dirs`, `tree_roots`, `login_files`, `config_dirs`); `guards.context` takes the
+union (`vendors.guarded`). Claude declares `~/.claude` and the config dir the supervisor runs
+it with (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`): its `.credentials.json` and `.env` are
+`credentials`, its `projects/` is `transcripts`, for every session.
+
+The places a supervisor's environment moves are its guard inputs (`harness.GUARD_FLAGS`):
+`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`, `GH_CONFIG_DIR` (gh's login, besides
+`~/.config/gh` and `$XDG_CONFIG_HOME/gh`) and `XDG_CONFIG_HOME`. They have one source: the
+supervisor's environment, read when it composes a session (`harness.guard_inputs`). Every
+vendor's session identity carries them: the Claude hook's command line, and the agy hook's
+command line and `launch.json` (gate 2). So a Claude and an agy session of one supervisor
+guard the same places, whatever their hooks inherit (`tests/test_guard_inputs.py`). `TMPDIR`
+is not a guard input: it only adds a write area, and an agy session's write area does not include it
+(`/tmp` is in it).
 
 - `vendor_dir`: any read or write under the cluster's agy state (`<CLUSTER_HOME>/agy`, every
   session's gemini dir, launch and transcript) or `~/.gemini`.

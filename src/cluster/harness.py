@@ -650,10 +650,35 @@ class Composed:
         return path
 
 
+#: The supervisor's environment names that move guarded places, and the hook flag each
+#: travels as: Claude's config dir (`--config-dir` is the cluster's name for it), gh's, the
+#: XDG config home. Read once, from the supervisor's environment, when a session is composed
+#: (`guard_inputs`), and carried in every vendor's session identity: the Claude hook's command
+#: line, the agy hook's command line and launch (gate 2). The one source both vendors' guards
+#: read, so a Claude and an agy session have the same guarded places
+GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLAUDE_CONFIG_DIR",
+               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME"}
+
+
+def guard_inputs(environ: Mapping[str, str]) -> dict[str, str]:
+    """The `GUARD_FLAGS` names set in `environ` to an absolute path"""
+    return {k: environ[k] for k in GUARD_FLAGS.values() if environ.get(k, "").startswith("/")}
+
+
+def guard_flags(guard: Mapping[str, str]) -> list[str]:
+    """`guard` (`guard_inputs`) as hook flags"""
+    out: list[str] = []
+    for flag, name in GUARD_FLAGS.items():
+        if guard.get(name, "").startswith("/"):
+            out += [flag, guard[name]]
+    return out
+
+
 def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                  session_id: str | None = None, *, role: str | None = None,
                  branch: str | None = None, user_home: str | None = None,
-                 config_dir: str | None = None) -> dict[str, list[dict[str, Any]]]:
+                 config_dir: str | None = None, guard: Mapping[str, str] | None = None
+                 ) -> dict[str, list[dict[str, Any]]]:
     """The settings file's only hooks: `cluster hook --home <home> --session <id> --role <r>
     --branch <b> --user-home <dir> --config-dir <dir>` on each event, so neither the hook's
     identity nor the paths it guards depend on the process environment (3.6): a `--bg`
@@ -666,6 +691,9 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                         ("config-dir", config_dir)):
         if value is not None:
             command += f" --{flag} {_quote(value)}"
+    rest = guard_flags({k: v for k, v in (guard or {}).items() if k != "CLUSTER_CONFIG_DIR"})
+    for flag, value in zip(rest[::2], rest[1::2], strict=True):
+        command += f" {flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
                                 "command": wait + (
                                     fail_closed(command, cluster_bin, cluster_home)
@@ -780,6 +808,7 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
            "CLUSTER_ROLE": role, "CLUSTER_BRANCH": ctx.branch}
     excludes = (memory_excludes(PurePosixPath(ctx.home), PurePosixPath(ctx.cluster_home))
                 if m["user_memory"] == "exclude" else [])
+    guard = guard_inputs(os.environ)  # the supervisor's (GUARD_FLAGS)
     cluster_part: dict[str, Any] = {
         "permissions": {"defaultMode": m["permission_mode"], "deny": list(spec["deny_tools"])},
         "autoCompactWindow": m["autocompact_window"],
@@ -799,7 +828,9 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
         "disableAllHooks": False,
         "hooks": hook_entries(ctx.cluster_bin, ctx.cluster_home, ctx.session_id, role=role,
                               branch=ctx.branch, user_home=ctx.home,
-                              config_dir=f"{ctx.home.rstrip('/')}/.claude"),
+                              config_dir=guard.get("CLUSTER_CONFIG_DIR",
+                                                   f"{ctx.home.rstrip('/')}/.claude"),
+                              guard=guard),
     }
     settings = deep_merge(deep_merge(m["settings"], spec["settings"]), cluster_part)
     # Replaced, not merged: nothing below the cluster may add to these
