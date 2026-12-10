@@ -7,8 +7,7 @@ in the session's tree and speaks ACP to it:
 
 - start: the hook and the permission rules into the gemini dir (their hashes kept); refuse
   a tree where agy would load a customization root (`vendor_files_in_tree`, `agy.found_roots`);
-  the version must have passed the self-test (`agy_unverified`); `initialize` must advertise
-  `loadSession`;
+  `initialize` must advertise `loadSession` (`agy_unverified`);
   `session/new` with the role prompt (`_meta.antigravity.systemPrompt.append`), or
   `session/load` of the stored conversation; mode, model and thought level set again after
   every load;
@@ -216,8 +215,7 @@ class Holder:
 
     def pause_retried(self, reason: str, detail: str) -> None:
         """`pause`, retried for `PAUSE_RETRY_S`; never changes the recorded failure. Still
-        failing: `pause_pending` in `state.json`, which the supervisor acts on
-        (`agy.pending_pause`); done: `pause_done`"""
+        failing: `pause_pending` in `state.json`; done: `pause_done`"""
         deadline = time.monotonic() + PAUSE_RETRY_S
         wait = 0.2
         while True:
@@ -252,7 +250,7 @@ class Holder:
                     return
                 # for good: an order paused for a reason the supervisor lifts by itself
                 # (a usage limit) takes this one, so the limit's reset does not resume it.
-                # The event only with a pause made (the supervisor's `pauses` stage alike)
+                # The event only with a pause made
                 if capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
                                          db.now()):
                     events.append_for_order(conn, "guard_refused", row["order_id"],

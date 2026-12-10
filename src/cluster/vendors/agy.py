@@ -877,24 +877,6 @@ def failure_id(f: Mapping[str, Any]) -> str:
     return f"{f.get('holder')}:{f.get('at')}"
 
 
-def pending_pause(d: Path) -> tuple[str, str, str] | None:
-    """(code, detail, failure id) of a pausing failure an ended holder recorded and did not get
-    to pause the order for: its pause failed (`pause_pending`), or it ended between the record
-    and the pause. None while the holder runs (it is still retrying), and once the pause is
-    done"""
-    if alive(d):
-        return None
-    state = _read(d / "state.json")
-    if state.get("pause_done") or ("pause_pending" in state and state["pause_pending"] is None):
-        return None  # paused (a holder before `pause_done` wrote `pause_pending: null`)
-    recorded = state.get("failure")
-    recorded = recorded if isinstance(recorded, dict) else {}
-    for f in (state.get("pause_pending"), state.get("failure")):
-        if isinstance(f, dict) and f.get("code") in PAUSING:
-            return str(f["code"]), str(f.get("detail") or ""), failure_id(recorded)
-    return None
-
-
 def _home(env: Mapping[str, str]) -> str | None:
     """The cluster home `env` names (the adapter's every lookup is in it); None: this
     process's own (`home.cluster_home`)"""

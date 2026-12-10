@@ -231,7 +231,8 @@ RULES: dict[str, str] = {
     "vendor_dir": "a session CLI's own state or configuration (the cluster's agy state, "
                   "~/.gemini)",
     "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
-                     ".agents, .agent, _agents, _agent)",
+                     ".agents, .agent, _agents, _agent; for an agy session also the skill "
+                     "roots other CLIs own: .claude/skills, ...)",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
