@@ -112,6 +112,8 @@ class Command:
     # the source text of each body that expands (an unquoted delimiter), escapes removed;
     # "" for a quoted delimiter's body, which expands nothing
     heredoc_live: list[str] = field(default_factory=list)
+    # each body as written, whatever its delimiter
+    heredoc_src: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -561,6 +563,7 @@ class _Lexer:
             cmd.heredocs.append(re.sub(r"\\([$`\\])|\\\n", lambda m: m.group(1) or "", body)
                                 if expand else body)
             cmd.heredoc_live.append(re.sub(r"\\.", "", body, flags=re.S) if expand else "")
+            cmd.heredoc_src.append(body)
             # `\$[` is a literal `$[` in an unquoted here-document; `\\$[` is not
             if expand and ZSH_DOLLAR.search(re.sub(r"\\.", "", body, flags=re.S)):
                 raise ZshSyntax("a zsh expansion in a here-document")

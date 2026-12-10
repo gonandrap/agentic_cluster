@@ -298,30 +298,53 @@ def _bare_ctx(tmp_path: Path) -> guards.Context:
 
 
 @pytest.mark.parametrize("command", [
+    # the owner's rows (#79 review)
     "git commit -m 'docs: $GH_CONFIG_DIR/hosts.yml is a login'",
     "grep -rn '$XDG_CONFIG_HOME' src", "echo '${ZDOTDIR}'", "git log -S'$ZDOTDIR'",
-    'echo "\\$ZDOTDIR"', "echo \\$ZDOTDIR", "grep -n 'x${!y}' f", "echo $'$ZDOTDIR'",
-    "echo $'${!x}'", "cat <<'EOF' > notes.txt\n$ZDOTDIR/.zshenv ${!x}\nEOF",
+    'echo "\\$ZDOTDIR"', "grep -n 'x${!y}' f",
+    "echo \\$ZDOTDIR", "echo $'$ZDOTDIR'", "rg -n '$ZDOTDIR' docs", "ls '$ZDOTDIR'",
+    "cd src && grep -rn '$GH_CONFIG_DIR' . | head -5",
+    "cat <<'EOF' > notes.txt\n$ZDOTDIR/.zshenv ${!x}\nEOF",
     "cat <<\"EOF\" > notes.txt\n$GH_CONFIG_DIR\nEOF",
     "cat <<EOF > notes.txt\n\\$ZDOTDIR is literal here\nEOF",
 ])
 def test_a_guard_input_named_in_text_that_does_not_expand_is_allowed(tmp_path, command):
-    """#79 review: only the parts of a word that expand are judged; single-quoted and `$'...'`
-    text, an escaped `$` and a quoted here-document's body name no value"""
+    """#79 review: for a program on the fail-closed list of programs that never run their
+    arguments (`_LITERAL_PROGRAMS`), reached as the program word of a line made only of
+    such programs, only the parts of a word that expand are judged: single-quoted and
+    `$'...'` text, an escaped `$` and a quoted here-document's body name no value"""
     r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
     assert r is None, (command, r)
 
 
 @pytest.mark.parametrize("command", [
+    # expanding parts of mixed words, and an unquoted here-document's body
     "cat 'a'$ZDOTDIR'b'", "cat \"$ZDOTDIR\"'lit'", "cat x\"${GH_CONFIG_DIR}\"",
+    "cat <<EOF\n$ZDOTDIR/.zshenv\nEOF", "cat <<EOF > f\n${!x}\nEOF",
+    # code run again: every word as written, quotes included
     "eval 'cat $ZDOTDIR/.zshenv'", "sh -c 'cat $GH_CONFIG_DIR/hosts.yml'",
     "bash -lc 'cat $GH_CONFIG_DIR/hosts.yml'", "zsh -c 'cat ${ZDOTDIR}/.zshenv'",
     "sh -c 'x=ZDOTDIR; cat ${!x}/.zshenv'", "eval \"cat \\$ZDOTDIR/.zshenv\"",
-    "sh <<'EOF'\ncat $ZDOTDIR/.zshenv\nEOF", "bash <<EOF\ncat \\$GH_CONFIG_DIR/hosts.yml\nEOF",
-    "cat <<EOF\n$ZDOTDIR/.zshenv\nEOF", "cat <<EOF > f\n${!x}\nEOF",
+    "python3 -c 'print(open(\"$GH_CONFIG_DIR/hosts.yml\").read())'",
+    "python3 -c 'print(\"$GH_CONFIG_DIR\")'",
+    "awk 'BEGIN{system(\"cat $ZDOTDIR/.zshenv\")}'", "sed 's/$ZDOTDIR/x/' f",
+    "trap 'cat $ZDOTDIR/.zshenv' EXIT", "watch 'cat $ZDOTDIR/.zshenv'",
+    "script -c 'cat $ZDOTDIR/.zshenv' /dev/null", "flock f sh -c 'cat $ZDOTDIR/.zshenv'",
+    "su -c 'cat $ZDOTDIR/.zshenv'", "ssh host 'cat $GH_CONFIG_DIR/hosts.yml'",
+    "xargs sh -c 'cat $ZDOTDIR/.zshenv'", "find . -exec sh -c 'cat $ZDOTDIR/.zshenv' \\;",
+    "env sh -c 'cat $ZDOTDIR/.zshenv'", "timeout 5 sh -c 'cat $ZDOTDIR/.zshenv'",
+    "frobnicate 'cat $ZDOTDIR/.zshenv'",
+    # a listed program behind a wrapper or runner, or with a flag that runs a program
+    "env echo '$ZDOTDIR'", "nice grep '$ZDOTDIR' f", "command echo '$ZDOTDIR'",
+    "rg --pre 'cat $ZDOTDIR/.zshenv' x", "git -c core.pager='cat $ZDOTDIR/.zshenv' log",
+    # a here-document or a pipe read by a shell or an interpreter
+    "bash <<'EOF'\ncat $ZDOTDIR/.zshenv\nEOF", "python3 <<'EOF'\nprint('$GH_CONFIG_DIR')\nEOF",
+    "echo '$ZDOTDIR' | sh", "echo 'cat $GH_CONFIG_DIR/hosts.yml' | bash",
+    # a value that holds the name, run again
+    "x='$ZDOTDIR'; eval \"cat $x\"",
 ])
 def test_a_guard_input_in_text_that_expands_or_is_run_again_is_refused(tmp_path, command):
-    """The fail-closed side: an expanding part of a mixed word, code handed to `eval` or a
-    shell (judged again as code, its quotes its own), an unquoted here-document's body"""
+    """The fail-closed side: everywhere else the word as written (quotes included) and every
+    here-document body are judged, as before the relaxation"""
     r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
-    assert r is not None, command
+    assert r is not None and r.rule == "path_unreadable", (command, r)
