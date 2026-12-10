@@ -629,7 +629,7 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
-                     model or order["model"] or spec["model"],
+                     model or order["model"] or vendors.of(order).role_model(spec["model"]),
                      effort or order["effort"] or spec["effort"], order["vendor"], ts))
             except sqlite3.IntegrityError:
                 continue
@@ -759,7 +759,7 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         raise ResumeRefused(f"saved options lack --settings {row['settings_path']}",
                             session_id=session_id, reason="settings_not_carried")
     # 3. a process, or no process without our stop: stop it first and wait for the pid
-    if entry.alive or row["stopped_at"] is None:
+    if (entry.alive or row["stopped_at"] is None) and not v.live_resume:
         if not v.stop(entry.short_id, base, stop_wait):
             raise StopFailed(f"session {entry.short_id} would not stop", session_id=session_id)
         with db.write(conn):
@@ -882,11 +882,22 @@ def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "clust
 # -- reconcile
 
 
-def read_roster(env: Mapping[str, str] | None = None) -> list[roster.Row]:
+def read_roster(env: Mapping[str, str] | None = None,
+                conn: sqlite3.Connection | None = None) -> list[roster.Row]:
     """One roster read per vendor this install runs, merged and filtered to the cluster's
-    rows (`roster.select`). The environment as given, as `roster.read` takes it"""
+    rows (`roster.select`). The environment as given, as `roster.read` takes it. With `conn`,
+    a vendor whose CLI is not on `PATH` and that has no live session in the store is skipped
+    (an install that runs only agy has no `claude`); one with a live session is read, and
+    its error stands"""
     base = os.environ if env is None else env
-    return [r for name in vendors.names() for r in roster.select(vendors.get(name).roster(base))]
+    names = vendors.names()
+    if conn is not None:
+        marks = ",".join("?" * len(TERMINAL))
+        live = {r[0] for r in conn.execute(
+            f"SELECT DISTINCT vendor FROM sessions WHERE state NOT IN ({marks})",
+            tuple(TERMINAL))}
+        names = [n for n in names if n in live or vendors.get(n).available(base)]
+    return [r for name in names for r in roster.select(vendors.get(name).roster(base))]
 
 
 @dataclass(frozen=True)
@@ -1597,10 +1608,12 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
     sets: dict[str, Any] = {"transcript_offset": u.offset,
                             "usage": json.dumps(total, sort_keys=True)}
     start = row["start_context"]
-    if start is None and u.start_context is not None:
+    # a CLI that reports a turn's sum only (agy): no first call, no calls per wake (`n/a`)
+    per_call = vendors.per_call_usage(row["vendor"])
+    if per_call and start is None and u.start_context is not None:
         start = sets["start_context"] = u.start_context
     wake = u.last_wake
-    if wake is not None:
+    if wake is not None and per_call:
         sets.update(last_wake_calls=wake.api_calls, last_wake_reads=wake.first_call_reads)
     with db.write(conn):
         assignments = ", ".join(f"{k} = ?" for k in sets)

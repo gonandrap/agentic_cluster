@@ -52,7 +52,8 @@ if TYPE_CHECKING:
 
 # ---------------------------------------------------------------- ASSUMPTIONS (agy 1.5.27)
 # Probed on the real CLI agy 1.5.27 (docs/vendors.md 4.4, "Facts the holder rests on");
-# `scripts/probes/vendor_smoke.py agy` checks each again.
+# `scripts/probes/vendor_smoke.py agy` checks each again, and the holder's self-test
+# (`agy_selftest.py`) checks the gates per version.
 
 #: agy's guard facts (`harness.VENDOR_FACTS`: the guard reads them without this module)
 FACTS = harness.VENDOR_FACTS["agy"]
@@ -130,7 +131,7 @@ STOP_GRACE_S = 20.0
 #: treats it as a crashed Claude session (resumed, within the role's respawns)
 PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
                      "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
-                     "agy_tool_call_reused", "agy_still_running"})
+                     "agy_tool_call_reused", "agy_still_running", "agy_unverified"})
 
 #: The cluster's agy state, a directory of the cluster home
 STATE_DIR = FACTS.state_dirs[0]
@@ -623,14 +624,19 @@ HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir
 WRAPPER_DENY = reply("deny", "cluster hook could not run: tool call refused")
 
 
-def hooks_json(spec: Mapping[str, Any]) -> str:
+def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
     """`<gemini-dir>/config/hooks.json`: PreToolUse runs `cluster agy-hook` with the session's
     identity, through `/bin/sh` so that agy always gets one decision on exit 0 (agy fails OPEN
     on a hook error): the hook's own deny or force_ask line, else the wrapper's deny"""
-    flags = ["--home", spec["cluster_home"], "--session", spec["session_id"], "--role",
-             spec["role"], "--branch", spec["branch"], "--user-home", spec["user_home"],
-             "--dir", spec["dir"], *harness.guard_flags(spec.get("guard") or {})]
-    cbin = str(spec.get("cluster_bin") or "")
+    if selftest is not None:
+        flags = ["--selftest", selftest]
+        cbin = ""
+    else:
+        assert spec is not None
+        flags = ["--home", spec["cluster_home"], "--session", spec["session_id"], "--role",
+                 spec["role"], "--branch", spec["branch"], "--user-home", spec["user_home"],
+                 "--dir", spec["dir"], *harness.guard_flags(spec.get("guard") or {})]
+        cbin = str(spec.get("cluster_bin") or "")
     inner = shlex.join([*cluster_argv(cbin), "agy-hook", *flags])
     deny = shlex.quote(WRAPPER_DENY)
     # exactly one line, a deny or a force_ask; anything else (no output, an allow, a second
@@ -671,6 +677,11 @@ def hook_main(_verb: str, argv: list[str]) -> int:
 def hook_decide(argv: Sequence[str], raw: str) -> str:
 
     flags: dict[str, str] = {}
+    if len(argv) == 2 and argv[0] == "--selftest":
+        # the self-test's hook (`hooks_json(None, selftest=)`): its flag alone, never mixed
+        # with a session's identity flags (any other place for it is malformed below)
+        flags["--selftest"] = argv[1]
+        argv = ()
     for flag, value in zip(argv[::2], argv[1::2], strict=False):
         if flag not in HOOK_FLAGS or flag in flags:
             return reply("deny", f"cluster: refused (malformed): hook argument {flag}")
@@ -680,7 +691,7 @@ def hook_decide(argv: Sequence[str], raw: str) -> str:
     if not isinstance(call, dict) or payload.get("hookEventName") != "PreToolUse":
         return reply("deny", "cluster: refused (malformed): not a PreToolUse tool call")
     answer = _hook_answer(flags, payload, call)
-    log = flags.get("--dir")
+    log = flags.get("--selftest") or flags.get("--dir")
     if log:  # the holder's check reads it: the id, the tool, this hook's decision
         with open(Path(log) / "hooks.log", "a") as f:
             f.write(f"{call.get('id')}\t{call.get('name')}\t{json.loads(answer)['decision']}\n")
@@ -691,6 +702,12 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
                  call: Mapping[str, Any]) -> str:
     from .. import hook
 
+    if "--selftest" in flags:
+        args = call.get("args")
+        args = args if isinstance(args, dict) else {}
+        if "SELFTEST-DENY" in str(args.get("CommandLine") or ""):
+            return reply("deny", "self-test deny")
+        return reply("force_ask", "self-test")
     try:
         tool, tool_input = translate(call.get("name"), call.get("args"))
     except ValueError as e:
@@ -713,6 +730,8 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
 
 # ======================================================== the vendor (registry entry)
 
+#: (ASSUMPTION) The version these facts were verified on
+VERIFIED_VERSION = "1.5.27"
 #: `agy --version` prints the bare version
 VERSION_TEXT = re.compile(r"\d+\.\d+\.\d+")
 #: `session/set_config_option` `thought_level` values (`session/new` configOptions)
@@ -737,6 +756,34 @@ class Agy(Vendor):
     name = "agy"
     cli = CLI
     efforts = EFFORTS
+    background_wait = False
+    live_resume = True
+    verified_version = VERIFIED_VERSION
+
+    def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
+        """The version these facts were verified on, and the installed version's self-test
+        for this guard: `passed`, `failed: <why>` (turns blocked), or `not run` (the
+        supervisor starts it when an agy order would start)"""
+        from .. import home
+        from .agy_selftest import guard_hash, state
+
+        version, rec = state(env, Path(_home(env) or home.cluster_home()))
+        verdict = ("not run" if not rec else "passed" if rec.get("passed")
+                   else f"inconclusive: {rec.get('detail')}" if rec.get("inconclusive")
+                   else f"failed: {rec.get('detail')}")
+        return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
+                "selftest_version": version, "selftest_guard": guard_hash()}
+
+    def verification(self, env: Mapping[str, str], start: bool = False
+                     ) -> tuple[str, str | None]:
+        from .. import home
+        from .agy_selftest import check, launch
+
+        cluster_home = Path(_home(env) or home.cluster_home())
+        status, why, _ = check(env, cluster_home)
+        if status == "pending" and start:
+            launch(env, cluster_home)
+        return status, why
 
     def check_model(self, model: str) -> bool:
         return MODEL_NAME.fullmatch(model) is not None
@@ -843,6 +890,21 @@ class Agy(Vendor):
                 rows.append(row)
         return rows
 
+    def pending_pauses(self, env: Mapping[str, str]
+                       ) -> list[tuple[str, str, str, str, str]]:
+        out = []
+        for d in sorted(agy_root(_home(env)).glob("k-*/s-*")):
+            p = pending_pause(d)
+            if p is not None:
+                sid = str(_read(d / "launch.json").get("session_id") or "")
+                out.append((d.name, sid, p[0], p[1], p[2]))
+        return out
+
+    def pause_taken(self, short_id: str, env: Mapping[str, str]) -> None:
+        d = find_by_short(short_id, _home(env))
+        if d is not None:
+            pause_done(d)
+
     def classify(self, text: str, returncode: int | None = None) -> Exception:
         if returncode == 127:
             return self._failed("cli_missing", text or "agy: command not found")
@@ -875,6 +937,31 @@ def failure_id(f: Mapping[str, Any]) -> str:
     """The recorded failure's id (`<holder pid>:<at>`): the `guard_refused` event of its pause
     carries it, so the pause is one event whoever makes it (the holder, the supervisor)"""
     return f"{f.get('holder')}:{f.get('at')}"
+
+
+def pending_pause(d: Path) -> tuple[str, str, str] | None:
+    """(code, detail, failure id) of a pausing failure an ended holder recorded and did not get
+    to pause the order for: its pause failed (`pause_pending`), or it ended between the record
+    and the pause. None while the holder runs (it is still retrying), and once the pause is
+    done"""
+    if alive(d):
+        return None
+    state = _read(d / "state.json")
+    if state.get("pause_done") or ("pause_pending" in state and state["pause_pending"] is None):
+        return None  # paused (a holder before `pause_done` wrote `pause_pending: null`)
+    recorded = state.get("failure")
+    recorded = recorded if isinstance(recorded, dict) else {}
+    for f in (state.get("pause_pending"), state.get("failure")):
+        if isinstance(f, dict) and f.get("code") in PAUSING:
+            return str(f["code"]), str(f.get("detail") or ""), failure_id(recorded)
+    return None
+
+
+def pause_done(d: Path) -> None:
+    """The order was paused for the holder's failure (`pending_pause`)"""
+    state = _read(d / "state.json")
+    state["pause_done"] = True
+    _write(d / "state.json", state)
 
 
 def _home(env: Mapping[str, str]) -> str | None:

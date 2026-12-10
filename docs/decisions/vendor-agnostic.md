@@ -376,4 +376,25 @@ repository that tracks one cannot run on agy; there is no allowance. AGENTS.md a
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 
-V32 (the self-test) and V33 (an agy lead is woken) come with agy's registration (#69).
+**V32. A version the self-test has not passed pauses the order.** agy updates itself (the
+cluster disables that for its own runs, but the user's agy updates). The self-test runs the gates
+through the real `agy acp`, three small model turns: hook on, cancel and load, then hook off to
+prove gate 2 alone declines. It runs once per agy version and guard hash, outside any session's
+start (the supervisor starts it in the background and the order waits), and keeps the verdict in
+the cluster home, which no session can write. A version that failed, or whose `initialize`
+reports another version than the verdict's, pauses the order (`agy_unverified`) rather than
+warning: a release that stopped loading the hook would otherwise run unguarded. A run that
+says nothing about the gates (an error, a timeout, a model that did not follow the prompt) is
+inconclusive: kept apart from a failure, so one flaky model turn never blocks a version for 15
+minutes; the order waits and the run is retried after 5.
+`verified_version` is the version the facts were checked on. It is shown, not enforced; the
+self-test is the gate.
+
+**V33. A lead on agy ends its turns and is woken; it never waits in the background.** agy runs no
+background command, and a lead looping on `cluster wait` would spend a turn per poll. The role
+prompt gets a short note for agy. The supervisor wakes an idle agy lead with waiting items after
+`lead_wake_floor_s` (30 s; `background_wait` False), not after `lead_unread_s`. A wake that left
+the same items unread (the lead's digest cursor did not move) doubles that wait, up to
+`lead_unread_s`; reading them starts over. So a lead that ignores its items costs a turn per
+30 s, 60 s, 120 s, ... instead of one per tick. A resume of a live idle agy session only adds to
+its inbox (`live_resume` True), so a wake does not restart agy.

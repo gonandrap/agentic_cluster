@@ -205,14 +205,19 @@ def fake_gh(tmp_path, monkeypatch) -> FakeGh:
 
 @pytest.fixture
 def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
-    """The fake `agy` first on PATH, with its own state. At the end every fake and every agy
-    holder of the test is gone"""
+    """The fake `agy` first on PATH, with its own state; its version passed the self-test.
+    At the end every fake and every agy holder of the test is gone"""
     from cluster.vendors import agy
 
     state = tmp_path / "fake-agy"
     monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_AGY_STATE", str(state))
     fake = FakeAgy(state)
+    from cluster.vendors import agy_selftest
+
+    cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION)
+    cache.parent.mkdir(parents=True)
+    cache.write_text(json.dumps({"version": agy.VERIFIED_VERSION, "passed": True}))
     yield fake
     for d in agy.agy_root(cluster_home).glob("k-*/s-*"):
         (d / "stop").write_text("")

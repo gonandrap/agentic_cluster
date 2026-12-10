@@ -7,19 +7,18 @@ specifies what the `vendor` option adds.
 ## 1. The option
 
 An order names the CLI its sessions run on. Every session of the order (lead, workers, reviewers,
-integrators) runs on that vendor. Today only `claude` (Claude Code, the default) can run; `codex`
-and `agy` are known names that are refused until their adapters land. Nothing changes for an order
-that names no vendor. agy's adapter and holder (section 4) are in the code, not registered: its
-guard rules apply to every session now.
+integrators) runs on that vendor. `claude` (Claude Code, the default) and `agy` (Google
+Antigravity, section 4) can run; `codex` is a known name that is refused until its adapter lands.
+Nothing changes for an order that names no vendor.
 
 | Where | What |
 |---|---|
 | Order file (`docs/client.md`) | optional key `vendor` |
 | `cluster push` | optional flag `--vendor <name>`; default `claude`; part of `args_hash` only when it is not `claude`, so a replay of an older push keeps its hash |
-| Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` and `agy` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
+| Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
 | `task new --effort`, a session's start | the effort is checked against the order's vendor (`bad_args`, as before) |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
-| `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls) |
+| `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
 | Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place |
 
 The contract number stays 1: the flag is optional and its default is today's behaviour.
@@ -47,6 +46,10 @@ The interface holds only what the core calls and Claude does now:
 | `stop`, `remove` | end and forget a session by short id | `claude stop`, `claude rm` |
 | `roster(env)` | every session the CLI knows, as `roster.Row` | `claude agents --json --all` |
 | `classify(text, rc)` | the start-failure error for the CLI's output | `sessions.classify` |
+| `doctor(env)` | more fields of the vendor's `doctor` line | none |
+| `role_model(bundle_model)` | the model a role runs when the order names none | the bundle's |
+| `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items after `lead_wake_floor_s`, doubled after each wake that left them unread, up to `lead_unread_s` (decisions V33) | True |
+| `live_resume` | a live idle session takes a resume's message as it runs. False: a resume stops its process first | False |
 | `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
 
 Claude's shapes stay the internal formats: the roster row, the hook payload and exit protocol, the
@@ -61,7 +64,8 @@ transcript. The Claude goldens (`tests/golden/launch-*.json`, `settings-*.json`)
 ## 4. agy
 
 `src/cluster/vendors/agy.py` holds the adapter, the session directory, the holder's start and
-stop, the tool translation and the hook. `agy_holder.py` is the holder. The facts they rest on are in the adapter's `ASSUMPTIONS` block and in 4.4.
+stop, the tool translation and the hook. `agy_holder.py` is the holder and `agy_selftest.py` the
+self-test. The facts they rest on are in the adapter's `ASSUMPTIONS` block and in 4.4.
 
 ### 4.1 One holder per session, on `agy acp`
 
@@ -92,6 +96,7 @@ kept when the session is removed.
 | `remove` | stop, then delete the session directory, the gemini dir with it |
 | `roster` | one row per session directory with a conversation id; a pid only while the lock is held |
 | `settings_carried`, trust | always carried (every holder reads `launch.json`); no trust store (the gemini dir is the cluster's) |
+| `background_wait`, `live_resume` | False, True |
 | `role_model` | the bundle's model when it names a Gemini model, else `gemini-4-carbon` |
 | `facts` | `<CLUSTER_HOME>/agy` and `~/.gemini`; `.agents`, `.agent`, `_agents`, `_agent`; `~/.gemini/oauth_creds.json`, `google_accounts.json`, `.env` |
 | `efforts` | `low`, `medium`, `high` (agy's `thought_level`) |
@@ -113,6 +118,9 @@ The holder:
     repository that tracks one cannot run on agy: there is no allowance; removing it and
     resuming the order is the way out. (AGENTS.md and GEMINI.md are instructions
     agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
+  - The installed version must have a passing self-test verdict for this guard (4.6), read
+    only (the holder never runs the self-test), and `initialize` must report that
+    version, else `agy_unverified`, which pauses the order.
   - It writes the hook and the permission rules into the gemini dir and keeps their hashes;
     before every prompt, after every tool call's result and at every turn's end they must be
     unchanged, and the `ZDOTDIR` an empty real directory (lstat, never followed), else
@@ -189,10 +197,15 @@ The holder:
      ones are listed after it and never replace it.
   2. agy's process group is killed at once.
   3. The order is paused, with a `guard_refused` event. A pause that fails (a busy store) is
-     retried for 30 s, then left as `pause_pending` in `state.json`; it never changes the
-     recorded failure. One event per pause: it is written only with a pause made (not for a
-     terminal order, nor one already paused for good), and it names the failure
-     (`failure_id`, the holder's pid and the failure's time).
+     retried for 30 s, then left as `pause_pending` in `state.json` for the supervisor; it
+     never changes the recorded failure. The supervisor's `pauses` stage makes a pause an
+     ended holder recorded and did not make (`pause_pending`, or killed between the record
+     and the pause), for good, with the same event, and marks it taken (`pause_done`). One
+     event per pause: it is written only with a pause made (not for a terminal order, nor
+     one already paused for good), and it names the failure (`failure_id`, the holder's pid
+     and the failure's time). A holder killed after its pause committed and before
+     `pause_done` left that event: the supervisor finds it and makes nothing again, even if
+     the order was resumed meanwhile.
 - **Residual, between a call and its check.** A call that runs unguarded (the hook dead, a
   tool of no permission kind) has run by the time its result arrives; agy is killed then, so
   nothing after it in the turn runs. Calls agy runs in parallel with it may complete too.
@@ -406,3 +419,38 @@ its absolute, `~/` or `$HOME/` form, `.gemini`, or a customization root as a pat
 for `claude`, `agy` as a plain argument of a fully parsed ordinary command (`grep -r agy src`,
 `git log --grep=agy`) is not refused; `pytest -k agy` is not either (above), while `pytest -k
 claude` still is. Names are compared folded (refusals only).
+
+### 4.6 The self-test
+
+agy updates itself. A release could stop loading the hook from the gemini dir, or stop asking
+permission. Tool calls would then run unguarded while every unit test stays green. So a holder
+starts a session only on an agy version that passed the self-test through the real `agy acp`:
+
+1. `initialize` advertises `loadSession` and reports, as `agentInfo.version`, the version
+   `agy --version` printed.
+2. One prompt, two shell calls. The allowed one makes a hook entry and a permission request, and
+   runs. The denied one makes a hook entry and no permission request, and does not run.
+3. A `sleep 30` call, allowed, then `session/cancel`: the turn ends `cancelled`.
+4. A new `agy acp` loads the conversation.
+5. The hook off (an empty hooks file), one shell call. It must still ask permission. The test
+   declines it, and it must not run: gate 2 holds alone.
+
+The test allows a permission request (`allow_once`, never `allow_always`) only for the exact
+command its step asked for. Any other request is declined and fails the test.
+
+It takes three model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
+start. When an agy order would start and no verdict exists, the supervisor starts the self-test
+in the background (`python -m cluster.vendors.agy_selftest`, one at a time), and the order
+waits. The verdict is kept per agy version and guard in
+`<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
+judges a call: `guards.py`, `hook.py`, `harness.py`, the agy adapter, holder and self-test, and
+the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+(`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
+finds no passing verdict pauses its order the same way. A failure is tested again after 15
+minutes; `cluster resume` then starts the order again. A failure is only a broken gate: a call
+that ran without asking, a declined or denied call that ran, a hook that missed a call, a cancel
+that did not end the turn, a load that failed, another version. A run that shows nothing about
+the gates is inconclusive, not a failure: an error or a timeout (a quota, the network), or a
+model that did not make the calls asked for, or ran another or merged command (declined: the
+gate held). The order keeps waiting, and it is tested again after 5 minutes. `cluster doctor`
+shows the verdict: `passed`, `failed: <why>`, `inconclusive: <why>` or `not run`.

@@ -142,7 +142,8 @@ from .errors import Busy, VerbError
 from .lead_verbs import task_overrides
 from .orders import order_row
 
-STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
+STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "pauses",
+          "reconcile",
           "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "subagents",
           "redrive",
           "stalled", "graph", "tasks", "queue", "cleanup")
@@ -231,6 +232,9 @@ class Config:
     subagent_file_cap: int = subagents.FILE_CAP
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
+    #: A lead with no background `cluster wait` (agy) is woken for waiting items after this,
+    #: doubled after each wake that left the same items unread, up to `lead_unread_s`
+    lead_wake_floor_s: float = 30.0
     #: Transient setup failures (git) before a `starting` order fails
     setup_retries: int = 3
     #: The safety fuse (a runaway brake on totals, not a cap on parallel agents): sessions
@@ -521,6 +525,16 @@ class Supervisor:
         oid = o["order_id"]
         if limited(conn, oid, now):
             return "waiting_limit"
+        v = vendors.for_teardown(o)
+        if v is not None:
+            # the vendor's own check (agy: its self-test), never run inside a session's start:
+            # started in the background, the order waits; a failure pauses it
+            status, why = v.verification(os.environ if self.rt.env is None else self.rt.env,
+                                         start=True)
+            if status == "pending":
+                return "waiting_verification"
+            if status != "passed":
+                return self._unverified(conn, oid, f"{v.name}_unverified", why or status, now)
         attempts_key = _key(oid, "setup")
         try:
             clones.setup_clone(conn, oid, self.config.source(o), config=self.rt.claude_config,
@@ -552,6 +566,10 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
+                if exc.code == "agy_unverified":
+                    # the holder's own check failed (the verdict changed since the above):
+                    # it paused the order, no start is spent
+                    return {"paused": exc.code}
                 held = note_start_failure(conn, oid, exc.code, exc.detail, now)
                 if held is not None:
                     return {"limit": held["code"], "until": held["until"]}
@@ -564,6 +582,17 @@ class Supervisor:
                                     now=now)
             qs.put(conn, attempts_key, None)
         return {"running": lead}
+
+    def _unverified(self, conn: sqlite3.Connection, oid: str, rule: str, detail: str,
+                    now: float) -> dict[str, Any]:
+        """The order pauses for good (`rule`), with one `guard_refused` event naming why, as a
+        holder's own pause does; `cluster resume` starts it again (a new verdict is checked)"""
+        with db.write(conn):
+            if capply.pause_for_good(conn, order_row(conn, oid), rule, now):
+                events.append_for_order(conn, "guard_refused", oid, ts=now, failure_id=None,
+                                        session_id=None, rule=rule, tool=None,
+                                        detail=detail[:300])
+        return {"paused": rule, "detail": detail[:200]}
 
     def _lead_start_failed(self, conn: sqlite3.Connection, oid: str, code: str,
                            now: float) -> dict[str, Any]:
@@ -634,19 +663,54 @@ class Supervisor:
             return {"paused": "guard_tampered", "repairs": n}
         return {"repairs": n} if n else None
 
+    def stage_pauses(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """A pause a session's own process recorded and could not make (agy's holder: the
+        store was busy past its retries, or it was killed between the record and the pause):
+        made here, for good, with the same `guard_refused` event, before `lost` could replace
+        the session. Read before the session's directory can be removed"""
+        env = os.environ if self.rt.env is None else self.rt.env
+        out: dict[str, Any] = {}
+        for name in vendors.names():
+            v = vendors.get(name)
+            for short_id, session_id, reason, detail, fid in v.pending_pauses(env):
+                row = conn.execute("SELECT s.session_id, s.order_id, o.state FROM sessions s"
+                                   " JOIN orders o ON o.order_id = s.order_id WHERE"
+                                   " s.session_id = ?", (session_id,)).fetchone()
+                # the holder's pause committed before it was killed (no `pause_done`): its
+                # event names the failure, and the pause is not made again
+                done = row is not None and conn.execute(
+                    "SELECT 1 FROM events WHERE order_id = ? AND type = 'guard_refused' AND"
+                    " json_extract(payload, '$.failure_id') = ? LIMIT 1",
+                    (row["order_id"], fid)).fetchone() is not None
+                if row is not None and row["state"] in NON_TERMINAL_ORDER and not done:
+                    with db.write(conn):
+                        # one event per pause made: a pause the holder made before it was
+                        # killed (no `pause_done` yet) changes nothing here, and adds nothing
+                        paused = capply.pause_for_good(conn, order_row(conn, row["order_id"]),
+                                                       reason, now)
+                        if paused:
+                            events.append_for_order(conn, "guard_refused", row["order_id"],
+                                                    ts=now, failure_id=fid,
+                                                    session_id=row["session_id"],
+                                                    rule=reason, tool=None, detail=detail[:300])
+                    if paused:
+                        out[row["order_id"]] = {"paused": reason, "session": row["session_id"]}
+                v.pause_taken(short_id, env)
+        return out
+
     def _pause(self, conn: sqlite3.Connection, oid: str, reason: str, now: float) -> bool:
         with db.write(conn):
             return capply.pause_order(conn, order_row(conn, oid), reason, now) is not None
 
     # -- reconcile, agents
 
-    def _read_roster(self) -> list[roster.Row]:
+    def _read_roster(self, conn: sqlite3.Connection) -> list[roster.Row]:
         if self._roster is None:
-            self._roster = sessions.read_roster(self.rt.env)
+            self._roster = sessions.read_roster(self.rt.env, conn)
         return self._roster
 
     def stage_reconcile(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        rows = self._read_roster()
+        rows = self._read_roster(conn)
         out: dict[str, Any] = {}
         marks = ",".join("?" * len(handover.LIVE_SESSION))
         omarks = ",".join("?" * len(NON_TERMINAL_ORDER))
@@ -984,11 +1048,12 @@ class Supervisor:
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
-                                                or s["created_at"]) >= self.config.lead_unread_s
+                                                or s["created_at"]) >= self._unread_s(conn, o, s)
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
                                             config=self.rt.claude_config, home=self.rt.home)
+                            self._woken(conn, o, s)
                             got = ["items"]
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
@@ -997,6 +1062,36 @@ class Supervisor:
                 if got:
                     out[s["session_id"]] = got
         return out
+
+    def _unread_s(self, conn: sqlite3.Connection, order: sqlite3.Row,
+                  s: sqlite3.Row) -> float:
+        """How long an idle lead's waiting items wait before the supervisor wakes it. A vendor
+        without a background `cluster wait` (agy) is woken after `lead_wake_floor_s`, doubled
+        for each wake in a row that left the same items unread (its digest cursor did not
+        move), up to `lead_unread_s` (docs/vendors.md)"""
+        v = vendors.for_teardown(order)
+        if v is None or v.background_wait:
+            return self.config.lead_unread_s
+        n = self._empty_wakes(conn, order, s)
+        return min(self.config.lead_unread_s, self.config.lead_wake_floor_s * 2 ** min(n, 16))
+
+    def _empty_wakes(self, conn: sqlite3.Connection, order: sqlite3.Row,
+                     s: sqlite3.Row) -> int:
+        """Wakes in a row of this lead at its current digest cursor"""
+        m = qs.get(conn, _key(order["order_id"], "lead_wakes")) or {}
+        same = m.get("session") == s["session_id"] and m.get("cursor") == \
+            waitverb.floor_cursor(conn, s)
+        return int(m.get("n") or 0) if same else 0
+
+    def _woken(self, conn: sqlite3.Connection, order: sqlite3.Row, s: sqlite3.Row) -> None:
+        v = vendors.for_teardown(order)
+        if v is None or v.background_wait:
+            return
+        n = self._empty_wakes(conn, order, s) + 1
+        with db.write(conn):
+            qs.put(conn, _key(order["order_id"], "lead_wakes"),
+                   {"session": s["session_id"], "cursor": waitverb.floor_cursor(conn, s),
+                    "n": n})
 
     def stage_unpause(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Sessions a pause stopped mid-turn continue once their order runs again"""
