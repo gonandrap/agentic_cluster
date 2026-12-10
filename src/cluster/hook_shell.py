@@ -13,6 +13,13 @@ variables the caller passes plus any `NAME=value` assigned earlier in the same c
 Everything else (`$1`, `${x:-y}`, `$(...)`, arithmetic, an unknown variable) leaves OPAQUE in
 the word, so the guard can tell "this word is not what it looks like" from a literal.
 Unbalanced quotes or parentheses raise ParseError; the guard then falls back to a mention scan.
+
+zsh (the shell Codex and Claude Code run on macOS) reads some text differently from bash in ways
+that run code or name a program: parameter flags `${(e)...}`, `${~x}`, `${=x}`, `$~x`, nested
+`${${x}}`, `$[...]`, `=prog` at a word's start, a glob qualifier or `=(...)` (a `(` that
+continues a word, or opens one inside a command's words), and the `>!` redirection. These
+raise ZshSyntax, which the guard refuses (`zsh_syntax`) whatever the vendor: agents write
+plain POSIX sh. A bash array assignment `x=(a b)` makes `x` unknown.
 """
 
 import re
@@ -29,6 +36,14 @@ WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _REDIRECTS = WRITE_REDIRECTS | {"<", "<<<", ">&", "<&"}
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", re.S)
+#: The start of an array assignment, `NAME=(` / `NAME+=(`
+_ARRAY = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=")
+#: A word so far that ends where an assignment value, or one of its `:` elements, starts
+_VALUE_ELEMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=(?:.*:)?", re.S)
+#: What may follow a `~` that names the home directory
+_TILDE_END = frozenset({"", "/", " ", "\t", "\n", ";", "&", "|", ")", ":", "<", ">"})
+#: In an array's body: an element that starts with zsh's `=prog` or a `~name`
+_ARRAY_ZSH = re.compile(r"(?:^|[\s(:])(?:=[\w./(-]|~(?![/\s:)]|$|[+-](?:[/\s:)]|$)))")
 _ANSI = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b",
          "f": "\f", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 MAX_NESTED = 64
@@ -38,11 +53,33 @@ class ParseError(ValueError):
     """A command line the lexer cannot split with confidence"""
 
 
+class ZshSyntax(ParseError):
+    """A construct zsh reads differently from POSIX sh, in a way that can run code or name a
+    program (module docstring): refused, never a mention scan"""
+
+
+#: Reserved words after which a `(` opens a subshell (`time` is one in bash and zsh)
+#: What an arithmetic body may hold once its substitutions are taken out; two operands side by
+#: side (`git push`) are no arithmetic, and a shell may then run the body as a command
+_ARITH = re.compile(r"[\w\s+\-*/%<>=!&|^~?:,()\[\].#$@]*")
+_ARITH_SIDE = re.compile(r"[\w\].$@#]\s+[\w$@#]")
+
+
+_SUBSHELL_AFTER = frozenset({"if", "then", "else", "elif", "while", "until", "do", "!", "{",
+                             "time"})
+
+#: zsh's expansions that bash has not: flags, `~`/`=`/`^`/`+` forms, nested, `$[...]`
+ZSH_DOLLAR = re.compile(r"\$\{[(~=^+$]|\$[~=^+][A-Za-z_{(]|\$\[")
+
+
 @dataclass
 class Word:
     text: str  # dequoted, known expansions applied, OPAQUE where unknown
     raw: str   # the source text of the word
     glob: bool = False  # an unquoted `*`, `?` or `[`: the shell expands it
+    # an array assignment's elements (`a=(x y)`): each is judged as a path word, the name
+    # itself stays unknown
+    elements: tuple["Word", ...] = ()
 
     @property
     def opaque(self) -> bool:
@@ -103,6 +140,7 @@ class _Lexer:
         self.heredocs: list[tuple[str, bool, bool, Command]] = []  # delim, strip, expand, cmd
         self.quoted_in_word = False
         self.glob_in_word = False
+        self.elements: list[Word] = []  # of the array assigned in the word being made
 
     # -- words
 
@@ -113,13 +151,21 @@ class _Lexer:
         self.buf.append(text)
         self.quoted_in_word = self.quoted_in_word or quoted
 
+    def value_element(self) -> bool:
+        """At the start of an assignment value or of one of its `:`-separated elements
+        (`X=`, `X+=`, `a[1]=`, `PATH=a:`): zsh applies `~` and `=` expansion there, in a
+        prefix assignment as in a typeset-family argument"""
+        return self.started and bool(_VALUE_ELEMENT.fullmatch("".join(self.buf)))
+
     def end_word(self) -> None:
         if not self.started:
             return
-        word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word)
+        word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word,
+                    tuple(self.elements))
         quoted = self.quoted_in_word
         self.buf, self.started, self.quoted_in_word = [], False, False
         self.glob_in_word = False
+        self.elements = []
         if self.pending_heredoc is not None:
             strip = self.pending_heredoc == "<<-"
             self.pending_heredoc = None
@@ -182,17 +228,26 @@ class _Lexer:
                 self.dollar(in_dq=False)
             elif c == "`":
                 self.backtick()
-            elif c == "~" and (not self.started or (self.buf and self.buf[-1].endswith("="))):
+            elif c == "~" and (not self.started or (self.buf and self.buf[-1].endswith("="))
+                               or self.value_element()):
                 nxt = s[self.i + 1] if self.i + 1 < n else ""
-                if nxt in ("", "/", " ", "\t", "\n", ";", "&", "|", ")", ":"):
+                after = s[self.i + 2] if self.i + 2 < n else ""
+                if nxt in _TILDE_END:
                     self.add(self.vars.get("HOME", OPAQUE))
+                elif nxt in "+-" and after in _TILDE_END:
+                    self.add(OPAQUE)  # `~+` / `~-`: the working directory, the previous one
+                    self.i += 1
                 else:
-                    self.add(OPAQUE)  # ~user
-                    while self.i + 1 < n and re.match(r"[\w.-]", s[self.i + 1]):
-                        self.i += 1
+                    # `~name`: another user's home, or a zsh named directory (`d=...; ~d`),
+                    # `~+1` a directory stack entry, `~$x` one named after expansion
+                    raise ZshSyntax("`~name` (another user's home or a zsh named directory)")
                 self.i += 1
             elif c in ";&|()<>":
                 self.operator()
+            elif c == "=" and (not self.started or self.value_element()) and re.match(
+                    r"=[\w./(-]", s[self.i:]):
+                raise ZshSyntax("`=prog` at a word's or an assignment value's start (zsh's "
+                                "program path expansion)")
             else:
                 self.add(c)
                 self.glob_in_word = self.glob_in_word or c in "*?["
@@ -207,6 +262,25 @@ class _Lexer:
     def operator(self) -> None:
         s = self.s
         op = next(o for o in _OPERATORS if s.startswith(o, self.i))
+        if op == "(" and self.started and _ARRAY.fullmatch("".join(self.buf)):
+            self.array()
+            return
+        if op == "(" and not self.started and s.startswith("((", self.i) and (
+                [w.text for w in self.cmd.words] in ([], ["for"]) or self.after_keywords()):
+            end = _balanced(s, self.i)
+            if _balanced(s, self.i + 1) == end - 1:
+                # `(( ... ))` and `for (( ...; ...; ... ))`: arithmetic, one word of no program
+                body = s[self.i + 2:end - 1]
+                if self.arithmetic(body, loop=[w.text for w in self.cmd.words] == ["for"]):
+                    self.add("((" + OPAQUE + "))", quoted=True)
+                    self.i = end + 1
+                    self.end_word()
+                    return
+        if (op == "(" and (self.started or self.cmd.words) and not self.after_keywords()
+                and not self.function_parens()):
+            raise ZshSyntax("a `(` inside a command's words (a zsh glob qualifier or `=(...)`)")
+        if op in (">", ">>", "&>", "&>>") and s.startswith("!", self.i + len(op)):
+            raise ZshSyntax("the `>!` redirection")
         if op in ("<(", ">("):
             end = _balanced(s, self.i + 1)
             self.nest(s[self.i + 2:end])
@@ -227,6 +301,51 @@ class _Lexer:
             return
         self.i += len(op)
         self.end_command(op)
+
+    def after_keywords(self) -> bool:
+        """A `(` that starts a command after reserved words only (`if (`, `while (`, `! (`,
+        `time (`, `{ (`, `then (`...): a subshell, as bash and zsh read it, never a glob"""
+        words = self.cmd.words
+        return not self.started and all(
+            w.raw == w.text and (w.text in _SUBSHELL_AFTER or (
+                w.text == "-p" and k and words[k - 1].text == "time"))
+            for k, w in enumerate(words))
+
+    def function_parens(self) -> bool:
+        """`name()` / `name ()` / `function name ()` opening a function definition, or a `(`
+        inside `[[ ... ]]` or a `case` pattern: not a zsh glob"""
+        words = [w.text for w in self.cmd.words]
+        if words[:1] == ["[["] or (words[:1] == ["case"] and "in" in words):
+            return not self.started
+        name = "".join(self.buf) if self.started else (words[-1] if words else "")
+        before = words if not self.started else [*words, name]
+        if not (_NAME.fullmatch(name) or re.fullmatch(r"[\w.:-]+", name)):
+            return False
+        if len(before) not in (1, 2) or (len(before) == 2 and before[0] != "function"):
+            return False
+        return bool(re.match(r"\(\s*\)", self.s[self.i:]))
+
+    def array(self) -> None:
+        """`NAME=(...)`: a bash or zsh array; its elements are words the guard does not
+        follow, so the name becomes unknown (OPAQUE); substitutions in it are still checked"""
+        s = self.s
+        end = _balanced(s, self.i)
+        body = s[self.i + 1:end]
+        for sub in substitutions(body):
+            self.nest(sub)
+        if ZSH_DOLLAR.search(body):
+            raise ZshSyntax("a zsh expansion in an array")
+        if _ARRAY_ZSH.search(re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", "", body)):
+            raise ZshSyntax("`=prog` or `~name` in an array")
+        self.elements += self.words_of(body)
+        self.add(OPAQUE)
+        self.i = end + 1
+
+    def words_of(self, src: str) -> list[Word]:
+        """`src` read as the words of a command line, as argument words are (`~`, known
+        variables, quotes); what is in a substitution is checked on its own"""
+        parsed = _Lexer(src, self.vars, self.untracked).run()
+        return [w for c in parsed.commands for w in (*c.words, *(r.target for r in c.redirects))]
 
     def double_quoted(self) -> None:
         s, n = self.s, self.n
@@ -254,12 +373,15 @@ class _Lexer:
     def dollar(self, in_dq: bool) -> None:
         s, n, i = self.s, self.n, self.i
         nxt = s[i + 1] if i + 1 < n else ""
+        if ZSH_DOLLAR.match(s, i):
+            raise ZshSyntax(f"the zsh expansion {s[i:i + 3]!r}")
         if nxt == "(":
             end = _balanced(s, i + 1)
             body = s[i + 2:end]
-            if body.startswith("(") and body.endswith(")"):
-                body = body[1:-1]  # $(( arithmetic )): may still hold a $(...)
-            self.nest(body)
+            if body.startswith("(") and body.endswith(")") and _balanced(s, i + 2) == end - 1:
+                self.arithmetic(body[1:-1])  # $(( arithmetic )): may still hold a $(...)
+            else:
+                self.nest(body)
             self.add(OPAQUE, quoted=in_dq)
             self.i = end + 1
         elif nxt == "{":
@@ -340,6 +462,56 @@ class _Lexer:
         self.add(OPAQUE)
         self.i = j + 1
 
+    def arithmetic(self, body: str, loop: bool = False) -> bool:
+        """An arithmetic body (`$(( ))`, `(( ))`, `for (( ))`) is not shell source: only the
+        substitutions in it run, and those are nested. A body that cannot be arithmetic (two
+        operands side by side, `;`, a quote: `$((git push))`) is one bash and zsh may run as a
+        command instead, so it is nested whole as shell source, as before. True if arithmetic"""
+        subs: list[str] = []
+        flat: list[str] = []
+        j, n = 0, len(body)
+        while j < n:
+            c = body[j]
+            if c == "$" and ZSH_DOLLAR.match(body, j):
+                raise ZshSyntax(f"the zsh expansion {body[j:j + 3]!r}")
+            if body.startswith("$((", j) and _balanced(body, j + 2) == _balanced(body, j + 1) - 1:
+                end = _balanced(body, j + 1)
+                self.arithmetic(body[j + 3:end - 1])  # nested: its own substitutions
+                flat.append("0")
+                j = end + 1
+            elif body.startswith("$(", j):
+                end = _balanced(body, j + 1)
+                subs.append(body[j + 2:end])
+                flat.append("0")
+                j = end + 1
+            elif c == "`":
+                end = body.find("`", j + 1)
+                while end > 0 and body[end - 1] == "\\":
+                    end = body.find("`", end + 1)
+                if end < 0:
+                    raise ParseError("unclosed backquote")
+                subs.append(body[j + 1:end])
+                flat.append("0")
+                j = end + 1
+            elif body.startswith("${", j):
+                end = body.find("}", j + 2)
+                if end < 0:
+                    raise ParseError("unclosed ${")
+                inner = body[j + 2:end]
+                if "$" in inner or "`" in inner:
+                    subs.append(inner)
+                flat.append("0")
+                j = end + 1
+            else:
+                flat.append(c)
+                j += 1
+        pieces = "".join(flat).split(";") if loop else ["".join(flat)]
+        arith = len(pieces) in (1, 3) and all(
+            _ARITH.fullmatch(t) and not _ARITH_SIDE.search(t) for t in pieces)
+        for sub in (subs if arith else [body]):
+            self.nest(sub)
+        return arith
+
     def nest(self, body: str) -> None:
         if len(self.nested) >= MAX_NESTED:
             raise ParseError("too many substitutions")
@@ -363,6 +535,9 @@ class _Lexer:
                 raise ParseError(f"here-document not closed by {delim!r}")
             body = "\n".join(lines)
             cmd.heredocs.append(body)
+            # `\$[` is a literal `$[` in an unquoted here-document; `\\$[` is not
+            if expand and ZSH_DOLLAR.search(re.sub(r"\\.", "", body, flags=re.S)):
+                raise ZshSyntax("a zsh expansion in a here-document")
             if expand:
                 for sub in substitutions(body):
                     self.nest(sub)
@@ -396,6 +571,27 @@ def _balanced(s: str, i: int) -> int:
                 return j
         j += 1
     raise ParseError("unbalanced parentheses")
+
+
+_ASSIGNING = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?(?:::?=|=)")
+
+
+def assigning_words(src: str) -> list[str]:
+    """The word of every assigning expansion (`${x:=word}`, `${x=word}`, `${x::=word}`,
+    `${a[1]:=word}`) anywhere in `src`, whatever quotes, here-document or operator word it
+    sits in: one scan, no context, so no expanded span is missed. A nested one
+    (`${y:-${x:=w}}`) is found on its own too"""
+    out = []
+    for m in _ASSIGNING.finditer(src):
+        depth, j = 1, m.end()
+        while j < len(src) and depth:
+            if src.startswith("${", j):
+                depth, j = depth + 1, j + 2
+                continue
+            depth -= src[j] == "}"
+            j += 1
+        out.append(src[m.end():j - 1] if depth == 0 else src[m.end():])
+    return out
 
 
 def substitutions(text: str) -> list[str]:
@@ -450,18 +646,91 @@ def unstable_names(src: str, seeded: frozenset[str] = frozenset()) -> frozenset[
     return frozenset(out)
 
 
-def expand_braces(text: str, limit: int = 64) -> list[str]:
-    """`a{b,c}d` as `abd`, `acd` (one level at a time, at most `limit` results)"""
-    out, todo = [], [text]
-    while todo and len(out) + len(todo) <= limit:
-        t = todo.pop()
-        m = re.search(r"\{([^{}]*,[^{}]*)\}", t)
-        if not m:
-            out.append(t)
+def _brace_scan(raw: str):
+    """The unquoted, unescaped `{` and `}` of a word's source, with for each `{` whether an
+    unescaped, unquoted `$` right before it opens a parameter (`${x}`), and the unquoted `,` and
+    `..`. Quotes, escapes, `$(...)`, `$((...))` and backquotes are skipped: what is inside a
+    substitution is a command of its own, checked on its own. Yields (index, char, param)"""
+    i, n = 0, len(raw)
+    escaped_at = -2  # index of the last character an escape consumed
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            escaped_at = i + 1
+            i += 2
             continue
-        for part in m.group(1).split(","):
-            todo.append(t[:m.start()] + part + t[m.end():])
-    return out + todo
+        if c == "'":
+            end = raw.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and raw[i] != '"':
+                i += 2 if raw[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "`":
+            j = i + 1
+            while j < n and raw[j] != "`":
+                j += 2 if raw[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "$" and raw.startswith("(", i + 1):
+            depth, j = 0, i + 1
+            while j < n:
+                if raw[j] == "\\":
+                    j += 2
+                    continue
+                depth += (raw[j] == "(") - (raw[j] == ")")
+                if depth == 0:
+                    break
+                j += 1
+            i = j + 1
+            continue
+        if c in "{},.":
+            param = (c == "{" and i > 0 and raw[i - 1] == "$" and escaped_at != i - 1)
+            yield i, c, param
+        i += 1
+
+
+def brace_expansion(raw: str) -> bool:
+    """Whether a word's source holds a brace expansion the shell performs: an unquoted `{`
+    with an unquoted `,` or `..` before its `}` (`{a,b}`, `{1..3}`); `${x,,}` and gh's
+    placeholders (`{owner}`) are none, while `\\${a,b}` (a literal `$`) is one. One pass"""
+    frames: list[list[bool]] = []  # [opens a parameter, holds a separator]
+    last_dot = -2
+    for i, c, param in _brace_scan(raw):
+        if c == "{":
+            frames.append([param, False])
+        elif c == "}" and frames:
+            is_param, sep = frames.pop()
+            if sep and not is_param:
+                return True
+        elif frames and (c == "," or (c == "." and last_dot == i - 1)):
+            frames[-1][1] = True
+        if c == ".":
+            last_dot = i
+    return False
+
+
+def unproven_braces(raw: str) -> bool:
+    """A second, cruder reading for defense in depth: an unquoted, unescaped `{` that opens no
+    parameter and is not proven literal. Proven literal, as bash and zsh both read it: a `{`
+    with no unquoted `}` after it (`{a,b`), and a group holding no `,` and no `..` anywhere in
+    its source, quoted or not (`{}`, `{a}`, `{owner}`)"""
+    marks = list(_brace_scan(raw))
+    for k, (i, c, param) in enumerate(marks):
+        if c != "{" or param:
+            continue
+        depth = 0
+        for j, d, _ in marks[k:]:
+            depth += (d == "{") - (d == "}")
+            if depth == 0:
+                group = raw[i:j + 1]
+                if "," in group or ".." in group:
+                    return True
+                break
+    return False
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)

@@ -66,6 +66,43 @@ def test_a_session_push_to_anything_else_is_refused(env, spec):
     assert sha(bare, "refs/tags/v1") is None
 
 
+@pytest.mark.parametrize("name", ["t-0000000c", "t-0000000c-r1", TASK + "x", TASK + "-r",
+                                  TASK + "-rx"])
+def test_a_task_worktree_pushes_no_other_task_s_branch(env, name):
+    """The hook takes the task from the worktree's own git dir (real path), so a push from
+    one task's worktree onto a sibling task's branch is refused"""
+    bare, _, wt = env
+    p = push(wt, f"HEAD:refs/heads/work/{CID}/{name}")
+    assert refused(p), p.stderr
+    assert sha(bare, f"refs/heads/work/{CID}/{name}") is None
+
+
+def test_a_task_worktree_whose_admin_dir_got_a_number_pushes_its_own_branch(conn, tmp_path):
+    """Review of #65: git names a worktree's admin dir after the path's last part, with a
+    number when a stale dir of that name is left (here a locked one, which `worktree prune`
+    keeps): the hook takes the task from the worktree's real path, not from that name"""
+    bare, made = new_cluster(conn, tmp_path)
+    stale = made.path / ".git" / "worktrees" / TASK
+    stale.mkdir(parents=True)
+    (stale / "gitdir").write_text(str(tmp_path / "gone" / ".git") + "\n")
+    (stale / "locked").write_text("stale\n")
+    wt = worktrees.add_task_worktree(conn, "o-1", TASK, config=tmp_path / "claude.json")
+    assert (made.path / ".git" / "worktrees" / f"{TASK}1").is_dir()
+    (wt / "work.txt").write_text("work\n")
+    git("add", "-A", cwd=wt)
+    git("commit", "-q", "-m", "work", cwd=wt)
+    p = push(wt, f"HEAD:refs/heads/work/{CID}/{TASK}")
+    assert p.returncode == 0, p.stderr
+    assert refused(push(wt, f"HEAD:refs/heads/work/{CID}/{TASK}1"))
+    assert refused(push(wt, f"HEAD:refs/heads/work/{CID}/t-0000000c"))
+
+
+def test_a_task_worktree_pushes_its_reopened_branch(env):
+    bare, _, wt = env
+    p = push(wt, f"HEAD:refs/heads/work/{CID}/{TASK}-r2")
+    assert p.returncode == 0, p.stderr
+
+
 @pytest.mark.parametrize("flag", ["--all", "--mirror"])
 def test_all_and_mirror_from_a_session_are_refused(env, flag):
     bare, made, wt = env

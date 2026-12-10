@@ -2,7 +2,9 @@
 """The two pre-push hooks, the guard around them, and the supervisor's push (design 3.7)
 
 `hooks/session/pre-push` is every clone's pinned `core.hooksPath`: a push from a clone or its
-worktrees passes only when every remote ref is `refs/heads/work/<cluster_id>/<name>`.
+worktrees passes only when every remote ref is `refs/heads/work/<cluster_id>/<name>`, and a
+push from a task worktree (`<clone>/.git/worktrees/<task>`, by real path) only when it is that
+task's own branch, `work/<cluster_id>/<task>` or its reopened `<task>-r<n>` (design 3.11).
 `hooks/supervisor/pre-push` runs only for the supervisor, which pushes with
 `-c core.hooksPath=$CLUSTER_HOME/hooks/supervisor` (`supervisor_push`); it refuses a remote ref
 equal to `refs/heads/<default>`, so the supervisor may push `cluster/<id>` and delete branches.
@@ -58,9 +60,25 @@ esac
 SESSION = """\
 #!/bin/sh
 # cluster: the session pre-push hook (design 3.7). Written by cluster; do not edit.
-# Passes only when every remote ref is refs/heads/work/<cluster_id>/<name>; refuses on error.
+# Passes only when every remote ref is refs/heads/work/<cluster_id>/<name>, and from a task
+# worktree only that task's own branch (<task> or <task>-r<n>); refuses on error.
 # Then runs the project's own pre-push from the clone's .git/hooks, if any.
 {locate}
+gitdir=$(git rev-parse --absolute-git-dir 2>/dev/null) || refuse "cannot locate the git dir"
+gitdir=$(cd "$gitdir" 2>/dev/null && pwd -P) || refuse "cannot resolve the git dir"
+own=
+case "$gitdir" in
+  "$common") ;;
+  "$common"/worktrees/?*)
+    # the task from the worktree's real path (.../wt/<task>), not from git's admin dir name,
+    # which gets a number when a stale one of that name is left (t-abc1)
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || refuse "cannot locate the worktree"
+    top=$(cd "$top" 2>/dev/null && pwd -P) || refuse "cannot resolve the worktree"
+    own=${{top#"$CLUSTERS/$cluster"/wt/}}
+    [ "$own" != "$top" ] || refuse "not a cluster worktree"
+    case "$own" in ""|*/*) refuse "not a cluster worktree" ;; esac ;;
+  *) refuse "not a cluster worktree" ;;
+esac
 input=$(cat) || refuse "cannot read the refs being pushed"
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
   [ -n "$local_ref$remote_ref" ] || continue
@@ -68,6 +86,12 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
     refs/heads/work/"$cluster"/?*) ;;
     *) refuse "a session may push only refs/heads/work/$cluster/* (got '$remote_ref')" ;;
   esac
+  if [ -n "$own" ]; then
+    case "${{remote_ref#refs/heads/work/"$cluster"/}}" in
+      "$own"|"$own"-r[0-9]|"$own"-r[0-9][0-9]|"$own"-r[0-9][0-9][0-9]) ;;
+      *) refuse "a task worktree pushes only work/$cluster/$own (got '$remote_ref')" ;;
+    esac
+  fi
 done <<EOF
 $input
 EOF
