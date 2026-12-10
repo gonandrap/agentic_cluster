@@ -761,24 +761,61 @@ def test_a_shell_apply_patch_outside_the_tree_is_refused(cluster_home, target):
 def test_a_shell_apply_patch_in_the_tree_is_allowed(cluster_home):
     ctx = _patch_ctx(cluster_home)
     wt = ctx.own[0]
-    body = _patch("*** Add File: notes.txt", f"*** Update File: {wt}/a.txt",
-                  "*** Delete File: old.txt")
+    body = "\n".join(["*** Begin Patch", "*** Add File: notes.txt", "+x",
+                      f"*** Update File: {wt}/a.txt", "@@", "-a", "+b", " c",
+                      "*** End of File", "*** Delete File: old.txt",
+                      "*** Update File: b.txt", "*** Move to: c.txt", "@@ def f():", "+y",
+                      "*** End Patch"])
     for command in _patch_forms(body, wt):
         assert guards.check_command(command, ctx).refusal is None, command
+    # a hunk line that looks like a header is content
+    body = _patch("*** Add File: notes.txt") .replace("+x", "+*** Add File: /etc/x")
+    assert guards.check_command(f"apply_patch {shlex.quote(body)}", ctx).refusal is None
 
 
 @pytest.mark.parametrize("body", [
     "*** Begin Patch\n+x\n*** End Patch",               # no file
+    "*** Begin Patch\n*** End Patch",                    # no file
     "*** Add File: a.txt\n+x",                          # not framed
     "*** Begin Patch\n*** Frobnicate: a.txt\n*** End Patch",
     "*** Begin Patch\n*** Add File: \n+x\n*** End Patch",
+    # Codex trims a line before matching a marker: each of these names /etc/x to it
+    "*** Begin Patch\n*** Add File: a.txt\n+x\n *** Add File: /etc/x\n+x\n*** End Patch",
+    "*** Begin Patch\n  *** Add File: /etc/x\n+x\n*** End Patch",
+    "*** Begin Patch\n*** Add File: /etc/x \n+x\n*** End Patch",
+    "*** Begin Patch\n\t*** Update File: /etc/x\n+x\n*** End Patch",
+    "*** Begin Patch\n*** Update File:\t/etc/x\n+x\n*** End Patch",
+    "*** Begin Patch\r\n*** Add File: a.txt\r\n+x\r\n*** End Patch\r\n",
+    "*** Begin Patch\n*** Update File: a.txt\n *** Move to: /etc/x\n+x\n*** End Patch",
+    "*** Begin Patch\n*** Add File: a.txt\n*** Move to: /etc/x\n+x\n*** End Patch",
+    "*** Begin Patch\n*** Add File: a.txt\nx\n*** End Patch",   # an add line without +
+    "*** Begin Patch\n*** Add File: a.txt\n*** End Patch",       # an add with no line
+    "*** Begin Patch\n*** Delete File: a.txt\n+x\n*** End Patch",
+    "*** Begin Patch\n*** Update File: a.txt\n@@x\n*** End Patch",
+    # text outside the frame, two patches in one body
+    "x\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch",
+    "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nx",
+    "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\n*** Begin Patch\n"
+    "*** Add File: /etc/x\n+x\n*** End Patch",
+    "<<'EOF'\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nEOF",
+    " *** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch",
 ])
 def test_a_shell_apply_patch_the_guard_cannot_read_is_refused(cluster_home, body):
     ctx = _patch_ctx(cluster_home)
     r = guards.check_command(f"apply_patch {shlex.quote(body)}", ctx).refusal
     assert r is not None and r.rule == "patch_unreadable", r
-    for command in ("apply_patch", "apply_patch a b", 'apply_patch "$(cat p)"'):
+    for command in ("apply_patch", "apply_patch a b", 'apply_patch "$(cat p)"',
+                    'apply_patch "$P"', "apply_patch `cat p`",
+                    "apply_patch <<EOF\n$(cat p)\nEOF"):
         assert guards.check_command(command, ctx).refusal is not None, command
+
+
+def test_two_patches_in_one_here_document_are_refused(cluster_home):
+    ctx = _patch_ctx(cluster_home)
+    one = _patch("*** Add File: a.txt")
+    two = _patch(f"*** Add File: {cluster_home}/x.txt")
+    r = guards.check_command(f"apply_patch <<'EOF'\n{one}\n{two}\nEOF", ctx).refusal
+    assert r is not None and r.rule == "patch_unreadable", r
 
 
 def test_apply_patch_is_a_patch_where_the_vendor_facts_say_so(cluster_home):

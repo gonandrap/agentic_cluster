@@ -444,28 +444,59 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
 
 
 
-#: A file header of the patch format (`*** Add File: <path>`)
-_PATCH_FILE = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (.*)")
+#: The patch format's markers, exactly (Codex 0.174.0's `apply_patch` grammar, the one its
+#: tool description gives the model). Codex's own parser is more lenient (it trims a line
+#: before matching a marker): every form other than this one is refused, never read
+_PATCH_HEADER = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (\S(?:.*\S)?)")
+_PATCH_HUNK_LINE = re.compile(r"(?:[+\- ].*|@@|@@ .+)")
 
 
-def _patch_targets(body: str) -> list[tuple[bool, str]]:
-    """(removed, path) for every file a patch names; [] when it is not one (framed by
-    `*** Begin Patch` and `*** End Patch`, a file header before any hunk line, no empty
-    path)"""
-    lines = body.strip("\n").split("\n")
-    if len(lines) < 2 or lines[0].strip() != "*** Begin Patch" \
-            or lines[-1].strip() != "*** End Patch":
-        return []
+def _patch_targets(body: str) -> tuple[list[tuple[bool, str]], str | None]:
+    """(removed, path) for every file a patch names, or why the guard cannot read it. Exact or
+    refused: the canonical form only (`_PATCH_HEADER`), with `*** Begin Patch` the first line
+    and `*** End Patch` the last (one final newline allowed); an added file's lines all `+`;
+    an update's lines `+`, `-`, ` `, `@@` or `*** End of File`, `*** Move to:` only right after
+    its header; any other line, a line that is a marker once trimmed (` *** Add File: x`),
+    a carriage return, an undecodable byte, or no file at all: unreadable"""
+    if "\r" in body or "\ufffd" in body:
+        return [], "a carriage return or an undecodable byte"
+    text = body[:-1] if body.endswith("\n") else body
+    lines = text.split("\n")
+    if len(lines) < 2 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        return [], "not framed by *** Begin Patch and *** End Patch"
     targets: list[tuple[bool, str]] = []
-    for line in lines[1:-1]:
-        if line.startswith("***") and line.strip() != "*** End of File":
-            m = _PATCH_FILE.fullmatch(line.rstrip())
-            if not m or not m.group(2).strip():
-                return []
-            targets.append((m.group(1) == "Delete File", m.group(2).strip()))
-        elif not targets:
-            return []
-    return targets
+    state = ""  # "add", "update" (a move allowed next), "change", "delete", "eof"
+    added = 0
+    for n, line in enumerate(lines[1:-1], 2):
+        m = _PATCH_HEADER.fullmatch(line)
+        if m and m.group(1) != "Move to":
+            if state == "add" and not added:
+                return [], f"line {n}: an added file with no line"
+            kind = m.group(1)
+            targets.append((kind == "Delete File", m.group(2)))
+            state = {"Add File": "add", "Update File": "update", "Delete File": "delete"}[kind]
+            added = 0
+        elif m:
+            if state != "update":
+                return [], f"line {n}: *** Move to: not right after *** Update File:"
+            targets.append((False, m.group(2)))
+            state = "change"
+        elif line.lstrip().startswith("***"):
+            if line == "*** End of File" and state in ("update", "change"):
+                state = "eof"
+                continue
+            return [], f"line {n}: a marker the guard does not read exactly ({line[:80]!r})"
+        elif state == "add" and line.startswith("+"):
+            added += 1
+        elif state in ("update", "change") and _PATCH_HUNK_LINE.fullmatch(line):
+            state = "change"
+        else:
+            return [], f"line {n}: not a line of the patch format ({line[:80]!r})"
+    if state == "add" and not added:
+        return [], "an added file with no line"
+    if not targets:
+        return [], "no file"
+    return targets, None
 
 
 def _at_or_above_top(p: str, ctx: "Context") -> bool:
@@ -1801,9 +1832,9 @@ class _Checker:
             return Refusal("patch_unreadable", f"{prog}: not one argument or one here-document")
         if OPAQUE in body:
             return Refusal("patch_unreadable", f"{prog}: a body the guard cannot read")
-        targets = _patch_targets(body)
-        if not targets:
-            return Refusal("patch_unreadable", f"{prog}: not a patch the guard can read")
+        targets, why = _patch_targets(body)
+        if why is not None:
+            return Refusal("patch_unreadable", f"{prog}: {why}")
         for removed, path in targets:
             refusal = self.write_target(Word(path, path), cwd, removed=removed)
             if refusal:
