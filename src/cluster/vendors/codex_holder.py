@@ -34,19 +34,24 @@ the `Rpc` class: the only part that knows the transport) in the session's tree w
   group does not reach: the holder records every process group below the app-server
   (`track_tools`: `ps`, each group's leader start time, every `TRACK_S` while a turn runs and
   before any kill) in `state.json` as `child_groups`, which `holder.reap_child` ends too;
+- every tool inherits the session's mark (`holder.MARK_ENV`, a random value per start,
+  `tool_mark`); `holder.sweep_marked` kills every process carrying it, and every daemon
+  started since in the session's tree or temp dir (`tool_roots`);
 - a failed check, at any point (a turn's end, an item, a late item, the app-server's exit, an
   error): the failure is recorded once (`record_failure`, the first one wins), the tools are
-  ended (`end_tools`: `turn/interrupt` and background terminals cleaned without waiting for
-  answers, stdin closed, at most `END_WAIT_S` for the app-server to end them), the
-  app-server's process group and every recorded tool group killed, and the order is paused
+  killed first (`end_tools`: every recorded group SIGKILL, no grace, and the sweep), then
+  `turn/interrupt` and background terminals cleaned without waiting for answers, stdin
+  closed, at most `END_WAIT_S` for the app-server, its process group killed, the groups and
+  the sweep again (what is not verified gone: `tools_unverified`), and the order is paused
   (`pause_retried`; what could not be paused is left as `pause_pending` in `state.json` for
   the supervisor);
 - stop (the `stop` file or SIGTERM): `turn/interrupt`, a short wait, background terminals
   cleaned, stdin closed (the app-server exits and ends its tools), SIGTERM, SIGKILL to the
-  app-server's process group, then every recorded tool group.
+  app-server's process group, then every recorded tool group, then the sweep.
 
-What it cannot reach: a process that left the app-server's tree (its parent gone, a new
-session) between two `track_tools` reads. The OS profile still holds for it.
+What it cannot reach: a process that left the app-server's tree, removed the mark from its
+environment and runs outside the session's directories (on macOS, also a platform binary,
+whose environment `ps` does not show). The OS profile still holds for it.
 
 It does not restart the app-server: when it exits, the holder exits; the supervisor starts a
 new one, which resumes the thread (after `holder.reap_child` ended what the last one left).
