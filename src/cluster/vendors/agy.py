@@ -419,11 +419,6 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 
 #: The session's own `ZDOTDIR`: an empty directory in its session dir (guarded, `vendor_dir`)
 ZDOTDIR = "zdotdir"
-#: A directory of the session dir first on agy's PATH, holding `zsh`: a wrapper that runs
-#: the real zsh with `-f` (no startup file at all). agy 1.5.27 runs its tool commands as
-#: `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` (probe: e2e-evidence-acp/fixes/
-#: shell-probe). The empty `ZDOTDIR` is the second line
-SHELL_DIR = "shell"
 
 
 def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
@@ -438,22 +433,28 @@ def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
     z = d / ZDOTDIR
     fresh_dir(z)
     env["ZDOTDIR"] = str(z)
-    sd = d / SHELL_DIR
-    path = [p for p in env.get("PATH", os.defpath).split(os.pathsep) if p != str(sd)]
-    zsh = shutil.which("zsh", path=os.pathsep.join(path))
-    fresh_dir(sd)
-    if zsh is not None:
-        w = sd / "zsh"
-        w.write_text(zsh_wrapper(os.path.realpath(zsh)))
-        w.chmod(0o500)
-    env["PATH"] = os.pathsep.join([str(sd), *path])
+    env["PATH"] = os.pathsep.join(safe_path(env.get("PATH", os.defpath), d.parents[2]))
     return env
 
 
-def zsh_wrapper(zsh: str) -> str:
-    """agy's `zsh`: the real one, reading no startup file (`-f`; `/etc/zshenv`, root's,
-    still is)"""
-    return f"#!/bin/sh\nexec {shlex.quote(zsh)} -f \"$@\"\n"
+def safe_path(path: str, cluster_home: Path) -> list[str]:
+    """`path`'s entries less those a session may write by rule: relative ones (the tree),
+    the cluster home (every tree is in it) and the temp dirs. agy's tool shells, and agy
+    itself, look up programs there (agy runs `zsh -c` with `zsh` from PATH: probe
+    e2e-evidence-acp/fixes/shell-probe), so a program planted in one would run unguarded"""
+    import tempfile
+
+    unsafe = {os.path.realpath(p) for p in (cluster_home, tempfile.gettempdir(), "/tmp",
+                                             os.environ.get("TMPDIR") or "/tmp")}
+    out = []
+    for e in path.split(os.pathsep):
+        if not e.startswith("/"):
+            continue
+        real = os.path.realpath(e)
+        if any(real == u or real.startswith(u.rstrip("/") + "/") for u in unsafe):
+            continue
+        out.append(e)
+    return out
 
 
 def fresh_dir(z: Path) -> None:

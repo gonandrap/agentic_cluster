@@ -128,12 +128,17 @@ The holder:
     group, with `AGY_CLI_DISABLE_AUTO_UPDATE=1`, in the supervisor's environment less the
     scrub list a `claude` session gets (`harness.SCRUB_ENV`: `BASH_ENV`, `ENV`, ...), and with
     `ZDOTDIR` an empty directory of the session's own: agy's shell is zsh, which then reads
-    none of the user's startup files. And zsh reads none at all: agy 1.5.27 runs its tool
-    commands as `zsh -c <command>` with `zsh` looked up on PATH, not `$SHELL` (probe:
-    `e2e-evidence-acp/fixes/shell-probe`, one turn), so `<session>/shell/zsh` is first on
-    agy's PATH: a wrapper (0500, hashed with the configuration) running the real zsh with `-f`.
-    The empty `ZDOTDIR` is the second line. Both are under the session directory
-    (`vendor_dir` to every session) and is made anew at each start without following a link
+    none of the user's startup files. agy 1.5.27 runs its tool commands as `zsh -c
+    <command>`, with `zsh` looked up on PATH, not `$SHELL` (probe:
+    `e2e-evidence-acp/fixes/shell-probe`, one turn). So no shell can be named by absolute
+    path, and no directory is put in front of PATH for a `zsh -f` wrapper: a directory owned
+    by the user agy runs as cannot be made unwritable to its sessions (`chmod` undoes it),
+    and a program planted there would run unguarded. PATH loses the entries a session may
+    write by rule (relative ones, the cluster home, the temp dirs: `agy.safe_path`). A
+    startup file planted in the `ZDOTDIR` is planted by one tool call and read by a later
+    one; the holder's check after every call's result ends agy before its next call
+    (above). The directory is under the session directory (`vendor_dir` to every session)
+    and is made anew at each start without following a link
     (`agy.fresh_dir`: a link there is unlinked, never entered). agy gets no fd but its stdio: it passes
     the fds it inherits on to its tools' processes (4.4), so a tool could hold or release
     the lock. Before it spawns agy, the holder ends what is left of the previous holder's
@@ -285,7 +290,7 @@ its output kept with the PR's evidence.
 | With the hook failing and `read_url(*)` denied, a URL read does not run | UNKNOWN: the model made no URL call and replied refused |
 | Permission rules: the binary's pattern lists eight kinds and no catch-all; `unsandboxed(*)` is rejected ("unsandboxed is no longer a valid rule, use command() instead", a string in the binary) | probe |
 | agy prints nothing on stderr at start, with the cluster's rules or with an `unsandboxed(*)` deny added: a rule it rejects or ignores is silent, so no rule is counted on by its absence of warnings. The shell's permission check names its kind `unsandboxed` (`permission check failed for unsandboxed "..."`), and is asked by `command(*)` | probe (`fixes/shell-probe`, `stderr-*.txt`); verifier's hookdead run |
-| agy runs its tool commands as `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` | probe (`fixes/shell-probe`, one turn: only the PATH wrapper ran) |
+| agy runs its tool commands as `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` | probe (`fixes/shell-probe`, one turn: of two logging wrappers named `zsh`, one named by `SHELL` and one first on PATH, only the PATH one ran) |
 | `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
 | Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
 | A new `agy acp` loads a conversation; after `session/close` a prompt is `-32002` and a load works | smoke; probe |

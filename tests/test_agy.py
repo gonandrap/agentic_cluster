@@ -4,7 +4,6 @@ holder itself is tested black-box in `test_agy_holder.py`"""
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import textwrap
@@ -419,27 +418,23 @@ def test_an_edit_below_the_top_is_allowed_and_at_the_top_refused(tmp_path):
         assert (r.rule if r else None) == want, path
 
 
-@pytest.mark.skipif(shutil.which("zsh") is None, reason="no zsh")
-def test_agys_zsh_reads_no_startup_file_even_one_in_its_zdotdir(tmp_path):
-    """#69 round 3, N1: agy runs `zsh -c`, zsh looked up on PATH (probe): the session's
-    `zsh` is first on agy's PATH and runs the real one with `-f`. A `.zshenv` planted in the
-    ZDOTDIR (the holder's check catches it after the call) is not even read"""
-    d = tmp_path / "s"
-    d.mkdir()
-    env = agy.session_env({"PATH": os.environ["PATH"]}, d)
-    w = d / agy.SHELL_DIR / "zsh"
-    assert env["PATH"].split(os.pathsep)[0] == str(w.parent)
-    assert shutil.which("zsh", path=env["PATH"]) == str(w)
-    assert (w.stat().st_mode & 0o777) == 0o500
-    marker = tmp_path / "ran"
-    (Path(env["ZDOTDIR"]) / ".zshenv").write_text(f"touch {marker}\n")
-    out = subprocess.run(["zsh", "-c", "echo ok"], env=env, capture_output=True, text=True,
-                         timeout=20)
-    assert out.stdout.strip() == "ok" and not marker.exists()
-    # a second start: the wrapper is made anew, never one found on the PATH it was given
-    env2 = agy.session_env(env, d)
-    assert env2["PATH"].split(os.pathsep).count(str(w.parent)) == 1
-    assert "-f" in w.read_text() and str(w.parent) not in w.read_text()
+def test_agys_path_holds_no_directory_a_session_may_write(tmp_path):
+    """#69 security review: agy runs `zsh -c` with `zsh` from PATH, and so every program its
+    shells run: no PATH entry is relative, in the cluster home (the trees) or a temp dir. No
+    directory is put in front of it (a same-user directory cannot be made unwritable)"""
+    ch = tmp_path / "ch"
+    d = ch / "agy" / CID / "s-0000aaaa"
+    d.mkdir(parents=True)
+    tree = ch / "clusters" / CID / "wt" / "t-1"
+    tree.mkdir(parents=True)
+    import tempfile
+
+    tmp = tempfile.gettempdir()
+    base = {"PATH": os.pathsep.join(["/usr/bin", ".", "bin", f"{tree}/bin", str(ch),
+                                     f"{tmp}/x", "/tmp/y", "/bin"])}
+    env = agy.session_env(base, d)
+    assert env["PATH"].split(os.pathsep) == ["/usr/bin", "/bin"]
+
 
 
 @pytest.mark.parametrize("command", [
