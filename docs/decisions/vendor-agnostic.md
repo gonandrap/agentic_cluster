@@ -248,16 +248,41 @@ parse.
 compared folded. The session's own tree and its write area are compared exactly: folding there
 would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as the session's own.
 
-**V23. Only `claude` is a guarded child CLI, and only where it runs.** It is refused as a program,
+**V23. `claude` and `agy` are the guarded child CLIs, and only where they run.** It is refused as a program,
 behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
 (`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
 unparsed line). A data program's argument is a word, as on main: `grep -r claude src`, `rg
 claude`, `git log --grep=claude`. pytest has no rule of its own and is judged as on main (`pytest
 -k claude` stays refused, as a later `claude` word behind an unknown program): a pytest-specific
-allowance was tried and dropped, as each closed form of it opened another hole. `codex` and `agy`
-are not guarded names in this phase. When a later phase adds a vendor CLI as a guarded child
-program, its rule applies to command position, wrappers and runners, and unparsed code, not to
-plain arguments of a parsed command; that is decided in that phase, with its own tests.
+allowance was tried and dropped, as each closed form of it opened another hole. `agy` is a
+guarded child program (`agy_child`), closed: a program word named `agy` by any path, and a
+path-qualified `agy` argument, are refused whether or not agy is installed, whatever the line
+does to PATH. A bare `agy` argument of an unknown program is a word only where
+`VendorFacts.text_args` says (`pytest -k agy`, `make agy`), installed or not. Unparsed code is
+the one rule that depends on agy being installed. `codex` is not a guarded name in this phase.
+
+**V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child` in
+unparsed code and `vendor_config` need agy installed (`harness.cli_installed`), or an agy
+session. Without agy, `agy` names nothing that can start an unharnessed session, and a root in
+a tree is loaded by nothing, so refusing them only blocks ordinary work (`pytest -k agy`, a
+package named `_agent`). The trees stay safe if agy is installed later: the holder checks
+every tree for a root at start, before each prompt, after each tool call's result and at
+each turn's end, and pauses the order (`vendor_files_in_tree`). `~/.gemini`, the agy state
+and agy's logins hold a user's credentials whether or not agy is installed, so `vendor_dir`
+and `credentials` stay unconditional. `vendor_config` is the holder's own declaration
+(`agy.LOADED_ROOTS`, at a tree's top level only) and never refuses a removal: deleting a root
+is how its pause is cleared.
+
+Both rules fail closed. An unknown program's bare `agy` is run unless `VendorFacts.text_args`
+names the position as text, installed or not: a list of the programs that run their arguments
+could never be whole (`nice`, `sudo`, `xargs`, `uv run`, ...), and a line can make a CLI the
+install switch did not see run (`PATH=/x nice agy`, `hash -p`). A writer with a target that may be a directory has each source judged at
+`<target>/<its name>`. Where the guard cannot judge a route at all (an archive, a checkout),
+the holder's check after each tool call is the control, and the guard refuses the obvious
+forms only. The cost: `python3 -c 'print("agy")'` is refused where agy is installed, and
+`nice agy` everywhere. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
+function. The skill roots other vendors own (`.claude/skills`, ...) are refused to agy sessions
+only; a repository that tracks one is refused by the agy holder instead.
 
 **V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan
@@ -319,3 +344,30 @@ function that never replaces an earlier failure, then kills agy's process group,
 the order. The pause is retried; one that still fails is left in `state.json` for the
 supervisor, and never rewrites the recorded failure. A verdict is therefore never lost to the
 order of events (a stop during the turn's end, a busy store, agy exiting mid-turn).
+
+**V30. No `--sandbox`.** Under ACP on agy 1.5.27, `--sandbox` refuses shell writes into the
+session's own tree. This held with the tree given as `/var` or `/private/var`, with `--add-dir` for
+the tree, the clone's `.git` and the store, with `additionalDirectories` and
+`_meta.additionalRoots` on `session/new`, with `trustedWorkspaces` and with `write_file(..)` allow
+rules. A worker could not commit (`index.lock` in the clone's `.git/worktrees`). Only `$TMPDIR` was
+writable, and the sandbox log showed `workspaceDirs=[]`. Read confinement therefore rests on the
+guard and on the ask rules, which make reads outside the workspace ask even when the hook fails.
+
+**V31. The cluster owns agy's whole configuration dir, and no session reaches any vendor's.**
+Each session's `--gemini-dir` is in its session directory under the cluster home, outside every
+tree. It holds the hook and the permission rules, and nothing of the user's `~/.gemini` (the
+login comes from the keyring). Each adapter declares its directories, its in-tree configuration
+roots, its login files and its configuration dirs (Claude: `~/.claude` and the configured
+config dir), and every session gets the union, whatever its own vendor. The supervisor's
+guard inputs (`CLAUDE_CONFIG_DIR`, `CLUSTER_CONFIG_DIR`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`)
+are read once, from its environment, when it composes a session, and ride in every vendor's
+session identity, never in what a hook inherits: a Claude
+session in the same cluster cannot read `~/.gemini` or plant `.agents/` for an agy session to
+load. The agy state lives in the cluster home so that no new guarded root is needed beside it. A
+tree that already has a customization root is refused at start, and the holder checks again
+before every prompt and at every turn's end (a checkout or merge brings files no hook sees). A
+repository that tracks one cannot run on agy; there is no allowance. AGENTS.md and GEMINI.md
+are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
+nothing a session can write is ever loaded as configuration.
+
+V32 (the self-test) and V33 (an agy lead is woken) come with agy's registration (#69).
