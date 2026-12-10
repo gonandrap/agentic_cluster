@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """Sessions: starting, resuming, stopping and observing the Claude Code background sessions a
 cluster runs (design 3.2, 3.4, 2.4 "Session"; build step 8)
 
@@ -83,6 +84,7 @@ from . import (
     prepush,
     roster,
     transcript,
+    units,
     vendors,
 )
 from .errors import Busy, StateChanged, VerbError
@@ -217,13 +219,51 @@ def classify(text: str, returncode: int | None = None) -> StartFailed:
 
 def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
             timeout: float = CLI_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+    """One `claude` call. A `--bg` call (a start or resume, which starts the Claude Code
+    daemon when none runs) made from inside a cluster unit runs in a transient scope of its
+    own (`units.scope_prefix`), so a stop of the unit never kills the daemon and its sessions;
+    a scope that cannot be made runs the call plain, once"""
+    head = list(args[:list(args).index("--")] if "--" in args else args)
+    argv = ["claude", *args]
+    prefix, unscoped = units.scope_prefix() if "--bg" in head else ([], None)
+    if unscoped is not None:
+        _unscoped(unscoped, "systemd-run is not on PATH")
     try:
-        return subprocess.run(["claude", *args], cwd=cwd, env=dict(env), capture_output=True,
+        if prefix:
+            try:
+                p = subprocess.run([*prefix, *argv], cwd=cwd, env=dict(env),
+                                   capture_output=True, text=True, timeout=timeout)
+                if not units.scope_failed(p.returncode, p.stderr):
+                    units.note_scoped()
+                    return p
+                why = (p.stderr or "").strip().splitlines()[0] if p.stderr.strip() else "failed"
+            except FileNotFoundError:
+                why = "systemd-run went away"
+            # the call runs plain: loudly, a daemon it starts dies with this unit's next stop
+            _unscoped(units.own_unit() or "unknown", f"no scope: {why}")
+        return subprocess.run(argv, cwd=cwd, env=dict(env), capture_output=True,
                               text=True, timeout=timeout)
     except FileNotFoundError as e:
         raise CliMissing("claude is not on PATH") from e
     except subprocess.TimeoutExpired as e:
         raise StartFailed(f"claude {' '.join(args[:2])} took over {timeout} s") from e
+
+
+def _unscoped(unit: str, reason: str) -> None:
+    """A `--bg` call runs without a scope inside `unit`: loudly, never raising. The record
+    `cluster doctor` reports (`units.note_unscoped`) and one `claude_unscoped` event"""
+    units.note_unscoped(unit, reason)
+    try:
+        if not (layout.home_dir() / "cluster.db").is_file():
+            return
+        conn = db.connect()
+        try:
+            with db.write(conn):
+                events.append(conn, "claude_unscoped", unit=unit, reason=reason[:300])
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - the record stands; the call itself goes on
+        pass
 
 
 def _base_env(env: Mapping[str, str] | None) -> dict[str, str]:
@@ -1643,3 +1683,7 @@ def stop_sessions(conn: sqlite3.Connection, order_id: str, *,
 def stop_sessions_for(conn: sqlite3.Connection, **kw: Any) -> Callable[[str], list[str]]:
     """`stop_sessions` bound to a connection, in the shape `cleanup.cleanup` takes"""
     return lambda order_id: stop_sessions(conn, order_id, **kw)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

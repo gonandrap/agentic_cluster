@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster wait [--timeout N]`: the command a session leaves running in the background so
 that its end wakes the session (design 3.4; **fact, probes B and step 6:** a finished
 background command starts a wake turn with nobody attached)
@@ -370,3 +371,7 @@ def wait(session_id: str, timeout: float | None = None, *, poll: float = POLL_S,
             pass
         if conn is not None:
             conn.close()
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

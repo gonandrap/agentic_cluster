@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """The cluster's own clone of a project and its integration branch (design 3.3)
 
 At `starting`, `setup_clone` makes `$CLUSTER_HOME/clusters/<id>/clone`, pushes the default
@@ -240,3 +241,7 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
     vendors.of(order).trust(conn, order_id, [clone], trust_store=config, home=home)
     return Clone(order_id, cluster_id, default_branch, clone, branch, head, found,
                  guard.tampered)
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """What the merge queue keeps between ticks, and the seams it shares with `mainsync` (design 3.10)
 
 The schema is frozen, so the queue's own bookkeeping lives in `meta` under `queue/<id>/...`
@@ -488,3 +489,7 @@ def poll_tests(ctx: Ctx, pr: int, sha: str) -> tuple[str, str] | None:
 
 def short(sha: str | None) -> str:
     return (sha or "")[:12]
+
+#: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
+#: and the PreToolUse hook then allows nothing (`hook.complete`)
+END_OF_MODULE = True

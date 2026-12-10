@@ -251,6 +251,13 @@ holds the hook's deadline (`guards.HOOK_DEADLINE_S`): it writes the refusal and 
 the decision is stuck in a system call no signal interrupts (a hung network mount, an automount
 listed by a glob such as `/*/*`).
 
+The upgrade swap hold (#67: the hook command waits, at most 15 s, while `upgrade.swap` is present)
+is a shell prefix that runs before the hook process starts. The watchdog starts inside
+`hook.main`, so the hold never counts against the deadline. A call held longer than 8 s is
+decided normally once the new package is in place. The hold does not lift the deadline either:
+the guard's own run still has its full 8 s. The watchdog's refusal exits 2, which the
+allow-exit protocol (`CLUSTER_HOOK_ALLOW_EXIT`) reads as a refusal.
+
 **V25. A task worktree pushes only its own branch.** The session pre-push hook takes the task from
 the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clusters>/<id>/wt/
 <task>`). It does not use the name of git's admin dir, which gets a number (`t-abc1`) when a stale
