@@ -232,7 +232,10 @@ class Holder(holder.Base):
 
     def setup(self) -> None:
         s = self.spec
-        s["guard"] = harness.guard_inputs(os.environ)  # the hook's and gate 2's, alike
+        # the hook's and gate 2's, alike: as the supervisor read them composing the session
+        # (`guard` in the launch); a launch without them, the holder's own environment
+        s["guard"] = harness.guard_inputs(
+            s["guard"] if isinstance(s.get("guard"), dict) else os.environ)
         self.save(guard=s["guard"])
         home = codex.codex_home(self.d)
         try:
@@ -466,6 +469,11 @@ class Holder(holder.Base):
                      "status": it.get("status"), "exitCode": it.get("exitCode"),
                      "late": not self.turn})
         failure = self.check_item(iid, seen)
+        if failure is None:
+            # every call that completed may have swapped a granted component: checked now,
+            # not only before the next accept or at the turn's end
+            tampered = self.grant_changed()
+            failure = None if tampered is None else ("codex_tree_tampered", tampered)
         if failure is not None:
             self.fail(*failure)
         elif it.get("status") == "completed" and self.turn:

@@ -548,3 +548,33 @@ def test_a_legitimate_turn_checks_the_grant_with_no_subprocess(cluster_home, fak
     assert not fake_codex.exec(r.conv, "echo a > a.txt", run=True)["blocked"]
     r.end_turn()
     assert "failure" not in r.state and r.state.get("status") == "idle"
+
+
+def test_a_call_that_swaps_the_grant_fails_when_it_completes(cluster_home, fake_codex):
+    """The grant is checked after every tool call completes, not only before accepts and at
+    the turn's end: an accepted call that swapped a component fails the session at once"""
+    r = Run(cluster_home, fake_codex)
+    clone = _real_worktree(r)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    # (the guard refuses a session's own swap: here it happens beside an accepted call)
+    fake_codex.exec(r.conv, "sleep 1", run=True, wait=False)
+    r.wait(lambda: r.transcript("permission"))
+    g = clone / ".git" / "worktrees" / TASK
+    g.rename(f"{g}.moved")
+    g.symlink_to(f"{g}.moved")
+    r.failed("codex_tree_tampered")
+    assert int(r.state.get("turns") or 0) == 0  # before the turn ended
+
+
+def test_the_launchs_guard_inputs_are_the_ones_both_gates_use(cluster_home, fake_codex,
+                                                              tmp_path, monkeypatch):
+    """Read once by the supervisor when the session is composed (`guard` in the launch): the
+    holder's own environment does not replace them"""
+    r = Run(cluster_home, fake_codex)
+    gh = tmp_path / "gh-of-the-supervisor"
+    r.spec["guard"] = {"GH_CONFIG_DIR": str(gh)}
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "another"))
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id"))
+    assert r.state["guard"] == {"GH_CONFIG_DIR": str(gh)}
