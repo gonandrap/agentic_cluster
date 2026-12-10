@@ -233,11 +233,14 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
             w.conn.execute("UPDATE sessions SET last_turn_at = ?, events_after_at = NULL"
                            " WHERE session_id = ?", (w.now, lead))
 
-    # stamped on the supervisor's clock, as the lead's `created_at` is: the test's clock runs
-    # ahead of real time, and an event stamped before the session's creation is not its item
+    # the lead has read everything before this item: its cursor is set, not taken from its
+    # `created_at`. The test's clock runs ahead of real time, so a fresh cursor (the last event
+    # stamped before the session's creation) can pass an item made later (CI shard 1)
     with db.write(w.conn):
-        events.append_for_order(w.conn, "integrated", w.order()["order_id"], task_id="t-x",
-                                pr=7, ts=w.now)
+        item = events.append_for_order(w.conn, "integrated", w.order()["order_id"],
+                                       task_id="t-x", pr=7)
+        w.conn.execute("UPDATE sessions SET events_after = ? WHERE session_id = ?",
+                       (item - 1, lead))
     turn_ended_now()
     seen = wakes()
     for n in range(3):  # waits of floor, 2 floor, 4 floor
@@ -255,7 +258,7 @@ def test_an_agy_lead_that_leaves_its_items_unread_is_woken_less_and_less_often(w
     assert wakes() == seen
     with db.write(w.conn):
         events.append_for_order(w.conn, "integrated", w.order()["order_id"], task_id="t-y",
-                                pr=8, ts=w.now)
+                                pr=8)
     turn_ended_now()
     w.tick(advance=floor + 1)
     assert woken(seen + 1)
