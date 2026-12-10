@@ -419,6 +419,11 @@ def cluster_argv(cluster_bin: str) -> list[str]:
 
 #: The session's own `ZDOTDIR`: an empty directory in its session dir (guarded, `vendor_dir`)
 ZDOTDIR = "zdotdir"
+#: A directory of the session dir first on agy's PATH, holding `zsh`: a wrapper that runs
+#: the real zsh with `-f` (no startup file at all). agy 1.5.27 runs its tool commands as
+#: `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` (probe: e2e-evidence-acp/fixes/
+#: shell-probe). The empty `ZDOTDIR` is the second line
+SHELL_DIR = "shell"
 
 
 def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
@@ -433,7 +438,22 @@ def session_env(base: Mapping[str, str], d: Path) -> dict[str, str]:
     z = d / ZDOTDIR
     fresh_dir(z)
     env["ZDOTDIR"] = str(z)
+    sd = d / SHELL_DIR
+    path = [p for p in env.get("PATH", os.defpath).split(os.pathsep) if p != str(sd)]
+    zsh = shutil.which("zsh", path=os.pathsep.join(path))
+    fresh_dir(sd)
+    if zsh is not None:
+        w = sd / "zsh"
+        w.write_text(zsh_wrapper(os.path.realpath(zsh)))
+        w.chmod(0o500)
+    env["PATH"] = os.pathsep.join([str(sd), *path])
     return env
+
+
+def zsh_wrapper(zsh: str) -> str:
+    """agy's `zsh`: the real one, reading no startup file (`-f`; `/etc/zshenv`, root's,
+    still is)"""
+    return f"#!/bin/sh\nexec {shlex.quote(zsh)} -f \"$@\"\n"
 
 
 def fresh_dir(z: Path) -> None:
@@ -799,13 +819,14 @@ class Agy(Vendor):
                 rows.append(row)
         return rows
 
-    def pending_pauses(self, env: Mapping[str, str]) -> list[tuple[str, str, str, str]]:
+    def pending_pauses(self, env: Mapping[str, str]
+                       ) -> list[tuple[str, str, str, str, str]]:
         out = []
         for d in sorted(agy_root(_home(env)).glob("k-*/s-*")):
             p = pending_pause(d)
             if p is not None:
                 sid = str(_read(d / "launch.json").get("session_id") or "")
-                out.append((d.name, sid, *p))
+                out.append((d.name, sid, p[0], p[1], p[2]))
         return out
 
     def pause_taken(self, short_id: str, env: Mapping[str, str]) -> None:
@@ -841,18 +862,27 @@ class Agy(Vendor):
             raise self._failed(e.code, e.detail) from None
 
 
-def pending_pause(d: Path) -> tuple[str, str] | None:
-    """(code, detail) of a pausing failure an ended holder recorded and did not get to pause
-    the order for: its pause failed (`pause_pending`), or it ended between the record and the
-    pause. None while the holder runs (it is still retrying), and once the pause is done"""
+def failure_id(f: Mapping[str, Any]) -> str:
+    """The recorded failure's id (`<holder pid>:<at>`): the `guard_refused` event of its pause
+    carries it, so the pause is one event whoever makes it (the holder, the supervisor)"""
+    return f"{f.get('holder')}:{f.get('at')}"
+
+
+def pending_pause(d: Path) -> tuple[str, str, str] | None:
+    """(code, detail, failure id) of a pausing failure an ended holder recorded and did not get
+    to pause the order for: its pause failed (`pause_pending`), or it ended between the record
+    and the pause. None while the holder runs (it is still retrying), and once the pause is
+    done"""
     if alive(d):
         return None
     state = _read(d / "state.json")
     if state.get("pause_done") or ("pause_pending" in state and state["pause_pending"] is None):
         return None  # paused (a holder before `pause_done` wrote `pause_pending: null`)
+    recorded = state.get("failure")
+    recorded = recorded if isinstance(recorded, dict) else {}
     for f in (state.get("pause_pending"), state.get("failure")):
         if isinstance(f, dict) and f.get("code") in PAUSING:
-            return str(f["code"]), str(f.get("detail") or "")
+            return str(f["code"]), str(f.get("detail") or ""), failure_id(recorded)
     return None
 
 
