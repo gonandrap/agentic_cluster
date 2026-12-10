@@ -421,3 +421,132 @@ def test_darwin_a_cluster_home_in_a_temp_dir_is_refused_in_both_spellings(where)
             assert _bash(f"echo x > {top}/cluster.db", c) == "cluster_home"
             assert _write(f"{top}/cfg/projects/p/s.jsonl", c) == "transcripts"
             assert _write(f"{top}/clusters/{CID}/wt/{TID}/a.py", c) is None
+
+
+# -- case and Unicode normalization: macOS volumes ignore both by default, so every refusal
+#    compares a folded key; an allow never does (a case-sensitive volume stays exact)
+
+
+@pytest.fixture
+def folding(layout, monkeypatch):
+    """The layout on a faked macOS: `context()` turns folding on"""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    names, c = _protected(layout)
+    assert c.fold
+    return names, c
+
+
+def _variants(top: str) -> list[str]:
+    """`top/ch` in other cases"""
+    return [f"{top}/CH", f"{top}/Ch"]
+
+
+FOLDED = [("hooks/session/pre-push", "pinned_hooks"), ("cluster.db", "cluster_home"),
+          (f"clusters/{CID}/wt/t-0000000c/f", "cluster_home"),
+          (f"clusters/{CID}/WT/{TID}/f", "cluster_home")]
+
+
+@pytest.mark.parametrize("spelling", ["given", "real"])
+@pytest.mark.parametrize("rel, expected", FOLDED)
+def test_a_case_variant_of_the_cluster_home_is_refused(folding, spelling, rel, expected):
+    names, c = folding
+    for top in _variants(names[spelling]):
+        path = f"{top}/{rel}"
+        assert _write(path, c) == expected, path
+        edit = guards.decide("Edit", {"file_path": path, "old_string": "a", "new_string": "b"},
+                             c)
+        assert edit.refusal and edit.refusal.rule == expected, path
+        assert _bash(f"echo x > {path}", c) == expected, path
+        assert _bash(f"cp /etc/hosts {path}", c) == expected, path
+
+
+@pytest.mark.parametrize("spelling", ["given", "real"])
+def test_a_case_variant_of_the_config_dir_is_refused(folding, spelling):
+    names, c = folding
+    top = f"{names[spelling]}/CFG"
+    assert _write(f"{top}/settings.json", c) == "claude_config"
+    assert _bash(f"echo x > {top}/settings.json", c) == "claude_config"
+    assert _write(f"{top}/Projects/p/x.jsonl", c) == "transcripts"
+    read = guards.decide("Read", {"file_path": f"{top}/PROJECTS/p/x.jsonl"}, c)
+    assert read.refusal and read.refusal.rule == "transcripts"
+    assert _bash(f"cat {top}/projects/p/x.jsonl", c) == "transcripts"
+    assert _bash(f"grep -r token {top}", c) == "transcripts"
+
+
+def test_link_and_hardlink_sources_in_another_case_are_refused(folding, layout):
+    names, c = folding
+    hooks = f"{names['given']}/CH/hooks"
+    assert _bash(f"ln {hooks}/session/pre-push {layout['tmp']}/hl", c) == "pinned_hooks"
+    assert _bash(f"ln -s {hooks} {layout['tmp']}/l", c) == "pinned_hooks"
+    Path(layout["tmp"], "l").symlink_to(hooks)  # made by some other means
+    assert _write(f"{layout['tmp']}/l/session/pre-push", c) == "pinned_hooks"
+
+
+def test_guarded_names_in_another_case_are_refused_in_the_own_worktree(folding):
+    names, c = folding
+    wt = f"{names['given']}/ch/clusters/{CID}/wt/{TID}"
+    for rel, expected in ((".CLAUDE/settings.json", "claude_settings"),
+                          (".Git/config", "git_config"), (".GIT/hooks/pre-push", "git_hooks"),
+                          (".MCP.json", "claude_config"), (".Claude/Agents/Cluster-x.md",
+                                                           "claude_config")):
+        assert _write(f"{wt}/{rel}", c) == expected, rel
+        assert _bash(f"echo x > {wt}/{rel}", c) == expected, rel
+    assert _write(f"{wt}/src/a.py", c) is None
+    assert _bash(f"echo x > {wt}/src/a.py", c) is None
+
+
+def test_an_nfd_spelling_of_a_protected_dir_is_refused(layout, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    nfc = f"{layout['tmp']}/José"
+    nfd = f"{layout['tmp']}/José"
+    c = _ctx(layout, ch=f"{nfc}/.cluster")
+    for top in (nfd, nfd.upper()):
+        assert _write(f"{top}/.cluster/cluster.db", c) == "cluster_home"
+        assert _bash(f"echo x > {top}/.cluster/hooks/x", c) == "pinned_hooks"
+    c = _ctx(layout, ch=f"{nfd}/.cluster")
+    assert _write(f"{nfc}/.cluster/cluster.db", c) == "cluster_home"
+
+
+def test_a_case_variant_in_unparsed_text_is_refused(folding):
+    names, c = folding
+    assert guards.mention_rule(f"open('{names['given']}/CH/x')", c) == "cluster_home"
+    assert guards.mention_rule("open('.CLAUDE/Settings.json', 'w')", c) == "claude_settings"
+
+
+def test_folding_never_allows_what_the_exact_spelling_refuses(folding):
+    """On a case-sensitive volume `wt/T1` is not the own `wt/t1`, and `/TMP` is not `/tmp`:
+    folding may only refuse more"""
+    names, c = folding
+    other = f"{names['given']}/ch/clusters/{CID}/wt/{TID.upper()}/a.py"
+    assert _write(other, c) == "cluster_home"
+    assert _bash(f"echo x > {other}", c) == "cluster_home"
+    tmp_upper = names["given"].upper()
+    assert _write(f"{tmp_upper}/x", c) == "write_outside"
+
+
+def test_without_folding_case_variants_are_other_paths(layout, monkeypatch):
+    """Linux: a case variant is another directory, judged as written"""
+    monkeypatch.setattr(sys, "platform", "linux")
+    names, c = _protected(layout)
+    assert not c.fold
+    assert _write(f"{names['given']}/CH/cluster.db", c) is None  # a temp file, not the db
+    assert _write(f"{names['given']}/ch/cluster.db", c) == "cluster_home"
+
+
+@darwin
+def test_darwin_case_variants_of_a_real_cluster_home_are_refused():
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        ch = f"{os.path.abspath(d)}/chprobe"
+        os.makedirs(f"{ch}/hooks/session")
+        os.makedirs(f"{ch}/clusters/{CID}/wt/{TID}")
+        env = {"CLUSTER_ROLE": "worker", "CLUSTER_SESSION": "s-00000001",
+               "CLUSTER_HOME": ch, "CLUSTER_BRANCH": f"work/{CID}/{TID}",
+               "HOME": "/Users/u", "CLUSTER_CONFIG_DIR": f"{d}/cfg"}
+        c = guards.context(env, f"{ch}/clusters/{CID}/wt/{TID}")
+        for top in (f"{d}/CHPROBE", f"{os.path.realpath(d)}/Chprobe"):
+            # on the default (case-insensitive) volume this is the same directory; on a
+            # case-sensitive one it is another, and the refusal costs nothing
+            assert _write(f"{top}/hooks/session/pre-push", c) == "pinned_hooks"
+            assert _bash(f"echo x > {top}/cluster.db", c) == "cluster_home"
+        assert _write(f"{d}/CFG/settings.json", c) == "claude_config"
+        assert _write(f"{ch}/clusters/{CID}/wt/{TID}/a.py", c) is None
