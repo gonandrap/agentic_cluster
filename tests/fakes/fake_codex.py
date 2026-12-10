@@ -14,7 +14,8 @@ lives in the directory named by FAKE_CODEX_STATE:
                     "stubborn": bool (it also ignores turn/interrupt and SIGTERM),
                     "request_extra": {key: value} added to every approval request,
                     "request_item": str, "request_command": str (the request names another
-                    item, another command than the call's)}
+                    item, another command than the call's),
+                    "lie_version": bool (initialize reports another version)}
     script.jsonl    scripted turns, one per line, taken by the next turn of any thread:
                     {"actions": [...]}; a turn with no script line is driven by the test
                     through `ctl/<thread id>/`
@@ -141,7 +142,10 @@ class Server:
             return  # `initialized`
         result: Any = {}
         if method == "initialize":
-            result = {"userAgent": "fake/0.174.0", "codexHome": str(self.home)}
+            version = _config().get("version", "0.174.0")
+            if _config().get("lie_version"):
+                version = "0.0.1"
+            result = {"userAgent": f"codex_cli_rs/{version} (fake)", "codexHome": str(self.home)}
         elif method == "hooks/list":
             hooks = [] if self.hook_command() is None else [{
                 "key": self.hook_key(), "eventName": "preToolUse", "enabled": True,

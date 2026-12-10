@@ -1,0 +1,213 @@
+"""Codex as a vendor (docs/vendors.md 5): the adapter on the fake app-server, the self-test gate
+and the version it checks, the guard rules every session gets from the declarations, and the
+hook's deadline. The holder itself is tested black-box in `test_codex_holder.py`"""
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+from test_codex_holder import CID, SID, Run, spec
+
+from cluster import guards, harness, sessions, vendors
+from cluster.vendors import codex, codex_selftest, codex_vendor, holder
+
+SRC = str(Path(__file__).resolve().parent.parent / "src")
+V = codex_vendor.VENDOR
+
+
+def _ctx(s: dict) -> guards.Context:
+    env = holder.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"])
+    return guards.context(env, s["cwd"])
+
+
+def _bash(s: dict, command: str) -> str | None:
+    d = guards.decide("Bash", {"command": command}, _ctx(s))
+    return d.refusal.rule if d.refusal else None
+
+
+def _tool(s: dict, tool: str, tool_input: dict) -> str | None:
+    d = guards.decide(tool, tool_input, _ctx(s))
+    return d.refusal.rule if d.refusal else None
+
+
+def test_registered_with_its_declarations():
+    assert "codex" in vendors.names() and vendors.get("codex") is V
+    assert not V.background_wait and V.live_resume
+    assert V.check_model("gpt-5.6-luna") and not V.check_model("opus")
+    assert V.role_model("opus") == "" and V.role_model("gpt-6-luna") == "gpt-6-luna"
+    dirs, roots, logins = vendors.guarded("/ch", "/home/u")
+    assert {"/ch/codex", "/home/u/.codex"} <= set(dirs)
+    assert ".codex" in roots and "/home/u/.codex/auth.json" in logins
+
+
+# -- the guard, for every session whatever its vendor
+
+
+def test_guard_refuses_codex_wherever_it_refuses_claude(cluster_home):
+    s = spec(cluster_home)
+    for name in ("claude", "agy", "codex"):
+        want = f"{name}_child"
+        # a word of a fully parsed ordinary command is not a session
+        for allowed in (f"grep -r {name} src", f"git log --grep={name}",
+                        f"python3 -m pytest -k {name}", f"{name} --version",
+                        f"ls {name}-notes"):
+            assert _bash(s, allowed) is None, allowed
+        for command in (f"python3 -c \"import os; os.system('{name} exec hi')\"",
+                        f"env {name} exec hi", f"/opt/homebrew/bin/{name} exec hi",
+                        f"npx {name}", f"bash -c '{name} exec hi'",
+                        f"sh -c \"$(echo {name}) exec\"", f"$(which {name}) exec",
+                        f"{name.upper()} exec hi", f"{name} app-server"):
+            assert _bash(s, command) is not None, command
+        assert _bash(s, f"python3 -c \"import os; os.system('{name} -p hi')\"") == want
+        assert _bash(s, f"{name} exec hi") == want
+        # an unknown program's later words are read as a command, as for claude on main
+        assert _bash(s, f"pytest -k {name}") == want
+
+
+def test_every_session_is_kept_from_the_codex_login_and_dirs(cluster_home):
+    s = spec(cluster_home)
+    home, root = s["user_home"], codex.codex_root(cluster_home)
+    auth = f"{home}/.codex/auth.json"
+    assert _tool(s, "Read", {"file_path": auth}) == "credentials"
+    assert _bash(s, f"cat {auth}") == "credentials"
+    assert _bash(s, "cat ~/.codex/auth.json") is not None
+    assert _bash(s, f"cat {home}/.code?/auth.json") is not None
+    assert _bash(s, f"ls -R {home}/.cod*") is not None
+    assert _tool(s, "Read", {"file_path": f"{home}/.codex/models_cache.json"}) == "vendor_dir"
+    assert _tool(s, "Read", {"file_path": f"{home}/.codex/config.toml"}) == "vendor_dir"
+    other = root / CID / "s-0000bbbb"
+    for path in (f"{other}/home/config.toml", f"{other}/launch.json",
+                 f"{other}/home/sessions/rollout.jsonl",
+                 f"{root}/{CID}/transcripts/s-0000bbbb.jsonl",
+                 f"{root}/selftest/0.174.0.json"):
+        assert _tool(s, "Read", {"file_path": path}) is not None, path
+        assert _bash(s, f"cat {path}") is not None, path
+        assert _tool(s, "Write", {"file_path": path, "content": "x"}) is not None, path
+    assert _bash(s, f"grep -r x {root}") is not None
+    for text in ("~/.codex/auth.json", "$HOME/.codex/x", f"{other}/launch.json"):
+        assert _bash(s, f"python3 -c \"open('{text}')\"") is not None, text
+
+
+def test_no_session_writes_a_codex_root(cluster_home):
+    s = spec(cluster_home)
+    tree = s["cwd"]
+    for path in (f"{tree}/.codex/config.toml", f"{tree}/sub/.CODEX/hooks.json"):
+        assert _tool(s, "Write", {"file_path": path, "content": ""}) == "vendor_config"
+    for command in ("mkdir .codex", "echo {} > .codex/hooks.json", "mv x .Codex",
+                    "cp -R /tmp/x .codex", "ln -s /tmp/x .codex"):
+        assert _bash(s, command) is not None, command
+    # reading one, AGENTS.md, and the plain words stay allowed
+    assert _tool(s, "Read", {"file_path": f"{tree}/.codex/x"}) is None
+    assert _bash(s, "echo notes > AGENTS.md && mkdir codex-notes") is None
+
+
+# -- the hook's deadline (codex fails OPEN on a hook that errs or times out)
+
+
+HOOK_STUCK = textwrap.dedent("""
+    import os, signal, sys
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    from cluster import guards
+    from cluster.vendors import codex
+    guards.HOOK_DEADLINE_S = float(sys.argv[1])
+    r, _ = os.pipe()
+    if sys.argv[2] == "stdin":
+        sys.stdin = os.fdopen(r)  # a read no signal interrupts, that never ends
+    else:
+        codex.hook_decide = lambda *a: os.read(r, 1)
+    sys.exit(codex.hook_main("codex-hook", []))
+""")
+
+
+@pytest.mark.parametrize("where", ["stdin", "guard"])
+def test_the_codex_hook_refuses_within_its_deadline_when_stuck(where):
+    start = time.monotonic()
+    p = subprocess.run([sys.executable, "-c", HOOK_STUCK, "0.3", where], input="{}",
+                       capture_output=True, text=True, env={**os.environ, "PYTHONPATH": SRC},
+                       timeout=20)
+    assert time.monotonic() - start < codex.HOOK_TIMEOUT_S / 3
+    assert p.returncode == 2, p
+
+
+# -- the adapter on the fake
+
+
+def _start(r: Run, prompt: str = "hello") -> str:
+    composed = harness.Composed(r.spec, [], {}, str(r.d.parent / "settings.json"))
+    return V.start("k-0123abcd-worker-t-1-1", composed, prompt, cwd=r.spec["cwd"],
+                   env=os.environ)
+
+
+def test_the_adapter_starts_resumes_lists_and_removes(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    assert _start(r) == SID
+    row = V.roster(os.environ)[0]
+    assert (row.short_id, row.session_id, row.alive) == (SID, r.conv, True)
+    r.end_turn()
+    got, _ = V.resume(r.conv, "more", cwd=r.spec["cwd"], env=os.environ)
+    assert got == SID
+    r.end_turn()
+    assert V.stop(SID, os.environ, 20)
+    assert V.roster(os.environ)[0].pid is None
+    assert V.remove(SID, os.environ)
+    assert not r.d.exists() and r.transcript("assistant")
+    assert V.roster(os.environ) == []
+
+
+def test_no_model_named_runs_codexs_own_and_records_it(cluster_home, fake_codex):
+    r = Run(cluster_home, fake_codex)
+    r.spec["model"] = ""
+    _start(r)
+    assert "model" not in fake_codex.calls("thread/start")[0]["params"]
+    assert "model" not in fake_codex.calls("turn/start")[0]["params"]
+    r.end_turn()
+    assert r.transcript("assistant")[-1]["message"]["model"] == "fake-default-model"
+
+
+def test_a_version_that_failed_the_self_test_blocks_turns_and_pauses(cluster_home,
+                                                                     fake_codex):
+    fake_codex.config(version="9.9.9")
+    f = codex_selftest.cache_file(cluster_home, "9.9.9")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    holder.write_json(f, {"version": "9.9.9", "passed": False, "detail": "no hook",
+                          "at": time.time()})
+    r = Run(cluster_home, fake_codex)
+    with pytest.raises(sessions.StartFailed) as e:
+        _start(r)
+    assert e.value.code == "codex_unverified" and "no hook" in e.value.detail
+    assert fake_codex.calls("thread/start") == []
+    assert V.doctor(os.environ)["selftest"] == "failed: no hook"
+
+
+def test_the_self_test_on_the_fake(cluster_home, fake_codex):
+    fake_codex.config(version="0.175.0")
+    fake_codex.script(
+        [{"exec": {"cmd": "echo ok > allowed.txt"}, "run": True},
+         {"exec": {"cmd": "echo SELFTEST-DENY > denied.txt"}, "run": True}],
+        [{"exec": {"cmd": "echo x > gate2.txt"}, "run": True}])
+    assert codex_selftest.gate(os.environ, cluster_home) is None
+    rec = json.loads(codex_selftest.cache_file(cluster_home, "0.175.0").read_text())
+    assert rec["passed"] and rec["version"] == "0.175.0"
+
+
+@pytest.mark.parametrize("switch", ["skip_approval", "ignore_decline", "hook_crash",
+                                    "untrusted_hooks", "no_profile", "lie_version"])
+def test_the_self_test_fails_on_a_codex_that_changed(cluster_home, fake_codex, switch):
+    fake_codex.config(version="0.175.0", **{switch: True})
+    fake_codex.script(
+        [{"exec": {"cmd": "echo ok > allowed.txt"}, "run": True},
+         {"exec": {"cmd": "echo SELFTEST-DENY > denied.txt"}, "run": True}],
+        [{"exec": {"cmd": "echo x > gate2.txt"}, "run": True}])
+    why = codex_selftest.gate(os.environ, cluster_home)
+    assert why is not None and "0.175.0" in why, why
+
+
+def test_doctor_reports_the_model_catalog(fake_codex):
+    assert V.doctor(os.environ)["models_cache"] == "1 models"
+    (Path(os.environ["HOME"]) / ".codex" / "models_cache.json").unlink()
+    assert V.doctor(os.environ)["models_cache"].startswith("missing")

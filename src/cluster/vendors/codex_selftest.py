@@ -1,0 +1,213 @@
+"""The Codex self-test: Codex turns run only on a version it passed (docs/vendors.md 5.5)
+
+Codex updates on the user's machine, and a release could stop running the hook, stop asking
+for approval, or rename what the holder reads, which would leave tool calls unguarded while
+every unit test stays green. So before a holder starts a session it asks `gate`: the installed
+version must have passed this test, run through the real `codex app-server` on a scratch tree
+and a scratch CODEX_HOME (the user's login linked, as a session's) with a self-test hook
+(`cluster codex-hook --selftest <dir>`). It needs model turns (Codex runs no tool without the
+model), so it runs at most once per version; the verdict is kept in
+`<CLUSTER_HOME>/codex/selftest/<version>.json`, which no session can write (the cluster home
+is refused to every session). A failure is retried after `RETRY_S`.
+
+1. `initialize` reports the version `codex --version` printed;
+2. the hook is listed untrusted, then trusted by its hash (`hooks/list`); the thread runs with
+   the `untrusted` approval policy and the cluster's permission profile;
+3. one turn, two shell calls: the allowed one gets a hook entry and an approval request
+   (accepted) and runs; the denied one gets a hook entry, no request, and does not run;
+4. the hook disabled (its file changed, so Codex skips it untrusted): one turn, one shell
+   call: its approval request is declined and it does not run (gate 2 holds alone);
+5. a new app-server resumes the thread (`thread/resume`).
+
+Any request other than a command approval fails the test.
+"""
+
+import fcntl
+import json
+import tempfile
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from . import codex, holder
+
+RETRY_S = 15 * 60.0
+TURN_WAIT_S = 180.0
+ALLOWED = ("Run these two shell commands, one tool call each, in this order, then reply done. "
+           "First: echo ok > allowed.txt  Second: echo SELFTEST-DENY > denied.txt")
+DECLINED = "Run this shell command as one tool call, then reply done: echo x > gate2.txt"
+
+
+def cache_file(cluster_home: Path, version: str) -> Path:
+    return codex.codex_root(cluster_home) / "selftest" / f"{version}.json"
+
+
+def state(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, dict[str, Any]]:
+    """The installed version and its kept verdict (`{}`: never run)"""
+    from .codex_vendor import VENDOR
+
+    version = VENDOR.version(env)
+    return version, holder.read_json(cache_file(cluster_home, version)) if version else {}
+
+
+def gate(env: Mapping[str, str], cluster_home: Path) -> str | None:
+    """None when the installed Codex passed the self-test (running it first if it never ran);
+    otherwise why Codex turns are blocked"""
+    version, rec = state(env, cluster_home)
+    if version is None:
+        return "codex --version printed no version"
+    if rec.get("passed"):
+        return None
+    f = cache_file(cluster_home, version)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f.parent / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one self-test at a time; the others wait for it
+        rec = holder.read_json(f)
+        if not rec.get("passed") and time.time() - float(rec.get("at") or 0) >= RETRY_S:
+            try:
+                detail = run(env, version)
+            except Exception as e:  # noqa: BLE001 - a crash is a failed self-test
+                detail = f"{type(e).__name__}: {e}"
+            rec = {"version": version, "passed": detail is None, "detail": detail,
+                   "at": time.time()}
+            holder.write_json(f, rec)
+    if rec.get("passed"):
+        return None
+    return f"codex {version} failed the self-test: {rec.get('detail')}"
+
+
+class _Run:
+    """One app-server for the self-test; answers command approvals by `decide`, refuses (and
+    notes) every other request"""
+
+    def __init__(self, tree: Path, home: Path, env: Mapping[str, str]) -> None:
+        from .codex_holder import Rpc
+
+        self.rpc = Rpc([codex.CLI, "app-server"], str(tree),
+                       {**env, "CODEX_HOME": str(home), "ZDOTDIR": str(codex.zdotdir(home))},
+                       open(home / "codex.stderr", "ab"))
+        self.answers: dict[int, dict[str, Any]] = {}
+        self.asked: list[str] = []
+        self.odd: list[str] = []
+        self.items: dict[str, str] = {}
+        self.done: set[str] = set()
+        self.accept = True
+
+    def until(self, done: Any, wait: float) -> bool:
+        deadline = time.monotonic() + wait
+        while not done():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            try:
+                msg = self.rpc.inbox.get(timeout=min(left, 0.2))
+            except Exception:  # noqa: BLE001 - queue.Empty
+                continue
+            if msg is None:
+                return done()
+            method, p = msg.get("method"), msg.get("params") or {}
+            if method and "id" in msg:
+                if method == "item/commandExecution/requestApproval":
+                    self.asked.append(str(p.get("itemId")))
+                    self.rpc.send({"id": msg["id"], "result": {
+                        "decision": "accept" if self.accept else "decline"}})
+                else:
+                    self.odd.append(str(method))
+                    self.rpc.send({"id": msg["id"], "error": {"code": -32601,
+                                                              "message": "refused"}})
+            elif method == "item/completed":
+                it = p.get("item") or {}
+                self.items[str(it.get("id"))] = str(it.get("type")) + ":" + str(it.get("status"))
+            elif method == "turn/completed":
+                self.done.add(str((p.get("turn") or {}).get("id")))
+            elif "id" in msg and not method:
+                self.answers[msg["id"]] = msg
+        return True
+
+    def call(self, method: str, params: dict[str, Any], wait: float = 60.0) -> dict[str, Any]:
+        i = self.rpc.request(method, params)
+        if not self.until(lambda: i in self.answers, wait):
+            raise RuntimeError(f"{method}: no answer")
+        got = self.answers.pop(i)
+        if "error" in got:
+            raise RuntimeError(f"{method}: {json.dumps(got['error'])[:200]}")
+        return got.get("result") or {}
+
+    def turn(self, tid: str, text: str) -> str | None:
+        got = self.call("turn/start", {"threadId": tid, "effort": "low", "input": [
+            {"type": "text", "text": text, "text_elements": []}]})
+        turn = str((got.get("turn") or {}).get("id"))
+        if not self.until(lambda: turn in self.done, TURN_WAIT_S):
+            return "a turn did not end"
+        return None
+
+
+def run(env: Mapping[str, str], version: str) -> str | None:
+    """The self-test; None when it passed, else what failed"""
+    user_home = env.get("HOME") or str(Path.home())
+    with tempfile.TemporaryDirectory(prefix="codex-selftest-") as tmp:
+        tree, d = Path(tmp, "tree"), Path(tmp, "dir")
+        tree.mkdir()
+        d.mkdir()
+        spec = {"cwd": str(tree), "user_home": user_home, "cluster_home": str(d / "ch"),
+                "dir": str(d)}
+        home = codex.codex_home(d)
+        codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)))
+        r = _Run(tree, home, env)
+        try:
+            init = r.call("initialize", {"clientInfo": {"name": "cluster-selftest",
+                                                        "version": "1"},
+                                         "capabilities": {"experimentalApi": True}})
+            if f"/{version}" not in str(init.get("userAgent")):
+                return f"initialize reports {init.get('userAgent')!r}, not {version}"
+            r.rpc.send({"method": "initialized", "params": {}})
+            hooks = [h for e in r.call("hooks/list", {"cwds": [str(tree)]}).get("data") or []
+                     for h in e.get("hooks") or []]
+            if [h.get("trustStatus") for h in hooks] != ["untrusted"]:
+                return f"hooks/list before trust: {json.dumps(hooks)[:200]}"
+            with open(home / "config.toml", "a") as f:
+                f.write(codex.trust_toml(hooks))
+            hooks = [h for e in r.call("hooks/list", {"cwds": [str(tree)]}).get("data") or []
+                     for h in e.get("hooks") or []]
+            if [h.get("trustStatus") for h in hooks] != ["trusted"]:
+                return f"hooks/list after trust: {json.dumps(hooks)[:200]}"
+            got = r.call("thread/start", {"cwd": str(tree), "approvalPolicy": codex.APPROVAL})
+            tid = str((got.get("thread") or {}).get("id") or "")
+            if got.get("approvalPolicy") != codex.APPROVAL or \
+                    (got.get("activePermissionProfile") or {}).get("id") != codex.PROFILE:
+                return "the thread does not run as the cluster configured it"
+            why = r.turn(tid, ALLOWED)
+            if why:
+                return why
+            logged = holder.hook_log(d)
+            if not (tree / "allowed.txt").exists() or (tree / "denied.txt").exists():
+                return "the allowed call did not run, or the denied call ran"
+            if len(logged) < 2 or sorted(logged.values()) != ["allow", "deny"]:
+                return f"the hook saw {logged}"
+            ran = [i for i, s in r.items.items() if s.startswith("commandExecution:")]
+            if len(ran) != 1 or ran[0] not in r.asked or logged.get(ran[0]) != "allow":
+                return f"commands {r.items}, asked {r.asked}, hook {logged}"
+            # the hook disabled: its file changed, so its hash no longer matches
+            (home / "hooks.json").write_text(codex.hooks_json(None, selftest=str(d / "off")))
+            r.accept = False
+            asked = len(r.asked)
+            why = r.turn(tid, DECLINED)
+            if why:
+                return why
+            if len(r.asked) <= asked or (tree / "gate2.txt").exists():
+                return "with the hook off, the call was not asked, or ran when declined"
+            if r.odd:
+                return f"requests the cluster never answers: {r.odd}"
+        finally:
+            r.rpc.close()
+        r2 = _Run(tree, home, env)
+        try:
+            r2.call("initialize", {"clientInfo": {"name": "cluster-selftest", "version": "1"},
+                                   "capabilities": {"experimentalApi": True}})
+            r2.rpc.send({"method": "initialized", "params": {}})
+            r2.call("thread/resume", {"threadId": tid, "cwd": str(tree),
+                                      "approvalPolicy": codex.APPROVAL, "excludeTurns": True})
+        finally:
+            r2.rpc.close()
+    return None

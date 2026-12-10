@@ -226,10 +226,12 @@ RULES: dict[str, str] = {
                     "counts wherever it stands; put such code in a file",
     "agy_child": "an unharnessed agy session: in code the guard cannot read, the name counts "
                  "wherever it stands; put such code in a file",
-    "vendor_dir": "a session CLI's own state or configuration (the cluster's agy state, "
-                  "~/.gemini)",
+    "codex_child": "an unharnessed codex session: in code the guard cannot read, the name "
+                   "counts wherever it stands; put such code in a file",
+    "vendor_dir": "a session CLI's own state or configuration (the cluster's agy and codex "
+                  "state, ~/.gemini, ~/.codex)",
     "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
-                     ".agents, .agent, _agents, _agent)",
+                     ".agents, .agent, _agents, _agent; codex: .codex)",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -894,10 +896,12 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
     ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
+    ("codex_child", re.compile(_CLI_WORD + r"codex(?![\w.-])", re.I)),
 )
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
-_GUARDED_PATHS = re.compile(r"\.claude\b|\.gemini\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
+_GUARDED_PATHS = re.compile(r"\.claude\b|\.gemini\b|\.codex\b|\.git/|\.mcp\.json|\.gitconfig|"
+                            r"cluster\.db|"
                             r"\.config/(git|gh)\b|\.git-credentials")
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
@@ -905,9 +909,10 @@ _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|agy|filter-branch)\b", re.I)
+                           r"jarvis|claude|agy|codex|filter-branch)\b", re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.agents?\b|"
+                            r"\.codex\b|\bcodex\b|"
                             r"\b_agents?\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
                             r"\.ssh|\.netrc|projects")
@@ -1013,7 +1018,8 @@ _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "gtar", "zip", "7z", "
                         "rsync", "scp", "rgrep", "fd", "fdfind", "du", "tree", "cpio", "pax",
                         "bsdtar"})
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
-_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "jarvis", "cluster", "send-pack",
+_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "codex", "jarvis", "cluster",
+                               "send-pack",
                                "receive-pack", "upload-pack", "security"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
@@ -1759,10 +1765,10 @@ class _Checker:
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
-        if prog == "agy":
-            if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
+        if prog in ("agy", "codex"):
+            if args and all(w.text in ("--version", "-V", "-v", "--help", "-h") for w in args):
                 return None, cwd
-            return Refusal("agy_child"), cwd
+            return Refusal(f"{prog}_child"), cwd
         if prog == "cluster":
             self.cluster_calls.append((depth, Command(words, cmd.redirects, cmd.heredocs),
                                        wrapped or tail_opaque))
@@ -1789,8 +1795,8 @@ class _Checker:
                            head.raw)
         if looked and _fold(looked.group(1)) == "claude":
             return Refusal("claude_child", head.raw)  # `$(which claude) -p`
-        if looked and _fold(looked.group(1)) == "agy":
-            return Refusal("agy_child", head.raw)
+        if looked and _fold(looked.group(1)) in ("agy", "codex"):
+            return Refusal(f"{_fold(looked.group(1))}_child", head.raw)
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
             if refusal and not re.fullmatch(

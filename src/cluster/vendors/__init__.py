@@ -168,8 +168,14 @@ def _agy() -> Vendor:
     return VENDOR
 
 
+def _codex() -> Vendor:
+    from .codex_vendor import VENDOR
+
+    return VENDOR
+
+
 #: The adapters this install has, by name (loaded on first use)
-REGISTERED = {"claude": _claude, "agy": _agy}
+REGISTERED = {"claude": _claude, "agy": _agy, "codex": _codex}
 
 
 def guarded(cluster_home: str, home: str) -> tuple[tuple[str, ...], tuple[str, ...],
