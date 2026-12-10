@@ -141,6 +141,7 @@ layers.
 import dataclasses
 import fnmatch
 import functools
+import inspect
 import os
 import posixpath
 import re
@@ -224,7 +225,8 @@ RULES: dict[str, str] = {
     "write_outside": "a write outside the session's worktree and /tmp",
     "path_unreadable": "a path the guard cannot read: a write target on a line naming a "
                        "guarded path, or an argument an expansion can point anywhere unseen "
-                       "(`${x%/}`, `~+`, a name set by `read`, `$(...)` or `printf -v`)",
+                       "(`${x%/}`, `~+`, a name set by `read`, `$(...)` or `printf -v`), or a "
+                       "path a disk lookup fails on",
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
     "signal_sender": "a signal to processes the guard cannot name, or that this session did "
@@ -279,7 +281,40 @@ class Decision:
     verb: str | None = None
 
 
-TMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+class Unreadable(Exception):
+    """A filesystem helper failed on a word (a NUL in it, a name the OS rejects): the call is
+    refused as `path_unreadable`, never let through and never crashed out of the guard"""
+
+
+def _fail_closed(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Any exception in a helper that touches the disk becomes `Unreadable`, named with the
+    helper and the exception type; the budget's own refusal passes through as it is"""
+    def wrap(e: Exception) -> Unreadable:
+        return Unreadable(f"{fn.__name__} raised {type(e).__name__}")
+
+    if inspect.isgeneratorfunction(fn):
+        @functools.wraps(fn)
+        def gen(*args: Any, **kwargs: Any) -> Any:
+            try:
+                yield from fn(*args, **kwargs)
+            except (OverBudget, Unreadable):
+                raise
+            except Exception as e:  # noqa: BLE001 - fail closed on anything
+                raise wrap(e) from e
+        return gen
+
+    @functools.wraps(fn)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except (OverBudget, Unreadable):
+            raise
+        except Exception as e:  # noqa: BLE001 - fail closed on anything
+            raise wrap(e) from e
+    return call
+
+
+TMP_ROOTS =("/tmp", "/var/tmp", "/dev/shm")
 _DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/fd",
             "/proc/self/fd")
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/nix", "/snap")
@@ -392,6 +427,7 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
 
 
 @functools.lru_cache(maxsize=1024)
+@_fail_closed
 def _place_realpath(p: str) -> str:
     """The real path of one of the session's places or guarded places, once per process (a
     hook is one process per tool call)"""
@@ -442,12 +478,14 @@ def _mapped(real: str, real_roots: tuple[tuple[str, str], ...]) -> str:
     return real
 
 
+@_fail_closed
 def _physical(raw: str, ctx: "Context") -> str:
     """Where `raw` really is: its real path with `..` applied physically (after a link, `..`
     is the link target's parent, as the kernel takes it), named in the rules' names"""
     return _mapped(_realpath(raw), ctx.real_roots)
 
 
+@_fail_closed
 def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
     """The rule `raw`'s real path breaks, read both as named (`_mapped`) and as it is: the
     renamed form never stands alone in the decision (only "outside the write area" is left
@@ -468,6 +506,7 @@ def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
 
 
 @functools.lru_cache(maxsize=4096)
+@_fail_closed
 def _read_physical_rule(raw: str, ctx: "Context") -> str | None:
     """`_physical_rule` for a read, once per path per process"""
     return _physical_rule(raw, ctx, write=False)
@@ -543,6 +582,7 @@ class _Budget:
 _budget = _Budget()
 
 
+@_fail_closed
 def _realpath(p: str) -> str:
     _budget.spend(realpaths=1)
     return os.path.realpath(p)
@@ -718,6 +758,7 @@ def _reaches(pattern: tuple[str, ...], guarded: tuple[str, ...], ancestors: bool
     return m(0, 0)
 
 
+@_fail_closed
 def _glob_walk(p: str) -> Iterable[str]:
     """What an absolute glob matches on disk, as the shell expands it, every directory entry
     it lists paid from the walk budget: `*`, `?`, `[...]` within a component (a leading
@@ -756,6 +797,7 @@ def _glob_walk(p: str) -> Iterable[str]:
                     todo.append((e.path, i + 1))
 
 
+@_fail_closed
 def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: bool = False
                ) -> str | None:
     """The read rule an absolute glob breaks by pattern: it can match a transcript or a login
@@ -1364,6 +1406,7 @@ def _read_roots(ctx: Context) -> list[tuple[str, str]]:
             *((f, "credentials") for f in _login_files(ctx))]
 
 
+@_fail_closed
 def _own_git_dirs(ctx: Context) -> frozenset[str]:
     """The real git directories of the session's places and of its cluster's clone: the only
     `.git` a walk skips (a `.git` planted anywhere else is walked like any directory)"""
@@ -1374,6 +1417,7 @@ def _own_git_dirs(ctx: Context) -> frozenset[str]:
                      if os.path.isdir(p + "/.git"))
 
 
+@_fail_closed
 def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str | None:
     """Walk `root` as a link-following reader does (within the entry budget, `.git` aside):
     the rule the real path of any link under it breaks for a read, or of a directory above a
@@ -1495,6 +1539,7 @@ def _kill_rule(args: list[Word], tail_opaque: bool) -> Refusal | None:
     return None
 
 
+@_fail_closed
 def _process_table() -> dict[int, tuple[int, str]] | None:
     """pid: (parent pid, command line) of every process, from one `ps` run"""
     try:
@@ -1524,6 +1569,7 @@ _HOOK_RUNNERS = re.compile(r"-?(?:sh|bash|zsh|dash|ksh|fish|python[\d.]*|cluster
                            re.I)
 
 
+@_fail_closed
 def session_root(table: dict[int, tuple[int, str]]) -> tuple[int, set[int]] | None:
     """The session's CLI process (the first ancestor of this hook process that is neither a
     shell nor the hook's interpreter) and the hook's own ancestry up to it; None when unknown"""
@@ -1540,6 +1586,7 @@ def session_root(table: dict[int, tuple[int, str]]) -> tuple[int, set[int]] | No
     return None
 
 
+@_fail_closed
 def _session_started(pid: int) -> bool:
     """Whether `pid` is a descendant of the session's CLI process, and none of the hook's own
     ancestors (the CLI, the shell running the hook) nor another hook run (a parallel call)"""
@@ -2920,6 +2967,8 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
         return _decide(tool_name, tool_input, ctx)
     except OverBudget as e:
         return Decision(Refusal("over_budget", str(e)))
+    except Unreadable as e:
+        return Decision(Refusal("path_unreadable", str(e)))
 
 
 def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
@@ -2977,6 +3026,8 @@ def check_command(command: str, ctx: Context, bash: bool = True) -> Decision:
         return _check_command(command, ctx, bash)
     except OverBudget as e:
         return Decision(Refusal("over_budget", str(e)))
+    except Unreadable as e:
+        return Decision(Refusal("path_unreadable", str(e)))
 
 
 def _check_command(command: str, ctx: Context, bash: bool) -> Decision:

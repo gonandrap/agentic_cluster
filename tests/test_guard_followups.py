@@ -144,3 +144,85 @@ def test_a_readable_assignment_or_a_printer_stays_allowed(w, command):
 def test_an_array_value_is_unseen_at_its_use(w, command):
     """The cost of following no array: its value, used as an argument, is unseen"""
     assert w.bash(command) == "path_unreadable", command
+
+
+# -- a disk lookup that fails refuses the word (`path_unreadable`), never crashes the guard
+
+
+def test_a_path_after_an_unreadable_cd_and_dotdot_is_refused_not_a_crash(w):
+    """The transcript line: `..` after an unreadable `cd` once handed a NUL to realpath"""
+    command = ("cd $TMPDIR/rv && rm -rf sh && mkdir -p sh/a sh/v/sub && ln -s ../v/sub sh/a/d"
+               " && bash -c 'cd sh/a && cd -P d/.. && pwd'; bash -c 'cd sh/a && cd d/.. && pwd';"
+               " python3 -c \"import os;print(os.path.realpath('sh/a/d/..'))\"")
+    refusal = guards.check_command(command, w.ctx()).refusal
+    assert refusal is not None and refusal.rule == "path_unreadable"
+    assert "ValueError" in refusal.detail
+
+
+def _boom(*_a, **_k):
+    raise RuntimeError("boom")
+
+
+def _boom_on(name, real):
+    def f(p, *a, **k):
+        if name in str(p):
+            raise RuntimeError("boom")
+        return real(p, *a, **k)
+    return f
+
+
+def test_each_disk_helper_fails_closed(w, monkeypatch):
+    """Any exception in a helper that touches the disk (or the process table) is `Unreadable`,
+    named with the helper and the exception type"""
+    ctx = w.ctx()
+    nul = str(w.wt / "a\x00b")
+    for call in (lambda: guards._place_realpath(nul), lambda: guards._realpath(nul),
+                 lambda: guards._physical(nul, ctx),
+                 lambda: guards._physical_rule(nul, ctx, True),
+                 lambda: guards._read_physical_rule(nul, ctx)):
+        with pytest.raises(guards.Unreadable, match="raised ValueError"):
+            call()
+    with monkeypatch.context() as m:
+        m.setattr(guards.os, "scandir", _boom)
+        with pytest.raises(guards.Unreadable, match="_glob_walk raised RuntimeError"):
+            list(guards._glob_walk(str(w.wt) + "/*"))
+        with pytest.raises(guards.Unreadable, match="_followed_rule raised RuntimeError"):
+            guards._followed_rule(str(w.wt), ctx)
+    (w.wt / "f.txt").write_text("x")
+    with monkeypatch.context() as m:
+        m.setattr(guards.os.path, "islink", _boom)
+        with pytest.raises(guards.Unreadable, match="_glob_rule raised RuntimeError"):
+            guards._glob_rule(str(w.wt) + "/f*", ctx, str(w.wt))
+    with monkeypatch.context() as m:
+        m.setattr(guards.os.path, "isdir", _boom)
+        with pytest.raises(guards.Unreadable, match="_own_git_dirs raised RuntimeError"):
+            guards._own_git_dirs(ctx)
+    with monkeypatch.context() as m:
+        m.setattr(guards.subprocess, "run", _boom)
+        with pytest.raises(guards.Unreadable, match="_process_table raised RuntimeError"):
+            guards._process_table()
+    with monkeypatch.context() as m:
+        m.setattr(guards.os, "getpid", _boom)
+        with pytest.raises(guards.Unreadable, match="session_root raised RuntimeError"):
+            guards.session_root({})
+        m.setattr(guards, "_process_table", lambda: {5: (1, "x")})
+        with pytest.raises(guards.Unreadable, match="session_root raised RuntimeError"):
+            guards._session_started(5)
+
+
+@pytest.mark.parametrize("patch, command", [
+    ("scandir", "cat /tmp/*.nothere"), ("realpath", "cat boom.txt"),
+    ("islink", "cat {wt}/f*")])
+def test_a_failing_disk_lookup_refuses_the_call(w, monkeypatch, patch, command):
+    """Through the guard's entry: a refusal naming the helper, never an exception"""
+    (w.wt / "f.txt").write_text("x")
+    ctx = w.ctx()
+    if patch == "scandir":
+        monkeypatch.setattr(guards.os, "scandir", _boom)
+    elif patch == "realpath":
+        monkeypatch.setattr(guards.os.path, "realpath", _boom_on("boom", guards.os.path.realpath))
+    else:
+        monkeypatch.setattr(guards.os.path, "islink", _boom)
+    refusal = guards.check_command(command.format(wt=w.wt), ctx).refusal
+    assert refusal is not None and refusal.rule == "path_unreadable", command
+    assert "raised RuntimeError" in refusal.detail
