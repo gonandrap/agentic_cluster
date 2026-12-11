@@ -961,3 +961,94 @@ def test_a_zdotdir_replaced_by_a_link_is_caught_before_the_next_prompt(cluster_h
     r.wait(lambda: not agy.alive(r.d))
     assert len(fake_agy.calls("session/prompt")) == prompts
     assert r.state["failure"]["code"] == "agy_config_changed"
+
+
+# -- a silent turn (docs/vendors.md 4.1): agy waits on the model with nothing to say. The
+# fake's open turn after a tool's result is exactly that (it sends nothing until the test
+# drives it), as agy was when a network drop left its model request with no deadline
+
+
+def _recoveries(r, n: int) -> list[dict]:
+    """The holder's first `n` recoveries of a silent turn, as the transcript records them"""
+    r.wait(lambda: len(r.transcript("recovery")) >= n)
+    return r.transcript("recovery")[:n]
+
+
+def _recovery_events(conn) -> list[dict]:
+    return [json.loads(x[0]) for x in conn.execute(
+        "SELECT payload FROM events WHERE type = 'turn_recovery' ORDER BY id")]
+
+
+def _last_prompt(fake) -> str:
+    return fake.calls("session/prompt")[-1]["params"]["prompt"][0]["text"]
+
+
+def test_a_turn_silent_after_a_tool_result_is_cancelled_and_continued(cluster_home, fake_agy,
+                                                                      conn):
+    """The hang a network drop left (agy waited on the model with no deadline after a tool's
+    result, the turn `busy` for hours): the holder cancels the turn through ACP, which keeps
+    the conversation, and prompts the session to continue. The cancelled turn is not a turn
+    end for the store (no Stop: the session keeps working) and the order keeps running"""
+    from cluster.vendors import agy_holder
+
+    _order(conn)
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(turn_silence_s=1.0)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
+    (rec,) = _recoveries(r, 1)
+    assert rec["action"] == "cancel" and rec["limit_s"] == 1.0 and rec["quiet_s"] >= 1.0
+    r.wait(lambda: agy_holder.CONTINUE_MARK in _last_prompt(fake_agy))
+    assert len(fake_agy.calls("session/cancel")) == 1
+    assert len(r.transcript("assistant")) == 1  # the cancelled turn's usage, recorded
+    assert r.state["status"] == "busy" and "failure" not in r.state and agy.alive(r.d)
+    state = conn.execute("SELECT state FROM sessions WHERE session_id = ?", (SID,)).fetchone()
+    assert state[0] == "working" and _order_state(conn) == "running"
+    (ev,) = _recovery_events(conn)
+    assert ev["session_id"] == SID and ev["action"] == "cancel" and ev["attempt"] == 1
+    r.end_turn()  # the continued turn ends as any other
+    assert "failure" not in r.state
+
+
+def test_a_running_tool_call_is_not_a_silent_turn(cluster_home, fake_agy):
+    """A long tool call sends nothing while it runs: that is work, not a hang. Only the
+    silence after its result counts"""
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(turn_silence_s=1.5)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "sleep 4"}, run=True, timeout=30)
+    assert fake_agy.calls("session/cancel") == []  # 4 s of a running call, limit 1.5 s
+    (rec,) = _recoveries(r, 1)  # its result, then silence: a recovery
+    assert rec["action"] == "cancel"
+
+
+def test_a_silence_that_returns_backs_off_until_agy_makes_progress(cluster_home, fake_agy):
+    """A network still down: the continued turn is silent too. Each recovery of the same
+    silence doubles the limit (no cancel every few minutes through an outage); agy's progress
+    (a tool call) brings the limit back"""
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(turn_silence_s=0.5)
+    r.start()  # the model never answers
+    a, b = _recoveries(r, 2)
+    assert (a["limit_s"], b["limit_s"]) == (0.5, 1.0)
+    assert (a["attempt"], b["attempt"]) == (1, 2)
+    # the first prompt and two continues
+    r.wait(lambda: len(fake_agy.calls("session/prompt")) == 3)
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
+    c = _recoveries(r, 3)[2]
+    assert c["limit_s"] == 0.5 and c["attempt"] == 1
+
+
+def test_an_agy_that_does_not_answer_the_cancel_is_ended_for_a_restart(cluster_home, fake_agy,
+                                                                       conn):
+    """agy itself wedged (it ignores the cancel): the holder ends it with a session failure,
+    not a pause; the supervisor's resume starts a new holder, which loads the conversation"""
+    _order(conn)
+    fake_agy.config(hang=True)
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(turn_silence_s=0.5, turn_cancel_wait_s=0.5)
+    r.start()
+    r.ended("agy_unresponsive", timeout=60)
+    assert r.state["status"] == "stopped" and _order_state(conn) == "running"
+    assert [e["action"] for e in _recovery_events(conn)] == ["cancel", "restart"]
+    assert [x["action"] for x in r.transcript("recovery")] == ["cancel", "restart"]

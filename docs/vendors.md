@@ -77,7 +77,7 @@ writes; a session never needs its own gemini dir through a tool):
 
 | File | What |
 |---|---|
-| `launch.json` | written by whoever starts the holder: identity, tree, model, effort, role prompt |
+| `launch.json` | written by whoever starts the holder: identity, tree, model, effort, role prompt; optional `turn_silence_s`, `turn_cancel_wait_s` (the silent-turn limits, below) |
 | `state.json` | written by the holder: pid, agy's process group and start time, conversation id, `busy`/`idle`/`stopped`, the failure, `pause_pending` |
 | `lock` | flock held by the live holder, never passed to agy: the session's liveness |
 | `inbox/` | one file per message for the session |
@@ -189,7 +189,41 @@ The holder:
     exit_code}`; a rejected or denied call that reports having run fails the check. A prompt
     answered with an error is `agy_turn_failed`;
   - the roots and the config files are checked again;
-  - then the canonical Stop hook runs, unless the turn failed or the holder is stopping.
+  - then the canonical Stop hook runs, unless the turn failed, the holder is stopping, or the
+    holder cancelled the turn for its silence (below).
+- **A silent turn.** agy's model request has no deadline of its own, and agy has no setting
+  or flag for one (`agy acp --help`, 1.5.28). A network drop left one waiting about an hour
+  on a dead connection, then agy's own retries ran through the outage, the turn `busy` for 2
+  hours with nothing on the ACP stream (agy's log, `acp-server-*.log`: `Run: attempt 1
+  failed` 60 min after the last tool result, attempts 2 to 4 until the network came back).
+  The stall nudge cannot help there: it is mail, which agy only queues into the hung turn.
+  So the holder watches each turn:
+  - A turn is silent when a prompt is pending, no tool call of the turn is still running
+    (every one `completed` or `failed`), and agy has sent nothing (no message of any kind)
+    for the limit: `turn_silence_s` (`launch.json`, default 600 s, 10 min). A tool call
+    that runs long is work, not silence: a call agy has not ended keeps the watch off for
+    the rest of the turn, which also covers a call gone to the background.
+  - The holder then sends `session/cancel`, agy's own way to end a turn. agy 1.5.28 answers
+    a hung model request's prompt at once with `stopReason: cancelled`, and a later prompt
+    on the same conversation works (probe below). The cancelled turn's usage is recorded and
+    its check runs as for any turn; the Stop hook does not run (the store keeps the session
+    `working`). Then one prompt asks the session to continue where it left off (the
+    conversation is intact). Inbox files wait while the cancel is unanswered, then go as
+    usual.
+  - Each recovery of the same silence doubles the limit (10, 20, 40, 60 min, then 60), so a
+    network that stays down costs one cancel per hour, not one every 10 min. agy's progress
+    (text, a thought, a plan, a tool call) brings it back to the first limit. A session
+    that would recover by itself loses at most the model request in flight, never its
+    conversation.
+  - agy that does not answer the cancel within `turn_cancel_wait_s` (default 30 s) is
+    wedged itself: the holder ends with `agy_unresponsive`, a session failure, not a pause.
+    The supervisor resumes the session as it resumes one whose agy exited (a new holder,
+    which loads the conversation, within the role's respawns).
+  - Every recovery goes to the transcript (`{"type": "recovery", "action": "cancel" |
+    "restart", "quiet_s", "limit_s", "attempt", "turn"}`), to the holder's stderr, and to
+    one `turn_recovery` event of the session's order (best effort: a busy store never holds
+    a recovery up). It is not progress (`stalls.PROGRESS`): the stall detection still
+    counts the silence.
 - **A failure.** Any failed check (a turn's end, a call as it arrives, a late call, a
   malformed request, a root, a config file), wherever it happens and whether the holder is
   stopping or not, goes through one path:
@@ -304,6 +338,7 @@ its output kept with the PR's evidence.
 | agy prints nothing on stderr at start, with the cluster's rules or with an `unsandboxed(*)` deny added: a rule it rejects or ignores is silent, so no rule is counted on by its absence of warnings. The shell's permission check names its kind `unsandboxed` (`permission check failed for unsandboxed "..."`), and is asked by `command(*)` | probe (`fixes/shell-probe`, `stderr-*.txt`); verifier's hookdead run |
 | agy runs its tool commands as `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` | probe (`fixes/shell-probe`, one turn: of two logging wrappers named `zsh`, one named by `SHELL` and one first on PATH, only the PATH one ran) |
 | `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
+| `session/cancel` ends a turn whose model request hangs (the network a black hole: an HTTPS proxy that forwards nothing, open connections included) with `stopReason: cancelled` at once, after 45 s of a pending prompt with no traffic but one `usage_update`; a later prompt on the same session is answered (agy 1.5.28) | probe (`HTTPS_PROXY` to a local black hole, one session, three prompts) |
 | Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
 | A new `agy acp` loads a conversation; after `session/close` a prompt is `-32002` and a load works | smoke; probe |
 | `--sandbox` refuses shell writes into the session's own tree, with `--add-dir` too | probe (so it is not used: V30) |
