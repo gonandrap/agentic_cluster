@@ -262,10 +262,14 @@ class Rpc:
             self.inbox.put(end)
 
     def send(self, obj: dict[str, Any]) -> None:
+        """One message; codex gone (a closed pipe) is `codex_exited`"""
         assert self.p.stdin is not None
         with self.lock:
-            self.p.stdin.write((json.dumps({"jsonrpc": "2.0", **obj}) + "\n").encode())
-            self.p.stdin.flush()
+            try:
+                self.p.stdin.write((json.dumps({"jsonrpc": "2.0", **obj}) + "\n").encode())
+                self.p.stdin.flush()
+            except (OSError, ValueError) as e:
+                raise Failure("codex_exited", f"codex is gone ({type(e).__name__})") from None
 
     def request(self, method: str, params: dict[str, Any]) -> int:
         self.next_id += 1
@@ -288,6 +292,11 @@ class Rpc:
             except subprocess.TimeoutExpired:
                 continue
         self.kill()
+        if self.running():
+            try:
+                self.p.wait(max(TERM_WAIT_S, 5.0))
+            except subprocess.TimeoutExpired:
+                pass
 
     def kill(self) -> None:
         try:

@@ -206,11 +206,15 @@ class Server:
     def kill_procs(self) -> None:
         if _config().get("keep_tools"):  # a version that ends none of its tools
             return
-        for proc in self.procs:
+        with self.cv:
+            procs = list(self.procs)
+            self.procs.clear()
+        for proc in procs:
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
             (_state() / "pids" / str(proc.pid)).unlink(missing_ok=True)
-        self.procs = []
 
     # -- turns
 
@@ -375,7 +379,8 @@ class Server:
             proc = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=where, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     start_new_session=True)
-            self.procs.append(proc)
+            with self.cv:
+                self.procs.append(proc)
             (_state() / "pids" / str(proc.pid)).write_text(cmd)
             while proc.poll() is None and not (self.turn or {}).get("status") \
                     and not background:
@@ -386,8 +391,12 @@ class Server:
                 self.note("item/completed", {"item": {**item, "status": "inProgress"}})
                 return {"blocked": False, "asked": True, "id": call, "running": True}
             out = proc.stdout.read() if proc.stdout else ""
+            if proc.stdout:
+                proc.stdout.close()
             code = proc.returncode
-            self.procs.remove(proc)
+            with self.cv:
+                if proc in self.procs:
+                    self.procs.remove(proc)
             (_state() / "pids" / str(proc.pid)).unlink(missing_ok=True)
         self.note("item/completed", {"item": {**item, "status": "completed" if code == 0
                                               else "failed", "exitCode": code,

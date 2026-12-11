@@ -8,6 +8,7 @@ import queue
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -419,9 +420,9 @@ def test_rpc_close_escalates_to_sigkill_process_group(
             desc="grandchild pid",
         ))
         rpc.close()
-        rc = rpc.p.wait(timeout=10)
         assert not rpc.running()
-        assert rc == -signal.SIGKILL
+        assert rpc.p.returncode == -signal.SIGKILL
+        assert rpc.p.pid not in codex_holder.process_table()
 
         def _gc_dead() -> bool:
             try:
@@ -431,6 +432,29 @@ def test_rpc_close_escalates_to_sigkill_process_group(
                 return True
 
         _wait_until(_gc_dead, desc="grandchild killed by process-group SIGKILL")
+    finally:
+        rpc.close()
+        err.close()
+
+
+def test_rpc_send_raises_codex_exited_on_dead_child_or_closed_stdin(tmp_path: Path) -> None:
+    """Writing to a dead child's broken pipe or a closed stdin raises Failure('codex_exited'),
+    never a raw OSError/ValueError that uncaught(..., started=True) would treat as pausing"""
+    rpc, err = _rpc_python(tmp_path, "import sys\nsys.exit(0)\n", "exited.py")
+    try:
+        assert rpc.inbox.get(timeout=15) is None
+        rpc.p.wait(timeout=10)
+        with pytest.raises(codex_holder.Failure) as exc_pipe:
+            # write enough to trigger BrokenPipeError even if OS buffers a tiny write
+            rpc.send({"method": "ping", "params": {"pad": "x" * 131072}})
+        assert exc_pipe.value.code == "codex_exited"
+        assert exc_pipe.value.code not in codex_holder.PAUSING
+
+        assert rpc.p.stdin is not None
+        rpc.p.stdin.close()
+        with pytest.raises(codex_holder.Failure) as exc_closed:
+            rpc.request("ping", {})
+        assert exc_closed.value.code == "codex_exited"
     finally:
         rpc.close()
         err.close()
@@ -556,6 +580,150 @@ def test_fake_codex_version_and_rpc_round_trip(tmp_path: Path) -> None:
         seen = [c.get("method") for c in fake.calls()]
         for expected in ("initialize", "initialized", "hooks/list", "thread/start", "turn/start"):
             assert expected in seen
+    finally:
+        rpc.close()
+        err.close()
+        fake.kill_all()
+
+    assert fake.live() == []
+
+
+def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_child(
+    tmp_path: Path,
+) -> None:
+    """Sending turn/interrupt + thread/backgroundTerminals/clean while exec(run=True) waits on a
+    running tool must neither crash run_turn nor leave FakeCodex.act hanging, self.turn stuck,
+    or killed tool children unreaped as zombies"""
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    fake = FakeCodex(state)
+    env = {**os.environ, STATE_ENV: str(state), "CODEX_HOME": str(home)}
+
+    err = open(tmp_path / "fake_clean.err", "ab")
+    rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    try:
+        server_pid = rpc.p.pid
+        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        rpc.send({"method": "initialized"})
+        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        thread_id = ts["result"]["thread"]["id"]
+
+        # Turn 1: foreground exec interrupted and cleaned back-to-back
+        t1 = _wait_reply(rpc, rpc.request("turn/start", {
+            "threadId": thread_id, "input": [{"type": "text", "text": "t1"}],
+        }))
+        assert t1["result"]["turn"]["status"] == "inProgress"
+
+        outcome: dict[str, Any] = {}
+
+        def _run_exec() -> None:
+            try:
+                outcome["res"] = fake.exec(thread_id, "sleep 30", run=True, background=False,
+                                           timeout=15.0)
+            except BaseException as e:  # noqa: BLE001
+                outcome["err"] = e
+
+        worker = threading.Thread(target=_run_exec, daemon=True)
+        worker.start()
+
+        # Accept the commandExecution approval request
+        deadline = time.monotonic() + 15.0
+        while True:
+            left = deadline - time.monotonic()
+            assert left > 0, "timed out waiting for approval request"
+            msg = rpc.inbox.get(timeout=left)
+            assert isinstance(msg, dict)
+            if msg.get("method") == "item/commandExecution/requestApproval":
+                rpc.send({"id": msg["id"], "result": {"decision": "accept"}})
+                break
+
+        # Wait until the tool child pid is live alongside the app-server
+        tool_pids: list[int] = _wait_until(
+            lambda: [p for p in fake.live() if p != server_pid],
+            desc="running tool pid",
+        )
+        tool_pid = tool_pids[0]
+
+        # Back-to-back interrupt + clean while exec() is waiting on proc
+        int_id = rpc.request("turn/interrupt", {"threadId": thread_id})
+        clean_id = rpc.request("thread/backgroundTerminals/clean", {"threadId": thread_id})
+
+        got_int = got_clean = got_completed = False
+        turn_status: str | None = None
+        deadline = time.monotonic() + 15.0
+        while not (got_int and got_clean and got_completed):
+            left = deadline - time.monotonic()
+            assert left > 0, f"timed out: int={got_int} clean={got_clean} done={got_completed}"
+            msg = rpc.inbox.get(timeout=left)
+            assert isinstance(msg, dict)
+            if msg.get("id") == int_id and "method" not in msg:
+                got_int = True
+            elif msg.get("id") == clean_id and "method" not in msg:
+                got_clean = True
+            elif msg.get("method") == "turn/completed":
+                got_completed = True
+                turn_status = msg["params"]["turn"]["status"]
+
+        worker.join(timeout=15.0)
+        assert not worker.is_alive(), "FakeCodex.exec hung after interrupt+clean"
+        assert "err" not in outcome, outcome.get("err")
+        assert turn_status == "interrupted"
+        assert tool_pid not in fake.live()
+        assert tool_pid not in codex_holder.process_table()
+
+        # Turn 2: self.turn is clear, and clean() also reaps background=True children
+        t2 = _wait_reply(rpc, rpc.request("turn/start", {
+            "threadId": thread_id, "input": [{"type": "text", "text": "t2"}],
+        }))
+        assert t2["result"]["turn"]["status"] == "inProgress"
+
+        bg_outcome: dict[str, Any] = {}
+
+        def _run_bg() -> None:
+            try:
+                bg_outcome["res"] = fake.exec(thread_id, "sleep 30", run=True, background=True,
+                                              timeout=15.0)
+            except BaseException as e:  # noqa: BLE001
+                bg_outcome["err"] = e
+
+        bg_worker = threading.Thread(target=_run_bg, daemon=True)
+        bg_worker.start()
+
+        deadline = time.monotonic() + 15.0
+        while True:
+            left = deadline - time.monotonic()
+            assert left > 0, "timed out waiting for bg approval request"
+            msg = rpc.inbox.get(timeout=left)
+            assert isinstance(msg, dict)
+            if msg.get("method") == "item/commandExecution/requestApproval":
+                rpc.send({"id": msg["id"], "result": {"decision": "accept"}})
+                break
+
+        bg_worker.join(timeout=15.0)
+        assert not bg_worker.is_alive() and "err" not in bg_outcome
+        bg_pids: list[int] = _wait_until(
+            lambda: [p for p in fake.live() if p != server_pid],
+            desc="background tool pid",
+        )
+        bg_pid = bg_pids[0]
+
+        _wait_reply(rpc, rpc.request("thread/backgroundTerminals/clean", {"threadId": thread_id}))
+        assert bg_pid not in fake.live()
+        assert bg_pid not in codex_holder.process_table()
+
+        fake.end_turn(thread_id)
+        deadline = time.monotonic() + 15.0
+        while True:
+            left = deadline - time.monotonic()
+            assert left > 0, "timed out waiting for turn 2 completion"
+            msg = rpc.inbox.get(timeout=left)
+            assert isinstance(msg, dict)
+            if msg.get("method") == "turn/completed":
+                assert msg["params"]["turn"]["status"] == "completed"
+                break
     finally:
         rpc.close()
         err.close()
