@@ -347,7 +347,10 @@ end; vendors.md 4.2 lists what is fail-closed and what is not.
 prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
 fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `outputTokens`
 already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
-fields. The transcript is kept when the session directory is removed.
+fields. A turn cut short (a failure, a pause, a stop) still writes its entry, with the usage
+agy reported before it ended; none reported, no entry. Only agy's answers are read: the running
+prompt of an agy that was killed is lost, never estimated (vendors.md 4.3). The transcript is
+kept when the session directory is removed.
 
 **V29. One failure path, first failure wins, the pause is separate.** Every exit path of the
 holder (a turn's end, a call as it arrives, a late call, a malformed request, a root or a
