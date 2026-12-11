@@ -7,7 +7,9 @@ becomes are in docs/client.md ("The order file"). Required: `kind` (`feature`, `
 `brief_file`, and one of `ci_checks` and `test_cmd`. Optional: `order_id` (default
 `<project>-<slug of title>-<8 hex of the file's content>`), `depends_on`, `ci_timeout_min`, `pr`
 (a review only), `bundle`, `model`, `effort`, `vendor` (the CLI the sessions run on; the cluster
-checks the name and the effort against it at push).
+checks the name and the effort against it at push), `models` and `efforts` (tables of role to
+model / effort, over `model` / `effort` for that role; the cluster checks the roles and the
+values at push).
 
 The contract knows two kinds, `work` and `review`. A feature, a work order and an investigation
 are all `work` to the cluster; the client says which in the brief's first line, and an
@@ -33,7 +35,7 @@ HEADERS = {
 }
 KEYS = {"kind", "project", "repo", "default_branch", "title", "brief", "brief_file", "order_id",
         "depends_on", "ci_checks", "test_cmd", "ci_timeout_min", "pr", "bundle", "model",
-        "effort", "vendor"}
+        "effort", "vendor", "models", "efforts"}
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_BRIEF_BYTES = 64 * 1024 - 512  # room for the kind header inside the cluster's 64 KiB
@@ -61,6 +63,8 @@ class Order:
     model: str | None = None
     effort: str | None = None
     vendor: str | None = None
+    models: dict[str, str] = field(default_factory=dict)
+    efforts: dict[str, str] = field(default_factory=dict)
 
     @property
     def contract_kind(self) -> str:
@@ -78,7 +82,9 @@ class Order:
                 *[("ci-check", check) for check in self.ci_checks],
                 ("test-cmd", self.test_cmd), ("ci-timeout", self.ci_timeout_min),
                 ("pr", self.pr), ("bundle", self.bundle), ("model", self.model),
-                ("effort", self.effort), ("vendor", self.vendor)]
+                ("effort", self.effort), ("vendor", self.vendor),
+                *[("role-model", f"{role}={m}") for role, m in sorted(self.models.items())],
+                *[("role-effort", f"{role}={e}") for role, e in sorted(self.efforts.items())]]
 
 
 def _str(raw: dict[str, Any], key: str, required: bool = False) -> str | None:
@@ -97,6 +103,25 @@ def _strs(raw: dict[str, Any], key: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
         raise OrderFileError(f"{key} must be a list of non-empty strings")
     return [v.strip() for v in value]
+
+
+def _table(raw: dict[str, Any], key: str) -> dict[str, str]:
+    """A table of role to non-empty string (`models`, `efforts`); the roles are the cluster's
+    to check"""
+    value = raw.get(key, {})
+    if not isinstance(value, dict) or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            for k, v in value.items()):
+        raise OrderFileError(f"{key} must be a table of role = non-empty string")
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        role = k.strip()
+        if "=" in role:  # it would split differently in `--role-model <role>=<value>`
+            raise OrderFileError(f"{key}: a role name has no '=': {role!r}")
+        if role in out:
+            raise OrderFileError(f"{key}: role {role!r} given twice")
+        out[role] = v.strip()
+    return out
 
 
 def _int(raw: dict[str, Any], key: str) -> int | None:
@@ -163,7 +188,8 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Order:
                  depends_on=depends_on, ci_checks=ci_checks, test_cmd=test_cmd,
                  ci_timeout_min=_int(raw, "ci_timeout_min"), pr=pr, bundle=bundle,
                  model=_str(raw, "model"), effort=_str(raw, "effort"),
-                 vendor=_str(raw, "vendor"))
+                 vendor=_str(raw, "vendor"), models=_table(raw, "models"),
+                 efforts=_table(raw, "efforts"))
 
 
 def load(path: Path) -> Order:

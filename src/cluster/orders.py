@@ -22,8 +22,9 @@ DEAD = ("cancelled", "failed")
 @dataclass(frozen=True)
 class PushArgs:
     """A push's arguments after normalisation; their canonical JSON is the order's args_hash.
-    `vendor` is in it only when it is not the default, so a push from before vendors existed
-    (or one that leaves `--vendor` out) hashes as it always did"""
+    `vendor` is in it only when it is not the default, and `role_models` / `role_efforts` only
+    when they name a role, so a push from before they existed (or one that leaves the flags
+    out) hashes as it always did"""
 
     order_id: str
     project: str
@@ -41,12 +42,17 @@ class PushArgs:
     ci_timeout_min: int = DEFAULT_CI_TIMEOUT_MIN
     bundle: str | None = None
     vendor: str = vendors.DEFAULT
+    role_models: dict[str, str] = field(default_factory=dict)
+    role_efforts: dict[str, str] = field(default_factory=dict)
 
     def hashed(self) -> dict[str, Any]:
         """The arguments the hash covers"""
         args = asdict(self)
         if args["vendor"] == vendors.DEFAULT:
             del args["vendor"]
+        for key in ("role_models", "role_efforts"):
+            if not args[key]:
+                del args[key]
         return args
 
     def digest(self) -> str:
@@ -84,9 +90,11 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
               model: str | None = None, effort: str | None = None,
               ci_checks: list[str] | None = None, test_cmd: str | None = None,
               ci_timeout_min: int | None = None, bundle: str | None = None,
-              vendor: str | None = None) -> PushArgs:
+              vendor: str | None = None, role_models: dict[str, str] | None = None,
+              role_efforts: dict[str, str] | None = None) -> PushArgs:
     """Normalised push arguments; the brief is already resolved to its content. No vendor:
-    the default; an empty or blank one is kept, and refused (`bad_args`)"""
+    the default; an empty or blank one is kept, and refused (`bad_args`). `role_models` and
+    `role_efforts` map a role to its model and effort (checked by `_invalid`)"""
     return PushArgs(order_id=order_id.strip(), project=project.strip(), repo=repo.strip(),
                     default_branch=default_branch.strip(),
                     title=title.strip(), brief=brief, kind=kind, pr=pr,
@@ -94,7 +102,9 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
                     ci_checks=_split(ci_checks), test_cmd=test_cmd or None,
                     ci_timeout_min=DEFAULT_CI_TIMEOUT_MIN if ci_timeout_min is None
                     else ci_timeout_min, bundle=bundle,
-                    vendor=vendors.DEFAULT if vendor is None else vendor.strip())
+                    vendor=vendors.DEFAULT if vendor is None else vendor.strip(),
+                    role_models=dict(role_models or {}),
+                    role_efforts=dict(role_efforts or {}))
 
 
 def _invalid(a: PushArgs) -> tuple[str, str] | None:
@@ -124,10 +134,36 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
         return "bad_args", "vendor must be a non-empty string"  # as the order file says
     if not vendors.enabled(a.vendor):
         return "unknown_vendor", vendors.refusal(a.vendor)
-    why = vendors.effort_refusal(vendors.get(a.vendor), a.effort)
+    v = vendors.get(a.vendor)
+    why = vendors.effort_refusal(v, a.effort)
     if why:
         return "bad_effort", why
+    return _invalid_per_role(a, v)
+
+
+def _invalid_per_role(a: PushArgs, v: vendors.Vendor) -> tuple[str, str] | None:
+    """`--role-model` / `--role-effort`: a role the bundles know, a model name and an effort
+    the order's vendor takes (the same checks as a session's start, here at push)"""
+    for flag, values in (("--role-model", a.role_models), ("--role-effort", a.role_efforts)):
+        for role in values:
+            if role not in harness.ROLES:
+                return "bad_args", (f"{flag}: unknown role {role!r}; the roles are"
+                                    f" {', '.join(harness.ROLES)}")
+    for role, model in a.role_models.items():
+        if not v.check_model(model):
+            return "bad_args", f"--role-model {role}: {model!r} is not a model name {v.name} takes"
+    for role, effort in a.role_efforts.items():
+        why = vendors.effort_refusal(v, effort)
+        if why:
+            return "bad_effort", f"--role-effort {role}: {why}"
     return None
+
+
+def role_value(order: sqlite3.Row, column: str, role: str) -> str | None:
+    """The order's per-role model (`role_models`) or effort (`role_efforts`) for `role`; None
+    when the order names none for it"""
+    raw = order[column]
+    return json.loads(raw).get(role) if raw else None
 
 
 def _would_cycle(conn: sqlite3.Connection, order_id: str, depends_on: list[str]) -> bool:
@@ -233,11 +269,13 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
     conn.execute(
         "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, pr, title,"
         " brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle,"
-        " default_branch, state, created_at, updated_at, vendor)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?)",
+        " default_branch, state, created_at, updated_at, vendor, role_models, role_efforts)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?, ?, ?)",
         (a.order_id, cluster_id, digest, a.project, a.repo, a.kind, a.pr, a.title, a.brief,
          json.dumps(a.depends_on), json.dumps(a.ci_checks), a.test_cmd, a.ci_timeout_min,
-         a.model, a.effort, a.bundle, a.default_branch, ts, ts, a.vendor))
+         a.model, a.effort, a.bundle, a.default_branch, ts, ts, a.vendor,
+         json.dumps(a.role_models, sort_keys=True) if a.role_models else None,
+         json.dumps(a.role_efforts, sort_keys=True) if a.role_efforts else None))
     envelope = {"project": a.project, "order_id": a.order_id, "cluster_id": cluster_id, "ts": ts}
     events.append(conn, "accepted", state="held", **envelope)
     for dep in a.depends_on:

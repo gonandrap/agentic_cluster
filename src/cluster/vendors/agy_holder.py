@@ -31,8 +31,15 @@ in the session's tree and speaks ACP to it:
   the failure is recorded once (`record_failure`, the first one wins), agy's process group is
   killed at once, and the order is paused (`pause`, retried; what could not be paused is left
   as `pause_pending` in `state.json` for the supervisor);
+- a silent turn (a prompt pending, no progress from agy for `turn_silence_s`, or
+  `turn_tool_silence_s` with a tool call not ended): `session/cancel`, which keeps the
+  conversation, then, on agy's `cancelled`, one prompt to continue; the limit doubles for
+  each recovery of the same silence (`watch`). agy that does not answer the cancel is ended
+  (`agy_unresponsive`, a session failure);
 - stop (the `stop` file or SIGTERM): `session/cancel`, a short wait, close agy's stdin,
-  SIGTERM to agy, and only last SIGKILL to agy's process group.
+  SIGTERM to agy, and only last SIGKILL to agy's process group. A turn cut short there (a
+  failure, a pause, a stop agy did not answer) still gets its assistant entry: the usage agy
+  reported before it ended (`cut_turn`).
 
 It does not restart agy: when agy exits, the holder exits; the supervisor starts a new one,
 which loads the conversation. It signals no process outside agy's process group. The lock is
@@ -68,11 +75,43 @@ SETUP_TIMEOUT_S = 90.0
 CANCEL_WAIT_S = 5.0
 EXIT_WAIT_S = 5.0
 TERM_WAIT_S = 5.0
+#: A cut turn: how long the answers agy sent before it ended are read
+DRAIN_WAIT_S = 2.0
 #: Gate 2's guard decision has the hook's deadline: past it the call is rejected
 GATE_DEADLINE_S = 8.0
 #: How long a pause is retried (a busy store) before it is left to the supervisor
 PAUSE_RETRY_S = 30.0
 PAUSING = agy.PAUSING
+#: A silent turn (docs/vendors.md 4.1): a prompt pending, no tool call of the turn
+#: unfinished (`TURN_TOOL_SILENCE_S` covers unfinished calls), and no progress from agy
+#: (`PROGRESS`, a permission request) for this long. agy's model request has no deadline of
+#: its own: a network drop left one waiting for hours (it ended only when agy's own read
+#: gave up). `launch.json`'s `turn_silence_s` overrides it
+TURN_SILENCE_S = 600.0
+#: The same with a tool call of the turn not ended: agy moves a shell call to the background
+#: after its `WaitMsBeforeAsync` (10 s or less) and the model then waits on it with nothing
+#: to say, so a long build or test run is silence that is work; past this, it is a hang
+#: too. `turn_tool_silence_s` overrides it
+TURN_TOOL_SILENCE_S = 3600.0
+#: Each recovery of the same silence doubles the limit, up to this: a network still down is
+#: not cancelled every few minutes. agy's progress (text, a tool call) resets it
+TURN_SILENCE_CAP_S = 3600.0
+#: How long agy has to answer the recovery's `session/cancel` (agy 1.5.28 answers at once,
+#: even with its model request hung); past it agy is ended. `turn_cancel_wait_s` overrides it
+TURN_CANCEL_WAIT_S = 30.0
+#: The prompt after a recovery (agy keeps the conversation through a cancel)
+CONTINUE_MARK = "Continue where you left off."
+CONTINUE = ("The cluster cancelled your turn: agy had made no progress for {quiet} (a model"
+            " request a network drop interrupted waits with no deadline). Your conversation"
+            " is intact; a command you left running may have been stopped. " + CONTINUE_MARK)
+#: How long a recovery's event may wait for a busy store before it is dropped (the hook's
+#: own budget); the cancel has gone out before it
+RECORD_BUSY_S = 2.0
+#: Updates that are agy's progress in a turn, the only ones that restart the silence's clock
+#: (`usage_update`, `session_info_update` and a prompt's answer are not: agy sends them with
+#: its model request hung, or at once for mail it queues)
+PROGRESS = frozenset({"agent_message_chunk", "agent_thought_chunk", "tool_call",
+                      "tool_call_update", "plan"})
 
 
 class Failure(Exception):
@@ -93,7 +132,8 @@ class Acp:
         self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.next_id = 0
         self.lock = threading.Lock()
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
     def _read(self) -> None:
         assert self.p.stdout is not None
@@ -153,6 +193,16 @@ class Holder:
         self.hooks_mark: dict[int, int] = {}  # hooks.log lines before each turn
         self.config_hash: dict[str, str] = {}
         self.verified: str | None = None  # the agy version the self-test verdict is for
+        # the silent-turn watch: when agy last made progress, the recoveries of this silence,
+        # and the recovery's cancel not answered yet
+        self.heard = time.monotonic()
+        self.silences = 0
+        self.cancel_at: float | None = None
+        self.cancel_quiet = 0.0
+        self.cancel_limit = 0.0
+        # calls still running when a recovery cancelled their turn: each one's later updates
+        # (never a new start) are late, until its ending one
+        self.unfinished: set[str] = set()
 
     # -- state and transcript
 
@@ -335,6 +385,7 @@ class Holder:
         g = agy.gemini_dir(self.d)
         (g / "config").mkdir(parents=True, exist_ok=True)
         (g / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        (self.d / agy.WRAPPER_DENIED).mkdir(exist_ok=True)  # the hook's wrapper writes there
         files = self.config_files()
         for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
             files[name].write_text(text)
@@ -432,9 +483,12 @@ class Holder:
         while True:
             if self.stopping or (self.d / "stop").exists():
                 return
-            if not self.stopping:
+            # the inbox waits while a recovery's cancel is unanswered: a prompt sent then
+            # would outlive the cancelled turn and hold it open
+            if not self.stopping and self.cancel_at is None:
                 self.drain_inbox()
             self.step(POLL_S)
+            self.watch()
 
     def drain_inbox(self) -> None:
         """Each `*.msg`, a regular file read without following a link, is taken (renamed)
@@ -464,14 +518,86 @@ class Holder:
         assert self.acp is not None
         self.consistency()
         if not self.pending:
+            self.heard = time.monotonic()  # a turn's silence counts from its first prompt
             self.turn_no += 1
             self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None,
                          "no": self.turn_no}
+            self.sweep_hook_calls()
             self.hooks_mark[self.turn_no] = len(self.hook_entries())
             self.save(status="busy")
         self.record({"type": "user", "message": {"role": "user", "content": text}})
         self.pending.add(self.acp.request("session/prompt", {
             "sessionId": self.sid, "prompt": [{"type": "text", "text": text}]}))
+
+    # -- a silent turn
+
+    def limit(self, key: str, default: float) -> float:
+        """A positive number of seconds from `launch.json`, else the default"""
+        v = self.spec.get(key)
+        if isinstance(v, int | float) and not isinstance(v, bool) and v > 0:
+            return float(v)
+        return default
+
+    def silence_limit(self) -> float:
+        base = self.limit("turn_silence_s", TURN_SILENCE_S)
+        return min(base * 2 ** self.silences, max(base, TURN_SILENCE_CAP_S))
+
+    def watch(self) -> None:
+        """A silent turn is cancelled through ACP (`session/cancel`, agy's own way to end a
+        turn; it keeps the conversation); its end prompts the session to continue
+        (`end_turn`). With a tool call of the turn not ended yet the limit is
+        `turn_tool_silence_s`: a call agy runs in the background is work the model waits on.
+        The cancel goes out before anything is recorded. agy that does not answer it within
+        `turn_cancel_wait_s` is ended: `agy_unresponsive`, a session failure the supervisor
+        resumes (a new holder loads the conversation)"""
+        if not self.pending or self.stopping or self.acp is None or not self.turn:
+            return
+        now = time.monotonic()
+        if self.cancel_at is not None:
+            waited = now - self.cancel_at
+            if (waited >= self.limit("turn_cancel_wait_s", TURN_CANCEL_WAIT_S)
+                    and self.acp.inbox.empty()):
+                self.recovered("restart", now - self.heard, self.cancel_limit)
+                raise Failure("agy_unresponsive", f"agy did not answer session/cancel within "
+                              f"{waited:.0f}s of a silent turn")
+            return
+        quiet, limit = now - self.heard, self.silence_limit()
+        if any(t.get("status") not in ("completed", "failed")
+               for t in self.turn["tools"].values()):
+            limit = max(limit, self.limit("turn_tool_silence_s", TURN_TOOL_SILENCE_S))
+        if quiet < limit:
+            return
+        self.acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
+        self.recovered("cancel", quiet, limit)
+        self.cancel_at, self.cancel_quiet, self.cancel_limit = time.monotonic(), quiet, limit
+
+    def recovered(self, action: str, quiet: float, limit: float) -> None:
+        """A recovery of a silent turn: the transcript, stderr, and one `turn_recovery` event
+        (best effort: a busy store never holds the recovery up)"""
+        entry = {"action": action, "quiet_s": round(quiet, 1), "limit_s": limit,
+                 "attempt": self.silences + 1, "turn": self.turn_no}
+        self.record({"type": "recovery", **entry})
+        print(f"agy-holder: silent turn: {json.dumps(entry)}", file=sys.stderr)
+        try:
+            from .. import db, events, home
+
+            path = home.db_path(Path(self.spec["cluster_home"]))
+            if not path.is_file():
+                return
+            conn = db.connect(path, busy_deadline=RECORD_BUSY_S)
+            try:
+                with db.write(conn):
+                    row = conn.execute("SELECT order_id, role, task_id FROM sessions WHERE"
+                                       " session_id = ?", (self.spec["session_id"],)).fetchone()
+                    if row is not None:
+                        events.append_for_order(conn, "turn_recovery", row["order_id"],
+                                                session_id=self.spec["session_id"],
+                                                role=row["role"], task_id=row["task_id"],
+                                                **entry)
+            finally:
+                conn.close()
+        except Exception as e:  # noqa: BLE001 - the record is best effort, the recovery not
+            print(f"agy-holder: turn_recovery event not written: {e}", file=sys.stderr)
 
     def on_request(self, msg: dict[str, Any]) -> None:
         assert self.acp is not None
@@ -498,8 +624,13 @@ class Holder:
         args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
         turn = self.turn_no if self.turn else -1
         seen = self.first_seen.setdefault(tid, turn)
+        if self.turn and seen == turn and self.cancel_at is None:
+            self.heard = time.monotonic()  # agy's progress
         if self.stopping:
             why: str | None = "stopping"
+        elif self.cancel_at is not None:
+            # agy may cancel the call before it runs: an allow would have no hook entry
+            why = "the turn is being cancelled (silent turn)"
         elif seen != turn or not self.turn:
             why = "a tool call id seen in an earlier turn, or no turn running"
         else:
@@ -528,10 +659,21 @@ class Holder:
         kind = u.get("sessionUpdate")
         if self.loading:
             return  # the load's replay
-        if not self.turn:
+        tid = u.get("toolCallId")
+        late = kind == "tool_call_update" and tid in self.unfinished
+        if (late and u.get("status") in ("completed", "failed")) or kind == "tool_call":
+            # its ending (once), or a new start of its id: anything after either is reused
+            self.unfinished.discard(tid)
+        if not self.turn or late:
+            # (a call still running when a recovery cancelled its turn ends during the
+            # continued one: late, checked against its own turn. A new start of its id, or
+            # any other id of an earlier turn, is a reused id)
             if kind in ("tool_call", "tool_call_update"):
                 self.late_tool(u)
             return
+        if kind in PROGRESS and self.cancel_at is None:
+            self.silences = 0
+            self.heard = time.monotonic()
         if kind == "agent_message_chunk":
             content = u.get("content") or {}
             if isinstance(content, dict) and isinstance(content.get("text"), str):
@@ -583,7 +725,8 @@ class Holder:
             self.post_tool(u)
 
     def post_tool(self, u: dict[str, Any]) -> None:
-        """The canonical PostToolUse; mail it delivered is prompted (agy injects it)"""
+        """The canonical PostToolUse; mail it delivered is prompted (agy injects it), or kept
+        in the inbox while a cancel or a stop is underway"""
         try:
             tool, tool_input = agy.translate(u.get("name"), u.get("rawInput"))
         except ValueError:
@@ -597,42 +740,70 @@ class Holder:
             except (ValueError, KeyError, TypeError):
                 continue
             if isinstance(context, str) and context:
-                self.prompt(context)
+                if self.stopping or self.cancel_at is not None:
+                    agy.post(self.d, context)
+                else:
+                    self.prompt(context)
 
     def on_prompt_done(self, msg: dict[str, Any]) -> None:
         self.pending.discard(msg.get("id"))
         if "error" in msg:
             self.turn["failure"] = ("agy_turn_failed", json.dumps(msg["error"])[:300])
+        if (msg.get("result") or {}).get("stopReason") == "cancelled":
+            self.turn["cancelled"] = True
+        self.add_usage(msg)
+        if not self.pending:
+            self.end_turn()
+
+    def add_usage(self, msg: dict[str, Any]) -> None:
+        """A prompt's answer: its own usage, added to the turn's (agy's are not cumulative)"""
         usage = (msg.get("result") or {}).get("usage") or {}
         for k, v in usage.items():
             if isinstance(v, int) and not isinstance(v, bool):
                 self.turn["usage"][k] = self.turn["usage"].get(k, 0) + v
-        if not self.pending:
-            self.end_turn()
 
-    def end_turn(self) -> None:
-        """The turn's usage, its check (recorded and paused whether stopping or not), then
-        the Stop hook (skipped when stopping or failed)"""
-        t, s = self.turn, self.spec
+    def usage_entry(self, t: dict[str, Any]) -> None:
+        """The turn's one assistant entry, in Claude's transcript shape; its id is the
+        session's turn count, kept across holders, so no entry is counted twice"""
         u = t["usage"]
         n = int(self.state.get("turns") or 0) + 1
         self.save(turns=n)
         self.record({"type": "assistant", "message": {
-            "id": f"agy-{self.sid}-{n}", "model": s["model"], "role": "assistant",
+            "id": f"agy-{self.sid}-{n}", "model": self.spec["model"], "role": "assistant",
             "content": [{"type": "text", "text": "".join(t["text"])}],
             "usage": {"input_tokens": u.get("inputTokens", 0),
                       "output_tokens": u.get("outputTokens", 0),
                       "cache_read_input_tokens": u.get("cachedReadTokens", 0),
                       "cache_creation_input_tokens": u.get("cachedWriteTokens", 0)}}})
+
+    def end_turn(self) -> None:
+        """The turn's usage, its check (recorded and paused whether stopping or not), then
+        the Stop hook (skipped when stopping or failed)"""
+        t = self.turn
+        self.usage_entry(t)
+        self.turn = {}  # its entry is written: whatever happens next, it is never cut again
         failure = t["failure"] or self.check(t)
         if failure is None:
             failure = self.consistent()
-        self.turn = {}
         if failure is not None:
             self.fail(*failure)
-        if not self.stopping:
+        # a turn the holder cancelled for its silence (agy says `cancelled`; one that ended
+        # as the cancel went out is a turn end like any) goes on: no Stop and no `idle` (the
+        # session keeps working, in the store and here), and one prompt to continue
+        recovered = self.cancel_at is not None and bool(t.get("cancelled"))
+        quiet = self.cancel_quiet
+        self.cancel_at = None
+        self.cancel_quiet = self.cancel_limit = 0.0
+        if recovered:
+            self.unfinished |= {k for k, c in t["tools"].items()
+                                if c.get("status") not in ("completed", "failed")}
+        if not self.stopping and not recovered:
             self.hook("Stop", {})
-        self.save(status="idle")  # after Stop: `idle` here means the store has the turn's end
+        if not recovered or self.stopping:
+            self.save(status="idle")  # after Stop: the store has the turn's end
+        if recovered and not self.stopping:
+            self.silences += 1
+            self.prompt(CONTINUE.format(quiet=_duration(quiet)))
 
     def consistent(self) -> tuple[str, str] | None:
         """`consistency` as a failure, or None"""
@@ -677,12 +848,17 @@ class Holder:
             if key not in self.allowed:
                 return ("agy_unguarded_tool_call",
                         f"{name} {tid} ran without the holder's allow")
-            if not mine:
-                return "agy_hook_missing", f"{name} {tid} ran with no hook entry"
+            # a deny is evidence only that a failed call did not run (above): a call that ran
+            # needs the hook's force_ask
+            if "force_ask" not in mine:
+                return "agy_hook_missing", (f"{name} {tid} ran with no hook entry" if not mine
+                                            else f"{name} {tid} ran though the hook denied it")
         return None
 
     def hook_entries(self) -> list[tuple[str, str, str]]:
-        """`hooks.log`: (call id, tool, decision) per line, in order"""
+        """`hooks.log`: (call id, tool, decision) per line, in order; the wrapper's kept denies
+        taken into it first (`take_wrapper_denies`)"""
+        self.take_wrapper_denies()
         out: list[tuple[str, str, str]] = []
         try:
             for line in (self.d / "hooks.log").read_text().splitlines():
@@ -692,6 +868,32 @@ class Holder:
         except OSError:
             pass
         return out
+
+    def take_wrapper_denies(self) -> None:
+        """Each payload the hook's wrapper kept for a call it denied by itself
+        (`agy.WRAPPER_DENIED`: its deadline passed, `cluster agy-hook` gave no decision)
+        becomes that call's `deny` line in `hooks.log`, then is removed: the same evidence as
+        the hook's own deny, read by the same check, in the turn it is taken in. A payload with
+        no usable call id or tool name is removed and is no evidence"""
+        kept = self.d / agy.WRAPPER_DENIED
+        try:
+            real_dir = stat.S_ISDIR(os.lstat(kept).st_mode)  # a link is not followed
+        except OSError:
+            real_dir = False
+        for f in sorted(kept.iterdir()) if real_dir else []:
+            line = _denied_line(f)
+            if line is not None:
+                with open(self.d / "hooks.log", "a") as log:
+                    log.write(line)
+            _discard(f)
+
+    def sweep_hook_calls(self) -> None:
+        """At a turn's start the files of the hook's earlier wrappers (`hookcall.<pid>`,
+        `hookcall.<pid>.o`) are removed. One may still run (agy killed it at 30 s, or its call
+        was cancelled): its call was settled by the previous turn's check, and it then denies
+        a call that is over"""
+        for f in self.d.glob("hookcall.*"):
+            _discard(f)
 
     def ended(self, code: str, detail: str) -> None:
         """The holder ends on a failure (agy exited, a setup that failed, an error): a turn
@@ -735,11 +937,78 @@ class Holder:
             os.killpg(acp.p.pid, signal.SIGKILL)  # whatever of agy's group is left
         except OSError:
             pass
+        try:
+            self.cut_turn()
+        except Exception as e:  # noqa: BLE001 - its usage is lost; the stop still finishes
+            print(f"agy-holder: the cut turn's usage was not written: {e}", file=sys.stderr)
+
+    def cut_turn(self) -> None:
+        """A turn that ended without its last answer (a failure, a pause, a stop agy did not
+        answer), agy gone: the answers it sent before it ended are read (to its output's end),
+        then the usage it reported so far is the turn's assistant entry. None reported, no
+        entry: a count is never made up"""
+        acp, t = self.acp, self.turn
+        if acp is None or not t:
+            return
+        deadline = time.monotonic() + DRAIN_WAIT_S
+        while time.monotonic() < deadline:
+            try:
+                msg = acp.inbox.get(timeout=POLL_S)
+            except queue.Empty:
+                if acp.reader.is_alive():
+                    continue
+                break  # its output's end was read before
+            if msg is None:
+                break
+            if "method" not in msg and msg.get("id") in self.pending:
+                self.pending.discard(msg.get("id"))
+                self.add_usage(msg)
+        self.turn = {}
+        if t["usage"]:
+            self.usage_entry(t)
 
 
 def _plain_id(tid: str) -> str:
     """A sub-agent's call id over ACP is `<conversation>:<id>`; its hook payload has `<id>`"""
     return tid.rsplit(":", 1)[-1]
+
+
+def _duration(seconds: float) -> str:
+    """`12 min`, or `40 s` under a minute"""
+    return f"{int(seconds // 60)} min" if seconds >= 60 else f"{int(seconds)} s"
+
+
+#: A kept payload larger than this is no evidence (the call is flagged): the hook payload
+#: carries a write's whole content
+DENIED_MAX_BYTES = 4 << 20
+
+
+def _denied_line(f: Path) -> str | None:
+    """`hooks.log`'s line for a payload the wrapper kept: opened without following a link and
+    without blocking (a FIFO), a regular file only, at most `DENIED_MAX_BYTES`; its `toolCall`
+    id and name plain strings with no tab or line break"""
+    try:
+        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(DENIED_MAX_BYTES + 1)
+        if len(raw) > DENIED_MAX_BYTES:
+            return None
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    call = payload.get("toolCall") if isinstance(payload, dict) else None
+    tid = call.get("id") if isinstance(call, dict) else None
+    name = call.get("name") if isinstance(call, dict) else None
+    if not all(isinstance(x, str) and x and not set(x) & set("\t\r\n") for x in (tid, name)):
+        return None
+    return f"{tid}\t{name}\tdeny\n"
 
 
 def _discard(path: Path) -> None:

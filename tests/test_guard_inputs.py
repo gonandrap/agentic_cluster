@@ -38,7 +38,7 @@ def agy_envs(cluster_home: Path, home: Path) -> tuple[dict[str, str], dict[str, 
     spec = agy.VENDOR.compose(harness.load_default(), "worker",
                               _ctx(cluster_home, home)).settings
     command = json.loads(agy.hooks_json(spec))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
-    inner = shlex.split(shlex.split(command)[2].split("o=$(", 1)[1].split(" 2>/dev/null)")[0])
+    inner = shlex.split(shlex.split(command)[2].split("&& exec ", 1)[1].split(' <"$f"', 1)[0])
     argv = inner[inner.index("agy-hook") + 1:]
     flags = dict(zip(argv[::2], argv[1::2], strict=True))
     gate1 = agy.identity_env(flags["--home"], flags["--session"], flags["--role"],
