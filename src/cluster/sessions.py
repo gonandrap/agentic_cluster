@@ -88,7 +88,7 @@ from . import (
     vendors,
 )
 from .errors import Busy, StateChanged, VerbError
-from .orders import order_row
+from .orders import order_row, role_value
 
 #: Seconds a session without a process that we did not stop gets to come back by itself
 #: (step 6: the CLI restarted a killed session about 16 s later)
@@ -557,8 +557,10 @@ def spawn(conn: sqlite3.Connection, order_id: str, role: str, task_id: str | Non
           now: float | None = None, model: str | None = None,
           effort: str | None = None) -> sqlite3.Row:
     """Start the order's `role` session (for `task_id`; none for the lead) and return its row.
-    `model`/`effort` (a task's `task new --model/--effort`) win over the order's and the
-    role's; the effort must be one the order's vendor takes, the model a name it could take.
+    `model`/`effort` (a task's `task new --model/--effort`) win over the order's per-role
+    value (`--role-model/--role-effort`), which wins over the order's `--model/--effort`, which
+    wins over the bundle's role; the effort must be one the order's vendor takes, the model a
+    name it could take.
 
     Idempotent: while the order has a non-terminal session for this role and task, that one is
     returned; only the caller that claims an unrecorded row runs the CLI, so nothing is started
@@ -629,8 +631,10 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
-                     model or order["model"] or vendors.of(order).role_model(spec["model"]),
-                     effort or order["effort"] or spec["effort"], order["vendor"], ts))
+                     model or role_value(order, "role_models", role) or order["model"]
+                     or vendors.of(order).role_model(spec["model"]),
+                     effort or role_value(order, "role_efforts", role) or order["effort"]
+                     or spec["effort"], order["vendor"], ts))
             except sqlite3.IntegrityError:
                 continue
             row = session_row(conn, sid)

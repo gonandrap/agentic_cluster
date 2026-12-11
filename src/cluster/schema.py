@@ -7,11 +7,15 @@ ci_checks, paths, usage, args, result, payload`. Times are REAL Unix seconds.
 Version 2 (docs/vendors.md): `orders.vendor` and `sessions.vendor`, the session CLI, `claude`
 for every row from before. A fresh store runs every migration in turn, so it ends with the
 same schema as a migrated one.
+
+Version 3 (docs/client.md, "The order file"): `orders.role_models` and `orders.role_efforts`,
+a model and an effort per role (JSON objects `{role: value}`), NULL for an order that names
+none, every row from before among them.
 """
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 #: Version 1: every table the spec names, created in one migration
 V1: tuple[str, ...] = (
@@ -217,7 +221,13 @@ V2: tuple[str, ...] = (
     "ALTER TABLE sessions ADD COLUMN vendor TEXT NOT NULL DEFAULT 'claude'",
 )
 
-MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2}
+#: Version 3: a model and an effort per role on the order (docs/client.md)
+V3: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN role_models TEXT",
+    "ALTER TABLE orders ADD COLUMN role_efforts TEXT",
+)
+
+MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2, 3: V3}
 
 #: Indexes added within a schema version: no table or column changes, so the version stays and
 #: a store opens with or without them, by code from before or after. Each is created on open

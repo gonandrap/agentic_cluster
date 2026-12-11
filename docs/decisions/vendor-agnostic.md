@@ -14,11 +14,16 @@ existing client and order file keeps working. New refusals (`unknown_vendor`, `b
 only reachable by a client that names a vendor or an effort the vendor does not take.
 
 **V3. `vendor` is in `args_hash` only when it is not `claude`.** A replay of a push from before the
-option existed hashes as it did, and naming the default is the same push as leaving it out.
+option existed hashes as it did, and naming the default is the same push as leaving it out. The
+per-role values (`--role-model`, `--role-effort`) follow the same rule: in `args_hash` only when
+given, so a push without them hashes as it did before they existed.
 
 **V4. The effort is checked at push against the order's vendor (`bad_effort`).** Before, a bad
 effort was accepted at push and failed later at composition. `task new --effort` and a session's
-start check against the order's vendor too, with their existing `bad_args`.
+start check against the order's vendor too, with their existing `bad_args`. A per-role value
+(`--role-model`, `--role-effort`) is checked at push the same way: its effort with
+`effort_refusal` (`bad_effort`), its model with the vendor's `check_model` (`bad_args`), so an
+order that would not start is refused before it is held.
 
 ## The store
 
@@ -31,13 +36,15 @@ treat a missing column as `claude`.
 **V6. `sessions.claude_session_id` keeps its name.** Renaming a column costs a table rebuild and
 touches every reader; it holds the CLI's own session id.
 
-**V7. A schema bump is never rolled back by `cluster upgrade`.** The new code migrates the
-store on its first open, and the previous code refuses a newer store. So when the store's
-schema went up during an upgrade whose verify then fails, the rollback is refused and says so;
-the new code stays installed and running, with the commands to go back by hand. The store is
-copied with SQLite's backup API before the new code starts, but not restored automatically:
-between its start and the failed verify the new supervisor may have spawned sessions, merged or
-pushed, and a restored store would not know them.
+**V7. A schema bump is rolled back by `cluster upgrade` only when asked for and with a copy.**
+The new code migrates the store on its first open, and the previous code refuses a newer store.
+The store is copied with SQLite's backup API before the new code starts. A commit that raises
+the schema runs only with `--wait-quiet` or `--allow-schema-change`. With either flag and the
+copy present, when the store's schema went up and the verify then fails, the rollback switches
+back to the previous code and then restores the copy (`restored`); what the new code wrote since
+its start (sessions spawned, merges, pushes) is lost, and the report says so. Without either flag
+or without the copy, the rollback is refused (`schema_moved`): the new code stays installed and
+running, with the commands to go back by hand.
 
 ## The interface
 
@@ -315,9 +322,9 @@ may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone its
 **V26. agy sessions run on agy's own long-lived mode, `agy acp`, held by one thin process per
 session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
 stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
-into prompts, answers permission requests, writes the transcript and ends turns. It does not host
-several sessions, restart agy or snapshot process trees; it reads `ps` only for the start
-time of the one agy it recorded. Liveness is the flock on the
+into prompts, answers permission requests, writes the transcript, ends turns and cancels a
+silent one (V35). It does not host several sessions, restart agy or snapshot process trees;
+it reads `ps` only for the start time of the one agy it recorded. Liveness is the flock on the
 session's lock file, held by the holder and never passed to agy: agy hands the fds it
 inherits to its tools, which could then hold or release the lock. A holder that died may leave
 its agy running; the next holder ends that agy's process group (recorded with its leader's
@@ -327,9 +334,13 @@ next resume starts a new one, which loads the conversation (`session/load`).
 **V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
 `force_ask` makes agy send a permission request for the call, and the holder answers it with the
 guard's decision in-process, allowing only an explicit allow. agy fails open when the hook fails,
-so the permission request is the gate that holds. For the tools that do not ask without the hook
+so the permission request is the gate that holds. The hook is kept from failing open by timing
+out: its `/bin/sh` wrapper has its own deadline, counted from its own start, under agy's hook
+timeout, and denies when the deadline passes. A slow Python start cannot use up agy's 30 s
+before the guard's 8 s deadline even starts. A call the wrapper denied by itself is recorded as
+the hook's deny (`hooks.denied/`, taken into `hooks.log`), so it does not pause the order. For the tools that do not ask without the hook
 (in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
-when a call ran without the holder's allow or without a hook entry
+when a call ran without the holder's allow or without the hook's `force_ask` entry
 (`agy_unguarded_tool_call`, `agy_hook_missing`). An allow holds for one turn, one call id and
 one tool. A call counts as stopped by a gate only when agy also reports it did not run, in
 agy's own words for that gate, never by its status alone. The check runs on each call as its
@@ -340,7 +351,10 @@ end; vendors.md 4.2 lists what is fail-closed and what is not.
 prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
 fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `outputTokens`
 already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
-fields. The transcript is kept when the session directory is removed.
+fields. A turn cut short (a failure, a pause, a stop) still writes its entry, with the usage
+agy reported before it ended; none reported, no entry. Only agy's answers are read: the running
+prompt of an agy that was killed is lost, never estimated (vendors.md 4.3). The transcript is
+kept when the session directory is removed.
 
 **V29. One failure path, first failure wins, the pause is separate.** Every exit path of the
 holder (a turn's end, a call as it arrives, a late call, a malformed request, a root or a
@@ -402,3 +416,32 @@ the same items unread (the lead's digest cursor did not move) doubles that wait,
 `lead_unread_s`; reading them starts over. So a lead that ignores its items costs a turn per
 30 s, 60 s, 120 s, ... instead of one per tick. A resume of a live idle agy session only adds to
 its inbox (`live_resume` True), so a wake does not restart agy.
+
+**V35. A silent turn is cancelled through ACP and continued; only an agy that ignores the cancel
+is ended.** agy's model request has no deadline, and agy offers none to set. A network drop
+left a turn `busy` for 2 hours with nothing on the ACP stream, and the stall nudge, being mail,
+only queued into that turn. The holder watches each turn: a prompt pending and no progress from
+agy (text, a thought, a plan, a tool call, a permission request; never `usage_update` or a
+prompt's answer, which agy sends with its request hung) for `turn_silence_s` (default 10 min) is
+a silent turn; with a tool call of the turn not ended, for `turn_tool_silence_s` (60 min). It
+sends `session/cancel` first, which agy answers at once even with its request hung (probe, agy
+1.5.28) and which keeps the conversation, then records the recovery (the event waits at most
+2 s for the store), and on agy's `cancelled` prompts the session to continue. Each recovery
+of the same silence doubles the limit up to 60 min; agy's progress resets it. agy that does not
+answer the cancel in `turn_cancel_wait_s` (30 s) is ended (`agy_unresponsive`), and the
+supervisor resumes the session as after any agy exit.
+
+Why cancel-and-continue and not a restart, nor waiting for the network: a cancel is agy's own
+mechanism and costs only the model request in flight, so a session that would recover by
+itself (as the hung one did, 2 minutes after the network came back) loses nothing it would
+have kept. A restart while the network is down risks the new holder's start (`session/load`,
+under `SETUP_TIMEOUT_S`) and a respawn of the role's few; it is kept for an agy that no longer
+answers the protocol. Waiting while the network is known to be down needs a network probe of
+the holder's own, and the supervisor's `queue_error` fetch failures are another host's view:
+the backoff bounds the cost of an outage instead (one cancel per hour). A continue sent while
+the network is still down does not make it worse: agy keeps it pending and answers once the
+network is back, and never answers it with an error (probe), so no recovery pauses the order.
+A tool call not ended gets the hour, not the 10 minutes: agy runs a call past 10 s in the
+background and the model waits on it in silence (142 s for a 150 s `sleep`, probe), so a long
+build or test run is never taken for a hang; the cost is that a hang during such a call, or a
+call announced and never run, is caught at the hour.
