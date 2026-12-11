@@ -130,10 +130,13 @@ differs (`EOF x`, `  EOF` after `<<-`, which strips tabs only) or is missing, or
 right after `<<EOF`. bash and zsh read its body to the end of the text and run the line, so a
 mention scan of the unparsed text (what such a line got before) let a write through to a target
 it could not read (`cat > ${X:-.claude}/settings.json <<EOF ... EOF x`). The delimiter gets
-quote removal only (no parameter, command or tilde expansion; `$"..."` and substitutions in it
-are refused as `zsh_syntax`), and an unquoted body joins `\<newline>` before comparing against
-the delimiter, as both shells do. This is the same at any depth (`bash -c '...'`). A
-here-string (`<<<`) is not a here-document.
+quote removal only (no parameter, command or tilde expansion; `$'...'`, `$"..."` and
+substitutions in it are refused as `zsh_syntax`), `<<-` strips leading tabs on body lines as
+fed to a nested command, and a terminator split or prefixed across `\<newline>` in an unquoted
+body (or a tab after `\<newline>` under `<<-`) is refused (`zsh_syntax`), where bash, zsh and
+dash diverge. `$'...'` octal escapes mask to 8 bits and raw hex/octal bytes `0` or `>= 0x80`
+become unknown (`OPAQUE`). This is the same at any depth (`bash -c '...'`). A here-string
+(`<<<`) is not a here-document.
 
 **V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, an expansion among git's
 options and an expansion before gh's command are refused (`git_unreadable`, `gh_unreadable`): the
@@ -208,7 +211,8 @@ places are also compared by their own real paths, for refusing only, so a home r
 link keeps its guards. A write target is also judged with only its parent resolved, plus its last
 name, whatever the name as written gives: `mv`, `ln -sf` and `rm` act on the last component
 itself. So with `/tmp/o -> ~` and `~/.bashrc -> /tmp/t`, `mv /tmp/a /tmp/o/.bashrc` is the home's
-`.bashrc` (`write_outside`), not the temp file it points to; the same through `<worktree>/o -> ~`. `$TMPDIR` is a write area only when it is the user's own private
+`.bashrc` (`write_outside`), not the temp file it points to; the same through `<worktree>/o -> ~`
+or a write glob (`<area>/[o]/.bashrc`, `<area>/[o]/.new_zshrc`). `$TMPDIR` is a write area only when it is the user's own private
 directory (no link, the user's, writable by no one else) outside the session's places and the
 cluster home. A temporary root never covers the cluster home: one made under `/tmp` (Linux) keeps
 its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see

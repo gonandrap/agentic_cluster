@@ -175,10 +175,15 @@ def test_an_unclosed_heredoc_is_refused(w, command):
     "cat > out.txt <<-EOF\n\thi\n\tEOF\n",
     "cat > out.txt <<'EOF'\nEOF x\nEOF\n",
     "cat > out.txt <<\\EOF\nEOF x\nEOF\n",
-    "cat > out.txt <<$'EOF'\nhi\nEOF\n",
     "X=EOF\ncat > out.txt <<$X\nhi\n$X\n",
     "cat > out.txt <<~\nhi\n~\n",
     "cat > out.txt <<EOF\nhi \\\\\nEOF\n",
+    "cat > out.txt <<EOF\nhello \\\nworld\nEOF\n",
+    "(cat <<EOF) > out.txt\nhi\nEOF\n",
+    "if cat > out.txt <<EOF; then echo ok > out.txt; fi\nhi\nEOF\n",
+    "cat > out.txt <<A; cat >> out.txt <<B\na\nA\nb\nB\n",
+    "cat <<EOF| grep -q hi\nhi\nEOF\n",
+    "case x in x) cat > out.txt <<EOF;; esac\nhi\nEOF\n",
     "cat <<A > out.txt <<B\na\nA\nb\nB\n",
     "cat <<< hi > out.txt",
     "cat <<<EOF > out.txt",       # a here-string, not a here-document named `<EOF`
@@ -197,10 +202,48 @@ def test_heredoc_delimiter_and_line_continuation_match_the_shells(w):
     # lines: neither lets an earlier line close the body and throw the rest to a mention scan
     assert w.bash("X=FOO\ncat <<$X\nFOO\n'\n$X\necho hi > ~/.zshrc\n") == "write_outside"
     assert w.bash("cat <<~\n" + str(w.home) + "\n'\n~\necho hi > ~/.zshrc\n") == "write_outside"
-    assert w.bash("cat <<EOF\nhello \\\nEOF\n'\nEOF\necho hi > ~/.zshrc\n") == "write_outside"
-    assert w.bash("cat <<EOF\nhi\nEO\\\nF\ngit push origin main\nEOF\n") == "push_other_branch"
+    assert w.bash("cat <<EOF\nhello \\\nEOF\n'\nEOF\necho hi > ~/.zshrc\n") in (
+        "write_outside", "zsh_syntax")
+    assert w.bash("cat <<EOF\nhi\nEO\\\nF\ngit push origin main\nEOF\n") == "zsh_syntax"
     assert w.bash('cat <<$"EOF"\nhi\nEOF\n') == "zsh_syntax"
     assert w.bash("cat <<$(echo EOF)\nhi\n$(echo EOF)\n") == "zsh_syntax"
+    assert w.bash("cat <<$'EOF'\nhi\nEOF\n") == "zsh_syntax"
+    assert w.bash("cat <<$'\\505\\517\\506'\nhi\nEOF\n") == "zsh_syntax"
+    assert w.bash("cat <<$'\\xc3\\xa9'\nhi\né\n") == "zsh_syntax"
+
+
+def test_heredoc_adversarial_review_smuggles_are_refused(w):
+    # Blocker 1: `<<EOF;` must not glue `;` onto `word.raw` (`"EOF;"`): `EOF` closes `<<EOF`
+    # and the smuggled `echo PWNED > ~/.claude/settings.json` is judged as a command
+    assert w.bash(
+        "cat >/dev/null <<EOF; true\nEOF;\ncat >/dev/null <<'true'\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\ntrue") == "claude_settings"
+    # Blocker 2a: `<<-EOF` with `\<newline>\tEOF` closes in bash and stays open in zsh
+    assert w.bash(
+        "cat >/dev/null <<-EOF\n\\\n\tEOF\ncat >/dev/null <<'true'\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\ntrue") == "zsh_syntax"
+    # Blocker 2b: `<<EOF` with `EO\<newline>F` closes in bash/zsh and stays open in dash
+    assert w.bash(
+        "cat >/dev/null <<EOF\nEO\\\nF\ncat >/dev/null <<'true'\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\ntrue") == "zsh_syntax"
+    # Blocker 2c: `<<EOF` with `hello \<newline>EOF` closes in dash and stays open in bash/zsh
+    assert w.bash(
+        "sh -c 'cat >/dev/null <<EOF\nhello \\\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\nEOF'") == "zsh_syntax"
+    # Blocker 3: `<<-'OUTER'` strips leading `\t` from body lines fed to nested bash
+    assert w.bash(
+        "bash <<-'OUTER'\n\tcat >/dev/null <<'true'\n\ttrue\n"
+        "\techo PWNED > ~/.claude/settings.json\ntrue\nOUTER") == "claude_settings"
+    # Blocker 4: `$'...'` octal >= \400 masks `& 0xff` (`git push origin main`), and raw bytes
+    # >= 0x80 or 0 become OPAQUE in both `ansi_c` and `decode_escapes`
+    assert w.bash("$'\\547\\551\\564' $'\\560\\565\\563\\550' origin main") == "git_unreadable"
+    assert w.bash("$'\\547\\551\\564' push origin main") == "push_other_branch"
+    assert w.bash(
+        'eval "$(printf \'\\547\\551\\564 \\560\\565\\563\\550 origin main\')"'
+    ) == "push_other_branch"
+    assert hook_shell.OPAQUE in hook_shell.parse("echo $'\\xc3\\xa9'").commands[0].words[1].text
+    assert hook_shell.OPAQUE in guards.decode_escapes("\\xc3\\xa9")
+    assert hook_shell.OPAQUE in guards.decode_escapes("\\400")
 
 
 # -- git's and gh's verb must be a plain word

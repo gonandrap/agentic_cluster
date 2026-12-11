@@ -322,8 +322,8 @@ class _Lexer:
                 self.pending_redirect = op
             self.i += len(op)
             return
-        self.i += len(op)
         self.end_command(op)
+        self.i += len(op)
 
     def after_keywords(self) -> bool:
         """A `(` that starts a command after reserved words only (`if (`, `while (`, `! (`,
@@ -464,11 +464,9 @@ class _Lexer:
                 if e in _ANSI:
                     out.append(_ANSI[e])
                     self.i += 2
-                elif m and e == "x":
-                    out.append(chr(int(m.group(1), 16)))
-                    self.i += 1 + len(m.group(0))
                 elif m:
-                    out.append(chr(int(m.group(1), 8)))
+                    v = int(m.group(1), 16 if e == "x" else 8) & 0xFF
+                    out.append(chr(v) if 0 < v < 0x80 else OPAQUE)
                     self.i += 1 + len(m.group(0))
                 else:
                     out.append(OPAQUE)  # \u, \c...: not worth decoding; unknown
@@ -555,14 +553,18 @@ class _Lexer:
         while self.heredocs:
             delim, strip, expand, cmd = self.heredocs.pop(0)
             lines: list[str] = []
+            src_lines: list[str] = []
             found = False
+            split_delim = False
             while self.i < self.n:
                 start = self.i
                 end = self.s.find("\n", self.i)
                 seg = self.s[self.i:] if end < 0 else self.s[self.i:end]
                 self.i = self.n if end < 0 else end + 1
                 parts = [seg]
-                # an unquoted body joins `\<newline>` before comparing against `delim`
+                # an unquoted body joins `\<newline>` in bash and zsh, not in dash: a terminator
+                # split or prefixed across `\<newline>`, or a tab after `\<newline>` under `<<-`,
+                # reads differently across shells and is refused
                 while expand and end >= 0 and (len(seg) - len(seg.rstrip("\\"))) % 2 == 1:
                     parts[-1] = seg[:-1]
                     if self.i >= self.n:
@@ -572,20 +574,32 @@ class _Lexer:
                     seg = self.s[self.i:] if end < 0 else self.s[self.i:end]
                     self.i = self.n if end < 0 else end + 1
                     parts.append(seg)
-                logical = "".join(parts)
-                if (logical.lstrip("\t") if strip else logical) == delim:
+                if len(parts) > 1:
+                    if strip and any(p.startswith("\t") for p in parts[1:]):
+                        raise ZshSyntax("a tab after a line continuation in `<<-`")
+                    logical = "".join(parts)
+                    if delim in (logical, logical.lstrip("\t") if strip else logical,
+                                 "".join(p.lstrip("\t") for p in parts) if strip else logical):
+                        raise ZshSyntax("a line continuation in a here-document terminator")
+                    if (parts[-1].lstrip("\t") if strip else parts[-1]) == delim:
+                        split_delim = True
+                elif (seg.lstrip("\t") if strip else seg) == delim:
                     found = True
                     break
-                lines.append(self.s[start:self.i - (1 if end >= 0 else 0)])
+                raw_line = self.s[start:self.i - (1 if end >= 0 else 0)]
+                src_lines.append(raw_line)
+                lines.append(raw_line.lstrip("\t") if strip else raw_line)
             if not found:
                 raise UnclosedHeredoc(f"here-document not closed by {delim!r}")
+            if split_delim:
+                raise ZshSyntax("a here-document terminator after a line continuation")
             body = "\n".join(lines)
             # the shell's backslash step in an unquoted delimiter's body: `\$`, `\``, `\\`
             # and a line continuation
             cmd.heredocs.append(re.sub(r"\\([$`\\])|\\\n", lambda m: m.group(1) or "", body)
                                 if expand else body)
             cmd.heredoc_live.append(re.sub(r"\\.", "", body, flags=re.S) if expand else "")
-            cmd.heredoc_src.append(body)
+            cmd.heredoc_src.append("\n".join(src_lines))
             # `\$[` is a literal `$[` in an unquoted here-document; `\\$[` is not
             if expand and ZSH_DOLLAR.search(re.sub(r"\\.", "", body, flags=re.S)):
                 raise ZshSyntax("a zsh expansion in a here-document")
@@ -628,13 +642,8 @@ def _heredoc_delim(raw: str) -> tuple[str, bool]:
                     out.append(raw[i])
                     i += 1
             i += 1
-        elif raw.startswith("$'", i):
-            sub = _Lexer(raw[i + 2:], {}, frozenset())
-            out.append(sub.ansi_c())
-            quoted = True
-            i += 2 + sub.i
-        elif raw.startswith(('$"', "$(", "${"), i) or c == "`":
-            raise ZshSyntax("a substitution or `$\"...\"` in a here-document delimiter")
+        elif raw.startswith(("$'", '$"', "$(", "${"), i) or c == "`":
+            raise ZshSyntax("a substitution or `$'...'` / `$\"...\"` in a here-document delimiter")
         else:
             out.append(c)
             i += 1

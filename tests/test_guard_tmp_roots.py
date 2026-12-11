@@ -177,17 +177,28 @@ def test_a_link_out_of_the_write_area_and_back_into_a_temp_root_stays_outside(la
     edit = guards.decide("Edit", {"file_path": rc, "old_string": "a", "new_string": "b"}, c)
     assert edit.refusal and edit.refusal.rule == "write_outside"
     for command in (f"mv {tmp}/a {rc}", f"ln -sf {tmp}/a {rc}", f"rm {rc}", f"unlink {rc}",
-                    f"sed -i '' s/a/b/ {rc}", f"cp -f {tmp}/a {rc}", f"echo x > {rc}"):
+                    f"sed -i '' s/a/b/ {rc}", f"cp -f {tmp}/a {rc}", f"echo x > {rc}",
+                    f"mv {tmp}/a {area}/[o]/.bashrc", f"rm {area}/[o]/.bashrc",
+                    f"echo evil > {area}/[o]/.bashrc", f"echo evil > {area}/[o]/.new_zshrc",
+                    f"mv {tmp}/a {area}/[o]/"):
         assert _bash(command, c) == "write_outside", command
-    # a guarded dir that is itself a link into temp (`~/.claude -> <tmp>/cdir`), with its
-    # settings file linking on to `<tmp>/t`, still refuses through `<area>/o/.claude/settings.json`
-    Path(tmp, "cdir").mkdir(exist_ok=True)
-    Path(tmp, "cdir", "settings.json").symlink_to(f"{tmp}/t")
-    Path(home, ".claude").rmdir()
-    Path(home, ".claude").symlink_to(f"{tmp}/cdir")
+    # `..` before a glob after a link (`<tmp>/lnk/../[.]bashrc` with `lnk -> home/sub`)
+    Path(home, "sub").mkdir(exist_ok=True)
+    Path(area, "lnk").symlink_to(f"{home}/sub")
+    assert _bash(f"echo evil > {area}/lnk/../[.]bashrc", c) == "write_outside"
+    assert _bash(f"echo evil > {area}/lnk/../[.]new_zshrc", c) == "write_outside"
+    # a guarded dir not matched by component name anywhere (`~/.config/git -> <wt>/gdir`),
+    # with `ignore -> <tmp>/t`, directly exercises `_real_rule(parent)` + `ctx.guarded_real`
+    # (`parent` is `<wt>/gdir/ignore`, which `path_rule` alone would allow)
+    Path(c.cwd, "gdir").mkdir(parents=True, exist_ok=True)
+    Path(c.cwd, "gdir", "ignore").symlink_to(f"{tmp}/t")
+    Path(home, ".config").mkdir(exist_ok=True)
+    Path(home, ".config", "git").symlink_to(f"{c.cwd}/gdir")
+    guards._place_realpath.cache_clear()
     c2 = _ctx(layout)
-    assert _write(f"{area}/o/.claude/settings.json", c2) == "claude_settings"
-    assert _bash(f"mv {tmp}/a {area}/o/.claude/settings.json", c2) == "claude_settings"
+    assert _write(f"{area}/o/.config/git/ignore", c2) == "git_global_config"
+    assert _bash(f"mv {tmp}/a {area}/o/.config/git/ignore", c2) == "git_global_config"
+    assert _bash(f"mv {tmp}/a {area}/[o]/.config/git/ignore", c2) == "git_global_config"
     # the write area's own files stay writable
     assert _bash(f"echo x > {area}/ok", c2) is None
 

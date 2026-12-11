@@ -945,17 +945,18 @@ def _reaches(pattern: tuple[str, ...], guarded: tuple[str, ...], ancestors: bool
     return m(0, 0)
 
 
-def _glob_walk(p: str) -> Iterable[str]:
+def _glob_walk(p: str, create: bool = False) -> Iterable[str]:
     """What an absolute glob matches on disk, as the shell expands it, every directory entry
     it lists paid from the walk budget: `*`, `?`, `[...]` within a component (a leading
     wildcard skips dotfiles); zsh's `**` any number of directories, not through links, and
-    `***` through links"""
+    `***` through links. With `create`, non-existent literal components after a matched
+    directory are yielded too so a write through `<area>/[o]/.new_zshrc` is judged"""
     comps = p.split("/")
     todo: list[tuple[str, int]] = [("", 1)]
     while todo:
         base, i = todo.pop()
         if i >= len(comps):
-            if os.path.lexists(base or "/"):
+            if create or os.path.lexists(base or "/"):
                 yield base or "/"
             continue
         c = comps[i]
@@ -1023,7 +1024,11 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
     # the shell's own expansion: each match by its real path (a link among the matches or
     # in a matched directory leads elsewhere); one real path per directory and per link
     parents: dict[str, str] = {}
-    for match in _glob_walk(p):
+    for match in _glob_walk(p, create=write):
+        if write:
+            rule = _write_target_rule(_norm(match), match, ctx)
+            if rule:
+                return rule
         head, _, name = match.rpartition("/")
         if head not in parents:
             parents[head] = _realpath(head or "/")
@@ -1055,24 +1060,33 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
         return None
     for variant in [text]:
         p = _resolve(variant, cwd)
-        if glob and any(ch in p for ch in "*?["):
-            rule = _glob_rule(p, ctx, cwd, write)
-            if rule:
-                return rule
-            rx = _glob_regex(p.replace(OPAQUE, "*"))
-            for probe in _probes(ctx, cwd):
-                if rx.fullmatch(probe):
-                    rule = path_rule(probe, ctx, write)
-                    if rule:
-                        return rule
-            if write:
-                cut = min(p.find(c) for c in "*?[" if c in p)
-                prefix = p[:cut].rsplit("/", 1)[0] or "/"
-                rule = _write_target_rule(prefix, prefix, ctx)
+        raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
+        if glob and any(ch in raw for ch in "*?["):
+            pats = tuple(dict.fromkeys(x for x in (p, raw)
+                                       if x.startswith("/") and any(ch in x for ch in "*?[")))
+            for pat in pats:
+                rule = _glob_rule(pat, ctx, cwd, write)
                 if rule:
                     return rule
+            for pat in pats or (p,):
+                rx = _glob_regex(pat.replace(OPAQUE, "*"))
+                for probe in _probes(ctx, cwd):
+                    if rx.fullmatch(probe):
+                        rule = path_rule(probe, ctx, write)
+                        if rule:
+                            return rule
+            if write:
+                if not any(ch in p for ch in "*?["):
+                    rule = _write_target_rule(p, p, ctx)
+                    if rule:
+                        return rule
+                for pat in pats:
+                    cut = min(pat.find(c) for c in "*?[" if c in pat)
+                    prefix = pat[:cut].rsplit("/", 1)[0] or "/"
+                    rule = _write_target_rule(_norm(prefix), prefix, ctx)
+                    if rule:
+                        return rule
             continue
-        raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
         if write:
             rule = _write_target_rule(p, raw, ctx)
         else:
@@ -1732,10 +1746,15 @@ def decode_escapes(text: str) -> str:
     """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`"""
     def one(m: re.Match[str]) -> str:
         e = m.group(1)
-        if e[0] in "xuU":
-            return chr(int(e[1:], 16))
+        if e[0] == "x":
+            v = int(e[1:], 16)
+            return chr(v) if 0 < v < 0x80 else OPAQUE
+        if e[0] in "uU":
+            v = int(e[1:], 16)
+            return chr(v) if 0 < v <= 0x10FFFF and not (0xD800 <= v <= 0xDFFF) else OPAQUE
         if e[0] in "01234567":
-            return chr(int(e, 8) & 0x10FFFF)
+            v = int(e, 8) & 0xFF
+            return chr(v) if 0 < v < 0x80 else OPAQUE
         return _SIMPLE_ESCAPES[e]
     return _ESCAPE.sub(one, text)
 
@@ -2872,7 +2891,7 @@ class _Checker:
                 continue
             positionals.append(w)
             j += 1
-        if any(OPAQUE in w.text or "$" in w.raw or "`" in w.raw for w in positionals):
+        if any(OPAQUE in w.text or "$" in w.expanding or "`" in w.expanding for w in positionals):
             return Refusal("push_unreadable", "an expansion in the push arguments")
         refspecs = positionals if remote_given else positionals[1:]
         if not remote_given and positionals and positionals[0].text != "origin":
