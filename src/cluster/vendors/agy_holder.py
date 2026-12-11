@@ -385,6 +385,7 @@ class Holder:
         g = agy.gemini_dir(self.d)
         (g / "config").mkdir(parents=True, exist_ok=True)
         (g / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        (self.d / agy.WRAPPER_DENIED).mkdir(exist_ok=True)  # the hook's wrapper writes there
         files = self.config_files()
         for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
             files[name].write_text(text)
@@ -521,6 +522,7 @@ class Holder:
             self.turn_no += 1
             self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None,
                          "no": self.turn_no}
+            self.sweep_hook_calls()
             self.hooks_mark[self.turn_no] = len(self.hook_entries())
             self.save(status="busy")
         self.record({"type": "user", "message": {"role": "user", "content": text}})
@@ -846,12 +848,17 @@ class Holder:
             if key not in self.allowed:
                 return ("agy_unguarded_tool_call",
                         f"{name} {tid} ran without the holder's allow")
-            if not mine:
-                return "agy_hook_missing", f"{name} {tid} ran with no hook entry"
+            # a deny is evidence only that a failed call did not run (above): a call that ran
+            # needs the hook's force_ask
+            if "force_ask" not in mine:
+                return "agy_hook_missing", (f"{name} {tid} ran with no hook entry" if not mine
+                                            else f"{name} {tid} ran though the hook denied it")
         return None
 
     def hook_entries(self) -> list[tuple[str, str, str]]:
-        """`hooks.log`: (call id, tool, decision) per line, in order"""
+        """`hooks.log`: (call id, tool, decision) per line, in order; the wrapper's kept denies
+        taken into it first (`take_wrapper_denies`)"""
+        self.take_wrapper_denies()
         out: list[tuple[str, str, str]] = []
         try:
             for line in (self.d / "hooks.log").read_text().splitlines():
@@ -861,6 +868,32 @@ class Holder:
         except OSError:
             pass
         return out
+
+    def take_wrapper_denies(self) -> None:
+        """Each payload the hook's wrapper kept for a call it denied by itself
+        (`agy.WRAPPER_DENIED`: its deadline passed, `cluster agy-hook` gave no decision)
+        becomes that call's `deny` line in `hooks.log`, then is removed: the same evidence as
+        the hook's own deny, read by the same check, in the turn it is taken in. A payload with
+        no usable call id or tool name is removed and is no evidence"""
+        kept = self.d / agy.WRAPPER_DENIED
+        try:
+            real_dir = stat.S_ISDIR(os.lstat(kept).st_mode)  # a link is not followed
+        except OSError:
+            real_dir = False
+        for f in sorted(kept.iterdir()) if real_dir else []:
+            line = _denied_line(f)
+            if line is not None:
+                with open(self.d / "hooks.log", "a") as log:
+                    log.write(line)
+            _discard(f)
+
+    def sweep_hook_calls(self) -> None:
+        """At a turn's start the files of the hook's earlier wrappers (`hookcall.<pid>`,
+        `hookcall.<pid>.o`) are removed. One may still run (agy killed it at 30 s, or its call
+        was cancelled): its call was settled by the previous turn's check, and it then denies
+        a call that is over"""
+        for f in self.d.glob("hookcall.*"):
+            _discard(f)
 
     def ended(self, code: str, detail: str) -> None:
         """The holder ends on a failure (agy exited, a setup that failed, an error): a turn
@@ -943,6 +976,39 @@ def _plain_id(tid: str) -> str:
 def _duration(seconds: float) -> str:
     """`12 min`, or `40 s` under a minute"""
     return f"{int(seconds // 60)} min" if seconds >= 60 else f"{int(seconds)} s"
+
+
+#: A kept payload larger than this is no evidence (the call is flagged): the hook payload
+#: carries a write's whole content
+DENIED_MAX_BYTES = 4 << 20
+
+
+def _denied_line(f: Path) -> str | None:
+    """`hooks.log`'s line for a payload the wrapper kept: opened without following a link and
+    without blocking (a FIFO), a regular file only, at most `DENIED_MAX_BYTES`; its `toolCall`
+    id and name plain strings with no tab or line break"""
+    try:
+        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(DENIED_MAX_BYTES + 1)
+        if len(raw) > DENIED_MAX_BYTES:
+            return None
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    call = payload.get("toolCall") if isinstance(payload, dict) else None
+    tid = call.get("id") if isinstance(call, dict) else None
+    name = call.get("name") if isinstance(call, dict) else None
+    if not all(isinstance(x, str) and x and not set(x) & set("\t\r\n") for x in (tid, name)):
+        return None
+    return f"{tid}\t{name}\tdeny\n"
 
 
 def _discard(path: Path) -> None:

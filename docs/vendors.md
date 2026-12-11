@@ -84,6 +84,8 @@ writes; a session never needs its own gemini dir through a tool):
 | `inbox/` | one file per message for the session |
 | `stop` | asks the holder to stop |
 | `hooks.log` | per tool call the PreToolUse hook saw: its id, tool and the hook's decision |
+| `hooks.denied/` | made by the holder at its setup: the payload of each call the hook's `/bin/sh` wrapper denied by itself (its deadline passed, or `cluster agy-hook` gave no decision); the holder takes each into `hooks.log` as that call's `deny` and removes it |
+| `hookcall.<pid>`, `hookcall.<pid>.o` | a running hook wrapper's payload and answer; removed by the wrapper, or by the holder at a turn's start |
 | `gemini/` | agy's `--gemini-dir`: `config/hooks.json`, `antigravity-cli/settings.json`, agy's conversations |
 
 The canonical transcript is `<CLUSTER_HOME>/agy/<cluster_id>/transcripts/<session_id>.jsonl`. It is
@@ -179,14 +181,16 @@ The holder:
 - **Turn end.** The last `session/prompt` response ends the turn:
   - the turn's usage goes to the transcript as one assistant entry (4.3);
   - the per-turn check runs. Every tool call agy reported, whatever its status, must have had
-    the holder's allow of that turn, id and tool (else `agy_unguarded_tool_call`) and a hook
-    entry of that turn, id and tool (else `agy_hook_missing`). A sub-agent's call id is
-    `<conversation>:<id>` over ACP and `<id>` in the hook payload; both match. A call id agy
+    the holder's allow of that turn, id and tool (else `agy_unguarded_tool_call`) and the
+    hook's `force_ask` entry of that turn, id and tool (else `agy_hook_missing`: no entry,
+    or only a `deny`, which is evidence only that a failed call did not run). A sub-agent's
+    call id is `<conversation>:<id>` over ACP and `<id>` in the hook payload; both match. A call id agy
     used in an earlier turn is `agy_tool_call_reused`. Exempt are only the calls a gate is
     known to have stopped: status `failed`, not allowed, and either the holder rejected its
     permission request and the `rawOutput` is agy's reject text (`permission
     check failed for <tool> ...: user denied permission for ...`), or the cluster's hook denied
-    it (the hook's own `deny` in `hooks.log`) and the `rawOutput` starts with agy's hook-denied
+    it (the hook's own `deny` in `hooks.log`, the wrapper's own deny taken into it from
+    `hooks.denied/`) and the `rawOutput` starts with agy's hook-denied
     text, `tool call denied by pre-tool hook: `. A call that ran has a structured `{output,
     exit_code}`; a rejected or denied call that reports having run fails the check. A prompt
     answered with an error is `agy_turn_failed`;
@@ -301,10 +305,61 @@ no process outside agy's process group, and never restarts agy itself.
 
 `force_ask` makes agy ask permission for every call the hook lets through. So every call that
 runs was allowed twice by the same guard. agy fails open when the hook fails (exit code, timeout,
-bad output); `cluster agy-hook` has the guard's hard deadline (8 s, under agy's 30 s hook timeout)
-and prints a deny when it passes, stdin read included. Its `/bin/sh` wrapper passes exactly one
-line, a `deny` or a `force_ask`; anything else (no output, an allow, a second line) becomes its
-deny. agy 1.5.27's rule pattern lists eight kinds (`command`, `read_file`, `write_file`,
+bad output). Two deadlines keep the hook inside agy's 30 s timeout:
+
+- `cluster agy-hook` has the guard's hard deadline (8 s) and prints a deny when it passes, stdin
+  read included. That clock starts only once Python is up and the package is imported.
+- The `/bin/sh` wrapper has its own deadline (`agy.HOOK_WRAPPER_S`, 15 s), counted from its own
+  start, Python's start included. It keeps the payload in a file of the session directory
+  (`hookcall.<pid>`) while `cluster agy-hook` reads it, and takes the answer from another file
+  (`hookcall.<pid>.o`), not a pipe. It waits only for the hook's own process, so a process the
+  hook left behind cannot hold it past the deadline. When the deadline passes it kills
+  `cluster agy-hook` and prints its deny.
+
+15 s is half of agy's timeout. The hook keeps its full 8 s after a start of up to 7 s, and the
+wrapper's own work after the deadline has 15 s on a loaded machine. That work is builtins and one
+`mv`: the answer is read with `read`, and `hooks.denied/` is made by the holder at its setup.
+
+No failure may end the wrapper with no output, since agy fails open on that. A POSIX shell (dash,
+bash as `sh`) exits on a failed redirection of a special builtin (`:`, `exec`). So the wrapper
+empties its files with `true` and passes agy's stdin on through a group's redirection. With the
+session directory gone, or stdin closed, it still prints its deny.
+
+The wrapper empties both of its files before the hook starts, and runs the hook only if that
+worked. So an answer left by an earlier wrapper with the same pid, one agy killed, is never read
+as this call's. The holder removes leftover `hookcall.*` files at each turn's start. A wrapper of
+an earlier call may still run then: one agy killed at 30 s leaves its hook and killer running
+until the deadline, and a call cancelled mid-hook leaves its wrapper running. The previous
+turn's check already settled those calls, so the sweep removes nothing a check still reads; such
+a wrapper then finds no answer and denies a call that is already over.
+
+The killer kills the hook by pid. That pid cannot be reused while the hook is an unreaped child of
+the wrapper, and the killer is ended right after the wrapper's `wait` reaps it. If the wrapper
+itself is killed before the deadline (agy at 30 s), the hook is reaped by init when it exits.
+The killer still sends `kill -9 <pid>` at the deadline, so that pid could have been reused for up
+to 15 s. Both cases need the pid space to wrap around in that window. This is an accepted risk.
+
+The wrapper takes exactly one line from the hook, a `deny` or a `force_ask`. Anything else (no
+output, an allow, a second line, a byte that is not printable ASCII such as a CR, a killed hook)
+becomes its deny. It answers a `force_ask` with its own fixed line and passes on only the hook's
+`deny` line, which carries the guard's reason. A call it denied by itself has no line in
+`hooks.log`, so the wrapper moves that call's payload into `hooks.denied/<pid>`. The holder takes
+it into `hooks.log` as the call's `deny`: the hook's own evidence for the per-turn check, read by
+the same rule. Evidence counts only from a real directory (a link is not followed) and a regular
+file of at most 4 MiB, opened without blocking, with a plain call id and tool name. Anything
+else is no evidence, and the call is flagged. A `deny` exempts only a failed call: a call that
+ran needs the hook's `force_ask`.
+
+Why the wrapper has its own deadline: on a loaded machine the 8 s deadline alone does not hold.
+On 2026-12-11, minutes after a wake from sleep, `cluster agy-hook` gave no answer within agy's
+30 s (`pre-tool hook ... command timed out after 30s` in agy's log). agy failed open, gate 2
+allowed the call (`cluster task new`), and it ran with no hook entry. The order paused
+(`agy_hook_missing`), and the verb refused itself (`no_verb_record`: only the hook records a
+verb call), so no task was created. The next `hooks.log` line, with another id, was the next
+call of the same model response, hooked after the pause. With the wrapper's deadline, such a
+call is denied and does not run, and the turn goes on.
+
+agy 1.5.27's rule pattern lists eight kinds (`command`, `read_file`, `write_file`,
 `read_url`, `mcp`, `execute_url`, `download_url`, `unsandboxed`) and no catch-all; it rejects
 `unsandboxed` as no longer valid. `antigravity-cli/settings.json` asks for `command(*)`,
 `read_file(*)`, `write_file(*)` and denies `read_url(*)`, `execute_url(*)`, `download_url(*)`
