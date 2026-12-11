@@ -447,9 +447,9 @@ judges a call, which is every module the hooks files' entries load (20: the entr
 `__main__.py` and `cli.py`; the lexer `hook_shell.py`, `guards.py`, `hook.py`, `harness.py`,
 `ghcmd.py`, `roleverbs.py`, `interrupt.py`, `roster.py`, `errors.py`, and `db.py`, `events.py`,
 `home.py`, `schema.py`, which record a verb or a refusal (a record that fails refuses the
-call); the package `__init__`s, the agy adapter, holder and self-test. A test runs the real
-command lines, `python -I -m cluster hook ...` and `python -I -m cluster agy-hook ...` in a
-fresh interpreter, on every branch of a PreToolUse call, and keeps the list equal to the
+call); the package `__init__`s, the agy adapter, holder and self-test. A test runs the hooks
+files' entries (`cluster hook ...`, `cluster agy-hook ...`), each as `python -I -m cluster ...`
+in a fresh interpreter, on every branch of a PreToolUse call, and keeps the list equal to the
 modules they load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
 finds no passing verdict pauses its order the same way. A failure is tested again after 15
