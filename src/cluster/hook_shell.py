@@ -575,8 +575,9 @@ class _Lexer:
                     self.i = self.n if end < 0 else end + 1
                     parts.append(seg)
                 if len(parts) > 1:
-                    if strip and any(p.startswith("\t") for p in parts[1:]):
-                        raise ZshSyntax("a tab after a line continuation in `<<-`")
+                    if strip and (any(p.startswith("\t") for p in parts[1:])
+                                  or (parts[0].startswith("\t") and not parts[0].lstrip("\t"))):
+                        raise ZshSyntax("a tab at a line continuation in `<<-`")
                     logical = "".join(parts)
                     if delim in (logical, logical.lstrip("\t") if strip else logical,
                                  "".join(p.lstrip("\t") for p in parts) if strip else logical):

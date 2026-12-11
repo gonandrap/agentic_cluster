@@ -179,6 +179,7 @@ def test_an_unclosed_heredoc_is_refused(w, command):
     "cat > out.txt <<~\nhi\n~\n",
     "cat > out.txt <<EOF\nhi \\\\\nEOF\n",
     "cat > out.txt <<EOF\nhello \\\nworld\nEOF\n",
+    "cat > out.txt <<-EOF\n\thello \\\nworld\n\tEOF\n",
     "(cat <<EOF) > out.txt\nhi\nEOF\n",
     "if cat > out.txt <<EOF; then echo ok > out.txt; fi\nhi\nEOF\n",
     "cat > out.txt <<A; cat >> out.txt <<B\na\nA\nb\nB\n",
@@ -244,6 +245,10 @@ def test_heredoc_adversarial_review_smuggles_are_refused(w):
     assert hook_shell.OPAQUE in hook_shell.parse("echo $'\\xc3\\xa9'").commands[0].words[1].text
     assert hook_shell.OPAQUE in guards.decode_escapes("\\xc3\\xa9")
     assert hook_shell.OPAQUE in guards.decode_escapes("\\400")
+    # Round-2 Blocker 1: `<<-OUTER` with `\t\<newline>` joins in bash/zsh, stays `\` in dash
+    assert w.bash(
+        "dash -c 'sh <<-OUTER\ncat >/dev/null <<\\\\\\\\\n\t\\\ntrue\n"
+        "echo PWNED > ~/.claude/settings.json\n\\\\\nOUTER\n'") == "zsh_syntax"
 
 
 # -- git's and gh's verb must be a plain word

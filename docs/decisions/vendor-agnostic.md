@@ -133,7 +133,7 @@ it could not read (`cat > ${X:-.claude}/settings.json <<EOF ... EOF x`). The del
 quote removal only (no parameter, command or tilde expansion; `$'...'`, `$"..."` and
 substitutions in it are refused as `zsh_syntax`), `<<-` strips leading tabs on body lines as
 fed to a nested command, and a terminator split or prefixed across `\<newline>` in an unquoted
-body (or a tab after `\<newline>` under `<<-`) is refused (`zsh_syntax`), where bash, zsh and
+body (or a tab at `\<newline>` under `<<-`) is refused (`zsh_syntax`), where bash, zsh and
 dash diverge. `$'...'` octal escapes mask to 8 bits and raw hex/octal bytes `0` or `>= 0x80`
 become unknown (`OPAQUE`). This is the same at any depth (`bash -c '...'`). A here-string
 (`<<<`) is not a here-document.
@@ -212,7 +212,8 @@ link keeps its guards. A write target is also judged with only its parent resolv
 name, whatever the name as written gives: `mv`, `ln -sf` and `rm` act on the last component
 itself. So with `/tmp/o -> ~` and `~/.bashrc -> /tmp/t`, `mv /tmp/a /tmp/o/.bashrc` is the home's
 `.bashrc` (`write_outside`), not the temp file it points to; the same through `<worktree>/o -> ~`
-or a write glob (`<area>/[o]/.bashrc`, `<area>/[o]/.new_zshrc`). `$TMPDIR` is a write area only when it is the user's own private
+or a write glob or expansion after a link (`<area>/[o]/.bashrc`, `<area>/**/.bashrc`,
+`<area>/o/${X:-.zshrc}`). `$TMPDIR` is a write area only when it is the user's own private
 directory (no link, the user's, writable by no one else) outside the session's places and the
 cluster home. A temporary root never covers the cluster home: one made under `/tmp` (Linux) keeps
 its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see

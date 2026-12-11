@@ -667,13 +667,33 @@ def _write_target_rule(p: str, raw: str, ctx: "Context") -> str | None:
     stays outside, written as itself or through a link to the home (`/tmp/o -> ~`,
     `/tmp/o/.bashrc`)"""
     rule = path_rule(p, ctx, write=True)
-    if rule in (None, "write_outside") and OPAQUE not in p:
+    if rule in (None, "write_outside") and OPAQUE not in p and OPAQUE not in raw:
         rule = _physical_rule(raw, ctx, write=True)
         if rule is None:
             head, _, name = raw.rstrip("/").rpartition("/")
             if name not in ("", ".", ".."):
                 parent = _realpath(head or "/").rstrip("/") + "/" + name
                 rule = _real_rule(parent, ctx, write=True)
+    elif rule in (None, "write_outside") and not p.startswith(OPAQUE):
+        if OPAQUE in raw and re.search(r"/\.\.(?:/|$)", raw[raw.index(OPAQUE):]):
+            return "path_unreadable"
+        for src in dict.fromkeys((p, raw)):
+            if not src.startswith("/") or OPAQUE not in src:
+                continue
+            before = src[:src.index(OPAQUE)]
+            if before.endswith("/"):
+                prefix = before.rstrip("/") or "/"
+                rule = _write_target_rule(_norm(prefix), prefix, ctx)
+            else:
+                for m in _glob_walk(before + "*", create=False):
+                    rule = _write_target_rule(_norm(m), m, ctx)
+                    if rule:
+                        break
+                if not rule:
+                    prefix = before.rsplit("/", 1)[0] or "/"
+                    rule = _write_target_rule(_norm(prefix), prefix, ctx)
+            if rule:
+                break
     return rule
 
 
@@ -980,6 +1000,8 @@ def _glob_walk(p: str, create: bool = False) -> Iterable[str]:
                         continue
                     if enter:
                         todo.append((e.path, i))
+                    elif not e.name.startswith(".") and (i + 1 >= len(comps) or e.is_symlink()):
+                        todo.append((e.path, i + 1))
                 elif _comp_match(c, e.name):
                     todo.append((e.path, i + 1))
 
@@ -1020,6 +1042,14 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
             if parts[-1].startswith(".") and _reaches(parts[:-1], tuple(d.split("/")), False):
                 return "credentials"
     if OPAQUE in p:
+        if write and not p.startswith(OPAQUE):
+            before = p[:p.index(OPAQUE)]
+            walk_pat = (before.rstrip("/") or "/") if before.endswith("/") else before + "*"
+            if any(ch in walk_pat for ch in "*?["):
+                for match in _glob_walk(walk_pat, create=True):
+                    rule = _write_target_rule(_norm(match), match, ctx)
+                    if rule:
+                        return rule
         return None
     # the shell's own expansion: each match by its real path (a link among the matches or
     # in a matched directory leads elsewhere); one real path per directory and per link
@@ -1091,7 +1121,8 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
             rule = _write_target_rule(p, raw, ctx)
         else:
             rule = path_rule(p, ctx, write)
-        if rule is None and OPAQUE not in p and not write and not variant.startswith("-"):
+        if (rule is None and OPAQUE not in p and OPAQUE not in raw and not write
+                and not variant.startswith("-")):
             rule = _read_physical_rule(raw, ctx)
             if rule not in READ_GUARDED:
                 rule = None  # a read through a link: only where reads are guarded

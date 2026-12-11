@@ -180,13 +180,27 @@ def test_a_link_out_of_the_write_area_and_back_into_a_temp_root_stays_outside(la
                     f"sed -i '' s/a/b/ {rc}", f"cp -f {tmp}/a {rc}", f"echo x > {rc}",
                     f"mv {tmp}/a {area}/[o]/.bashrc", f"rm {area}/[o]/.bashrc",
                     f"echo evil > {area}/[o]/.bashrc", f"echo evil > {area}/[o]/.new_zshrc",
-                    f"mv {tmp}/a {area}/[o]/"):
+                    f"mv {tmp}/a {area}/[o]/",
+                    f"cp -f {tmp}/a {area}/**/.bashrc",
+                    f"echo evil > {area}/**/.new_zshrc",
+                    f"cp -f {tmp}/a {area}/**",
+                    f"echo evil > {area}/o/${{X:-.zshrc}}",
+                    f"echo evil > {area}/o${{X:-/.zshrc}}",
+                    f"mv {tmp}/a {area}/[o]/${{X:-.bashrc}}",
+                    f"echo evil > {area}/[o]${{X:-/.zshrc}}"):
         assert _bash(command, c) == "write_outside", command
-    # `..` before a glob after a link (`<tmp>/lnk/../[.]bashrc` with `lnk -> home/sub`)
+    # `..` before a glob or OPAQUE after a link (`<tmp>/lnk -> home/sub`)
     Path(home, "sub").mkdir(exist_ok=True)
     Path(area, "lnk").symlink_to(f"{home}/sub")
     assert _bash(f"echo evil > {area}/lnk/../[.]bashrc", c) == "write_outside"
     assert _bash(f"echo evil > {area}/lnk/../[.]new_zshrc", c) == "write_outside"
+    assert _bash(f"echo evil > {area}/lnk/../${{X:-.zshrc}}", c) == "write_outside"
+    assert _bash(f"echo evil > {area}/${{X:-lnk}}/../.zshrc", c) is not None
+    assert _bash(f"cat {area}/${{X:-lnk}}/../foo", c) is None
+    # normal opaque writes inside the write area stay allowed even with `<area>/o -> home`
+    assert _bash("echo x > $f", c) is None
+    assert _bash(f"echo x > {area}/$f", c) is None
+    assert _bash(f"echo x > {area}/prefix_$f", c) is None
     # a guarded dir not matched by component name anywhere (`~/.config/git -> <wt>/gdir`),
     # with `ignore -> <tmp>/t`, directly exercises `_real_rule(parent)` + `ctx.guarded_real`
     # (`parent` is `<wt>/gdir/ignore`, which `path_rule` alone would allow)
