@@ -322,9 +322,9 @@ may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone its
 **V26. agy sessions run on agy's own long-lived mode, `agy acp`, held by one thin process per
 session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
 stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
-into prompts, answers permission requests, writes the transcript and ends turns. It does not host
-several sessions, restart agy or snapshot process trees; it reads `ps` only for the start
-time of the one agy it recorded. Liveness is the flock on the
+into prompts, answers permission requests, writes the transcript, ends turns and cancels a
+silent one (V35). It does not host several sessions, restart agy or snapshot process trees;
+it reads `ps` only for the start time of the one agy it recorded. Liveness is the flock on the
 session's lock file, held by the holder and never passed to agy: agy hands the fds it
 inherits to its tools, which could then hold or release the lock. A holder that died may leave
 its agy running; the next holder ends that agy's process group (recorded with its leader's
@@ -416,3 +416,32 @@ the same items unread (the lead's digest cursor did not move) doubles that wait,
 `lead_unread_s`; reading them starts over. So a lead that ignores its items costs a turn per
 30 s, 60 s, 120 s, ... instead of one per tick. A resume of a live idle agy session only adds to
 its inbox (`live_resume` True), so a wake does not restart agy.
+
+**V35. A silent turn is cancelled through ACP and continued; only an agy that ignores the cancel
+is ended.** agy's model request has no deadline, and agy offers none to set. A network drop
+left a turn `busy` for 2 hours with nothing on the ACP stream, and the stall nudge, being mail,
+only queued into that turn. The holder watches each turn: a prompt pending and no progress from
+agy (text, a thought, a plan, a tool call, a permission request; never `usage_update` or a
+prompt's answer, which agy sends with its request hung) for `turn_silence_s` (default 10 min) is
+a silent turn; with a tool call of the turn not ended, for `turn_tool_silence_s` (60 min). It
+sends `session/cancel` first, which agy answers at once even with its request hung (probe, agy
+1.5.28) and which keeps the conversation, then records the recovery (the event waits at most
+2 s for the store), and on agy's `cancelled` prompts the session to continue. Each recovery
+of the same silence doubles the limit up to 60 min; agy's progress resets it. agy that does not
+answer the cancel in `turn_cancel_wait_s` (30 s) is ended (`agy_unresponsive`), and the
+supervisor resumes the session as after any agy exit.
+
+Why cancel-and-continue and not a restart, nor waiting for the network: a cancel is agy's own
+mechanism and costs only the model request in flight, so a session that would recover by
+itself (as the hung one did, 2 minutes after the network came back) loses nothing it would
+have kept. A restart while the network is down risks the new holder's start (`session/load`,
+under `SETUP_TIMEOUT_S`) and a respawn of the role's few; it is kept for an agy that no longer
+answers the protocol. Waiting while the network is known to be down needs a network probe of
+the holder's own, and the supervisor's `queue_error` fetch failures are another host's view:
+the backoff bounds the cost of an outage instead (one cancel per hour). A continue sent while
+the network is still down does not make it worse: agy keeps it pending and answers once the
+network is back, and never answers it with an error (probe), so no recovery pauses the order.
+A tool call not ended gets the hour, not the 10 minutes: agy runs a call past 10 s in the
+background and the model waits on it in silence (142 s for a 150 s `sleep`, probe), so a long
+build or test run is never taken for a hang; the cost is that a hang during such a call, or a
+call announced and never run, is caught at the hour.
