@@ -12,7 +12,7 @@ SPEC_COLUMNS = {
     "orders": "order_id cluster_id args_hash project repo kind pr title brief depends_on"
               " ci_checks test_cmd ci_timeout_min model effort bundle default_branch state"
               " reason lead_respawns main_pr main_pr_head synced_main_sha created_at"
-              " released_at paused_at cleaned_at updated_at vendor",
+              " released_at paused_at cleaned_at updated_at vendor role_models role_efforts",
     "tasks": "task_id order_id kind title brief state reason branch asked_from pr delivered_at"
              " created_at updated_at",
     "edges": "edge_id project kind from_type from_id to_type to_id paths state reason created_at",
@@ -79,15 +79,15 @@ def test_spec_indexes_and_uniques(conn):
 
 
 def test_schema_version_and_wal(conn):
-    assert schema.version(conn) == schema.SCHEMA_VERSION == 2
+    assert schema.version(conn) == schema.SCHEMA_VERSION == 3
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
 def test_migrate_is_idempotent_and_refuses_newer(conn):
-    assert schema.migrate(conn) == 2
+    assert schema.migrate(conn) == 3
     assert db.connect().execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 1
-    conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
     with pytest.raises(schema.SchemaTooNew):
         db.connect()
 
@@ -117,7 +117,7 @@ def test_additive_index_on_open_keeps_version_1_both_ways(conn, cluster_home):
     again = db.connect()
     names = {r[0] for r in again.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert "commands_order_verb" in names
-    assert schema.version(again) == schema.SCHEMA_VERSION == 2
-    assert schema.migrate(again) == 2  # nothing missing: a read only
+    assert schema.version(again) == schema.SCHEMA_VERSION == 3
+    assert schema.migrate(again) == 3  # nothing missing: a read only
     # older code returns early on version 1 and checks only tables and columns: unaffected
     assert _tables(again) == set(SPEC_COLUMNS)

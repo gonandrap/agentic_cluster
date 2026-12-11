@@ -18,7 +18,10 @@ option existed hashes as it did, and naming the default is the same push as leav
 
 **V4. The effort is checked at push against the order's vendor (`bad_effort`).** Before, a bad
 effort was accepted at push and failed later at composition. `task new --effort` and a session's
-start check against the order's vendor too, with their existing `bad_args`.
+start check against the order's vendor too, with their existing `bad_args`. A per-role value
+(`--role-model`, `--role-effort`) is checked at push the same way: its effort with
+`effort_refusal` (`bad_effort`), its model with the vendor's `check_model` (`bad_args`), so an
+order that would not start is refused before it is held.
 
 ## The store
 
