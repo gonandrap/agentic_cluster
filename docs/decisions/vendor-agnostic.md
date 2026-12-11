@@ -417,7 +417,13 @@ minutes; the order waits and the run is retried after 5, with nothing started be
 hook deny that agy ignored (it asked permission for the denied call) is a failure, not a model
 that did not follow the prompt: gate 1 is broken whatever gate 2 did. Three inconclusive runs in
 a row count as a failure and pause the order (`agy_unverified`): a cause that does not clear (no
-login, no quota) must not leave an order waiting for good.
+login, no quota) must not leave an order waiting for good. A running order whose verdict goes
+missing (a guard change, an agy update) is paused by its next session start, where the holder
+reads the verdict (`agy_unverified`); the supervisor, which alone starts the self-test, turns
+that pause into one it lifts (`agy_verifying`) while the verdict is to come, starts the test,
+and resumes the order on a pass. The holder stays as it is: it is guard code (a change would be
+another guard hash), and its pause stops every session of the order: no session starts on that
+guard before a pass.
 `verified_version` is the version the facts were checked on. It is shown, not enforced; the
 self-test is the gate.
 

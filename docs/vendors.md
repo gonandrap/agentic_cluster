@@ -123,7 +123,9 @@ The holder:
     agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
   - The installed version must have a passing self-test verdict for this guard (4.6), read
     only (the holder never runs the self-test), and `initialize` must report that
-    version, else `agy_unverified`, which pauses the order.
+    version, else `agy_unverified`, which pauses the order. With no verdict yet (a guard
+    change, an agy update) the supervisor then starts the self-test and the order waits for
+    it (`agy_verifying`, 4.6).
   - It writes the hook and the permission rules into the gemini dir and keeps their hashes;
     before every prompt, after every tool call's result and at every turn's end they must be
     unchanged, and the `ZDOTDIR` an empty real directory (lstat, never followed), else
@@ -583,8 +585,16 @@ which record a verb or a refusal (a record that fails refuses the call); the pac
 branch of a PreToolUse call, imports the holder and the self-test, and keeps the list equal to
 the modules those load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
-finds no passing verdict pauses its order the same way. A failure is tested again after 15
-minutes; `cluster resume` then starts the order again. A failure is a broken gate: a call
+finds no passing verdict pauses its order the same way: a running order meets a missing verdict
+there, at its next session start after a guard change (`cluster upgrade`) or an agy update.
+The supervisor looks at each such pause once: when the verdict is still to come (none kept, or
+an inconclusive run), the pause becomes `agy_verifying`, the supervisor starts the self-test in
+the background as above, and the order waits with nothing started. A pass resumes it (lifted by
+the cluster, `agy_verified`); a failure, or inconclusive runs given up on, pauses it for good
+(`agy_unverified`, one `guard_refused` event naming why). A pause for a failure the verdict
+already showed when it was made stays for `cluster resume`. A failure is tested again after 15
+minutes; `cluster resume` then starts the order again (a running one: its next session start
+finds the retry due, and the order waits for it as above). A failure is a broken gate: a call
 that ran without asking, a declined or denied call that ran, a call the hook denied that agy
 asked permission for all the same (gate 1's deny ignored, whatever gate 2 then did), a hook that
 missed a call, a cancel that did not end the turn, a load that failed, another version. A run

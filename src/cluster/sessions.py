@@ -508,11 +508,15 @@ def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
 
 
 def recompose(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
-              home: Path | None = None) -> None:
+              env: Mapping[str, str] | None = None, home: Path | None = None) -> None:
     """Write the session's settings file again from the store, before a resume reads it: a
     reopened task's worker runs on the task's new branch (`CLUSTER_BRANCH`, design 3.11). The
-    path is the same, so the saved options still carry it (resume guard 2)"""
+    path is the same, so the saved options still carry it (resume guard 2); a live-resume
+    holder (`agy`) is stopped first so the resume starts one on the new `launch.json`"""
     row = session_row(conn, session_id)
+    v = vendors.for_teardown(row)
+    if v is not None and v.live_resume and row["short_id"]:
+        stop(conn, session_id, env=env, home=home)
     _compose(conn, row, order_row(conn, row["order_id"]), cluster_bin, home).write()
 
 
@@ -769,8 +773,32 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         with db.write(conn):
             conn.execute("UPDATE sessions SET stopped_at = ? WHERE session_id = ?",
                          (db.now(), session_id))
-    # 4. bare resume; a different short id is a copy
-    got, said = v.resume(cid, message, cwd=row["cwd"], env=base)
+    # 4. bare resume (for a stopped live-resume holder, a fresh launch clears any prior
+    # recorded failure once no unapplied pause waits on it, and carries the current branch,
+    # `cluster_bin` and guard inputs); a different short id is a copy
+    full = None
+    inbox: Path | None = None
+    before_inbox: set[Path] = set()
+    if v.live_resume and not entry.alive:
+        for short, _sid, reason, detail, _fid in v.pending_pauses(
+                {**base, "CLUSTER_HOME": str(layout.home_dir(home))}):
+            if short == entry.short_id:
+                err = StartFailed(detail)
+                err.code = err.error = reason
+                raise err
+        full = _compose(conn, row, order, cluster_bin, home)
+        full.write()
+        sdir = full.settings.get("dir") if isinstance(full.settings, dict) else None
+        inbox = Path(sdir) / "inbox" if isinstance(sdir, str) and sdir else None
+        before_inbox = set(inbox.iterdir()) if inbox and inbox.is_dir() else set()
+    try:
+        got, said = v.resume(cid, message, cwd=row["cwd"], env=base,
+                             name=row["name"] if full is not None else None, full=full)
+    except StartFailed:
+        if inbox and inbox.is_dir():  # a holder start that failed never took the posted prompt
+            for p in set(inbox.iterdir()) - before_inbox:
+                p.unlink(missing_ok=True)
+        raise
     if got != entry.short_id:
         _drop_copy(conn, session_id, got, "forked", base, stop_wait, said, home)
     return _resumed(conn, session_id, entry.short_id)
