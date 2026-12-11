@@ -28,8 +28,8 @@ refused (`order_paused`, at record time and again when applied): `resume` first.
 back) mails `RESUMED` to the lead and to idle workers of running or repair tasks, so the mail
 stage wakes them.
 (3) On an order already paused for a reason the supervisor lifts by itself (`usage_limit`,
-`guard_unavailable`) it is accepted and the pause becomes `client_pause`: no automatic resume
-lifts it and nothing is woken; only `resume` does.
+`guard_unavailable`, `agy_verifying`) it is accepted and the pause becomes `client_pause`: no
+automatic resume lifts it and nothing is woken; only `resume` does.
 (4) A round is already in progress: the text is mailed to the lead ("additional review feedback
 from the client"), which the mail stage wakes with it (an order `paused` keeps it until
 resumed, since the mail stage serves only running orders); `client_feedback` records it.
@@ -321,21 +321,16 @@ def pause_order(conn: sqlite3.Connection, order: sqlite3.Row, reason: str, now: 
     return order_row(conn, oid)
 
 
-#: Pauses the supervisor lifts by itself (a usage limit's reset, the hook self-test passing)
-AUTO_RESUMED = ("usage_limit", "guard_unavailable")
+#: Pauses the supervisor lifts by itself (a usage limit's reset, the hook self-test passing,
+#: the agy self-test passing)
+AUTO_RESUMED = ("usage_limit", "guard_unavailable", "agy_verifying")
 
 
-def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
-                   now: float) -> bool:
-    """Inside the caller's write: pause the order with `reason`, which only the client's
-    `resume` lifts. An order already paused for a reason the supervisor lifts by itself
-    (`AUTO_RESUMED`) takes `reason` instead (one `cluster_state` event says so). False when
-    nothing changed (already paused for good, or terminal)"""
+def set_pause_reason(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
+                     now: float) -> None:
+    """Inside the caller's write: a paused (or held) order's pause takes `reason`, keeping
+    since when it is paused; one `cluster_state` event says so"""
     oid = order["order_id"]
-    if not is_paused(conn, order):
-        return pause_order(conn, order, reason, now) is not None
-    if pause_reason(conn, order) not in AUTO_RESUMED:
-        return False
     h = hold(conn, oid)
     if h is not None:
         qs.put(conn, hold_key(oid), {**h, "reason": reason})
@@ -344,6 +339,19 @@ def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
                      " state = 'paused'", (reason, now, oid))
     events.append_for_order(conn, "cluster_state", oid, ts=now, held=h is not None,
                             **{"from": order["state"], "to": order["state"], "reason": reason})
+
+
+def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
+                   now: float) -> bool:
+    """Inside the caller's write: pause the order with `reason`, which only the client's
+    `resume` lifts. An order already paused for a reason the supervisor lifts by itself
+    (`AUTO_RESUMED`) takes `reason` instead (one `cluster_state` event says so). False when
+    nothing changed (already paused for good, or terminal)"""
+    if not is_paused(conn, order):
+        return pause_order(conn, order, reason, now) is not None
+    if pause_reason(conn, order) not in AUTO_RESUMED:
+        return False
+    set_pause_reason(conn, order, reason, now)
     return True
 
 

@@ -467,6 +467,8 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
     except (sessions.UsageLimit, sessions.AuthFailed, sessions.CliMissing):
         raise
     except (VerbError, OSError) as exc:  # busy, a stop that failed, a CLI error: try again
+        if getattr(exc, "error", None) == "agy_unverified":
+            raise  # the holder's check paused the order: no reopen attempt spent
         return _count(conn, task_id, rec, f"resume failed: {getattr(exc, 'error', exc)}", now)
     with db.write(conn):
         rec = {**rec, "state": "resumed", "resumed_at": now}

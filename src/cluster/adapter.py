@@ -41,6 +41,9 @@ from .orders import order_row
 
 #: Start failures caused by the environment: the order waits, no respawn is counted
 ENV_FAILURES = ("usage_limit", "auth_failed", "cli_missing")
+#: Session losses that never burn a role's respawn (an environment failure, or a vendor's own
+#: gate holding the start before any session ran)
+UNCOUNTED_LOSSES = (*ENV_FAILURES, "agy_unverified")
 LIMIT_KEY = "supervisor/{order_id}/limit"
 BACKOFF_FIRST_S = 300.0
 BACKOFF_MAX_S = 3600.0
@@ -122,10 +125,11 @@ def lost_reason(conn: sqlite3.Connection, session_id: str) -> str | None:
 
 
 def losses_since(conn: sqlite3.Connection, task_id: str, role: str, since: float) -> int:
-    """`role` sessions of the task lost since `since`, environment losses not counted"""
+    """`role` sessions of the task lost since `since`, environment and gate-hold losses not
+    counted"""
     rows = conn.execute("SELECT session_id FROM sessions WHERE task_id = ? AND role = ? AND"
                         " state = 'lost' AND created_at >= ?", (task_id, role, since)).fetchall()
-    return sum(1 for r in rows if lost_reason(conn, r["session_id"]) not in ENV_FAILURES)
+    return sum(1 for r in rows if lost_reason(conn, r["session_id"]) not in UNCOUNTED_LOSSES)
 
 
 def limit_key(order_id: str) -> str:

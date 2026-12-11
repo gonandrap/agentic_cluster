@@ -7,7 +7,8 @@
   `finishing`, `ready_for_main` keep their state, `commands_apply.HOLDABLE`), as
   `{reason, since, held_in_place, lifted_by, until, detail}`. `lifted_by` is `cluster` when the
   supervisor lifts it by itself (`usage_limit` at its reset time `until`; `guard_unavailable`
-  when the hook self-test passes again), else `resume`: only `cluster resume <order>` lifts it.
+  when the hook self-test passes again; `agy_verifying` when the agy self-test passes), else
+  `resume`: only `cluster resume <order>` lifts it.
   An ended order has none, whatever hold key it left behind.
 - `held_why(...)`: why each `held` order of a project still waits, oldest first, as the
   client loop decides it (design 4): `max_ready` (that many PRs to the default branch await the
@@ -35,6 +36,8 @@ from . import home
 _AUTO_LIFT = {
     "usage_limit": "the cluster resumes it by itself once the usage limit resets",
     "guard_unavailable": "the cluster resumes it by itself once the hook self-test passes",
+    "agy_verifying": "the cluster resumes it by itself once the agy self-test passes (a"
+                     " failure pauses it for good: `agy_unverified`)",
 }
 
 
