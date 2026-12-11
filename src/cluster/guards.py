@@ -252,8 +252,7 @@ RULES: dict[str, str] = {
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
-    "generated_code": "a shell or eval running code that is not literal text, or arithmetic "
-                      "over a value that may hold code",
+    "generated_code": "a shell or eval running code that is not literal text",
     "git_index_write": "git index and object plumbing (update-index, read-tree, "
                        "checkout-index, hash-object -w)",
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
@@ -1368,18 +1367,15 @@ def _cannot_assign(words: list[Word]) -> bool:
 
 
 _PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
-_NUMBER_TESTS = ("-eq", "-ne", "-lt", "-le", "-gt", "-ge")
-
-
 def _string_test(cmd: Command) -> bool:
     """A test with an unseen word that only compares strings, read exactly:
     - `[[ ... ]]`: its operators are syntax, so an unseen word is only an operand; allowed when
       every operator is `-z`, `-n`, `=`, `==`, `!=`, `&&`, `||`, `!` or a parenthesis;
     - `test` / `[`: an unseen value may itself be an operator or change the argument count,
       so only `-z "<w>"`, `-n "<w>"` and `"<w>" =|==|!= <w>` (either side), optionally after
-      `!`, each unseen word one double-quoted word and every other word seen. Number
-      comparisons (`-eq`...`-ge`) too: `test` and `[` never evaluate them as arithmetic, in
-      bash or zsh (`[[` does, and `[[ -eq ]]` is no string test)"""
+      `!`, each unseen word one double-quoted word and every other word seen.
+    No other operator is on the list: a number comparison (`-eq`...`-ge`) with an unseen
+    operand is refused, as before this allowance (`[[` evaluates it as arithmetic)"""
     words = cmd.words
     texts = [w.text for w in words]
     while texts and texts[0] in ("if", "elif", "while", "until", "!", "then", "do"):
@@ -1406,7 +1402,7 @@ def _string_test(cmd: Command) -> bool:
     if len(args) == 2:
         return ops[0] in ("-z", "-n") and operand(args[1])
     if len(args) == 3:
-        return (ops[1] in ("=", "==", "!=", *_NUMBER_TESTS) and operand(args[0])
+        return (ops[1] in ("=", "==", "!=") and operand(args[0])
                 and operand(args[2]))
     return False
 
@@ -2380,7 +2376,7 @@ class _Checker:
         return None
 
     def judge(self, parsed: Parsed, cwd: str, depth: int) -> Refusal | None:
-        """One parse of a line: its substitutions, then its commands, then its arithmetic"""
+        """One parse of a line: its substitutions, then its commands"""
         # substitutions first: what they run is named more precisely than the outer word
         # the second pass only when the line adds a name: one pass each when it adds none
         base = {**self.ctx.variables, "PWD": cwd}
@@ -2406,12 +2402,6 @@ class _Checker:
         finally:
             (self.line, self.line_seps, self.line_nested, self.line_piped,
              self.line_sets) = outer
-        if parsed.arith:
-            # last, so that a more precise rule names what a substitution or a command does;
-            # bash evaluates a name's value as arithmetic and runs any `$(...)` in it
-            return Refusal("generated_code", f"arithmetic or a name argument over "
-                           f"`{parsed.arith}`, which the guard cannot see is a number or a name "
-                           "(bash evaluates it as arithmetic and runs any `$(...)` in it)")
         return None
 
     def text(self, text: str, cwd: str, depth: int, raw: str = "") -> Refusal | None:

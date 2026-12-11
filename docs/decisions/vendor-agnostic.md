@@ -253,45 +253,28 @@ a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-do
 `xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`). `test`,
 `[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
 - `test` and `[`: an unseen value may itself be an operator or change the argument count, so
-  only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==`, `!=` or `-eq`...`-ge`
-  (`test` and `[` never evaluate those as arithmetic, in bash or zsh), optionally after `!`.
-  Each unseen word must be one double-quoted word, and every other word seen.
+  only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==` or `!=`, optionally after
+  `!`. Each unseen word must be one double-quoted word, and every other word seen.
 - `[[`: its operators are syntax, so an unseen word is only an operand. Allowed when every
   operator is `-z`, `-n`, `=`, `==`, `!=`, `&&`, `||`, `!` or a parenthesis; `=~`, `<`, `>`,
   the file operators and the arithmetic ones are refused.
+
+No other operator is on either list: a test with an unseen operand and a number comparison
+(`[ "$n" -gt 0 ]` after `n=$(...)`, `[[ ${a:-} -eq 0 ]]`) is refused, as it was before this
+allowance.
 
 So `[ -z "${CI:-}" ]` and `[[ -n ${VIRTUAL_ENV:-} ]]` are allowed, and `test ${HOME%/}/.ssh/k -nt
 x`, `[ -z ${CI:-} ]`, `[ "$a" "$b" "$c" ]` and `test -d "${OUT:-build}"` are refused
 (`${OUT:-build}` is the unseen form this PR refuses in any argument, and `-d` a file operator).
 
-Arithmetic runs code from a value in bash: `x='a[$(cmd)]'; (( x ))` runs `cmd`, and so do
-`$(( x ))`, `for (( ))`, `let`, `[[ $x -eq 0 ]]`, an array subscript (`${a[x]}`, `a[$x]=1`,
-`${a[i]:off}`, zsh too), a `${v:x}` offset, and a value given to a name with an arithmetic
-attribute (`declare -i`, `local -i`, `typeset -i`, zsh `integer` and `float`). Every operand
-there must be a number the guard sees, or the line is refused (`generated_code`, checked after
-the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
-- **Which names are numbers.** Only what the lexer reads decides it, never a second reader of
-  the source. A name the line sets is a number when every value the lexer saw it given is a
-  literal integer or exactly one `$((...))` (a `for` over literal integers or `{1..3}` too),
-  every `${n:=...}` default is an integer, and no other mention on the line may set it (each
-  mention that is no read counts as a setter: `read x`, `read x<f`, `printf -vx`, `x+=`,
-  `echo x`). Arithmetic itself only stores numbers (`((i++))`, `x=$((x+1))`). A name the line
-  never sets comes from the environment and is refused (`$(( COLUMNS - 5 ))`), except the
-  shell's own numbers (`RANDOM`, `SECONDS`, `LINENO`, `PPID`, `UID`, `EUID`, `BASHPID`...)
-  and the session's known values that are integers.
-- **Operands.** A substitution (`$(( $(wc -l < f) - 5 ))`), a positional (`$1`), and any
-  `${...}` other than a name, a length (`${#a[@]}`) or a name with an integer default
-  (`${n:-0}`) are unseen operands: refused.
-- **Name arguments.** bash evaluates a subscript in a name a builtin takes: `unset`, `read`
-  (and `-a`), `mapfile` / `readarray`, `printf -v` / `print -v`, `wait -p`, `getopts`, `[[ -v ]]`,
-  `test -v`, and the typeset family (bash `declare`, `typeset`, `local`; zsh `export` too). A
-  subscript there is checked as arithmetic (not in a `declare -A` array), and a name argument
-  the lexer cannot read (`read "$v"`, `unset "$v"`) is refused. An indirection (`${!x}`) is
-  refused unless `x` holds a plain name. A typeset word whose name the lexer cannot read
-  (`export $(grep -v '^#' .env | xargs)`) stays allowed, as on main.
+Not covered: arithmetic evaluation of a value that is not a number runs any command
+substitution in it, in bash (`x='a[$(cmd)]'; (( x ))`, `$(( x ))`, `let`, `[[ $x -eq 0 ]]`
+with a session-set `x`, array subscripts, `${v:x}` offsets). This is open on main and not a
+regression of this PR. This PR refuses only a test with an unseen operand and a number
+comparison (above). A rule for the rest is work in progress on the branch `guard-arith-wip`
+and is not in this PR.
 
-A read of a name inside `(( ))` no longer counts as a place that sets it; an assignment there
-still does. A printer
+A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
 or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
 zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and

@@ -738,12 +738,10 @@ def test_a_brace_argument_is_read_as_paths_in_every_variant(w):
 @pytest.mark.parametrize("command", [
     "echo $(( 3*(1+2) ))", "x=$(( 3*(1+2) ))", "(( x = 3*(1+2) ))",
     "for ((i=0;i<3*(1+2);i++)); do echo $i; done", "for ((;;)); do break; done",
-    "while (( i < 3 )); do (( i++ )); done", "a=1; if (( (a+1)*2 > 3 )); then echo y; fi",
+    "while (( i < 3 )); do (( i++ )); done", "if (( (a+1)*2 > 3 )); then echo y; fi",
     "echo ${a[ 3*(1+2) ]}", "echo $(( 16#ff + ${#x} ))", "echo $(( $(( (1+2) )) * 2 ))",
-    "x=1; y=2; echo $((x)) $(( y * 2 ))"])
+    "echo $((x)) $(( a[1] * 2 ))"])
 def test_an_arithmetic_body_is_not_read_as_shell_source(w, command):
-    """(A name the line never sets comes from the environment: no number, refused; these
-    rows set theirs)"""
     assert w.bash(command) is None, command
 
 
