@@ -1930,11 +1930,16 @@ _SCRIPT = "script"
 def _python_target(prog: str, args: list[Word]) -> tuple[str, str, int] | None:
     """What a `python` command runs, by the one option reader: ("module", name, k) for `-m`,
     (_SCRIPT, word, k) for a script file at `args[k]`, ("module", OPAQUE, k) when an option
-    cannot be read exactly; None for `-c`, `-`, `--` or nothing"""
+    cannot be read exactly; None for `-c`, `-` (the program on stdin, which the guard does not
+    parse) or nothing. `--` ends the options: the next word is the script"""
     cpython = re.fullmatch(r"python[0-9.]*", _fold(prog)) is not None
     k = 0
     while k < len(args):
         t = args[k].text
+        if t == "--" and k + 1 < len(args) and args[k + 1].text != "-":
+            script = args[k + 1].text
+            return ("module", OPAQUE, k + 1) if script.startswith(OPAQUE) else (
+                _SCRIPT, script, k + 1)
         if t in ("-", "--"):
             return None
         if not t.startswith(("-", OPAQUE)):
@@ -2375,11 +2380,7 @@ class _Checker:
         return None
 
     def judge(self, parsed: Parsed, cwd: str, depth: int) -> Refusal | None:
-        """One parse of a line: its substitutions, then its commands"""
-        if parsed.arith:
-            # bash evaluates a name's value as arithmetic and runs any `$(...)` in it
-            return Refusal("generated_code", f"arithmetic over `{parsed.arith}`, whose value "
-                           "may be no number (bash runs any `$(...)` in it)")
+        """One parse of a line: its substitutions, then its commands, then its arithmetic"""
         # substitutions first: what they run is named more precisely than the outer word
         # the second pass only when the line adds a name: one pass each when it adds none
         base = {**self.ctx.variables, "PWD": cwd}
@@ -2405,6 +2406,12 @@ class _Checker:
         finally:
             (self.line, self.line_seps, self.line_nested, self.line_piped,
              self.line_sets) = outer
+        if parsed.arith:
+            # last, so that a more precise rule names what a substitution or a command does;
+            # bash evaluates a name's value as arithmetic and runs any `$(...)` in it
+            return Refusal("generated_code", f"arithmetic or a name argument over "
+                           f"`{parsed.arith}`, which the guard cannot see is a number or a name "
+                           "(bash evaluates it as arithmetic and runs any `$(...)` in it)")
         return None
 
     def text(self, text: str, cwd: str, depth: int, raw: str = "") -> Refusal | None:

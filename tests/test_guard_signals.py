@@ -593,15 +593,18 @@ def test_a_scoped_attach_tool_is_refused(w, command):
     "python3 -c 'import os; os.system(\"perf\\ttrace\")'",
     "python3 /usr/lib/python3.12/pdb.py x.py", "python3 -W ignore /usr/lib/python3.12/pdb.py",
     "python3 -bW ignore /usr/lib/python3.12/pdb.py", "python3 -IX dev /usr/lib/python3.12/pdb.py",
-    "python3 /usr/lib/python3.12/bdb.py",
-    "gdbtui", "ggdb"])
+    "python3 /usr/lib/python3.12/bdb.py", "python3 -- /usr/lib/python3.12/pdb.py x.py",
+    "python3 -I -- /usr/lib/python3.12/pdb.py", "gdbtui", "ggdb"])
 def test_a_string_prefix_path_or_separator_before_a_generic_name_is_refused(w, command):
     assert w.bash(command) == "process_attach", command
 
 
 @pytest.mark.parametrize("command", ["python3 x.py pdb.py", "python3 gdb.py",
-                                     "python3 x.py --gdb"])
+                                     "python3 x.py --gdb", "python3 -- x.py pdb.py",
+                                     "python3 - <<'EOF'\nprint(1)\nEOF"])
 def test_only_the_script_word_is_a_debugger_s_file(w, command):
+    """`--` ends the options: the next word is the script; a lone `-` reads the program from
+    stdin, which the guard does not parse (by design)"""
     assert w.bash(command) is None, command
 
 

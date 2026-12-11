@@ -265,13 +265,33 @@ x`, `[ -z ${CI:-} ]`, `[ "$a" "$b" "$c" ]` and `test -d "${OUT:-build}"` are ref
 (`${OUT:-build}` is the unseen form this PR refuses in any argument, and `-d` a file operator).
 
 Arithmetic runs code from a value in bash: `x='a[$(cmd)]'; (( x ))` runs `cmd`, and so do
-`$(( x ))`, `let`, `[[ $x -eq 0 ]]`, an array subscript (`${a[x]}`, `a[$x]=1`, zsh too) and a
-`${v:x}` offset. A name in such a context is refused (`generated_code`) when its value may be no
-number: unseen, one of several values not all numbers, or an exact value that is not an integer
-(main allows `x='a[$(cmd)]'; (( x ))`). A name the line sets only to numbers (`i=0`,
-`i=$((i+1))`, `${n:=1}`, inside `(( ))`) is allowed, and so is a name the line never sets
-(unknown, as on main). A read of a name inside `(( ))` no longer counts as a place that sets
-it; an assignment there still does. A printer
+`$(( x ))`, `for (( ))`, `let`, `[[ $x -eq 0 ]]`, an array subscript (`${a[x]}`, `a[$x]=1`,
+`${a[i]:off}`, zsh too), a `${v:x}` offset, and a value given to a name with an arithmetic
+attribute (`declare -i`, `local -i`, `typeset -i`, zsh `integer` and `float`). Every operand
+there must be a number the guard sees, or the line is refused (`generated_code`, checked after
+the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
+- **Which names are numbers.** Only what the lexer reads decides it, never a second reader of
+  the source. A name the line sets is a number when every value the lexer saw it given is a
+  literal integer or exactly one `$((...))` (a `for` over literal integers or `{1..3}` too),
+  every `${n:=...}` default is an integer, and no other mention on the line may set it (each
+  mention that is no read counts as a setter: `read x`, `read x<f`, `printf -vx`, `x+=`,
+  `echo x`). Arithmetic itself only stores numbers (`((i++))`, `x=$((x+1))`). A name the line
+  never sets comes from the environment and is refused (`$(( COLUMNS - 5 ))`), except the
+  shell's own numbers (`RANDOM`, `SECONDS`, `LINENO`, `PPID`, `UID`, `EUID`, `BASHPID`...)
+  and the session's known values that are integers.
+- **Operands.** A substitution (`$(( $(wc -l < f) - 5 ))`), a positional (`$1`), and any
+  `${...}` other than a name, a length (`${#a[@]}`) or a name with an integer default
+  (`${n:-0}`) are unseen operands: refused.
+- **Name arguments.** bash evaluates a subscript in a name a builtin takes: `unset`, `read`
+  (and `-a`), `mapfile` / `readarray`, `printf -v` / `print -v`, `wait -p`, `getopts`, `[[ -v ]]`,
+  `test -v`, and the typeset family (bash `declare`, `typeset`, `local`; zsh `export` too). A
+  subscript there is checked as arithmetic (not in a `declare -A` array), and a name argument
+  the lexer cannot read (`read "$v"`, `unset "$v"`) is refused. An indirection (`${!x}`) is
+  refused unless `x` holds a plain name. A typeset word whose name the lexer cannot read
+  (`export $(grep -v '^#' .env | xargs)`) stays allowed, as on main.
+
+A read of a name inside `(( ))` no longer counts as a place that sets it; an assignment there
+still does. A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
 or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
 zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
@@ -453,7 +473,9 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   `lldb-18`, plus `gdbtui` and `ggdb`), and a Python debugger module's file run as the script
   (`python3 .../pdb.py`, `bdb.py`, `ipdb.py`, `pudb.py`, `debugpy`, `pydevd`, `pyrasite`,
   `frida_tools`). The script word is found by the same exact option reader as `-m`
-  (`python3 -bW ignore .../pdb.py` is refused, an unknown option is `program_unreadable`); the
+  (`python3 -bW ignore .../pdb.py` is refused, an unknown option is `program_unreadable`; after
+  `--` the next word is the script; a lone `-` runs the program from stdin, which the guard
+  does not parse, by design); the
   words after it are its own arguments, and a tree file named after another tool (`./gdb.py`)
   is the session's own code, so `python3 x.py pdb.py` and `python3 gdb.py` are allowed:
   `gdb` and its front ends and server (`gdbserver`, `cgdb`, `ddd`, `pwndbg`, `gef`, `udb`),
