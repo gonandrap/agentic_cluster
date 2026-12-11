@@ -82,10 +82,11 @@ GATE_DEADLINE_S = 8.0
 #: How long a pause is retried (a busy store) before it is left to the supervisor
 PAUSE_RETRY_S = 30.0
 PAUSING = agy.PAUSING
-#: A silent turn (docs/vendors.md 4.1): a prompt pending, no tool call of the turn running,
-#: and no progress from agy (`PROGRESS`, a permission request) for this long. agy's model
-#: request has no deadline of its own: a network drop left one waiting for hours (it ended
-#: only when agy's own read gave up). `launch.json`'s `turn_silence_s` overrides it
+#: A silent turn (docs/vendors.md 4.1): a prompt pending, no tool call of the turn
+#: unfinished (`TURN_TOOL_SILENCE_S` covers unfinished calls), and no progress from agy
+#: (`PROGRESS`, a permission request) for this long. agy's model request has no deadline of
+#: its own: a network drop left one waiting for hours (it ended only when agy's own read
+#: gave up). `launch.json`'s `turn_silence_s` overrides it
 TURN_SILENCE_S = 600.0
 #: The same with a tool call of the turn not ended: agy moves a shell call to the background
 #: after its `WaitMsBeforeAsync` (10 s or less) and the model then waits on it with nothing
@@ -103,12 +104,12 @@ CONTINUE_MARK = "Continue where you left off."
 CONTINUE = ("The cluster cancelled your turn: agy had made no progress for {quiet} (a model"
             " request a network drop interrupted waits with no deadline). Your conversation"
             " is intact; a command you left running may have been stopped. " + CONTINUE_MARK)
-#: Updates that are agy's progress in a turn, the only ones that restart the silence's clock
-#: (`usage_update`, `session_info_update` and a prompt's answer are not: agy sends them with
-#: its model request hung, or at once for mail it queues)
 #: How long a recovery's event may wait for a busy store before it is dropped (the hook's
 #: own budget); the cancel has gone out before it
 RECORD_BUSY_S = 2.0
+#: Updates that are agy's progress in a turn, the only ones that restart the silence's clock
+#: (`usage_update`, `session_info_update` and a prompt's answer are not: agy sends them with
+#: its model request hung, or at once for mail it queues)
 PROGRESS = frozenset({"agent_message_chunk", "agent_thought_chunk", "tool_call",
                       "tool_call_update", "plan"})
 
@@ -192,12 +193,13 @@ class Holder:
         self.hooks_mark: dict[int, int] = {}  # hooks.log lines before each turn
         self.config_hash: dict[str, str] = {}
         self.verified: str | None = None  # the agy version the self-test verdict is for
-        # the silent-turn watch: when agy last sent anything, the recoveries of this silence,
+        # the silent-turn watch: when agy last made progress, the recoveries of this silence,
         # and the recovery's cancel not answered yet
         self.heard = time.monotonic()
         self.silences = 0
         self.cancel_at: float | None = None
         self.cancel_quiet = 0.0
+        self.cancel_limit = 0.0
         # calls still running when a recovery cancelled their turn: each one's later updates
         # (never a new start) are late, until its ending one
         self.unfinished: set[str] = set()
@@ -551,8 +553,9 @@ class Holder:
         now = time.monotonic()
         if self.cancel_at is not None:
             waited = now - self.cancel_at
-            if waited >= self.limit("turn_cancel_wait_s", TURN_CANCEL_WAIT_S):
-                self.recovered("restart", now - self.heard, self.silence_limit())
+            if (waited >= self.limit("turn_cancel_wait_s", TURN_CANCEL_WAIT_S)
+                    and self.acp.inbox.empty()):
+                self.recovered("restart", now - self.heard, self.cancel_limit)
                 raise Failure("agy_unresponsive", f"agy did not answer session/cancel within "
                               f"{waited:.0f}s of a silent turn")
             return
@@ -563,8 +566,8 @@ class Holder:
         if quiet < limit:
             return
         self.acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
-        self.cancel_at, self.cancel_quiet = time.monotonic(), quiet
         self.recovered("cancel", quiet, limit)
+        self.cancel_at, self.cancel_quiet, self.cancel_limit = time.monotonic(), quiet, limit
 
     def recovered(self, action: str, quiet: float, limit: float) -> None:
         """A recovery of a silent turn: the transcript, stderr, and one `turn_recovery` event
@@ -619,7 +622,8 @@ class Holder:
         args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
         turn = self.turn_no if self.turn else -1
         seen = self.first_seen.setdefault(tid, turn)
-        self.heard = time.monotonic()  # agy's progress
+        if self.turn and seen == turn and self.cancel_at is None:
+            self.heard = time.monotonic()  # agy's progress
         if self.stopping:
             why: str | None = "stopping"
         elif self.cancel_at is not None:
@@ -653,9 +657,6 @@ class Holder:
         kind = u.get("sessionUpdate")
         if self.loading:
             return  # the load's replay
-        if kind in PROGRESS:
-            self.silences = 0
-            self.heard = time.monotonic()
         tid = u.get("toolCallId")
         late = kind == "tool_call_update" and tid in self.unfinished
         if (late and u.get("status") in ("completed", "failed")) or kind == "tool_call":
@@ -668,6 +669,9 @@ class Holder:
             if kind in ("tool_call", "tool_call_update"):
                 self.late_tool(u)
             return
+        if kind in PROGRESS and self.cancel_at is None:
+            self.silences = 0
+            self.heard = time.monotonic()
         if kind == "agent_message_chunk":
             content = u.get("content") or {}
             if isinstance(content, dict) and isinstance(content.get("text"), str):
@@ -719,7 +723,8 @@ class Holder:
             self.post_tool(u)
 
     def post_tool(self, u: dict[str, Any]) -> None:
-        """The canonical PostToolUse; mail it delivered is prompted (agy injects it)"""
+        """The canonical PostToolUse; mail it delivered is prompted (agy injects it), or kept
+        in the inbox while a cancel or a stop is underway"""
         try:
             tool, tool_input = agy.translate(u.get("name"), u.get("rawInput"))
         except ValueError:
@@ -733,7 +738,10 @@ class Holder:
             except (ValueError, KeyError, TypeError):
                 continue
             if isinstance(context, str) and context:
-                self.prompt(context)
+                if self.stopping or self.cancel_at is not None:
+                    agy.post(self.d, context)
+                else:
+                    self.prompt(context)
 
     def on_prompt_done(self, msg: dict[str, Any]) -> None:
         self.pending.discard(msg.get("id"))
@@ -781,7 +789,9 @@ class Holder:
         # as the cancel went out is a turn end like any) goes on: no Stop and no `idle` (the
         # session keeps working, in the store and here), and one prompt to continue
         recovered = self.cancel_at is not None and bool(t.get("cancelled"))
+        quiet = self.cancel_quiet
         self.cancel_at = None
+        self.cancel_quiet = self.cancel_limit = 0.0
         if recovered:
             self.unfinished |= {k for k, c in t["tools"].items()
                                 if c.get("status") not in ("completed", "failed")}
@@ -791,7 +801,7 @@ class Holder:
             self.save(status="idle")  # after Stop: the store has the turn's end
         if recovered and not self.stopping:
             self.silences += 1
-            self.prompt(CONTINUE.format(quiet=_duration(self.cancel_quiet)))
+            self.prompt(CONTINUE.format(quiet=_duration(quiet)))
 
     def consistent(self) -> tuple[str, str] | None:
         """`consistency` as a failure, or None"""
