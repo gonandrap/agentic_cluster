@@ -143,6 +143,7 @@ def test_the_hook_wrapper_denies_at_its_own_deadline_and_keeps_the_call(tmp_path
     s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
          "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(_slow_cluster(tmp_path)),
          "hook_deadline_s": 0.5}
+    (tmp_path / agy.WRAPPER_DENIED).mkdir()  # the holder's, made at its setup
     command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
     payload = {"hookEventName": "PreToolUse", "conversationId": "c", "toolCall": {
         "id": "call_7", "name": "run_command", "args": {"CommandLine": "ls"}}}
@@ -153,15 +154,21 @@ def test_the_hook_wrapper_denies_at_its_own_deadline_and_keeps_the_call(tmp_path
     assert time.monotonic() - start < agy.HOOK_TIMEOUT_S / 3
     [kept] = (tmp_path / agy.WRAPPER_DENIED).iterdir()
     assert json.loads(kept.read_text()) == payload
-    assert not list(tmp_path.glob("hookcall.*"))
-    # a decision in time is passed on, and nothing is kept
+    # the payload moved; its emptied answer file is left for the holder's sweep (one fork
+    # fewer past the deadline)
+    left = list(tmp_path.glob("hookcall.*"))
+    assert [x.suffix for x in left] == [".o"] and left[0].read_text() == ""
+    # a decision in time is passed on, and nothing is kept: the default deadline, so that
+    # only the deny half depends on timing
     (tmp_path / "slow-cluster").write_text(
         "#!/bin/sh\ncat >/dev/null; echo '{\"decision\":\"force_ask\",\"reason\":\"x\"}'\n")
+    s.pop("hook_deadline_s")
+    command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
     p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
                        capture_output=True, text=True, timeout=agy.HOOK_TIMEOUT_S)
     assert json.loads(p.stdout)["decision"] == "force_ask"
     assert len(list((tmp_path / agy.WRAPPER_DENIED).iterdir())) == 1
-    assert not list(tmp_path.glob("hookcall.*"))
+    assert list(tmp_path.glob("hookcall.*")) == left  # an answer: both its files removed
 
 
 
@@ -173,6 +180,7 @@ def test_the_hook_wrapper_ends_at_its_deadline_whatever_the_hook_left_running(tm
          "user_home": "/h", "dir": str(tmp_path),
          "cluster_bin": str(_slow_cluster(tmp_path, "sleep 30 & exec sleep 30")),
          "hook_deadline_s": 0.5}
+    (tmp_path / agy.WRAPPER_DENIED).mkdir()
     command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
     payload = {"toolCall": {"id": "call_8", "name": "run_command", "args": {}}}
     start = time.monotonic()
@@ -181,6 +189,42 @@ def test_the_hook_wrapper_ends_at_its_deadline_whatever_the_hook_left_running(tm
     assert p.stdout == agy.WRAPPER_DENY + "\n", p.stdout
     assert time.monotonic() - start < agy.HOOK_TIMEOUT_S / 3
     assert len(list((tmp_path / agy.WRAPPER_DENIED).iterdir())) == 1
+
+
+def test_the_hook_wrapper_never_reads_an_answer_it_did_not_get_now(tmp_path):
+    """Review L1 of #84: a wrapper agy killed leaves its answer file (`hookcall.<pid>.o`);
+    a later wrapper with that pid whose payload cannot be written (here: a directory in the
+    way) must not take that stale answer as its own: it denies"""
+    cbin = tmp_path / "c"
+    cbin.write_text("#!/bin/sh\ncat >/dev/null; "
+                    "echo '{\"decision\":\"force_ask\",\"reason\":\"x\"}'\n")
+    cbin.chmod(0o755)
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(cbin)}
+    command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
+    stale = '{"decision":"force_ask","reason":"stale"}'
+    # `exec` keeps the pid: the wrapper's `$$` is the one the stale files are named for
+    plant = (f'mkdir {tmp_path}/hookcall.$$; echo \'{stale}\' > {tmp_path}/hookcall.$$.o; '
+             'exec /bin/sh -c "$0"')
+    p = subprocess.run(["/bin/sh", "-c", plant, command], input="{}", capture_output=True,
+                       text=True, timeout=agy.HOOK_TIMEOUT_S)
+    assert p.stdout == agy.WRAPPER_DENY + "\n", p.stdout
+
+
+def test_the_hook_wrapper_passes_one_line_only(tmp_path):
+    cbin = tmp_path / "c"
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(cbin)}
+    ask = '{"decision":"force_ask","reason":"x"}'
+    for body, want in ((f"printf '%s' '{ask}'", ask), (f"echo '{ask}'; echo", agy.WRAPPER_DENY),
+                       (f"echo '{ask}'; printf x", agy.WRAPPER_DENY), ("true", agy.WRAPPER_DENY)):
+        cbin.write_text(f"#!/bin/sh\ncat >/dev/null; {body}\n")
+        cbin.chmod(0o755)
+        command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0][
+            "command"]
+        p = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
+                           text=True, timeout=agy.HOOK_TIMEOUT_S)
+        assert p.stdout == want + "\n", (body, p.stdout)
 
 def test_the_hook_wrapper_deadline_can_only_be_shortened():
     for given, want in ((None, agy.HOOK_WRAPPER_S), (0.5, 0.5), (0, agy.HOOK_WRAPPER_S),
@@ -768,6 +812,45 @@ def test_only_a_force_ask_entry_lets_a_call_that_ran_pass(cluster_home, tmp_path
                       ("", "agy_hook_missing")):
         (h.d / "hooks.log").write_text(log)
         assert (h.check({"tools": {"c1": ran}}) or (None,))[0] == want, log
+
+
+def test_kept_denies_are_read_safely(cluster_home, tmp_path):
+    """Review L3 of #84: a `hooks.denied` that is a link is not followed (nothing in its
+    target is read or removed); a FIFO does not block the holder; an oversized payload is no
+    evidence"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "1").write_text(json.dumps({"toolCall": {"id": "c1", "name": "run_command"}}))
+    (h.d / agy.WRAPPER_DENIED).symlink_to(elsewhere)
+    assert h.hook_entries() == [] and (elsewhere / "1").exists()
+    (h.d / agy.WRAPPER_DENIED).unlink()
+    kept = h.d / agy.WRAPPER_DENIED
+    kept.mkdir()
+    os.mkfifo(kept / "fifo")
+    big = {"toolCall": {"id": "c2", "name": "write_file"},
+           "pad": "x" * (agy_holder_max() + 1)}
+    (kept / "big").write_text(json.dumps(big))
+    done = threading.Event()
+    threading.Thread(target=lambda: (h.hook_entries(), done.set()), daemon=True).start()
+    assert done.wait(10), "the holder blocked on a FIFO"
+    assert h.hook_entries() == [] and list(kept.iterdir()) == []
+
+
+def agy_holder_max() -> int:
+    from cluster.vendors import agy_holder
+
+    return agy_holder.DENIED_MAX_BYTES
+
+
+def test_a_new_turn_sweeps_what_killed_wrappers_left(cluster_home, tmp_path):
+    """Review L1 of #84: `hookcall.*` files of wrappers agy killed are removed at a turn's
+    start"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+    for name in ("hookcall.123", "hookcall.123.o", "hooks.log"):
+        (h.d / name).write_text("x")
+    h.sweep_hook_calls()
+    assert sorted(x.name for x in h.d.iterdir() if x.name.startswith("hook")) == ["hooks.log"]
 
 def test_a_kept_deny_of_an_earlier_turn_is_not_this_turns(cluster_home, tmp_path):
     h = _holder_with_turn(cluster_home, tmp_path)

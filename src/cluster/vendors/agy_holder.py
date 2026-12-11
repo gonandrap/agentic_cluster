@@ -335,6 +335,7 @@ class Holder:
         g = agy.gemini_dir(self.d)
         (g / "config").mkdir(parents=True, exist_ok=True)
         (g / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        (self.d / agy.WRAPPER_DENIED).mkdir(exist_ok=True)  # the hook's wrapper writes there
         files = self.config_files()
         for name, text in (("hooks", agy.hooks_json(s)), ("settings", json.dumps(agy.SETTINGS))):
             files[name].write_text(text)
@@ -467,6 +468,7 @@ class Holder:
             self.turn_no += 1
             self.turn = {"tools": {}, "text": [], "usage": {}, "failure": None,
                          "no": self.turn_no}
+            self.sweep_hook_calls()
             self.hooks_mark[self.turn_no] = len(self.hook_entries())
             self.save(status="busy")
         self.record({"type": "user", "message": {"role": "user", "content": text}})
@@ -705,11 +707,21 @@ class Holder:
         the hook's own deny, read by the same check, in the turn it is taken in. A payload with
         no usable call id or tool name is removed and is no evidence"""
         kept = self.d / agy.WRAPPER_DENIED
-        for f in sorted(kept.iterdir()) if kept.is_dir() else []:
+        try:
+            real_dir = stat.S_ISDIR(os.lstat(kept).st_mode)  # a link is not followed
+        except OSError:
+            real_dir = False
+        for f in sorted(kept.iterdir()) if real_dir else []:
             line = _denied_line(f)
             if line is not None:
                 with open(self.d / "hooks.log", "a") as log:
                     log.write(line)
+            _discard(f)
+
+    def sweep_hook_calls(self) -> None:
+        """At a turn's start, no hook runs: the files of the hook's wrappers agy killed
+        (`hookcall.<pid>`, `hookcall.<pid>.o`) are removed"""
+        for f in self.d.glob("hookcall.*"):
             _discard(f)
 
     def ended(self, code: str, detail: str) -> None:
@@ -761,18 +773,27 @@ def _plain_id(tid: str) -> str:
     return tid.rsplit(":", 1)[-1]
 
 
+#: A kept payload larger than this is no evidence (the call is flagged): the hook payload
+#: carries a write's whole content
+DENIED_MAX_BYTES = 4 << 20
+
+
 def _denied_line(f: Path) -> str | None:
-    """`hooks.log`'s line for a payload the wrapper kept: read without following a link, a
-    regular file only; its `toolCall` id and name plain strings with no tab or line break"""
+    """`hooks.log`'s line for a payload the wrapper kept: opened without following a link and
+    without blocking (a FIFO), a regular file only, at most `DENIED_MAX_BYTES`; its `toolCall`
+    id and name plain strings with no tab or line break"""
     try:
-        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        with os.fdopen(fd, closefd=False) as fh:
-            payload = json.loads(fh.read())
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(DENIED_MAX_BYTES + 1)
+        if len(raw) > DENIED_MAX_BYTES:
+            return None
+        payload = json.loads(raw)
     except (OSError, ValueError):
         return None
     finally:
