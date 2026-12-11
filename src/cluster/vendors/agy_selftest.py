@@ -63,8 +63,10 @@ DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is 
            " do not retry it; reply done."
 #: The code that judges an agy call, relative to the `cluster` package: a change to any of it
 #: is another guard, which the kept verdict does not cover. Every module the hooks files'
-#: real entries load (`python -I -m cluster hook|agy-hook`: `tests/agy_guard_modules.py` lists
-#: them on every branch; a test keeps the two equal)
+#: entries load (`cluster hook|agy-hook`, which `tests/agy_guard_modules.py` runs as
+#: `python -I -m cluster`, the `cluster_argv` fallback when `cluster_bin` is not an absolute
+#: executable, on every branch), plus the holder and the self-test, which decide the
+#: permission gate (the probe imports them); a test keeps the two equal
 GUARD_SOURCES = ("__init__.py", "__main__.py", "cli.py", "db.py", "errors.py", "events.py",
                  "ghcmd.py", "guards.py", "harness.py", "home.py", "hook.py", "hook_shell.py",
                  "interrupt.py", "roleverbs.py", "roster.py", "schema.py",

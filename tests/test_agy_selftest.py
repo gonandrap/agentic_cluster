@@ -335,9 +335,10 @@ def test_a_hook_deny_agy_ignores_is_a_failure(cluster_home, fake_agy, monkeypatc
 
 def test_the_guard_hash_covers_every_module_the_hook_path_loads():
     """Round 17 (#69), low: `hook_shell.py` (the lexer) was not in `GUARD_SOURCES`. The list
-    is checked against what the real entries load (`python -I -m cluster hook` and
-    `... agy-hook`, as the hooks files run them, `__main__` and `cli` included), on every
-    branch of a PreToolUse call, and the holder and the self-test (`agy_guard_modules.py`)"""
+    is checked against what the hooks files' entries load (`cluster hook` and
+    `cluster agy-hook`, run here as `python -I -m cluster ...`, `__main__` and `cli`
+    included), on every branch of a PreToolUse call, plus the holder and the self-test, which
+    decide the permission gate and are imported as a separate case (`agy_guard_modules.py`)"""
     import subprocess
     import sys
 

@@ -443,14 +443,16 @@ start. When an agy order would start and no verdict exists, the supervisor start
 in the background (`python -m cluster.vendors.agy_selftest`, one at a time: the start is
 decided and recorded under the self-test's lock), and the order waits. The verdict is kept per agy version and guard in
 `<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
-judges a call, which is every module the hooks files' entries load (20: the entry
-`__main__.py` and `cli.py`; the lexer `hook_shell.py`, `guards.py`, `hook.py`, `harness.py`,
-`ghcmd.py`, `roleverbs.py`, `interrupt.py`, `roster.py`, `errors.py`, and `db.py`, `events.py`,
-`home.py`, `schema.py`, which record a verb or a refusal (a record that fails refuses the
-call); the package `__init__`s, the agy adapter, holder and self-test. A test runs the hooks
-files' entries (`cluster hook ...`, `cluster agy-hook ...`), each as `python -I -m cluster ...`
-in a fresh interpreter, on every branch of a PreToolUse call, and keeps the list equal to the
-modules they load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+judges a call: every module the hooks files' entries load, plus the holder and the self-test,
+which decide the permission gate (20: the entries' 18, the entry `__main__.py` and `cli.py`;
+the lexer `hook_shell.py`, `guards.py`, `hook.py`, `harness.py`, `ghcmd.py`, `roleverbs.py`,
+`interrupt.py`, `roster.py`, `errors.py`, and `db.py`, `events.py`, `home.py`, `schema.py`,
+which record a verb or a refusal (a record that fails refuses the call); the package
+`__init__`s and the agy adapter; then the holder `agy_holder.py` and the self-test
+`agy_selftest.py`. A test runs the hooks files' entries (`cluster hook ...`,
+`cluster agy-hook ...`), each as `python -I -m cluster ...` in a fresh interpreter, on every
+branch of a PreToolUse call, imports the holder and the self-test, and keeps the list equal to
+the modules those load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
 finds no passing verdict pauses its order the same way. A failure is tested again after 15
 minutes; `cluster resume` then starts the order again. A failure is a broken gate: a call
