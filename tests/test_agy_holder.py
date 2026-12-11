@@ -7,15 +7,17 @@ import contextlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cluster import guards
+from cluster import guards, home
 from cluster.vendors import agy
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
@@ -1110,9 +1112,9 @@ def test_a_zdotdir_replaced_by_a_link_is_caught_before_the_next_prompt(cluster_h
 # drives it), as agy was when a network drop left its model request with no deadline
 
 
-def _recoveries(r, n: int) -> list[dict]:
+def _recoveries(r, n: int, timeout: float = 30.0) -> list[dict]:
     """The holder's first `n` recoveries of a silent turn, as the transcript records them"""
-    r.wait(lambda: len(r.transcript("recovery")) >= n)
+    r.wait(lambda: len(r.transcript("recovery")) >= n, timeout)
     return r.transcript("recovery")[:n]
 
 
@@ -1121,8 +1123,8 @@ def _recovery_events(conn) -> list[dict]:
         "SELECT payload FROM events WHERE type = 'turn_recovery' ORDER BY id")]
 
 
-def _last_prompt(fake) -> str:
-    return fake.calls("session/prompt")[-1]["params"]["prompt"][0]["text"]
+def _prompts(fake) -> list[str]:
+    return [c["params"]["prompt"][0]["text"] for c in fake.calls("session/prompt")]
 
 
 def test_a_turn_silent_after_a_tool_result_is_cancelled_and_continued(cluster_home, fake_agy,
@@ -1130,55 +1132,29 @@ def test_a_turn_silent_after_a_tool_result_is_cancelled_and_continued(cluster_ho
     """The hang a network drop left (agy waited on the model with no deadline after a tool's
     result, the turn `busy` for hours): the holder cancels the turn through ACP, which keeps
     the conversation, and prompts the session to continue. The cancelled turn is not a turn
-    end for the store (no Stop: the session keeps working) and the order keeps running"""
+    end for the store (no Stop: the session keeps working) and the order keeps running; it
+    and the continued turn each have one usage entry"""
     from cluster.vendors import agy_holder
 
     _order(conn)
     r = Run(cluster_home, fake_agy)
-    r.spec.update(turn_silence_s=1.0)
+    r.spec.update(turn_silence_s=3.0)
     r.start()
     fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
     (rec,) = _recoveries(r, 1)
-    assert rec["action"] == "cancel" and rec["limit_s"] == 1.0 and rec["quiet_s"] >= 1.0
-    r.wait(lambda: agy_holder.CONTINUE_MARK in _last_prompt(fake_agy))
+    assert rec["action"] == "cancel" and rec["limit_s"] == 3.0 and rec["quiet_s"] >= 3.0
+    r.wait(lambda: agy_holder.CONTINUE_MARK in _prompts(fake_agy)[-1])
     assert len(fake_agy.calls("session/cancel")) == 1
-    assert len(r.transcript("assistant")) == 1  # the cancelled turn's usage, recorded
+    assert len(r.transcript("assistant")) == 1  # the cancelled turn's usage
     assert r.state["status"] == "busy" and "failure" not in r.state and agy.alive(r.d)
     state = conn.execute("SELECT state FROM sessions WHERE session_id = ?", (SID,)).fetchone()
     assert state[0] == "working" and _order_state(conn) == "running"
     (ev,) = _recovery_events(conn)
     assert ev["session_id"] == SID and ev["action"] == "cancel" and ev["attempt"] == 1
-    r.end_turn()  # the continued turn ends as any other
-    assert "failure" not in r.state
-
-
-def test_a_running_tool_call_is_not_a_silent_turn(cluster_home, fake_agy):
-    """A long tool call sends nothing while it runs: that is work, not a hang. Only the
-    silence after its result counts"""
-    r = Run(cluster_home, fake_agy)
-    r.spec.update(turn_silence_s=1.5)
-    r.start()
-    fake_agy.tool(r.conv, "run_command", {"CommandLine": "sleep 4"}, run=True, timeout=30)
-    assert fake_agy.calls("session/cancel") == []  # 4 s of a running call, limit 1.5 s
-    (rec,) = _recoveries(r, 1)  # its result, then silence: a recovery
-    assert rec["action"] == "cancel"
-
-
-def test_a_silence_that_returns_backs_off_until_agy_makes_progress(cluster_home, fake_agy):
-    """A network still down: the continued turn is silent too. Each recovery of the same
-    silence doubles the limit (no cancel every few minutes through an outage); agy's progress
-    (a tool call) brings the limit back"""
-    r = Run(cluster_home, fake_agy)
-    r.spec.update(turn_silence_s=0.5)
-    r.start()  # the model never answers
-    a, b = _recoveries(r, 2)
-    assert (a["limit_s"], b["limit_s"]) == (0.5, 1.0)
-    assert (a["attempt"], b["attempt"]) == (1, 2)
-    # the first prompt and two continues
-    r.wait(lambda: len(fake_agy.calls("session/prompt")) == 3)
-    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
-    c = _recoveries(r, 3)[2]
-    assert c["limit_s"] == 0.5 and c["attempt"] == 1
+    r.end_turn()  # the continued turn ends as any other (its limit is now 6 s)
+    entries = r.transcript("assistant")
+    assert len(entries) == 2 and entries[0]["message"]["id"] != entries[1]["message"]["id"]
+    assert "failure" not in r.state and len(r.transcript("recovery")) == 1
 
 
 def test_an_agy_that_does_not_answer_the_cancel_is_ended_for_a_restart(cluster_home, fake_agy,
@@ -1194,3 +1170,195 @@ def test_an_agy_that_does_not_answer_the_cancel_is_ended_for_a_restart(cluster_h
     assert r.state["status"] == "stopped" and _order_state(conn) == "running"
     assert [e["action"] for e in _recovery_events(conn)] == ["cancel", "restart"]
     assert [x["action"] for x in r.transcript("recovery")] == ["cancel", "restart"]
+
+
+# the watch itself, in-process: its clock is set by hand, never waited out
+
+
+class _Acp:
+    """agy's side for an in-process holder: what the holder sent"""
+
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.n = 0
+
+    def send(self, obj: dict) -> None:
+        self.sent.append(obj)
+
+    def request(self, method: str, params: dict) -> int:
+        self.n += 1
+        self.sent.append({"id": self.n, "method": method, "params": params})
+        return self.n
+
+    def methods(self) -> list:
+        return [m.get("method") for m in self.sent]
+
+
+def _watched(cluster_home, tmp_path, **limits) -> tuple[Any, Any]:
+    """A holder with one turn running (one prompt pending), its checks and hooks stubbed:
+    only the watch decides. `hooks` lists the hooks it ran"""
+    from cluster.vendors import agy_holder
+
+    h: Any = _holder_with_turn(cluster_home, tmp_path)
+    h.spec.update(limits)
+    h.sid, h.acp = "conv-1", _Acp()
+    h.hooks = []
+    h.hook = lambda event, extra: h.hooks.append(event) or ""
+    h.consistency = lambda: None
+    h.consistent = lambda: None
+    h.check = lambda t: None
+    h.pending = {99}
+    h.heard = time.monotonic()
+    return agy_holder, h
+
+
+def _quiet(h, seconds: float) -> None:
+    """agy last made progress `seconds` ago"""
+    h.heard = time.monotonic() - seconds
+
+
+def _answer(h, reason: str = "cancelled") -> None:
+    h.on_prompt_done({"id": 99, "result": {"stopReason": reason, "usage": {"inputTokens": 1}}})
+
+
+def test_only_agys_progress_restarts_the_silence(cluster_home, tmp_path):
+    """`usage_update`, `session_info_update` (agy sends them with its request hung) and a
+    prompt's answer (agy answers queued mail at once) leave the clock; text, a tool call and
+    a permission request restart it"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _quiet(h, 700)
+    h.pending.add(100)
+    for u in ({"sessionUpdate": "usage_update"}, {"sessionUpdate": "session_info_update"}):
+        h.on_update(u)
+    h.on_prompt_done({"id": 100, "result": {"stopReason": "end_turn"}})
+    assert time.monotonic() - h.heard >= 700
+    h.watch()
+    assert h.acp.methods() == ["session/cancel"]
+    (tmp_path / "2").mkdir()
+    _, h = _watched(cluster_home, tmp_path / "2", turn_silence_s=600)
+    _quiet(h, 700)
+    h.on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+                                                                     "text": "x"}})
+    h.watch()
+    assert h.acp.sent == []
+
+
+def test_a_tool_call_not_ended_has_the_long_limit(cluster_home, tmp_path):
+    """agy moves a shell call to the background after 10 s or less, still `in_progress`,
+    and the model waits on it saying nothing (probe): work, up to `turn_tool_silence_s`"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600, turn_tool_silence_s=3600)
+    h.turn["tools"]["call-1"] = {"name": "run_command", "status": "in_progress", "turn": 1}
+    _quiet(h, 3000)
+    h.watch()
+    assert h.acp.sent == []
+    _quiet(h, 3700)
+    h.watch()
+    assert h.acp.methods() == ["session/cancel"]
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    assert rows[-1]["type"] == "recovery" and rows[-1]["limit_s"] == 3600
+
+
+def test_the_limit_doubles_per_recovery_up_to_the_cap(cluster_home, tmp_path):
+    agy_holder, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    got = []
+    for n in range(6):
+        h.silences = n
+        got.append(h.silence_limit())
+    assert got == [600, 1200, 2400, 3600, 3600, 3600]
+    assert agy_holder.TURN_SILENCE_CAP_S == 3600
+    h.on_update({"sessionUpdate": "tool_call", "toolCallId": "c", "status": "in_progress"})
+    assert h.silences == 0
+
+
+def test_a_cancelled_turn_is_continued_without_stop_or_idle(cluster_home, tmp_path):
+    agy_holder, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    h.save(status="busy")
+    statuses, save = [], h.save
+    h.save = lambda **f: (statuses.append(f["status"]) if "status" in f else None, save(**f))
+    _quiet(h, 601)
+    h.watch()
+    _answer(h, "cancelled")
+    assert h.hooks == [] and "idle" not in statuses and h.state["status"] == "busy"
+    assert h.acp.methods() == ["session/cancel", "session/prompt"]
+    assert agy_holder.CONTINUE_MARK in h.acp.sent[-1]["params"]["prompt"][0]["text"]
+    assert h.silences == 1 and h.cancel_at is None
+
+
+def test_a_turn_that_ended_as_the_cancel_went_out_is_a_turn_end(cluster_home, tmp_path):
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _quiet(h, 601)
+    h.watch()
+    _answer(h, "end_turn")
+    assert h.hooks == ["Stop"] and h.state["status"] == "idle"
+    assert h.acp.methods() == ["session/cancel"] and h.silences == 0
+
+
+def test_a_stop_or_a_pause_while_a_cancel_is_pending_sends_no_continue(cluster_home,
+                                                                      tmp_path):
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _quiet(h, 601)
+    h.watch()
+    h.stopping = True  # a stop, or `fail` (a pause) set it
+    _answer(h, "cancelled")
+    assert h.acp.methods() == ["session/cancel"] and h.hooks == []
+    assert h.state["status"] == "idle"
+
+
+def test_a_permission_request_while_a_cancel_is_pending_is_rejected(cluster_home, tmp_path):
+    """agy may cancel the call before it runs: an allow would be a call with no hook entry"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _quiet(h, 601)
+    h.watch()
+    h.on_request({"id": "perm-1", "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "call-1", "name": "run_command",
+                     "rawInput": {"CommandLine": "ls"}},
+        "options": [{"optionId": "allow", "kind": "allow_once"},
+                    {"optionId": "deny", "kind": "reject_once"}]}})
+    answer = h.acp.sent[-1]
+    assert answer["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
+    assert (1, "call-1", "run_command") in h.rejected and not h.allowed
+
+
+def test_a_late_update_of_a_cancelled_turns_call_is_late_in_the_continued_turn(cluster_home,
+                                                                              tmp_path):
+    """The cancelled turn's call ends while the continued turn runs: checked against its own
+    turn (allowed there), never taken for a call id reused"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    h.on_update({"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": "run_command",
+                 "status": "in_progress"})
+    h.allowed.add((1, "call-1", "run_command"))
+    _quiet(h, 4000)
+    h.watch()
+    _answer(h, "cancelled")
+    assert h.turn_no == 2 and h.turn
+    seen = []
+    h.late_tool = lambda u: seen.append(u["toolCallId"])
+    h.on_update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                 "name": "run_command", "status": "completed", "rawOutput": {}})
+    assert seen == ["call-1"] and "call-1" not in h.turn["tools"]
+
+
+def test_a_busy_store_never_holds_the_cancel_up(cluster_home, tmp_path, conn):
+    """The cancel goes out first; the event waits at most `RECORD_BUSY_S` for the store and
+    is dropped, the transcript keeps the recovery. Before, a 30 s wait (the store's default)
+    then the cancel made a healthy agy look unresponsive"""
+    _order(conn)
+    agy_holder, h = _watched(cluster_home, tmp_path, turn_silence_s=600,
+                             turn_cancel_wait_s=1.0)
+    _quiet(h, 601)
+    locker = sqlite3.connect(str(home.db_path(cluster_home)), timeout=0)
+    locker.execute("BEGIN EXCLUSIVE")
+    try:
+        began = time.monotonic()
+        h.watch()
+        took = time.monotonic() - began
+    finally:
+        locker.rollback()
+        locker.close()
+    assert h.acp.methods() == ["session/cancel"]
+    assert took < agy_holder.RECORD_BUSY_S + 3
+    assert _recovery_events(conn) == []
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    assert [x["action"] for x in rows if x["type"] == "recovery"] == ["cancel"]
+    _answer(h, "cancelled")  # answered at the next step: never `agy_unresponsive`
+    assert h.cancel_at is None and "failure" not in h.state

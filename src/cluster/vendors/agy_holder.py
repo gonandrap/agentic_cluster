@@ -31,10 +31,11 @@ in the session's tree and speaks ACP to it:
   the failure is recorded once (`record_failure`, the first one wins), agy's process group is
   killed at once, and the order is paused (`pause`, retried; what could not be paused is left
   as `pause_pending` in `state.json` for the supervisor);
-- a silent turn (a prompt pending, no tool call of the turn running, nothing from agy for
-  `turn_silence_s`): `session/cancel`, which keeps the conversation, then one prompt to
-  continue; the limit doubles for each recovery of the same silence (`watch`). agy that does
-  not answer the cancel is ended (`agy_unresponsive`, a session failure);
+- a silent turn (a prompt pending, no progress from agy for `turn_silence_s`, or
+  `turn_tool_silence_s` with a tool call not ended): `session/cancel`, which keeps the
+  conversation, then, on agy's `cancelled`, one prompt to continue; the limit doubles for
+  each recovery of the same silence (`watch`). agy that does not answer the cancel is ended
+  (`agy_unresponsive`, a session failure);
 - stop (the `stop` file or SIGTERM): `session/cancel`, a short wait, close agy's stdin,
   SIGTERM to agy, and only last SIGKILL to agy's process group. A turn cut short there (a
   failure, a pause, a stop agy did not answer) still gets its assistant entry: the usage agy
@@ -82,10 +83,15 @@ GATE_DEADLINE_S = 8.0
 PAUSE_RETRY_S = 30.0
 PAUSING = agy.PAUSING
 #: A silent turn (docs/vendors.md 4.1): a prompt pending, no tool call of the turn running,
-#: and no message from agy for this long. agy's model request has no deadline of its own: a
-#: network drop left one waiting for hours (it ended only when agy's own read gave up).
-#: `launch.json`'s `turn_silence_s` overrides it
+#: and no progress from agy (`PROGRESS`, a permission request) for this long. agy's model
+#: request has no deadline of its own: a network drop left one waiting for hours (it ended
+#: only when agy's own read gave up). `launch.json`'s `turn_silence_s` overrides it
 TURN_SILENCE_S = 600.0
+#: The same with a tool call of the turn not ended: agy moves a shell call to the background
+#: after its `WaitMsBeforeAsync` (10 s or less) and the model then waits on it with nothing
+#: to say, so a long build or test run is silence that is work; past this, it is a hang
+#: too. `turn_tool_silence_s` overrides it
+TURN_TOOL_SILENCE_S = 3600.0
 #: Each recovery of the same silence doubles the limit, up to this: a network still down is
 #: not cancelled every few minutes. agy's progress (text, a tool call) resets it
 TURN_SILENCE_CAP_S = 3600.0
@@ -94,11 +100,15 @@ TURN_SILENCE_CAP_S = 3600.0
 TURN_CANCEL_WAIT_S = 30.0
 #: The prompt after a recovery (agy keeps the conversation through a cancel)
 CONTINUE_MARK = "Continue where you left off."
-CONTINUE = ("The cluster cancelled your last model request: agy had sent nothing for {quiet}"
-            " with no tool call running (a request a network drop interrupted waits with no"
-            " deadline). Your conversation is intact. " + CONTINUE_MARK)
-#: Updates that are agy's progress in a turn (`usage_update` and the like are not: agy sends
-#: them with its model request hung)
+CONTINUE = ("The cluster cancelled your turn: agy had made no progress for {quiet} (a model"
+            " request a network drop interrupted waits with no deadline). Your conversation"
+            " is intact; a command you left running may have been stopped. " + CONTINUE_MARK)
+#: Updates that are agy's progress in a turn, the only ones that restart the silence's clock
+#: (`usage_update`, `session_info_update` and a prompt's answer are not: agy sends them with
+#: its model request hung, or at once for mail it queues)
+#: How long a recovery's event may wait for a busy store before it is dropped (the hook's
+#: own budget); the cancel has gone out before it
+RECORD_BUSY_S = 2.0
 PROGRESS = frozenset({"agent_message_chunk", "agent_thought_chunk", "tool_call",
                       "tool_call_update", "plan"})
 
@@ -188,6 +198,7 @@ class Holder:
         self.silences = 0
         self.cancel_at: float | None = None
         self.cancel_quiet = 0.0
+        self.cancelled_turns: set[int] = set()  # turns a recovery cancelled
 
     # -- state and transcript
 
@@ -452,7 +463,6 @@ class Holder:
             return
         if msg is None:
             raise Failure("agy_exited", f"agy exited ({self.acp.p.poll()})")
-        self.heard = time.monotonic()
         if "method" in msg and "id" in msg:
             self.on_request(msg)
         elif "method" in msg:
@@ -529,9 +539,11 @@ class Holder:
     def watch(self) -> None:
         """A silent turn is cancelled through ACP (`session/cancel`, agy's own way to end a
         turn; it keeps the conversation); its end prompts the session to continue
-        (`end_turn`). A tool call of the turn not ended yet is work, never silence. agy that
-        does not answer the cancel within `turn_cancel_wait_s` is ended: `agy_unresponsive`,
-        a session failure the supervisor resumes (a new holder loads the conversation)"""
+        (`end_turn`). With a tool call of the turn not ended yet the limit is
+        `turn_tool_silence_s`: a call agy runs in the background is work the model waits on.
+        The cancel goes out before anything is recorded. agy that does not answer it within
+        `turn_cancel_wait_s` is ended: `agy_unresponsive`, a session failure the supervisor
+        resumes (a new holder loads the conversation)"""
         if not self.pending or self.stopping or self.acp is None or not self.turn:
             return
         now = time.monotonic()
@@ -542,15 +554,15 @@ class Holder:
                 raise Failure("agy_unresponsive", f"agy did not answer session/cancel within "
                               f"{waited:.0f}s of a silent turn")
             return
+        quiet, limit = now - self.heard, self.silence_limit()
         if any(t.get("status") not in ("completed", "failed")
                for t in self.turn["tools"].values()):
-            return
-        quiet, limit = now - self.heard, self.silence_limit()
+            limit = max(limit, self.limit("turn_tool_silence_s", TURN_TOOL_SILENCE_S))
         if quiet < limit:
             return
-        self.cancel_at, self.cancel_quiet = now, quiet
-        self.recovered("cancel", quiet, limit)
         self.acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
+        self.cancel_at, self.cancel_quiet = time.monotonic(), quiet
+        self.recovered("cancel", quiet, limit)
 
     def recovered(self, action: str, quiet: float, limit: float) -> None:
         """A recovery of a silent turn: the transcript, stderr, and one `turn_recovery` event
@@ -565,7 +577,7 @@ class Holder:
             path = home.db_path(Path(self.spec["cluster_home"]))
             if not path.is_file():
                 return
-            conn = db.connect(path)
+            conn = db.connect(path, busy_deadline=RECORD_BUSY_S)
             try:
                 with db.write(conn):
                     row = conn.execute("SELECT order_id, role, task_id FROM sessions WHERE"
@@ -605,8 +617,12 @@ class Holder:
         args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
         turn = self.turn_no if self.turn else -1
         seen = self.first_seen.setdefault(tid, turn)
+        self.heard = time.monotonic()  # agy's progress
         if self.stopping:
             why: str | None = "stopping"
+        elif self.cancel_at is not None:
+            # agy may cancel the call before it runs: an allow would have no hook entry
+            why = "the turn is being cancelled (silent turn)"
         elif seen != turn or not self.turn:
             why = "a tool call id seen in an earlier turn, or no turn running"
         else:
@@ -637,7 +653,13 @@ class Holder:
             return  # the load's replay
         if kind in PROGRESS:
             self.silences = 0
-        if not self.turn:
+            self.heard = time.monotonic()
+        tid = u.get("toolCallId")
+        late = (kind in ("tool_call", "tool_call_update") and isinstance(tid, str)
+                and self.first_seen.get(tid, self.turn_no) in self.cancelled_turns
+                and self.first_seen.get(tid) != self.turn_no)
+        if not self.turn or late:
+            # (a call of a turn a recovery cancelled ends during the continued one: late)
             if kind in ("tool_call", "tool_call_update"):
                 self.late_tool(u)
             return
@@ -712,6 +734,8 @@ class Holder:
         self.pending.discard(msg.get("id"))
         if "error" in msg:
             self.turn["failure"] = ("agy_turn_failed", json.dumps(msg["error"])[:300])
+        if (msg.get("result") or {}).get("stopReason") == "cancelled":
+            self.turn["cancelled"] = True
         self.add_usage(msg)
         if not self.pending:
             self.end_turn()
@@ -748,13 +772,17 @@ class Holder:
             failure = self.consistent()
         if failure is not None:
             self.fail(*failure)
-        # a turn the holder cancelled for its silence goes on: no Stop (the session keeps
-        # working in the store), and one prompt to continue
-        recovered = self.cancel_at is not None
+        # a turn the holder cancelled for its silence (agy says `cancelled`; one that ended
+        # as the cancel went out is a turn end like any) goes on: no Stop and no `idle` (the
+        # session keeps working, in the store and here), and one prompt to continue
+        recovered = self.cancel_at is not None and bool(t.get("cancelled"))
         self.cancel_at = None
+        if recovered:
+            self.cancelled_turns.add(int(t.get("no") or self.turn_no))
         if not self.stopping and not recovered:
             self.hook("Stop", {})
-        self.save(status="idle")  # after Stop: `idle` here means the store has the turn's end
+        if not recovered or self.stopping:
+            self.save(status="idle")  # after Stop: the store has the turn's end
         if recovered and not self.stopping:
             self.silences += 1
             self.prompt(CONTINUE.format(quiet=_duration(self.cancel_quiet)))
