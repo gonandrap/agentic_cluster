@@ -638,10 +638,10 @@ class Holder:
         the Stop hook (skipped when stopping or failed)"""
         t = self.turn
         self.usage_entry(t)
+        self.turn = {}  # its entry is written: whatever happens next, it is never cut again
         failure = t["failure"] or self.check(t)
         if failure is None:
             failure = self.consistent()
-        self.turn = {}
         if failure is not None:
             self.fail(*failure)
         if not self.stopping:
@@ -749,7 +749,10 @@ class Holder:
             os.killpg(acp.p.pid, signal.SIGKILL)  # whatever of agy's group is left
         except OSError:
             pass
-        self.cut_turn()
+        try:
+            self.cut_turn()
+        except Exception as e:  # noqa: BLE001 - its usage is lost; the stop still finishes
+            print(f"agy-holder: the cut turn's usage was not written: {e}", file=sys.stderr)
 
     def cut_turn(self) -> None:
         """A turn that ended without its last answer (a failure, a pause, a stop agy did not

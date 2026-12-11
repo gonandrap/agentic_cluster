@@ -596,6 +596,51 @@ def _holder_with_turn(cluster_home, tmp_path):
     return h
 
 
+
+def _holder_with_answered_turn(cluster_home, tmp_path):
+    """A holder whose turn has usage agy reported, its `agy` a child that ends when its
+    stdin closes (in its own session: the stop's SIGKILL reaches nothing else)"""
+    from cluster.vendors import agy_holder
+
+    h = _holder_with_turn(cluster_home, tmp_path)
+    h.sid = "conv-1"
+    h.turn["usage"] = {"inputTokens": 100, "outputTokens": 10}
+    h.acp = agy_holder.Acp([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                           str(tmp_path), os.environ,
+                           open(tmp_path / "agy.stderr", "w"))
+    return h
+
+
+def test_a_turn_end_that_raises_after_its_entry_is_not_counted_again(cluster_home, tmp_path,
+                                                                      monkeypatch):
+    """The turn's end raises after its entry is written (not a `Failure`): the stop that
+    follows does not write the turn again"""
+    h = _holder_with_answered_turn(cluster_home, tmp_path)
+
+    def broken(_t):
+        raise OSError("check broke")
+
+    monkeypatch.setattr(h, "check", broken)
+    with pytest.raises(OSError):
+        h.end_turn()
+    h.stop()
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    assert [r["message"]["usage"]["input_tokens"] for r in rows
+            if r["type"] == "assistant"] == [100]
+
+
+def test_a_cut_turn_that_cannot_be_written_does_not_break_the_stop(cluster_home, tmp_path,
+                                                                    monkeypatch, capsys):
+    h = _holder_with_answered_turn(cluster_home, tmp_path)
+
+    def broken(_t):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(h, "usage_entry", broken)
+    h.stop()  # does not raise
+    assert h.acp is not None and h.acp.p.poll() is not None
+    assert "disk full" in capsys.readouterr().err
+
 def test_an_allow_holds_for_its_turn_id_and_tool_only(cluster_home, tmp_path):
     """#70 nit 5 and verifier F4d"""
     h = _holder_with_turn(cluster_home, tmp_path)

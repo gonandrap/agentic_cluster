@@ -218,9 +218,9 @@ The holder:
   Updates during `session/load` are the conversation's replay and are skipped.
 - **Stop.** `session/cancel`, then up to 5 s for the turn to end. Close agy's stdin, then up to
   5 s. SIGTERM to agy, then up to 5 s. Last, SIGKILL to agy's process group. The status ends
-  `stopped` whatever happened on the way (a cancel to an agy that is gone included). agy
-  answers the cancel with the turn's usage so far (`stopReason` `cancelled`); that answer ends
-  the turn as usual (4.3).
+  `stopped` whatever happened on the way (a cancel to an agy that is gone included).
+  `session/cancel` is a notification: agy answers the running prompt with the usage so far
+  (`stopReason` `cancelled`), and that answer ends the turn as usual (4.3).
 - **agy exits.** A turn that was running is checked over what agy reported so far; its verdict
   is recorded first. agy's exit alone is `agy_exited`: a session failure, which the supervisor
   treats as a crashed Claude session (the next resume starts a new holder, which loads the
@@ -280,8 +280,8 @@ With the hook working, the hook denies every tool by name except the shell, the 
 agy reports usage only in its `session/prompt` answers: `inputTokens` (not cached),
 `outputTokens` (thought tokens included), `cachedReadTokens`, `cachedWriteTokens`,
 `thoughtTokens`, `totalTokens`, for that prompt's model calls. Nothing is cumulative. A prompt
-is answered when its turn ends, when a cancel ends it (`stopReason` `cancelled`, the usage so
-far), or at once when a new prompt arrives mid-turn (the usage so far; the new prompt carries
+is answered when its turn ends, when a cancel ends the turn (the running prompt, `stopReason`
+`cancelled`, the usage so far), or at once when a new prompt arrives mid-turn (the usage so far; the new prompt carries
 the rest). So a lead's first prompt is answered when its first mail arrives, often hours into
 the turn. agy killed answers nothing: the running prompt's usage is lost to the holder.
 agy's `usage_update` notification (`used`, `size`) is the context window's fill, not tokens
@@ -323,7 +323,7 @@ its output kept with the PR's evidence.
 | agy runs its tool commands as `zsh -c <command>`, `zsh` looked up on PATH, not `$SHELL` | probe (`fixes/shell-probe`, one turn: of two logging wrappers named `zsh`, one named by `SHELL` and one first on PATH, only the PATH one ran) |
 | `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
 | Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
-| A prompt arriving mid-turn makes agy answer the running prompt at once with its usage so far; `session/cancel` answers with the usage so far, `stopReason` `cancelled`; a SIGKILLed agy answers nothing; `usage_update` carries `used` and `size` (context fill) only | probe (agy 1.5.28, one throwaway gemini dir, three short turns) |
+| agy 1.5.28: a prompt arriving mid-turn makes agy answer the running prompt at once with its usage so far; after `session/cancel` agy answers the running prompt with the usage so far, `stopReason` `cancelled`; a SIGKILLed agy answers nothing; `usage_update` carries `used` and `size` (context fill) only | probe (agy 1.5.28, one throwaway gemini dir, three short turns) |
 | A new `agy acp` loads a conversation; after `session/close` a prompt is `-32002` and a load works | smoke; probe |
 | `--sandbox` refuses shell writes into the session's own tree, with `--add-dir` too | probe (so it is not used: V30) |
 | The shapes of an auth failure and of a usage limit | UNKNOWN: not provoked |
