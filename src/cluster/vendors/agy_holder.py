@@ -32,7 +32,9 @@ in the session's tree and speaks ACP to it:
   killed at once, and the order is paused (`pause`, retried; what could not be paused is left
   as `pause_pending` in `state.json` for the supervisor);
 - stop (the `stop` file or SIGTERM): `session/cancel`, a short wait, close agy's stdin,
-  SIGTERM to agy, and only last SIGKILL to agy's process group.
+  SIGTERM to agy, and only last SIGKILL to agy's process group. A turn cut short there (a
+  failure, a pause, a stop agy did not answer) still gets its assistant entry: the usage agy
+  reported before it ended (`cut_turn`).
 
 It does not restart agy: when agy exits, the holder exits; the supervisor starts a new one,
 which loads the conversation. It signals no process outside agy's process group. The lock is
@@ -68,6 +70,8 @@ SETUP_TIMEOUT_S = 90.0
 CANCEL_WAIT_S = 5.0
 EXIT_WAIT_S = 5.0
 TERM_WAIT_S = 5.0
+#: A cut turn: how long the answers agy sent before it ended are read
+DRAIN_WAIT_S = 2.0
 #: Gate 2's guard decision has the hook's deadline: past it the call is rejected
 GATE_DEADLINE_S = 8.0
 #: How long a pause is retried (a busy store) before it is left to the supervisor
@@ -93,7 +97,8 @@ class Acp:
         self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.next_id = 0
         self.lock = threading.Lock()
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
     def _read(self) -> None:
         assert self.p.stdout is not None
@@ -605,31 +610,40 @@ class Holder:
         self.pending.discard(msg.get("id"))
         if "error" in msg:
             self.turn["failure"] = ("agy_turn_failed", json.dumps(msg["error"])[:300])
+        self.add_usage(msg)
+        if not self.pending:
+            self.end_turn()
+
+    def add_usage(self, msg: dict[str, Any]) -> None:
+        """A prompt's answer: its own usage, added to the turn's (agy's are not cumulative)"""
         usage = (msg.get("result") or {}).get("usage") or {}
         for k, v in usage.items():
             if isinstance(v, int) and not isinstance(v, bool):
                 self.turn["usage"][k] = self.turn["usage"].get(k, 0) + v
-        if not self.pending:
-            self.end_turn()
 
-    def end_turn(self) -> None:
-        """The turn's usage, its check (recorded and paused whether stopping or not), then
-        the Stop hook (skipped when stopping or failed)"""
-        t, s = self.turn, self.spec
+    def usage_entry(self, t: dict[str, Any]) -> None:
+        """The turn's one assistant entry, in Claude's transcript shape; its id is the
+        session's turn count, kept across holders, so no entry is counted twice"""
         u = t["usage"]
         n = int(self.state.get("turns") or 0) + 1
         self.save(turns=n)
         self.record({"type": "assistant", "message": {
-            "id": f"agy-{self.sid}-{n}", "model": s["model"], "role": "assistant",
+            "id": f"agy-{self.sid}-{n}", "model": self.spec["model"], "role": "assistant",
             "content": [{"type": "text", "text": "".join(t["text"])}],
             "usage": {"input_tokens": u.get("inputTokens", 0),
                       "output_tokens": u.get("outputTokens", 0),
                       "cache_read_input_tokens": u.get("cachedReadTokens", 0),
                       "cache_creation_input_tokens": u.get("cachedWriteTokens", 0)}}})
+
+    def end_turn(self) -> None:
+        """The turn's usage, its check (recorded and paused whether stopping or not), then
+        the Stop hook (skipped when stopping or failed)"""
+        t = self.turn
+        self.usage_entry(t)
+        self.turn = {}  # its entry is written: whatever happens next, it is never cut again
         failure = t["failure"] or self.check(t)
         if failure is None:
             failure = self.consistent()
-        self.turn = {}
         if failure is not None:
             self.fail(*failure)
         if not self.stopping:
@@ -766,6 +780,35 @@ class Holder:
             os.killpg(acp.p.pid, signal.SIGKILL)  # whatever of agy's group is left
         except OSError:
             pass
+        try:
+            self.cut_turn()
+        except Exception as e:  # noqa: BLE001 - its usage is lost; the stop still finishes
+            print(f"agy-holder: the cut turn's usage was not written: {e}", file=sys.stderr)
+
+    def cut_turn(self) -> None:
+        """A turn that ended without its last answer (a failure, a pause, a stop agy did not
+        answer), agy gone: the answers it sent before it ended are read (to its output's end),
+        then the usage it reported so far is the turn's assistant entry. None reported, no
+        entry: a count is never made up"""
+        acp, t = self.acp, self.turn
+        if acp is None or not t:
+            return
+        deadline = time.monotonic() + DRAIN_WAIT_S
+        while time.monotonic() < deadline:
+            try:
+                msg = acp.inbox.get(timeout=POLL_S)
+            except queue.Empty:
+                if acp.reader.is_alive():
+                    continue
+                break  # its output's end was read before
+            if msg is None:
+                break
+            if "method" not in msg and msg.get("id") in self.pending:
+                self.pending.discard(msg.get("id"))
+                self.add_usage(msg)
+        self.turn = {}
+        if t["usage"]:
+            self.usage_entry(t)
 
 
 def _plain_id(tid: str) -> str:

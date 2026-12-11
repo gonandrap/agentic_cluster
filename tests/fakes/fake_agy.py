@@ -31,7 +31,8 @@ fail_none: the call fails with no output, unasked), {"text": "..."}, {"end": {"u
 calls follow agy: the PreToolUse hook from `<G>/config/hooks.json` runs first (deny: the call
 fails, no permission request); a permission request follows for `force_ask` and for shell and
 edit tools; reject or cancel: not run. `session/cancel` kills a running tool and ends the turn
-`cancelled`. A prompt arriving mid-turn joins the turn; every request is answered at its end.
+`cancelled`. A prompt arriving mid-turn joins the turn: as agy 1.5.28 does, the open prompt is
+answered at once with the turn's usage so far, and the new one carries the rest of the turn.
 Conversations live in `<G>/fake-conversations/<id>.json`; `session/load` replays them.
 """
 
@@ -148,9 +149,12 @@ class Server:
             self.conv(self.sid).write_text(json.dumps(data))
             with self.cv:
                 if self.turn is not None:
-                    self.turn["ids"].append(i)
+                    for old in self.turn["ids"]:
+                        self.send({"id": old, "result": {"stopReason": "end_turn",
+                                                         "usage": self.turn["usage"]}})
+                    self.turn.update(ids=[i], usage=dict(USAGE))
                     return
-                self.turn = {"ids": [i], "cancelled": False}
+                self.turn = {"ids": [i], "cancelled": False, "usage": dict(USAGE)}
             threading.Thread(target=self.run_turn, daemon=True).start()
             return
         else:
@@ -189,7 +193,7 @@ class Server:
 
     def run_turn(self) -> None:
         assert self.turn is not None
-        usage, text = dict(USAGE), ""
+        text = ""
         for act in self.actions():
             if self.turn["cancelled"]:
                 break
@@ -213,18 +217,17 @@ class Server:
                 self.update({"sessionUpdate": "agent_message_chunk",
                              "content": {"type": "text", "text": act["text"]}})
             elif "end" in act:
-                usage.update(act["end"].get("usage") or {})
+                with self.cv:
+                    self.turn["usage"].update(act["end"].get("usage") or {})
                 if act.get("_result"):
                     Path(act["_result"]).write_text("{}")
                 break
         with self.cv:
-            ids, cancelled = self.turn["ids"], self.turn["cancelled"]
+            ids, cancelled, usage = self.turn["ids"], self.turn["cancelled"], self.turn["usage"]
             self.turn = None
         reason = "cancelled" if cancelled else "end_turn"
-        for n, i in enumerate(ids):
-            last = n == len(ids) - 1
-            self.send({"id": i, "result": {"stopReason": reason,
-                                           "usage": usage if last else {"inputTokens": 1}}})
+        for i in ids:
+            self.send({"id": i, "result": {"stopReason": reason, "usage": usage}})
         time.sleep(0.2)
         for u in self.deferred:  # calls that went async finish after the turn
             self.update(u)
