@@ -159,6 +159,39 @@ def test_a_link_outside_the_write_area_into_a_temp_root_stays_outside(layout):
         assert edit.refusal and edit.refusal.rule == "write_outside", rel
 
 
+@pytest.mark.parametrize("via", ["tmp", "wt"])
+def test_a_link_out_of_the_write_area_and_back_into_a_temp_root_stays_outside(layout, via):
+    """The mirror of the test above (review of #71): `<area>/o -> home` and
+    `home/.bashrc -> <tmp>/t`. Lexically `<area>/o/.bashrc` is in the write area, and with
+    every link resolved it is the temp root's `t`; with only its parent resolved it is the
+    home's `.bashrc`, which `mv`, `ln -sf` and `rm` replace or remove: refused"""
+    c = _ctx(layout)
+    home, tmp = layout["home"], layout["tmp"]
+    area = tmp if via == "tmp" else c.cwd
+    Path(area).mkdir(parents=True, exist_ok=True)
+    Path(tmp, "t").write_text("x")
+    Path(home, ".bashrc").symlink_to(f"{tmp}/t")
+    Path(area, "o").symlink_to(home)
+    rc = f"{area}/o/.bashrc"
+    assert _write(rc, c) == "write_outside"
+    edit = guards.decide("Edit", {"file_path": rc, "old_string": "a", "new_string": "b"}, c)
+    assert edit.refusal and edit.refusal.rule == "write_outside"
+    for command in (f"mv {tmp}/a {rc}", f"ln -sf {tmp}/a {rc}", f"rm {rc}", f"unlink {rc}",
+                    f"sed -i '' s/a/b/ {rc}", f"cp -f {tmp}/a {rc}", f"echo x > {rc}"):
+        assert _bash(command, c) == "write_outside", command
+    # a guarded dir that is itself a link into temp (`~/.claude -> <tmp>/cdir`), with its
+    # settings file linking on to `<tmp>/t`, still refuses through `<area>/o/.claude/settings.json`
+    Path(tmp, "cdir").mkdir(exist_ok=True)
+    Path(tmp, "cdir", "settings.json").symlink_to(f"{tmp}/t")
+    Path(home, ".claude").rmdir()
+    Path(home, ".claude").symlink_to(f"{tmp}/cdir")
+    c2 = _ctx(layout)
+    assert _write(f"{area}/o/.claude/settings.json", c2) == "claude_settings"
+    assert _bash(f"mv {tmp}/a {area}/o/.claude/settings.json", c2) == "claude_settings"
+    # the write area's own files stay writable
+    assert _bash(f"echo x > {area}/ok", c2) is None
+
+
 def test_a_tool_write_with_dotdot_after_a_link_is_refused_if_either_reading_refuses(layout):
     """`<tmp>/lnk/../x` with `lnk -> home/sub`: lexically the temp root's `x`, physically the
     home's `x` (a tool resolving `..` after the link writes there): refused"""

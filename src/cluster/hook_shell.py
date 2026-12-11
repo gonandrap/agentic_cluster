@@ -53,6 +53,12 @@ class ParseError(ValueError):
     """A command line the lexer cannot split with confidence"""
 
 
+class UnclosedHeredoc(ParseError):
+    """A here-document the text never closes: bash and zsh read its body to the end of the
+    text and run the line (a terminator line that differs, `EOF x`, or none at all). Refused,
+    never a mention scan"""
+
+
 class ZshSyntax(ParseError):
     """A construct zsh reads differently from POSIX sh, in a way that can run code or name a
     program (module docstring): refused, never a mention scan"""
@@ -178,7 +184,6 @@ class _Lexer:
             return
         word = Word("".join(self.buf), self.s[self.word_start:self.i], self.glob_in_word,
                     tuple(self.elements), "".join(self.live))
-        quoted = self.quoted_in_word
         self.buf, self.started, self.quoted_in_word = [], False, False
         self.live = []
         self.glob_in_word = False
@@ -186,7 +191,8 @@ class _Lexer:
         if self.pending_heredoc is not None:
             strip = self.pending_heredoc == "<<-"
             self.pending_heredoc = None
-            self.heredocs.append((word.text, strip, not quoted, self.cmd))
+            delim, hquoted = _heredoc_delim(word.raw)
+            self.heredocs.append((delim, strip, not hquoted, self.cmd))
         elif self.pending_redirect is not None:
             self.cmd.redirects.append(Redirect(self.pending_redirect, word))
             self.pending_redirect = None
@@ -271,7 +277,7 @@ class _Lexer:
                 self.i += 1
         self.end_command("\n")
         if self.heredocs:
-            raise ParseError("here-document without a body")
+            raise UnclosedHeredoc("here-document without a body")
         if self.pending_heredoc is not None:
             raise ParseError("here-document without a delimiter")
         return Parsed(self.commands, self.nested, [x for x in self.separators[:-1]])
@@ -421,9 +427,11 @@ class _Lexer:
                 self.add(OPAQUE, quoted=in_dq)
             self.i = end + 1
         elif nxt == "'" and not in_dq:
+            self.add("", quoted=True)
             self.i = i + 2
             self.add(self.ansi_c(), quoted=True)
         elif nxt == '"' and not in_dq:
+            self.add("", quoted=True)
             self.i = i + 1
             self.double_quoted()
         else:
@@ -549,15 +557,28 @@ class _Lexer:
             lines: list[str] = []
             found = False
             while self.i < self.n:
+                start = self.i
                 end = self.s.find("\n", self.i)
-                line = self.s[self.i:] if end < 0 else self.s[self.i:end]
+                seg = self.s[self.i:] if end < 0 else self.s[self.i:end]
                 self.i = self.n if end < 0 else end + 1
-                if (line.lstrip("\t") if strip else line) == delim:
+                parts = [seg]
+                # an unquoted body joins `\<newline>` before comparing against `delim`
+                while expand and end >= 0 and (len(seg) - len(seg.rstrip("\\"))) % 2 == 1:
+                    parts[-1] = seg[:-1]
+                    if self.i >= self.n:
+                        end = -1
+                        break
+                    end = self.s.find("\n", self.i)
+                    seg = self.s[self.i:] if end < 0 else self.s[self.i:end]
+                    self.i = self.n if end < 0 else end + 1
+                    parts.append(seg)
+                logical = "".join(parts)
+                if (logical.lstrip("\t") if strip else logical) == delim:
                     found = True
                     break
-                lines.append(line)
+                lines.append(self.s[start:self.i - (1 if end >= 0 else 0)])
             if not found:
-                raise ParseError(f"here-document not closed by {delim!r}")
+                raise UnclosedHeredoc(f"here-document not closed by {delim!r}")
             body = "\n".join(lines)
             # the shell's backslash step in an unquoted delimiter's body: `\$`, `\``, `\\`
             # and a line continuation
@@ -571,6 +592,53 @@ class _Lexer:
             if expand:
                 for sub in substitutions(body):
                     self.nest(sub)
+
+
+def _heredoc_delim(raw: str) -> tuple[str, bool]:
+    """Quote removal on a here-document delimiter word: sh, bash and zsh run neither
+    parameter, command nor tilde expansion there; `$"..."` is `...` in bash and `$...` in zsh"""
+    out: list[str] = []
+    quoted = False
+    i, n = 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            if i + 1 < n and raw[i + 1] == "\n":
+                i += 2
+                continue
+            out.append(raw[i + 1] if i + 1 < n else "")
+            quoted = True
+            i += 2
+        elif c == "'":
+            end = raw.index("'", i + 1)
+            out.append(raw[i + 1:end])
+            quoted = True
+            i = end + 1
+        elif c == '"':
+            quoted = True
+            i += 1
+            while raw[i] != '"':
+                if raw[i] == "\\" and i + 1 < n and raw[i + 1] in '$`"\\\n':
+                    if raw[i + 1] != "\n":
+                        out.append(raw[i + 1])
+                    i += 2
+                elif raw.startswith(("$(", "${"), i) or raw[i] == "`":
+                    raise ZshSyntax("a substitution in a here-document delimiter")
+                else:
+                    out.append(raw[i])
+                    i += 1
+            i += 1
+        elif raw.startswith("$'", i):
+            sub = _Lexer(raw[i + 2:], {}, frozenset())
+            out.append(sub.ansi_c())
+            quoted = True
+            i += 2 + sub.i
+        elif raw.startswith(('$"', "$(", "${"), i) or c == "`":
+            raise ZshSyntax("a substitution or `$\"...\"` in a here-document delimiter")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), quoted
 
 
 def _balanced(s: str, i: int) -> int:

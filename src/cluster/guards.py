@@ -118,7 +118,8 @@ guarded target, or if its arguments would be refused to git or gh. A variable th
 set in a way the lexer cannot follow (a loop, `read`, `export`, `declare`, a second
 assignment, any assignment to a `CLUSTER_*` or `HOME` name) is unknown. Text that cannot
 be split as commands (an interpreter's `-c` code or here-document, a pipe into a shell, an
-unparseable line) is refused when it mentions a guarded target.
+unparseable line) is refused when it mentions a guarded target; a line whose here-document
+is never closed is refused outright (`heredoc_unclosed`).
 
 What this cannot stop (design 6), and does not pretend to: a script file, Makefile, test or
 package script that pushes or merges (`bash push.sh`, `make release`, `npm test`), since only
@@ -158,6 +159,7 @@ from .hook_shell import (
     WRITE_REDIRECTS,
     Command,
     ParseError,
+    UnclosedHeredoc,
     Word,
     ZshSyntax,
     assigning_words,
@@ -243,6 +245,8 @@ RULES: dict[str, str] = {
     "cluster_not_simple": "a cluster command must be one simple command",
     "cluster_role": "this role may not call that verb",
     "git_unreadable": "a git command the guard cannot read",
+    "heredoc_unclosed": "a here-document the command never closes: the shell reads the rest "
+                        "of the text as its body; end it with its delimiter alone on a line",
     "too_deep": "nested too deeply to check",
     "over_budget": "a call the guard cannot check within its time and size budgets",
     "zsh_syntax": "a construct zsh reads differently from POSIX sh (a parameter flag such as "
@@ -629,11 +633,10 @@ def _physical(raw: str, ctx: "Context") -> str:
     return _mapped(_realpath(raw), ctx.real_roots)
 
 
-def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
-    """The rule `raw`'s real path breaks, read both as named (`_mapped`) and as it is: the
-    renamed form never stands alone in the decision (only "outside the write area" is left
-    to the renamed form, which is what the renaming is for)"""
-    real = _realpath(raw)
+def _real_rule(real: str, ctx: "Context", write: bool) -> str | None:
+    """The rule a resolved path breaks, read both as named (`_mapped`) and as it is, plus
+    through `guarded_real`: the renamed form never stands alone in the decision (only "outside
+    the write area" is left to the renamed form, which is what the renaming is for)"""
     named = _mapped(real, ctx.real_roots)
     rule = path_rule(named, ctx, write)
     if rule is None and named != real:
@@ -648,25 +651,29 @@ def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
     return rule
 
 
+def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
+    """The rule `raw`'s real path breaks (`_real_rule`)"""
+    return _real_rule(_realpath(raw), ctx, write)
+
+
 def _write_target_rule(p: str, raw: str, ctx: "Context") -> str | None:
     """The rule a write to `raw` (`p` its lexical form) breaks: as written, then where it
     really is. Only "outside the write area" defers to the real path: a temporary root named
     by its real spelling (`/private/tmp/x`, `/private/var/folders/.../T/x` on macOS) is the
     root, judged by `_physical_rule` in the rules' names; every other refusal as written
     stands. The real path only allows what the name with just its parent resolved allows
-    too: a write acts on the last component itself (`mv`, `ln -sf`, `rm`, `sed -i` replace
-    or remove a link), so `~/.bashrc -> /tmp/t` stays outside"""
+    too, whatever the name as written gives: a write acts on the last component itself
+    (`mv`, `ln -sf`, `rm`, `sed -i` replace or remove a link), so `~/.bashrc -> /tmp/t`
+    stays outside, written as itself or through a link to the home (`/tmp/o -> ~`,
+    `/tmp/o/.bashrc`)"""
     rule = path_rule(p, ctx, write=True)
     if rule in (None, "write_outside") and OPAQUE not in p:
-        outside = rule == "write_outside"
         rule = _physical_rule(raw, ctx, write=True)
-        if rule is None and outside:
+        if rule is None:
             head, _, name = raw.rstrip("/").rpartition("/")
-            if name in ("", ".", ".."):
-                named = _realpath(raw)
-            else:
-                named = _realpath(head or "/").rstrip("/") + "/" + name
-            rule = path_rule(_mapped(named, ctx.real_roots), ctx, write=True)
+            if name not in ("", ".", ".."):
+                parent = _realpath(head or "/").rstrip("/") + "/" + name
+                rule = _real_rule(parent, ctx, write=True)
     return rule
 
 
@@ -1832,6 +1839,8 @@ class _Checker:
             parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
         except ZshSyntax as e:
             return Refusal("zsh_syntax", str(e))
+        except UnclosedHeredoc as e:
+            return Refusal("heredoc_unclosed", str(e))
         except ParseError as e:
             rule = mention_rule(src, self.ctx) or (
                 "cluster_not_simple" if re.search(r"\bcluster\b", src) else None)
@@ -1882,6 +1891,8 @@ class _Checker:
                 parsed = parse(body, {}, unstable_names(body))
             except ZshSyntax as e:
                 return Refusal("zsh_syntax", str(e))
+            except UnclosedHeredoc as e:
+                return Refusal("heredoc_unclosed", str(e))
             except ParseError:
                 return Refusal("generated_code", "an unreadable substitution")
             refusal = self.produced(parsed.commands, cwd, depth)

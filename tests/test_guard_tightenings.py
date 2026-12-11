@@ -137,6 +137,72 @@ def test_an_unquoted_heredoc_body_keeps_the_zsh_check(w):
     assert w.bash("python3 - <<EOF\nprint($[1+2])\nEOF\n") == "zsh_syntax"
 
 
+# -- a here-document the line never closes (review of #74): bash and zsh read its body to the
+# end of the text and run the line; the guard refuses it, never a mention scan
+
+UNCLOSED_HEREDOCS = [
+    "echo hi > ~/.zshrc <<EOF\nEOF x",
+    "cat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF x",
+    "cat > ${X:-.claude}/settings.json <<EOF\n{}\n",
+    "cat > ${X:-.claude}/settings.json <<EOF",          # no body at all
+    "echo hi > ~/.zshrc <<EOF",
+    "cat > ${X:-.claude}/settings.json <<-EOF\n{}\n\tEOF x",
+    "cat > ${X:-.claude}/settings.json <<-EOF\n{}\n  EOF",  # `<<-` strips tabs, not spaces
+    "cat > ${X:-.claude}/settings.json <<'EOF'\n{}\nEOF x",
+    'cat > ${X:-.claude}/settings.json <<"EOF"\n{}\nEOF x',
+    "cat > ${X:-.claude}/settings.json <<EOF\n{}\n EOF",
+    "cat <<A > ${X:-.claude}/settings.json <<B\na\nA\nb\nB x",   # the second one open
+    "cat <<A > ${X:-.claude}/settings.json <<B\na\nA x",        # both open
+    "cat <<< hi <<EOF > ${X:-.claude}/settings.json\nEOF x",     # a here-string beside one
+    "echo ok\ncat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF x",
+    "bash -c 'cat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF x'",
+    'eval "$(printf \'cat <<EOF\\nhi\')"',
+    "cat > out.txt <<EOF\nhi\nEOF x",  # in the tree, but the line is not read as written
+    "X=EOF\ncat > out.txt <<$X\nhi\nEOF",   # `$X` is literal `$X` in a delimiter, not `EOF`
+    "cat > out.txt <<~\nhi\n",
+    "cat > out.txt <<EOF\nhello \\\nEOF",   # `\` joins `EOF` to `hello `, so still open
+]
+
+
+@pytest.mark.parametrize("command", UNCLOSED_HEREDOCS)
+def test_an_unclosed_heredoc_is_refused(w, command):
+    assert w.bash(command) == "heredoc_unclosed", command
+
+
+@pytest.mark.parametrize("command", [
+    "cat > out.txt <<EOF\nhi\nEOF",
+    "cat > out.txt <<EOF\nhi\nEOF\n",
+    "cat > out.txt <<-EOF\n\thi\n\tEOF\n",
+    "cat > out.txt <<'EOF'\nEOF x\nEOF\n",
+    "cat > out.txt <<\\EOF\nEOF x\nEOF\n",
+    "cat > out.txt <<$'EOF'\nhi\nEOF\n",
+    "X=EOF\ncat > out.txt <<$X\nhi\n$X\n",
+    "cat > out.txt <<~\nhi\n~\n",
+    "cat > out.txt <<EOF\nhi \\\\\nEOF\n",
+    "cat <<A > out.txt <<B\na\nA\nb\nB\n",
+    "cat <<< hi > out.txt",
+    "cat <<<EOF > out.txt",       # a here-string, not a here-document named `<EOF`
+    "cat <<< 'EOF x' > out.txt\necho done",
+])
+def test_a_closed_heredoc_and_a_here_string_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_a_closed_heredoc_still_judges_its_redirect(w):
+    assert w.bash("cat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF") == "path_unreadable"
+
+
+def test_heredoc_delimiter_and_line_continuation_match_the_shells(w):
+    # `$X` is not expanded in `<<$X`, and `\` before `EOF` in an unquoted body joins the two
+    # lines: neither lets an earlier line close the body and throw the rest to a mention scan
+    assert w.bash("X=FOO\ncat <<$X\nFOO\n'\n$X\necho hi > ~/.zshrc\n") == "write_outside"
+    assert w.bash("cat <<~\n" + str(w.home) + "\n'\n~\necho hi > ~/.zshrc\n") == "write_outside"
+    assert w.bash("cat <<EOF\nhello \\\nEOF\n'\nEOF\necho hi > ~/.zshrc\n") == "write_outside"
+    assert w.bash("cat <<EOF\nhi\nEO\\\nF\ngit push origin main\nEOF\n") == "push_other_branch"
+    assert w.bash('cat <<$"EOF"\nhi\nEOF\n') == "zsh_syntax"
+    assert w.bash("cat <<$(echo EOF)\nhi\n$(echo EOF)\n") == "zsh_syntax"
+
+
 # -- git's and gh's verb must be a plain word
 
 
