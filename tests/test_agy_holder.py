@@ -214,8 +214,105 @@ def test_a_message_mid_turn_is_prompted_at_once_and_joins_the_turn(cluster_home,
     assert r.state["status"] == "busy"
     r.end_turn(outputTokens=20)
     assert len(r.transcript("assistant")) == 1  # one turn, two prompts
+    # agy answered the first prompt as the second arrived (the fake's 100 in, 10 out); the
+    # second carries the rest of the turn
     usage = r.transcript("assistant")[0]["message"]["usage"]
-    assert usage["output_tokens"] == 20 and usage["input_tokens"] == 100 + 1
+    assert usage["output_tokens"] == 10 + 20 and usage["input_tokens"] == 100 + 100
+
+
+#: The fake's usage for a prompt agy answered, as the assistant entry has it
+FAKE_USAGE = {"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 50,
+              "cache_creation_input_tokens": 0}
+
+
+def _counted(conn, r) -> dict:
+    """The sessions row's usage, counted from the agy transcript as the supervisor counts it"""
+    from cluster import db, sessions
+
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET transcript_path = ? WHERE session_id = ?",
+                     (r.spec["transcript"], SID))
+    sessions.record_usage(conn, SID)
+    row = conn.execute("SELECT usage FROM sessions WHERE session_id = ?", (SID,)).fetchone()
+    return json.loads(row[0]) if row[0] else {}
+
+
+def _answered_then_mail(r, fake_agy) -> None:
+    """A turn whose first prompt agy has answered: mail arrived mid-turn (agy answers the
+    running prompt with its usage so far as it takes the new one)"""
+    r.start("the order")
+    agy.deliver(r.d, "mail mid-turn", os.environ)
+    r.wait(lambda: len(fake_agy.calls("session/prompt")) == 2)
+
+
+def test_a_turn_cut_by_a_failure_keeps_the_usage_agy_reported(cluster_home, fake_agy, conn):
+    """The usage agy reported before a failed check cut the turn (killed at once, the order
+    paused) is the turn's assistant entry, and the sessions row counts it; a holder started
+    afterwards counts only its own turn"""
+    _order(conn)
+    fake_agy.config(hook_crash=True)  # the call runs with no hook entry: `agy_hook_missing`
+    r = Run(cluster_home, fake_agy)
+    _answered_then_mail(r, fake_agy)
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"})
+    r.ended("agy_hook_missing")
+    assert _order_state(conn) == "paused"
+    [cut] = r.transcript("assistant")
+    assert cut["message"]["usage"] == FAKE_USAGE
+    got = _counted(conn, r)
+    assert (got["api_calls"], got["input"], got["output"]) == (1, 100, 10), got
+    # resumed (a new launch, as the supervisor resumes it): a new holder loads the
+    # conversation; the cut turn is not counted again
+    fake_agy.config(hook_crash=False)
+    agy.deliver(r.d, "continue", os.environ,
+                launch={**r.spec, "name": "k-0123abcd-worker-t-1-1"}, conversation=r.conv)
+    r.wait(lambda: fake_agy.calls("session/prompt")[-1]["params"]["prompt"][0]["text"]
+           == "continue")
+    r.end_turn(inputTokens=7, outputTokens=3, cachedReadTokens=5, cachedWriteTokens=1)
+    entries = r.transcript("assistant")
+    assert len(entries) == 2 and entries[0]["message"]["id"] != entries[1]["message"]["id"]
+    got = _counted(conn, r)
+    assert (got["api_calls"], got["input"], got["output"]) == (2, 107, 13), got
+
+
+def test_a_stop_agy_answers_counts_the_whole_turn_once(cluster_home, fake_agy, conn):
+    """A stop (a pause, a cancel): agy answers the cancel with the rest of the turn's usage;
+    one entry has both prompts' usage"""
+    _order(conn)
+    r = Run(cluster_home, fake_agy)
+    _answered_then_mail(r, fake_agy)
+    assert agy.stop_holder(r.d, 30)
+    [entry] = r.transcript("assistant")
+    assert entry["message"]["usage"] == {k: 2 * v for k, v in FAKE_USAGE.items()}
+    got = _counted(conn, r)
+    assert (got["api_calls"], got["input"], got["output"]) == (1, 200, 20), got
+
+
+def test_a_stop_agy_does_not_answer_keeps_the_usage_agy_reported(cluster_home, fake_agy,
+                                                                 conn):
+    """A stop that ends agy before it answers the cancel: the usage agy reported before is
+    the turn's entry"""
+    _order(conn)
+    fake_agy.config(hang=True)
+    r = Run(cluster_home, fake_agy)
+    _answered_then_mail(r, fake_agy)
+    assert agy.stop_holder(r.d, 30)
+    r.wait(lambda: fake_agy.live() == [])
+    [entry] = r.transcript("assistant")
+    assert entry["message"]["usage"] == FAKE_USAGE
+    got = _counted(conn, r)
+    assert (got["api_calls"], got["input"], got["output"]) == (1, 100, 10), got
+
+
+def test_a_turn_cut_before_agy_reported_any_usage_writes_no_entry(cluster_home, fake_agy,
+                                                                   conn):
+    """No usage reported: no entry (never a made-up count, nor an empty call)"""
+    _order(conn)
+    fake_agy.config(hook_crash=True)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"})
+    r.ended("agy_hook_missing")
+    assert r.transcript("assistant") == []
 
 
 def test_stop_mid_tool_call_cancels_and_leaves_nothing(cluster_home, fake_agy):
@@ -498,6 +595,51 @@ def _holder_with_turn(cluster_home, tmp_path):
     h.turn_no, h.turn = 1, {"tools": {}, "text": [], "usage": {}, "failure": None, "no": 1}
     return h
 
+
+
+def _holder_with_answered_turn(cluster_home, tmp_path):
+    """A holder whose turn has usage agy reported, its `agy` a child that ends when its
+    stdin closes (in its own session: the stop's SIGKILL reaches nothing else)"""
+    from cluster.vendors import agy_holder
+
+    h = _holder_with_turn(cluster_home, tmp_path)
+    h.sid = "conv-1"
+    h.turn["usage"] = {"inputTokens": 100, "outputTokens": 10}
+    h.acp = agy_holder.Acp([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                           str(tmp_path), os.environ,
+                           open(tmp_path / "agy.stderr", "w"))
+    return h
+
+
+def test_a_turn_end_that_raises_after_its_entry_is_not_counted_again(cluster_home, tmp_path,
+                                                                      monkeypatch):
+    """The turn's end raises after its entry is written (not a `Failure`): the stop that
+    follows does not write the turn again"""
+    h = _holder_with_answered_turn(cluster_home, tmp_path)
+
+    def broken(_t):
+        raise OSError("check broke")
+
+    monkeypatch.setattr(h, "check", broken)
+    with pytest.raises(OSError):
+        h.end_turn()
+    h.stop()
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    assert [r["message"]["usage"]["input_tokens"] for r in rows
+            if r["type"] == "assistant"] == [100]
+
+
+def test_a_cut_turn_that_cannot_be_written_does_not_break_the_stop(cluster_home, tmp_path,
+                                                                    monkeypatch, capsys):
+    h = _holder_with_answered_turn(cluster_home, tmp_path)
+
+    def broken(_t):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(h, "usage_entry", broken)
+    h.stop()  # does not raise
+    assert h.acp is not None and h.acp.p.poll() is not None
+    assert "disk full" in capsys.readouterr().err
 
 def test_an_allow_holds_for_its_turn_id_and_tool_only(cluster_home, tmp_path):
     """#70 nit 5 and verifier F4d"""
