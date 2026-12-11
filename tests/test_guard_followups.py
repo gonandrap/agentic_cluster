@@ -458,3 +458,12 @@ def test_a_test_outside_the_exact_string_shapes_is_refused(w, command):
     '! [ -n "${x:-}" ]', '[ ! -n "${x:-}" ]', '[ x != "${a:-}" ]', '[ "${a:-}" = x ]'])
 def test_an_exact_string_shape_stays_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "y=$(cat f); let \"x=$y\"", "x=$(cat f); [[ $x -eq 0 ]]", "x=$(cat f); [ \"$x\" -eq 0 ]",
+    "x=$(cat f); echo ${!x}", "x='a[$(id)]'; echo ${!x}", "x=$(cat f); [[ -v a[$x] ]]"])
+def test_an_unseen_name_in_arithmetic_or_a_name_stays_refused_as_before(w, command):
+    """Without the arithmetic rule (on `guard-arith-wip`), this PR is no looser than f41a347:
+    an unseen word in a test, `let` or an indirection is refused by the unknown-name rules"""
+    assert w.bash(command) == "path_unreadable", command

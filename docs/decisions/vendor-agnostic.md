@@ -267,12 +267,14 @@ So `[ -z "${CI:-}" ]` and `[[ -n ${VIRTUAL_ENV:-} ]]` are allowed, and `test ${H
 x`, `[ -z ${CI:-} ]`, `[ "$a" "$b" "$c" ]` and `test -d "${OUT:-build}"` are refused
 (`${OUT:-build}` is the unseen form this PR refuses in any argument, and `-d` a file operator).
 
-Not covered: arithmetic evaluation of a value that is not a number runs any command
-substitution in it, in bash (`x='a[$(cmd)]'; (( x ))`, `$(( x ))`, `let`, `[[ $x -eq 0 ]]`
-with a session-set `x`, array subscripts, `${v:x}` offsets). This is open on main and not a
-regression of this PR. This PR refuses only a test with an unseen operand and a number
-comparison (above). A rule for the rest is work in progress on the branch `guard-arith-wip`
-and is not in this PR.
+Not covered: arithmetic evaluation of a value that is not a number runs any command substitution in
+it, in bash. Main, f41a347 and this PR all allow `x='a[$(cmd)]'; (( x ))`, `(( $x ))` and
+`$(( x ))` with `x=$(...)`, `[[ $x -eq 0 ]]` with a session-set `x`, `declare -i n=$x`, `a[$x]=1`,
+`${a[$x]}`, `${v:$x}`, `declare -n r=x; echo $r`, and `unset`, `read` or `printf -v` of `'a[$x]'`.
+This is open on main, not a regression of this PR. This PR (like f41a347) refuses an unseen word in
+a test (`[[ $x -eq 0 ]]`, `[ "$x" -eq 0 ]`, `[[ -v a[$x] ]]` with `x=$(...)`), in `let "x=$y"`, and
+an indirection `${!x}`. A rule for the rest is work in progress on the branch `guard-arith-wip` and
+is not in this PR.
 
 A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
