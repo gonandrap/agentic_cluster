@@ -142,6 +142,7 @@ import dataclasses
 import fnmatch
 import functools
 import inspect
+import itertools
 import os
 import posixpath
 import re
@@ -1173,7 +1174,7 @@ _ATTACH_ALWAYS = frozenset({
     "lldb-server", "lldb-dap", "lldb-vscode", "debugserver", "rr", "dlv", "r2", "radare2",
     "frida", "frida-trace", "frida-kill", "frida-discover", "frida-server", "frida-inject",
     "jdb", "jcmd", "jstack", "jmap", "jinfo", "jhsdb", "pyrasite", "memray", "reptyr", "gcore",
-    "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump"})
+    "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump", "gdbtui", "ggdb"})
 #: Names in code the guard cannot parse that attach by themselves: Python 3.14's
 #: `sys.remote_exec`, node's `process._debugProcess`, and `ptrace`
 _ATTACH_CALLS = ("remote_exec", "_debugProcess", "ptrace")
@@ -1216,10 +1217,12 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?<![\w-])(?:" + "|".join(re.escape(n) for n in sorted(
             (_ATTACH_ALWAYS - _ATTACH_GENERIC) | set(_ATTACH_CALLS), key=len, reverse=True))
         + "|" + _ATTACH_FAMILY + r")(?![\w-])"
-        # a generic name only as a quoted word or a quoted command line's first word
-        # (`["perf", "trace"]`, `"rr replay"`), never as an attribute or a bare name
-        + r"""|(?<![\w.-])['"](?:""" + "|".join(sorted(_ATTACH_GENERIC))
-        + r""")(?=['"\s])""", re.I)),
+        # a generic name only inside a quoted string (a string prefix allowed: `f"rr replay"`),
+        # at its start, after a path (`"/usr/bin/sample 1"`) or after a space or separator
+        # (`"x; sample 1"`), followed by the string's end, a space, a separator or an escape
+        # (`"perf\ttrace"`); never as an attribute or a bare name (`random.sample(...)`)
+        + r"""|(?<![\w.-])[rbuf]{0,2}['"](?:[^'"\n]*?[\s;&|/])?(?:"""
+        + "|".join(sorted(_ATTACH_GENERIC)) + r""")(?=['"\s;&|\\])""", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
     ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
@@ -1364,6 +1367,9 @@ def _cannot_assign(words: list[Word]) -> bool:
 
 
 _PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
+#: The operators of `test`, `[` and `[[` that only compare strings or numbers
+_STRING_TESTS = frozenset({"-z", "-n", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
+
 #: Redirection targets that keep nothing
 _SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
 
@@ -2060,6 +2066,8 @@ def _started(pid: int, table: dict[int, tuple[int, str]],
         if pid <= 1:
             return False
     return False
+
+
 def _plain(w: Word) -> bool:
     """A word the shell passes as written, its quotes removed: no glob, no brace expansion,
     no array elements, no expansion of any kind. An option allowlist judges a word as
@@ -2101,15 +2109,35 @@ def _module_rule(module: str) -> Refusal | None:
 _LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "npm", "yarn"})
 
 
+def _python_script(args: list[Word]) -> str | None:
+    """The script word of a `python` command: its first word that is no option or option
+    value; None with `-c`, `-m` or `-` (no script file)"""
+    skip = False
+    for w in args:
+        if skip:
+            skip = False
+        elif w.text in ("-c", "-m", "-") or w.text.startswith(("-c", "-m")):
+            return None
+        elif w.text in ("-W", "-X", "--check-hash-based-pycs"):
+            skip = True
+        elif not w.text.startswith("-"):
+            return w.text
+    return None
+
+
 def _spec_name(text: str, launcher: bool) -> str | None:
     """A later word as the tool a package spec names: the leading name, casefolded, `_` and
     `.` read as `-`. After a launcher any word (and an `--opt=` value) gives its leading name,
-    and OPAQUE when no plain name can be read from it: a scoped or aliased npm spec, a
+    and OPAQUE when no plain name can be read from it: an aliased or bare-`@` npm spec, a
     `npm:`/`github:`/`file:`/URL/VCS form, a tarball. After any other program only a word whose
     name is followed by a spec (`@`, `[`, `(`, `==`, `;`, `,`...) or by nothing is read
-    (`pnpx memray@1`, `poetry run Py_Spy`; not `gdb.sh`, `perf/x.py`)"""
+    (`pnpx memray@1`, `poetry run Py_Spy`; not `gdb.sh`, `perf/x.py`). A scoped npm name
+    (`@scope/name`) gives the name after the scope"""
     value = (text.split("=", 1)[1] if launcher and text.startswith("--") and "=" in text
              else text)
+    if launcher:
+        # a scoped npm name (`@types/node`, `@scope/x@1`) is judged by the name after the scope
+        value = re.sub(r"^\s*@[A-Za-z0-9._-]+/(?=[A-Za-z0-9._-])", "", value)
     if launcher and re.search(
             r"^\s*@|(?:^|@)\s*(?:[a-z]+\+)?(?:npm|github|gitlab|bitbucket|gist|file|link|"
             r"workspace|git|https?|ssh):|://|\.t(?:ar\.)?gz$", value, re.I):
@@ -2256,17 +2284,20 @@ class _Checker:
         self.line_piped = False  # a pipe on that line: a command's stdin may be another's
         self.line_seps: list[str] = []  # the operators between its commands
         self.line_nested: list[str] = []  # its substitutions' bodies
+        # every name the lines being checked set: unseen in a body another shell or `eval`
+        # runs, unless the body sets it itself
+        self.line_sets: frozenset[str] = frozenset()
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
     # entry
 
-    def shell(self, src: str, cwd: str, depth: int,
-              enclosing: Parsed | None = None) -> Refusal | None:
+    def shell(self, src: str, cwd: str, depth: int, enclosing: Parsed | None = None,
+              unseen: frozenset[str] = frozenset()) -> Refusal | None:
         if depth > MAX_DEPTH:
             return Refusal("too_deep")
         # a substitution starts from the names its line holds: exactly, or unseen
         seeds = {**self.ctx.variables, **(enclosing.names if enclosing else {}), "PWD": cwd}
-        hidden = enclosing.hidden if enclosing else frozenset()
+        hidden = (enclosing.hidden if enclosing else frozenset()) | unseen
         if OPAQUE in cwd:
             seeds.pop("PWD")
         refusal = self.assigned(src, seeds, cwd)  # parsed or not
@@ -2281,6 +2312,29 @@ class _Checker:
             rule = mention_rule(src, self.ctx) or (
                 "cluster_not_simple" if re.search(r"\bcluster\b", src) else None)
             return Refusal(rule, f"unparsed: {e}") if rule else None
+        refusal = self.judge(parsed, cwd, depth)
+        if refusal:
+            return refusal
+        if parsed.choices:
+            # judged again with each value the line's plain-valued names can hold (at most
+            # MAX_COMBINATIONS lines): an added check only, the cluster calls counted once
+            calls = list(self.cluster_calls)
+            try:
+                for combo in itertools.product(*parsed.choices.values()):
+                    variant = parse(src, seeds, unstable_names(src, frozenset(seeds)), hidden,
+                                    enclosing.candidates if enclosing else frozenset(),
+                                    dict(zip(parsed.choices, combo, strict=True)))
+                    refusal = self.judge(variant, cwd, depth)
+                    if refusal:
+                        return refusal
+            finally:
+                self.cluster_calls = calls
+        if depth == 0:
+            return self.cluster_rule(parsed.simple, len(parsed.commands))
+        return None
+
+    def judge(self, parsed: Parsed, cwd: str, depth: int) -> Refusal | None:
+        """One parse of a line: its substitutions, then its commands"""
         # substitutions first: what they run is named more precisely than the outer word
         # the second pass only when the line adds a name: one pass each when it adds none
         base = {**self.ctx.variables, "PWD": cwd}
@@ -2293,26 +2347,34 @@ class _Checker:
             if refusal:
                 return refusal
         here = cwd
-        outer = (self.line, self.line_seps, self.line_nested, self.line_piped)
+        outer = (self.line, self.line_seps, self.line_nested, self.line_piped, self.line_sets)
         self.line, self.line_seps, self.line_nested = (parsed.commands, parsed.separators,
                                                        parsed.nested)
         self.line_piped = any(sep.startswith("|") for sep in parsed.separators)
+        self.line_sets = self.line_sets | parsed.sets
         try:
             for cmd in parsed.commands:
                 refusal, here = self.command(cmd, here, depth)
                 if refusal:
                     return refusal
         finally:
-            self.line, self.line_seps, self.line_nested, self.line_piped = outer
-        if depth == 0:
-            return self.cluster_rule(parsed.simple, len(parsed.commands))
+            (self.line, self.line_seps, self.line_nested, self.line_piped,
+             self.line_sets) = outer
         return None
 
     def text(self, text: str, cwd: str, depth: int, raw: str = "") -> Refusal | None:
         """A string some program runs as a command line"""
         if OPAQUE in text:
             return self.generated(raw or text, cwd, depth)
-        return self.shell(text, cwd, depth + 1)
+        return self.body(text, cwd, depth)
+
+    def body(self, text: str, cwd: str, depth: int) -> Refusal | None:
+        """Code another shell or `eval` runs (`sh -c`, `eval`, `x=~ sh -c`): judged as on main,
+        and again with every name the enclosing lines set unseen, unless the body sets it"""
+        refusal = self.shell(text, cwd, depth + 1)
+        if refusal is None and self.line_sets:
+            refusal = self.shell(text, cwd, depth + 1, unseen=self.line_sets)
+        return refusal
 
     def generated(self, raw: str, cwd: str, depth: int) -> Refusal | None:
         """Code that a substitution prints (`eval "$(echo ...)"`, `bash <(printf ...)`): what
@@ -2350,7 +2412,7 @@ class _Checker:
             if text is None:
                 return Refusal("generated_code", " ".join(w.raw for w in cmd.words)[:60]
                                or "a redirection")
-            refusal = self.shell(text, cwd, depth + 1) if text.strip() else None
+            refusal = self.body(text, cwd, depth) if text.strip() else None
             if refusal:
                 return refusal
         return None
@@ -2499,6 +2561,18 @@ class _Checker:
                                       glob=w.glob or any(c in text for c in "*?["))
                     if rule:
                         return Refusal(rule), cwd
+        # what a here-string gives, and a here-document given to `xargs` or `parallel`, may
+        # become a path as a piped word does (`xargs cat <<< ~/.ssh/k`): each word is judged
+        feeds = [r.target.text for r in cmd.redirects if r.op == "<<<"]
+        if {"xargs", "parallel"} & {posixpath.basename(w.text) for w in cmd.words}:
+            feeds += cmd.heredocs
+        for piece in (p for f in feeds for p in f.split()):
+            if HIDDEN_MARK in piece:
+                return Refusal("path_unreadable", "an expansion that can name any place unseen "
+                               "in a here-string or here-document"), cwd
+            rule = _word_rule(piece, ctx, cwd, write=False, glob=False)
+            if rule:
+                return Refusal(rule), cwd
         for r in cmd.redirects:
             if r.op == "<<<":
                 continue
@@ -2537,10 +2611,14 @@ class _Checker:
             return Refusal("path_unreadable", "an expansion that can name any place unseen "
                            "(`${NAME<op>...}`, `~+`, `~-`, an array value) in a "
                            "redirection"), cwd
-        # a test is no print: `test`, `[`, `[[` with an unseen word in any operand may ask the
-        # place whether it exists (`-e`, `-nt`, a glob compare): refused, no operator table
+        # a test is no print: `test`, `[`, `[[` with an unseen word may ask the place whether
+        # it exists (`-e`, `-nt`). Allowed only with string and number operators alone, and in
+        # `test`/`[` only with the unseen word quoted (unquoted, it may split into `-e x`)
         texts = [w.text for w in cmd.words]
-        if {"test", "[", "[["} & set(texts) and any(HIDDEN_MARK in t for t in texts):
+        if {"test", "[", "[["} & set(texts) and any(HIDDEN_MARK in t for t in texts) and not all(
+                (re.fullmatch(r'"[^"]*"', w.raw) or "[[" in texts) if HIDDEN_MARK in w.text
+                else not w.text.startswith("-") or w.text in _STRING_TESTS
+                for w in cmd.words):
             return Refusal("path_unreadable", "an expansion that can name any place unseen "
                            "in a test"), cwd
         if not words or listing:
@@ -2549,9 +2627,12 @@ class _Checker:
         # (`declare a=(x)`: the name is then unseen where it is used; `dd if=...` is not one).
         # A printer whose output goes on is no exception: into a pipe (`echo ... | xargs
         # cat`), a file (`echo ... > list`) or a substitution (`$(echo ${HOME%/})`)
+        # A function defined on the line may print into a substitution (`f() { echo ...; };
+        # cat $(f)`): then no printer is exempt
         printed = depth == 0 and not self.line_piped and all(
             _to_sink(r) for c in self.line for r in c.redirects) and not any(
-            c.words and c.words[0].text == "exec" for c in self.line)
+            c.words and c.words[0].text in ("exec", "function") for c in self.line) and not any(
+            a == "(" and b == ")" for a, b in itertools.pairwise(self.line_seps))
         if first is not None and (
                 not (printed and _cannot_assign(words[first:]))
                 and any(HIDDEN_MARK in w.text and not (
@@ -3182,11 +3263,11 @@ class _Checker:
                     ) -> Refusal | None:
         ctx = self.ctx
         if re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)):
-            for w in args:
-                stem = posixpath.basename(w.text).removesuffix(".py")
-                if w.text.endswith(".py") and _module_rule(stem):
-                    # a debugger's own file run as a script (`python3 .../pdb.py`)
-                    return _module_rule(stem)
+            script = _python_script(args)
+            if script is not None and re.fullmatch(r"(?:i?pdb|pudb)[0-9.]*\.py",
+                                                   posixpath.basename(script), re.I):
+                # a Python debugger's own file run as the script (`python3 .../pdb.py`)
+                return Refusal("process_attach", script)
             found = _python_module(prog, args)
             if found is not None:
                 module, after = found

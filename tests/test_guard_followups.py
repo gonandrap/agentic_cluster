@@ -170,7 +170,10 @@ def test_a_printer_s_output_that_goes_on_and_a_file_test_are_judged(w, command):
     "( echo ${HOME%/}/.ssh/id_ed25519 ) | xargs cat",
     "for i in 1; do echo ${HOME%/}/.ssh/id_ed25519; done > f",
     "test ${HOME%/}/.ssh/id_ed25519 -nt x", "[[ -e a && -r ${HOME%/}/.ssh/id_ed25519 ]]",
-    '[ -n "${x:-}" ]', 'test -n "${x:-}"'])
+    'test -d "${OUT:-build}"', "[ -z ${CI:-} ]", '[ -n "${x:-}" -a -e y ]',
+    "f() { echo ${HOME%/}/.ssh/id_ed25519; }; cat $(f)",
+    "function f { echo ${HOME%/}/.ssh/id_ed25519; }; cat $(f)",
+    "xargs cat <<< ${HOME%/}/.ssh/id_ed25519"])
 def test_a_printer_is_exempt_only_on_a_line_whose_output_goes_nowhere(w, command):
     """Any pipe, output redirection, fd duplication or `exec` on the line, at any depth, ends
     the exemption; a test with an unseen word in any operand is refused (no operator table)"""
@@ -383,3 +386,58 @@ def test_agy_login_in_an_expansion_form_is_refused(w, command):
 
 def test_a_quoted_guard_input_alone_stays_allowed(w):
     assert w.bash("grep '$ZDOTDIR' src") is None
+
+
+@pytest.mark.parametrize("command", [
+    '[ -z "${CI:-}" ]', "[[ -n ${VIRTUAL_ENV:-} ]]", '[ "${a:-}" = "x" ]',
+    "[[ ${a:-} == /etc/* ]]", 'test -n "${x:-}"', '[ -n "${x:-}" ]'])
+def test_a_string_test_on_an_unseen_word_stays_allowed(w, command):
+    """Only string and number operators, and in `test`/`[` the unseen word quoted"""
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "for f in ssh x; do cat ~/.$f/id_ed25519; done", "for f in ssh; do cat ~/.$f/id_ed25519; done",
+    "n=ssh; n=x; cat ~/.$n/id_ed25519", "n=x; true && n=ssh; cat ~/.$n/id_ed25519",
+    "for f in gemini x; do cat ~/.$f/oauth_creds.json; done",
+    "for f in git-credentials x; do cat ~/.$f; done",
+    "for a in s x; do for b in sh y; do cat ~/.$a$b/id_ed25519; done; done",
+    'for f in ssh x; do cat ~/."${f}"/id_ed25519; done',
+    "for f in ssh x; do cat < ~/.$f/id_ed25519; done",
+    "for f in ssh x; do grep --file=~/.$f/id_ed25519 x; done",
+    "for f in ssh x; do cd ~; cat .$f/id_ed25519; done"])
+def test_a_plain_valued_name_is_judged_with_each_value(w, command):
+    """Each value the line gives the name is substituted and judged; none may pass"""
+    assert w.bash(command) is not None, command
+
+
+@pytest.mark.parametrize("command", [
+    "for f in a b; do cat tests/$f.py; done", "for p in 74 75; do gh pr view $p; done",
+    "n=1; n=2; echo $n"])
+def test_plain_values_that_reach_nothing_guarded_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_more_values_than_the_cap_are_unseen_inside_a_word(w):
+    values = " ".join("abcdefghijklmnopqrstuvwxy")  # 25 values: past MAX_CHOICES
+    assert w.bash(f"for f in {values}; do cat tests/$f.py; done") == "path_unreadable"
+
+
+@pytest.mark.parametrize("command", [
+    "x=~ eval 'cat $x/.ssh/id_ed25519'", "x=~ sh -c 'cat $x/.ssh/id_ed25519'",
+    "x=~ bash -c 'cat $x/.ssh/id_ed25519'", "x=~ zsh -c 'cat $x/.ssh/id_ed25519'",
+    "env x=~ sh -c 'cat $x/.ssh/id_ed25519'", "export x=~; sh -c 'cat $x/.ssh/id_ed25519'",
+    "x=~; eval 'cat $x/.ssh/id_ed25519'", "x=~; eval cat '$x/.ssh/id_ed25519'",
+    "sh -c 'cat $0/.ssh/id_ed25519' ~", "sh -c 'x=a; x=~ :; cat $x/.ssh/id_ed25519'",
+    'x=~ bash -c "cat \\$x/.ssh/id_ed25519"'])
+def test_a_body_another_shell_runs_does_not_see_the_line_s_names(w, command):
+    """In an `eval` or `-c` body, a name the enclosing line sets is unseen unless the body
+    sets it; `$0` is a positional parameter; a prefix assignment may stay (`x=~ :`)"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "x=a; sh -c 'x=b; cat $x/y'", "sh -c 'cat src/x'",
+    "PYTHONPATH=src sh -c 'python3 -m pytest -q'"])
+def test_a_body_that_sets_its_names_stays_allowed(w, command):
+    assert w.bash(command) is None, command

@@ -325,10 +325,11 @@ def _wait_for(pattern: str) -> int:
 
 
 def _end_group(p: subprocess.Popen) -> None:
-    """Kill the test's process group (the wrapper, the hook and its `sleep`): no orphan"""
+    """Kill the test's process group (the wrapper, the hook and its `sleep`): no orphan.
+    macOS gives EPERM for a group whose members are all zombies: nothing is left to kill"""
     try:
         os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except OSError:
         pass
     p.wait()
 
@@ -342,6 +343,7 @@ def test_a_killed_hook_process_is_a_refusal_through_the_wrapper(tmp_path):
         hook = _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
         os.kill(hook, signal.SIGKILL)
         assert p.wait(timeout=10) == 2  # Claude Code: exit 2 blocks the tool call
+        _end_group(p)  # the hook's `sleep` holds stderr open: end it before reading
         assert "tool call refused" in p.stderr.read()
     finally:
         _end_group(p)
@@ -564,10 +566,41 @@ def test_a_launcher_spec_is_reduced_to_its_name(w, command):
 
 @pytest.mark.parametrize("command", [
     "uvx 'memray @ https://x/m.whl' attach 1", "uvx git+https://x/m#egg=memray",
-    "pipx run --spec git+ssh://h/m x", "npx https://x/t.tgz", "npx @x/frida@1",
-    "npx frida@npm:other", "npx npm:frida", "npx @scope/x", "npx github:u/r", "npx ./t.tgz"])
+    "pipx run --spec git+ssh://h/m x", "npx https://x/t.tgz", "npx @scope/x@npm:gdb",
+    "npx frida@npm:other", "npx npm:frida", "npx github:u/r", "npx ./t.tgz"])
 def test_a_launcher_url_or_vcs_spec_is_refused(w, command):
     assert w.bash(command) == "program_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "npm i @types/node", "pnpm add @types/node", "yarn add @scope/x",
+    "npx @biomejs/biome check", "npx @playwright/test", "bunx @scope/x"])
+def test_a_scoped_npm_name_is_judged_by_its_name(w, command):
+    """`@scope/name` gives `name` (as on main, these are allowed)"""
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", ["npx @x/frida@1", "npx @scope/gdb", "pnpm dlx @a/py-spy"])
+def test_a_scoped_attach_tool_is_refused(w, command):
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -c 'import subprocess; subprocess.run(f\"rr replay\")'",
+    "python3 -c 'import subprocess; subprocess.run(r\"rr replay\")'",
+    "python3 -c 'import os; os.system(\"/usr/bin/sample 1\")'",
+    "python3 -c 'import os; os.system(\"x; sample 1\")'",
+    "python3 -c 'import os; os.system(\"perf\\ttrace\")'",
+    "python3 /usr/lib/python3.12/pdb.py x.py", "python3 -W ignore /usr/lib/python3.12/pdb.py",
+    "gdbtui", "ggdb"])
+def test_a_string_prefix_path_or_separator_before_a_generic_name_is_refused(w, command):
+    assert w.bash(command) == "process_attach", command
+
+
+@pytest.mark.parametrize("command", ["python3 x.py pdb.py", "python3 gdb.py",
+                                     "python3 x.py --gdb"])
+def test_only_the_script_word_is_a_debugger_s_file(w, command):
+    assert w.bash(command) is None, command
 
 
 @pytest.mark.parametrize("command", [

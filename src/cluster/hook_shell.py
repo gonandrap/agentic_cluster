@@ -23,6 +23,7 @@ plain POSIX sh. A bash array assignment `x=(a b)` makes `x` unknown.
 """
 
 import dataclasses
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -139,6 +140,12 @@ class Parsed:
     names: dict[str, str] = field(default_factory=dict)
     hidden: frozenset[str] = frozenset()
     candidates: frozenset[str] = frozenset()
+    # names the line sets several times, each to a known plain value: the values each can
+    # hold, judged one at a time (`for f in a b`, `n=1; n=2`)
+    choices: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # every name the line sets, in any way: a body another shell or `eval` runs does not see
+    # their values exactly
+    sets: frozenset[str] = frozenset()
 
     @property
     def simple(self) -> bool:
@@ -218,11 +225,14 @@ def _exact(text: str, value: str) -> str:
 class _Lexer:
     def __init__(self, src: str, variables: dict[str, str], untracked: frozenset[str],
                  hidden: frozenset[str] = frozenset(),
-                 candidates: frozenset[str] = frozenset()):
+                 candidates: frozenset[str] = frozenset(),
+                 fixed: dict[str, str] | None = None):
         self.s = src
         self.n = len(src)
         self.i = 0
-        self.vars = {k: v for k, v in variables.items() if k not in untracked}
+        # a name `fixed` holds one of its values for the whole line: no assignment changes it
+        self.fixed = fixed or {}
+        self.vars = {k: v for k, v in variables.items() if k not in untracked} | self.fixed
         self.untracked = untracked
         # names whose value is unseen: assigned a word the lexer cannot read, or set in a way
         # it cannot follow (`unseen_names`); a use of one is HIDDEN
@@ -233,6 +243,7 @@ class _Lexer:
         self.assigned: Counter[str] = Counter()  # how often `assigns` saw each name set
         self.prefixed: Counter[str] = Counter()  # of those, for one command only
         self.steering: set[str] = set()  # names set to a value that can steer a path
+        self.values: dict[str, list[str]] = {}  # every value each name is set to
         self.starts: dict[int, int] = {}  # where each command word starts in the source
         self.commands: list[Command] = []
         self.nested: list[str] = []
@@ -298,6 +309,12 @@ class _Lexer:
             for name in prefix_assigns(cmd.words):
                 self.assigned[name] += 1  # `X=1 cmd`, `env X=1 cmd`: the command's only
                 self.prefixed[name] += 1
+            for name, value in _kept_prefixes(cmd.words):
+                # POSIX keeps a prefix assignment on a special builtin (`x=~ :`): a name
+                # given another value this way is unseen from here on
+                if name not in self.fixed and self.vars.get(name) != value:
+                    self.hidden.add(name)
+                    self.vars.pop(name, None)
             for name, value in assigns(cmd.words):
                 self.assigned[name] += 1
                 texts = [value]
@@ -306,6 +323,9 @@ class _Lexer:
                     texts = words[words.index("in") + 1:] if "in" in words else [OPAQUE]
                 if not all(_PLAIN.fullmatch(t) for t in texts):
                     self.steering.add(name)
+                self.values.setdefault(name, []).extend(texts)
+                if name in self.fixed:
+                    continue
                 self.hidden.discard(name)
                 if OPAQUE in value or name in self.unseen:
                     self.hidden.add(name)  # `x=$(...)`, `x=${HOME%/}`, `for x in $(...)`
@@ -386,7 +406,8 @@ class _Lexer:
             raise ParseError("here-document without a delimiter")
         return Parsed(self.commands, self.nested, [x for x in self.separators[:-1]],
                       dict(self.vars), frozenset(self.hidden | self.ever_hidden),
-                      self.candidates)
+                      self.candidates, {},
+                      frozenset(self.assigned) | frozenset(self.hidden - _IMPLICIT))
 
     def operator(self) -> None:
         s = self.s
@@ -553,10 +574,10 @@ class _Lexer:
                          CANDIDATE if name in self.candidates else OPAQUE, quoted=in_dq)
                 self.i = m.end()
             elif nxt and (nxt.isdigit() or nxt in "@*#?$!-"):
-                # a positional parameter (`$1`, `$@`, `$*`): `set --`, `shift`, a function
-                # call or `getopts` sets it, never followed; `$0`, `$#`, `$?`, `$$`, `$!`, `$-`
-                # are no path the session chooses
-                positional = nxt in "@*" or nxt in "123456789"
+                # a positional parameter (`$1`, `$@`, `$*`, and `$0`, which `sh -c 'body' x`
+                # sets): `set --`, `shift`, a function call or `getopts` sets it, never
+                # followed; `$#`, `$?`, `$$`, `$!`, `$-` are no path the session chooses
+                positional = nxt in "@*" or nxt in "0123456789"
                 self.add(HIDDEN if positional else OPAQUE, quoted=in_dq)
                 self.i = i + 2
             else:
@@ -770,30 +791,67 @@ def substitutions(text: str) -> list[str]:
     return out
 
 
+#: The most values one name, and the most combinations a line's names, are judged with;
+#: past either, the names are unseen inside a word
+MAX_CHOICES = 24
+MAX_COMBINATIONS = 32
+
+
 def parse(src: str, variables: dict[str, str] | None = None,
           untracked: frozenset[str] = frozenset(),
           hidden: frozenset[str] = frozenset(),
-          outer_candidates: frozenset[str] = frozenset()) -> Parsed:
+          outer_candidates: frozenset[str] = frozenset(),
+          fixed: dict[str, str] | None = None) -> Parsed:
     """Split a command line; ParseError when it cannot be split with confidence. A name in
     `untracked` never expands to a value: the line may set it in a way the lexer cannot follow
     (a loop, `read`, `export`, a second assignment). A name the line sets to a value it cannot
     see is HIDDEN everywhere on the line, before its assignment too (a loop runs it again)"""
-    lexer = _Lexer(src, variables or {}, untracked, hidden, outer_candidates)
+    fixed = fixed or {}
+    lexer = _Lexer(src, variables or {}, untracked, hidden, outer_candidates, fixed)
     parsed = lexer.run()
     printed = frozenset((lexer.starts[id(w)], w.raw) for c in parsed.commands
                         if _printer(c.words) for w in c.words[1:] if id(w) in lexer.starts)
     unseen, candidates = unseen_names(src, untracked, lexer.assigned, lexer.prefixed, printed)
-    # a name whose every value is a plain word (`for f in a b`, `n=1; n=2`) cannot steer a
-    # path at a part of a word (`tests/$f.py`): it stays unknown (OPAQUE), as before
-    candidates = (candidates & frozenset(lexer.steering)) | outer_candidates
+    # a name whose every value is a known plain word (`for f in a b`, `n=1; n=2`) stays
+    # unknown (OPAQUE) here, as on main, and the caller judges the line again once per value
+    # (`choices`): `cat ~/.$f/id_ed25519` with `ssh` among them is the key. A name with a
+    # value that can steer a path, or too many values, is unseen inside a word
+    choices: dict[str, tuple[str, ...]] = {}
+    for name in sorted(candidates - lexer.steering - frozenset(fixed)):
+        values = tuple(dict.fromkeys(lexer.values.get(name, [OPAQUE])))
+        if OPAQUE in values or _LOOP in values or len(values) > MAX_CHOICES:
+            lexer.steering.add(name)
+        else:
+            choices[name] = values
+    if math.prod(len(v) for v in choices.values()) > MAX_COMBINATIONS:
+        lexer.steering |= set(choices)
+        choices = {}
+    candidates = ((candidates & frozenset(lexer.steering)) | outer_candidates) - frozenset(fixed)
     if any(_resets_names(c.words) for c in parsed.commands):
         unseen |= frozenset(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", src))
+    unseen -= frozenset(fixed)
+    sets = parsed.sets | unseen
     if lexer.ever_hidden or unseen or hidden or candidates:
         lexer = _Lexer(src, variables or {}, untracked,
-                       frozenset(lexer.ever_hidden | unseen | hidden), candidates)
+                       frozenset(lexer.ever_hidden | unseen | hidden), candidates, fixed)
         lexer.unseen = unseen
         parsed = lexer.run()
+    parsed.choices = choices
+    parsed.sets = parsed.sets | sets
     return parsed
+
+
+def _kept_prefixes(words: list[Word]) -> list[tuple[str, str]]:
+    """The `NAME=value` words before a command's program (not after `env`): a special
+    builtin keeps them in the shell"""
+    i = 0
+    while i < len(words) and words[i].text in _RESERVED_LEAD:
+        i += 1
+    out = []
+    while i < len(words) and (a := assignment(words[i].text)):
+        out.append((a[0], _exact(words[i].text, a[1])))
+        i += 1
+    return out if i < len(words) else []
 
 
 #: A value that cannot steer a path at a part of a word: no `/`, `~`, expansion or glob, and no

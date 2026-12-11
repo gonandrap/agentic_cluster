@@ -210,26 +210,37 @@ assignments and `for x in` explain it. `read x`, `printf -v x`, `print -v x`, `m
 mention in a quoted string all count. Only a quoted word that a printer prints (`echo`,
 `printf` without `-v`, `print` without `-v`/`-z`/`-s`) is skipped (`n=5; echo "n jobs"; seq
 $n`): any other quoted string may be run in this shell (`trap 'x=~' EXIT`). Such a name is unseen on the whole line, before its assignment too,
-because a loop runs it again. `X=1 cmd` and `env X=1 cmd` set nothing in the shell.
+because a loop runs it again. `env X=1 cmd` sets nothing in the shell. `X=1 cmd` may (POSIX
+keeps it on a special builtin: `x=~ :`): a name given another value this way is unseen from
+there on.
 
 The lexer never holds a wrong value: what it cannot hold exactly is unseen.
 - An append (`x+=v`), an element (`a[1]=v`) and a typeset-family word with any option
   (`declare -i`, `-u`, `-l`, zsh's `-Z`...) make the name unseen.
 - A name set more than once, or in a way whose order the lexer does not follow (a branch, a
-  subshell, a pipeline, a function body), and a `for` variable: as a whole word its value is one
-  of the values the guard judged (unknown, as `$x` is); at a part of a word (`$x/.ssh`) it is
-  unseen. That holds only when one of its values can steer a path (a `/`, `~`, expansion, glob
-  or leading `.`): a name whose every value is a plain word (`for f in a b`, `n=1; n=2`) stays
-  unknown, as before.
-- Positional parameters (`$1`...`$9`, `${10}`, `$@`, `$*`) are always unseen: `set --`,
-  `shift`, a function call and `getopts` set them, and the guard follows none.
+  subshell, a pipeline, a function body), and a `for` variable, is judged in one of two ways:
+  - When every value it can hold on the line is known and plain (no `/`, `~`, expansion, glob or
+    leading `.`), the line is judged once more for each value, substituted as an exact value:
+    `for f in ssh x; do cat ~/.$f/id_ed25519; done` is judged as `cat ~/.ssh/id_ed25519` (refused)
+    and as `cat ~/.x/id_ed25519`, and every one must pass. This is an added check: the line is
+    also judged with the name unknown, as on main. At most 24 values a name and 32 combinations a
+    line (`MAX_CHOICES`, `MAX_COMBINATIONS`).
+  - Otherwise (a value that is not plain or not known, or past either cap) it is unknown as a
+    whole word and unseen at a part of a word (`$x/.ssh`).
+- Positional parameters (`$0`...`$9`, `${10}`, `$@`, `$*`) are always unseen: `set --`,
+  `shift`, a function call, `getopts` and `sh -c 'body' x` set them, and the guard follows none.
 - Names a command sets without `NAME=` are always unseen: `BASH_REMATCH`, `MATCH`, `match`,
   `mbegin`/`mend`, `REPLY`/`reply`, `OPTARG`, `argv`.
 - After `source`, `.`, `eval`, `trap`, `fc`, `bind`, `complete`, `compctl`, `shopt`, `setopt`,
   `unsetopt`, `emulate`, `enable`, `builtin`, `command`, `alias`, a nameref (`declare -n`, `typeset -n`, `local -n`), an `IFS` change or a
   program word the guard cannot read, every name on the line is unseen.
 - A substitution starts from the names its line holds: exactly (`x=~; y=$(cat $x/.ssh/k)` is
-  refused as credentials), or unseen.
+  refused as credentials), or unseen. It is judged a second time this way only when the line
+  holds a name main's seeds do not: with none, the second pass would equal the first.
+- A body another shell or `eval` runs (`sh -c`, `bash -c`, `zsh -c`, `eval`, `find -exec sh -c`,
+  printed code) is judged as on main, and again with every name the enclosing lines set, export
+  or prefix-assign unseen, unless the body sets it itself (`x=~ sh -c 'cat $x/.ssh/k'` is
+  refused).
 
 These words are refused in the arguments of any program but a printer that cannot assign, and in
 any redirection target, on every command form (a group, a subshell, a loop, `if`, `case`, a
@@ -237,9 +248,15 @@ function body, `$(< ...)`, a command of assignments only). The printers are `ech
 `print`, `:`, `true` and `false`. A printer is exempt only on a line whose output goes nowhere:
 no pipe, no `exec`, and no output redirection or fd duplication on any command of the line
 (groups, subshells and loops included) other than to `/dev/null`, a standard stream, `>&2` or
-`2>&1`, and not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`). `test`, `[` and `[[`
-are no printers: an unseen word in any operand is refused (`test ${HOME%/}/.ssh/k -nt x`,
-`[ -n "${x:-}" ]`). A printer
+`2>&1`, not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`), and on no line that defines
+a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-document's given to
+`xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`). `test`,
+`[` and `[[` are no printers: an unseen word is allowed in them only when every operator is a
+string or number one (`-z`, `-n`, `=`, `==`, `!=`, `<`, `>`, `=~`, `-eq`...`-ge`, `!`, `&&`,
+`||`, parentheses) and, in `test` and `[`, the unseen word is quoted (unquoted it may split into
+`-e x`). So `[ -z "${CI:-}" ]` is allowed, and `test ${HOME%/}/.ssh/k -nt x`, `[ -z ${CI:-} ]`
+and `test -d "${OUT:-build}"` are refused (`${OUT:-build}` is the unseen form this PR refuses in
+any argument). A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
 or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
 zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
@@ -418,7 +435,8 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   (`process_attach`), by any path or wrapper, from one list (`_ATTACH_ALWAYS`) and the
   debugger families (`_ATTACH_FAMILY`: any `*-gdb`, `gdb-*`, `*-lldb`, `lldb-*`, `pdb3`,
   `pdb3.12`, `ipdb3`, `pudb3`, so `rust-gdb`, `rust-lldb`, `arm-none-eabi-gdb`, `gdb-15`,
-  `lldb-18`), and a debugger's own file run as a script (`python3 .../pdb.py`):
+  `lldb-18`, plus `gdbtui` and `ggdb`), and Python's debugger file run as the script
+  (`python3 .../pdb.py`; only the script word counts, so `python3 x.py pdb.py` is allowed):
   `gdb` and its front ends and server (`gdbserver`, `cgdb`, `ddd`, `pwndbg`, `gef`, `udb`),
   `lldb` and its servers (`lldb-server`, `lldb-dap`, `debugserver`), `rr`, `dlv`,
   `radare2`/`r2`, `frida` and its tools, `jdb` and the JVM attach tools (`jcmd`, `jstack`,
@@ -442,7 +460,8 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   names (`pnpx memray@1`, `poetry run Py_Spy`; after a launcher `--from=memray` too): the leading name, casefolded,
   `_` and `.` read as `-`. After a launcher (`uv`, `uvx`, `pipx`, `npx`, `bunx`, `bun`, `pnpm`,
   `npm`, `yarn`) every word is read for its leading name, and a spec with no plain name (a
-  URL, VCS, `npm:`/`github:`/`file:` form, an npm scope or alias, a tarball) is refused.
+  URL, VCS, `npm:`/`github:`/`file:` form, an npm alias, a tarball) is refused. A scoped npm
+  name is read by the name after the scope (`@types/node` is `node`, `@x/gdb` is `gdb`).
   The same reading now applies to
   `python -m cluster` and `python -m jarvis` (`python -Im cluster`, `python -mcluster` were
   allowed on main). `inspect` is node's first word that is not an option; with an option before
@@ -454,9 +473,9 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   runs scripts. In code the guard cannot parse, every name of the list and of the families is
   refused as a whole word (`x.gdb(1)` too: an over-refusal, harmless), and so are `remote_exec`
   (Python 3.14's `sys.remote_exec`), `_debugProcess` (node) and `ptrace`. The generic names
-  `sample`, `perf`, `rr` and `gef` count only as a quoted word or a quoted command line's first
-  word (`["perf", "trace"]`, `"rr replay"`), so `random.sample(...)` and `console.log(perf)` stay
-  allowed.
+  `sample`, `perf`, `rr` and `gef` count only inside a quoted string (a string prefix allowed:
+  `f"rr replay"`), at its start, after a path (`"/usr/bin/sample 1"`) or after a space or
+  separator (`"x; sample 1"`). So `random.sample(...)` and `console.log(perf)` stay allowed.
 - `strace`, `ltrace` and `dtruss` keep a plain form, `<tool> <program> [plain words]`, and the
   program is judged as a command (`strace pkill x` is refused). None of them reads commands:
   `strace` and `dtruss` read no init file, and `ltrace`'s config (`-F`, `~/.ltrace.conf`)
