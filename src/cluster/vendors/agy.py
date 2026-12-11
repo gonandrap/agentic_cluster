@@ -704,7 +704,7 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
     # the same text) keeps the call's payload for the holder in `hooks.denied/`, which the
     # holder made at its setup (none: no evidence, the call is flagged)
     ask = shlex.quote(WRAPPER_ASK)
-    script = (f"{run}case \"$o\" in *[![:print:]]*) o={deny};; {deny}) ;; "
+    script = (f"{run}LC_ALL=C; case \"$o\" in *[![:print:]]*) o={deny};; {deny}) ;; "
               "'{\"decision\":\"deny\",'*) rm -f \"$f\" \"$f.o\";; "
               f"'{{\"decision\":\"force_ask\",'*) o={ask}; rm -f \"$f\" \"$f.o\";; "
               f"*) o={deny};; esac; "

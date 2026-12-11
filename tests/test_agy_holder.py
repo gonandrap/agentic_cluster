@@ -241,10 +241,13 @@ def test_the_hook_wrapper_prints_its_deny_in_every_shell_whatever_fails(tmp_path
 
 def test_the_hook_wrapper_passes_one_line_only(tmp_path):
     cbin = tmp_path / "c"
+    denied = tmp_path / agy.WRAPPER_DENIED
+    denied.mkdir()
     s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
          "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(cbin)}
     ask = '{"decision":"force_ask","reason":"x"}'
     deny = '{"decision":"deny","reason":"guard says no"}'
+    env = {**os.environ, "LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"}
     for body, want in ((f"printf '%s' '{ask}'", agy.WRAPPER_ASK),  # the wrapper's own line
                        (f"echo '{ask}'", agy.WRAPPER_ASK), (f"echo '{deny}'", deny),
                        (f"echo '{ask}'; echo", agy.WRAPPER_DENY),
@@ -256,6 +259,11 @@ def test_the_hook_wrapper_passes_one_line_only(tmp_path):
                         agy.WRAPPER_DENY),
                        # a control byte inside the line (`read` strips only the ends)
                        ("printf '{\"decision\":\"deny\",\\t\"reason\":\"x\"}\\n'",
+                        agy.WRAPPER_DENY),
+                       # non-ASCII bytes under a UTF-8 locale: raw 0xa0 and UTF-8 U+2028
+                       ("printf '{\"decision\":\"deny\",\"reason\":\"\\240\"}\\n'",
+                        agy.WRAPPER_DENY),
+                       ("printf '{\"decision\":\"deny\",\"reason\":\"\\342\\200\\250\"}\\n'",
                         agy.WRAPPER_DENY)):
         cbin.write_text(f"#!/bin/sh\ncat >/dev/null; {body}\n")
         cbin.chmod(0o755)
@@ -264,9 +272,13 @@ def test_the_hook_wrapper_passes_one_line_only(tmp_path):
         script = shlex.split(command)[2]
         for sh in sorted({"/bin/sh",
                           *(x for x in ("/bin/dash", "/bin/bash") if os.path.exists(x))}):
-            p = subprocess.run([sh, "-c", script], input="{}", capture_output=True, text=True,
-                               timeout=agy.HOOK_TIMEOUT_S)
-            assert p.stdout == want + "\n", (sh, body, p.stdout)
+            p = subprocess.run([sh, "-c", script], input=b'{"id":1}', capture_output=True,
+                               env=env, timeout=agy.HOOK_TIMEOUT_S)
+            assert p.stdout == (want + "\n").encode(), (sh, body, p.stdout)
+            kept = [json.loads(x.read_text()) for x in denied.iterdir()]
+            assert kept == ([{"id": 1}] if want == agy.WRAPPER_DENY else []), (sh, body, kept)
+            for x in denied.iterdir():
+                x.unlink()
 
 def test_the_hook_wrapper_deadline_can_only_be_shortened():
     for given, want in ((None, agy.HOOK_WRAPPER_S), (0.5, 0.5), (0, agy.HOOK_WRAPPER_S),
@@ -393,6 +405,10 @@ def test_fake_agy_records_a_mid_turn_prompt_only_once_it_has_joined_the_turn(
         return {m["id"]: m["result"]["usage"]["outputTokens"] for m in rows
                 if "result" in m and m.get("id") in (1, 2)}
 
+    def turn_open() -> bool:
+        with server.cv:
+            return server.turn is not None
+
     t: threading.Thread | None = None
     try:
         with server.cv:
@@ -412,7 +428,7 @@ def test_fake_agy_records_a_mid_turn_prompt_only_once_it_has_joined_the_turn(
         assert answers() == {1: 10}
         fake_agy.end_turn(server.sid, {"outputTokens": 20})
         deadline = time.monotonic() + 5
-        while server.turn is not None:
+        while turn_open():
             assert time.monotonic() < deadline
             time.sleep(0.01)
         assert answers() == {1: 10, 2: 20}
@@ -423,7 +439,7 @@ def test_fake_agy_records_a_mid_turn_prompt_only_once_it_has_joined_the_turn(
             if server.turn is not None:
                 server.turn["cancelled"] = True
         deadline = time.monotonic() + 5
-        while server.turn is not None and time.monotonic() < deadline:
+        while turn_open() and time.monotonic() < deadline:
             time.sleep(0.01)
 
 
@@ -576,7 +592,7 @@ def test_a_hook_slower_than_agys_timeout_is_denied_not_failed_open(cluster_home,
     with no hook entry and the order paused (`agy_hook_missing`). The wrapper now denies
     first, on its own clock, and keeps the call: the call does not run, and the holder knows
     the hook's deny, so the turn goes on"""
-    fake_agy.config(hook_timeout=5)
+    fake_agy.config(hook_timeout=15)
     r = Run(cluster_home, fake_agy)
     r.spec.update(cluster_bin=str(_slow_cluster(tmp_path)), hook_deadline_s=1.0)
     r.start()
@@ -594,7 +610,7 @@ def test_a_call_that_ran_with_only_a_hook_deny_fails_the_turn(cluster_home, fake
     """Security review of #84: a deny is evidence only that a failed call did not run. A call
     that ran with a deny as its only hook entry (agy ignored the wrapper's deny; gate 2,
     which has no deny of the guard here, allowed it) pauses the order"""
-    fake_agy.config(hook_timeout=5, ignore_deny=True)
+    fake_agy.config(hook_timeout=15, ignore_deny=True)
     r = Run(cluster_home, fake_agy)
     r.spec.update(cluster_bin=str(_slow_cluster(tmp_path)), hook_deadline_s=1.0)
     r.start()

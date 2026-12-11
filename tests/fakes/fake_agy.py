@@ -91,6 +91,13 @@ class Server:
     def conv(self, sid: Any) -> Path:
         return self.g / "fake-conversations" / f"{sid}.json"
 
+    def _write_conv(self, sid: Any, data: dict[str, Any]) -> None:
+        path = self.conv(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, path)
+
     # -- requests
 
     def record(self, msg: dict[str, Any]) -> None:
@@ -128,10 +135,8 @@ class Server:
                     "agent_version", _config().get("version", "1.5.27"))}}
         elif method == "session/new":
             self.sid = str(uuid.uuid4())
-            self.conv(self.sid).parent.mkdir(parents=True, exist_ok=True)
-            self.conv(self.sid).write_text(json.dumps({"cwd": params.get("cwd"),
-                                                       "meta": params.get("_meta"),
-                                                       "prompts": []}))
+            self._write_conv(self.sid, {"cwd": params.get("cwd"), "meta": params.get("_meta"),
+                                        "prompts": []})
             result = {"sessionId": self.sid}
         elif method == "session/load":
             sid = params.get("sessionId")
@@ -155,7 +160,7 @@ class Server:
             text = "".join(b.get("text", "") for b in params.get("prompt") or [])
             data = json.loads(self.conv(self.sid).read_text())
             data["prompts"].append(text)
-            self.conv(self.sid).write_text(json.dumps(data))
+            self._write_conv(self.sid, data)
             with self.cv:
                 if self.turn is not None:
                     for old in self.turn["ids"]:
@@ -237,10 +242,10 @@ class Server:
                 break
         with self.cv:
             ids, cancelled, usage = self.turn["ids"], self.turn["cancelled"], self.turn["usage"]
-            self.turn = None
             reason = "cancelled" if cancelled else "end_turn"
             for i in ids:
                 self.send({"id": i, "result": {"stopReason": reason, "usage": usage}})
+            self.turn = None
         time.sleep(0.2)
         for u in self.deferred:  # calls that went async finish after the turn
             self.update(u)
