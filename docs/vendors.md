@@ -17,9 +17,10 @@ Nothing changes for an order that names no vendor.
 | `cluster push` | optional flag `--vendor <name>`; default `claude`; part of `args_hash` only when it is not `claude`, so a replay of an older push keeps its hash |
 | Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
 | `task new --effort`, a session's start | the effort is checked against the order's vendor (`bad_args`, as before) |
+| `--role-model`, `--role-effort` (order file `models`, `efforts`) | each role's model and effort are checked at push against the order's vendor: `check_model` (`bad_args`) and `efforts` (`bad_effort`); docs/client.md |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
 | `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
-| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place |
+| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place. Schema version 3 (now current) adds `orders.role_models` and `orders.role_efforts` (docs/client.md) |
 
 The contract number stays 1: the flag is optional and its default is today's behaviour.
 
@@ -47,7 +48,7 @@ The interface holds only what the core calls and Claude does now:
 | `roster(env)` | every session the CLI knows, as `roster.Row` | `claude agents --json --all` |
 | `classify(text, rc)` | the start-failure error for the CLI's output | `sessions.classify` |
 | `doctor(env)` | more fields of the vendor's `doctor` line | none |
-| `role_model(bundle_model)` | the model a role runs when the order names none | the bundle's |
+| `role_model(bundle_model)` | the model a role runs when neither the task nor the order (per role or order-wide) names one | the bundle's |
 | `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items after `lead_wake_floor_s`, doubled after each wake that left them unread, up to `lead_unread_s` (decisions V33) | True |
 | `live_resume` | a live idle session takes a resume's message as it runs. False: a resume stops its process first | False |
 | `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
@@ -469,14 +470,16 @@ start. When an agy order would start and no verdict exists, the supervisor start
 in the background (`python -m cluster.vendors.agy_selftest`, one at a time: the start is
 decided and recorded under the self-test's lock), and the order waits. The verdict is kept per agy version and guard in
 `<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
-judges a call, which is every module the hooks files' entries load (20: the entry
-`__main__.py` and `cli.py`; the lexer `hook_shell.py`, `guards.py`, `hook.py`, `harness.py`,
-`ghcmd.py`, `roleverbs.py`, `interrupt.py`, `roster.py`, `errors.py`, and `db.py`, `events.py`,
-`home.py`, `schema.py`, which record a verb or a refusal (a record that fails refuses the
-call); the package `__init__`s, the agy adapter, holder and self-test. A test runs the real
-command lines, `python -I -m cluster hook ...` and `python -I -m cluster agy-hook ...` in a
-fresh interpreter, on every branch of a PreToolUse call, and keeps the list equal to the
-modules they load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+judges a call: every module the hooks files' entries load, plus the holder and the self-test,
+which decide the permission gate (20: the entries' 18, the entry `__main__.py` and `cli.py`;
+the lexer `hook_shell.py`, `guards.py`, `hook.py`, `harness.py`, `ghcmd.py`, `roleverbs.py`,
+`interrupt.py`, `roster.py`, `errors.py`, and `db.py`, `events.py`, `home.py`, `schema.py`,
+which record a verb or a refusal (a record that fails refuses the call); the package
+`__init__`s and the agy adapter; then the holder `agy_holder.py` and the self-test
+`agy_selftest.py`. A test runs the hooks files' entries (`cluster hook ...`,
+`cluster agy-hook ...`), each as `python -I -m cluster ...` in a fresh interpreter, on every
+branch of a PreToolUse call, imports the holder and the self-test, and keeps the list equal to
+the modules those load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
 finds no passing verdict pauses its order the same way. A failure is tested again after 15
 minutes; `cluster resume` then starts the order again. A failure is a broken gate: a call

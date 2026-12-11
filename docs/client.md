@@ -318,6 +318,25 @@ TOML (`.toml`) or JSON (`.json`), one table. Examples: `examples/orders/`.
 | `bundle` | no | `name@version` | `--bundle` |
 | `model`, `effort` | no | string | `--model`, `--effort` |
 | `vendor` | no | `claude` (default); `codex`, `agy` once their adapters land (docs/vendors.md) | `--vendor` (refused `unknown_vendor`; `effort` must be one the vendor takes, else `bad_effort`) |
+| `models`, `efforts` | no | table of role to string, e.g. `models = {lead = "gemini-4-carbon", worker = "gemini-4-neon"}` | `--role-model <role>=<model>`, `--role-effort <role>=<effort>`, one per role (see below) |
+
+**A model and an effort per role.** The roles are the bundle's: `lead`, `worker` (every task's
+coding session; there is no separate coder or tester role), `reviewer` and `integrator`. A role
+the table leaves out is not affected; the integrator does not follow the worker. Each value is
+checked at push against the order's vendor, as a session's start would: an unknown role and a
+model name the vendor cannot take are `bad_args`, an effort it does not take is `bad_effort`
+(the detail names the flag and the role). A session's model, and its effort the same way, is the
+first of:
+
+1. the task's own, `cluster task new --model/--effort` (a worker only);
+2. the order's per-role value, `models.<role>` / `--role-model`;
+3. the order's `model` / `--model`;
+4. the bundle's `roles.<role>.model`, as the vendor reads it (agy: a non-Gemini name is
+   `gemini-4-carbon`).
+
+An order with no `models` and no `efforts` runs exactly as before, and its push hashes as
+before (the flags are part of `args_hash` only when given). The store keeps them in
+`orders.role_models` and `orders.role_efforts` (schema version 3).
 
 The contract has two kinds, `work` and `review`. A feature, a work order and an investigation are
 all `work` to the cluster; the brief's first line says which, and an investigation's names its
