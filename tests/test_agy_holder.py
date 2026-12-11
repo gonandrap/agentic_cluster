@@ -1362,3 +1362,83 @@ def test_a_busy_store_never_holds_the_cancel_up(cluster_home, tmp_path, conn):
     assert [x["action"] for x in rows if x["type"] == "recovery"] == ["cancel"]
     _answer(h, "cancelled")  # answered at the next step: never `agy_unresponsive`
     assert h.cancel_at is None and "failure" not in h.state
+
+
+def _cancelled_with(h, calls: dict) -> None:
+    """The turn has these calls (id: status), each allowed with a hook entry, then goes
+    silent and is cancelled; the continued turn is running"""
+    for tid, status in calls.items():
+        h.on_update({"sessionUpdate": "tool_call", "toolCallId": tid, "name": "run_command",
+                     "status": "in_progress"})
+        h.allowed.add((1, tid, "run_command"))
+        if status != "in_progress":
+            h.turn["tools"][tid]["status"] = status
+    _quiet(h, 4000)
+    h.watch()
+    _answer(h, "cancelled")
+    assert h.turn_no == 2 and h.turn
+
+
+def _checked(h) -> None:
+    """The real per-call checks from here on (the helper stubs them)"""
+    from cluster.vendors import agy_holder
+
+    h.check = lambda t: agy_holder.Holder.check(h, t)
+    h.fail = lambda code, detail: h.failed.append(code)
+    h.failed = []
+
+
+def test_only_an_unfinished_calls_ending_update_is_late_and_only_once(cluster_home, tmp_path):
+    """(a) the ending update of a call still running when the turn was cancelled is late,
+    checked against its own turn, once; a second one is a reused id"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _cancelled_with(h, {"call-1": "in_progress"})
+    _checked(h)
+    seen = []
+    h.late_tool = lambda u: seen.append(u["status"])
+    end = {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "name": "run_command",
+           "status": "completed", "rawOutput": {"output": "", "exit_code": 0}}
+    h.on_update(end)
+    assert seen == ["completed"] and "call-1" not in h.turn["tools"]
+    h.on_update(dict(end))
+    assert seen == ["completed"] and h.failed == ["agy_tool_call_reused"]
+
+
+def test_a_new_start_of_a_cancelled_turns_call_id_is_a_reused_id(cluster_home, tmp_path):
+    """(b) a second `tool_call` start for an id of a cancelled turn, running or not"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _cancelled_with(h, {"call-1": "in_progress"})
+    _checked(h)
+    h.late_tool = lambda u: pytest.fail("a start is never late")
+    h.on_update({"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": "run_command",
+                 "status": "in_progress"})
+    assert h.turn["tools"]["call-1"].get("reused")
+    h.on_update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                 "name": "run_command", "status": "completed",
+                 "rawOutput": {"output": "", "exit_code": 0}})
+    assert "agy_tool_call_reused" in h.failed
+
+
+def test_a_finished_calls_id_from_a_cancelled_turn_is_a_reused_id(cluster_home, tmp_path):
+    """(c) a call that had ended before the cancel, reported again in the continued turn"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _cancelled_with(h, {"call-1": "completed"})
+    _checked(h)
+    h.late_tool = lambda u: pytest.fail("an ended call is never late")
+    h.on_update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                 "name": "run_command", "status": "completed",
+                 "rawOutput": {"output": "", "exit_code": 0}})
+    assert h.failed == ["agy_tool_call_reused"]
+
+
+def test_a_late_ending_with_no_hook_entry_fails_its_turns_check(cluster_home, tmp_path):
+    """(d) the late update says the call ran; its own turn has the holder's allow but no hook
+    entry for it: `agy_hook_missing`, as for any late call"""
+    _, h = _watched(cluster_home, tmp_path, turn_silence_s=600)
+    _cancelled_with(h, {"call-1": "in_progress"})
+    _checked(h)
+    h.post_tool = lambda u: None
+    h.on_update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                 "name": "run_command", "status": "completed",
+                 "rawOutput": {"output": "", "exit_code": 0}})
+    assert h.failed == ["agy_hook_missing"]

@@ -221,8 +221,11 @@ The holder:
     turn, no Stop hook and no `idle` (the session keeps working, in the store and in
     `state.json`), then one prompt asks the session to continue where it left off (the
     conversation is intact). A turn that ended by itself as the cancel went out is a turn
-    end like any. A call of the cancelled turn that ends during the continued one is a
-    late call, checked against its own turn. A stop or a pause meanwhile sends no continue.
+    end like any. A call still running when its turn was cancelled may end during the
+    continued one: its updates are late calls, checked against its own turn (the holder's
+    allow and a hook entry of that turn), until its ending update, once. A new start of its
+    id, an update after its end, or any other id of an earlier turn is
+    `agy_tool_call_reused`. A stop or a pause meanwhile sends no continue.
   - agy does not answer a recovery's prompt with an error when the network is still down
     (probe below): sent into a black hole it stays pending (4 min), then is answered once
     the network is back; with connections refused agy ends the turn `end_turn` with an

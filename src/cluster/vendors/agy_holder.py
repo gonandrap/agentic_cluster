@@ -198,7 +198,9 @@ class Holder:
         self.silences = 0
         self.cancel_at: float | None = None
         self.cancel_quiet = 0.0
-        self.cancelled_turns: set[int] = set()  # turns a recovery cancelled
+        # calls still running when a recovery cancelled their turn: each one's later updates
+        # (never a new start) are late, until its ending one
+        self.unfinished: set[str] = set()
 
     # -- state and transcript
 
@@ -655,11 +657,14 @@ class Holder:
             self.silences = 0
             self.heard = time.monotonic()
         tid = u.get("toolCallId")
-        late = (kind in ("tool_call", "tool_call_update") and isinstance(tid, str)
-                and self.first_seen.get(tid, self.turn_no) in self.cancelled_turns
-                and self.first_seen.get(tid) != self.turn_no)
+        late = kind == "tool_call_update" and tid in self.unfinished
+        if (late and u.get("status") in ("completed", "failed")) or kind == "tool_call":
+            # its ending (once), or a new start of its id: anything after either is reused
+            self.unfinished.discard(tid)
         if not self.turn or late:
-            # (a call of a turn a recovery cancelled ends during the continued one: late)
+            # (a call still running when a recovery cancelled its turn ends during the
+            # continued one: late, checked against its own turn. A new start of its id, or
+            # any other id of an earlier turn, is a reused id)
             if kind in ("tool_call", "tool_call_update"):
                 self.late_tool(u)
             return
@@ -778,7 +783,8 @@ class Holder:
         recovered = self.cancel_at is not None and bool(t.get("cancelled"))
         self.cancel_at = None
         if recovered:
-            self.cancelled_turns.add(int(t.get("no") or self.turn_no))
+            self.unfinished |= {k for k, c in t["tools"].items()
+                                if c.get("status") not in ("completed", "failed")}
         if not self.stopping and not recovered:
             self.hook("Stop", {})
         if not recovered or self.stopping:
