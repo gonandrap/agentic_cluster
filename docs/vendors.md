@@ -20,7 +20,7 @@ Nothing changes for an order that names no vendor.
 | `--role-model`, `--role-effort` (order file `models`, `efforts`) | each role's model and effort are checked at push against the order's vendor: `check_model` (`bad_args`) and `efforts` (`bad_effort`); docs/client.md |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
 | `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
-| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place |
+| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place. Schema version 3 (now current) adds `orders.role_models` and `orders.role_efforts` (docs/client.md) |
 
 The contract number stays 1: the flag is optional and its default is today's behaviour.
 

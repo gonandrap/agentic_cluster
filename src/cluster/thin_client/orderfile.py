@@ -113,7 +113,15 @@ def _table(raw: dict[str, Any], key: str) -> dict[str, str]:
             isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
             for k, v in value.items()):
         raise OrderFileError(f"{key} must be a table of role = non-empty string")
-    return {k.strip(): v.strip() for k, v in value.items()}
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        role = k.strip()
+        if "=" in role:  # it would split differently in `--role-model <role>=<value>`
+            raise OrderFileError(f"{key}: a role name has no '=': {role!r}")
+        if role in out:
+            raise OrderFileError(f"{key}: role {role!r} given twice")
+        out[role] = v.strip()
+    return out
 
 
 def _int(raw: dict[str, Any], key: str) -> int | None:

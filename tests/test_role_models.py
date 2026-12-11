@@ -70,6 +70,21 @@ def test_order_file_models_must_be_a_table_of_names(tmp_path, value):
         _order(tmp_path, efforts=value)
 
 
+def test_order_file_refuses_roles_that_collide_once_stripped(tmp_path):
+    for key in ("models", "efforts"):
+        with pytest.raises(orderfile.OrderFileError,
+                           match=f"{key}: role 'worker' given twice"):
+            _order(tmp_path, **{key: {"worker": "a", " worker": "b"}})
+
+
+def test_order_file_refuses_a_role_with_an_equals_sign(tmp_path):
+    """`"lead=x" = "m"` would become `--role-model lead=x=m`: role `lead`, model `x=m`"""
+    for key in ("models", "efforts"):
+        with pytest.raises(orderfile.OrderFileError,
+                           match=f"{key}: a role name has no '=': 'lead=x'"):
+            _order(tmp_path, **{key: {"lead=x": "m"}})
+
+
 def test_order_file_from_toml_with_inline_tables(tmp_path):
     path = tmp_path / "o.toml"
     path.write_text('kind = "work_order"\nproject = "p"\nrepo = "a/b"\n'
@@ -156,20 +171,45 @@ def test_push_hash_without_role_values_is_unchanged_and_with_them_differs(cli, c
 # -- the session's model and effort
 
 
+def _agy_launch(conn, order_id, role):
+    """The session row for `role` and what agy is launched with (its composed spec)"""
+    row = _session(conn, order_id, role, None if role == "lead" else "t-0000000a")
+    composed = sessions._compose(  # noqa: SLF001
+        conn, row, orders.order_row(conn, order_id), "cluster", None)
+    return row, composed.settings
+
+
 def test_motivating_agy_order_runs_each_role_on_its_model(cli, conn):
-    """An agy order: the lead and the reviewer on gemini-4-carbon, the workers on
-    gemini-4-neon, from the order alone (no custom bundle); the integrator, not named, falls
-    back to the order's `model`, then agy's default"""
-    code, out = push(cli, "o-1", "--vendor", "agy", "--role-model", "lead=gemini-4-carbon",
+    """An agy order with an order-wide `--model`: the lead and the reviewer run on
+    gemini-4-carbon and the workers on gemini-4-neon, from the order alone (no custom bundle);
+    the integrator, not in the table, gets the order's `--model`; the worker's per-role effort
+    reaches agy's launch too"""
+    code, out = push(cli, "o-1", "--vendor", "agy", "--model", "gemini-4-x",
+                     "--role-model", "lead=gemini-4-carbon",
                      "--role-model", "worker=gemini-4-neon",
-                     "--role-model", "reviewer=gemini-4-carbon")
+                     "--role-model", "reviewer=gemini-4-carbon", "--role-effort", "worker=low")
     assert code == 0, out
     with db.write(conn):
         conn.execute("UPDATE orders SET state = 'running'")
-    got = {role: _session(conn, "o-1", role, None if role == "lead" else "t-0000000a")["model"]
-           for role in harness.ROLES}
-    assert got == {"lead": "gemini-4-carbon", "worker": "gemini-4-neon",
-                   "reviewer": "gemini-4-carbon", "integrator": agy.DEFAULT_MODEL}
+    want = {"lead": "gemini-4-carbon", "worker": "gemini-4-neon",
+            "reviewer": "gemini-4-carbon", "integrator": "gemini-4-x"}
+    for role in harness.ROLES:
+        row, launch = _agy_launch(conn, "o-1", role)
+        assert (row["model"], launch["model"]) == (want[role], want[role]), role
+        assert launch["vendor"] == "agy" and launch["role"] == role
+    _, worker = _agy_launch(conn, "o-1", "worker")
+    assert worker["effort"] == "low"
+    _, lead = _agy_launch(conn, "o-1", "lead")
+    assert lead["effort"] == harness.load_default().roles["lead"]["effort"]
+
+
+def test_agy_role_not_in_the_table_without_an_order_model_runs_agys_default(cli, conn):
+    code, out = push(cli, "o-1", "--vendor", "agy", "--role-model", "worker=gemini-4-neon")
+    assert code == 0, out
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'running'")
+    _, integrator = _agy_launch(conn, "o-1", "integrator")
+    assert integrator["model"] == agy.DEFAULT_MODEL
 
 
 def _order_with(conn, *, model=None, effort=None, role_models=None, role_efforts=None):
