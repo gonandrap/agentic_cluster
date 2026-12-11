@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import threading
-import time
 
 import pytest
 from gitfix import new_cluster
@@ -447,7 +446,9 @@ def test_a_live_pid_is_kept(conn, idle_lead, fake_claude):
 
 
 def test_the_cli_restart_window_is_waited_out(conn, made, fake_claude):
-    fake_claude.configure(crash_restart_s=0.3)
+    # the fake's restart is held off while the window is checked, then made due: a short real
+    # window could pass before the first roster read on a loaded runner, so no sleep
+    fake_claude.configure(crash_restart_s=600)
     row = sessions.spawn(conn, "o-1", "lead")
     sid = row["session_id"]
     to_state(conn, sid, "working")
@@ -460,7 +461,7 @@ def test_the_cli_restart_window_is_waited_out(conn, made, fake_claude):
     assert (d.action, d.reason) == ("wait", "restart_window") and seen == {sid: 1000.0}
     assert sessions.RESTART_WINDOW_S == 60.0  # review 9
     assert rec(conn, sid, rows, seen=seen, now=1059.0).action == "wait"
-    time.sleep(0.4)  # the CLI restarts it, same id
+    fake_claude.configure(crash_restart_s=0)  # the CLI restarts it at the next read, same id
     d = rec(conn, sid, roster.read(), seen=seen, now=1061.0)
     assert d.action == "keep" and seen == {}
     assert resumes(fake_claude) == [] and not any(

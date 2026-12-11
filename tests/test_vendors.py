@@ -215,11 +215,11 @@ def test_a_version_1_store_migrates_in_place(cluster_home, tmp_path):
     path.parent.mkdir(parents=True, exist_ok=True)
     _v1_store(path)
     migrated = db.connect()
-    assert schema.version(migrated) == 2
+    assert schema.version(migrated) == schema.SCHEMA_VERSION
     assert migrated.execute("SELECT vendor FROM orders").fetchone()[0] == "claude"
     assert migrated.execute("SELECT vendor FROM sessions").fetchone()[0] == "claude"
     assert _shape(migrated) == _shape(db.connect(tmp_path / "fresh.db"))
-    assert schema.migrate(migrated) == 2  # again: nothing to do
+    assert schema.migrate(migrated) == schema.SCHEMA_VERSION  # again: nothing to do
 
 
 def test_doctor_expects_every_versions_indexes_and_lists_vendors(tmp_path):
