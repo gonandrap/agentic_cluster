@@ -325,6 +325,10 @@ class Context:
     #: `harness.SHELL_VARS` names the guard has no value for and the vendor does not scrub:
     #: a word using one is refused
     shell_unknown: tuple[str, ...] = ()
+    #: The session's own state dir in the cluster home (`<state dir>/<cluster id>/<session
+    #: id>/`, from its identity) and the regex of its vendor's saved tool outputs in it
+    #: (`VendorFacts.saved_output`): empty but for a session of such a vendor (`own_output`)
+    saved_output: tuple[str, str] = ("", "")
 
     @property
     def variables(self) -> dict[str, str]:
@@ -423,6 +427,12 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
                        if k not in unset and env.get(k, "").startswith("/"))
     shell_unknown = tuple(k for k in harness.SHELL_VARS
                           if k not in unset and k not in dict(shell_vars))
+    # the session's own saved outputs: its state dir named from its identity alone, never
+    # from a path a tool call gives, and only for ids of the shape the cluster mints
+    saved = ("", "")
+    if (facts is not None and facts.saved_output and facts.state_dirs
+            and _CLUSTER_ID.fullmatch(cluster_id) and _SESSION_ID.fullmatch(session)):
+        saved = (f"{facts.state_dirs[0]}/{cluster_id}/{session}/", facts.saved_output)
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -435,9 +445,42 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown,
-        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found)
+        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found,
+        saved_output=saved)
 
 
+#: A cluster id and a session id as `ids.new_id` mints them
+_CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
+_SESSION_ID = re.compile(r"s-[0-9a-f]{8}")
+
+
+def own_output(path: str, ctx: Context) -> bool:
+    """`path`, as a Read gives it, is one of the session's own saved tool outputs
+    (`VendorFacts.saved_output`): the one read under `vendor_dir` any session gets. Exactly:
+    an absolute path spelled as it is (no `..`, `.`, `//`, `~`, case variant) under the
+    session's own state dir as its identity names it, in the cluster home as given or by its
+    real path (agy names the real one: `layout.home_dir` resolves it), the whole rest
+    matching the vendor's pattern. Physically: no link below the cluster home on the way (the
+    path's real path is the cluster home's real path plus the same rest), and the file is a
+    regular file of the user's with one name (no hard link to another file). Anything else
+    is judged by the read rules as before (`vendor_dir`)"""
+    rel, pattern = ctx.saved_output
+    if not rel or _norm(path) != path:
+        return False
+    ch = ctx.cluster_home
+    real_ch = _place_realpath(ch)
+    for home in dict.fromkeys((ch, real_ch)):
+        own = f"{home}/{rel}"
+        if (path.startswith(own) and re.fullmatch(pattern, path[len(own):])
+                and _realpath(path) == real_ch + path[len(home):]):
+            break
+    else:
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
 
 
 def _at_or_above_top(p: str, ctx: "Context") -> bool:
@@ -3193,6 +3236,8 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
             value = tool_input.get(key)
             if isinstance(value, str) and value:
                 if key == "pattern" and not value.startswith(("/", "~")):
+                    continue
+                if tool_name == "Read" and key == "file_path" and own_output(value, ctx):
                     continue
                 value = ctx.home + value[1:] if value.startswith("~") else value
                 raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
