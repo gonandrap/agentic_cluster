@@ -333,7 +333,7 @@ timeout, and denies when the deadline passes. A slow Python start cannot use up 
 before the guard's 8 s deadline even starts. A call the wrapper denied by itself is recorded as
 the hook's deny (`hooks.denied/`, taken into `hooks.log`), so it does not pause the order. For the tools that do not ask without the hook
 (in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
-when a call ran without the holder's allow or without a hook entry
+when a call ran without the holder's allow or without the hook's `force_ask` entry
 (`agy_unguarded_tool_call`, `agy_hook_missing`). An allow holds for one turn, one call id and
 one tool. A call counts as stopped by a gate only when agy also reports it did not run, in
 agy's own words for that gate, never by its status alone. The check runs on each call as its

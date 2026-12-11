@@ -677,8 +677,11 @@ class Holder:
             if key not in self.allowed:
                 return ("agy_unguarded_tool_call",
                         f"{name} {tid} ran without the holder's allow")
-            if not mine:
-                return "agy_hook_missing", f"{name} {tid} ran with no hook entry"
+            # a deny is evidence only that a failed call did not run (above): a call that ran
+            # needs the hook's force_ask
+            if "force_ask" not in mine:
+                return "agy_hook_missing", (f"{name} {tid} ran with no hook entry" if not mine
+                                            else f"{name} {tid} ran though the hook denied it")
         return None
 
     def hook_entries(self) -> list[tuple[str, str, str]]:

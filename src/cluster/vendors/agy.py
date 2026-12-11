@@ -666,14 +666,18 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
     inner = shlex.join([*cluster_argv(cbin), "agy-hook", *flags])
     deny = shlex.quote(WRAPPER_DENY)
     kept = shlex.quote(f"{d}/{WRAPPER_DENIED}")
-    # the payload to a file of this wrapper (`$$`), the hook reads it; a killer kills the hook
-    # at the deadline and is itself ended (its `sleep` too) once the hook is done. agy's stdin
-    # is passed as fd 3: a background list's stdin is /dev/null in a non-interactive shell
+    # the payload to a file of this wrapper (`$$`), the hook reads it and answers into another
+    # (`$f.o`): the wrapper waits for the hook's own process only, never to the end of a pipe
+    # a process the hook left behind could hold open. A killer kills the hook at the deadline
+    # and is itself ended (its `sleep` too) once the hook is done. agy's stdin is passed as
+    # fd 3: a background list's stdin is /dev/null in a non-interactive shell
     run = (f"exec 3<&0; f={shlex.quote(d + '/hookcall.')}$$; "
-           f"o=$( (cat <&3 >\"$f\" && exec {inner} <\"$f\" 3<&- 2>/dev/null) & p=$!; "
+           f"(cat <&3 >\"$f\" && exec {inner} <\"$f\" >\"$f.o\" 3<&- 2>/dev/null) "
+           "</dev/null >/dev/null 2>&1 & p=$!; "
            "(trap 'kill $s 2>/dev/null; exit 0' TERM; "
            f"sleep {wrapper_deadline(spec):g} & s=$!; wait $s; kill -9 $p) "
-           ">/dev/null 2>&1 & k=$!; wait $p 2>/dev/null; kill $k 2>/dev/null); ")
+           ">/dev/null 2>&1 & k=$!; wait $p 2>/dev/null; kill $k 2>/dev/null; "
+           "o=$(cat \"$f.o\" 2>/dev/null); ")
     # exactly one line, a deny or a force_ask; anything else (no output, an allow, a second
     # line) is the wrapper's deny. A wrapper deny keeps the call's payload for the holder
     script = (f"{run}nl=$(printf '\\n.'); nl=${{nl%.}}; "
@@ -681,7 +685,7 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
               "'{\"decision\":\"deny\",'*|'{\"decision\":\"force_ask\",'*) ;; "
               f"*) o={deny};; esac; "
               f"if [ \"$o\" = {deny} ] && [ -s \"$f\" ] && mkdir -p {kept}; then "
-              f"mv -f \"$f\" {kept}/$$.$(date +%s); fi; rm -f \"$f\"; "
+              f"mv -f \"$f\" {kept}/$$.$(date +%s); fi; rm -f \"$f\" \"$f.o\"; "
               "printf '%s\\n' \"$o\"; exit 0")
     entry = {"PreToolUse": [{"matcher": "*", "hooks": [{
         "type": "command", "command": f"/bin/sh -c {shlex.quote(script)}",

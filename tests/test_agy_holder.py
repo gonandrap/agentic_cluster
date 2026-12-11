@@ -164,6 +164,24 @@ def test_the_hook_wrapper_denies_at_its_own_deadline_and_keeps_the_call(tmp_path
     assert not list(tmp_path.glob("hookcall.*"))
 
 
+
+def test_the_hook_wrapper_ends_at_its_deadline_whatever_the_hook_left_running(tmp_path):
+    """Security review of #84: a hook that leaves a process holding its output open (here a
+    background `sleep`) must not keep the wrapper past its deadline: the wrapper waits for the
+    hook's own process only, and reads its answer from a file, never to the end of a pipe"""
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(tmp_path),
+         "cluster_bin": str(_slow_cluster(tmp_path, "sleep 30 & exec sleep 30")),
+         "hook_deadline_s": 0.5}
+    command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
+    payload = {"toolCall": {"id": "call_8", "name": "run_command", "args": {}}}
+    start = time.monotonic()
+    p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                       capture_output=True, text=True, timeout=agy.HOOK_TIMEOUT_S)
+    assert p.stdout == agy.WRAPPER_DENY + "\n", p.stdout
+    assert time.monotonic() - start < agy.HOOK_TIMEOUT_S / 3
+    assert len(list((tmp_path / agy.WRAPPER_DENIED).iterdir())) == 1
+
 def test_the_hook_wrapper_deadline_can_only_be_shortened():
     for given, want in ((None, agy.HOOK_WRAPPER_S), (0.5, 0.5), (0, agy.HOOK_WRAPPER_S),
                         (-1, agy.HOOK_WRAPPER_S), (True, agy.HOOK_WRAPPER_S),
@@ -329,6 +347,20 @@ def test_a_hook_slower_than_agys_timeout_is_denied_not_failed_open(cluster_home,
     assert "failure" not in r.state and agy.alive(r.d)
     assert [x.split("\t")[1:] for x in (r.d / "hooks.log").read_text().splitlines()] == \
         [["run_command", "deny"]]
+
+
+def test_a_call_that_ran_with_only_a_hook_deny_fails_the_turn(cluster_home, fake_agy,
+                                                              tmp_path):
+    """Security review of #84: a deny is evidence only that a failed call did not run. A call
+    that ran with a deny as its only hook entry (agy ignored the wrapper's deny; gate 2,
+    which has no deny of the guard here, allowed it) pauses the order"""
+    fake_agy.config(hook_timeout=5, ignore_deny=True)
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(cluster_bin=str(_slow_cluster(tmp_path)), hook_deadline_s=1.0)
+    r.start()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "true"}, run=True)
+    assert res["asked"] and not res["blocked"], res  # the deny ignored, the holder allowed
+    r.ended("agy_hook_missing")
 
 def test_a_tool_that_ran_without_a_permission_request_fails_the_turn(cluster_home, fake_agy):
     fake_agy.config(skip_permission=True)
@@ -724,6 +756,18 @@ def test_the_wrappers_kept_deny_is_the_hooks_own_evidence(cluster_home, tmp_path
     assert list(kept.iterdir()) == []  # taken into hooks.log once
     assert (h.d / "hooks.log").read_text() == "c1\trun_command\tdeny\n"
 
+
+
+def test_only_a_force_ask_entry_lets_a_call_that_ran_pass(cluster_home, tmp_path):
+    h = _holder_with_turn(cluster_home, tmp_path)
+    h.allowed.add((1, "c1", "run_command"))
+    ran = {"name": "run_command", "status": "completed", "turn": 1,
+           "raw": {"output": "", "exit_code": 0}}
+    for log, want in (("c1\trun_command\tdeny\n", "agy_hook_missing"),
+                      ("c1\trun_command\tdeny\nc1\trun_command\tforce_ask\n", None),
+                      ("", "agy_hook_missing")):
+        (h.d / "hooks.log").write_text(log)
+        assert (h.check({"tools": {"c1": ran}}) or (None,))[0] == want, log
 
 def test_a_kept_deny_of_an_earlier_turn_is_not_this_turns(cluster_home, tmp_path):
     h = _holder_with_turn(cluster_home, tmp_path)

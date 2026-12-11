@@ -178,9 +178,10 @@ The holder:
 - **Turn end.** The last `session/prompt` response ends the turn:
   - the turn's usage goes to the transcript as one assistant entry (4.3);
   - the per-turn check runs. Every tool call agy reported, whatever its status, must have had
-    the holder's allow of that turn, id and tool (else `agy_unguarded_tool_call`) and a hook
-    entry of that turn, id and tool (else `agy_hook_missing`). A sub-agent's call id is
-    `<conversation>:<id>` over ACP and `<id>` in the hook payload; both match. A call id agy
+    the holder's allow of that turn, id and tool (else `agy_unguarded_tool_call`) and the
+    hook's `force_ask` entry of that turn, id and tool (else `agy_hook_missing`: no entry,
+    or only a `deny`, which is evidence only that a failed call did not run). A sub-agent's
+    call id is `<conversation>:<id>` over ACP and `<id>` in the hook payload; both match. A call id agy
     used in an earlier turn is `agy_tool_call_reused`. Exempt are only the calls a gate is
     known to have stopped: status `failed`, not allowed, and either the holder rejected its
     permission request and the `rawOutput` is agy's reject text (`permission
@@ -253,8 +254,9 @@ bad output). Two deadlines keep the hook inside agy's 30 s timeout:
   read included. That clock starts only once Python is up and the package is imported.
 - The `/bin/sh` wrapper has its own deadline (`agy.HOOK_WRAPPER_S`, 20 s), counted from its own
   start, Python's start included. It keeps the payload in a file of the session directory while
-  `cluster agy-hook` reads it, kills `cluster agy-hook` when the deadline passes and prints its
-  deny.
+  `cluster agy-hook` reads it, and takes the answer from another file, not a pipe. It waits only
+  for the hook's own process, so a process the hook left behind cannot hold it past the deadline.
+  When the deadline passes it kills `cluster agy-hook` and prints its deny.
 
 The wrapper passes exactly one line, a `deny` or a `force_ask`. Anything else (no output, an
 allow, a second line, a killed hook) becomes its deny. A call it denied by itself has no line in
