@@ -252,7 +252,8 @@ RULES: dict[str, str] = {
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
-    "generated_code": "a shell or eval running code that is not literal text",
+    "generated_code": "a shell or eval running code that is not literal text, or arithmetic "
+                      "over a value that may hold code",
     "git_index_write": "git index and object plumbing (update-index, read-tree, "
                        "checkout-index, hash-object -w)",
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
@@ -1367,8 +1368,47 @@ def _cannot_assign(words: list[Word]) -> bool:
 
 
 _PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
-#: The operators of `test`, `[` and `[[` that only compare strings or numbers
-_STRING_TESTS = frozenset({"-z", "-n", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
+_NUMBER_TESTS = ("-eq", "-ne", "-lt", "-le", "-gt", "-ge")
+
+
+def _string_test(cmd: Command) -> bool:
+    """A test with an unseen word that only compares strings, read exactly:
+    - `[[ ... ]]`: its operators are syntax, so an unseen word is only an operand; allowed when
+      every operator is `-z`, `-n`, `=`, `==`, `!=`, `&&`, `||`, `!` or a parenthesis;
+    - `test` / `[`: an unseen value may itself be an operator or change the argument count,
+      so only `-z "<w>"`, `-n "<w>"` and `"<w>" =|==|!= <w>` (either side), optionally after
+      `!`, each unseen word one double-quoted word and every other word seen. Number
+      comparisons (`-eq`...`-ge`) too: `test` and `[` never evaluate them as arithmetic, in
+      bash or zsh (`[[` does, and `[[ -eq ]]` is no string test)"""
+    words = cmd.words
+    texts = [w.text for w in words]
+    while texts and texts[0] in ("if", "elif", "while", "until", "!", "then", "do"):
+        words, texts = words[1:], texts[1:]
+    if texts[:1] == ["[["]:
+        # `=~` reaches here as `=` and a tilde expansion; `<` and `>` as redirections
+        return not cmd.redirects and all(HIDDEN_MARK in t or not (
+            (t.startswith("=") and t not in ("=", "=="))
+            or (t.startswith("-") and t not in ("-z", "-n"))) for t in texts[1:-1])
+    if texts[:1] == ["["] and texts[-1:] == ["]"]:
+        args = words[1:-1]
+    elif texts[:1] == ["test"]:
+        args = words[1:]
+    else:
+        return False
+    if args and args[0].text == "!":
+        args = args[1:]
+
+    def operand(w: Word) -> bool:
+        if HIDDEN_MARK in w.text:
+            return re.fullmatch(r'"[^"]*"', w.raw) is not None
+        return OPAQUE not in w.text
+    ops = [w.text for w in args]
+    if len(args) == 2:
+        return ops[0] in ("-z", "-n") and operand(args[1])
+    if len(args) == 3:
+        return (ops[1] in ("=", "==", "!=", *_NUMBER_TESTS) and operand(args[0])
+                and operand(args[2]))
+    return False
 
 #: Redirection targets that keep nothing
 _SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
@@ -1864,6 +1904,10 @@ _PY_VALUE_LONG = frozenset({"--check-hash-based-pycs"})
 #: `py_spy`), and the debuggers that are modules only (pdb's command language, or an attach)
 _ATTACH_MODULES = frozenset({n.replace("-", "_") for n in _ATTACH_ALWAYS} | {
     "pdb", "bdb", "ipdb", "pudb", "debugpy", "pydevd", "pyrasite", "frida_tools"})
+#: Python debugger modules that are files a script word can name (`.../pdb.py`); a tree file
+#: named after another tool (`./gdb.py`) is the session's own code
+_DEBUGGER_FILES = frozenset({"pdb", "bdb", "ipdb", "pudb", "debugpy", "pydevd", "pyrasite",
+                             "frida_tools"})
 #: Modules that run another module, program or code named by a later word (`-m runpy pdb`,
 #: `-m cProfile -m pdb`, `-m timeit '<code>'`, `-m pipx run gdb`): their later words are all
 #: judged, with no parser for each (casefolded)
@@ -1876,17 +1920,30 @@ def _python_module(prog: str, args: list[Word]) -> tuple[str, int] | None:
     reads its options: `-m mod`, `-mmod`, `-m` ending a short-flag group (`-Im mod`), after
     `-W`/`-X` values; `-c`, a script, `-` or `--` ends them. An option word outside the table,
     one it cannot read, and any option of another interpreter give OPAQUE as the module"""
+    found = _python_target(prog, args)
+    return None if found is None or found[0] == _SCRIPT else (found[1], found[2])
+
+
+_SCRIPT = "script"
+
+
+def _python_target(prog: str, args: list[Word]) -> tuple[str, str, int] | None:
+    """What a `python` command runs, by the one option reader: ("module", name, k) for `-m`,
+    (_SCRIPT, word, k) for a script file at `args[k]`, ("module", OPAQUE, k) when an option
+    cannot be read exactly; None for `-c`, `-`, `--` or nothing"""
     cpython = re.fullmatch(r"python[0-9.]*", _fold(prog)) is not None
     k = 0
     while k < len(args):
         t = args[k].text
-        if t in ("-", "--") or not t.startswith(("-", OPAQUE)):
+        if t in ("-", "--"):
             return None
+        if not t.startswith(("-", OPAQUE)):
+            return _SCRIPT, t, k
         if OPAQUE in t or not cpython:
-            return OPAQUE, k
+            return "module", OPAQUE, k
         if t.startswith("--"):
             if t not in _PY_LONG | _PY_VALUE_LONG:
-                return OPAQUE, k
+                return "module", OPAQUE, k
             k += 2 if t in _PY_VALUE_LONG else 1
             continue
         for j, c in enumerate(t[1:], 1):
@@ -1894,13 +1951,13 @@ def _python_module(prog: str, args: list[Word]) -> tuple[str, int] | None:
                 return None
             if c == "m":
                 if t[j + 1:]:
-                    return t[j + 1:], k + 1
-                return (args[k + 1].text, k + 2) if k + 1 < len(args) else None
+                    return "module", t[j + 1:], k + 1
+                return ("module", args[k + 1].text, k + 2) if k + 1 < len(args) else None
             if c in _PY_VALUE_FLAGS:
                 k += j + 1 == len(t)  # the value is the next word
                 break
             if c not in _PY_FLAGS:
-                return OPAQUE, k
+                return "module", OPAQUE, k
         k += 1
     return None
 
@@ -2107,22 +2164,6 @@ def _module_rule(module: str) -> Refusal | None:
 #: Programs that fetch and run a tool named by a package spec, where a URL or VCS spec is
 #: refused on top of the name check every program's later words get
 _LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "npm", "yarn"})
-
-
-def _python_script(args: list[Word]) -> str | None:
-    """The script word of a `python` command: its first word that is no option or option
-    value; None with `-c`, `-m` or `-` (no script file)"""
-    skip = False
-    for w in args:
-        if skip:
-            skip = False
-        elif w.text in ("-c", "-m", "-") or w.text.startswith(("-c", "-m")):
-            return None
-        elif w.text in ("-W", "-X", "--check-hash-based-pycs"):
-            skip = True
-        elif not w.text.startswith("-"):
-            return w.text
-    return None
 
 
 def _spec_name(text: str, launcher: bool) -> str | None:
@@ -2335,6 +2376,10 @@ class _Checker:
 
     def judge(self, parsed: Parsed, cwd: str, depth: int) -> Refusal | None:
         """One parse of a line: its substitutions, then its commands"""
+        if parsed.arith:
+            # bash evaluates a name's value as arithmetic and runs any `$(...)` in it
+            return Refusal("generated_code", f"arithmetic over `{parsed.arith}`, whose value "
+                           "may be no number (bash runs any `$(...)` in it)")
         # substitutions first: what they run is named more precisely than the outer word
         # the second pass only when the line adds a name: one pass each when it adds none
         base = {**self.ctx.variables, "PWD": cwd}
@@ -2612,13 +2657,10 @@ class _Checker:
                            "(`${NAME<op>...}`, `~+`, `~-`, an array value) in a "
                            "redirection"), cwd
         # a test is no print: `test`, `[`, `[[` with an unseen word may ask the place whether
-        # it exists (`-e`, `-nt`). Allowed only with string and number operators alone, and in
-        # `test`/`[` only with the unseen word quoted (unquoted, it may split into `-e x`)
+        # it exists (`-e`, `-nt`). Allowed only in the shapes `_string_test` reads exactly
         texts = [w.text for w in cmd.words]
-        if {"test", "[", "[["} & set(texts) and any(HIDDEN_MARK in t for t in texts) and not all(
-                (re.fullmatch(r'"[^"]*"', w.raw) or "[[" in texts) if HIDDEN_MARK in w.text
-                else not w.text.startswith("-") or w.text in _STRING_TESTS
-                for w in cmd.words):
+        if ({"test", "[", "[["} & set(texts) and any(HIDDEN_MARK in t for t in texts)
+                and not _string_test(cmd)):
             return Refusal("path_unreadable", "an expansion that can name any place unseen "
                            "in a test"), cwd
         if not words or listing:
@@ -3263,11 +3305,14 @@ class _Checker:
                     ) -> Refusal | None:
         ctx = self.ctx
         if re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)):
-            script = _python_script(args)
-            if script is not None and re.fullmatch(r"(?:i?pdb|pudb)[0-9.]*\.py",
-                                                   posixpath.basename(script), re.I):
-                # a Python debugger's own file run as the script (`python3 .../pdb.py`)
-                return Refusal("process_attach", script)
+            target = _python_target(prog, args)
+            if target is not None and target[0] == _SCRIPT and re.fullmatch(
+                    r"(?:" + "|".join(sorted(_DEBUGGER_FILES)) + r")[0-9.]*\.py",
+                    posixpath.basename(target[1]), re.I):
+                # a Python debugger module's own file run as the script (`python3 .../pdb.py`),
+                # found by the same exact option reader as `-m`; the words after the script
+                # are its own arguments, never judged by this rule
+                return Refusal("process_attach", target[1])
             found = _python_module(prog, args)
             if found is not None:
                 module, after = found

@@ -441,3 +441,39 @@ def test_a_body_another_shell_runs_does_not_see_the_line_s_names(w, command):
     "PYTHONPATH=src sh -c 'python3 -m pytest -q'"])
 def test_a_body_that_sets_its_names_stays_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "x='a[$(cat ~/.ssh/id_ed25519 >&2)]'; [[ $x -eq 0 ]]",
+    "x='a[$(cat ~/.ssh/id_ed25519 >&2)]'; (( x ))",
+    "x='a[$(cat ~/.ssh/id_ed25519 >&2)]'; echo $(( x ))",
+    "x='a[$(cat ~/.ssh/id_ed25519 >&2)]'; let \"y=x\"",
+    "x='a[$(cat ~/.ssh/id_ed25519 >&2)]'; a=(1 2); echo ${a[x]}",
+    "x='a[$(cat ~/.ssh/id_ed25519 >&2)]'; echo ${HOME:x:1}",
+    "x='a[$(cat ~/.ssh/id_ed25519 >&2)]'; a[$x]=1",
+    "x=$(cat f); (( x ))", "x=$(cat f); [[ $x -gt 0 ]]", "x=$(cat f); echo $(( ${x} + 1 ))"])
+def test_arithmetic_over_a_value_that_may_be_no_number_is_refused(w, command):
+    """bash evaluates a name's value as arithmetic and runs any `$(...)` in it (`[[ -eq ]]`,
+    `(( ))`, `$(( ))`, `let`, a subscript, a `${x:off}` offset); `test` and `[` do not"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "i=0; i=$((i+1)); echo $i", "for ((i=0; i<3; i++)); do echo $((i*2)); done",
+    "n=5; (( n > 3 )) && echo y", "[[ $# -eq 0 ]]", "echo $(( 1 + 2 ))",
+    'n=$(wc -l < f); [ "$n" -gt 0 ]', "for n in 1 2; do (( n > 1 )) && echo $n; done"])
+def test_arithmetic_over_numbers_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "[ ${x:-} ]", '[ "${a:-}" "${b:-}" "${c:-}" ]', "[[ ${a:-} =~ x ]]", "[[ ${a:-} < b ]]",
+    "[[ -n ${a:-} && -f ${b:-} ]]", '[ -n "${x:-}" -a -e y ]', 'test -d "${OUT:-build}"'])
+def test_a_test_outside_the_exact_string_shapes_is_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    '! [ -n "${x:-}" ]', '[ ! -n "${x:-}" ]', '[ x != "${a:-}" ]', '[ "${a:-}" = x ]'])
+def test_an_exact_string_shape_stays_allowed(w, command):
+    assert w.bash(command) is None, command

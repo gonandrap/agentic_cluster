@@ -592,6 +592,8 @@ def test_a_scoped_attach_tool_is_refused(w, command):
     "python3 -c 'import os; os.system(\"x; sample 1\")'",
     "python3 -c 'import os; os.system(\"perf\\ttrace\")'",
     "python3 /usr/lib/python3.12/pdb.py x.py", "python3 -W ignore /usr/lib/python3.12/pdb.py",
+    "python3 -bW ignore /usr/lib/python3.12/pdb.py", "python3 -IX dev /usr/lib/python3.12/pdb.py",
+    "python3 /usr/lib/python3.12/bdb.py",
     "gdbtui", "ggdb"])
 def test_a_string_prefix_path_or_separator_before_a_generic_name_is_refused(w, command):
     assert w.bash(command) == "process_attach", command
@@ -671,3 +673,8 @@ def test_a_generic_attach_name_as_a_quoted_word_in_code_is_refused(w, command):
 def test_a_spec_check_only_adds_to_what_main_judges(w, command):
     """The reduced name is judged on top of the word, never in its place"""
     assert w.bash(command) == "git_env", command
+
+
+def test_a_script_after_an_option_outside_the_table_is_unreadable(w):
+    """One exact option reader finds both `-m` and the script word"""
+    assert w.bash("python3 -R /usr/lib/python3.12/pdb.py") == "program_unreadable"

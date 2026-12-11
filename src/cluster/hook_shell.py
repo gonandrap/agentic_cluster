@@ -73,6 +73,9 @@ class ZshSyntax(ParseError):
 
 
 #: Reserved words after which a `(` opens a subshell (`time` is one in bash and zsh)
+_INT = re.compile(r"-?[0-9]+")
+#: The `[[` operators that evaluate their operands as arithmetic in bash
+_ARITH_TESTS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
 #: What an arithmetic body may hold once its substitutions are taken out; two operands side by
 #: side (`git push`) are no arithmetic, and a shell may then run the body as a command
 _ARITH = re.compile(r"[\w\s+\-*/%<>=!&|^~?:,()\[\].#$@]*")
@@ -146,6 +149,9 @@ class Parsed:
     # every name the line sets, in any way: a body another shell or `eval` runs does not see
     # their values exactly
     sets: frozenset[str] = frozenset()
+    # a name in an arithmetic context whose value may be no number (bash evaluates a value
+    # as arithmetic, and runs any `$(...)` in it: `x='a[$(cmd)]'; (( x ))`), or None
+    arith: str | None = None
 
     @property
     def simple(self) -> bool:
@@ -226,7 +232,8 @@ class _Lexer:
     def __init__(self, src: str, variables: dict[str, str], untracked: frozenset[str],
                  hidden: frozenset[str] = frozenset(),
                  candidates: frozenset[str] = frozenset(),
-                 fixed: dict[str, str] | None = None):
+                 fixed: dict[str, str] | None = None,
+                 integers: frozenset[str] = frozenset()):
         self.s = src
         self.n = len(src)
         self.i = 0
@@ -244,6 +251,8 @@ class _Lexer:
         self.prefixed: Counter[str] = Counter()  # of those, for one command only
         self.steering: set[str] = set()  # names set to a value that can steer a path
         self.values: dict[str, list[str]] = {}  # every value each name is set to
+        self.integers = integers  # names the line sets only to numbers
+        self.arith: str | None = None  # a name an arithmetic context may run code from
         self.starts: dict[int, int] = {}  # where each command word starts in the source
         self.commands: list[Command] = []
         self.nested: list[str] = []
@@ -306,6 +315,18 @@ class _Lexer:
         cmd = self.cmd
         if cmd.words or cmd.redirects or cmd.heredocs:
             self.commands.append(cmd)
+            raws = [w.raw for w in cmd.words]
+            texts = [w.text for w in cmd.words]
+            for k, w in enumerate(cmd.words):
+                m = re.match(r"[A-Za-z_][A-Za-z0-9_]*\[(.*)\]\+?=", w.raw, re.S)
+                if m:
+                    self.arith_names(m.group(1))  # `a[$x]=1`
+                if texts[:k + 1].count("let") and texts.index("let") < k:
+                    self.arith_names(w.raw)  # `let "y=x"`
+                if "[[" in texts and w.text in _ARITH_TESTS:
+                    for o in (k - 1, k + 1):
+                        if 0 <= o < len(raws):
+                            self.arith_names(raws[o] + " " + texts[o])
             for name in prefix_assigns(cmd.words):
                 self.assigned[name] += 1  # `X=1 cmd`, `env X=1 cmd`: the command's only
                 self.prefixed[name] += 1
@@ -407,7 +428,19 @@ class _Lexer:
         return Parsed(self.commands, self.nested, [x for x in self.separators[:-1]],
                       dict(self.vars), frozenset(self.hidden | self.ever_hidden),
                       self.candidates, {},
-                      frozenset(self.assigned) | frozenset(self.hidden - _IMPLICIT))
+                      frozenset(self.assigned) | frozenset(self.hidden - _IMPLICIT), self.arith)
+
+    def arith_names(self, text: str) -> None:
+        """Note a name in an arithmetic context (`$(( ))`, `(( ))`, `let`, `[[ -eq ]]`, an array
+        subscript, a `${x:off}` offset) whose value may be no number: unseen, one of several
+        values, or an exact value that is not an integer. A name the line never sets is unknown,
+        as on main"""
+        for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text):
+            if name in self.integers or name in self.fixed and _INT.fullmatch(self.fixed[name]):
+                continue
+            if (name in self.hidden - {"BASH_ARGC"} or name in self.candidates
+                    or (name in self.vars and not _INT.fullmatch(self.vars[name]))):
+                self.arith = self.arith or name
 
     def operator(self) -> None:
         s = self.s
@@ -547,6 +580,10 @@ class _Lexer:
             if end < 0:
                 raise ParseError("unclosed ${")
             inner = s[i + 2:end]
+            sub = re.fullmatch(r"[#!]?[A-Za-z_][A-Za-z0-9_]*(?:\[([^]]*)\]|:(?![-=+?])(.*))",
+                               inner, re.S)
+            if sub:
+                self.arith_names(sub.group(1) or sub.group(2) or "")
             if _NAME.fullmatch(inner) and inner in self.vars:
                 self.add(self.vars[inner], quoted=in_dq)
             elif inner in self.candidates and inner not in self.hidden:
@@ -670,11 +707,12 @@ class _Lexer:
                 inner = body[j + 2:end]
                 if "$" in inner or "`" in inner:
                     subs.append(inner)
-                flat.append("0")
+                flat.append(" " + inner.split("$", 1)[0] + " ")
                 j = end + 1
             else:
                 flat.append(c)
                 j += 1
+        self.arith_names("".join(flat))
         pieces = "".join(flat).split(";") if loop else ["".join(flat)]
         arith = len(pieces) in (1, 3) and all(
             _ARITH.fullmatch(t) and not _ARITH_SIDE.search(t) for t in pieces)
@@ -807,7 +845,8 @@ def parse(src: str, variables: dict[str, str] | None = None,
     (a loop, `read`, `export`, a second assignment). A name the line sets to a value it cannot
     see is HIDDEN everywhere on the line, before its assignment too (a loop runs it again)"""
     fixed = fixed or {}
-    lexer = _Lexer(src, variables or {}, untracked, hidden, outer_candidates, fixed)
+    integers = integer_names(src)
+    lexer = _Lexer(src, variables or {}, untracked, hidden, outer_candidates, fixed, integers)
     parsed = lexer.run()
     printed = frozenset((lexer.starts[id(w)], w.raw) for c in parsed.commands
                         if _printer(c.words) for w in c.words[1:] if id(w) in lexer.starts)
@@ -833,12 +872,41 @@ def parse(src: str, variables: dict[str, str] | None = None,
     sets = parsed.sets | unseen
     if lexer.ever_hidden or unseen or hidden or candidates:
         lexer = _Lexer(src, variables or {}, untracked,
-                       frozenset(lexer.ever_hidden | unseen | hidden), candidates, fixed)
+                       frozenset(lexer.ever_hidden | unseen | hidden), candidates, fixed,
+                       integers)
         lexer.unseen = unseen
         parsed = lexer.run()
     parsed.choices = choices
     parsed.sets = parsed.sets | sets
     return parsed
+
+
+def _arith_spans(src: str) -> list[tuple[int, int]]:
+    """Where the arithmetic bodies `((...))` and `$((...))` of a line are"""
+    return [(m.start(), m.end()) for m in re.finditer(r"\(\((?:[^()]|\([^()]*\))*\)\)", src)]
+
+
+def integer_names(src: str) -> frozenset[str]:
+    """Names the line sets only to numbers: every place it can set one (as `unseen_names`
+    counts them) is `NAME=$((...))`, `NAME=<integer>`, `${NAME:=<integer>}`, or inside an
+    arithmetic body. A name it never sets keeps the session's value, unknown as on main"""
+    spans = _arith_spans(src)
+    out = set()
+    names = set(re.findall(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)\+?=", src))
+    for a, b in spans:
+        names |= set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", src[a:b]))
+    names |= set(re.findall(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=", src))
+    for name in names:
+        e = re.escape(name)
+        places = list(re.finditer(rf"(?:(?<=^)|(?<=[\s;&|(`'\"\\])){e}(?=$|[\s;&|)`'\"=+\[\-<>])",
+                                  src))
+        defaults = re.findall(rf"\$\{{{e}:?=([^}}]*)\}}", src)  # `${n:=1}`
+        if (places or defaults) and all(_INT.fullmatch(d) for d in defaults) and all(
+                any(a <= p.start() < b for a, b in spans)
+                or re.match(rf"{e}=(?:\$\(\(|-?[0-9]+(?=$|[\s;&|)]))", src[p.start():])
+                for p in places):
+            out.add(name)
+    return frozenset(out)
 
 
 def _kept_prefixes(words: list[Word]) -> list[tuple[str, str]]:
@@ -890,7 +958,7 @@ def _resets_names(words: list[Word]) -> bool:
         texts = texts[1:]
     if not texts:
         return False
-    if texts[0] in _RESETS or OPAQUE in texts[0]:
+    if texts[0] in _RESETS or (OPAQUE in texts[0] and not texts[0].startswith("((")):
         return True
     return texts[0] in _TYPESET_WORDS and any(
         re.fullmatch(r"[-+][A-Za-z]*n[A-Za-z]*", t) for t in texts[1:])
@@ -915,12 +983,21 @@ def unseen_names(src: str, untracked: frozenset[str], assigned: Counter[str],
                     m.group(0), start + m.start()):
                 chars[start + m.start():start + m.end()] = " " * len(m.group(0))
     masked = "".join(chars)
+    spans = _arith_spans(src)
     for name in set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", src)) | untracked:
         e = re.escape(name)
         # where a name can be set: a whole word, quoted or not (`read x`, `getopts o 'x'`),
         # before `=`, `+=` or `[` (`x=`, `eval x=`, `((x=1))`), or `${x:=` / `${x=`
-        settable = len(re.findall(rf"(?:(?<=^)|(?<=[\s;&|(`'\"\\])){e}(?=$|[\s;&|)`'\"=+\[])",
-                                  masked)) + len(re.findall(rf"\$\{{{e}:?=", src))
+        # inside an arithmetic body only an assignment sets it (`((x=1))`, `((x++))`), not a
+        # read (`(( x > 1 ))`)
+        settable = sum(
+            1 for m in re.finditer(rf"(?:(?<=^)|(?<=[\s;&|(`'\"\\])){e}(?=$|[\s;&|)`'\"=+\[])",
+                                   masked)
+            if not any(a <= m.start() < b for a, b in spans)
+            or re.match(r"\s*(?:\[[^]]*\]\s*)?(?:[-+*/%&|^]|<<|>>)?=(?!=)|\s*(?:\+\+|--)",
+                        masked[m.end():])
+            or re.search(r"(?:\+\+|--)\s*$", masked[:m.start()])) + len(
+                re.findall(rf"\$\{{{e}:?=", src))
         # more setters than `assigns` followed: its value is unseen. Every setter followed but
         # the lexer cannot tell which one holds (set twice, in a branch, a subshell, a
         # loop): a candidate, one of the values the guard judged

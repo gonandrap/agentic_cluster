@@ -251,12 +251,27 @@ no pipe, no `exec`, and no output redirection or fd duplication on any command o
 `2>&1`, not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`), and on no line that defines
 a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-document's given to
 `xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`). `test`,
-`[` and `[[` are no printers: an unseen word is allowed in them only when every operator is a
-string or number one (`-z`, `-n`, `=`, `==`, `!=`, `<`, `>`, `=~`, `-eq`...`-ge`, `!`, `&&`,
-`||`, parentheses) and, in `test` and `[`, the unseen word is quoted (unquoted it may split into
-`-e x`). So `[ -z "${CI:-}" ]` is allowed, and `test ${HOME%/}/.ssh/k -nt x`, `[ -z ${CI:-} ]`
-and `test -d "${OUT:-build}"` are refused (`${OUT:-build}` is the unseen form this PR refuses in
-any argument). A printer
+`[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
+- `test` and `[`: an unseen value may itself be an operator or change the argument count, so
+  only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==`, `!=` or `-eq`...`-ge`
+  (`test` and `[` never evaluate those as arithmetic, in bash or zsh), optionally after `!`.
+  Each unseen word must be one double-quoted word, and every other word seen.
+- `[[`: its operators are syntax, so an unseen word is only an operand. Allowed when every
+  operator is `-z`, `-n`, `=`, `==`, `!=`, `&&`, `||`, `!` or a parenthesis; `=~`, `<`, `>`,
+  the file operators and the arithmetic ones are refused.
+
+So `[ -z "${CI:-}" ]` and `[[ -n ${VIRTUAL_ENV:-} ]]` are allowed, and `test ${HOME%/}/.ssh/k -nt
+x`, `[ -z ${CI:-} ]`, `[ "$a" "$b" "$c" ]` and `test -d "${OUT:-build}"` are refused
+(`${OUT:-build}` is the unseen form this PR refuses in any argument, and `-d` a file operator).
+
+Arithmetic runs code from a value in bash: `x='a[$(cmd)]'; (( x ))` runs `cmd`, and so do
+`$(( x ))`, `let`, `[[ $x -eq 0 ]]`, an array subscript (`${a[x]}`, `a[$x]=1`, zsh too) and a
+`${v:x}` offset. A name in such a context is refused (`generated_code`) when its value may be no
+number: unseen, one of several values not all numbers, or an exact value that is not an integer
+(main allows `x='a[$(cmd)]'; (( x ))`). A name the line sets only to numbers (`i=0`,
+`i=$((i+1))`, `${n:=1}`, inside `(( ))`) is allowed, and so is a name the line never sets
+(unknown, as on main). A read of a name inside `(( ))` no longer counts as a place that sets
+it; an assignment there still does. A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
 or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
 zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
@@ -430,13 +445,17 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   user's processes, or type into or run a command in another session's pane
   (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`). `tmux new` is refused whatever it
   runs: a session it starts outlives the tool call and can type into another pane. The cost is
-  small: 3 of 23,415 real commands run `tmux` or `screen`, and 1 of them is newly refused.
+  small: 4 of 24,104 real commands run `tmux` or `screen`, and 1 of them is newly refused.
 - Debuggers, injectors, attach tools and kernel tracers are refused outright
   (`process_attach`), by any path or wrapper, from one list (`_ATTACH_ALWAYS`) and the
   debugger families (`_ATTACH_FAMILY`: any `*-gdb`, `gdb-*`, `*-lldb`, `lldb-*`, `pdb3`,
   `pdb3.12`, `ipdb3`, `pudb3`, so `rust-gdb`, `rust-lldb`, `arm-none-eabi-gdb`, `gdb-15`,
-  `lldb-18`, plus `gdbtui` and `ggdb`), and Python's debugger file run as the script
-  (`python3 .../pdb.py`; only the script word counts, so `python3 x.py pdb.py` is allowed):
+  `lldb-18`, plus `gdbtui` and `ggdb`), and a Python debugger module's file run as the script
+  (`python3 .../pdb.py`, `bdb.py`, `ipdb.py`, `pudb.py`, `debugpy`, `pydevd`, `pyrasite`,
+  `frida_tools`). The script word is found by the same exact option reader as `-m`
+  (`python3 -bW ignore .../pdb.py` is refused, an unknown option is `program_unreadable`); the
+  words after it are its own arguments, and a tree file named after another tool (`./gdb.py`)
+  is the session's own code, so `python3 x.py pdb.py` and `python3 gdb.py` are allowed:
   `gdb` and its front ends and server (`gdbserver`, `cgdb`, `ddd`, `pwndbg`, `gef`, `udb`),
   `lldb` and its servers (`lldb-server`, `lldb-dap`, `debugserver`), `rr`, `dlv`,
   `radare2`/`r2`, `frida` and its tools, `jdb` and the JVM attach tools (`jcmd`, `jstack`,
