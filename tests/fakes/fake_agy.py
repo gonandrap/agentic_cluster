@@ -93,17 +93,23 @@ class Server:
 
     # -- requests
 
-    def handle(self, msg: dict[str, Any]) -> None:
+    def record(self, msg: dict[str, Any]) -> None:
+        """`calls.jsonl`, written once the fake has taken `msg` (never before a mid-turn prompt
+        has answered the running one and joined `self.turn`)"""
         with open(_state() / "calls.jsonl", "a") as f:
             f.write(json.dumps({"pid": os.getpid(), **msg}) + "\n")
+
+    def handle(self, msg: dict[str, Any]) -> None:
         method, params, i = msg.get("method"), msg.get("params") or {}, msg.get("id")
         if method is None:  # an answer to our permission request
             with self.cv:
                 self.answers[str(i)] = msg
+                self.record(msg)
                 self.cv.notify_all()
             return
         if method == "session/cancel":
             if _config().get("hang"):
+                self.record(msg)
                 return
             with self.cv:
                 if self.turn is not None:
@@ -111,6 +117,7 @@ class Server:
                     if self.proc is not None:
                         with contextlib.suppress(OSError):
                             os.killpg(self.proc.pid, signal.SIGKILL)
+                self.record(msg)
                 self.cv.notify_all()
             return
         result: Any = {}
@@ -129,6 +136,7 @@ class Server:
         elif method == "session/load":
             sid = params.get("sessionId")
             if not self.conv(sid).exists():
+                self.record(msg)
                 return self.send({"id": i, "error": {"code": -32002,
                                                      "message": f"Session not found: {sid}"}})
             self.sid = sid
@@ -140,6 +148,7 @@ class Server:
             key, value = params.get("configId"), params.get("value")
             if (key == "model" and value not in MODELS) or (
                     key == "thought_level" and value not in ("low", "medium", "high")):
+                self.record(msg)
                 return self.send({"id": i, "error": {"code": -32602,
                                                      "message": f"Unknown {key}: {value}"}})
         elif method == "session/prompt":
@@ -153,12 +162,16 @@ class Server:
                         self.send({"id": old, "result": {"stopReason": "end_turn",
                                                          "usage": self.turn["usage"]}})
                     self.turn.update(ids=[i], usage=dict(USAGE))
+                    self.record(msg)
                     return
                 self.turn = {"ids": [i], "cancelled": False, "usage": dict(USAGE)}
+                self.record(msg)
             threading.Thread(target=self.run_turn, daemon=True).start()
             return
         else:
+            self.record(msg)
             return self.send({"id": i, "error": {"code": -32601, "message": "unknown"}})
+        self.record(msg)
         self.send({"id": i, "result": result})
 
     # -- turns
@@ -225,9 +238,9 @@ class Server:
         with self.cv:
             ids, cancelled, usage = self.turn["ids"], self.turn["cancelled"], self.turn["usage"]
             self.turn = None
-        reason = "cancelled" if cancelled else "end_turn"
-        for i in ids:
-            self.send({"id": i, "result": {"stopReason": reason, "usage": usage}})
+            reason = "cancelled" if cancelled else "end_turn"
+            for i in ids:
+                self.send({"id": i, "result": {"stopReason": reason, "usage": usage}})
         time.sleep(0.2)
         for u in self.deferred:  # calls that went async finish after the turn
             self.update(u)

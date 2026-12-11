@@ -370,6 +370,63 @@ def test_a_message_mid_turn_is_prompted_at_once_and_joins_the_turn(cluster_home,
     assert usage["output_tokens"] == 10 + 20 and usage["input_tokens"] == 100 + 100
 
 
+def test_fake_agy_records_a_mid_turn_prompt_only_once_it_has_joined_the_turn(
+        tmp_path, fake_agy, monkeypatch):
+    """#84 CI: `calls("session/prompt")` must not show a mid-turn prompt before `Server.handle`
+    has answered the running prompt and replaced `turn["ids"]`; an `end_turn` sent then would
+    otherwise end only the first prompt and strand the second in a new turn"""
+    import io
+
+    from fakes import fake_agy as fa
+
+    out = io.StringIO()
+    monkeypatch.setattr(fa.sys, "stdout", out)
+    server = fa.Server(tmp_path / "g", str(tmp_path))
+    server.handle({"id": 0, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+    assert server.sid is not None
+    server.handle({"id": 1, "method": "session/prompt",
+                   "params": {"prompt": [{"type": "text", "text": "first"}]}})
+
+    def answers() -> dict[int, int]:
+        with server.out:
+            rows = [json.loads(x) for x in out.getvalue().splitlines()]
+        return {m["id"]: m["result"]["usage"]["outputTokens"] for m in rows
+                if "result" in m and m.get("id") in (1, 2)}
+
+    t: threading.Thread | None = None
+    try:
+        with server.cv:
+            t = threading.Thread(target=server.handle, args=({
+                "id": 2, "method": "session/prompt",
+                "params": {"prompt": [{"type": "text", "text": "second"}]}},))
+            t.start()
+            deadline = time.monotonic() + 5
+            while len(json.loads(server.conv(server.sid).read_text())["prompts"]) < 2:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert len(fake_agy.calls("session/prompt")) == 1
+        deadline = time.monotonic() + 5
+        while len(fake_agy.calls("session/prompt")) < 2:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert answers() == {1: 10}
+        fake_agy.end_turn(server.sid, {"outputTokens": 20})
+        deadline = time.monotonic() + 5
+        while server.turn is not None:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert answers() == {1: 10, 2: 20}
+    finally:
+        if t is not None:
+            t.join(5)
+        with server.cv:
+            if server.turn is not None:
+                server.turn["cancelled"] = True
+        deadline = time.monotonic() + 5
+        while server.turn is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+
 #: The fake's usage for a prompt agy answered, as the assistant entry has it
 FAKE_USAGE = {"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 50,
               "cache_creation_input_tokens": 0}
