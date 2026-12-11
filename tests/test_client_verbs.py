@@ -8,7 +8,7 @@ import sys
 import pytest
 import rows
 
-from cluster import db
+from cluster import db, schema
 from cluster.errors import VerbError
 
 
@@ -512,7 +512,8 @@ def test_events_cursor_through_cli(cli):
 
 
 def test_too_new_schema_is_reported_not_crashed(cli, conn):
-    conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                 (str(schema.SCHEMA_VERSION + 1),))
     code, out = cli("status")
     assert (code, out["ok"], out["error"]) == (4, False, "schema_too_new")
 

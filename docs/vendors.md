@@ -17,9 +17,10 @@ Nothing changes for an order that names no vendor.
 | `cluster push` | optional flag `--vendor <name>`; default `claude`; part of `args_hash` only when it is not `claude`, so a replay of an older push keeps its hash |
 | Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
 | `task new --effort`, a session's start | the effort is checked against the order's vendor (`bad_args`, as before) |
+| `--role-model`, `--role-effort` (order file `models`, `efforts`) | each role's model and effort are checked at push against the order's vendor: `check_model` (`bad_args`) and `efforts` (`bad_effort`); docs/client.md |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
 | `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
-| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place |
+| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place. Schema version 3 (now current) adds `orders.role_models` and `orders.role_efforts` (docs/client.md) |
 
 The contract number stays 1: the flag is optional and its default is today's behaviour.
 
@@ -47,7 +48,7 @@ The interface holds only what the core calls and Claude does now:
 | `roster(env)` | every session the CLI knows, as `roster.Row` | `claude agents --json --all` |
 | `classify(text, rc)` | the start-failure error for the CLI's output | `sessions.classify` |
 | `doctor(env)` | more fields of the vendor's `doctor` line | none |
-| `role_model(bundle_model)` | the model a role runs when the order names none | the bundle's |
+| `role_model(bundle_model)` | the model a role runs when neither the task nor the order (per role or order-wide) names one | the bundle's |
 | `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items after `lead_wake_floor_s`, doubled after each wake that left them unread, up to `lead_unread_s` (decisions V33) | True |
 | `live_resume` | a live idle session takes a resume's message as it runs. False: a resume stops its process first | False |
 | `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
@@ -160,7 +161,8 @@ The holder:
     the same `_meta`. Then `session/set_config_option` for `mode` (`default`), `model` and
     `thought_level`, after every load too.
 - **Messages.** Each inbox file becomes a `session/prompt`, sent at once, mid-turn too. agy
-  injects it into the running turn and answers each prompt with its own usage. A file is taken
+  injects it into the running turn: it answers the running prompt at once, with that prompt's
+  usage so far, and the new prompt carries the rest of the turn (4.3). A file is taken
   (renamed) before it is prompted, read without following a link, and skipped unless regular.
 - **Gate 2.** The holder answers every `session/request_permission` with the guard's decision,
   in-process (`agy.permission`), under the hook's deadline (8 s: past it, rejected). Only an
@@ -251,6 +253,8 @@ The holder:
 - **Stop.** `session/cancel`, then up to 5 s for the turn to end. Close agy's stdin, then up to
   5 s. SIGTERM to agy, then up to 5 s. Last, SIGKILL to agy's process group. The status ends
   `stopped` whatever happened on the way (a cancel to an agy that is gone included).
+  `session/cancel` is a notification: agy answers the running prompt with the usage so far
+  (`stopReason` `cancelled`), and that answer ends the turn as usual (4.3).
 - **agy exits.** A turn that was running is checked over what agy reported so far; its verdict
   is recorded first. agy's exit alone is `agy_exited`: a session failure, which the supervisor
   treats as a crashed Claude session (the next resume starts a new holder, which loads the
@@ -307,13 +311,27 @@ With the hook working, the hook denies every tool by name except the shell, the 
 
 ### 4.3 Usage and the transcript
 
-agy's `session/prompt` response carries the turn's usage: `inputTokens` (not cached),
+agy reports usage only in its `session/prompt` answers: `inputTokens` (not cached),
 `outputTokens` (thought tokens included), `cachedReadTokens`, `cachedWriteTokens`,
-`thoughtTokens`, `totalTokens`. The holder sums the responses of one turn; a mid-turn prompt is
-answered separately, with its own usage. It writes one assistant entry in Claude's transcript
+`thoughtTokens`, `totalTokens`, for that prompt's model calls. Nothing is cumulative. A prompt
+is answered when its turn ends, when a cancel ends the turn (the running prompt, `stopReason`
+`cancelled`, the usage so far), or at once when a new prompt arrives mid-turn (the usage so far; the new prompt carries
+the rest). So a lead's first prompt is answered when its first mail arrives, often hours into
+the turn. agy killed answers nothing: the running prompt's usage is lost to the holder.
+agy's `usage_update` notification (`used`, `size`) is the context window's fill, not tokens
+billed, and is not read.
+
+The holder sums one turn's answers and writes one assistant entry in Claude's transcript
 shape: `input_tokens`, `output_tokens`, `cache_read_input_tokens`,
-`cache_creation_input_tokens`. `transcript.usage` reads it as it reads Claude's. Nothing is
-cumulative.
+`cache_creation_input_tokens`. `transcript.usage` reads it as it reads Claude's. The entry's
+id is `agy-<conversation>-<n>`, `n` the session's turn count in `state.json`, kept across
+holders, so a reader never counts one twice. A turn ends normally (its last answer) with
+exactly one entry. A turn cut short (a failed check that kills agy, a pause, a stop agy did
+not answer, agy's exit) still gets its entry once agy is gone: the answers agy sent before it
+ended are read to the end of its output, and the usage they reported is the entry
+(`cut_turn`). A cut turn with no answer yet writes no entry: a count is never made up. A
+holder started after a cut turn counts only its own turns: the cut prompt is never answered
+again.
 
 ### 4.4 Facts the holder rests on (agy 1.5.27)
 
@@ -340,6 +358,7 @@ its output kept with the PR's evidence.
 | `session/cancel` ends a running shell call's turn `cancelled`, and its process is gone | smoke |
 | `session/cancel` ends a turn whose model request hangs (the network a black hole: an HTTPS proxy that forwards nothing, open connections included) with `stopReason: cancelled` at once, after 45 s of a pending prompt with no traffic but one `usage_update`; a later prompt on the same session is answered (agy 1.5.28) | probe (`HTTPS_PROXY` to a local black hole, one session, three prompts) |
 | Per-turn usage; `totalTokens = inputTokens + outputTokens + cachedReadTokens` | smoke |
+| agy 1.5.28: a prompt arriving mid-turn makes agy answer the running prompt at once with its usage so far; after `session/cancel` agy answers the running prompt with the usage so far, `stopReason` `cancelled`; a SIGKILLed agy answers nothing; `usage_update` carries `used` and `size` (context fill) only | probe (agy 1.5.28, one throwaway gemini dir, three short turns) |
 | A new `agy acp` loads a conversation; after `session/close` a prompt is `-32002` and a load works | smoke; probe |
 | `--sandbox` refuses shell writes into the session's own tree, with `--add-dir` too | probe (so it is not used: V30) |
 | The shapes of an auth failure and of a usage limit | UNKNOWN: not provoked |
@@ -478,14 +497,16 @@ start. When an agy order would start and no verdict exists, the supervisor start
 in the background (`python -m cluster.vendors.agy_selftest`, one at a time: the start is
 decided and recorded under the self-test's lock), and the order waits. The verdict is kept per agy version and guard in
 `<CLUSTER_HOME>/agy/selftest/<version>-<guard hash>.json`. The guard hash covers the code that
-judges a call, which is every module the hooks files' entries load (20: the entry
-`__main__.py` and `cli.py`; the lexer `hook_shell.py`, `guards.py`, `hook.py`, `harness.py`,
-`ghcmd.py`, `roleverbs.py`, `interrupt.py`, `roster.py`, `errors.py`, and `db.py`, `events.py`,
-`home.py`, `schema.py`, which record a verb or a refusal (a record that fails refuses the
-call); the package `__init__`s, the agy adapter, holder and self-test. A test runs the real
-command lines, `python -I -m cluster hook ...` and `python -I -m cluster agy-hook ...` in a
-fresh interpreter, on every branch of a PreToolUse call, and keeps the list equal to the
-modules they load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
+judges a call: every module the hooks files' entries load, plus the holder and the self-test,
+which decide the permission gate (20: the entries' 18, the entry `__main__.py` and `cli.py`;
+the lexer `hook_shell.py`, `guards.py`, `hook.py`, `harness.py`, `ghcmd.py`, `roleverbs.py`,
+`interrupt.py`, `roster.py`, `errors.py`, and `db.py`, `events.py`, `home.py`, `schema.py`,
+which record a verb or a refusal (a record that fails refuses the call); the package
+`__init__`s and the agy adapter; then the holder `agy_holder.py` and the self-test
+`agy_selftest.py`. A test runs the hooks files' entries (`cluster hook ...`,
+`cluster agy-hook ...`), each as `python -I -m cluster ...` in a fresh interpreter, on every
+branch of a PreToolUse call, imports the holder and the self-test, and keeps the list equal to
+the modules those load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
 finds no passing verdict pauses its order the same way. A failure is tested again after 15
 minutes; `cluster resume` then starts the order again. A failure is a broken gate: a call

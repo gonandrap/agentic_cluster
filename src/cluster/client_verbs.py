@@ -89,8 +89,29 @@ def _push(conn: sqlite3.Connection, a: argparse.Namespace) -> dict[str, Any]:
         default_branch=a.default_branch, title=a.title,
         brief=orders.read_brief(a.brief), kind=a.kind, pr=a.pr, depends_on=a.depends_on,
         model=a.model, effort=a.effort, ci_checks=a.ci_check, test_cmd=a.test_cmd,
-        ci_timeout_min=a.ci_timeout, bundle=a.bundle, vendor=a.vendor)
+        ci_timeout_min=a.ci_timeout, bundle=a.bundle, vendor=a.vendor,
+        role_models=_per_role("--role-model", a.role_model),
+        role_efforts=_per_role("--role-effort", a.role_effort))
     return orders.push(conn, args)
+
+
+def _role_value(value: str) -> tuple[str, str]:
+    """`--role-model` / `--role-effort`: `<role>=<value>`, both sides non-empty"""
+    role, sep, item = value.partition("=")
+    if not sep or not role.strip() or not item.strip():
+        raise argparse.ArgumentTypeError(f"not <role>=<value>: {value!r}")
+    return role.strip(), item.strip()
+
+
+def _per_role(flag: str, pairs: list[tuple[str, str]] | None) -> dict[str, str]:
+    """The repeated `<role>=<value>` of `flag` as a mapping; a role given twice is `bad_args`
+    (the role names themselves are checked at push, `orders._invalid`)"""
+    out: dict[str, str] = {}
+    for role, value in pairs or []:
+        if role in out:
+            raise VerbError("bad_args", detail=f"{flag}: role {role!r} given twice")
+        out[role] = value
+    return out
 
 
 def _push_parser() -> Parser:
@@ -107,6 +128,10 @@ def _push_parser() -> Parser:
     p.add_argument("--depends-on", action="append", help="order_id[,order_id...]")
     p.add_argument("--model")
     p.add_argument("--effort")
+    p.add_argument("--role-model", action="append", type=_role_value,
+                   help="<role>=<model>: this role's model, over --model; repeatable")
+    p.add_argument("--role-effort", action="append", type=_role_value,
+                   help="<role>=<effort>: this role's effort, over --effort; repeatable")
     p.add_argument("--ci-check", action="append", help="a required check name; repeatable")
     p.add_argument("--test-cmd")
     p.add_argument("--ci-timeout", type=_int(1, 7 * 24 * 60), help="minutes, default 45")
