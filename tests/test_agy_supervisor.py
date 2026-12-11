@@ -395,10 +395,19 @@ def test_a_running_order_whose_verdict_went_missing_waits_for_the_self_test(
     assert capply.pause_reason(w.conn, w.order()) == "agy_verifying"
     assert len(launched) == 1 and len(w.fake.calls("initialize")) == initialized
     if verdict == "passed":
+        prompts_before = len([c for c in w.fake.calls("session/prompt")
+                              if c["params"]["sessionId"] == w.conv(lead)])
         kept.write_text(passed)
         w.until(lambda: w.order()["state"] == "running"
                 and len(w.fake.calls("initialize")) > initialized)
+        assert w.session(lead)["stopped_at"] is None
         assert any(e.get("reason") == "agy_verified" for e in w.events("cluster_state"))
+        for _ in range(2):
+            r = w.tick()
+            assert r.stages["unpause"] == {}
+        prompts_after = [c for c in w.fake.calls("session/prompt")
+                         if c["params"]["sessionId"] == w.conv(lead)]
+        assert len(prompts_after) == prompts_before + 1
         return
     if verdict == "inconclusive_give_up":
         launched_file = agy_selftest.selftest_dir(cluster_home) / "launched.json"
@@ -514,3 +523,173 @@ def test_client_pause_over_agy_verifying_stays_paused_when_verdict_arrives(
         w.tick()
     assert w.order()["state"] == "paused"
     assert capply.pause_reason(w.conn, w.order()) == "client_pause"
+
+
+@pytest.mark.parametrize("how", ["queued_before_holder_pause", "after_holder_pause",
+                                 "stop_all_after_holder_pause"])
+def test_client_pause_and_stop_all_beat_uninspected_pending_agy_unverified(
+        w, cluster_home, monkeypatch, how):
+    """Before `stage_verification` inspects a holder's pending `agy_unverified` pause, a queued
+    `cluster pause`, a `cluster pause` recorded right after the holder paused, and `supervisor
+    stop-all` all take the pause over (`client_pause` / `client_stop`), so a passing self-test
+    never auto-resumes the order"""
+    from cluster import sessions
+    from cluster.vendors import agy_selftest
+
+    _intercept_selftest(monkeypatch)
+    w.sup.config.restart_window = 0
+    lead = _running_lead(w)
+    kept = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION)
+    passed = kept.read_text()
+    if how == "queued_before_holder_pause":
+        w.client("pause", "o-1")  # recorded while `running`, applied in stage 1 next tick
+        kept.unlink()
+        _killed(w.dir(lead))
+        with pytest.raises(sessions.StartFailed):
+            sessions.resume(w.conn, lead, "continue")
+        assert w.order()["state"] == "paused" and w.order()["reason"] == "agy_unverified"
+        w.tick()
+        want = "client_pause"
+    else:
+        code, t1 = w.as_(lead, "task", "new", "--title", "First", "--brief", "Write a.txt")
+        assert code == 0, t1
+        w.end_turn(lead)
+        kept.unlink()
+        w.tick()  # stage 22 (`tasks`) pauses `o-1` with uninspected pending `agy_unverified`
+        assert w.order()["state"] == "paused" and w.order()["reason"] == "agy_unverified"
+        [cluster_view] = w.cli("status")[1]["projects"]["p"]["clusters"]
+        assert cluster_view["pause"]["lifted_by"] == "cluster"
+        if how == "after_holder_pause":
+            w.client("pause", "o-1")
+            w.tick()
+            want = "client_pause"
+        else:
+            code, out = w.cli("supervisor", "stop-all", "--order", "o-1")
+            assert code == 0 and out["paused"] == ["o-1"], out
+            want = "client_stop"
+    assert capply.pause_reason(w.conn, w.order()) == want
+    kept.write_text(passed)
+    for _ in range(3):
+        w.tick()
+    assert w.order()["state"] == "paused"
+    assert capply.pause_reason(w.conn, w.order()) == want
+
+
+@pytest.mark.parametrize("second", ["agy_unguarded_tool_call", "non_pending_agy_unverified"])
+def test_security_pause_overwrites_uninspected_pending_agy_unverified(
+        w, cluster_home, monkeypatch, second):
+    """A session hitting a `PAUSING` violation (`agy_unguarded_tool_call`, or a broken-gate
+    `agy_unverified` like `initialize` missing `loadSession`) after another session's holder
+    paused the order with uninspected pending `agy_unverified` overwrites the pause, records
+    `guard_refused`, and stays paused for good"""
+    from cluster import sessions
+    from cluster.vendors import agy_selftest
+
+    launched = _intercept_selftest(monkeypatch)
+    lead = _running_lead(w)
+    code, t1 = w.as_(lead, "task", "new", "--title", "First", "--brief", "Write a.txt")
+    assert code == 0, t1
+    tid = t1["task_id"]
+    w.end_turn(lead)
+    w.until(lambda: w.sessions_of("worker", tid) != [])
+    worker = w.worker(tid)["session_id"]
+    kept = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION)
+    passed = kept.read_text()
+    kept.unlink()
+    _killed(w.dir(lead))
+    with pytest.raises(sessions.StartFailed):
+        sessions.resume(w.conn, lead, "continue")
+    assert w.order()["state"] == "paused" and w.order()["reason"] == "agy_unverified"
+    if second == "agy_unguarded_tool_call":
+        w.fake.config(skip_permission=True)
+        w.fake.tool(w.conv(worker), "run_command", {"CommandLine": "true"})
+        deadline = time.monotonic() + 20
+        while agy.alive(w.dir(worker)):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        w.fake.config(skip_permission=False)
+        want = "agy_unguarded_tool_call"
+        assert any(e.get("rule") == want for e in w.events("guard_refused"))
+        kept.write_text(passed)
+    else:
+        kept.write_text(passed)
+        w.fake.config(no_load_session=True)
+        _killed(w.dir(worker))
+        with pytest.raises(sessions.StartFailed):
+            sessions.resume(w.conn, worker, "continue")
+        w.fake.config(no_load_session=False)
+        want = "agy_unverified"
+        ev = [e for e in w.events("guard_refused") if e.get("rule") == want]
+        assert "loadSession" in ev[-1]["detail"]
+        kept.unlink()  # even with the verdict missing again, the broken-gate pause holds
+    assert capply.pause_reason(w.conn, w.order()) == want
+    for _ in range(3):
+        w.tick()
+    assert w.order()["state"] == "paused"
+    assert capply.pause_reason(w.conn, w.order()) == want
+    assert launched == []
+
+
+def test_reopen_refreshes_agy_branch_and_finishing_hold_verifies(
+        w, cluster_home, monkeypatch, tmp_path):
+    """A reopened `agy` task writes the new `-r1` branch into `launch.json` (stopping any live
+    resting holder first), and an order held in place in `finishing` moves `agy_unverified ->
+    agy_verifying -> lifted` when a `main_sync` spawn meets a missing verdict"""
+    from gitfix import git
+
+    from cluster.vendors import agy_selftest
+
+    launched = _intercept_selftest(monkeypatch)
+    lead = _running_lead(w)
+    code, t1 = w.as_(lead, "task", "new", "--title", "First", "--brief", "Write a.txt")
+    assert code == 0, t1
+    tid = t1["task_id"]
+    w.end_turn(lead)
+    w.until(lambda: w.sessions_of("worker", tid) != [])
+    worker = w.worker(tid)["session_id"]
+    w.work(tid, {"a.txt": "cluster\n"})
+    w.until(lambda: w.review_pending() != [] or w.task(tid)["state"] == "integrated")
+    w.until(lambda: w.task(tid)["state"] == "integrated")
+    w.until(lambda: w.session(lead)["state"] == "working")
+
+    code, out = w.as_(lead, "task", "reopen", tid, "--text", "Also add b.txt")
+    assert code == 0, out
+    reopen_branch = out["branch"]
+    assert reopen_branch.endswith(f"/{tid}-r1")
+    w.end_turn(lead)
+    w.until(lambda: w.session(worker)["state"] == "working")
+    assert agy._read(w.dir(worker) / "launch.json")["branch"] == reopen_branch
+    hooks_text = (agy.gemini_dir(w.dir(worker)) / "config" / "hooks.json").read_text()
+    assert reopen_branch in hooks_text
+
+    w.work(tid, {"b.txt": "b\n"})
+    w.until(lambda: w.review_pending() != [] or w.task(tid)["state"] == "integrated")
+    w.until(lambda: w.task(tid)["state"] == "integrated")
+    w.until(lambda: w.session(lead)["state"] == "working")
+    code, out = w.as_(lead, "complete", "--summary", "Done.")
+    assert code == 0, out
+    w.end_turn(lead)
+    w.until(lambda: w.order()["state"] == "finishing", green=False)
+    # push a conflicting commit on `trunk` while `o-1` is in `finishing` so `mainsync` spawns a
+    # `main_sync` integrator while the verdict is missing
+    other = tmp_path / "other"
+    git("clone", "-q", str(w.bare), str(other))
+    (other / "a.txt").write_text("trunk-conflict\n")
+    git("add", "a.txt", cwd=other)
+    git("commit", "-q", "-m", "conflict on a.txt", cwd=other)
+    git("push", "-q", "origin", "HEAD:refs/heads/trunk", cwd=other)
+    w.client("sync", "o-1")
+    kept = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION)
+    passed = kept.read_text()
+    kept.unlink()
+    w.until(lambda: capply.pause_reason(w.conn, w.order()) == "agy_verifying", green=False)
+    assert w.order()["state"] == "finishing"
+    assert capply.hold(w.conn, "o-1") is not None
+    [cluster_view] = w.cli("status")[1]["projects"]["p"]["clusters"]
+    assert cluster_view["pause"]["held_in_place"] is True
+    assert cluster_view["pause"]["lifted_by"] == "cluster"
+    assert len(launched) == 1
+    kept.write_text(passed)
+    w.until(lambda: capply.hold(w.conn, "o-1") is None
+            and w.sessions_of("integrator") != [], green=False)
+    assert w.order()["state"] == "finishing"

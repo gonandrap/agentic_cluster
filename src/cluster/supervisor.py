@@ -168,15 +168,6 @@ GUARD_UNAVAILABLE = "guard_unavailable"
 #: agy update) and paused the order for good (`agy_unverified`); while that verdict is to come
 #: the pause is this one, which the supervisor lifts on a pass (`stage_verification`)
 UNVERIFIED, VERIFYING = "agy_unverified", "agy_verifying"
-#: Substrings unique to `agy_selftest.check`'s `pending` reasons (no verdict yet, an
-#: inconclusive run, a retry due): a holder pause whose `guard_refused` carries one was waiting
-#: on a verdict, not reporting a broken gate
-_PENDING_REASONS = (
-    " has no self-test verdict yet",
-    ": the self-test was inconclusive (",
-    ": the self-test failed (",
-    ": the self-test gave up after inconclusive runs (",
-)
 #: The pause `supervisor stop-all` records: only the client's `resume` lifts it
 CLIENT_STOP = "client_stop"
 #: VerbError codes of `setup_clone` that no retry fixes: the order fails with the code
@@ -304,17 +295,6 @@ def _key(owner: str, what: str) -> str:
 #: Order states whose wall time the fuse counts
 WORKING = capply.WORKING
 working_hours = capply.working_hours
-
-
-def _was_pending(conn: sqlite3.Connection, oid: str) -> bool:
-    """Whether `oid`'s current `agy_unverified` pause came from a `pending` check"""
-    row = conn.execute(
-        "SELECT json_extract(payload, '$.detail') FROM events WHERE order_id = ? AND"
-        " type = 'guard_refused' AND json_extract(payload, '$.rule') = ? AND id > COALESCE("
-        "(SELECT MAX(id) FROM events WHERE order_id = ? AND type = 'cluster_state'), 0)"
-        " ORDER BY id DESC LIMIT 1", (oid, UNVERIFIED, oid)).fetchone()
-    detail = str(row[0] or "") if row else ""
-    return any(s in detail for s in _PENDING_REASONS)
 
 
 def _orders(conn: sqlite3.Connection, states: tuple[str, ...]) -> list[sqlite3.Row]:
@@ -549,17 +529,17 @@ class Supervisor:
             v = vendors.for_teardown(o)
             if v is None or reason not in (UNVERIFIED, VERIFYING):
                 continue
-            seen = _key(oid, "verification")
+            seen = capply.verification_key(oid)
             if reason == UNVERIFIED:
                 h = capply.hold(conn, oid)
                 since = h.get("at") if h is not None else o["paused_at"]
                 if since is not None and qs.get(conn, seen) == since:
                     continue  # looked at already: the client's `resume` lifts it
-                status, why = v.verification(env, start=self._guard_ok)
-                if status != "pending" and not _was_pending(conn, oid):
+                if not capply.was_pending_unverified(conn, oid):
                     with db.write(conn):
                         qs.put(conn, seen, since)
                     continue
+                status, why = v.verification(env, start=self._guard_ok)
                 with db.write(conn):
                     qs.put(conn, seen, since)
                     capply.set_pause_reason(conn, order_row(conn, oid), VERIFYING, now)
@@ -572,7 +552,6 @@ class Supervisor:
             elif self._guard_ok:  # a failing hook self-test keeps every order paused
                 with db.write(conn):
                     capply.resume_order(conn, order_row(conn, oid), "agy_verified", now)
-                    qs.put(conn, seen, None)
                 out[oid] = "resumed"
         return out
 
@@ -665,7 +644,7 @@ class Supervisor:
             if capply.pause_for_good(conn, order_row(conn, oid), rule, now):
                 h = capply.hold(conn, oid)
                 since = h.get("at") if h is not None else order_row(conn, oid)["paused_at"]
-                qs.put(conn, _key(oid, "verification"), since)
+                qs.put(conn, capply.verification_key(oid), since)
                 events.append_for_order(conn, "guard_refused", oid, ts=now, failure_id=None,
                                         session_id=None, rule=rule, tool=None,
                                         detail=detail[:300])

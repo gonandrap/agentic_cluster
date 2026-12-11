@@ -44,7 +44,7 @@ _AUTO_LIFT = {
 def pause(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any] | None:
     """The order's pause and who lifts it, or None when it is not paused"""
     from .adapter import limit
-    from .commands_apply import hold
+    from .commands_apply import auto_resumed, hold
     from .machines import CLUSTER
 
     if order["state"] in CLUSTER.terminal:
@@ -58,12 +58,13 @@ def pause(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any] | None
     else:
         return None
     until = None
-    if reason in _AUTO_LIFT:
+    if auto_resumed(conn, order):
         lifted_by = "cluster"
         if reason == "usage_limit":
             lim = limit(conn, oid)
             until = lim.get("until") if lim else None
-        detail = _AUTO_LIFT[reason] + (f" (at {until:.0f})" if until else "")
+        detail = _AUTO_LIFT.get(str(reason), _AUTO_LIFT["agy_verifying"]) + (
+            f" (at {until:.0f})" if until else "")
     else:
         lifted_by = "resume"
         detail = f"only `cluster resume {oid}` lifts it"
