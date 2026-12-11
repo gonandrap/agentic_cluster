@@ -17,9 +17,10 @@ Nothing changes for an order that names no vendor.
 | `cluster push` | optional flag `--vendor <name>`; default `claude`; part of `args_hash` only when it is not `claude`, so a replay of an older push keeps its hash |
 | Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
 | `task new --effort`, a session's start | the effort is checked against the order's vendor (`bad_args`, as before) |
+| `--role-model`, `--role-effort` (order file `models`, `efforts`) | each role's model and effort are checked at push against the order's vendor: `check_model` (`bad_args`) and `efforts` (`bad_effort`); docs/client.md |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
 | `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
-| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place |
+| Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place. Schema version 3 (now current) adds `orders.role_models` and `orders.role_efforts` (docs/client.md) |
 
 The contract number stays 1: the flag is optional and its default is today's behaviour.
 
@@ -47,7 +48,7 @@ The interface holds only what the core calls and Claude does now:
 | `roster(env)` | every session the CLI knows, as `roster.Row` | `claude agents --json --all` |
 | `classify(text, rc)` | the start-failure error for the CLI's output | `sessions.classify` |
 | `doctor(env)` | more fields of the vendor's `doctor` line | none |
-| `role_model(bundle_model)` | the model a role runs when the order names none | the bundle's |
+| `role_model(bundle_model)` | the model a role runs when neither the task nor the order (per role or order-wide) names one | the bundle's |
 | `background_wait` | a session can keep `cluster wait` running in the background. False: the supervisor wakes an idle lead with waiting items after `lead_wake_floor_s`, doubled after each wake that left them unread, up to `lead_unread_s` (decisions V33) | True |
 | `live_resume` | a live idle session takes a resume's message as it runs. False: a resume stops its process first | False |
 | `facts` | the CLI's entry in `harness.VENDOR_FACTS`: its own directories, configuration dirs, login files and in-tree configuration roots, as data on the guard's path; the guard keeps every session from them, whatever its vendor (`harness.vendor_guarded`) | none |
