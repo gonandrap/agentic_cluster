@@ -682,7 +682,9 @@ class Holder:
         return None
 
     def hook_entries(self) -> list[tuple[str, str, str]]:
-        """`hooks.log`: (call id, tool, decision) per line, in order"""
+        """`hooks.log`: (call id, tool, decision) per line, in order; the wrapper's kept denies
+        taken into it first (`take_wrapper_denies`)"""
+        self.take_wrapper_denies()
         out: list[tuple[str, str, str]] = []
         try:
             for line in (self.d / "hooks.log").read_text().splitlines():
@@ -692,6 +694,20 @@ class Holder:
         except OSError:
             pass
         return out
+
+    def take_wrapper_denies(self) -> None:
+        """Each payload the hook's wrapper kept for a call it denied by itself
+        (`agy.WRAPPER_DENIED`: its deadline passed, `cluster agy-hook` gave no decision)
+        becomes that call's `deny` line in `hooks.log`, then is removed: the same evidence as
+        the hook's own deny, read by the same check, in the turn it is taken in. A payload with
+        no usable call id or tool name is removed and is no evidence"""
+        kept = self.d / agy.WRAPPER_DENIED
+        for f in sorted(kept.iterdir()) if kept.is_dir() else []:
+            line = _denied_line(f)
+            if line is not None:
+                with open(self.d / "hooks.log", "a") as log:
+                    log.write(line)
+            _discard(f)
 
     def ended(self, code: str, detail: str) -> None:
         """The holder ends on a failure (agy exited, a setup that failed, an error): a turn
@@ -740,6 +756,30 @@ class Holder:
 def _plain_id(tid: str) -> str:
     """A sub-agent's call id over ACP is `<conversation>:<id>`; its hook payload has `<id>`"""
     return tid.rsplit(":", 1)[-1]
+
+
+def _denied_line(f: Path) -> str | None:
+    """`hooks.log`'s line for a payload the wrapper kept: read without following a link, a
+    regular file only; its `toolCall` id and name plain strings with no tab or line break"""
+    try:
+        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, closefd=False) as fh:
+            payload = json.loads(fh.read())
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    call = payload.get("toolCall") if isinstance(payload, dict) else None
+    tid = call.get("id") if isinstance(call, dict) else None
+    name = call.get("name") if isinstance(call, dict) else None
+    if not all(isinstance(x, str) and x and not set(x) & set("\t\r\n") for x in (tid, name)):
+        return None
+    return f"{tid}\t{name}\tdeny\n"
 
 
 def _discard(path: Path) -> None:

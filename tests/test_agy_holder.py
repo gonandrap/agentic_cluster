@@ -125,6 +125,52 @@ def test_the_hook_wrapper_denies_when_cluster_cannot_run(tmp_path):
         assert p.returncode == 0 and json.loads(p.stdout)["decision"] == "deny", p.stdout
 
 
+
+def _slow_cluster(tmp_path: Path, hook_body: str = "exec sleep 30") -> Path:
+    """A `cluster` whose `agy-hook` is slow to start (the 2026-12-11 pause: the hook's Python
+    took longer than agy's 30 s hook timeout to reach its own deadline); every other verb runs"""
+    cbin = tmp_path / "slow-cluster"
+    cbin.write_text(f'#!/bin/sh\ncase "$1" in agy-hook) {hook_body};; esac\n'
+                    f'exec {sys.executable} -I -m cluster "$@"\n')
+    cbin.chmod(0o755)
+    return cbin
+
+
+def test_the_hook_wrapper_denies_at_its_own_deadline_and_keeps_the_call(tmp_path):
+    """The wrapper's deadline runs from its own start, Python's start included: a hook that
+    has not decided by then is the wrapper's deny (never agy's timeout, which fails open), and
+    the payload of the call it denied is kept for the holder (`agy.WRAPPER_DENIED`)"""
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(_slow_cluster(tmp_path)),
+         "hook_deadline_s": 0.5}
+    command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
+    payload = {"hookEventName": "PreToolUse", "conversationId": "c", "toolCall": {
+        "id": "call_7", "name": "run_command", "args": {"CommandLine": "ls"}}}
+    start = time.monotonic()
+    p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                       capture_output=True, text=True, timeout=agy.HOOK_TIMEOUT_S)
+    assert p.returncode == 0 and p.stdout == agy.WRAPPER_DENY + "\n", p.stdout
+    assert time.monotonic() - start < agy.HOOK_TIMEOUT_S / 3
+    [kept] = (tmp_path / agy.WRAPPER_DENIED).iterdir()
+    assert json.loads(kept.read_text()) == payload
+    assert not list(tmp_path.glob("hookcall.*"))
+    # a decision in time is passed on, and nothing is kept
+    (tmp_path / "slow-cluster").write_text(
+        "#!/bin/sh\ncat >/dev/null; echo '{\"decision\":\"force_ask\",\"reason\":\"x\"}'\n")
+    p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                       capture_output=True, text=True, timeout=agy.HOOK_TIMEOUT_S)
+    assert json.loads(p.stdout)["decision"] == "force_ask"
+    assert len(list((tmp_path / agy.WRAPPER_DENIED).iterdir())) == 1
+    assert not list(tmp_path.glob("hookcall.*"))
+
+
+def test_the_hook_wrapper_deadline_can_only_be_shortened():
+    for given, want in ((None, agy.HOOK_WRAPPER_S), (0.5, 0.5), (0, agy.HOOK_WRAPPER_S),
+                        (-1, agy.HOOK_WRAPPER_S), (True, agy.HOOK_WRAPPER_S),
+                        (agy.HOOK_TIMEOUT_S, agy.HOOK_WRAPPER_S), ("1", agy.HOOK_WRAPPER_S)):
+        assert agy.wrapper_deadline({"hook_deadline_s": given}) == want, given
+    assert agy.HOOK_WRAPPER_S <= agy.HOOK_TIMEOUT_S - 10
+
 # -- the holder, black-box on the fake
 
 
@@ -263,6 +309,26 @@ def test_a_crashing_hook_still_meets_the_permission_gate(cluster_home, fake_agy)
     assert not res["blocked"]
     r.ended("agy_hook_missing")  # as the call's result arrived, not at the turn's end
 
+
+
+def test_a_hook_slower_than_agys_timeout_is_denied_not_failed_open(cluster_home, fake_agy,
+                                                                   tmp_path):
+    """The 2026-12-11 pause (agentic_cluster-codex-vendor): `cluster agy-hook` was still
+    starting when agy's hook timeout passed; agy failed open, gate 2 allowed the call, it ran
+    with no hook entry and the order paused (`agy_hook_missing`). The wrapper now denies
+    first, on its own clock, and keeps the call: the call does not run, and the holder knows
+    the hook's deny, so the turn goes on"""
+    fake_agy.config(hook_timeout=5)
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(cluster_bin=str(_slow_cluster(tmp_path)), hook_deadline_s=1.0)
+    r.start()
+    res = fake_agy.tool(r.conv, "run_command", {"CommandLine": "touch ran.txt"}, run=True)
+    assert res["blocked"] and not res["asked"], res  # the wrapper's deny, before agy's timeout
+    assert not (Path(r.spec["cwd"]) / "ran.txt").exists()
+    r.end_turn()
+    assert "failure" not in r.state and agy.alive(r.d)
+    assert [x.split("\t")[1:] for x in (r.d / "hooks.log").read_text().splitlines()] == \
+        [["run_command", "deny"]]
 
 def test_a_tool_that_ran_without_a_permission_request_fails_the_turn(cluster_home, fake_agy):
     fake_agy.config(skip_permission=True)
@@ -629,6 +695,45 @@ def test_only_a_gates_own_evidence_exempts_a_failed_call(cluster_home, tmp_path)
         seen = {"name": name, "status": "failed", "raw": raw, "turn": 1}
         assert (h.check({"tools": {tid: seen}}) is None) is ok, (tid, raw)
 
+
+
+def test_the_wrappers_kept_deny_is_the_hooks_own_evidence(cluster_home, tmp_path):
+    """A call the wrapper denied (`agy.WRAPPER_DENIED`) counts as the hook's deny for its id
+    and tool, exactly as a `deny` line of `hooks.log`: it exempts only a failed call with
+    agy's hook-denied text. A kept payload with no usable id or tool is no evidence"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+    kept = h.d / agy.WRAPPER_DENIED
+    kept.mkdir()
+    for n, call in enumerate(({"id": "c1", "name": "run_command"},
+                              {"id": "c\t2", "name": "run_command"},
+                              {"id": "c3"}, "c4")):
+        (kept / f"{n}.1").write_text(json.dumps({"hookEventName": "PreToolUse",
+                                                 "toolCall": call}))
+    (kept / "bad.1").write_text("{not json")
+    denied = f"{agy.HOOK_DENIED}: cluster hook could not run: tool call refused"
+    cases = (("c1", "run_command", "failed", denied, True),
+             ("c1", "read_file", "failed", denied, False),  # another tool under that id
+             ("c1", "run_command", "completed", {"output": "", "exit_code": 0}, False),
+             ("c1", "run_command", "failed", "something else", False),
+             ("c\t2", "run_command", "failed", denied, False),
+             ("c3", "run_command", "failed", denied, False),
+             ("c4", "run_command", "failed", denied, False))
+    for tid, name, status, raw, ok in cases:
+        seen = {"name": name, "status": status, "raw": raw, "turn": 1}
+        assert (h.check({"tools": {tid: seen}}) is None) is ok, (tid, name, status)
+    assert list(kept.iterdir()) == []  # taken into hooks.log once
+    assert (h.d / "hooks.log").read_text() == "c1\trun_command\tdeny\n"
+
+
+def test_a_kept_deny_of_an_earlier_turn_is_not_this_turns(cluster_home, tmp_path):
+    h = _holder_with_turn(cluster_home, tmp_path)
+    (h.d / agy.WRAPPER_DENIED).mkdir()
+    (h.d / agy.WRAPPER_DENIED / "1.1").write_text(json.dumps(
+        {"toolCall": {"id": "c1", "name": "run_command"}}))
+    h.hooks_mark[2] = len(h.hook_entries())  # turn 2 starts after it was taken
+    seen = {"name": "run_command", "status": "failed", "turn": 2,
+            "raw": f"{agy.HOOK_DENIED}: cluster hook could not run: tool call refused"}
+    assert (h.check({"tools": {"c1": seen}}) or ("",))[0] == "agy_unguarded_tool_call"
 
 def test_an_orphaned_agy_is_ended_by_stop(cluster_home, fake_agy):
     """#70 nit 8: a SIGKILLed holder leaves agy running (here one that ignores SIGTERM);

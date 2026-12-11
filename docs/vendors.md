@@ -83,6 +83,7 @@ writes; a session never needs its own gemini dir through a tool):
 | `inbox/` | one file per message for the session |
 | `stop` | asks the holder to stop |
 | `hooks.log` | per tool call the PreToolUse hook saw: its id, tool and the hook's decision |
+| `hooks.denied/` | the payload of each call the hook's `/bin/sh` wrapper denied by itself (its deadline passed, or `cluster agy-hook` gave no decision); the holder takes each into `hooks.log` as that call's `deny` and removes it |
 | `gemini/` | agy's `--gemini-dir`: `config/hooks.json`, `antigravity-cli/settings.json`, agy's conversations |
 
 The canonical transcript is `<CLUSTER_HOME>/agy/<cluster_id>/transcripts/<session_id>.jsonl`. It is
@@ -184,7 +185,8 @@ The holder:
     known to have stopped: status `failed`, not allowed, and either the holder rejected its
     permission request and the `rawOutput` is agy's reject text (`permission
     check failed for <tool> ...: user denied permission for ...`), or the cluster's hook denied
-    it (the hook's own `deny` in `hooks.log`) and the `rawOutput` starts with agy's hook-denied
+    it (the hook's own `deny` in `hooks.log`, the wrapper's own deny taken into it from
+    `hooks.denied/`) and the `rawOutput` starts with agy's hook-denied
     text, `tool call denied by pre-tool hook: `. A call that ran has a structured `{output,
     exit_code}`; a rejected or denied call that reports having run fails the check. A prompt
     answered with an error is `agy_turn_failed`;
@@ -245,10 +247,32 @@ no process outside agy's process group, and never restarts agy itself.
 
 `force_ask` makes agy ask permission for every call the hook lets through. So every call that
 runs was allowed twice by the same guard. agy fails open when the hook fails (exit code, timeout,
-bad output); `cluster agy-hook` has the guard's hard deadline (8 s, under agy's 30 s hook timeout)
-and prints a deny when it passes, stdin read included. Its `/bin/sh` wrapper passes exactly one
-line, a `deny` or a `force_ask`; anything else (no output, an allow, a second line) becomes its
-deny. agy 1.5.27's rule pattern lists eight kinds (`command`, `read_file`, `write_file`,
+bad output). Two deadlines keep the hook inside agy's 30 s timeout:
+
+- `cluster agy-hook` has the guard's hard deadline (8 s) and prints a deny when it passes, stdin
+  read included. That clock starts only once Python is up and the package is imported.
+- The `/bin/sh` wrapper has its own deadline (`agy.HOOK_WRAPPER_S`, 20 s), counted from its own
+  start, Python's start included. It keeps the payload in a file of the session directory while
+  `cluster agy-hook` reads it, kills `cluster agy-hook` when the deadline passes and prints its
+  deny.
+
+The wrapper passes exactly one line, a `deny` or a `force_ask`. Anything else (no output, an
+allow, a second line, a killed hook) becomes its deny. A call it denied by itself has no line in
+`hooks.log`, so the wrapper moves that call's payload into `hooks.denied/`. The holder takes it
+into `hooks.log` as the call's `deny`: the hook's own evidence for the per-turn check, read by
+the same rule. A payload with no plain call id and tool name is no evidence, so the call is
+flagged.
+
+Why the wrapper has its own deadline: on a loaded machine the 8 s deadline alone does not hold.
+On 2026-12-11, minutes after a wake from sleep, `cluster agy-hook` gave no answer within agy's
+30 s (`pre-tool hook ... command timed out after 30s` in agy's log). agy failed open, gate 2
+allowed the call (`cluster task new`), and it ran with no hook entry. The order paused
+(`agy_hook_missing`), and the verb refused itself (`no_verb_record`: only the hook records a
+verb call), so no task was created. The next `hooks.log` line, with another id, was the next
+call of the same model response, hooked after the pause. With the wrapper's deadline, such a
+call is denied and does not run, and the turn goes on.
+
+agy 1.5.27's rule pattern lists eight kinds (`command`, `read_file`, `write_file`,
 `read_url`, `mcp`, `execute_url`, `download_url`, `unsandboxed`) and no catch-all; it rejects
 `unsandboxed` as no longer valid. `antigravity-cli/settings.json` asks for `command(*)`,
 `read_file(*)`, `write_file(*)` and denies `read_url(*)`, `execute_url(*)`, `download_url(*)`

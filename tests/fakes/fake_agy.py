@@ -7,6 +7,9 @@ the directory named by FAKE_AGY_STATE:
     config.json     switches: {"version", "agent_version" (what `initialize` reports, when it
                     differs from `--version`), "hook_crash": bool (the hook fails before it decides;
                     agy goes on, as it does when a hook fails: fail open),
+                    "hook_timeout": float (agy's hook timeout, seconds: agy kills a hook
+                    still running then and goes on, fail open, as agy 1.5.27 does at 30 s;
+                    default 60),
                     "skip_permission": bool (tools run without a permission request: a
                     version that stopped asking),
                     "no_load_session": bool, "ignore_deny" / "ignore_reject": bool (a
@@ -239,8 +242,12 @@ class Server:
                    "transcriptPath": str(self.g / "t.jsonl")}
         if _config().get("hook_crash"):
             return None  # the hook failed before it decided (or logged): agy goes on
-        p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,
-                           capture_output=True, cwd=self.cwd, timeout=60)
+        try:
+            p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                               text=True, capture_output=True, cwd=self.cwd,
+                               timeout=float(_config().get("hook_timeout") or 60))
+        except subprocess.TimeoutExpired:
+            return None  # agy killed the hook (its /bin/sh) at its timeout: it goes on
         try:
             return json.loads(p.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):

@@ -14,6 +14,9 @@ outside every tree, inside the cluster home (which the guard refuses every sessi
     inbox/        messages for the session, one file each (`post`); the holder prompts them
     stop          asks the holder to stop (cancel, close, then signals to its own child)
     hooks.log     the tool call ids the PreToolUse hook saw (the holder's per-turn check)
+    hooks.denied/ the payloads of the calls the hook's `/bin/sh` wrapper denied by itself
+                  (its deadline passed, `cluster agy-hook` gave no decision): the holder
+                  takes each into `hooks.log` as that call's `deny`
     gemini/       agy's `--gemini-dir`: `config/hooks.json` (the cluster's hook),
                   `antigravity-cli/settings.json` (permission rules), agy's conversations
 
@@ -622,29 +625,64 @@ HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir
               *harness.GUARD_FLAGS)
 #: What the wrapper prints when `cluster agy-hook` cannot run or prints no decision
 WRAPPER_DENY = reply("deny", "cluster hook could not run: tool call refused")
+#: The wrapper's own deadline, seconds from the wrapper's start (agy's clock): past it the
+#: wrapper kills `cluster agy-hook` and prints its deny. `cluster agy-hook`'s own deadline
+#: (`guards.HOOK_DEADLINE_S`) starts only once Python is up and the package imported, which
+#: a loaded machine can delay past agy's `HOOK_TIMEOUT_S` (2026-12-11: agy timed the hook out
+#: and failed open). Well under agy's timeout, for the wrapper's own `mv` and exit
+HOOK_WRAPPER_S = 20.0
+#: The session directory's `hooks.denied/`: the payload of each call the wrapper denied by
+#: itself (its WRAPPER_DENY, `cluster agy-hook`'s watchdog deny included), one file per call,
+#: renamed in whole; the holder takes each into `hooks.log` as that call's `deny`
+WRAPPER_DENIED = "hooks.denied"
+
+
+def wrapper_deadline(spec: Mapping[str, Any] | None) -> float:
+    """The wrapper's deadline: `HOOK_WRAPPER_S`, or a shorter positive `hook_deadline_s` of
+    the launch (tests); never longer"""
+    given = (spec or {}).get("hook_deadline_s")
+    if (isinstance(given, (int, float)) and not isinstance(given, bool)
+            and 0 < given < HOOK_WRAPPER_S):
+        return float(given)
+    return HOOK_WRAPPER_S
 
 
 def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -> str:
     """`<gemini-dir>/config/hooks.json`: PreToolUse runs `cluster agy-hook` with the session's
     identity, through `/bin/sh` so that agy always gets one decision on exit 0 (agy fails OPEN
-    on a hook error): the hook's own deny or force_ask line, else the wrapper's deny"""
+    on a hook error or timeout): the hook's own deny or force_ask line, else the wrapper's
+    deny. The wrapper keeps the payload in the session directory while the hook runs, kills
+    the hook at its own deadline (`wrapper_deadline`, from its own start: Python's start
+    included), and moves the payload of a call it denied itself into `WRAPPER_DENIED`"""
     if selftest is not None:
         flags = ["--selftest", selftest]
-        cbin = ""
+        cbin, d = "", selftest
     else:
         assert spec is not None
         flags = ["--home", spec["cluster_home"], "--session", spec["session_id"], "--role",
                  spec["role"], "--branch", spec["branch"], "--user-home", spec["user_home"],
                  "--dir", spec["dir"], *harness.guard_flags(spec.get("guard") or {})]
-        cbin = str(spec.get("cluster_bin") or "")
+        cbin, d = str(spec.get("cluster_bin") or ""), str(spec["dir"])
     inner = shlex.join([*cluster_argv(cbin), "agy-hook", *flags])
     deny = shlex.quote(WRAPPER_DENY)
+    kept = shlex.quote(f"{d}/{WRAPPER_DENIED}")
+    # the payload to a file of this wrapper (`$$`), the hook reads it; a killer kills the hook
+    # at the deadline and is itself ended (its `sleep` too) once the hook is done. agy's stdin
+    # is passed as fd 3: a background list's stdin is /dev/null in a non-interactive shell
+    run = (f"exec 3<&0; f={shlex.quote(d + '/hookcall.')}$$; "
+           f"o=$( (cat <&3 >\"$f\" && exec {inner} <\"$f\" 3<&- 2>/dev/null) & p=$!; "
+           "(trap 'kill $s 2>/dev/null; exit 0' TERM; "
+           f"sleep {wrapper_deadline(spec):g} & s=$!; wait $s; kill -9 $p) "
+           ">/dev/null 2>&1 & k=$!; wait $p 2>/dev/null; kill $k 2>/dev/null); ")
     # exactly one line, a deny or a force_ask; anything else (no output, an allow, a second
-    # line) is the wrapper's deny
-    script = (f"o=$({inner} 2>/dev/null); nl=$(printf '\\n.'); nl=${{nl%.}}; "
+    # line) is the wrapper's deny. A wrapper deny keeps the call's payload for the holder
+    script = (f"{run}nl=$(printf '\\n.'); nl=${{nl%.}}; "
               f"case \"$o\" in *\"$nl\"*) o={deny};; "
               "'{\"decision\":\"deny\",'*|'{\"decision\":\"force_ask\",'*) ;; "
-              f"*) o={deny};; esac; printf '%s\\n' \"$o\"; exit 0")
+              f"*) o={deny};; esac; "
+              f"if [ \"$o\" = {deny} ] && [ -s \"$f\" ] && mkdir -p {kept}; then "
+              f"mv -f \"$f\" {kept}/$$.$(date +%s); fi; rm -f \"$f\"; "
+              "printf '%s\\n' \"$o\"; exit 0")
     entry = {"PreToolUse": [{"matcher": "*", "hooks": [{
         "type": "command", "command": f"/bin/sh -c {shlex.quote(script)}",
         "timeout": HOOK_TIMEOUT_S}]}]}
