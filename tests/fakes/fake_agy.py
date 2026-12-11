@@ -7,6 +7,9 @@ the directory named by FAKE_AGY_STATE:
     config.json     switches: {"version", "agent_version" (what `initialize` reports, when it
                     differs from `--version`), "hook_crash": bool (the hook fails before it decides;
                     agy goes on, as it does when a hook fails: fail open),
+                    "hook_timeout": float (agy's hook timeout, seconds: agy kills a hook
+                    still running then and goes on, fail open, as agy 1.5.27 does at 30 s;
+                    default 60),
                     "skip_permission": bool (tools run without a permission request: a
                     version that stopped asking),
                     "no_load_session": bool, "ignore_deny" / "ignore_reject": bool (a
@@ -88,19 +91,32 @@ class Server:
     def conv(self, sid: Any) -> Path:
         return self.g / "fake-conversations" / f"{sid}.json"
 
+    def _write_conv(self, sid: Any, data: dict[str, Any]) -> None:
+        path = self.conv(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, path)
+
     # -- requests
 
-    def handle(self, msg: dict[str, Any]) -> None:
+    def record(self, msg: dict[str, Any]) -> None:
+        """`calls.jsonl`, written once the fake has taken `msg` (never before a mid-turn prompt
+        has answered the running one and joined `self.turn`)"""
         with open(_state() / "calls.jsonl", "a") as f:
             f.write(json.dumps({"pid": os.getpid(), **msg}) + "\n")
+
+    def handle(self, msg: dict[str, Any]) -> None:
         method, params, i = msg.get("method"), msg.get("params") or {}, msg.get("id")
         if method is None:  # an answer to our permission request
             with self.cv:
                 self.answers[str(i)] = msg
+                self.record(msg)
                 self.cv.notify_all()
             return
         if method == "session/cancel":
             if _config().get("hang"):
+                self.record(msg)
                 return
             with self.cv:
                 if self.turn is not None:
@@ -108,6 +124,7 @@ class Server:
                     if self.proc is not None:
                         with contextlib.suppress(OSError):
                             os.killpg(self.proc.pid, signal.SIGKILL)
+                self.record(msg)
                 self.cv.notify_all()
             return
         result: Any = {}
@@ -118,14 +135,13 @@ class Server:
                     "agent_version", _config().get("version", "1.5.27"))}}
         elif method == "session/new":
             self.sid = str(uuid.uuid4())
-            self.conv(self.sid).parent.mkdir(parents=True, exist_ok=True)
-            self.conv(self.sid).write_text(json.dumps({"cwd": params.get("cwd"),
-                                                       "meta": params.get("_meta"),
-                                                       "prompts": []}))
+            self._write_conv(self.sid, {"cwd": params.get("cwd"), "meta": params.get("_meta"),
+                                        "prompts": []})
             result = {"sessionId": self.sid}
         elif method == "session/load":
             sid = params.get("sessionId")
             if not self.conv(sid).exists():
+                self.record(msg)
                 return self.send({"id": i, "error": {"code": -32002,
                                                      "message": f"Session not found: {sid}"}})
             self.sid = sid
@@ -137,25 +153,30 @@ class Server:
             key, value = params.get("configId"), params.get("value")
             if (key == "model" and value not in MODELS) or (
                     key == "thought_level" and value not in ("low", "medium", "high")):
+                self.record(msg)
                 return self.send({"id": i, "error": {"code": -32602,
                                                      "message": f"Unknown {key}: {value}"}})
         elif method == "session/prompt":
             text = "".join(b.get("text", "") for b in params.get("prompt") or [])
             data = json.loads(self.conv(self.sid).read_text())
             data["prompts"].append(text)
-            self.conv(self.sid).write_text(json.dumps(data))
+            self._write_conv(self.sid, data)
             with self.cv:
                 if self.turn is not None:
                     for old in self.turn["ids"]:
                         self.send({"id": old, "result": {"stopReason": "end_turn",
                                                          "usage": self.turn["usage"]}})
                     self.turn.update(ids=[i], usage=dict(USAGE))
+                    self.record(msg)
                     return
                 self.turn = {"ids": [i], "cancelled": False, "usage": dict(USAGE)}
+                self.record(msg)
             threading.Thread(target=self.run_turn, daemon=True).start()
             return
         else:
+            self.record(msg)
             return self.send({"id": i, "error": {"code": -32601, "message": "unknown"}})
+        self.record(msg)
         self.send({"id": i, "result": result})
 
     # -- turns
@@ -221,10 +242,10 @@ class Server:
                 break
         with self.cv:
             ids, cancelled, usage = self.turn["ids"], self.turn["cancelled"], self.turn["usage"]
+            reason = "cancelled" if cancelled else "end_turn"
+            for i in ids:
+                self.send({"id": i, "result": {"stopReason": reason, "usage": usage}})
             self.turn = None
-        reason = "cancelled" if cancelled else "end_turn"
-        for i in ids:
-            self.send({"id": i, "result": {"stopReason": reason, "usage": usage}})
         time.sleep(0.2)
         for u in self.deferred:  # calls that went async finish after the turn
             self.update(u)
@@ -242,8 +263,12 @@ class Server:
                    "transcriptPath": str(self.g / "t.jsonl")}
         if _config().get("hook_crash"):
             return None  # the hook failed before it decided (or logged): agy goes on
-        p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,
-                           capture_output=True, cwd=self.cwd, timeout=60)
+        try:
+            p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                               text=True, capture_output=True, cwd=self.cwd,
+                               timeout=float(_config().get("hook_timeout") or 60))
+        except subprocess.TimeoutExpired:
+            return None  # agy killed the hook (its /bin/sh) at its timeout: it goes on
         try:
             return json.loads(p.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
