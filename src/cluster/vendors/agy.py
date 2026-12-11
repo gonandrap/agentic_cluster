@@ -626,6 +626,8 @@ HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir
               *harness.GUARD_FLAGS)
 #: What the wrapper prints when `cluster agy-hook` cannot run or prints no decision
 WRAPPER_DENY = reply("deny", "cluster hook could not run: tool call refused")
+#: What the wrapper prints for the hook's `force_ask`: its own line, never the hook's text
+WRAPPER_ASK = reply("force_ask", "cluster: the guard allows; the holder decides")
 #: The wrapper's own deadline, seconds from the wrapper's start (agy's clock): past it the
 #: wrapper kills `cluster agy-hook` and prints its deny. `cluster agy-hook`'s own deadline
 #: (`guards.HOOK_DEADLINE_S`) starts only once Python is up and the package imported, which
@@ -680,8 +682,9 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
     # redirection, not by `exec` (a background list's stdin is /dev/null otherwise).
     # A killer kills the hook at the deadline and is itself ended (its `sleep` too) once the
     # hook is done. The hook's pid cannot be reused before this shell's `wait` reaps it, and
-    # the killer is ended right after: a `kill -9` of a reused pid needs the pid space to wrap
-    # in that instant (accepted, docs/vendors.md 4.2).
+    # the killer is ended right after. Only a wrapper killed before the deadline (agy at 30 s)
+    # leaves its killer to `kill -9` a pid init may have reaped, for up to the deadline: a
+    # reused pid needs the pid space to wrap in that window (accepted, docs/vendors.md 4.2).
     # After the hook: builtins, and one `mv` (a deny) or one `rm` (an answer). The answer is
     # read with `read`: exactly one line, or nothing
     run = (f"f={shlex.quote(d + '/hookcall.')}$$; o=; "
@@ -694,12 +697,16 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
            "{ read -r o; if read -r x || [ -n \"$x\" ]; then o=; fi; } <\"$f.o\"; fi; "
            "} 3<&0; ")
     # exactly one line, a deny or a force_ask; anything else (no output, an allow, a second
-    # line) is the wrapper's deny. A wrapper deny (its own, or `cluster agy-hook`'s watchdog
-    # line, the same text) keeps the call's payload for the holder in `hooks.denied/`, which
-    # the holder made at its setup (none: no evidence, the call is flagged)
-    script = (f"{run}case \"$o\" in {deny}) ;; "
-              "'{\"decision\":\"deny\",'*|'{\"decision\":\"force_ask\",'*) "
-              "rm -f \"$f\" \"$f.o\";; "
+    # line, any byte that is not printable ASCII: a CR does not end a `read` line, and the
+    # hook prints `json.dumps`, ASCII only) is the wrapper's deny. A force_ask is answered
+    # with the wrapper's own line (`WRAPPER_ASK`), never the hook's text; only a deny line of
+    # the hook passes through. A wrapper deny (its own, or `cluster agy-hook`'s watchdog line,
+    # the same text) keeps the call's payload for the holder in `hooks.denied/`, which the
+    # holder made at its setup (none: no evidence, the call is flagged)
+    ask = shlex.quote(WRAPPER_ASK)
+    script = (f"{run}case \"$o\" in *[![:print:]]*) o={deny};; {deny}) ;; "
+              "'{\"decision\":\"deny\",'*) rm -f \"$f\" \"$f.o\";; "
+              f"'{{\"decision\":\"force_ask\",'*) o={ask}; rm -f \"$f\" \"$f.o\";; "
               f"*) o={deny};; esac; "
               f"if [ \"$o\" = {deny} ] && [ -f \"$f\" ] && [ -s \"$f\" ]; then "
               f"mv -f \"$f\" {kept}/$$; fi; "

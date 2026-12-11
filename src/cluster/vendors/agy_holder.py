@@ -733,8 +733,10 @@ class Holder:
             _discard(f)
 
     def sweep_hook_calls(self) -> None:
-        """At a turn's start, no hook runs: the files of the hook's wrappers agy killed
-        (`hookcall.<pid>`, `hookcall.<pid>.o`) are removed"""
+        """At a turn's start the files of the hook's earlier wrappers (`hookcall.<pid>`,
+        `hookcall.<pid>.o`) are removed. One may still run (agy killed it at 30 s, or its call
+        was cancelled): its call was settled by the previous turn's check, and it then denies
+        a call that is over"""
         for f in self.d.glob("hookcall.*"):
             _discard(f)
 

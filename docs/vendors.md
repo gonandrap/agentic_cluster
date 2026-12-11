@@ -275,15 +275,22 @@ session directory gone, or stdin closed, it still prints its deny.
 
 The wrapper empties both of its files before the hook starts, and runs the hook only if that
 worked. So an answer left by an earlier wrapper with the same pid, one agy killed, is never read
-as this call's. The holder removes leftover `hookcall.*` files at each turn's start, when no
-hook runs.
+as this call's. The holder removes leftover `hookcall.*` files at each turn's start. A wrapper of
+an earlier call may still run then: one agy killed at 30 s leaves its hook and killer running
+until the deadline, and a call cancelled mid-hook leaves its wrapper running. The previous
+turn's check already settled those calls, so the sweep removes nothing a check still reads; such
+a wrapper then finds no answer and denies a call that is already over.
 
 The killer kills the hook by pid. That pid cannot be reused while the hook is an unreaped child of
-the wrapper, and the killer is ended right after the wrapper's `wait` reaps it. A `kill -9` of a
-reused pid would need the pid space to wrap around in that instant. This is an accepted risk.
+the wrapper, and the killer is ended right after the wrapper's `wait` reaps it. If the wrapper
+itself is killed before the deadline (agy at 30 s), the hook is reaped by init when it exits.
+The killer still sends `kill -9 <pid>` at the deadline, so that pid could have been reused for up
+to 15 s. Both cases need the pid space to wrap around in that window. This is an accepted risk.
 
-The wrapper passes exactly one line, a `deny` or a `force_ask`. Anything else (no output, an
-allow, a second line, a killed hook) becomes its deny. A call it denied by itself has no line in
+The wrapper takes exactly one line from the hook, a `deny` or a `force_ask`. Anything else (no
+output, an allow, a second line, a byte that is not printable ASCII such as a CR, a killed hook)
+becomes its deny. It answers a `force_ask` with its own fixed line and passes on only the hook's
+`deny` line, which carries the guard's reason. A call it denied by itself has no line in
 `hooks.log`, so the wrapper moves that call's payload into `hooks.denied/<pid>`. The holder takes
 it into `hooks.log` as the call's `deny`: the hook's own evidence for the per-turn check, read by
 the same rule. Evidence counts only from a real directory (a link is not followed) and a regular

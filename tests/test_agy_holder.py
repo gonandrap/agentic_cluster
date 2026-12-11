@@ -244,15 +244,29 @@ def test_the_hook_wrapper_passes_one_line_only(tmp_path):
     s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
          "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(cbin)}
     ask = '{"decision":"force_ask","reason":"x"}'
-    for body, want in ((f"printf '%s' '{ask}'", ask), (f"echo '{ask}'; echo", agy.WRAPPER_DENY),
-                       (f"echo '{ask}'; printf x", agy.WRAPPER_DENY), ("true", agy.WRAPPER_DENY)):
+    deny = '{"decision":"deny","reason":"guard says no"}'
+    for body, want in ((f"printf '%s' '{ask}'", agy.WRAPPER_ASK),  # the wrapper's own line
+                       (f"echo '{ask}'", agy.WRAPPER_ASK), (f"echo '{deny}'", deny),
+                       (f"echo '{ask}'; echo", agy.WRAPPER_DENY),
+                       (f"echo '{ask}'; printf x", agy.WRAPPER_DENY), ("true", agy.WRAPPER_DENY),
+                       # review L-a of #84: a CR does not end a `read` line
+                       (f"printf '%s\\r%s\\n' '{ask}' '{{\"decision\":\"allow\"}}'",
+                        agy.WRAPPER_DENY),
+                       (f"printf '%s\\r%s\\n' '{deny}' '{{\"decision\":\"allow\"}}'",
+                        agy.WRAPPER_DENY),
+                       # a control byte inside the line (`read` strips only the ends)
+                       ("printf '{\"decision\":\"deny\",\\t\"reason\":\"x\"}\\n'",
+                        agy.WRAPPER_DENY)):
         cbin.write_text(f"#!/bin/sh\ncat >/dev/null; {body}\n")
         cbin.chmod(0o755)
         command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0][
             "command"]
-        p = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
-                           text=True, timeout=agy.HOOK_TIMEOUT_S)
-        assert p.stdout == want + "\n", (body, p.stdout)
+        script = shlex.split(command)[2]
+        for sh in sorted({"/bin/sh",
+                          *(x for x in ("/bin/dash", "/bin/bash") if os.path.exists(x))}):
+            p = subprocess.run([sh, "-c", script], input="{}", capture_output=True, text=True,
+                               timeout=agy.HOOK_TIMEOUT_S)
+            assert p.stdout == want + "\n", (sh, body, p.stdout)
 
 def test_the_hook_wrapper_deadline_can_only_be_shortened():
     for given, want in ((None, agy.HOOK_WRAPPER_S), (0.5, 0.5), (0, agy.HOOK_WRAPPER_S),
