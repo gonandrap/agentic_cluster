@@ -669,25 +669,30 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
     inner = shlex.join([*cluster_argv(cbin), "agy-hook", *flags])
     deny = shlex.quote(WRAPPER_DENY)
     kept = shlex.quote(f"{d}/{WRAPPER_DENIED}")
-    # The payload to a file of this wrapper (`$$`), the hook reads it and answers into another
-    # (`$f.o`): the wrapper waits for the hook's own process only, never to the end of a pipe
-    # a process the hook left behind could hold open. Both files are emptied first, and the
-    # hook runs only if that worked: an answer left by an earlier wrapper of this pid that agy
-    # killed is never read as this call's. A killer kills the hook at the deadline and is
-    # itself ended (its `sleep` too) once the hook is done. The hook's pid cannot be reused
-    # before this shell's `wait` reaps it, and the killer is ended right after: a `kill -9`
-    # of a reused pid needs the pid space to wrap in that instant (accepted, 4.2). agy's stdin
-    # is passed as fd 3: a background list's stdin is /dev/null in a non-interactive shell.
-    # After the hook, builtins only, but one `mv` (a deny) or one `rm` (an answer): the
-    # answer is read with `read`, exactly one line or nothing
-    run = (f"exec 3<&0; f={shlex.quote(d + '/hookcall.')}$$; o=; "
-           "if : >\"$f.o\" && : >\"$f\"; then "
+    # The payload goes to a file of this wrapper (`$$`); the hook reads it and answers into
+    # another (`$f.o`). The wrapper waits for the hook's own process only, never to the end of
+    # a pipe that a process the hook left behind could hold open.
+    # Both files are emptied first, and the hook runs only if that worked: an answer left by
+    # an earlier wrapper of this pid that agy killed is never read as this call's.
+    # No redirection may end the wrapper with no output (agy fails open on that): a POSIX
+    # shell (dash, bash as sh) exits on a failed redirection of a special builtin. So the
+    # files are emptied by `true`, not `:`, and agy's stdin is passed on as fd 3 by a group's
+    # redirection, not by `exec` (a background list's stdin is /dev/null otherwise).
+    # A killer kills the hook at the deadline and is itself ended (its `sleep` too) once the
+    # hook is done. The hook's pid cannot be reused before this shell's `wait` reaps it, and
+    # the killer is ended right after: a `kill -9` of a reused pid needs the pid space to wrap
+    # in that instant (accepted, docs/vendors.md 4.2).
+    # After the hook: builtins, and one `mv` (a deny) or one `rm` (an answer). The answer is
+    # read with `read`: exactly one line, or nothing
+    run = (f"f={shlex.quote(d + '/hookcall.')}$$; o=; "
+           "{ if true >\"$f.o\" && true >\"$f\"; then "
            f"(cat <&3 >\"$f\" && exec {inner} <\"$f\" >\"$f.o\" 3<&- 2>/dev/null) "
            "</dev/null >/dev/null 2>&1 & p=$!; "
            "(trap 'kill $s 2>/dev/null; exit 0' TERM; "
            f"sleep {wrapper_deadline(spec):g} & s=$!; wait $s; kill -9 $p) "
            ">/dev/null 2>&1 & k=$!; wait $p 2>/dev/null; kill $k 2>/dev/null; "
-           "{ read -r o; if read -r x || [ -n \"$x\" ]; then o=; fi; } <\"$f.o\"; fi; ")
+           "{ read -r o; if read -r x || [ -n \"$x\" ]; then o=; fi; } <\"$f.o\"; fi; "
+           "} 3<&0; ")
     # exactly one line, a deny or a force_ask; anything else (no output, an allow, a second
     # line) is the wrapper's deny. A wrapper deny (its own, or `cluster agy-hook`'s watchdog
     # line, the same text) keeps the call's payload for the holder in `hooks.denied/`, which

@@ -6,6 +6,7 @@ that end after the turn, an agy that ignores a deny or a rejection)"""
 import contextlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -203,13 +204,40 @@ def test_the_hook_wrapper_never_reads_an_answer_it_did_not_get_now(tmp_path):
          "user_home": "/h", "dir": str(tmp_path), "cluster_bin": str(cbin)}
     command = json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
     stale = '{"decision":"force_ask","reason":"stale"}'
-    # `exec` keeps the pid: the wrapper's `$$` is the one the stale files are named for
+    # `exec` keeps the pid: the wrapper's `$$` is the one the stale files are named for. The
+    # wrapper's script itself is exec'd (`command` is `/bin/sh -c <script>`, and a dash /bin/sh
+    # would fork for it)
+    script = shlex.split(command)[2]
     plant = (f'mkdir {tmp_path}/hookcall.$$; echo \'{stale}\' > {tmp_path}/hookcall.$$.o; '
-             'exec /bin/sh -c "$0"')
-    p = subprocess.run(["/bin/sh", "-c", plant, command], input="{}", capture_output=True,
-                       text=True, timeout=agy.HOOK_TIMEOUT_S)
-    assert p.stdout == agy.WRAPPER_DENY + "\n", p.stdout
+             'exec "$1" -c "$0"')
+    for sh in sorted({"/bin/sh", *(x for x in ("/bin/dash", "/bin/bash") if os.path.exists(x))}):
+        p = subprocess.run([sh, "-c", plant, script, sh], input="{}", capture_output=True,
+                           text=True, timeout=agy.HOOK_TIMEOUT_S)
+        assert p.stdout == agy.WRAPPER_DENY + "\n", (sh, p.stdout)
+        for x in tmp_path.glob("hookcall.*"):
+            x.rmdir() if x.is_dir() else x.unlink()
 
+
+
+def test_the_hook_wrapper_prints_its_deny_in_every_shell_whatever_fails(tmp_path):
+    """Review of #84: no redirection that fails may end the wrapper silently (a POSIX shell
+    exits on a failed redirection of a special builtin such as `:` or `exec`): agy fails open
+    on a hook with no output. A closed stdin, an unwritable session dir"""
+    cbin = tmp_path / "c"
+    cbin.write_text("#!/bin/sh\ncat >/dev/null; echo '{\"decision\":\"force_ask\"}'\n")
+    cbin.chmod(0o755)
+    gone = tmp_path / "gone"
+    s = {"cluster_home": "/x", "session_id": SID, "role": "worker", "branch": "b",
+         "user_home": "/h", "dir": str(gone), "cluster_bin": str(cbin)}
+    script = shlex.split(json.loads(agy.hooks_json(s))["cluster"]["PreToolUse"][0]["hooks"][0][
+        "command"])[2]
+    for sh in sorted({"/bin/sh", *(x for x in ("/bin/dash", "/bin/bash") if os.path.exists(x))}):
+        p = subprocess.run([sh, "-c", script], input="{}", capture_output=True, text=True,
+                           timeout=agy.HOOK_TIMEOUT_S)  # the session dir is gone
+        assert p.stdout == agy.WRAPPER_DENY + "\n", (sh, "no dir", p.stdout)
+        p = subprocess.run([sh, "-c", "exec <&-; exec \"$1\" -c \"$0\"", script, sh],
+                           capture_output=True, text=True, timeout=agy.HOOK_TIMEOUT_S)
+        assert p.stdout == agy.WRAPPER_DENY + "\n", (sh, "stdin closed", p.stdout)
 
 def test_the_hook_wrapper_passes_one_line_only(tmp_path):
     cbin = tmp_path / "c"

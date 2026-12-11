@@ -265,6 +265,11 @@ bad output). Two deadlines keep the hook inside agy's 30 s timeout:
 wrapper's own work after the deadline has 15 s on a loaded machine. That work is builtins and one
 `mv`: the answer is read with `read`, and `hooks.denied/` is made by the holder at its setup.
 
+No failure may end the wrapper with no output, since agy fails open on that. A POSIX shell (dash,
+bash as `sh`) exits on a failed redirection of a special builtin (`:`, `exec`). So the wrapper
+empties its files with `true` and passes agy's stdin on through a group's redirection. With the
+session directory gone, or stdin closed, it still prints its deny.
+
 The wrapper empties both of its files before the hook starts, and runs the hook only if that
 worked. So an answer left by an earlier wrapper with the same pid, one agy killed, is never read
 as this call's. The holder removes leftover `hookcall.*` files at each turn's start, when no
