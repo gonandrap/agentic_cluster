@@ -46,8 +46,20 @@ class GhError(Exception):
         self.code, self.stdout = code, stdout
 
 
+_GIT_CONFIG_DROP = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+_GIT_CONFIG_DROP_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Caller env less injected `GIT_CONFIG_*` overrides (`queuestate.test_env()` blocks outer
+    pushes via `remote.origin.pushurl`; local bare remotes in tests must still be pushable)"""
+    return {k: v for k, v in os.environ.items()
+            if k not in _GIT_CONFIG_DROP and not k.startswith(_GIT_CONFIG_DROP_PREFIXES)}
+
+
 def git(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *GIT_ID, *args], cwd=cwd, capture_output=True, text=True)
+    return subprocess.run(["git", *GIT_ID, *args], cwd=cwd, env=_clean_git_env(),
+                          capture_output=True, text=True)
 
 
 def init_remote(path: Path, files: dict[str, str] | None = None) -> Path:
