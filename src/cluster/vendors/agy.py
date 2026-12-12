@@ -824,6 +824,8 @@ class Agy(Vendor):
     efforts = EFFORTS
     background_wait = False
     live_resume = True
+    reports_per_call_usage = False
+    explicit_cache_write = False
     verified_version = VERIFIED_VERSION
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
