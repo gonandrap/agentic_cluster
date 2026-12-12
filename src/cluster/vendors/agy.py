@@ -781,9 +781,15 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
     env = identity_env(flags["--home"], flags["--session"], flags["--role"], flags["--branch"],
                        flags["--user-home"], {harness.GUARD_FLAGS[f]: v for f, v in flags.items()
                                               if f in harness.GUARD_FLAGS}, flags.get("--dir"))
-    canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("conversationId"),
-                 "cwd": payload.get("cwd"), "tool_use_id": call.get("id"), "tool_name": tool,
-                 "tool_input": tool_input}
+    root_id = payload.get("rootConversationId")
+    conv_id = payload.get("conversationId")
+    canonical: dict[str, Any] = {
+        "hook_event_name": "PreToolUse", "session_id": root_id or conv_id,
+        "cwd": payload.get("cwd"), "tool_use_id": call.get("id"), "tool_name": tool,
+        "tool_input": tool_input,
+    }
+    if root_id and conv_id and conv_id != root_id:
+        canonical["child_conversation_id"] = conv_id
     out, err = io.StringIO(), io.StringIO()
     code = hook.pre_tool_use(canonical, env, out, err)
     if code == 0 and "updatedInput" not in out.getvalue():
