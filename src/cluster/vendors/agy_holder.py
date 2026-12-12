@@ -112,6 +112,8 @@ RECORD_BUSY_S = 2.0
 #: its model request hung, or at once for mail it queues)
 PROGRESS = frozenset({"agent_message_chunk", "agent_thought_chunk", "tool_call",
                       "tool_call_update", "plan"})
+#: Tool-call statuses that end a call (`cancelled` included for cancelled/aborted calls)
+TERMINAL = frozenset({"completed", "failed", "cancelled"})
 #: Minimum interval between progress-only `last_progress_at` writes to `state.json`
 #: (state transitions write at once)
 PROGRESS_FLUSH_S = 5.0
@@ -204,9 +206,19 @@ class Holder:
         self.cancel_quiet = 0.0
         self.cancel_limit = 0.0
         self._progress_written_mono = 0.0
-        # calls still running when a recovery cancelled their turn: each one's later updates
-        # (never a new start) are late, until its ending one
+        # calls still running when their turn ended (a cancelled turn, an async background
+        # command, or a permission request whose ending update arrives after the turn): each
+        # one's later `tool_call_update`s (never a new start) are late, until its ending one
         self.unfinished: set[str] = set()
+        # calls that have already reported a terminal status (`TERMINAL`)
+        self.finished: set[str] = set()
+        # calls still unfinished when a recovery sent `session/cancel`: maps call id to
+        # `{"turn": int, "has_dict": bool, "raw": Any}` so a duplicate cancel/abort +
+        # subprocess-exit `failed`/`cancelled` update across the cancel/continue boundary is
+        # handled as late without ever allowing a second `completed` or distinct command output
+        self.cancelled_in_flight: dict[str, dict[str, Any]] = {}
+        # first-seen tool name per call id (a late `tool_call_update` may omit `name`)
+        self.call_names: dict[str, str] = {}
 
     # -- state and transcript
 
@@ -220,7 +232,7 @@ class Holder:
         if not isinstance(tools, dict):
             return False, None, None
         unfinished = [t for t in tools.values()
-                      if isinstance(t, dict) and t.get("status") not in ("completed", "failed")]
+                      if isinstance(t, dict) and t.get("status") not in TERMINAL]
         if not unfinished:
             return False, None, None
         latest = max(unfinished, key=lambda t: float(t.get("started_at") or 0.0))
@@ -624,12 +636,16 @@ class Holder:
                               f"{waited:.0f}s of a silent turn")
             return
         quiet, limit = now - self.heard, self.silence_limit()
-        if any(t.get("status") not in ("completed", "failed")
+        if any(t.get("status") not in TERMINAL
                for t in self.turn["tools"].values()):
             limit = max(limit, self.limit("turn_tool_silence_s", TURN_TOOL_SILENCE_S))
         if quiet < limit:
             return
+        in_flight = ({k for k, c in self.turn["tools"].items()
+                      if c.get("status") not in TERMINAL} | self.unfinished)
         self.acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
+        for k in in_flight:
+            self.cancelled_in_flight[k] = {"turn": self.turn_no, "has_dict": False, "raw": None}
         self.recovered("cancel", quiet, limit)
         self.cancel_at, self.cancel_quiet, self.cancel_limit = time.monotonic(), quiet, limit
         self._sync_phase(progress=True)
@@ -685,18 +701,25 @@ class Holder:
                       f"a tool name or options: {json.dumps(msg)[:200]}")
             return
         args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
+        self.call_names.setdefault(tid, name)
         turn = self.turn_no if self.turn else -1
         seen = self.first_seen.setdefault(tid, turn)
-        if self.turn and seen == turn and self.cancel_at is None:
+        reused_id = seen != turn
+        if reused_id:
+            self.unfinished.discard(tid)
+            self.cancelled_in_flight.pop(tid, None)
+        elif self.turn:
+            self.turn.setdefault("requested", set()).add(tid)
+        if self.turn and not reused_id and self.cancel_at is None:
             self.heard = time.monotonic()  # agy's progress
             self._sync_phase(progress=True)
         if self.stopping:
             why: str | None = "stopping"
+        elif reused_id or not self.turn:
+            why = "a tool call id seen in an earlier turn, or no turn running"
         elif self.cancel_at is not None:
             # agy may cancel the call before it runs: an allow would have no hook entry
             why = "the turn is being cancelled (silent turn)"
-        elif seen != turn or not self.turn:
-            why = "a tool call id seen in an earlier turn, or no turn running"
         else:
             why = _gate(self.spec, name, args)
         # the configuration and the ZDOTDIR before any allow: a startup file planted by a
@@ -718,22 +741,74 @@ class Holder:
                      and why is None, "reason": why})
         if changed is not None:
             self.fail(*changed)
+        elif reused_id:
+            self.fail("agy_tool_call_reused",
+                      f"{name} {tid}: a tool call id agy used in an earlier turn")
+
+    def _is_cancel_followup(self, tid: str, kind: Any, status: Any, raw: Any) -> bool:
+        """True for a single follow-up `failed`/`cancelled` `tool_call_update` of a call that
+        was still running when `watch()` sent `session/cancel` (e.g. an abort update followed
+        by the killed subprocess's exit update across the cancel/continue boundary). Never
+        accepts `completed`, a second distinct structured `dict` output, or turns past the
+        immediate continuation turn"""
+        if kind != "tool_call_update" or status not in ("failed", "cancelled"):
+            return False
+        entry = self.cancelled_in_flight.get(tid)
+        if entry is None:
+            return False
+        cturn = int(entry["turn"])
+        if self.turn:
+            if self.turn_no != cturn + 1:
+                return False
+        elif self.turn_no != cturn:
+            return False
+        return not (entry["has_dict"] and isinstance(raw, dict) and raw != entry["raw"])
 
     def on_update(self, u: dict[str, Any]) -> None:
         kind = u.get("sessionUpdate")
         if self.loading:
             return  # the load's replay
         tid = u.get("toolCallId")
-        late = kind == "tool_call_update" and tid in self.unfinished
-        if (late and u.get("status") in ("completed", "failed")) or kind == "tool_call":
-            # its ending (once), or a new start of its id: anything after either is reused
+        status = u.get("status")
+        if kind in ("tool_call", "tool_call_update") and isinstance(tid, str) and tid:
+            if isinstance(u.get("name"), str) and u.get("name"):
+                self.call_names.setdefault(tid, u["name"])
+        late_unfinished = kind == "tool_call_update" and tid in self.unfinished
+        late_cancel = (not late_unfinished and isinstance(tid, str)
+                       and self._is_cancel_followup(tid, kind, status, u.get("rawOutput")))
+        late = late_unfinished or late_cancel
+        if kind == "tool_call" and isinstance(tid, str):
+            # a new start of its id: anything from here is reused
             self.unfinished.discard(tid)
+            self.cancelled_in_flight.pop(tid, None)
+        elif late_unfinished and isinstance(tid, str) and status in TERMINAL:
+            # its ending (once): anything after is reused, except one cancel teardown follow-up
+            self.unfinished.discard(tid)
+            self.finished.add(tid)
+            if status == "completed":
+                self.cancelled_in_flight.pop(tid, None)
+            elif tid in self.cancelled_in_flight and isinstance(u.get("rawOutput"), dict):
+                self.cancelled_in_flight[tid]["has_dict"] = True
+                self.cancelled_in_flight[tid]["raw"] = u.get("rawOutput")
+        elif late_cancel and isinstance(tid, str):
+            self.cancelled_in_flight.pop(tid, None)
+            self.finished.add(tid)
         if not self.turn or late:
-            # (a call still running when a recovery cancelled its turn ends during the
-            # continued one: late, checked against its own turn. A new start of its id, or
-            # any other id of an earlier turn, is a reused id)
+            # (a call still running when its turn ended finishes during a later turn or idle:
+            # late, checked against its own turn. A new start of its id, an update after its
+            # end, or any other id of an earlier turn, is a reused id)
             if kind in ("tool_call", "tool_call_update"):
-                self.late_tool(u)
+                if not late and isinstance(tid, str) and tid and (
+                        (kind == "tool_call" and tid in self.first_seen)
+                        or tid in self.finished):
+                    name = u.get("name") or self.call_names.get(tid)
+                    self.record({"type": "tool", "toolCallId": tid, "name": name,
+                                 "input": u.get("rawInput"), "status": status, "late": True,
+                                 "output": u.get("rawOutput")})
+                    self.fail("agy_tool_call_reused",
+                              f"{name} {tid}: a tool call id agy used in an earlier turn")
+                else:
+                    self.late_tool(u)
             return
         if kind in PROGRESS and self.cancel_at is None:
             self.silences = 0
@@ -753,18 +828,28 @@ class Holder:
             first = self.first_seen.setdefault(key, self.turn_no)
             seen = self.turn["tools"].setdefault(key, {"name": u.get("name"), "status": None,
                                                        "turn": self.turn_no})
-            if not seen.get("name") and u.get("name"):
-                seen["name"] = u.get("name")
+            if not seen.get("name"):
+                seen["name"] = u.get("name") or self.call_names.get(key)
             if first != self.turn_no:
                 seen["reused"] = True
-            if u.get("status"):
-                seen["status"] = u["status"]
-            if seen.get("status") not in ("completed", "failed"):
+            if status:
+                seen["status"] = status
+            if seen.get("status") not in TERMINAL:
                 seen.setdefault("started_at", time.time())
-            if u.get("status") in ("completed", "failed"):
+            if status in TERMINAL:
+                if first == self.turn_no:
+                    self.finished.add(key)
+                    if key in self.cancelled_in_flight:
+                        if status == "completed":
+                            self.cancelled_in_flight.pop(key, None)
+                        elif isinstance(u.get("rawOutput"), dict):
+                            self.cancelled_in_flight[key]["has_dict"] = True
+                            self.cancelled_in_flight[key]["raw"] = u.get("rawOutput")
+                else:
+                    self.cancelled_in_flight.pop(key, None)
                 seen["raw"] = u.get("rawOutput")
-                self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
-                             "input": u.get("rawInput"), "status": u.get("status"),
+                self.record({"type": "tool", "toolCallId": tid, "name": seen.get("name"),
+                             "input": u.get("rawInput"), "status": status,
                              "output": u.get("rawOutput")})
                 # checked as it arrives: one that ran unguarded ends agy now, not at the end
                 failure = self.check({"tools": {key: seen}}) or self.consistent()
@@ -774,7 +859,7 @@ class Holder:
                     return
             if self.cancel_at is None:
                 self._sync_phase(progress=True)
-            if u.get("status") == "completed":
+            if status == "completed":
                 self.post_tool(u)
 
     def late_tool(self, u: dict[str, Any]) -> None:
@@ -784,20 +869,23 @@ class Holder:
         tid = u.get("toolCallId")
         status = u.get("status")
         key = tid if isinstance(tid, str) and tid else "<no id>"
-        self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
+        name = u.get("name") or self.call_names.get(key)
+        if status in TERMINAL and isinstance(tid, str) and tid:
+            self.finished.add(tid)
+        self.record({"type": "tool", "toolCallId": tid, "name": name,
                      "input": u.get("rawInput"), "status": status, "late": True,
                      "output": u.get("rawOutput")})
         turn = self.first_seen.get(key, -1)
-        failure = self.check({"tools": {key: {"name": u.get("name"), "status": status,
+        failure = self.check({"tools": {key: {"name": name, "status": status,
                                               "raw": u.get("rawOutput"), "turn": turn,
                                               "reused": False}}})
-        if failure is None and status in ("completed", "failed"):
+        if failure is None and status in TERMINAL:
             failure = self.consistent()
         if failure is not None:
             self.fail(*failure)
             return
         if status == "completed":
-            self.post_tool(u)
+            self.post_tool({**u, "name": name} if not u.get("name") and name else u)
 
     def post_tool(self, u: dict[str, Any]) -> None:
         """The canonical PostToolUse; mail it delivered is prompted (agy injects it), or kept
@@ -869,9 +957,13 @@ class Holder:
         quiet = self.cancel_quiet
         self.cancel_at = None
         self.cancel_quiet = self.cancel_limit = 0.0
-        if recovered:
-            self.unfinished |= {k for k, c in t["tools"].items()
-                                if c.get("status") not in ("completed", "failed")}
+        done = {k for k, c in t["tools"].items() if c.get("status") in TERMINAL}
+        self.finished |= done
+        if not self.stopping:
+            self.unfinished |= {k for k in t["tools"] if k not in done}
+            self.unfinished |= {k for k in (t.get("requested") or ()) if k not in done}
+        self.cancelled_in_flight = {k: v for k, v in self.cancelled_in_flight.items()
+                                    if int(v["turn"]) >= self.turn_no}
         if not self.stopping and not recovered:
             self.hook("Stop", {})
         if not recovered or self.stopping:
