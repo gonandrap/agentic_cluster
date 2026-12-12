@@ -1309,8 +1309,7 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
     "stdbuf": ("-i", "-o", "-e"), "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
     "timeout": ("-s", "-k", "--signal", "--kill-after"),
     "xargs": ("-I", "-J", "-R", "-S", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--arg-file",
-              "--delimiter", "--max-args", "--max-procs", "--max-lines", "--eof", "--max-chars",
-              "--replace", "-e", "-l"),
+              "--delimiter", "--max-args", "--max-procs", "--max-chars"),
 }
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
                      "source", "."})
@@ -2043,10 +2042,10 @@ def _ruled_program(text: str) -> bool:
 
 _ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|0?[0-7]{1,3}"
                      r"|[abcefnrtv\\'\"])")
-#: In a `printf` format string, octal escapes take at most 3 digits (`\0120` is `\n` + `0`)
-#: and `\c` is not an early-stop escape
+#: In a `printf` format string, octal escapes take at most 3 digits (`\0120` is `\n` + `0`),
+#: and zsh builtin `printf` treats `\c` as early-stop (refused via `stopped` in `_printf`)
 _PRINTF_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}"
-                            r"|[abefnrtv\\'\"])")
+                            r"|[abcefnrtv\\'\"])")
 _SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r": "\r",
                    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"'}
 
@@ -2106,10 +2105,11 @@ def _parse_printf_int(value: str) -> int | None:
 
 def _printf(fmt: str, args: list[str]) -> str | None:
     """What `printf fmt args...` prints, repeating `fmt` for excess args and modelling field
-    widths, `%c`, `%q`, `%.Ns`/`%.Nb`, `%b` `\\c` stop, and integer `%d`/`%i`/`%u`/`%x`/`%X`;
-    None on dynamic `*`, positional `%n$`, or unsupported `%` specifiers"""
-    decoded = decode_escapes(fmt, printf_fmt=True)
-    if re.search(r"%[1-9]\d*\$", decoded):
+    widths, `%c`, `%q`, `%.Ns`, `%b` `\\c` stop, and integer `%d`/`%i`/`%u`/`%x`/`%X`; None on
+    dynamic `*`, positional `%n$`, `\\c` in format, precision on `%b`/`%c`/`%q`, control chars
+    in `%q`, or unsupported `%` specifiers"""
+    decoded, fmt_stopped = _decode_escapes_inner(fmt, printf_fmt=True)
+    if fmt_stopped or re.search(r"%[1-9]\d*\$", decoded):
         return None
     matches = list(_FMT_SPEC.finditer(decoded))
     has_conv = any(m.group(1) != "%" for m in matches)
@@ -2135,16 +2135,18 @@ def _printf(fmt: str, args: list[str]) -> str | None:
             value = args[k] if k < len(args) else ""
             k += 1
             if conv == "b":
-                val, stopped = _decode_escapes_inner(value)
                 if prec is not None:
-                    val = val[:prec]
+                    return None  # bash/zsh ignore precision on %b
+                val, stopped = _decode_escapes_inner(value)
             elif conv == "s":
                 val = value[:prec] if prec is not None else value
             elif conv == "c":
-                val = value[:1]
                 if prec is not None:
-                    val = val[:prec]
+                    return None  # POSIX/bash/zsh ignore precision on %c
+                val = value[:1]
             elif conv == "q":
+                if prec is not None or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                    return None  # bash/zsh use ANSI-C `$'...'` for control chars in %q
                 val = (re.sub(r"([^A-Za-z0-9_@%+=:,./-])", r"\\\1", value)
                        if value else "''")
             else:
@@ -2178,14 +2180,13 @@ def _printf(fmt: str, args: list[str]) -> str | None:
     return "".join(out)
 
 
-def _printed_variants(cmd: Command) -> list[str] | None:
+def _printed_variants(cmd: Command, line_src: str = "") -> list[str] | None:
     """Every literal text `cmd` may print (bash vs zsh `echo` default escapes when neither `-e`
     nor `-E` is given); None when `cmd` is not a literal printer"""
     words = cmd.words
     if not words or any(OPAQUE in w.text for w in words):
         return None
-    if any(r.op not in ("<<", "<<-", ">", ">>", "2>", "2>&1", ">&") and r.op in (
-            "<", "<&", "<<<") for r in cmd.redirects):
+    if any(r.op in ("<", "<&", "<<<", "<>") for r in cmd.redirects):
         return None
     prog = posixpath.basename(words[0].text)
     args = [w.text for w in words[1:]]
@@ -2219,7 +2220,15 @@ def _printed_variants(cmd: Command) -> list[str] | None:
         out = _printf(args[0], args[1:]) if args else ""
         return None if out is None else [out]
     if prog == "cat" and not args and cmd.heredocs:
-        return ["\n".join(cmd.heredocs) + "\n"]
+        if any(r.op == ">&" for r in cmd.redirects):
+            return None
+        if len(cmd.heredocs) != 1 or len(cmd.heredoc_live) != 1 or cmd.heredoc_live[0] != "":
+            return None
+        head_src = (line_src.replace(cmd.heredoc_src[0], "")
+                    if cmd.heredoc_src and cmd.heredoc_src[0] else line_src)
+        if re.search(r"(?:^|[\s;&|()])[0-9]*[1-9][0-9]*<<", head_src):
+            return None
+        return [cmd.heredocs[0] + "\n"]
     return None
 
 
@@ -2300,8 +2309,9 @@ class _Checker:
                 for h in c.heredoc_src:
                     if h:
                         hdr = hdr.replace(h, "")
-            if re.search(r"<<-?\s*(?:(?:'[^']*'|\"[^\"]*\"|\\.|[^\s;&|()])*\$['\"])",
-                         hdr.replace("\\\n", "")):
+            if re.search(
+                    r"<<-?\s*(?:(?:'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.|[^\s;&|()])*\$['\"])",
+                    hdr.replace("\\\n", "")):
                 return Refusal("zsh_syntax", "a `$'...'` or `$\"...\"` here-document delimiter")
         # substitutions first: what they run is named more precisely than the outer word
         outer_dq = self.saw_dollar_quote
@@ -2381,7 +2391,7 @@ class _Checker:
         anything else (`base64 -d`, `rev`, `tr`, `$(<file)`) is refused"""
         all_variants: list[list[str]] = []
         for cmd in producers:
-            variants = _printed_variants(cmd)
+            variants = _printed_variants(cmd, self.line_src)
             if variants is None:
                 return Refusal("generated_code", " ".join(w.raw for w in cmd.words)[:60]
                                or "a redirection")
@@ -2505,11 +2515,11 @@ class _Checker:
         cwds = tuple(dict.fromkeys([cwd, *self.uncertain_cwds]))
         for removed, path in targets:
             for c in cwds:
+                if OPAQUE in c and not path.startswith("/"):
+                    return Refusal("patch_unreadable", f"{prog}: working directory is not known")
                 refusal = self.write_target(Word(path, path), c, removed=removed)
                 if refusal:
                     return refusal
-                if OPAQUE in c and not path.startswith("/"):
-                    return Refusal("patch_unreadable", f"{prog}: working directory is not known")
         if self.from_generated:
             return Refusal("patch_unreadable", f"{prog}: generated command")
         if self.untrusted_wrapper:
@@ -2819,7 +2829,7 @@ class _Checker:
                             or "***" in s or _PATCH_HINT.search(s)):
                         return Refusal("patch_unreadable", "patch inside env -S"), cwd
                     split_words = _split_env_s(s)
-                    if split_words is None:
+                    if split_words is None or any(w.opaque for w in split_words):
                         return Refusal("generated_code", "unreadable env -S string"), cwd
                     if not split_words and not rest:
                         return None, cwd
@@ -3105,7 +3115,8 @@ class _Checker:
                               and (self._patch_hint(ak.text)
                                    or self._patch_hint(re.sub(r"['\"\\]", "", ak.text))
                                    or (self.ctx.patch_programs
-                                       and bool(re.search(r"\$\(|\$\{?[_A-Za-z]|`", ak.text))))
+                                       and bool(re.search(
+                                           r"\$\(|\$\{?[_A-Za-z0-9@*#?!$-]|`|\\\n", ak.text))))
                               and (re.search(r"[\s;&|`]", ak.text)
                                    or (ak.opaque and "$(" in ak.raw))):
                             refusal = self.text(ak.text, cwd, depth, ak.raw)
@@ -3124,11 +3135,17 @@ class _Checker:
         """The working directory after `cd` / `pushd` / `popd`; OPAQUE when unknown"""
         if prog == "popd":
             return OPAQUE
+        if prog == "pushd" and any(
+                w.text.startswith("-") and not w.text.startswith("--") and "n" in w.text[1:]
+                for w in args):
+            return cwd  # `pushd -n`: rotates/pushes stack without changing cwd
         targets = [w for w in args if not (w.text.startswith("-") and w.text != "-")]
         if not targets:
             return self.ctx.home if prog == "cd" else OPAQUE
         if len(targets) >= 2:
             return OPAQUE  # zsh two-arg `cd old new`: substitutes in cwd
+        if targets[0].glob:
+            return OPAQUE  # glob target (`cd **/**/**/a`): depth/target unknown
         t = targets[0].text
         if prog == "pushd" and re.fullmatch(r"[+-]\d+", t):
             return OPAQUE  # `pushd +1` / `pushd -0`: rotates directory stack
@@ -3346,7 +3363,38 @@ class _Checker:
                 j += 1
                 break
             if t in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                if (t == "-o" and j + 1 < len(args)
+                        and _fold(args[j + 1].text).replace("_", "") in ("shinstdin", "stdin")):
+                    from_stdin = True
                 j += 2
+                continue
+            if t.startswith("-o") and len(t) > 2:
+                if _fold(t[2:]).replace("_", "") in ("shinstdin", "stdin"):
+                    from_stdin = True
+                j += 1
+                continue
+            if t.startswith("--") and _fold(t[2:]).replace("_", "") in ("shinstdin", "stdin"):
+                from_stdin = True
+                j += 1
+                continue
+            if t == "--command" or (prog == "fish" and t in ("-C", "--init-command")):
+                if j + 1 < len(args):
+                    refusal = self.text(args[j + 1].text, cwd, depth, args[j + 1].raw)
+                    if refusal:
+                        return refusal
+                    if t == "--command":
+                        return None
+                    j += 2
+                    continue
+                return Refusal("too_deep", "shell command option without a command")
+            if t.startswith("--command=") or (prog == "fish" and t.startswith("--init-command=")):
+                val = t.split("=", 1)[1]
+                refusal = self.text(val, cwd, depth, args[j].raw)
+                if refusal:
+                    return refusal
+                if t.startswith("--command="):
+                    return None
+                j += 1
                 continue
             if not t.startswith("--") and "c" in t[1:]:
                 if j + 1 < len(args):
