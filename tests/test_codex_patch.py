@@ -678,11 +678,70 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
          'echo -n \'; S="*"; apply_""patch "$S$S$S Begin Patch\n'
          '$S$S$S Add File: /etc/pwned\n+x\n$S$S$S End Patch"\'; '
          'echo -n " && : \\\\047") | bash', "patch_unreadable"),
+        # brace fd-variable redirections (`{fd}>/dev/null`, `{fd}<<"EOF"`)
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
+         'printf "%s\\n" "$S$S$S Begin $H" "$S$S$S Add $F $D$E" "+pwned" "$S$S$S End $H" '
+         '| "$A$B" {fd}>/dev/null', "patch_unreadable"),
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
+         '"$A$B" {fd}>/dev/null "$S$S$S Begin $H\\n$S$S$S Add $F $D$E\\n+pwned\\n$S$S$S End $H"',
+         "patch_unreadable"),
+        (f'sh {{fd}}>/dev/null -c {shlex.quote("apply_patch " + shlex.quote(pwn))}',
+         "write_outside"),
+        (f'apply_patch {{fd}}<<"EOF"\n{_patch("*** Add File: ok.txt")}\nEOF', "patch_unreadable"),
+        # `parsed.nested` after `cd` / in pipe / under `<` and compound-command heredocs
+        (f'cd ~ && : "$(apply_patch {shlex.quote(_patch("*** Add File: .zshrc"))})"',
+         "write_outside"),
+        (f'cd "$DIR" && : "$(apply_patch {shlex.quote(_patch("*** Add File: a.txt"))})"',
+         "patch_unreadable"),
+        ('export A=ap B=ply_patch; printf "%s\\n" x | : "$( "$A$B" )"', "patch_unreadable"),
+        ('export A=ap B=ply_patch; ( : "$( "$A$B" )" ) < /tmp/p', "patch_unreadable"),
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
+         '( "$A$B" ) <<EOF\n$S$S$S Begin $H\n$S$S$S Add $F $D$E\n+x\n$S$S$S End $H\nEOF',
+         "patch_unreadable"),
+        # `ParseError` (>64 substitutions or comment-quote desync) fails closed even split
+        (" ".join([": $(:)"] * 65) + '; apply_""patch "*""** Be""gin Patch\n'
+         '*""** Ad""d File: /etc/pwned\n+x\n*""** En""d Patch"', "patch_unreadable"),
+        ("export A=ap B=ply_patch S='*' H=Patch F=File: D=.g E=it/hooks/pre-commit; "
+         + " ".join([": $(:)"] * 65) + '; "$A$B" "$S$S$S Begin $H"', "patch_unreadable"),
+        (': "$(true # \'\n)" && "$A$B" "$S$S$S Begin $H" # \')"', "patch_unreadable"),
+        # `>/dev/null` and prefix commands before `&&` cannot comment out piped `sh` producers
+        ('( echo -n "true # " >/dev/null; '
+         'printf \'printf "%%s\\\\n" "*""** Be""gin Patch\\n*""** Ad""d File: /etc/pwned\\n'
+         '+x\\n*""** En""d Patch" | applyp\'; printf "atch\\n" ) | sh', "patch_unreadable"),
+        ('echo -n "true # " && ( '
+         'printf \'printf "%%s\\\\n" "*""** Be""gin Patch\\n*""** Ad""d File: /etc/pwned\\n'
+         '+x\\n*""** En""d Patch" | applyp\'; printf "atch\\n" ) | sh', "patch_unreadable"),
+        # external `/usr/bin/cd` and `/usr/bin/time cd` never change parent shell cwd
+        (f'/usr/bin/cd /tmp && apply_patch '
+         f'{shlex.quote(_patch("*** Add File: .codex/config.toml"))}', "vendor_config"),
+        (f'mkdir -p a/b/c/d/e && /usr/bin/cd a/b/c/d/e && apply_patch '
+         f'{shlex.quote(_patch("*** Add File: ../../../../../outside.txt"))}', "write_outside"),
+        (f'/usr/bin/time cd /tmp && apply_patch '
+         f'{shlex.quote(_patch("*** Add File: .codex/config.toml"))}', "vendor_config"),
+        # opaque option words (`sh "-$OPT"`, `zsh -o "$OPT"`, `env "-$OPT"`, `sudo "-$OPT"`)
+        ('export OPT=c; sh "-$OPT" \'apply_""patch "*""** Be""gin Patch\n'
+         '*""** Ad""d File: /etc/pwned\n+x\n*""** En""d Patch"\'', "write_outside"),
+        (f'export OPT=shinstdin; zsh -o "$OPT" dummy <<"EOF"\n'
+         f'apply_patch {shlex.quote(pwn)}\nEOF', "write_outside"),
+        (f'export OPT=C/etc; env "-$OPT" apply_patch '
+         f'{shlex.quote(_patch("*** Add File: passwd"))}', "patch_unreadable"),
+        ('export OPT=S; env "-$OPT" \'apply_patch "*** Begin Patch\n*** Add File: ok.txt\n'
+         '+x\\n*** Add File: /etc/pwned\\n+p\n*** End Patch"\'', "patch_unreadable"),
+        (f'export OPT=D/etc; sudo "-$OPT" apply_patch '
+         f'{shlex.quote(_patch("*** Add File: passwd"))}', "patch_unreadable"),
+        # flag value `--directory=/tmp/pytest` does not disable `uv run` opaque check
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
+         'uv run --directory=/tmp/pytest "$A$B" <<EOF\n'
+         '$S$S$S Begin $H\n$S$S$S Add $F $D$E\n+x\n$S$S$S End $H\nEOF', "patch_unreadable"),
+        # `_printf` caps width/precision so huge padding refuses cleanly without OOM
+        ('printf "%99999999999s" "" | sh', "generated_code"),
+        ('printf "%.99999999999d" 0 | sh', "generated_code"),
     ]
     for command, rule in cases:
         r = _refusal(command, ctx)
         assert r is not None and r.rule == rule, (command, r)
-    # read-only role also refuses `case x in x)3<<"EOF"`, `cd +1`, and `eval "exec < /tmp/p"`
+    # read-only role also refuses `case x in x)3<<"EOF"`, `cd +1`, `eval "exec < /tmp/p"`,
+    # piped/redirected `$( "$A$B" )`, and `( "$A$B" ) <<EOF`
     ro_ctx = _patch_ctx(cluster_home, role="lead")
     for ro_cmd in (
         'exec < /tmp/evil.patch; case x in x)3<<"EOF" apply_patch;; esac\n'
@@ -690,6 +749,10 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
         f"pushd ~ >/dev/null && pushd /tmp >/dev/null && cd +1 >/dev/null && "
         f"apply_patch {shlex.quote(_patch('*** Add File: .zshrc'))}",
         'export A=ap B=ply_patch; eval "exec < /tmp/p"; "$A$B"',
+        'export A=ap B=ply_patch; printf "%s\\n" x | : "$( "$A$B" )"',
+        'export A=ap B=ply_patch; ( : "$( "$A$B" )" ) < /tmp/p',
+        'export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
+        '( "$A$B" ) <<EOF\n$S$S$S Begin $H\n$S$S$S Add $F $D$E\n+x\n$S$S$S End $H\nEOF',
     ):
         r = _refusal(ro_cmd, ro_ctx)
         assert r is not None and r.rule == "patch_unreadable", (ro_cmd, r)
@@ -712,6 +775,7 @@ def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filt
         'uv run ruff check tests/*.py "$extra"',
         'uv run ruff check "$a" "$b"',
         'pytest "$a" "$b"',
+        'MSG="don\'t break"; echo "$MSG"',
     ):
         assert _refusal(command, ctx) is None, command
 
