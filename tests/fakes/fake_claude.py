@@ -37,6 +37,7 @@ Step 6 (`docs/probes/2026-12-04-step6-real-cli.md`) behaviours modelled here:
 
 import contextlib
 import ctypes
+import errno
 import fcntl
 import functools
 import json
@@ -118,19 +119,20 @@ def _darwin_sysctl():
     return fn
 
 
-def _darwin_alive(pid: int, *, exists: bool) -> bool:
-    """Process `pid` on Darwin: alive and not `SZOMB` (`extern_proc.p_stat`)"""
+def _darwin_alive(pid: int) -> bool:
+    """Process `pid` on Darwin (after `kill(pid, 0)` found it): not `SZOMB` (`p_stat`)"""
     if ctypes.sizeof(ctypes.c_void_p) != 8:
-        return exists
+        return True
     mib = (ctypes.c_int * 4)(_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid)
     buf = ctypes.create_string_buffer(_DARWIN_BUF_SIZE)
     size = ctypes.c_size_t(_DARWIN_BUF_SIZE)
+    ctypes.set_errno(0)
     if _darwin_sysctl()(mib, 4, buf, ctypes.byref(size), None, 0) != 0:
-        return exists
+        return ctypes.get_errno() != errno.ESRCH
     if size.value == 0:
         return False
     if size.value < _DARWIN_KINFO_MIN or struct.unpack_from("@i", buf.raw, 40)[0] != pid:
-        return exists
+        return True
     return buf.raw[36] != _DARWIN_SZOMB
 
 
@@ -154,7 +156,7 @@ def _alive(pid: object, *, proc: Path = Path("/proc")) -> bool:
     except OSError:
         return False
     if sys.platform == "darwin" and proc == Path("/proc"):
-        return _darwin_alive(pid, exists=eperm)
+        return _darwin_alive(pid)
     try:
         stat = (proc / str(pid) / "stat").read_text()
     except PermissionError:

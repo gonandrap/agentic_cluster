@@ -1,13 +1,17 @@
 """The fake `claude` reproduces what the cluster's spawn and resume guards rely on"""
 
+import ctypes
+import errno
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 
 import pytest
-from fakes.fake_claude import _alive
+from fakes import fake_claude as fake_claude_mod
+from fakes.fake_claude import _alive, _darwin_alive
 
 AGENTS = json.dumps({"cluster-worker": {"description": "w", "prompt": "You work."}})
 
@@ -467,3 +471,24 @@ def test_fake_agy_live_ignores_zombies(fake_agy):
         assert fake_agy.live() == []
     finally:
         zombie.wait(timeout=5)
+
+
+def test_darwin_alive_sysctl_fallbacks(monkeypatch):
+    rc, err, out_size = -1, errno.ESRCH, 0
+
+    def fake_sysctl(_mib, _nlen, _buf, sizep, _newp, _newlen) -> int:
+        ctypes.set_errno(err)
+        sizep._obj.value = out_size
+        return rc
+
+    monkeypatch.setattr(fake_claude_mod, "_darwin_sysctl", lambda: fake_sysctl)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    me = os.getpid()
+    assert not _darwin_alive(me) and not _alive(me)  # ESRCH: vanished between kill(0) and sysctl
+    for code in (errno.EPERM, errno.ENOMEM):
+        err = code
+        assert _darwin_alive(me) and _alive(me)  # own PID stays live when sysctl fails non-ESRCH
+    rc = 0
+    assert not _darwin_alive(me) and not _alive(me)  # size == 0: no kinfo_proc returned
+    out_size = 16
+    assert _darwin_alive(me) and _alive(me)  # truncated/unexpected struct: trust kill(0)
