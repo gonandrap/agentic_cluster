@@ -254,6 +254,7 @@ RULES: dict[str, str] = {
     "subagent_verb_refused": "a subagent may not invoke mutating cluster lifecycle verbs",
     "subagent_depth_exceeded": "a subagent may not spawn nested subagents (max_depth = 1)",
     "subagent_cap_exceeded": "subagent spawn cap exceeded",
+    "forged_session": "the hook payload's session does not match this cluster session",
     "git_unreadable": "a git command the guard cannot read",
     "heredoc_unclosed": "a here-document the command never closes: the shell reads the rest "
                         "of the text as its body; end it with its delimiter alone on a line",

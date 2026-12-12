@@ -855,13 +855,15 @@ def test_subagent_caps_default_turn_session_and_resets(env, wt, conn):
     def spawn(n: int) -> tuple[int, str, str]:
         return run(env, payload(tool="Agent", cwd=wt, use_id=f"u-agent-{n}", prompt=f"job {n}"))
 
-    # 4 spawns allowed in turn 1
+    # 4 spawns allowed in turn 1; async PostToolUse(Agent) at launch must NOT decrement
     for i in range(1, 5):
         assert spawn(i)[0] == 0
+        assert run(env, payload("PostToolUse", tool="Agent", cwd=wt, use_id=f"u-agent-{i}",
+                                prompt=f"job {i}"))[0] == 0
     assert _meta(conn, f"subagents_turn/{SID}") == "4"
     assert _meta(conn, f"subagents_session/{SID}") == "4"
 
-    # 5th spawn hits max_subagents_per_turn (4)
+    # 5th spawn hits max_subagents_per_turn (4) even after PostToolUse(Agent) fired at launch
     code, _, err = spawn(5)
     assert code == 2 and "subagent_cap_exceeded" in err and "max_subagents_per_turn (4)" in err
     assert events_of(conn, "guard_refused")[-1] == {
@@ -869,46 +871,52 @@ def test_subagent_caps_default_turn_session_and_resets(env, wt, conn):
     assert _meta(conn, f"subagents_turn/{SID}") == "4"
     assert _meta(conn, f"subagents_session/{SID}") == "4"
 
-    # Parent PostToolUse(Agent) decrements active count -> 5th spawn succeeds
-    assert run(env, payload("PostToolUse", tool="Agent", cwd=wt, prompt="job 1"))[0] == 0
-    assert _meta(conn, f"subagents_turn/{SID}") == "3"
-    assert spawn(5)[0] == 0
-    assert _meta(conn, f"subagents_session/{SID}") == "5"
-    assert spawn(6)[0] == 2
-
-    # SubagentStop decrements active count -> 6th spawn succeeds (parent stays working)
+    # SubagentStop(a-1) decrements active count once; child Stop(a-1) for the SAME child must
+    # NOT double-decrement (4 -> 3, not 4 -> 2)
     assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "SubagentStop",
-                     "agent_id": "a-2", "cwd": str(wt)})[0] == 0
+                     "agent_id": "a-1", "cwd": str(wt)})[0] == 0
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "agent_id": "a-1", "cwd": str(wt)})[0] == 0
     assert _meta(conn, f"subagents_turn/{SID}") == "3"
     assert conn.execute("SELECT state FROM sessions WHERE session_id = ?",
                         (SID,)).fetchone()["state"] == "working"
+    assert spawn(5)[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "4"
+    assert _meta(conn, f"subagents_session/{SID}") == "5"
+    # A duplicate SubagentStop for already-stopped a-1 must not free the new child's slot
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "SubagentStop",
+                     "agent_id": "a-1", "cwd": str(wt)})[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "4"
+    assert spawn(6)[0] == 2
+
+    # Child Stop for a distinct child (a-2) decrements once and keeps parent working (not idle)
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "agent_id": "a-2", "cwd": str(wt)})[0] == 0
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "SubagentStop",
+                     "agent_id": "a-2", "cwd": str(wt)})[0] == 0
+    assert conn.execute("SELECT state FROM sessions WHERE session_id = ?",
+                        (SID,)).fetchone()["state"] == "working"
+    assert _meta(conn, f"subagents_turn/{SID}") == "3"
     assert spawn(6)[0] == 0
     assert _meta(conn, f"subagents_session/{SID}") == "6"
 
-    # Child Stop decrements active count and keeps parent working (not idle)
-    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
-                     "agent_id": "a-3", "cwd": str(wt)})[0] == 0
-    assert conn.execute("SELECT state FROM sessions WHERE session_id = ?",
-                        (SID,)).fetchone()["state"] == "working"
-    assert _meta(conn, f"subagents_turn/{SID}") == "3"
-    assert spawn(7)[0] == 0
-    assert _meta(conn, f"subagents_session/{SID}") == "7"
-
-    # Parent Stop moves parent to idle and resets turn count to 0 -> 4 more spawns (8..11)
+    # Parent Stop moves parent to idle and resets turn count to 0 -> 4 more spawns (7..10)
     assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
                      "cwd": str(wt)})[0] == 0
     assert conn.execute("SELECT state FROM sessions WHERE session_id = ?",
                         (SID,)).fetchone()["state"] == "idle"
     assert _meta(conn, f"subagents_turn/{SID}") == "0"
-    for i in range(8, 12):
+    assert _meta(conn, f"subagents_stopped/{SID}") is None
+    for i in range(7, 11):
         assert spawn(i)[0] == 0
     assert _meta(conn, f"subagents_turn/{SID}") == "4"
-    assert _meta(conn, f"subagents_session/{SID}") == "11"
+    assert _meta(conn, f"subagents_session/{SID}") == "10"
 
-    # UserPromptSubmit resets turn count to 0 -> 12th spawn succeeds
+    # UserPromptSubmit resets turn count to 0 -> spawns 11 & 12 succeed
     assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "UserPromptSubmit",
                      "cwd": str(wt)})[0] == 0
     assert _meta(conn, f"subagents_turn/{SID}") == "0"
+    assert spawn(11)[0] == 0
     assert spawn(12)[0] == 0
     assert _meta(conn, f"subagents_session/{SID}") == "12"
 
@@ -920,6 +928,32 @@ def test_subagent_caps_default_turn_session_and_resets(env, wt, conn):
     assert (code == 2 and "subagent_cap_exceeded" in err
             and "max_subagents_per_session (12)" in err)
     assert _meta(conn, f"subagents_session/{SID}") == "12"
+
+
+def test_subagent_cap_rejects_forked_or_unknown_session_without_consuming_budget(env, wt, conn):
+    # Unknown session row: refused and writes nothing to meta
+    code, _, err = run(env, payload(tool="Agent", cwd=wt, prompt="job"))
+    assert code == 2 and "forged_session" in err
+    assert _meta(conn, f"subagents_turn/{SID}") is None
+    assert _meta(conn, f"subagents_session/{SID}") is None
+
+    # Live session exists with CLAUDE_SID: forked copy with another session_id (or missing one)
+    # is refused and cannot consume the live session's turn or session subagent budget
+    session_row(conn, claude_id=CLAUDE_SID)
+    forked = {**payload(tool="Agent", cwd=wt, prompt="job"), "session_id": "forked-copy-id"}
+    code, _, err = run(env, forked)
+    assert code == 2 and "forged_session" in err
+    missing_sid = {k: v for k, v in payload(tool="Agent", cwd=wt, prompt="job").items()
+                   if k != "session_id"}
+    code, _, err = run(env, missing_sid)
+    assert code == 2 and "forged_session" in err
+    assert _meta(conn, f"subagents_turn/{SID}") is None
+    assert _meta(conn, f"subagents_session/{SID}") is None
+
+    # Live session itself still has its full budget intact
+    assert run(env, payload(tool="Agent", cwd=wt, prompt="real job"))[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "1"
+    assert _meta(conn, f"subagents_session/{SID}") == "1"
 
 
 def test_subagent_caps_custom_manifest_overrides(env, wt, conn, cluster_home, tmp_path):
