@@ -187,6 +187,9 @@ def test_a_shell_apply_patch_the_guard_cannot_read_is_refused(cluster_home, body
     "*** Begin Patch\n*** Add File: notes.txt\n+ok\n*** End Patch\nEOF",
     'A=.g; B=it/hooks/pre-commit; printf "%s" "*** Begin Patch\\n*** Add File: $A$B\\n+" '
     '| apply_patch <<"EOF"\n*** Begin Patch\n*** Add File: notes.txt\n+ok\n*** End Patch\nEOF',
+    # `)` preceding a non-stdin heredoc (`case x in x)3<<"EOF" ...`)
+    'exec < /tmp/evil.patch; case x in x)3<<"EOF" apply_patch;; esac\n'
+    "*** Begin Patch\n*** Add File: /tmp/ok.txt\n+x\n*** End Patch\nEOF",
     # relative target after an unknown `cd`
     "cd \"$DIR\" && apply_patch '*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch'",
 ])
@@ -275,6 +278,9 @@ def test_apply_patch_is_not_in_literal_line_relaxation(cluster_home):
     ("eval $'apply_patch \\'*** Begin Patch\\n*** Add File: ok.txt\\n+x"
      "\\412*** Add File: .g\\551t/hooks/pre-push\\412+x\\412*** End Patch\\''",
      "patch_unreadable"),
+    (': "$(sh -c $\'apply_patch \\\'*** Begin Patch\\n*** Add File: ok.txt\\n+x'
+     '\\412*** Add File: .g\\551t/hooks/pre-push\\412+x\\412*** End Patch\\\'\')"',
+     "patch_unreadable"),
     ("apply_patch $'*** Begin Patch\\n*** Add File: .g\\551t/hooks/pre-push\\n+x\\n*** End Patch'",
      "patch_unreadable"),
     ('apply_patch $"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch"',
@@ -340,6 +346,12 @@ def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
         # tail_opaque in opaque_program and decoy heredocs on xargs / rg --pre
         (f'xargs -a /tmp/evil -0 "$(which apply_patch)" <<"EOF"\n{ok_patch}\nEOF',
          "patch_unreadable"),
+        ('printf ".g%st/hooks/pre-push" i | xargs -I@ sh -c '
+         '"apply_patch \\"*** Begin Patch\n*** Add File: @\n+pwned\n*** End Patch\\""',
+         "patch_unreadable"),
+        ('printf ".g%st/hooks/pre-push" i | xargs -J@ sh -c '
+         '"apply_patch \\"*** Begin Patch\n*** Add File: @\n+pwned\n*** End Patch\\""',
+         "patch_unreadable"),
         (f'rg --pre apply_patch x file.txt <<"EOF"\n{ok_patch}\nEOF', "patch_unreadable"),
         # later_words after _DATA (`test`, `false`) or _INTERPRETERS (`python3`)
         (f'tmux new -d -s test {shlex.quote("apply_patch " + shlex.quote(etc_patch))}',
@@ -387,10 +399,33 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
          "+x\\n*** Add File: /etc/pwned\\n+p\n*** End Patch\"'", "patch_unreadable"),
         (f"env - -C/etc apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
          "write_outside"),
+        # getopt_long abbreviations on `env` and `sudo`
+        (f"env --ch=/etc apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
+         "write_outside"),
+        (f"sudo --ch=/etc apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
+         "write_outside"),
+        (f"sudo --ch /etc apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
+         "write_outside"),
+        ("env --sp='apply_patch \"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch\"'",
+         "patch_unreadable"),
+        # `env -S` decoding `\n` and `\"` to smuggle split `apply_patch` after `#\n`
+        ('env -S \'sh -c "true #\\napply_\\"\\"patch \\"*\\"\\"** Begin Patch\\n'
+         '*** Add File: /etc/pwned\\n+x\\n*** End Patch\\""\'', "patch_unreadable"),
+        ('env -S \'sh -c "true #\\napply_\\"\\"patch \\"*\\"\\"** Be\\"\\"gin Patch\\n'
+         '*\\"\\"** Ad\\"\\"d File: /etc/pwned\\n+x\\n*\\"\\"** En\\"\\"d Patch\\""\'',
+         "write_outside"),
+        # `printf` format octal takes at most 3 digits (`\0120` is `\n` + `0`)
+        ('printf "true #\\0120; apply_patch $\\047*** Begin Patch\\\\n'
+         '*** Add File: /etc/x\\\\n+x\\\\n*** End Patch\\047" | bash', "patch_unreadable"),
     ]
     for command, rule in cases:
         r = _refusal(command, ctx)
         assert r is not None and r.rule == rule, (command, r)
+    # read-only role also refuses `case x in x)3<<"EOF"` with a `/tmp` decoy
+    ro_case = ('exec < /tmp/evil.patch; case x in x)3<<"EOF" apply_patch;; esac\n'
+               "*** Begin Patch\n*** Add File: /tmp/ok.txt\n+x\n*** End Patch\nEOF")
+    r = _refusal(ro_case, _patch_ctx(cluster_home, role="lead"))
+    assert r is not None and r.rule == "patch_unreadable", r
 
 
 def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filters(cluster_home):
