@@ -69,6 +69,10 @@ class Vendor(ABC):
     #: split) distinct from plain uncached input (True for Claude; False for implicit-cache
     #: vendors like agy or codex)
     explicit_cache_write: bool = False
+    #: Whether this vendor supports per-node subclusters (internal subagents inside a session)
+    supports_subcluster: bool = False
+    #: How subagent token/cost usage is reported (`separate_jsonl` or `folded_in_parent`)
+    subagent_cost_mode: str = "separate_jsonl"
 
     def reporting_capabilities(self) -> dict[str, bool]:
         """The UI/reporting capabilities of this vendor (plain JSON-serializable flags)"""
@@ -105,8 +109,8 @@ class Vendor(ABC):
         """More of this vendor's `cluster doctor` line (agy: the self-test's verdict)"""
         return {}
 
-    def verification(self, env: Mapping[str, str], start: bool = False
-                     ) -> tuple[str, str | None]:
+    def verification(self, env: Mapping[str, str], start: bool = False,
+                     *, subcluster: bool = False) -> tuple[str, str | None]:
         """Whether this vendor's sessions may start: `passed`, `pending` (a check runs or is
         due; with `start`, started in the background) or `failed` (and why). Runs nothing in
         the caller (agy: its self-test's kept verdict)"""

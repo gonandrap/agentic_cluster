@@ -272,7 +272,7 @@ def test_a_version_2_store_migrates_in_place(cluster_home):
     path.parent.mkdir(parents=True, exist_ok=True)
     _v2_store(path)
     migrated = db.connect()
-    assert schema.version(migrated) == schema.SCHEMA_VERSION == 3
+    assert schema.version(migrated) == schema.SCHEMA_VERSION == 4
     old = migrated.execute("SELECT role_models, role_efforts FROM orders").fetchone()
     assert tuple(old) == (None, None)
     row = _session(migrated, "o-old", "lead")

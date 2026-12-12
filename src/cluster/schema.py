@@ -11,11 +11,14 @@ same schema as a migrated one.
 Version 3 (docs/client.md, "The order file"): `orders.role_models` and `orders.role_efforts`,
 a model and an effort per role (JSON objects `{role: value}`), NULL for an order that names
 none, every row from before among them.
+
+Version 4: `orders.role_subclusters` (JSON `{role: bool}`, NULL when omitted) and
+`orders.validation_contract` (NULL when omitted or default `outer_owns_review`).
 """
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: Version 1: every table the spec names, created in one migration
 V1: tuple[str, ...] = (
@@ -227,7 +230,13 @@ V3: tuple[str, ...] = (
     "ALTER TABLE orders ADD COLUMN role_efforts TEXT",
 )
 
-MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2, 3: V3}
+#: Version 4: per-role subcluster overrides and validation contract on the order
+V4: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN role_subclusters TEXT",
+    "ALTER TABLE orders ADD COLUMN validation_contract TEXT",
+)
+
+MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2, 3: V3, 4: V4}
 
 #: Indexes added within a schema version: no table or column changes, so the version stays and
 #: a store opens with or without them, by code from before or after. Each is created on open

@@ -12,7 +12,8 @@ SPEC_COLUMNS = {
     "orders": "order_id cluster_id args_hash project repo kind pr title brief depends_on"
               " ci_checks test_cmd ci_timeout_min model effort bundle default_branch state"
               " reason lead_respawns main_pr main_pr_head synced_main_sha created_at"
-              " released_at paused_at cleaned_at updated_at vendor role_models role_efforts",
+              " released_at paused_at cleaned_at updated_at vendor role_models role_efforts"
+              " role_subclusters validation_contract",
     "tasks": "task_id order_id kind title brief state reason branch asked_from pr delivered_at"
              " created_at updated_at",
     "edges": "edge_id project kind from_type from_id to_type to_id paths state reason created_at",
@@ -79,15 +80,15 @@ def test_spec_indexes_and_uniques(conn):
 
 
 def test_schema_version_and_wal(conn):
-    assert schema.version(conn) == schema.SCHEMA_VERSION == 3
+    assert schema.version(conn) == schema.SCHEMA_VERSION == 4
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
 def test_migrate_is_idempotent_and_refuses_newer(conn):
-    assert schema.migrate(conn) == 3
+    assert schema.migrate(conn) == 4
     assert db.connect().execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 1
-    conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+    conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
     with pytest.raises(schema.SchemaTooNew):
         db.connect()
 
@@ -117,7 +118,67 @@ def test_additive_index_on_open_keeps_version_1_both_ways(conn, cluster_home):
     again = db.connect()
     names = {r[0] for r in again.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert "commands_order_verb" in names
-    assert schema.version(again) == schema.SCHEMA_VERSION == 3
-    assert schema.migrate(again) == 3  # nothing missing: a read only
+    assert schema.version(again) == schema.SCHEMA_VERSION == 4
+    assert schema.migrate(again) == 4  # nothing missing: a read only
     # older code returns early on version 1 and checks only tables and columns: unaffected
     assert _tables(again) == set(SPEC_COLUMNS)
+
+
+def _v3_store(path):
+    c = sqlite3.connect(path)
+    for statement in (*schema.V1, *schema.V2, *schema.V3):
+        c.execute(statement)
+    c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '3')")
+    c.execute("INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+              " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+              " VALUES ('o-v3', 'k-0000000a', 'h', 'p', 'a/b', 'work', 't', 'b', 45, 'main',"
+              " 'running', 1, 1)")
+    c.commit()
+    c.close()
+
+
+def _shape(c: sqlite3.Connection) -> dict[str, list[tuple]]:
+    tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'"
+                                      " AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    return {t: [tuple(r) for r in c.execute(f"PRAGMA table_info({t})")] for t in tables}
+
+
+def test_v3_store_migrates_to_v4_in_place_matching_fresh_schema(cluster_home, tmp_path):
+    path = home.db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _v3_store(path)
+    migrated = db.connect()
+    assert schema.version(migrated) == schema.SCHEMA_VERSION == 4
+    row = migrated.execute(
+        "SELECT role_subclusters, validation_contract FROM orders WHERE order_id = 'o-v3'"
+    ).fetchone()
+    assert tuple(row) == (None, None)
+    assert _shape(migrated) == _shape(db.connect(tmp_path / "fresh.db"))
+    assert schema.migrate(migrated) == 4
+
+
+def test_legacy_push_args_hash_preserved_across_v4_fields(conn):
+    from cluster import idempotency, orders
+
+    legacy = {
+        "order_id": "o-1", "project": "p", "repo": "acme/app", "default_branch": "main",
+        "title": "t", "brief": "b", "kind": "work", "pr": None, "depends_on": [],
+        "model": None, "effort": None, "ci_checks": ["ci"], "test_cmd": None,
+        "ci_timeout_min": 45, "bundle": None,
+    }
+    plain = orders.normalise(order_id="o-1", project="p", repo="acme/app",
+                             default_branch="main", title="t", brief="b", ci_checks=["ci"])
+    with_default = orders.normalise(order_id="o-1", project="p", repo="acme/app",
+                                    default_branch="main", title="t", brief="b", ci_checks=["ci"],
+                                    validation_contract="outer_owns_review")
+    assert plain.digest() == idempotency.args_hash(legacy)
+    assert with_default.digest() == plain.digest()
+    assert "role_subclusters" not in plain.hashed()
+    assert "validation_contract" not in plain.hashed()
+    with_sub = orders.normalise(order_id="o-1", project="p", repo="acme/app",
+                                default_branch="main", title="t", brief="b", ci_checks=["ci"],
+                                role_subclusters={"worker": True})
+    assert with_sub.digest() == idempotency.args_hash(
+        {**legacy, "role_subclusters": {"worker": True}})
+    assert orders.push(conn, plain)["ok"] is True
+    assert orders.push(conn, with_default)["duplicate"] is True

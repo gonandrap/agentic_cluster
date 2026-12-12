@@ -1388,4 +1388,4 @@ def test_the_existing_report_fields_are_unchanged_golden(conn, tmp_path, cli, wi
 
     same(golden, now, "report")
     added_top = set(now) - set(golden)
-    assert added_top == {"cost", "vendor"}
+    assert added_top == {"cost", "vendor", "role_subclusters", "validation_contract"}

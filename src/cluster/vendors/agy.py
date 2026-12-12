@@ -826,6 +826,8 @@ class Agy(Vendor):
     live_resume = True
     reports_per_call_usage = False
     explicit_cache_write = False
+    supports_subcluster = True
+    subagent_cost_mode = "folded_in_parent"
     verified_version = VERIFIED_VERSION
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
@@ -846,8 +848,8 @@ class Agy(Vendor):
         return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
                 "selftest_version": version, "selftest_guard": guard_hash()}
 
-    def verification(self, env: Mapping[str, str], start: bool = False
-                     ) -> tuple[str, str | None]:
+    def verification(self, env: Mapping[str, str], start: bool = False,
+                     *, subcluster: bool = False) -> tuple[str, str | None]:
         from .. import home
         from .agy_selftest import check, launch
 
@@ -890,13 +892,24 @@ class Agy(Vendor):
         g = guards.context(ident)
         effort = ctx.effort or bundle.roles[role]["effort"]
         model = ctx.model or self.role_model(bundle.roles[role]["model"])
+        note = ""
+        if (ctx.validation_contract is not None or ctx.allow_subcluster is not None
+                or ctx.worker_allow_subcluster is not None):
+            effective_allow = harness.resolve_allow_subcluster(
+                bundle.roles[role], ctx.allow_subcluster)
+            worker_allow = (ctx.worker_allow_subcluster
+                            if ctx.worker_allow_subcluster is not None
+                            else harness.resolve_allow_subcluster(bundle.roles["worker"]))
+            note = harness.validation_contract_note(
+                role, ctx.validation_contract, effective_allow,
+                worker_allow_subcluster=worker_allow)
         spec = {"vendor": self.name, "role": role, "session_id": ctx.session_id,
                 "cluster_id": g.cluster_id, "cluster_home": ctx.cluster_home,
                 "user_home": ctx.home, "branch": ctx.branch, "cwd": g.own[0],
                 "cluster_bin": ctx.cluster_bin, "guard": guard,
                 "model": model if self.check_model(model) else DEFAULT_MODEL,
                 "effort": effort if effort in EFFORTS else "high",
-                "system_prompt": bundle.agents[role].prompt + ROLE_NOTE,
+                "system_prompt": bundle.agents[role].prompt + note + ROLE_NOTE,
                 "dir": str(session_dir(ctx.cluster_home, g.cluster_id, ctx.session_id)),
                 "transcript": str(transcript_path(ctx.cluster_home, g.cluster_id,
                                                   ctx.session_id))}
