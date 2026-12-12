@@ -235,6 +235,7 @@ RULES: dict[str, str] = {
     "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
                      ".agents, .agent, _agents, _agent; for an agy session also the skill "
                      "roots other CLIs own: .claude/skills, ...; codex: .codex)",
+    "patch_unreadable": "a file patch whose files the guard cannot read",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -327,6 +328,9 @@ class Context:
     #: `harness.SHELL_VARS` names the guard has no value for and the vendor does not scrub:
     #: a word using one is refused
     shell_unknown: tuple[str, ...] = ()
+    #: Programs the session's vendor runs as a file patch (`VendorFacts.shell_patch`; a vendor
+    #: the guard has no facts for: every vendor's): each file a patch names is a write
+    patch_programs: tuple[str, ...] = ()
 
     @property
     def variables(self) -> dict[str, str]:
@@ -425,6 +429,8 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
                        if k not in unset and env.get(k, "").startswith("/"))
     shell_unknown = tuple(k for k in harness.SHELL_VARS
                           if k not in unset and k not in dict(shell_vars))
+    patch_programs = facts.shell_patch if facts is not None else tuple(dict.fromkeys(
+        p for f in harness.VENDOR_FACTS.values() for p in f.shell_patch))
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -436,10 +442,77 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
-        shell_unknown=shell_unknown,
+        shell_unknown=shell_unknown, patch_programs=patch_programs,
         tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found)
 
 
+
+
+#: The patch format's markers, exactly (Codex 0.174.0's `apply_patch` grammar, the one its
+#: tool description gives the model). Codex's own parser is more lenient (it trims a line
+#: before matching a marker): every form other than this one is refused, never read
+_PATCH_HEADER = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (\S(?:.*\S)?)")
+_PATCH_HUNK_LINE = re.compile(r"(?:[+\- ].*|@@|@@ .+)")
+
+
+def _patch_targets(body: str) -> tuple[list[tuple[bool, str]], str | None]:
+    """(removed, path) for every file a patch names, or why the guard cannot read it. Exact or
+    refused: the canonical form only (`_PATCH_HEADER`), with `*** Begin Patch` the first line
+    and `*** End Patch` the last (one final newline allowed); an added file's lines all `+`;
+    an update's lines `+`, `-`, ` `, `@@` or `*** End of File`, `*** Move to:` only right after
+    its header; any other line, a line that is a marker once trimmed (` *** Add File: x`),
+    a carriage return, an undecodable byte, or no file at all: unreadable"""
+    if "\r" in body or "\ufffd" in body:
+        return [], "a carriage return or an undecodable byte"
+    text = body[:-1] if body.endswith("\n") else body
+    lines = text.split("\n")
+    if len(lines) < 2 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        return [], "not framed by *** Begin Patch and *** End Patch"
+    targets: list[tuple[bool, str]] = []
+    # "": start; "add": after Add File; "update": after Update File (Move to allowed next);
+    # "moved": after Move to; "change": after a hunk line; "delete": after Delete File;
+    # "eof": after *** End of File
+    state = ""
+    added = 0
+    for n, line in enumerate(lines[1:-1], 2):
+        m = _PATCH_HEADER.fullmatch(line)
+        if m and m.group(1) != "Move to":
+            if state == "add" and not added:
+                return [], f"line {n}: an added file with no line"
+            if state in ("update", "moved"):
+                return [], f"line {n}: an updated file with no hunk line"
+            kind, path = m.group(1), m.group(2)
+            if len(path) > 4096:
+                return [], f"line {n}: path too long"
+            targets.append((kind == "Delete File", path))
+            state = {"Add File": "add", "Update File": "update", "Delete File": "delete"}[kind]
+            added = 0
+        elif m:
+            if state != "update":
+                return [], f"line {n}: *** Move to: not right after *** Update File:"
+            path = m.group(2)
+            if len(path) > 4096:
+                return [], f"line {n}: path too long"
+            targets.append((False, path))
+            state = "moved"
+        elif line.lstrip().startswith("***"):
+            if line == "*** End of File" and state == "change":
+                state = "eof"
+                continue
+            return [], f"line {n}: a marker the guard does not read exactly ({line[:80]!r})"
+        elif state == "add" and line.startswith("+"):
+            added += 1
+        elif state in ("update", "moved", "change") and _PATCH_HUNK_LINE.fullmatch(line):
+            state = "change"
+        else:
+            return [], f"line {n}: not a line of the patch format ({line[:80]!r})"
+    if state == "add" and not added:
+        return [], "an added file with no line"
+    if state in ("update", "moved"):
+        return [], "an updated file with no hunk line"
+    if not targets:
+        return [], "no file"
+    return targets, None
 
 
 def _at_or_above_top(p: str, ctx: "Context") -> bool:
@@ -1921,6 +1994,36 @@ class _Checker:
             return Refusal("cluster_not_simple")
         return None
 
+    def patch(self, prog: str, args: list[Word], cmd: Command, cwd: str) -> Refusal | None:
+        """A file patch the vendor applies itself (`ctx.patch_programs`): its body is one plain
+        argument or one quoted (unexpanded) here-document, with no input redirection; every file
+        it adds, updates, deletes or moves to is judged as a write from `cwd`. Any other form
+        or body the guard cannot read is refused"""
+        if any(r.op in ("<", "<<<", "<&", "<>") for r in cmd.redirects):
+            return Refusal("patch_unreadable", f"{prog}: input redirection")
+        if len(args) == 1 and not cmd.heredocs:
+            if not _plain(args[0]):
+                return Refusal("patch_unreadable", f"{prog}: argument is not a plain word")
+            body = args[0].text
+        elif not args and len(cmd.heredocs) == 1:
+            if len(cmd.heredoc_live) != 1 or cmd.heredoc_live[0] != "":
+                return Refusal("patch_unreadable", f"{prog}: an unquoted here-document")
+            body = cmd.heredocs[0]
+        else:
+            return Refusal("patch_unreadable", f"{prog}: not one argument or one here-document")
+        if OPAQUE in body:
+            return Refusal("patch_unreadable", f"{prog}: a body the guard cannot read")
+        targets, why = _patch_targets(body)
+        if why is not None:
+            return Refusal("patch_unreadable", f"{prog}: {why}")
+        for removed, path in targets:
+            if OPAQUE in cwd and not path.startswith("/"):
+                return Refusal("patch_unreadable", f"{prog}: working directory is not known")
+            refusal = self.write_target(Word(path, path), cwd, removed=removed)
+            if refusal:
+                return refusal
+        return None
+
     def write_target(self, w: Word, cwd: str, removed: bool = False) -> Refusal | None:
         """`removed`: the path goes away (`rm`, `rmdir`, `unlink`, `git rm`, a move's
         source), so removing a vendor root is allowed; creating one never is"""
@@ -2248,6 +2351,8 @@ class _Checker:
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
+        if prog in ctx.patch_programs:
+            return self.patch(prog, args, cmd, cwd), cwd
         if prog == "claude" or "claude/versions/" in _fold(head.text):
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
