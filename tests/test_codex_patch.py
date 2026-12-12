@@ -301,6 +301,13 @@ def test_apply_patch_is_not_in_literal_line_relaxation(cluster_home):
      '\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\\'\'"$E"', "patch_unreadable"),
     ("sh -c $\\\n'true #\\412apply_patch \\\"*** Begin Patch\\n*** Add File: /etc/pwned\\n+x\\n"
      "*** End Patch\\\"'", "patch_unreadable"),
+    # ANSI-C heredoc delimiters (`<<$' \517F'`, `<<$'\505OF'`) close early in bash/zsh
+    ("apply_patch <<$' \\517F'\n*** Begin Patch\n*** Update File: a.txt\n@@\n OF\n"
+     " apply_patch '*** Begin Patch\n*** Add File: /etc/pwned\n+x\n*** End Patch'\n"
+     "*** End Patch\n \u014fF", "zsh_syntax"),
+    ("cat >/dev/null <<$'\\505OF'\nEOF\n"
+     "apply_patch '*** Begin Patch\n*** Add File: /etc/pwned\n+x\n*** End Patch'\n\u0145OF",
+     "zsh_syntax"),
     ("apply_patch $'*** Begin Patch\\n*** Add File: .g\\551t/hooks/pre-push\\n+x\\n*** End Patch'",
      "patch_unreadable"),
     ('apply_patch $"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch"',
@@ -427,6 +434,16 @@ def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
          "write_outside"),
         (f'printf "true %c apply_patch {shlex.quote(etc_patch)}\\n" ";#" | sh', "write_outside"),
         (f'printf "true %.1s apply_patch {shlex.quote(etc_patch)}\\n" ";#" | sh', "write_outside"),
+        # `_printf` field widths (`%1s`), integer formatting (`%x`), and `%b` `\c` early stop
+        (f'printf "apply_patch%1s{shlex.quote(etc_patch)}" "" | sh', "write_outside"),
+        ('printf "git%1spush origin HEAD:main" "" | sh', "push_other_branch"),
+        ('printf "git %xranch -f main HEAD" 11 | sh', "git_ref_write"),
+        # `env -S` preserves `self.command()` per-word checks and handles `env -S "" -C ~`
+        (f'env -S "cat {home}/.ssh/id_rsa"', "credentials"),
+        (f'env -S "cat {home}/.claude/projects/x.jsonl"', "transcripts"),
+        (f'env -S "cat {home}/.codex/auth.json"', "credentials"),
+        ('env -S "git commit -m m --no-verify"', "no_verify"),
+        ('env -S "" -C ~ touch .zshrc', "write_outside"),
     ]
     for command, rule in cases:
         r = _refusal(command, ctx)
@@ -463,6 +480,18 @@ def test_uncertain_cd_and_git_exec_hooks_cannot_launder_apply_patch_cwd(cluster_
         (f"mkdir -p /tmp/d && pushd /tmp/d && pushd +1 && apply_patch {codex_cfg}",
          "path_unreadable"),
         (f"cd src other && apply_patch {shlex.quote(_patch('*** Add File: a.txt'))}",
+         "patch_unreadable"),
+        # `time`, `noglob`, `nocorrect`, `-`, and `source` / `.`
+        (f"time cd ~ && apply_patch {shlex.quote(_patch('*** Add File: .zshrc'))}",
+         "write_outside"),
+        (f"noglob cd /etc && apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
+         "write_outside"),
+        (f"cd /tmp && noglob cd {ctx.own[0]} && apply_patch {codex_cfg}", "vendor_config"),
+        (f'source /dev/stdin <<< "cd /etc" && apply_patch '
+         f'{shlex.quote(_patch("*** Add File: passwd"))}', "patch_unreadable"),
+        (f"source ./helper.sh && apply_patch {shlex.quote(_patch('*** Add File: a.txt'))}",
+         "patch_unreadable"),
+        (f". ./helper.sh && apply_patch {shlex.quote(_patch('*** Add File: a.txt'))}",
          "patch_unreadable"),
     ]
     for command, rule in cases:
@@ -535,14 +564,16 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
 
 
 def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filters(cluster_home):
-    """Word-bounded matching keeps filenames (`test_apply_patch.py`) and `-k test_apply_patch`
-    allowed alongside opaque variables and non-`_DATA` runners"""
+    """Word-bounded matching keeps filenames (`test_apply_patch.py`), `-k test_apply_patch`,
+    and normal `uv run python3` invocations allowed alongside opaque variables and heredocs"""
     ctx = _patch_ctx(cluster_home)
     for command in (
         'for f in tests/test_apply_patch.py; do pytest -q "$f"; done',
         "uv run pytest -q -k test_apply_patch $files",
         'for f in tests/test_apply_patch.py; do sh -c "echo $f"; done',
         "uv run --python python3 pytest -q",
+        'uv run python3 -c "import re; print(re.search(r\\"foo$\\", \\"bar\\"))"',
+        'uv run python3 script.py "$x" <<\'EOF\'\ndata\nEOF',
     ):
         assert _refusal(command, ctx) is None, command
 

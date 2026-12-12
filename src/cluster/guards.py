@@ -1897,7 +1897,8 @@ def _split_env_s(s: str) -> list[Word] | None:
         nonlocal started
         if started:
             text = "".join(buf)
-            words.append(Word(text, text))
+            raw = text if OPAQUE in text else "'" + text.replace("'", "'\"'\"'") + "'"
+            words.append(Word(text, raw, live="" if OPAQUE not in text else None))
             buf.clear()
             started = False
 
@@ -2041,25 +2042,29 @@ def _ruled_program(text: str) -> bool:
 
 
 _ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|0?[0-7]{1,3}"
-                     r"|[abefnrtv\\'\"])")
+                     r"|[abcefnrtv\\'\"])")
 #: In a `printf` format string, octal escapes take at most 3 digits (`\0120` is `\n` + `0`)
+#: and `\c` is not an early-stop escape
 _PRINTF_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}"
                             r"|[abefnrtv\\'\"])")
 _SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r": "\r",
                    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"'}
 
 
-def decode_escapes(text: str, *, printf_fmt: bool = False) -> str:
-    """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`: octal
-    and `\\x` emit single bytes (octal wrapping mod 256, as printf and echo -e do), then
-    decoded as UTF-8 with replacement (`\\ufffd` on invalid bytes)"""
+def _decode_escapes_inner(text: str, *, printf_fmt: bool = False) -> tuple[str, bool]:
+    """Decode printf / `echo -e` escapes into (text, stopped_by_backslash_c)"""
     rx = _PRINTF_ESCAPE if printf_fmt else _ESCAPE
     buf = bytearray()
     pos = 0
+    stopped = False
     for m in rx.finditer(text):
         if m.start() > pos:
             buf += text[pos:m.start()].encode("utf-8", errors="replace")
         e = m.group(1)
+        if e == "c":
+            stopped = True
+            pos = len(text)
+            break
         if e[0] == "x":
             buf.append(int(e[1:], 16) & 0xFF)
         elif e[0] in "uU":
@@ -2073,48 +2078,101 @@ def decode_escapes(text: str, *, printf_fmt: bool = False) -> str:
         pos = m.end()
     if pos < len(text):
         buf += text[pos:].encode("utf-8", errors="replace")
-    return buf.decode("utf-8", errors="replace")
+    return buf.decode("utf-8", errors="replace"), stopped
 
 
-_FMT_SPEC = re.compile(r"(%[-+ #0-9.*]*[sdbqcixXu%])")
+def decode_escapes(text: str, *, printf_fmt: bool = False) -> str:
+    """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`: octal
+    and `\\x` emit single bytes (octal wrapping mod 256, as printf and echo -e do), then
+    decoded as UTF-8 with replacement (`\\ufffd` on invalid bytes)"""
+    return _decode_escapes_inner(text, printf_fmt=printf_fmt)[0]
+
+
+_FMT_SPEC = re.compile(r"%(%|([-+ #0]*)(\*|\d*)(?:\.(\*|\d*))?([sdbqcixXu])|.)")
+
+
+def _parse_printf_int(value: str) -> int | None:
+    """POSIX `printf` integer argument: decimal, `0`-octal, `0x`-hex, or `'c`/`\"c` char code"""
+    s = value.strip()
+    if not s:
+        return 0
+    if len(s) >= 2 and s[0] in ("'", '"'):
+        return ord(s[1])
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
 
 
 def _printf(fmt: str, args: list[str]) -> str | None:
-    """What `printf fmt args...` prints, repeating `fmt` for excess args and modelling `%c`,
-    `%q`, and `%.Ns`/`%.Nb` precision truncation; None on dynamic `*` or positional `%n$`"""
+    """What `printf fmt args...` prints, repeating `fmt` for excess args and modelling field
+    widths, `%c`, `%q`, `%.Ns`/`%.Nb`, `%b` `\\c` stop, and integer `%d`/`%i`/`%u`/`%x`/`%X`;
+    None on dynamic `*`, positional `%n$`, or unsupported `%` specifiers"""
     decoded = decode_escapes(fmt, printf_fmt=True)
     if re.search(r"%[1-9]\d*\$", decoded):
         return None
-    pieces = _FMT_SPEC.split(decoded)
-    has_conv = any(p.startswith("%") and len(p) > 1 and p != "%%" for p in pieces)
+    matches = list(_FMT_SPEC.finditer(decoded))
+    has_conv = any(m.group(1) != "%" for m in matches)
     out: list[str] = []
     k = 0
     while True:
         start_k = k
-        for piece in pieces:
-            if piece.startswith("%") and len(piece) > 1:
-                if piece == "%%":
-                    out.append("%")
-                    continue
-                if "*" in piece:
-                    return None
-                value = args[k] if k < len(args) else ""
-                k += 1
-                conv = piece[-1]
-                if conv == "b":
-                    value = decode_escapes(value)
-                elif conv == "c":
-                    value = value[:1]
-                elif conv == "q":
-                    value = (re.sub(r"([^A-Za-z0-9_@%+=:,./-])", r"\\\1", value)
-                             if value else "''")
-                m = re.search(r"\.(\d*)", piece)
-                if m and conv in ("s", "b", "c"):
-                    prec = int(m.group(1)) if m.group(1) else 0
-                    value = value[:prec]
-                out.append(value)
+        pos = 0
+        stopped = False
+        for m in matches:
+            if m.start() > pos:
+                out.append(decoded[pos:m.start()])
+            pos = m.end()
+            if m.group(1) == "%":
+                out.append("%")
+                continue
+            conv = m.group(5)
+            if conv is None or m.group(3) == "*" or m.group(4) == "*":
+                return None  # unknown specifier or dynamic `*` width/precision
+            flags = m.group(2) or ""
+            width = int(m.group(3)) if m.group(3) else 0
+            prec = (int(m.group(4)) if m.group(4) else 0) if m.group(4) is not None else None
+            value = args[k] if k < len(args) else ""
+            k += 1
+            if conv == "b":
+                val, stopped = _decode_escapes_inner(value)
+                if prec is not None:
+                    val = val[:prec]
+            elif conv == "s":
+                val = value[:prec] if prec is not None else value
+            elif conv == "c":
+                val = value[:1]
+                if prec is not None:
+                    val = val[:prec]
+            elif conv == "q":
+                val = (re.sub(r"([^A-Za-z0-9_@%+=:,./-])", r"\\\1", value)
+                       if value else "''")
             else:
-                out.append(piece)
+                num = _parse_printf_int(value)
+                if num is None:
+                    return None
+                if conv == "u" and num < 0:
+                    num &= (1 << 64) - 1
+                neg = num < 0 and conv in ("d", "i")
+                sign = "-" if neg else ("+" if "+" in flags else (" " if " " in flags else ""))
+                mag = abs(num) if conv in ("d", "i") else (num & ((1 << 64) - 1))
+                prefix = ""
+                if "#" in flags and mag != 0 and conv in ("x", "X"):
+                    prefix = "0x" if conv == "x" else "0X"
+                digits = f"{mag:x}" if conv == "x" else (f"{mag:X}" if conv == "X" else f"{mag:d}")
+                if prec is not None:
+                    digits = "" if prec == 0 and mag == 0 else digits.zfill(prec)
+                if "0" in flags and "-" not in flags and prec is None and width > len(
+                        sign) + len(prefix) + len(digits):
+                    digits = digits.zfill(width - len(sign) - len(prefix))
+                val = sign + prefix + digits
+            if width > len(val):
+                val = val.ljust(width) if "-" in flags else val.rjust(width)
+            out.append(val)
+            if stopped:
+                return "".join(out)
+        if pos < len(decoded):
+            out.append(decoded[pos:])
         if not has_conv or k >= len(args) or k == start_k:
             break
     return "".join(out)
@@ -2146,12 +2204,15 @@ def _printed_variants(cmd: Command) -> list[str] | None:
         text = " ".join(args)
         nl = "\n" if newline else ""
         if escapes is True:
-            return [decode_escapes(text) + nl]
+            dec, stopped = _decode_escapes_inner(text)
+            return [dec + ("" if stopped else nl)]
         if escapes is False or "\\" not in text:
             return [text + nl]
         # no `-e`/`-E`: bash prints literally, zsh decodes escapes; judge both
-        decoded = decode_escapes(text)
-        return [decoded + nl, text + nl] if decoded != text else [text + nl]
+        dec, stopped = _decode_escapes_inner(text)
+        dec_out = dec + ("" if stopped else nl)
+        lit_out = text + nl
+        return [dec_out, lit_out] if dec_out != lit_out else [lit_out]
     if prog == "printf":
         if args[:1] == ["--"]:
             args = args[1:]
@@ -2231,6 +2292,17 @@ class _Checker:
             rule = mention_rule(src, self.ctx) or (
                 "cluster_not_simple" if re.search(r"\bcluster\b", src) else None)
             return Refusal(rule, f"unparsed: {e}") if rule else None
+        # a `$'...'` / `$"..."` here-document delimiter decodes differently in zsh/bash vs
+        # hook_shell (octal >377 wraps mod 256), closing early to expose smuggled commands
+        if any(c.heredocs for c in parsed.commands):
+            hdr = src
+            for c in parsed.commands:
+                for h in c.heredoc_src:
+                    if h:
+                        hdr = hdr.replace(h, "")
+            if re.search(r"<<-?\s*(?:(?:'[^']*'|\"[^\"]*\"|\\.|[^\s;&|()])*\$['\"])",
+                         hdr.replace("\\\n", "")):
+                return Refusal("zsh_syntax", "a `$'...'` or `$\"...\"` here-document delimiter")
         # substitutions first: what they run is named more precisely than the outer word
         outer_dq = self.saw_dollar_quote
         self.saw_dollar_quote = outer_dq or _parsed_has_dollar_quote(
@@ -2752,17 +2824,20 @@ class _Checker:
                     if not split_words and not rest:
                         return None, cwd
                     target_words = [*split_words, *rest]
-                    if split_words and split_words[0].text.startswith("-"):
+                    if target_words[0].text.startswith("-"):
                         if any(_abbrev_of(w.text, ("--split-string",))
                                or ((sh := _short_arg_opt(w.text, env_short_takes)) is not None
                                    and sh[0] == "S") for w in split_words):
                             return Refusal("generated_code", "nested env -S"), cwd
-                        target_words = [Word("env", "env"), *target_words]
+                        target_words = [Word("env", "env", live=""), *target_words]
+                    if depth >= MAX_DEPTH:
+                        return Refusal("too_deep"), cwd
+                    sub_cmd = Command(target_words, cmd.redirects, cmd.heredocs,
+                                      cmd.heredoc_live, cmd.heredoc_src)
                     prev_gen = self.from_generated
                     self.from_generated = True
                     try:
-                        refusal, _ = self.program(target_words, cmd, sub_cwd, depth, True,
-                                                  tail_opaque)
+                        refusal, _ = self.command(sub_cmd, sub_cwd, depth + 1)
                         return refusal, cwd
                     finally:
                         self.from_generated = prev_gen
@@ -2808,7 +2883,7 @@ class _Checker:
             try:
                 refusal, new_cwd = self.program(sub_args, sub_cmd, sub_cwd, depth, True,
                                                 tail_opaque or prog == "xargs")
-                if prog == "builtin":
+                if prog in ("builtin", "time", "noglob", "nocorrect", "-"):
                     return refusal, new_cwd
                 if prog == "command" and new_cwd != cwd:
                     if cwd not in self.uncertain_cwds:
@@ -2844,7 +2919,8 @@ class _Checker:
                             return refusal, cwd
             return None, cwd
         if prog in _SHELLS:
-            return self.shell_program(prog, args, cmd, cwd, depth, tail_opaque), cwd
+            refusal = self.shell_program(prog, args, cmd, cwd, depth, tail_opaque)
+            return refusal, (OPAQUE if prog in ("source", ".") else cwd)
         if _INTERPRETERS.fullmatch(prog):
             return self.interpreter(prog, args, cmd), cwd
 
@@ -2999,6 +3075,8 @@ class _Checker:
                     refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
                     if refusal:
                         return refusal
+                    j_base = _fold(posixpath.basename(w.text)) if not w.opaque else ""
+                    j_interp = bool(_INTERPRETERS.fullmatch(j_base))
                     for k in range(j + 1, len(args)):
                         ak = args[k]
                         if ak.opaque and OPAQUE in ak.text:
@@ -3010,7 +3088,7 @@ class _Checker:
                                     or self._patch_hint(self.top_src)
                                     or self._patch_hint(rest_text)
                                     or (self.ctx.patch_programs and (
-                                        bool(cmd.heredocs)
+                                        any(cmd.heredoc_live)
                                         or any(r.op == "<<<" for r in cmd.redirects)))):
                                 refusal = self.opaque_program(args[k:], cmd, cwd, depth, False)
                                 if refusal:
@@ -3023,10 +3101,11 @@ class _Checker:
                             refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
                             if refusal:
                                 return refusal
-                        elif ((self._patch_hint(ak.text)
-                               or self._patch_hint(re.sub(r"['\"\\]", "", ak.text))
-                               or (self.ctx.patch_programs
-                                   and any(t in ak.text for t in ("$(", "`", "$"))))
+                        elif (not (j_interp and args[k - 1].text in _CODE_FLAGS)
+                              and (self._patch_hint(ak.text)
+                                   or self._patch_hint(re.sub(r"['\"\\]", "", ak.text))
+                                   or (self.ctx.patch_programs
+                                       and bool(re.search(r"\$\(|\$\{?[_A-Za-z]|`", ak.text))))
                               and (re.search(r"[\s;&|`]", ak.text)
                                    or (ak.opaque and "$(" in ak.raw))):
                             refusal = self.text(ak.text, cwd, depth, ak.raw)
