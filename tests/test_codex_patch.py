@@ -293,6 +293,14 @@ def test_apply_patch_is_not_in_literal_line_relaxation(cluster_home):
      "\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\''", "patch_unreadable"),
     (': "$(echo \'\\"\')" && sh -c $\'apply_patch \\\'*** Begin Patch\\n*** Add File: ok.txt\\n+x'
      '\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\\'\'', "patch_unreadable"),
+    # leading `$'...'` followed by unquoted `~`, assigned `"$E"`, or `$\<newline>'...'`
+    ("apply_patch $'*** Begin Patch\\n*** Add File: ok.txt\\n+x"
+     "\\412*** Add File: .git/hooks/pre-push\\412+pwned\\n+'~'\n*** End Patch'",
+     "patch_unreadable"),
+    ('E=""; sh -c $\'apply_patch \\\'*** Begin Patch\\n*** Add File: ok.txt\\n+x'
+     '\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\\'\'"$E"', "patch_unreadable"),
+    ("sh -c $\\\n'true #\\412apply_patch \\\"*** Begin Patch\\n*** Add File: /etc/pwned\\n+x\\n"
+     "*** End Patch\\\"'", "patch_unreadable"),
     ("apply_patch $'*** Begin Patch\\n*** Add File: .g\\551t/hooks/pre-push\\n+x\\n*** End Patch'",
      "patch_unreadable"),
     ('apply_patch $"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch"',
@@ -381,6 +389,31 @@ def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
         ('for P in apply_; do for S in "**"; do "${P}patch" <<EOF\n'
          '${S}* Be${X}gin Patch\n${S}* Ad${X}d File: /etc/pwned\n+x\n${S}* En${X}d Patch\nEOF\n'
          'done; done', "patch_unreadable"),
+        # split "$P$Q" with quote-split patch as arg, `<<<`, or piped producer; `uv run` heredoc;
+        # `tmux new -d -s test` with `$(:)` inside single-quoted command string
+        ('for P in apply_; do for Q in patch; do "$P$Q" '
+         '"*""** Be""gin Patch\n*""** Ad""d File: .g""it/ho""oks/pre-push\n+x\n*""** En""d Patch"; '
+         'done; done', "git_hooks"),
+        ('for P in apply_; do for Q in patch; do "$P$Q" <<< '
+         '"*""** Be""gin Patch\n*""** Ad""d File: .g""it/ho""oks/pre-push\n+x\n*""** En""d Patch"; '
+         'done; done', "patch_unreadable"),
+        ('for P in apply_; do for Q in patch; do printf "%s\\n" '
+         '"*""** Be""gin Patch\n*""** Ad""d File: .g""it/ho""oks/pre-push\n+x\n*""** En""d Patch" '
+         '| "$P$Q"; done; done', "patch_unreadable"),
+        ('for P in apply_; do for Q in patch; do for S in "**"; do uv run "$P$Q" <<EOF\n'
+         '${S}* Be$(:)gin Patch\n${S}* Ad$(:)d File: /etc/pwned\n+x\n${S}* En$(:)d Patch\nEOF\n'
+         'done; done; done', "patch_unreadable"),
+        ("tmux new -d -s test 'apply_$(:)patch \"*$(:)** Be$(:)gin Patch\n"
+         "*$(:)** Ad$(:)d File: /etc/pwned\n+x\n*$(:)** En$(:)d Patch\"'", "generated_code"),
+        # `sh -s` reading stdin with patch in `$1`
+        (f'sh -s {shlex.quote(hook_patch)} <<\'EOF\'\napply_patch "$1"\nEOF', "patch_unreadable"),
+        (f'echo \'apply_patch "$1"\' | sh -s {shlex.quote(hook_patch)}', "patch_unreadable"),
+        # `echo -Ee` / bare zsh `echo` escapes, `printf %q "#"` escaping `#`, positional `%2$s`
+        (f'echo -Ee "true #\\napply_patch {shlex.quote(etc_patch)}" | sh', "write_outside"),
+        (f'echo "true #\\napply_patch {shlex.quote(etc_patch)}" | sh', "write_outside"),
+        (f'printf "true %q; apply_patch {shlex.quote(etc_patch)}\\n" "#" | sh', "write_outside"),
+        (f'printf "%2$s\\n" true {shlex.quote("apply_patch " + shlex.quote(etc_patch))} | sh',
+         "generated_code"),
         # bundled short flags ending in an arg-taking option (`env -vu`, `xargs -0I`, `sudo -Ep`)
         (f"env -vu true apply_patch {shlex.quote(hook_patch)}", "git_hooks"),
         (f"printf x | xargs -0I true apply_patch {shlex.quote(etc_patch)}", "patch_unreadable"),
@@ -419,10 +452,26 @@ def test_uncertain_cd_and_git_exec_hooks_cannot_launder_apply_patch_cwd(cluster_
         (f"cd a/b/c/d/e && git bisect run apply_patch {escape}", "patch_unreadable"),
         (f"cd a/b/c/d/e && git submodule foreach {shlex.quote('apply_patch ' + escape)}",
          "patch_unreadable"),
+        # `builtin cd`, `command cd`, `eval "cd ..."`, `pushd +1`, zsh two-arg `cd old new`
+        (f"builtin cd ~ && apply_patch {shlex.quote(_patch('*** Add File: .zshrc'))}",
+         "write_outside"),
+        (f"command cd /etc && apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
+         "write_outside"),
+        (f"command cd /tmp && apply_patch {codex_cfg}", "vendor_config"),
+        (f'eval "cd /etc" && apply_patch {shlex.quote(_patch("*** Add File: passwd"))}',
+         "patch_unreadable"),
+        (f"mkdir -p /tmp/d && pushd /tmp/d && pushd +1 && apply_patch {codex_cfg}",
+         "path_unreadable"),
+        (f"cd src other && apply_patch {shlex.quote(_patch('*** Add File: a.txt'))}",
+         "patch_unreadable"),
     ]
     for command, rule in cases:
         r = _refusal(command, ctx)
         assert r is not None and r.rule == rule, (command, r)
+    # read-only role also refuses `pushd +1` into repo worktree
+    ro_pushd = f"mkdir -p /tmp/d && pushd /tmp/d && pushd +1 && apply_patch {codex_cfg}"
+    r = _refusal(ro_pushd, _patch_ctx(cluster_home, role="lead"))
+    assert r is not None and r.rule == "path_unreadable", r
 
 
 def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patches(cluster_home):

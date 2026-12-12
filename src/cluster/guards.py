@@ -1844,28 +1844,40 @@ def _word_has_dollar_quote(raw: str) -> bool:
     return False
 
 
-def _parsed_has_dollar_quote(commands: list[Command], src: str) -> bool:
+def _parsed_has_dollar_quote(commands: list[Command], src: str, seeds: Mapping[str, str],
+                             untracked: frozenset[str]) -> bool:
     """Whether any parsed word in `commands` used `$'...'` (ANSI-C quoting) or `$"..."` (locale
-    translation). Operates on `hook_shell.parse`'s isolated words so comments, heredoc bodies,
-    and double-quoted `$(...)` can never desynchronize quote parity"""
+    translation), including `\\<newline>` between `$` and the quote. Operates on
+    `hook_shell.parse`'s isolated words so comments, heredoc bodies, and double-quoted `$(...)`
+    can never desynchronize quote parity"""
+    if re.search(r"\$(?:\\\n)+['\"]", src):
+        return True
     if "$'" not in src and '$"' not in src:
         return False
+    local_vars = {k: v for k, v in seeds.items() if k not in untracked}
     for cmd in commands:
         for w in [*cmd.words, *(r.target for r in cmd.redirects)]:
             if (not w.raw and w.text) or _word_has_dollar_quote(w.raw):
                 return True
             if w.raw.startswith('"') and f"${w.raw}" in src:
                 return True
-            if not w.opaque and w.live == "" and "~" not in w.raw and w.raw:
+            if w.raw and not w.elements:
                 # `hook_shell` sets `word_start` after a leading `$'...'` segment, so `w.raw`
                 # drops that prefix and no longer re-parses to `w.text`
                 try:
-                    reparsed = parse(w.raw)
+                    reparsed = parse(w.raw, local_vars, untracked)
                 except (ParseError, ZshSyntax):
                     return True
                 if (len(reparsed.commands) != 1 or len(reparsed.commands[0].words) != 1
                         or reparsed.commands[0].words[0].text != w.text):
                     return True
+        if cmd.words and all(assignment(w.text) for w in cmd.words):
+            for w in cmd.words:
+                name, value = assignment(w.text) or ("", "")
+                if OPAQUE in value or name in untracked:
+                    local_vars.pop(name, None)
+                else:
+                    local_vars[name] = value
     return False
 
 
@@ -2068,9 +2080,12 @@ _FMT_SPEC = re.compile(r"(%[-+ #0-9.*]*[sdbqcixXu%])")
 
 
 def _printf(fmt: str, args: list[str]) -> str | None:
-    """What `printf fmt args...` prints, repeating `fmt` for excess args and modelling `%c`
-    and `%.Ns`/`%.Nb` precision truncation; None on dynamic `*` width/precision"""
-    pieces = _FMT_SPEC.split(decode_escapes(fmt, printf_fmt=True))
+    """What `printf fmt args...` prints, repeating `fmt` for excess args and modelling `%c`,
+    `%q`, and `%.Ns`/`%.Nb` precision truncation; None on dynamic `*` or positional `%n$`"""
+    decoded = decode_escapes(fmt, printf_fmt=True)
+    if re.search(r"%[1-9]\d*\$", decoded):
+        return None
+    pieces = _FMT_SPEC.split(decoded)
     has_conv = any(p.startswith("%") and len(p) > 1 and p != "%%" for p in pieces)
     out: list[str] = []
     k = 0
@@ -2090,6 +2105,9 @@ def _printf(fmt: str, args: list[str]) -> str | None:
                     value = decode_escapes(value)
                 elif conv == "c":
                     value = value[:1]
+                elif conv == "q":
+                    value = (re.sub(r"([^A-Za-z0-9_@%+=:,./-])", r"\\\1", value)
+                             if value else "''")
                 m = re.search(r"\.(\d*)", piece)
                 if m and conv in ("s", "b", "c"):
                     prec = int(m.group(1)) if m.group(1) else 0
@@ -2102,8 +2120,9 @@ def _printf(fmt: str, args: list[str]) -> str | None:
     return "".join(out)
 
 
-def _printed(cmd: Command) -> str | None:
-    """The literal text `cmd` prints, decoded; None when it is not a literal printer"""
+def _printed_variants(cmd: Command) -> list[str] | None:
+    """Every literal text `cmd` may print (bash vs zsh `echo` default escapes when neither `-e`
+    nor `-E` is given); None when `cmd` is not a literal printer"""
     words = cmd.words
     if not words or any(OPAQUE in w.text for w in words):
         return None
@@ -2113,20 +2132,33 @@ def _printed(cmd: Command) -> str | None:
     prog = posixpath.basename(words[0].text)
     args = [w.text for w in words[1:]]
     if prog == "echo":
-        escapes, newline = False, True
+        escapes: bool | None = None
+        newline = True
         while args and re.fullmatch(r"-[neE]+", args[0]):
-            escapes = escapes or ("e" in args[0] and "E" not in args[0])
-            newline = newline and ("n" not in args[0])
+            for ch in args[0][1:]:
+                if ch == "n":
+                    newline = False
+                elif ch == "e":
+                    escapes = True
+                elif ch == "E":
+                    escapes = False
             args = args[1:]
         text = " ".join(args)
-        text = decode_escapes(text) if escapes else text
-        return text + ("\n" if newline else "")
+        nl = "\n" if newline else ""
+        if escapes is True:
+            return [decode_escapes(text) + nl]
+        if escapes is False or "\\" not in text:
+            return [text + nl]
+        # no `-e`/`-E`: bash prints literally, zsh decodes escapes; judge both
+        decoded = decode_escapes(text)
+        return [decoded + nl, text + nl] if decoded != text else [text + nl]
     if prog == "printf":
         if args[:1] == ["--"]:
             args = args[1:]
-        return _printf(args[0], args[1:]) if args else ""
+        out = _printf(args[0], args[1:]) if args else ""
+        return None if out is None else [out]
     if prog == "cat" and not args and cmd.heredocs:
-        return "\n".join(cmd.heredocs) + "\n"
+        return ["\n".join(cmd.heredocs) + "\n"]
     return None
 
 
@@ -2190,8 +2222,9 @@ class _Checker:
         refusal = self.assigned(src, seeds, cwd)  # parsed or not
         if refusal:
             return refusal
+        untracked = unstable_names(src, frozenset(seeds))
         try:
-            parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
+            parsed = parse(src, seeds, untracked)
         except ZshSyntax as e:
             return Refusal("zsh_syntax", str(e))
         except ParseError as e:
@@ -2200,7 +2233,8 @@ class _Checker:
             return Refusal(rule, f"unparsed: {e}") if rule else None
         # substitutions first: what they run is named more precisely than the outer word
         outer_dq = self.saw_dollar_quote
-        self.saw_dollar_quote = outer_dq or _parsed_has_dollar_quote(parsed.commands, src)
+        self.saw_dollar_quote = outer_dq or _parsed_has_dollar_quote(
+            parsed.commands, src, seeds, untracked)
         try:
             for body in parsed.nested:
                 refusal = self.shell(body, cwd, depth + 1)
@@ -2271,20 +2305,25 @@ class _Checker:
     def produced(self, producers: list[Command], cwd: str, depth: int) -> Refusal | None:
         """Code that `producers` print for a shell or eval: each must print literal text
         (`echo`, `printf`, `cat` of a here-document), which is decoded and checked both
-        individually and as the concatenated stream; anything else (`base64 -d`, `rev`, `tr`,
-        `$(<file)`) is refused"""
-        pieces: list[str] = []
+        individually and as the concatenated stream (in both bash and zsh `echo` escape modes);
+        anything else (`base64 -d`, `rev`, `tr`, `$(<file)`) is refused"""
+        all_variants: list[list[str]] = []
         for cmd in producers:
-            text = _printed(cmd)
-            if text is None:
+            variants = _printed_variants(cmd)
+            if variants is None:
                 return Refusal("generated_code", " ".join(w.raw for w in cmd.words)[:60]
                                or "a redirection")
-            pieces.append(text)
+            all_variants.append(variants)
         prev_gen = self.from_generated
         self.from_generated = True
         try:
-            texts = (["".join(pieces), *pieces] if len(pieces) > 1 else pieces)
-            for text in texts:
+            streams = ["".join(v[0] for v in all_variants)]
+            alt = "".join(v[-1] for v in all_variants)
+            if alt != streams[0]:
+                streams.append(alt)
+            texts = [*(streams if len(all_variants) > 1 else []),
+                     *(t for v in all_variants for t in v)]
+            for text in dict.fromkeys(texts):
                 refusal = self.shell(text, cwd, depth + 1) if text.strip() else None
                 if refusal:
                     return refusal
@@ -2767,8 +2806,14 @@ class _Checker:
             prev_gen = self.from_generated
             self.from_generated = prev_gen or prog == "xargs"
             try:
-                refusal, _ = self.program(sub_args, sub_cmd, sub_cwd, depth, True,
-                                          tail_opaque or prog == "xargs")
+                refusal, new_cwd = self.program(sub_args, sub_cmd, sub_cwd, depth, True,
+                                                tail_opaque or prog == "xargs")
+                if prog == "builtin":
+                    return refusal, new_cwd
+                if prog == "command" and new_cwd != cwd:
+                    if cwd not in self.uncertain_cwds:
+                        self.uncertain_cwds = (*self.uncertain_cwds, cwd)
+                    return refusal, new_cwd
                 return refusal, cwd
             finally:
                 self.from_generated = prev_gen
@@ -2782,8 +2827,9 @@ class _Checker:
         if (prog == "eval" or prog in _SHELLS) and any(brace_expansion(w.raw) for w in args):
             return Refusal("generated_code", "a brace expansion in what a shell or eval runs"), cwd
         if prog == "eval":
-            return self.text(" ".join(w.text for w in args), cwd, depth,
-                             " ".join(w.raw for w in args)), cwd
+            refusal = self.text(" ".join(w.text for w in args), cwd, depth,
+                                " ".join(w.raw for w in args))
+            return refusal, OPAQUE
         if prog == "find":
             for j, w in enumerate(args):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -2882,14 +2928,22 @@ class _Checker:
                                       True, tail_opaque)
             if refusal:
                 return refusal
-        # it may be a patch program when the line names one, passes patch markers, carries a
-        # here-document, or has a non-trivial literal piece of a patch program name
+        # it may be a patch program when the line names one, passes patch markers (even
+        # quote-split, in args, here-strings, or piped producers), carries a here-document or
+        # here-string, or has a non-trivial literal piece of a patch program name
+        dequoted_cmd = " ".join([*(w.text for w in words[1:]),
+                                 *(r.target.text for r in cmd.redirects), *cmd.heredocs])
+        dequoted_line = " ".join(w.text for c in self.line
+                                 for w in [*c.words, *(r.target for r in c.redirects)])
         if self.ctx.patch_programs and (
                 self._patch_hint(self.top_src)
+                or self._patch_hint(re.sub(r"['\"\\]", "", self.top_src))
+                or self._patch_hint(dequoted_cmd)
+                or self._patch_hint(dequoted_line)
                 or bool(cmd.heredocs)
+                or any(r.op == "<<<" for r in cmd.redirects)
                 or (len(stripped) >= 3
-                    and any(_fold(stripped) in p for p in self.ctx.patch_programs))
-                or any("***" in t for t in [*(w.raw for w in words[1:]), *cmd.heredoc_src])):
+                    and any(_fold(stripped) in p for p in self.ctx.patch_programs))):
             refusal = self.patch(self.ctx.patch_programs[0], patch_args, cmd, cwd)
             if refusal:
                 return refusal
@@ -2923,8 +2977,13 @@ class _Checker:
                     continue  # `pytest -k agy`: text, not a command
                 if w.opaque and OPAQUE in w.text:
                     rest = " ".join([*(x.raw for x in args[j:]), *cmd.heredoc_src])
+                    rest_text = " ".join([*(x.text for x in args[j:]),
+                                          *(r.target.text for r in cmd.redirects), *cmd.heredocs])
                     if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
-                            or self._patch_hint(self.top_src)):
+                            or self._patch_hint(self.top_src) or self._patch_hint(rest_text)
+                            or (self.ctx.patch_programs and (
+                                bool(cmd.heredocs)
+                                or any(r.op == "<<<" for r in cmd.redirects)))):
                         refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                         if refusal:
                             return refusal
@@ -2944,8 +3003,15 @@ class _Checker:
                         ak = args[k]
                         if ak.opaque and OPAQUE in ak.text:
                             rest = " ".join([*(x.raw for x in args[k:]), *cmd.heredoc_src])
+                            rest_text = " ".join([*(x.text for x in args[k:]),
+                                                  *(r.target.text for r in cmd.redirects),
+                                                  *cmd.heredocs])
                             if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
-                                    or self._patch_hint(self.top_src)):
+                                    or self._patch_hint(self.top_src)
+                                    or self._patch_hint(rest_text)
+                                    or (self.ctx.patch_programs and (
+                                        bool(cmd.heredocs)
+                                        or any(r.op == "<<<" for r in cmd.redirects)))):
                                 refusal = self.opaque_program(args[k:], cmd, cwd, depth, False)
                                 if refusal:
                                     return refusal
@@ -2958,7 +3024,9 @@ class _Checker:
                             if refusal:
                                 return refusal
                         elif ((self._patch_hint(ak.text)
-                               or self._patch_hint(re.sub(r"['\"\\]", "", ak.text)))
+                               or self._patch_hint(re.sub(r"['\"\\]", "", ak.text))
+                               or (self.ctx.patch_programs
+                                   and any(t in ak.text for t in ("$(", "`", "$"))))
                               and (re.search(r"[\s;&|`]", ak.text)
                                    or (ak.opaque and "$(" in ak.raw))):
                             refusal = self.text(ak.text, cwd, depth, ak.raw)
@@ -2979,8 +3047,12 @@ class _Checker:
             return OPAQUE
         targets = [w for w in args if not (w.text.startswith("-") and w.text != "-")]
         if not targets:
-            return self.ctx.home
+            return self.ctx.home if prog == "cd" else OPAQUE
+        if len(targets) >= 2:
+            return OPAQUE  # zsh two-arg `cd old new`: substitutes in cwd
         t = targets[0].text
+        if prog == "pushd" and re.fullmatch(r"[+-]\d+", t):
+            return OPAQUE  # `pushd +1` / `pushd -0`: rotates directory stack
         if t == "-" or OPAQUE in t or (OPAQUE in cwd and not t.startswith("/")):
             return OPAQUE
         if self.cdpath and not t.startswith(("/", ".")):
@@ -3187,6 +3259,7 @@ class _Checker:
             refusal, _ = self.program(args, cmd, cwd, depth, True, tail_opaque)
             return refusal
         j = 0
+        from_stdin = False
         while prog not in ("source", ".") and j < len(args) and args[j].text.startswith(
                 ("-", "+")) and args[j].text not in ("-", "+"):
             t = args[j].text
@@ -3200,8 +3273,10 @@ class _Checker:
                 if j + 1 < len(args):
                     return self.text(args[j + 1].text, cwd, depth, args[j + 1].raw)
                 return Refusal("too_deep", "shell -c without a command")
+            if not t.startswith("--") and t.startswith("-") and "s" in t[1:]:
+                from_stdin = True
             j += 1
-        script = args[j] if j < len(args) else None
+        script = None if from_stdin else (args[j] if j < len(args) else None)
         if script is not None and not script.opaque and script.text not in (
                 "-", "/dev/stdin") and not script.text.startswith(("/dev/fd/", "/proc/self/fd/")):
             return None  # a script file: not readable here (module docstring)
