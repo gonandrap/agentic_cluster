@@ -219,6 +219,41 @@ cluster home. A temporary root never covers the cluster home: one made under `/t
 its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see
 the same split as on macOS.
 
+The shell variables that move guarded places (`CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`,
+`XDG_CONFIG_HOME` and agy's `ZDOTDIR`; `harness.SHELL_VARS`, V31, vendors.md 4.5) are expanded
+where the guard has the session shell's value (`Context.shell_vars`) and left unexpanded only
+where the vendor's adapter proves its shell runs without one (`VendorFacts.shell_scrub`:
+`CLAUDE_CONFIG_DIR` on agy). Any other `SHELL_VARS` name (`Context.shell_unknown`) is refused
+wherever it expands (`path_unreadable`), a default expansion such as
+`${XDG_CONFIG_HOME:-$HOME/.config}` and `echo "${XDG_CONFIG_HOME:-$HOME/.config}"` included, and
+so is any indirect expansion (`${!x}`, `${!prefix*}`). No exact rule can treat an unset
+`XDG_CONFIG_HOME` as unset in the tool shell, nor scrub it: `git` and `gh` inside sessions use
+`XDG_CONFIG_HOME` for the user's global config and login (`$XDG_CONFIG_HOME/git/**`,
+`$XDG_CONFIG_HOME/gh/**`), and when the guard has no value for it (unset in the supervisor at
+composition, or non-absolute), the tool shell can still have one: on Claude, Bash calls run in
+`zsh` without an empty `ZDOTDIR` (reading `/etc/zshenv` and `~/.zshenv`, which `/bin/sh` hooks do
+not read), an already-running `--bg` daemon keeps the environment of the client that started it
+(`harness.SCRUB_ENV`, `CLAUDE_ENV_FILE` and `BASH_ENV` included, cannot scrub a running daemon),
+and tracked `.claude/settings.json` may carry `env.XDG_CONFIG_HOME`; on agy, both gates build
+`agy.identity_env` from `launch.json` (written at composition) while a holder started on a bare
+`resume` builds `agy.session_env` from the caller's current `os.environ`; `codex`
+(`vendors.KNOWN`, V13) has no `VendorFacts` yet and fails closed; and in every vendor's shell the
+command itself can set `XDG_CONFIG_HOME` in a form the lexer leaves untracked (`export`, `read`, a
+loop, two assignments, or a sourced file). Assuming `XDG_CONFIG_HOME` is unset would judge
+`${XDG_CONFIG_HOME:-/tmp/ok}/git/config` as `/tmp/ok/git/config` (allowed, in `/tmp`) while a
+shell with `XDG_CONFIG_HOME=/custom/dir` writes `/custom/dir/git/config` (`git_global_config`),
+and `cat "${XDG_CONFIG_HOME:-/tmp/ok}/gh/hosts.yml"` as `/tmp/ok/gh/hosts.yml` while the shell
+reads `/custom/dir/gh/hosts.yml` (`credentials`); checking both branches of `:-` still leaves the
+set branch unknown (`OPAQUE`), which read checks allow when the custom path is absent from
+`Context.gh_config_dirs`. Only non-expanding text on an audited literal line
+(`_LITERAL_PROGRAMS`, `_LITERAL_GIT`, `_LITERAL_FREE` with plain words and redirects: single
+quotes, `\$`, `$'...'`, a quoted here-document) is relaxed, since `_LITERAL_PROGRAMS` includes
+file readers (`cat`, `grep`, `rg`) and `_LITERAL_REDIRECTS` includes `>`/`>>`, and a `:-` default
+can itself hold substitutions or assigning expansions. The cost: an expanding
+`${XDG_CONFIG_HOME:-$HOME/.config}` when `XDG_CONFIG_HOME` is unset is refused even in
+`echo "..."`; the way around is single quotes (`echo '${XDG_CONFIG_HOME:-$HOME/.config}'`), `\$`
+or `<<'EOF'` for literal text, and `~/.config` or `$HOME/.config` directly for the default path.
+
 **V20. A recursive reader that follows links has every link under its roots read by its real
 path.** The readers known to follow are:
 - `grep -R`/`-S` (BSD grep's `-S`, macOS's default) and the same in `egrep`, `fgrep`, `rgrep`
