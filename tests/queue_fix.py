@@ -43,7 +43,7 @@ class FakeSessions:
         return sid
 
     def spawn_reviewer(self, conn, order_id, pr, head_sha, brief):
-        self.calls.append(("reviewer", pr, head_sha))
+        self.calls.append(("reviewer", pr, head_sha, brief))
         return self._session(conn, order_id, "reviewer", None) if self.spawn else None
 
     def spawn_integrator(self, conn, order_id, task_id, branch, brief):
@@ -69,6 +69,9 @@ class FakeSessions:
 
     def reviewers(self, pr: int) -> list[str]:
         return [c[2] for c in self.calls if c[0] == "reviewer" and c[1] == pr]
+
+    def reviewer_briefs(self, pr: int) -> list[str]:
+        return [c[3] for c in self.calls if c[0] == "reviewer" and c[1] == pr]
 
 
 @dataclass

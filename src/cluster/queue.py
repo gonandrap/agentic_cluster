@@ -1100,11 +1100,28 @@ def _ci(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], view: dict[str, Any],
     return True
 
 
-def _review_brief(ctx: Ctx, number: int, head: str) -> str:
-    order = ctx.order()
-    test_cmd = order["test_cmd"]
-    return (f"Review PR #{number} into {ctx.branch} at {head}."
-            + (f" Tests: `{test_cmd}`." if test_cmd else ""))
+def _head_verified(ctx: Ctx, number: int, head: str) -> bool:
+    """True when hosted `ci_checks` and/or local `test_cmd` already passed on `head`."""
+    row = _pr_row(ctx, number)
+    if row is None or row["verified_sha"] != head:
+        return False
+    if row["ci_state"] in ("red", "timeout") or row["test_state"] in ("red", "timeout"):
+        return False
+    required = json.loads(ctx.order()["ci_checks"] or "[]")
+    hosted_ok = bool(required) and row["ci_state"] == "green"
+    local_ok = row["test_state"] == "green"
+    return hosted_ok or local_ok
+
+
+def _review_brief(ctx: Ctx, number: int, head: str, *, verified: bool | None = None) -> str:
+    if verified is None:
+        verified = _head_verified(ctx, number, head)
+    base = f"Review PR #{number} into {ctx.branch} at {head}."
+    if verified:
+        return (f"{base}\nCI/tests already passed on {head}; inspect diff and code only, "
+                "do not re-run the test suite.")
+    test_cmd = ctx.order()["test_cmd"]
+    return base + (f" Tests: `{test_cmd}`." if test_cmd else "")
 
 
 def _review(ctx: Ctx, task: sqlite3.Row, number: int, head: str) -> bool:
