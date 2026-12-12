@@ -631,20 +631,73 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
         # `printf` format octal takes at most 3 digits (`\0120` is `\n` + `0`)
         ('printf "true #\\0120; apply_patch $\\047*** Begin Patch\\\\n'
          '*** Add File: /etc/x\\\\n+x\\\\n*** End Patch\\047" | bash', "patch_unreadable"),
+        # opaque `sh -c` / `eval` with split vars, stdin redirect, or `${UNSET:-$'...'}`
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
+         'sh -c "$A$B \\"$S$S$S Begin $H\\n$S$S$S Add $F $D$E\\n+x\\n$S$S$S End $H\\""',
+         "patch_unreadable"),
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
+         'eval "$A$B \\"$S$S$S Begin $H\\n$S$S$S Add $F $D$E\\n+x\\n$S$S$S End $H\\""',
+         "patch_unreadable"),
+        ('export A=ap B=ply_patch; sh -c "$A$B < /tmp/p"', "patch_unreadable"),
+        ("IFS= sh -c ${UNSET_VAR:-$'\\141pply_patch \"\\052\\052\\052 B\\145gin P\\141tch\\n"
+         "\\052\\052\\052 A\\144d F\\151le: /etc/pwned\\n+x\\n"
+         "\\052\\052\\052 E\\156d P\\141tch\"'}",
+         "generated_code"),
+        # heredoc body "3" / "$" cannot strip fd or `$`; expanded `<<"$X"` / `<<~` refused
+        (f'printf "%s\\n" {shlex.quote("apply_patch " + shlex.quote(pwn))} '
+         '| sh -c \'cat 3<<"EOF" | sh\n3\nEOF\'', "generated_code"),
+        (f"cat <<EOF\n$\nEOF\ncat >/dev/null <<$'\\505OF'\nEOF\n"
+         f"apply_patch {shlex.quote(pwn)}\n\u0145OF", "zsh_syntax"),
+        (f'X=true; cat >/dev/null <<"$X"\n$X\napply_patch {shlex.quote(pwn)}\ntrue',
+         "zsh_syntax"),
+        (f'cat >/dev/null <<~\n~\napply_patch {shlex.quote(pwn)}\n{os.environ["HOME"]}',
+         "zsh_syntax"),
+        # shell_program: `+c`, `+s`, standalone `+`, `--rcfile <(...)`, opaque `$F` before `<`
+        (f'bash +c {shlex.quote("apply_patch " + shlex.quote(pwn))}', "write_outside"),
+        (f'zsh +c {shlex.quote("apply_patch " + shlex.quote(pwn))}', "write_outside"),
+        (f'echo {shlex.quote("apply_patch " + shlex.quote(pwn))} | bash +s dummy',
+         "write_outside"),
+        (f'bash + -c {shlex.quote("apply_patch " + shlex.quote(pwn))}', "write_outside"),
+        (f'/bin/sh + -c {shlex.quote("apply_patch " + shlex.quote(pwn))}', "write_outside"),
+        (f'bash --rcfile <(printf "%s\\n" {shlex.quote("apply_patch " + shlex.quote(pwn))}) '
+         '-i -c ":"', "patch_unreadable"),
+        ('bash --rcfile <(printf \'\\141pply_patch "\\052\\052\\052 B\\145gin P\\141tch\\n'
+         '\\052\\052\\052 A\\144d F\\151le: /etc/pwned\\n+x\\n'
+         '\\052\\052\\052 E\\156d P\\141tch"\') -i -c ":"', "write_outside"),
+        ('for F in -c; do sh "$F" "apply_""patch \\"*\\"\\"** Be\\"\\"gin Patch\n'
+         '*\\"\\"** Ad\\"\\"d File: /etc/pwned\n+x\n*\\"\\"** En\\"\\"d Patch\\"" </dev/null; done',
+         "write_outside"),
+        # `cd +1` / `cd -1` dirstack jump and sticky `has_stdin_redir` across `eval`
+        (f"pushd ~ >/dev/null && pushd /tmp >/dev/null && cd +1 >/dev/null && "
+         f"apply_patch {shlex.quote(_patch('*** Add File: .zshrc'))}", "patch_unreadable"),
+        (f"pushd ~ >/dev/null && pushd /tmp >/dev/null && cd -1 >/dev/null && "
+         f"apply_patch {shlex.quote(_patch('*** Add File: .zshrc'))}", "patch_unreadable"),
+        ('export A=ap B=ply_patch; eval "exec < /tmp/p"; "$A$B"', "patch_unreadable"),
+        # cross-dialect `echo -ne` + bare `echo -n` quoting cannot hide piped `apply_patch`
+        ('(echo -ne "true \\\\47"; '
+         'echo -n \'; S="*"; apply_""patch "$S$S$S Begin Patch\n'
+         '$S$S$S Add File: /etc/pwned\n+x\n$S$S$S End Patch"\'; '
+         'echo -n " && : \\\\047") | bash', "patch_unreadable"),
     ]
     for command, rule in cases:
         r = _refusal(command, ctx)
         assert r is not None and r.rule == rule, (command, r)
-    # read-only role also refuses `case x in x)3<<"EOF"` with a `/tmp` decoy
-    ro_case = ('exec < /tmp/evil.patch; case x in x)3<<"EOF" apply_patch;; esac\n'
-               "*** Begin Patch\n*** Add File: /tmp/ok.txt\n+x\n*** End Patch\nEOF")
-    r = _refusal(ro_case, _patch_ctx(cluster_home, role="lead"))
-    assert r is not None and r.rule == "patch_unreadable", r
+    # read-only role also refuses `case x in x)3<<"EOF"`, `cd +1`, and `eval "exec < /tmp/p"`
+    ro_ctx = _patch_ctx(cluster_home, role="lead")
+    for ro_cmd in (
+        'exec < /tmp/evil.patch; case x in x)3<<"EOF" apply_patch;; esac\n'
+        "*** Begin Patch\n*** Add File: /tmp/ok.txt\n+x\n*** End Patch\nEOF",
+        f"pushd ~ >/dev/null && pushd /tmp >/dev/null && cd +1 >/dev/null && "
+        f"apply_patch {shlex.quote(_patch('*** Add File: .zshrc'))}",
+        'export A=ap B=ply_patch; eval "exec < /tmp/p"; "$A$B"',
+    ):
+        r = _refusal(ro_cmd, ro_ctx)
+        assert r is not None and r.rule == "patch_unreadable", (ro_cmd, r)
 
 
 def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filters(cluster_home):
     """Word-bounded matching keeps filenames (`test_apply_patch.py`), `-k test_apply_patch`,
-    and normal `uv run python3` invocations allowed alongside opaque variables and heredocs"""
+    globbed test/source paths, and normal `uv run`/`pytest` calls allowed"""
     ctx = _patch_ctx(cluster_home)
     for command in (
         'for f in tests/test_apply_patch.py; do pytest -q "$f"; done',
@@ -653,6 +706,12 @@ def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filt
         "uv run --python python3 pytest -q",
         'uv run python3 -c "import re; print(re.search(r\\"foo$\\", \\"bar\\"))"',
         'uv run python3 script.py "$x" <<\'EOF\'\ndata\nEOF',
+        'uv run python3 script.py "$a" "$b"',
+        'uv run python3 tests/*.py <<EOF\ndata\nEOF',
+        'pytest tests/test_*.py "$extra"',
+        'uv run ruff check tests/*.py "$extra"',
+        'uv run ruff check "$a" "$b"',
+        'pytest "$a" "$b"',
     ):
         assert _refusal(command, ctx) is None, command
 
