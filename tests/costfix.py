@@ -45,20 +45,21 @@ def ev(conn: sqlite3.Connection, type_: str, t: float, order_id: str = "o-1",
 
 
 def order(conn: sqlite3.Connection, order_id: str = "o-1", *, state: str = "merged",
-          project: str = "p", pushed: float = 0.0, main_pr: int | None = None) -> None:
+          project: str = "p", pushed: float = 0.0, main_pr: int | None = None,
+          vendor: str = "claude") -> None:
     rows.order(conn, order_id, state=state, project=project, main_pr=main_pr)
     with db.write(conn):
-        conn.execute("UPDATE orders SET created_at = ?, released_at = ? WHERE order_id = ?",
-                     (T0 + pushed, T0 + pushed + 10, order_id))
+        conn.execute("UPDATE orders SET created_at = ?, released_at = ?, vendor = ?"
+                     " WHERE order_id = ?", (T0 + pushed, T0 + pushed + 10, vendor, order_id))
 
 
 def session(conn: sqlite3.Connection, sid: str, role: str, created: float,
             path: Path | None, order_id: str = "o-1", task: str | None = None,
-            state: str = "ended") -> None:
+            state: str = "ended", vendor: str = "claude") -> None:
     with db.write(conn):
         conn.execute("INSERT INTO sessions (session_id, name, order_id, task_id, role, state,"
-                     " transcript_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                     (sid, f"n-{sid}", order_id, task, role, state,
+                     " vendor, transcript_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (sid, f"n-{sid}", order_id, task, role, state, vendor,
                       None if path is None else str(path), T0 + created))
 
 
