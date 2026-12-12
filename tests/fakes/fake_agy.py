@@ -457,11 +457,19 @@ class FakeAgy:
         return [r for r in rows if method is None or r.get("method") == method]
 
     def live(self) -> list[int]:
+        if __package__:
+            from .fake_claude import _alive
+        else:
+            import importlib
+
+            _alive = importlib.import_module("fake_claude")._alive
+
         out = []
         for f in (self.state / "pids").iterdir():
-            with contextlib.suppress(ValueError, OSError):
-                os.kill(int(f.name), 0)
-                out.append(int(f.name))
+            with contextlib.suppress(ValueError):
+                pid = int(f.name)
+                if _alive(pid):
+                    out.append(pid)
         return out
 
     def kill_all(self) -> None:
