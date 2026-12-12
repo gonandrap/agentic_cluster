@@ -1271,3 +1271,62 @@ def test_client_inbox_and_answer_flags_through_the_cli(cluster_home):
     assert code == 0 and out["questions"] == [] and out["held"] == []
     code, out = run_cli("client", "answer", "q-1", "yes", "--project", "p")
     assert (code, out["error"]) == (1, "unknown_question")
+
+
+def test_orderfile_subclusters_and_validation_contract_toml_and_json(tmp_path, conn, cluster_home):
+    from cluster.thin_client import orderfile
+
+    toml_path = tmp_path / "o.toml"
+    toml_path.write_text(
+        'kind = "work_order"\norder_id = "o-toml"\nproject = "p"\nrepo = "acme/app"\n'
+        'default_branch = "main"\ntitle = "t"\nbrief = "b"\nci_checks = ["ci"]\n'
+        'validation_contract = "outer_owns_review"\n'
+        'subclusters = {worker = true, integrator = true}\n'
+    )
+    order = orderfile.load(toml_path)
+    assert order.subclusters == {"worker": True, "integrator": True}
+    assert order.validation_contract == "outer_owns_review"
+    opts = order.push_options(tmp_path / "brief.md")
+    assert ("role-subcluster", "integrator=true") in opts
+    assert ("role-subcluster", "worker=true") in opts
+    assert ("validation-contract", "outer_owns_review") in opts
+
+    # End-to-end client push forwards to cluster push
+    code, out = run_cli("client", "push", str(toml_path))
+    assert code == 0 and out["ok"] is True, out
+    row = conn.execute(
+        "SELECT role_subclusters, validation_contract FROM orders WHERE order_id = 'o-toml'"
+    ).fetchone()
+    assert json.loads(row["role_subclusters"]) == {"integrator": True, "worker": True}
+    assert row["validation_contract"] is None
+
+    # JSON orderfile works identically
+    json_path = tmp_path / "o.json"
+    json_path.write_text(json.dumps({
+        "kind": "work_order", "order_id": "o-json", "project": "p", "repo": "acme/app",
+        "default_branch": "main", "title": "t", "brief": "b", "ci_checks": ["ci"],
+        "subclusters": {"worker": False}, "validation_contract": "outer_owns_review",
+    }))
+    assert orderfile.load(json_path).subclusters == {"worker": False}
+
+
+@pytest.mark.parametrize("extra, needle", [
+    ({"subclusters": {"coder": True}}, "unknown role 'coder'"),
+    ({"subclusters": {"worker": "true"}}, "subclusters must be a table of role = true or false"),
+    ({"subclusters": ["worker"]}, "subclusters must be a table of role = true or false"),
+    ({"validation_contract": "inner_owns_task_review"}, "not available yet"),
+    ({"validation_contract": "unknown"}, "validation_contract must be one of"),
+])
+def test_orderfile_rejects_bad_subclusters_and_validation_contract(tmp_path, extra, needle):
+    from cluster.thin_client import orderfile
+
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({
+        "kind": "work_order", "order_id": "o-bad", "project": "p", "repo": "acme/app",
+        "default_branch": "main", "title": "t", "brief": "b", "ci_checks": ["ci"], **extra,
+    }))
+    with pytest.raises(orderfile.OrderFileError, match=needle):
+        orderfile.load(path)
+    code, out = run_cli("client", "push", str(path))
+    assert (code, out["error"]) == (2, "bad_args")
+    assert needle in out["detail"]

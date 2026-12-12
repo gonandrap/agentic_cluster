@@ -88,7 +88,7 @@ from . import (
     vendors,
 )
 from .errors import Busy, StateChanged, VerbError
-from .orders import order_row, role_value
+from .orders import order_row, role_subcluster, role_value, validation_contract_of
 
 #: Seconds a session without a process that we did not stop gets to come back by itself
 #: (step 6: the CLI restarted a killed session about 16 s later)
@@ -498,13 +498,24 @@ def default_prompt(conn: sqlite3.Connection, order: sqlite3.Row, task_id: str | 
 def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
              cluster_bin: str, home: Path | None) -> harness.Composed:
     bundle = _bundle(row["bundle"], home)
-    _, branch = _where(conn, order, row["role"], row["task_id"], home)
+    role = row["role"]
+    _, branch = _where(conn, order, role, row["task_id"], home)
+    allow_subcluster = harness.resolve_allow_subcluster(
+        bundle.roles[role], role_subcluster(order, role))
+    worker_allow_subcluster = (
+        harness.resolve_allow_subcluster(
+            bundle.roles["worker"], role_subcluster(order, "worker"))
+        if role == "lead" else None
+    )
     ctx = harness.SessionContext(
-        role=row["role"], session_id=row["session_id"], cluster_home=str(layout.home_dir(home)),
+        role=role, session_id=row["session_id"], cluster_home=str(layout.home_dir(home)),
         home=str(Path.home()), branch=branch, settings_path=row["settings_path"],
         cluster_bin=cluster_bin, model=row["model"] or order["model"],
-        effort=row["effort"] or order["effort"])
-    return vendors.of(row).compose(bundle, row["role"], ctx)
+        effort=row["effort"] or order["effort"],
+        allow_subcluster=allow_subcluster,
+        validation_contract=validation_contract_of(order),
+        worker_allow_subcluster=worker_allow_subcluster)
+    return vendors.of(row).compose(bundle, role, ctx)
 
 
 def recompose(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",

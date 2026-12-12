@@ -54,8 +54,16 @@ def test_the_interface_holds_only_what_the_core_calls():
                        "settings_carried", "stop", "remove", "roster", "classify",
                        "doctor", "role_model", "background_wait", "live_resume",
                        "reports_per_call_usage", "explicit_cache_write",
+                       "supports_subcluster", "subagent_cost_mode",
                        "reporting_capabilities", "normalize_usage",
                        "facts", "pending_pauses", "pause_taken", "verification"}
+    assert vendors.Vendor.supports_subcluster is False
+    assert vendors.Vendor.subagent_cost_mode == "separate_jsonl"
+    assert (vendors.get("claude").supports_subcluster,
+            vendors.get("claude").subagent_cost_mode) == (True, "separate_jsonl")
+    assert (vendors.get("agy").supports_subcluster,
+            vendors.get("agy").subagent_cost_mode) == (True, "folded_in_parent")
+    assert vendors.get("claude").verification({}, start=False, subcluster=True) == ("passed", None)
     for name in vendors.names():
         v = vendors.get(name)
         assert v.reports_per_call_usage == vendors.per_call_usage(name)
