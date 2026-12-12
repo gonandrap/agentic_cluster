@@ -205,7 +205,10 @@ class Server:
             with self.cv:
                 if self.turn is not None and not _config().get("stubborn"):
                     self.turn["status"] = "interrupted"
+                self.record(msg)
+                self.send({"id": i, "result": {}})
                 self.cv.notify_all()
+            return
         elif method == "thread/backgroundTerminals/clean":
             self.kill_procs()
         else:
@@ -269,7 +272,9 @@ class Server:
         usage = dict(USAGE)
         for act in self.actions():
             result_path: str | None = act.get("_result")
-            if self.turn["status"]:
+            with self.cv:
+                interrupted = bool(self.turn["status"])
+            if interrupted:
                 if result_path:
                     _report(result_path, {"interrupted": True})
                 break
@@ -431,11 +436,11 @@ class Server:
             with self.cv:
                 self.procs.append(proc)
             (_state() / "pids" / str(proc.pid)).write_text(cmd)
-            while proc.poll() is None and not (self.turn or {}).get("status") \
-                    and not background:
+            while proc.poll() is None and not background:
                 with self.cv:
-                    if not (self.turn or {}).get("status"):
-                        self.cv.wait(0.05)
+                    if (self.turn or {}).get("status"):
+                        break
+                    self.cv.wait(0.05)
             if proc.poll() is None:  # interrupted, or put in the background: it keeps running
                 return end({"blocked": False, "asked": asked, "id": call, "running": True},
                            {**item, "status": "inProgress"})

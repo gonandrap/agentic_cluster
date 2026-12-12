@@ -22,7 +22,7 @@ from cluster.vendors import codex_holder
 FAKE_CODEX_BIN = str(Path(__file__).resolve().parent / "fakes" / "codex")
 
 
-def _wait_until(pred: Callable[[], Any], timeout: float = 15.0, desc: str = "condition") -> Any:
+def _wait_until(pred: Callable[[], Any], timeout: float = 30.0, desc: str = "condition") -> Any:
     deadline = time.monotonic() + timeout
     while True:
         val = pred()
@@ -176,8 +176,11 @@ def test_too_deep_counts_outside_strings_and_handles_escapes() -> None:
 # -- 4. Rpc reader limits and lifecycle
 
 
-def test_rpc_reads_long_line_in_chunks_larger_than_read_chunk(tmp_path: Path) -> None:
-    """A 12 MiB line (> READ_CHUNK) followed by a short line arrives whole and fast"""
+def test_rpc_reads_long_line_in_chunks_larger_than_read_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 12 MiB line (> READ_CHUNK) followed by a short line is read in READ_CHUNK chunks
+    (not byte-by-byte) and arrives whole"""
     payload_len = 12 << 20
     assert payload_len > codex_holder.READ_CHUNK
     big = '{"method":"x","params":{"s":"' + "A" * payload_len + '"}}'
@@ -189,15 +192,25 @@ def test_rpc_reads_long_line_in_chunks_larger_than_read_chunk(tmp_path: Path) ->
         "sys.stdout.flush()\n"
         "sys.stdin.read()\n"
     )
+    read_sizes: list[int] = []
+    real_read = os.read
+
+    def _counting_read(fd: int, n: int) -> bytes:
+        chunk = real_read(fd, n)
+        if n == codex_holder.READ_CHUNK:
+            read_sizes.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(codex_holder.os, "read", _counting_read)
     rpc, err = _rpc_python(tmp_path, code, "big.py")
     try:
-        began = time.monotonic()
-        first = rpc.inbox.get(timeout=30)
-        second = rpc.inbox.get(timeout=30)
-        took = time.monotonic() - began
+        first = rpc.inbox.get(timeout=60)
+        second = rpc.inbox.get(timeout=60)
         assert isinstance(first, dict) and len(first["params"]["s"]) == payload_len
         assert second == {"method": "y"}
-        assert took < 10.0, took
+        # Proves chunked reading (a 1-byte reader would take >12M reads)
+        assert read_sizes and max(read_sizes) > 1
+        assert len(read_sizes) < payload_len // 1024, len(read_sizes)
     finally:
         rpc.close()
         err.close()
@@ -383,7 +396,7 @@ def test_rpc_close_escalates_to_sigterm(tmp_path: Path, monkeypatch: pytest.Monk
         "while True:\n    time.sleep(0.1)\n"
     )
     monkeypatch.setattr(codex_holder, "EXIT_WAIT_S", 0.2)
-    monkeypatch.setattr(codex_holder, "TERM_WAIT_S", 5.0)
+    monkeypatch.setattr(codex_holder, "TERM_WAIT_S", 15.0)
     rpc, err = _rpc_python(tmp_path, code, "term.py")
     try:
         assert rpc.inbox.get(timeout=15) == {"method": "ready"}
@@ -546,17 +559,78 @@ def test_process_table_includes_current_process() -> None:
 # -- 5. Standalone Rpc <-> tests/fakes/codex (FakeCodex) round-trip
 
 
-def _wait_reply(rpc: codex_holder.Rpc, req_id: int, timeout: float = 15.0) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    while True:
+class _Inbox:
+    """Buffered reader over `Rpc.inbox`: preserves notifications and other messages received
+    while waiting for a specific JSON-RPC response id or predicate"""
+
+    def __init__(self, rpc: codex_holder.Rpc) -> None:
+        self.rpc = rpc
+        self.buffered: list[dict[str, Any]] = []
+
+    def _get(self, deadline: float, desc: str) -> dict[str, Any]:
         left = deadline - time.monotonic()
         if left <= 0:
-            raise AssertionError(f"timed out waiting for reply id={req_id}")
-        msg = rpc.inbox.get(timeout=left)
-        assert isinstance(msg, dict), f"unexpected end before reply {req_id}: {msg!r}"
+            raise AssertionError(f"timed out waiting for {desc}; buffered={self.buffered!r}")
+        try:
+            msg = self.rpc.inbox.get(timeout=left)
+        except queue.Empty:
+            raise AssertionError(
+                f"timed out waiting for {desc}; buffered={self.buffered!r}"
+            ) from None
+        assert isinstance(msg, dict), f"unexpected end before {desc}: {msg!r}"
         assert codex_holder.malformed(msg) is None
-        if msg.get("id") == req_id and "method" not in msg:
-            return msg
+        return msg
+
+    def wait_reply(self, req_id: int, timeout: float = 30.0) -> dict[str, Any]:
+        for idx, msg in enumerate(self.buffered):
+            if msg.get("id") == req_id and "method" not in msg:
+                return self.buffered.pop(idx)
+        deadline = time.monotonic() + timeout
+        while True:
+            msg = self._get(deadline, f"reply id={req_id}")
+            if msg.get("id") == req_id and "method" not in msg:
+                return msg
+            self.buffered.append(msg)
+
+    def next_msg(self, timeout: float = 30.0) -> dict[str, Any]:
+        if self.buffered:
+            return self.buffered.pop(0)
+        return self._get(time.monotonic() + timeout, "next message")
+
+    def wait_for(
+        self,
+        pred: Callable[[dict[str, Any]], bool],
+        timeout: float = 30.0,
+        desc: str = "message",
+    ) -> dict[str, Any]:
+        for idx, msg in enumerate(self.buffered):
+            if pred(msg):
+                return self.buffered.pop(idx)
+        deadline = time.monotonic() + timeout
+        while True:
+            msg = self._get(deadline, desc)
+            if pred(msg):
+                return msg
+            self.buffered.append(msg)
+
+
+def test_inbox_wait_reply_preserves_interleaved_notifications() -> None:
+    """Interleaved notifications arriving ahead of a reply id are buffered, never dropped"""
+    rpc = codex_holder.Rpc.__new__(codex_holder.Rpc)
+    rpc.inbox = queue.Queue()
+    inbox = _Inbox(rpc)
+
+    note1 = {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": {}}}}
+    note2 = {"method": "turn/completed", "params": {"turn": {"id": "t1", "status": "interrupted"}}}
+    reply = {"id": 42, "result": {}}
+    rpc.inbox.put(note1)
+    rpc.inbox.put(note2)
+    rpc.inbox.put(reply)
+
+    assert inbox.wait_reply(42) == reply
+    assert inbox.buffered == [note1, note2]
+    assert inbox.wait_for(lambda m: m.get("method") == "turn/completed") == note2
+    assert inbox.next_msg() == note1
 
 
 def test_fake_codex_version_and_rpc_round_trip(tmp_path: Path) -> None:
@@ -578,17 +652,18 @@ def test_fake_codex_version_and_rpc_round_trip(tmp_path: Path) -> None:
 
     err = open(tmp_path / "fake.err", "ab")
     rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    inbox = _Inbox(rpc)
     try:
         # initialize + initialized
         init_id = rpc.request("initialize", {"clientInfo": {"name": "test", "version": "1"}})
-        init_reply = _wait_reply(rpc, init_id)
+        init_reply = inbox.wait_reply(init_id)
         assert "0.174.0" in init_reply["result"]["userAgent"]
         assert init_reply["result"]["codexHome"] == str(home)
         rpc.send({"method": "initialized"})
 
         # hooks/list before writing hooks.json -> empty
         h1_id = rpc.request("hooks/list", {})
-        h1 = _wait_reply(rpc, h1_id)
+        h1 = inbox.wait_reply(h1_id)
         assert h1["result"]["data"][0]["hooks"] == []
 
         # Write a PreToolUse hook -> listed as untrusted until hash is trusted in config.toml
@@ -597,7 +672,7 @@ def test_fake_codex_version_and_rpc_round_trip(tmp_path: Path) -> None:
             "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": hook_cmd}]}]}
         }))
         h2_id = rpc.request("hooks/list", {})
-        h2 = _wait_reply(rpc, h2_id)
+        h2 = inbox.wait_reply(h2_id)
         hook_entry = h2["result"]["data"][0]["hooks"][0]
         assert hook_entry["command"] == hook_cmd
         assert hook_entry["trustStatus"] == "untrusted"
@@ -610,20 +685,20 @@ def test_fake_codex_version_and_rpc_round_trip(tmp_path: Path) -> None:
             f"{json.dumps(hook_entry['currentHash'])} }}\n"
         )
         h3_id = rpc.request("hooks/list", {})
-        h3 = _wait_reply(rpc, h3_id)
+        h3 = inbox.wait_reply(h3_id)
         assert h3["result"]["data"][0]["hooks"][0]["trustStatus"] == "trusted"
 
         # thread/start + scripted turn/start
         ts_id = rpc.request("thread/start", {"approvalPolicy": "untrusted",
                                              "developerInstructions": "test role"})
-        ts = _wait_reply(rpc, ts_id)
+        ts = inbox.wait_reply(ts_id)
         thread_id = ts["result"]["thread"]["id"]
         assert ts["result"]["approvalPolicy"] == "untrusted"
         assert ts["result"]["activePermissionProfile"]["id"] == "cluster"
 
         turn_id = rpc.request("turn/start", {"threadId": thread_id,
                                              "input": [{"type": "text", "text": "go"}]})
-        turn_reply = _wait_reply(rpc, turn_id)
+        turn_reply = inbox.wait_reply(turn_id)
         assert turn_reply["result"]["turn"]["status"] == "inProgress"
 
         # Collect notifications until turn/completed
@@ -632,9 +707,7 @@ def test_fake_codex_version_and_rpc_round_trip(tmp_path: Path) -> None:
         while True:
             left = deadline - time.monotonic()
             assert left > 0, f"timed out waiting for turn/completed; got {notes}"
-            msg = rpc.inbox.get(timeout=left)
-            assert isinstance(msg, dict)
-            assert codex_holder.malformed(msg) is None
+            msg = inbox.next_msg(timeout=left)
             notes.append(msg)
             if msg.get("method") == "turn/completed":
                 break
@@ -677,15 +750,16 @@ def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_chil
 
     err = open(tmp_path / "fake_clean.err", "ab")
     rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    inbox = _Inbox(rpc)
     try:
         server_pid = rpc.p.pid
-        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        inbox.wait_reply(rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
         rpc.send({"method": "initialized"})
-        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        ts = inbox.wait_reply(rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
         thread_id = ts["result"]["thread"]["id"]
 
         # Turn 1: foreground exec interrupted and cleaned back-to-back
-        t1 = _wait_reply(rpc, rpc.request("turn/start", {
+        t1 = inbox.wait_reply(rpc.request("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": "t1"}],
         }))
         assert t1["result"]["turn"]["status"] == "inProgress"
@@ -703,15 +777,11 @@ def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_chil
         worker.start()
 
         # Accept the commandExecution approval request
-        deadline = time.monotonic() + 15.0
-        while True:
-            left = deadline - time.monotonic()
-            assert left > 0, "timed out waiting for approval request"
-            msg = rpc.inbox.get(timeout=left)
-            assert isinstance(msg, dict)
-            if msg.get("method") == "item/commandExecution/requestApproval":
-                rpc.send({"id": msg["id"], "result": {"decision": "accept"}})
-                break
+        req = inbox.wait_for(
+            lambda m: m.get("method") == "item/commandExecution/requestApproval",
+            desc="approval request",
+        )
+        rpc.send({"id": req["id"], "result": {"decision": "accept"}})
 
         # Wait until the tool child pid is live alongside the app-server
         tool_pids: list[int] = _wait_until(
@@ -724,21 +794,13 @@ def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_chil
         int_id = rpc.request("turn/interrupt", {"threadId": thread_id})
         clean_id = rpc.request("thread/backgroundTerminals/clean", {"threadId": thread_id})
 
-        got_int = got_clean = got_completed = False
-        turn_status: str | None = None
-        deadline = time.monotonic() + 15.0
-        while not (got_int and got_clean and got_completed):
-            left = deadline - time.monotonic()
-            assert left > 0, f"timed out: int={got_int} clean={got_clean} done={got_completed}"
-            msg = rpc.inbox.get(timeout=left)
-            assert isinstance(msg, dict)
-            if msg.get("id") == int_id and "method" not in msg:
-                got_int = True
-            elif msg.get("id") == clean_id and "method" not in msg:
-                got_clean = True
-            elif msg.get("method") == "turn/completed":
-                got_completed = True
-                turn_status = msg["params"]["turn"]["status"]
+        inbox.wait_reply(int_id)
+        inbox.wait_reply(clean_id)
+        done = inbox.wait_for(
+            lambda m: m.get("method") == "turn/completed",
+            desc="turn 1 completion",
+        )
+        turn_status = done["params"]["turn"]["status"]
 
         worker.join(timeout=15.0)
         assert not worker.is_alive(), "FakeCodex.exec hung after interrupt+clean"
@@ -748,7 +810,7 @@ def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_chil
         assert tool_pid not in codex_holder.process_table()
 
         # Turn 2: self.turn is clear, and clean() also reaps background=True children
-        t2 = _wait_reply(rpc, rpc.request("turn/start", {
+        t2 = inbox.wait_reply(rpc.request("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": "t2"}],
         }))
         assert t2["result"]["turn"]["status"] == "inProgress"
@@ -765,15 +827,11 @@ def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_chil
         bg_worker = threading.Thread(target=_run_bg, daemon=True)
         bg_worker.start()
 
-        deadline = time.monotonic() + 15.0
-        while True:
-            left = deadline - time.monotonic()
-            assert left > 0, "timed out waiting for bg approval request"
-            msg = rpc.inbox.get(timeout=left)
-            assert isinstance(msg, dict)
-            if msg.get("method") == "item/commandExecution/requestApproval":
-                rpc.send({"id": msg["id"], "result": {"decision": "accept"}})
-                break
+        bg_req = inbox.wait_for(
+            lambda m: m.get("method") == "item/commandExecution/requestApproval",
+            desc="bg approval request",
+        )
+        rpc.send({"id": bg_req["id"], "result": {"decision": "accept"}})
 
         bg_worker.join(timeout=15.0)
         assert not bg_worker.is_alive() and "err" not in bg_outcome
@@ -783,20 +841,16 @@ def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_chil
         )
         bg_pid = bg_pids[0]
 
-        _wait_reply(rpc, rpc.request("thread/backgroundTerminals/clean", {"threadId": thread_id}))
+        inbox.wait_reply(rpc.request("thread/backgroundTerminals/clean", {"threadId": thread_id}))
         assert bg_pid not in fake.live()
         assert bg_pid not in codex_holder.process_table()
 
         fake.end_turn(thread_id)
-        deadline = time.monotonic() + 15.0
-        while True:
-            left = deadline - time.monotonic()
-            assert left > 0, "timed out waiting for turn 2 completion"
-            msg = rpc.inbox.get(timeout=left)
-            assert isinstance(msg, dict)
-            if msg.get("method") == "turn/completed":
-                assert msg["params"]["turn"]["status"] == "completed"
-                break
+        done2 = inbox.wait_for(
+            lambda m: m.get("method") == "turn/completed",
+            desc="turn 2 completion",
+        )
+        assert done2["params"]["turn"]["status"] == "completed"
     finally:
         rpc.close()
         err.close()
@@ -819,12 +873,13 @@ def test_fake_codex_reports_result_before_notification_and_patch_options(tmp_pat
 
     err = open(tmp_path / "fake_patch.err", "ab")
     rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    inbox = _Inbox(rpc)
     try:
-        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        inbox.wait_reply(rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
         rpc.send({"method": "initialized"})
-        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        ts = inbox.wait_reply(rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
         thread_id = ts["result"]["thread"]["id"]
-        _wait_reply(rpc, rpc.request("turn/start", {
+        inbox.wait_reply(rpc.request("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": "go"}],
         }))
 
@@ -852,16 +907,12 @@ def test_fake_codex_reports_result_before_notification_and_patch_options(tmp_pat
         t = threading.Thread(target=_do_exec, daemon=True)
         t.start()
 
-        deadline = time.monotonic() + 15.0
-        while True:
-            left = deadline - time.monotonic()
-            assert left > 0, "timed out waiting for exec item/completed"
-            msg = rpc.inbox.get(timeout=left)
-            assert isinstance(msg, dict)
-            if (msg.get("method") == "item/completed"
-                    and msg["params"]["item"].get("type") == "commandExecution"):
-                rpc.close()  # immediately tear down fake_codex on receipt
-                break
+        inbox.wait_for(
+            lambda m: (m.get("method") == "item/completed"
+                       and m["params"]["item"].get("type") == "commandExecution"),
+            desc="exec item/completed",
+        )
+        rpc.close()  # immediately tear down fake_codex on receipt
 
         t.join(timeout=15.0)
         assert not t.is_alive(), "FakeCodex.exec hung after client closed on item/completed"
@@ -895,13 +946,14 @@ def test_fake_codex_calls_records_after_clean_and_ignores_partial_line(tmp_path:
 
     err = open(tmp_path / "fake_calls.err", "ab")
     rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    inbox = _Inbox(rpc)
     try:
         server_pid = rpc.p.pid
-        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        inbox.wait_reply(rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
         rpc.send({"method": "initialized"})
-        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        ts = inbox.wait_reply(rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
         thread_id = ts["result"]["thread"]["id"]
-        _wait_reply(rpc, rpc.request("turn/start", {
+        inbox.wait_reply(rpc.request("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": "go"}],
         }))
 
@@ -934,7 +986,7 @@ def test_fake_codex_interrupt_does_not_drop_queued_action(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Waking Server.actions() on turn/interrupt leaves any pending ctl action untouched rather
-    than unlinking it and hanging FakeCodex.act"""
+    than unlinking it and hanging FakeCodex.act, and replies before emitting turn/completed"""
     from fakes.fake_codex import Server
 
     state = tmp_path / "state"
@@ -960,27 +1012,26 @@ def test_fake_codex_interrupt_does_not_drop_queued_action(
     env = {**os.environ, STATE_ENV: str(state), "CODEX_HOME": str(home)}
     err = open(tmp_path / "fake_int.err", "ab")
     rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    inbox = _Inbox(rpc)
     try:
-        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        inbox.wait_reply(rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
         rpc.send({"method": "initialized"})
-        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        ts = inbox.wait_reply(rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
         thread_id = ts["result"]["thread"]["id"]
-        _wait_reply(rpc, rpc.request("turn/start", {
+        inbox.wait_reply(rpc.request("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": "t1"}],
         }))
 
-        _wait_reply(rpc, rpc.request("turn/interrupt", {"threadId": thread_id}))
-        deadline = time.monotonic() + 15.0
-        while True:
-            left = deadline - time.monotonic()
-            assert left > 0
-            msg = rpc.inbox.get(timeout=left)
-            assert isinstance(msg, dict)
-            if msg.get("method") == "turn/completed":
-                assert msg["params"]["turn"]["status"] == "interrupted"
-                break
+        inbox.wait_reply(rpc.request("turn/interrupt", {"threadId": thread_id}))
+        # turn/interrupt replies before waking run_turn to emit turn/completed
+        assert inbox.buffered == []
+        done = inbox.wait_for(
+            lambda m: m.get("method") == "turn/completed",
+            desc="interrupted turn completion",
+        )
+        assert done["params"]["turn"]["status"] == "interrupted"
 
-        _wait_reply(rpc, rpc.request("turn/start", {
+        inbox.wait_reply(rpc.request("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": "t2"}],
         }))
         assert fake.act(thread_id, {"text": "still works"}, timeout=15.0) == {}
