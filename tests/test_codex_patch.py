@@ -100,9 +100,15 @@ def test_a_shell_apply_patch_in_the_tree_is_allowed(cluster_home):
     # a hunk line that looks like a header is content, and quoted heredocs keep `$x` literal
     body = _patch("*** Add File: notes.txt").replace("+x", "+*** Add File: /etc/x")
     assert _refusal(f"apply_patch {shlex.quote(body)}", ctx) is None
+    # literal `$'...'` inside a single-quoted patch body is content, not ANSI-C quoting
+    body_dq = _patch("*** Add File: notes.txt").replace("+x", "+$'foo'")
+    assert _refusal(f"apply_patch {shlex.quote(body_dq)}", ctx) is None
     lit = "*** Begin Patch\n*** Add File: notes.txt\n+$x is literal\n*** End Patch"
     for delim in ("'EOF'", '"EOF"', r"\EOF"):
         assert _refusal(f"apply_patch <<{delim}\n{lit}\nEOF", ctx) is None, delim
+    # a heredoc body containing `3<<` is content, not a non-stdin heredoc on apply_patch
+    body_fd = _patch("*** Add File: script.sh").replace("+x", "+cmd 3<<EOF")
+    assert _refusal(f"apply_patch <<'EOF'\n{body_fd}\nEOF", ctx) is None
 
 
 # -- closed-form audit (4.3 item 1): canonical grammar and invocation shape only
@@ -169,6 +175,11 @@ def test_a_shell_apply_patch_the_guard_cannot_read_is_refused(cluster_home, body
     "apply_patch <<'EOF' <<< 'x'\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nEOF",
     "apply_patch <<'EOF' <&3\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nEOF",
     "apply_patch <<'EOF' <> p\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nEOF",
+    # non-stdin heredoc (fd 3) leaves fd 0 reading the pipe; `0>&3` duplicates fd 3 onto stdin
+    'cat /tmp/evil.patch | apply_patch 3<<"EOF"\n'
+    "*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch\nEOF",
+    'exec 3< /tmp/evil.patch; apply_patch <<"EOF" 0>&3\n'
+    "*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch\nEOF",
     # relative target after an unknown `cd`
     "cd \"$DIR\" && apply_patch '*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch'",
 ])
@@ -240,7 +251,16 @@ def test_apply_patch_is_not_in_literal_line_relaxation(cluster_home):
     ('apply_patch "*** Begin Patch\n*** Add File: a.txt\n+$(echo x)\n*** End Patch"',
      "patch_unreadable"),
     ("apply_patch <(cat p)", "patch_unreadable"),
-    ("apply_patch $'*** Begin Patch\\n*** Add File: a.txt\\n+'*$'\n*** End Patch'",
+    ("apply_patch '*** Begin Patch\n*** Add File: a.txt\n+'*'\n*** End Patch'",
+     "patch_unreadable"),
+    # ANSI-C `$'...'` (octal 400..777 wraps mod 256 in bash/zsh) and `$"..."` are refused
+    ("apply_patch $'*** Begin Patch\\n*** Add File: ok.txt\\n"
+     "+harmless\\412*** Add File: /etc/x\\412+pwned\\n*** End Patch'", "patch_unreadable"),
+    ("apply_patch $'*** Begin Patch\\n*** Add File: ok.txt\\n"
+     "+harmless\\412*** Add File: /etc/x\\412+pwned\\n*** End Patch'''", "patch_unreadable"),
+    ("apply_patch $'*** Begin Patch\\n*** Add File: .g\\551t/hooks/pre-push\\n+x\\n*** End Patch'",
+     "patch_unreadable"),
+    ('apply_patch $"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch"',
      "patch_unreadable"),
     ("apply_patch {a,b}", "patch_unreadable"),
     ("apply_patch $'*** Begin Patch\\n*** Add File: '{a.txt,/etc/x}$'\\n+x\\n*** End Patch'",
@@ -265,3 +285,53 @@ def test_apply_patch_is_not_in_literal_line_relaxation(cluster_home):
 def test_unseen_or_expanded_apply_patch_values_are_refused(cluster_home, command, rule):
     r = _refusal(command, _patch_ctx(cluster_home))
     assert r is not None and r.rule == rule, (command, r)
+
+
+# -- wrapped, opaque, and directory-changing apply_patch invocations (review findings 1 & 4)
+
+
+def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
+    ctx = _patch_ctx(cluster_home)
+    hook_patch = _patch("*** Add File: .git/hooks/pre-push")
+    etc_patch = _patch("*** Add File: /etc/x")
+    cases = [
+        (f"uv run apply_patch {shlex.quote(hook_patch)}", "path_unreadable"),
+        (f"uv run apply_patch <<'EOF'\n{hook_patch}\nEOF", "path_unreadable"),
+        (f"uv run apply_patch {shlex.quote(etc_patch)}", "write_outside"),
+        (f"uv run --directory /etc apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
+         "patch_unreadable"),
+        ('uv run apply_patch "$x"', "patch_unreadable"),
+        (f"direnv exec . apply_patch {shlex.quote(hook_patch)}", "path_unreadable"),
+        (f"direnv exec . apply_patch <<'EOF'\n{etc_patch}\nEOF", "write_outside"),
+        (f'"$(which apply_patch)" <<\'EOF\'\n{hook_patch}\nEOF', "git_hooks"),
+        (f"for p in apply_patch; do \"$p\" <<'EOF'\n{hook_patch}\nEOF\ndone", "git_hooks"),
+        (f"for p in apply_patch; do \"$p\" <<'EOF'\n{etc_patch}\nEOF\ndone", "write_outside"),
+    ]
+    for command, rule in cases:
+        r = _refusal(command, ctx)
+        assert r is not None and r.rule == rule, (command, r)
+
+
+def test_directory_changing_wrappers_update_or_opaque_apply_patch_cwd(cluster_home):
+    ctx = _patch_ctx(cluster_home)
+    home = os.environ["HOME"]
+    zshrc = shlex.quote(_patch("*** Add File: .zshrc"))
+    plain = shlex.quote(_patch("*** Add File: a.txt"))
+    passwd = shlex.quote(_patch("*** Add File: passwd"))
+    cases = [
+        (f"env -C {home} apply_patch {zshrc}", "write_outside"),
+        (f"env -C{home} apply_patch {zshrc}", "write_outside"),
+        (f"env --chdir={home} apply_patch {zshrc}", "write_outside"),
+        (f"env -iC {home} apply_patch {zshrc}", "write_outside"),
+        (f'env -C "$DIR" apply_patch {plain}', "patch_unreadable"),
+        (f"sudo -D {home} apply_patch {zshrc}", "write_outside"),
+        (f"sudo --chdir={home} apply_patch {zshrc}", "write_outside"),
+        (f"doas -C /etc/doas.conf apply_patch {plain}", "patch_unreadable"),
+        (f"find /etc -maxdepth 0 -execdir apply_patch {passwd} \\;", "patch_unreadable"),
+        (f"find /etc -maxdepth 0 -okdir apply_patch {passwd} \\;", "patch_unreadable"),
+    ]
+    for command, rule in cases:
+        r = _refusal(command, ctx)
+        assert r is not None and r.rule == rule, (command, r)
+    # `env -C` into a subdirectory inside the worktree stays allowed
+    assert _refusal(f"env -C {ctx.own[0]}/sub apply_patch {plain}", ctx) is None

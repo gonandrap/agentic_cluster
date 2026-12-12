@@ -1754,6 +1754,33 @@ def _plain(w: Word) -> bool:
             and not brace_expansion(w.raw))
 
 
+def _has_dollar_quote(src: str) -> bool:
+    """Whether shell source `src` uses unquoted `$'...'` (ANSI-C quoting, whose octal
+    400..777 and >= 0x80 escapes bash and zsh decode by byte) or `$"..."` (locale
+    translation)"""
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            end = src.find("'", i + 1)
+            i = n if end < 0 else end + 1
+        elif c == '"':
+            i += 1
+            while i < n and src[i] != '"':
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+        elif c == "#" and (i == 0 or src[i - 1] in " \t\n;&|()"):
+            end = src.find("\n", i)
+            i = n if end < 0 else end + 1
+        elif c == "$" and i + 1 < n and src[i + 1] in ("'", '"'):
+            return True
+        else:
+            i += 1
+    return False
+
+
 def _text_arg(prog: str, args: list[Word], j: int) -> bool:
     """`args[j]` is the bare word naming a vendor CLI (`agy`, `codex`) where the unknown
     program `prog` reads it as text, by that vendor's `harness.VendorFacts.text_args`
@@ -1896,6 +1923,7 @@ class _Checker:
         self.line: list[Command] = []  # the commands of the line being checked
         self.line_seps: list[str] = []  # the operators between its commands
         self.line_nested: list[str] = []  # its substitutions' bodies
+        self.line_src: str = top_src  # the shell source of the line being checked
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
     # entry
@@ -1923,16 +1951,16 @@ class _Checker:
             if refusal:
                 return refusal
         here = cwd
-        outer = (self.line, self.line_seps, self.line_nested)
-        self.line, self.line_seps, self.line_nested = (parsed.commands, parsed.separators,
-                                                       parsed.nested)
+        outer = (self.line, self.line_seps, self.line_nested, self.line_src)
+        self.line, self.line_seps, self.line_nested, self.line_src = (
+            parsed.commands, parsed.separators, parsed.nested, src)
         try:
             for cmd in parsed.commands:
                 refusal, here = self.command(cmd, here, depth)
                 if refusal:
                     return refusal
         finally:
-            self.line, self.line_seps, self.line_nested = outer
+            self.line, self.line_seps, self.line_nested, self.line_src = outer
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
         return None
@@ -1994,20 +2022,65 @@ class _Checker:
             return Refusal("cluster_not_simple")
         return None
 
+    def _patch_program(self, text: str) -> bool:
+        return (OPAQUE not in text and not text.startswith("-")
+                and _fold(posixpath.basename(text)) in self.ctx.patch_programs)
+
+    def _chdir(self, target: str, base: str) -> str:
+        """The working directory after a wrapper's `-C`/`--chdir`/`-D` target; OPAQUE when
+        unreadable or relative from an unknown base"""
+        if not target or OPAQUE in target or (OPAQUE in base and not target.startswith("/")):
+            return OPAQUE
+        joined = target if target.startswith("/") else f"{base}/{target}"
+        return _physical(joined, self.ctx)
+
+    def _wrapper_cwd(self, prog: str, opts: list[Word], cwd: str) -> str:
+        """Working directory a `_WRAPPERS` program runs its target in (`sudo -D/--chdir/-i`,
+        `doas -C`); `cwd` unchanged for wrappers that do not change directory"""
+        sub_cwd = cwd
+        if prog == "sudo":
+            i = 0
+            while i < len(opts):
+                t = opts[i].text
+                if t in ("-D", "--chdir"):
+                    sub_cwd = (self._chdir(opts[i + 1].text, sub_cwd)
+                               if i + 1 < len(opts) else OPAQUE)
+                    i += 2
+                    continue
+                if t.startswith("--chdir="):
+                    sub_cwd = self._chdir(t.split("=", 1)[1], sub_cwd)
+                elif t.startswith("-") and not t.startswith("--") and "D" in t[1:]:
+                    after = t[t.index("D") + 1:]
+                    sub_cwd = self._chdir(after, sub_cwd) if after else OPAQUE
+                elif t in ("-i", "--login") or (
+                        t.startswith("-") and not t.startswith("--") and "i" in t[1:]):
+                    sub_cwd = OPAQUE
+                i += 1
+        elif prog == "doas":
+            if any(w.text == "-C" or (w.text.startswith("-") and not w.text.startswith("--")
+                                      and "C" in w.text[1:]) for w in opts):
+                return OPAQUE
+        return sub_cwd
+
     def patch(self, prog: str, args: list[Word], cmd: Command, cwd: str) -> Refusal | None:
         """A file patch the vendor applies itself (`ctx.patch_programs`): its body is one plain
-        argument or one quoted (unexpanded) here-document, with no input redirection; every file
-        it adds, updates, deletes or moves to is judged as a write from `cwd`. Any other form
-        or body the guard cannot read is refused"""
-        if any(r.op in ("<", "<<<", "<&", "<>") for r in cmd.redirects):
-            return Refusal("patch_unreadable", f"{prog}: input redirection")
+        argument (no `$'...'` or `$"..."`) or one quoted (unexpanded) stdin here-document, with
+        no input or descriptor redirection; every file it adds, updates, deletes or moves to is
+        judged as a write from `cwd`. Any other form or body the guard cannot read is refused"""
+        if any(r.op in ("<", "<<<", "<&", "<>", ">&") for r in cmd.redirects):
+            return Refusal("patch_unreadable", f"{prog}: input or descriptor redirection")
         if len(args) == 1 and not cmd.heredocs:
-            if not _plain(args[0]):
+            if (not _plain(args[0]) or not args[0].raw
+                    or _has_dollar_quote(args[0].raw) or _has_dollar_quote(self.line_src)):
                 return Refusal("patch_unreadable", f"{prog}: argument is not a plain word")
             body = args[0].text
         elif not args and len(cmd.heredocs) == 1:
             if len(cmd.heredoc_live) != 1 or cmd.heredoc_live[0] != "":
                 return Refusal("patch_unreadable", f"{prog}: an unquoted here-document")
+            head_src = (self.line_src.replace(cmd.heredoc_src[0], "")
+                        if cmd.heredoc_src else self.line_src)
+            if re.search(r"(?:^|[\s;&|(])[0-9]*[1-9][0-9]*<<", head_src):
+                return Refusal("patch_unreadable", f"{prog}: non-stdin here-document")
             body = cmd.heredocs[0]
         else:
             return Refusal("patch_unreadable", f"{prog}: not one argument or one here-document")
@@ -2017,11 +2090,11 @@ class _Checker:
         if why is not None:
             return Refusal("patch_unreadable", f"{prog}: {why}")
         for removed, path in targets:
-            if OPAQUE in cwd and not path.startswith("/"):
-                return Refusal("patch_unreadable", f"{prog}: working directory is not known")
             refusal = self.write_target(Word(path, path), cwd, removed=removed)
             if refusal:
                 return refusal
+            if OPAQUE in cwd and not path.startswith("/"):
+                return Refusal("patch_unreadable", f"{prog}: working directory is not known")
         return None
 
     def write_target(self, w: Word, cwd: str, removed: bool = False) -> Refusal | None:
@@ -2291,6 +2364,7 @@ class _Checker:
                         return refusal, cwd
             return None, cwd
         if prog == "env":
+            sub_cwd = cwd
             j = 0
             while j < len(args):
                 t = args[j].text
@@ -2301,25 +2375,50 @@ class _Checker:
                                        "env -S with a word the guard cannot read"), cwd
                     s = args[j + 1].text if t in ("-S", "--split-string") and j + 1 < len(
                         args) else t.split("=", 1)[1] if "=" in t else t[2:]
-                    return self.text(s + " " + " ".join(w.text for w in args[j + 2:]), cwd,
+                    return self.text(s + " " + " ".join(w.text for w in args[j + 2:]), sub_cwd,
                                      depth), cwd
+                if t == "--":
+                    j += 1
+                    break
+                if t in ("-C", "--chdir"):
+                    sub_cwd = (self._chdir(args[j + 1].text, sub_cwd)
+                               if j + 1 < len(args) else OPAQUE)
+                    j += 2
+                    continue
+                if t.startswith("--chdir="):
+                    sub_cwd = self._chdir(t.split("=", 1)[1], sub_cwd)
+                    j += 1
+                    continue
+                if t.startswith("-") and not t.startswith("--") and "C" in t[1:]:
+                    after = t[t.index("C") + 1:]
+                    if after:
+                        sub_cwd = self._chdir(after, sub_cwd)
+                        j += 1
+                    else:
+                        sub_cwd = (self._chdir(args[j + 1].text, sub_cwd)
+                                   if j + 1 < len(args) else OPAQUE)
+                        j += 2
+                    continue
                 if t.startswith("-") and t != "-":
                     j += 2 if t in _WRAPPERS["env"] else 1
                     continue
                 break
             if j >= len(args):
                 return None, cwd
-            return self.program(args[j:], cmd, cwd, depth, True, tail_opaque)
+            refusal, _ = self.program(args[j:], cmd, sub_cwd, depth, True, tail_opaque)
+            return refusal, cwd
         if prog in _WRAPPERS:
             if prog == "command" and any(w.text in ("-v", "-V") for w in args[:1]):
                 return None, cwd
             j = _skip_opts(args, 0, _WRAPPERS[prog])
+            sub_cwd = self._wrapper_cwd(prog, args[:j], cwd)
             if prog == "timeout" and j < len(args):
                 j += 1  # the duration
             if j >= len(args):
                 return None, cwd
-            return self.program(args[j:], cmd, cwd, depth, True,
-                                tail_opaque or prog == "xargs")
+            refusal, _ = self.program(args[j:], cmd, sub_cwd, depth, True,
+                                      tail_opaque or prog == "xargs")
+            return refusal, cwd
         if prog == "alias":
             if any("=" in w.text or w.opaque for w in args):
                 return Refusal("alias"), cwd
@@ -2340,7 +2439,8 @@ class _Checker:
                     sub = [Word(OPAQUE, x.raw) if "{}" in x.text else x
                            for x in args[j + 1:end]]
                     if sub:
-                        refusal, _ = self.program(sub, cmd, cwd, depth, True, False)
+                        sub_cwd = OPAQUE if w.text in ("-execdir", "-okdir") else cwd
+                        refusal, _ = self.program(sub, cmd, sub_cwd, depth, True, False)
                         if refusal:
                             return refusal, cwd
             return None, cwd
@@ -2409,6 +2509,8 @@ class _Checker:
             return Refusal("agy_child", head.raw)
         if looked and _fold(looked.group(1)) == "codex":
             return Refusal("codex_child", head.raw)
+        if looked and _fold(looked.group(1)) in self.ctx.patch_programs:
+            return self.patch(_fold(looked.group(1)), words[1:], cmd, cwd)
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
             if refusal and not re.fullmatch(
@@ -2426,6 +2528,13 @@ class _Checker:
                                       True, tail_opaque)
             if refusal:
                 return refusal
+        # it may be a patch program when the line names one or passes patch markers
+        if self.ctx.patch_programs and (
+                any(p in _fold(self.top_src) for p in self.ctx.patch_programs)
+                or any("***" in t for t in [*(w.raw for w in words[1:]), *cmd.heredoc_src])):
+            refusal = self.patch(self.ctx.patch_programs[0], words[1:], cmd, cwd)
+            if refusal:
+                return refusal
         # it may be git or gh: the arguments are checked as either
         for guess in ("git", "gh"):
             # a guess: git's and gh's own "a plain word" checks are for the real programs
@@ -2437,7 +2546,7 @@ class _Checker:
                 self.guessing -= 1
             if refusal:
                 return Refusal(refusal.rule, f"an unreadable program word ({refusal.reason})")
-        raw = " ".join(w.raw for w in words)
+        raw = " ".join([*(w.raw for w in words), *cmd.heredoc_src])
         rule = mention_rule(raw, self.ctx)
         if rule is None and _ACTION_WORDS.search(raw):
             rule = "program_unreadable"
@@ -2452,23 +2561,29 @@ class _Checker:
             if _text_arg(prog, args, j):
                 continue  # `pytest -k agy`: text, not a command
             if w.opaque and OPAQUE in w.text:
-                rest = " ".join(x.raw for x in args[j:])
-                if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
+                rest = " ".join([*(x.raw for x in args[j:]), *cmd.heredoc_src])
+                if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
+                        or (self.ctx.patch_programs and (
+                            any(p in _fold(self.top_src) for p in self.ctx.patch_programs)
+                            or "***" in rest))):
                     refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                     if refusal:
                         return refusal
                 continue
             if (_guarded_program(w.text) or _ruled_program(w.text)
+                    or self._patch_program(w.text)
                     or (not w.opaque and _fold(w.text) in _DATA)):
                 # the command from here on is the known program's: its rules read the rest;
                 # allowed, any later guarded program word is still checked from there
                 # (`direnv exec . git push`, `foo echo git push`, `foo rm -f x git push`)
-                refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
+                sub_cwd = OPAQUE if self._patch_program(w.text) else cwd
+                refusal, _ = self.program(args[j:], cmd, sub_cwd, depth, True, False)
                 if refusal:
                     return refusal
                 for k in range(j + 1, len(args)):
-                    if _guarded_program(args[k].text):
-                        refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
+                    if _guarded_program(args[k].text) or self._patch_program(args[k].text):
+                        k_cwd = OPAQUE if self._patch_program(args[k].text) else cwd
+                        refusal, _ = self.program(args[k:], cmd, k_cwd, depth, True, False)
                         if refusal:
                             return refusal
                 return None
