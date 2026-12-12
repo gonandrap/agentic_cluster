@@ -490,7 +490,12 @@ The guard expands the variables a session's shell has with the value it has
 literal path is (on main, and before this, it was an unknown word and allowed). agy sessions
 run without `CLAUDE_CONFIG_DIR` (`VendorFacts.shell_scrub`: agy's tools need no Claude
 config), and the guard does not expand it for them; Claude's dir stays refused by its path.
-Any other variable is unknown where a path is judged (OPAQUE), never empty.
+A `SHELL_VARS` name the guard has no value for and the vendor does not scrub
+(`Context.shell_unknown`) is refused (`path_unreadable`) wherever it expands,
+`${XDG_CONFIG_HOME:-$HOME/.config}` and `echo "${XDG_CONFIG_HOME:-$HOME/.config}"` included
+(decisions V19); only non-expanding text on an audited literal line (`_LITERAL_PROGRAMS`,
+`_LITERAL_GIT`, `_LITERAL_FREE`: single quotes, `\$`, `$'...'`, a quoted here-document) is
+allowed. Any other variable is unknown where a path is judged (OPAQUE), never empty.
 
 - `vendor_dir`: any read or write under the cluster's agy state (`<CLUSTER_HOME>/agy`, every
   session's gemini dir, launch and transcript) or `~/.gemini`. One exception, a Read only: an
