@@ -1018,7 +1018,7 @@ class Supervisor:
                 try:
                     sessions.resume(conn, s["session_id"], text, cluster_bin=self.rt.cluster_bin,
                                     env=self.rt.env,
-                                    config=self.rt.claude_config, home=self.rt.home)
+                                    config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, o["order_id"], exc, now)
                     out[q["question_id"]] = {"error": exc.code}
@@ -1103,7 +1103,8 @@ class Supervisor:
                     with self._timed(oid):
                         got = sessions.send(conn, s["session_id"], cluster_bin=self.rt.cluster_bin,
                                             env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
@@ -1111,7 +1112,8 @@ class Supervisor:
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
                             self._woken(conn, o, s)
                             got = ["items"]
                 except sessions.SessionError as exc:
@@ -1167,7 +1169,7 @@ class Supervisor:
                     with self._timed(oid):
                         sessions.resume(conn, s["session_id"], UNPAUSED,
                                         cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                        config=self.rt.claude_config, home=self.rt.home)
+                                        config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
                     out[s["session_id"]] = {"error": exc.code}
@@ -1246,7 +1248,7 @@ class Supervisor:
                     mark = {"at": s["stalled_at"]}
                 if not mark.get("nudged"):
                     minutes = max(1, int(orderwait.unpaused(
-                        conn, s["order_id"], float(s["last_hook_at"] or s["created_at"]), now)
+                        conn, s["order_id"], sessions.last_activity(conn, s), now)
                                          // 60))
                     qs.tell(conn, s["order_id"], NUDGE.format(minutes=minutes), now, to=sid)
                     mark["nudged"] = now
