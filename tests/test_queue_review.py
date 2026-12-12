@@ -411,3 +411,107 @@ def test_the_guard_sees_a_merge_into_the_default_branch(w):
     log = w.gh.state.dir / "calls.jsonl"
     log.write_text("\n".join(line for line in log.read_text().splitlines()
                              if '"merge"' not in line or f'"{main}"' not in line) + "\n")
+
+
+# -- 11. reviewer brief omits verified test_cmd (S13) ------------------------------------------
+
+
+def _ctx(w: World) -> qs.Ctx:
+    return qs.Ctx(conn=w.conn, order_id=OID, cluster_id=CID, project="p", repo=REPO,
+                  default_branch=DEFAULT, branch=BRANCH, clone=w.clone, sessions=w.sessions,
+                  home=None, now=w.now, owner="test", result=qs.TickResult(OID))
+
+
+def test_review_brief_omits_test_cmd_after_local_test_cmd_passes(conn, tmp_path, fake_gh):
+    w = world(conn, tmp_path, fake_gh, ci_checks=[], test_cmd="true # local-suite")
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(lambda: (w.pr_row(one) or {"review_state": None})["review_state"] == "assigned",
+            green=False, approve=False)
+    head = w.pr(one)["headRefOid"]
+    [brief] = w.sessions.reviewer_briefs(one)
+    assert w.pr_row(one)["verified_sha"] == head
+    assert w.pr_row(one)["test_state"] == "green"
+    assert "Tests:" not in brief
+    assert "local-suite" not in brief
+    assert (f"CI/tests already passed on {head}; inspect diff and code only, "
+            "do not re-run the test suite.") in brief
+
+
+def test_review_brief_omits_test_cmd_after_hosted_ci_passes(conn, tmp_path, fake_gh):
+    w = world(conn, tmp_path, fake_gh, ci_checks=["ci"], test_cmd="uv run pytest")
+    queue.set_local_tests(conn, OID, False)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(lambda: (w.pr_row(one) or {"review_state": None})["review_state"] == "assigned",
+            approve=False)
+    head = w.pr(one)["headRefOid"]
+    [brief] = w.sessions.reviewer_briefs(one)
+    assert w.pr_row(one)["verified_sha"] == head
+    assert w.pr_row(one)["ci_state"] == "green"
+    assert w.pr_row(one)["test_state"] is None
+    assert "Tests:" not in brief
+    assert "uv run pytest" not in brief
+    assert (f"CI/tests already passed on {head}; inspect diff and code only, "
+            "do not re-run the test suite.") in brief
+
+
+def test_review_brief_omits_test_cmd_when_both_hosted_and_local_ci_pass(conn, tmp_path, fake_gh):
+    w = world(conn, tmp_path, fake_gh, ci_checks=["ci"], test_cmd="true # both-signals")
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(lambda: (w.pr_row(one) or {"review_state": None})["review_state"] == "assigned",
+            approve=False)
+    head = w.pr(one)["headRefOid"]
+    [brief] = w.sessions.reviewer_briefs(one)
+    assert w.pr_row(one)["verified_sha"] == head
+    assert w.pr_row(one)["ci_state"] == "green"
+    assert w.pr_row(one)["test_state"] == "green"
+    assert "Tests:" not in brief
+    assert "both-signals" not in brief
+    assert (f"CI/tests already passed on {head}; inspect diff and code only, "
+            "do not re-run the test suite.") in brief
+
+
+def test_review_brief_includes_test_cmd_when_no_automated_signal_ran(conn, tmp_path, fake_gh):
+    w = world(conn, tmp_path, fake_gh, ci_checks=[], test_cmd="uv run pytest")
+    queue.set_local_tests(conn, OID, False)
+    head = "a" * 40
+    ctx = _ctx(w)
+
+    # No PR row yet: neither hosted ci_checks nor local test_cmd verified head.
+    brief = queue._review_brief(ctx, 7, head)
+    assert brief == f"Review PR #7 into {BRANCH} at {head}. Tests: `uv run pytest`."
+    assert "already passed" not in brief
+
+    # Even with a PR row whose ci_state is green, empty ci_checks + no local test_state=green
+    # means no automated signal verified head.
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO prs (order_id, number, base, head_sha, verified_sha, ci_state,"
+            " test_state, state, review_state, created_at, updated_at)"
+            " VALUES (?, 7, ?, ?, ?, 'green', NULL, 'open', 'none', 1, 1)",
+            (OID, BRANCH, head, head))
+    assert queue._review_brief(ctx, 7, head) == (
+        f"Review PR #7 into {BRANCH} at {head}. Tests: `uv run pytest`.")
+
+    # Local tests enabled, still pending -> not verified.
+    queue.set_local_tests(conn, OID, True)
+    with db.write(conn):
+        conn.execute("UPDATE prs SET test_state = 'pending' WHERE order_id = ? AND number = 7",
+                     (OID,))
+    assert queue._review_brief(ctx, 7, head) == (
+        f"Review PR #7 into {BRANCH} at {head}. Tests: `uv run pytest`.")
+
+    # Verified on an older SHA, not the head being reviewed -> not verified.
+    with db.write(conn):
+        conn.execute("UPDATE orders SET ci_checks = '[\"ci\"]' WHERE order_id = ?", (OID,))
+        conn.execute(
+            "UPDATE prs SET verified_sha = ?, ci_state = 'green', test_state = 'green'"
+            " WHERE order_id = ? AND number = 7", ("b" * 40, OID))
+    assert queue._review_brief(ctx, 7, head) == (
+        f"Review PR #7 into {BRANCH} at {head}. Tests: `uv run pytest`.")
+
+    # Explicit signal override works cleanly for direct callers.
+    assert (f"CI/tests already passed on {head}; inspect diff and code only, "
+            "do not re-run the test suite.") in queue._review_brief(ctx, 7, head, verified=True)
+    assert "Tests:" not in queue._review_brief(ctx, 7, head, verified=True)
+    assert queue._review_brief(ctx, 7, head, verified=False) == (
+        f"Review PR #7 into {BRANCH} at {head}. Tests: `uv run pytest`.")
