@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .. import CONTRACT, db, harness, machines, status
+from .. import CONTRACT, db, harness, machines, status, vendors
 from . import graph_read
 
 #: Spec 3.5 targets, used when a session's bundle cannot be read
@@ -114,17 +114,32 @@ def target_reader(cluster_home: Path) -> TargetFor:
 
 
 def _session_extra(row: sqlite3.Row, task_titles: dict[str, str], bundle: str | None,
-                   target_for: TargetFor) -> dict[str, Any]:
+                   target_for: TargetFor, *, resumes: int = 0,
+                   raw_usage: Any = None) -> dict[str, Any]:
     times = [t for t in (row["last_hook_at"], row["last_turn_at"], row["created_at"])
              if t is not None]
+    target = target_for(row["bundle"] or bundle, row["role"])
+    vendor = status.vendor_of(row)
+    usage = _json(row["usage"]) if raw_usage is None and row["usage"] is not None else raw_usage
+    respawns = row["respawns"]
     return {"task_id": row["task_id"],
             "task_title": _clip(task_titles.get(row["task_id"] or ""), TITLE_MAX),
             "parent_session_id": row["parent_session_id"],
-            "model": row["model"], "effort": row["effort"], "respawns": row["respawns"],
+            "model": row["model"], "effort": row["effort"], "respawns": respawns,
             "created_at": row["created_at"], "last_turn_at": row["last_turn_at"],
             "last_hook_at": row["last_hook_at"], "last_activity": max(times),
             "waiting_since": row["waiting_since"], "stalled_at": row["stalled_at"],
-            "start_context_target": target_for(row["bundle"] or bundle, row["role"])}
+            "start_context_target": target,
+            "capabilities": vendors.reporting_capabilities(vendor),
+            "metrics": vendors.normalize_usage(
+                vendor, usage,
+                start_context=row["start_context"],
+                start_context_target=target,
+                last_wake_calls=row["last_wake_calls"],
+                last_wake_reads=row["last_wake_reads"],
+                resumes=resumes,
+                respawns=respawns or 0,
+            )}
 
 
 def _pr_extra(row: sqlite3.Row) -> dict[str, Any]:
@@ -167,7 +182,8 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
         "main_pr_url": _main_pr_url(conn, oid, main_pr, prs),
     })
     for s in c["sessions"]:
-        s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for))
+        s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
+                                resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     for t in c["tasks"]:
         row = tasks[t["task_id"]]
         pr = prs.get(t["pr"]) if t["pr"] is not None else None
@@ -182,7 +198,8 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
                   "test_state": pr["test_state"] if pr else None,
                   "review_state": pr["review_state"] if pr else None})
         for s in t["sessions"]:
-            s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for))
+            s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
+                                    resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     questions = {q["question_id"]: q for q in conn.execute(
         "SELECT question_id, created_at, claimed_by, claimed_at FROM questions"
         " WHERE order_id = ?", (oid,))}

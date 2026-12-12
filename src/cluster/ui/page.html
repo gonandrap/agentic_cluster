@@ -137,6 +137,17 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     if (state === null || state === undefined) return el("span", {cls: "muted", text: "–"});
     return el("span", {cls: "badge " + tone(state), text: label || state});
   }
+  function exact(n) {
+    return n === null || n === undefined ? "–" : String(n);
+  }
+  function pct(r) {
+    if (r === null || r === undefined) return "–";
+    return Math.round(r * 100) + "%";
+  }
+  function pctDetail(r) {
+    if (r === null || r === undefined) return "–";
+    return (r * 100).toFixed(1) + "%";
+  }
   function num(n) {
     if (n === null || n === undefined) return "–";
     if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
@@ -187,37 +198,154 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     return el("span", {text: "#" + number});
   }
 
-  // -- sessions: start context against target, last wake cost
-  // the vendors whose CLI reports usage once per turn, never per model call
-  // (`vendors.PER_TURN_USAGE`, kept equal by test_ui): their per-call numbers are `n/a`
-  var PER_TURN_USAGE = ["agy"];
+  // -- sessions: vendor-agnostic metrics driven by snapshot capabilities & metrics
+  function sessionMetrics(s) {
+    if (s.metrics) return s.metrics;
+    var caps = s.capabilities || {};
+    var perCall = caps.per_call_usage !== false;
+    var u = s.usage;
+    var hasUsage = Boolean(u && typeof u === "object" && Object.keys(u).length);
+    var inp = hasUsage && u.input !== undefined && u.input !== null ? u.input : null;
+    var cr = hasUsage && u.cache_read !== undefined && u.cache_read !== null ? u.cache_read : null;
+    var cw = hasUsage && u.cache_write !== undefined && u.cache_write !== null ? u.cache_write : null;
+    var out = hasUsage && u.output !== undefined && u.output !== null ? u.output : null;
+    var uncached = hasUsage ? (inp || 0) + (cw || 0) : null;
+    var denom = hasUsage ? uncached + (cr || 0) : 0;
+    var rate = s.cache_hit_rate !== undefined && s.cache_hit_rate !== null
+      ? s.cache_hit_rate : (denom > 0 ? (cr || 0) / denom : null);
+    var breakdown = hasUsage && (caps.explicit_cache_write || (cw || 0) > 0)
+      ? {input: inp || 0, cache_write: cw || 0,
+         cache_write_5m: u.cache_write_5m !== undefined ? u.cache_write_5m : null,
+         cache_write_1h: u.cache_write_1h !== undefined ? u.cache_write_1h : null}
+      : null;
+    var over = perCall && s.start_context !== null && s.start_context !== undefined &&
+               s.start_context_target && s.start_context > s.start_context_target;
+    return {
+      usage_scope: "session", has_usage: hasUsage,
+      uncached_input: uncached, cached_input: hasUsage ? (cr || 0) : null,
+      cache_hit_rate: rate, output: out,
+      context_now: hasUsage && u.context_now !== undefined ? u.context_now : null,
+      cache_write_breakdown: breakdown,
+      resumes: s.resumes || 0, respawns: s.respawns || 0,
+      context: {available: perCall, start: perCall ? s.start_context : null,
+                target: s.start_context_target,
+                current: perCall && hasUsage && u.context_now !== undefined ? u.context_now : null,
+                over_target: Boolean(over)},
+      wake: perCall
+        ? {mode: "per_call", calls: s.last_wake_calls, reads: s.last_wake_reads,
+           total_calls: hasUsage && u.api_calls !== undefined ? u.api_calls : null,
+           turns: null, last_turn_tokens: null}
+        : {mode: "per_turn", calls: null, reads: null, total_calls: null,
+           turns: hasUsage && u.api_calls !== undefined ? u.api_calls : null,
+           last_turn_tokens: hasUsage && u.context_now !== undefined ? u.context_now : null}
+    };
+  }
+  function contextCell(ctx) {
+    ctx = ctx || {available: false, start: null, target: null, current: null, over_target: false};
+    if (!ctx.available) {
+      var naTip = "start context not reported (per-turn usage)";
+      if (ctx.target !== null && ctx.target !== undefined) naTip += "; target: " + ctx.target + " tokens";
+      return el("span", {cls: "muted", title: naTip, text: "–"});
+    }
+    var hasStart = ctx.start !== null && ctx.start !== undefined;
+    var hasTarget = ctx.target !== null && ctx.target !== undefined;
+    var hasCurr = ctx.current !== null && ctx.current !== undefined;
+    if (!hasStart && !hasTarget && !hasCurr) {
+      return el("span", {cls: "muted", title: "start context not recorded yet", text: "–"});
+    }
+    var text = hasStart || hasTarget ? num(ctx.start) + " / " + num(ctx.target) : "now " + num(ctx.current);
+    var parts = [];
+    if (hasStart || hasTarget) {
+      parts.push("start " + exact(ctx.start) + " / target " + exact(ctx.target) + " tokens");
+    }
+    if (hasCurr) parts.push("current: " + ctx.current + " tokens");
+    if (ctx.over_target) parts.push("over target");
+    return el("span", {cls: ctx.over_target ? "over" : (!hasStart && !hasCurr ? "muted" : null),
+                       title: parts.join("; "), text: text});
+  }
+  function wakeCell(wake) {
+    wake = wake || {mode: "per_call", calls: null, reads: null, total_calls: null, turns: null, last_turn_tokens: null};
+    if (wake.mode === "per_turn") {
+      var hasTurns = wake.turns !== null && wake.turns !== undefined;
+      var hasLast = wake.last_turn_tokens !== null && wake.last_turn_tokens !== undefined;
+      if (!hasTurns && !hasLast) {
+        return el("span", {cls: "muted", title: "no turns recorded yet (per-turn usage)", text: "–"});
+      }
+      var shown = [], tips = ["per-turn usage"];
+      if (hasTurns) {
+        shown.push(wake.turns + (wake.turns === 1 ? " turn" : " turns"));
+        tips.push(wake.turns + " turns recorded");
+      }
+      if (hasLast) {
+        shown.push(num(wake.last_turn_tokens) + " last");
+        tips.push("latest turn: " + wake.last_turn_tokens + " tokens");
+      }
+      return el("span", {title: tips.join("; "), text: shown.join(", ")});
+    }
+    var hasCalls = wake.calls !== null && wake.calls !== undefined;
+    var hasReads = wake.reads !== null && wake.reads !== undefined;
+    var hasTotal = wake.total_calls !== null && wake.total_calls !== undefined;
+    if (!hasCalls && !hasReads) {
+      return el("span", {cls: "muted",
+                         title: hasTotal ? "no last wake recorded; session total: " + wake.total_calls + " calls"
+                                         : "no wake recorded yet",
+                         text: "–"});
+    }
+    var label = exact(wake.calls) + (wake.calls === 1 ? " call" : " calls") + ", " + num(wake.reads);
+    var tip = "last wake: " + exact(wake.calls) + " API calls, " +
+              exact(wake.reads) + " reads (input + cache read + cache write)";
+    if (hasTotal) tip += "; session total: " + wake.total_calls + " calls";
+    return el("span", {title: tip, text: label});
+  }
+  function tokensCell(m) {
+    var scope = m.usage_scope || "session";
+    if (!m.has_usage) {
+      return el("span", {cls: "muted", title: "cumulative " + scope + " usage: none recorded yet", text: "–"});
+    }
+    var text = [num(m.uncached_input), num(m.cached_input), pct(m.cache_hit_rate), num(m.output)].join(" / ");
+    var tip = "cumulative " + scope + " usage: " +
+              exact(m.uncached_input) + " miss (uncached input), " +
+              exact(m.cached_input) + " hit (cached input, " + pctDetail(m.cache_hit_rate) + "), " +
+              exact(m.output) + " output";
+    if (m.cache_write_breakdown) {
+      var b = m.cache_write_breakdown;
+      var cwDetail = "in " + exact(b.input) + ", cw " + exact(b.cache_write);
+      var has5m = b.cache_write_5m !== null && b.cache_write_5m !== undefined;
+      var has1h = b.cache_write_1h !== null && b.cache_write_1h !== undefined;
+      if (has5m || has1h) {
+        cwDetail += " (5m: " + exact(b.cache_write_5m) + ", 1h: " + exact(b.cache_write_1h) + ")";
+      }
+      tip += "; uncached breakdown: " + cwDetail;
+    }
+    return el("span", {cls: "mono", title: tip, text: text});
+  }
+  function resumesCell(m) {
+    var res = m.resumes === null || m.resumes === undefined ? 0 : m.resumes;
+    var rsp = m.respawns === null || m.respawns === undefined ? 0 : m.respawns;
+    var tip = "session resumes: " + res + "; spawn retries (respawns): " + (rsp < 0 ? "abandoned" : rsp);
+    var parts = [String(res)];
+    if (rsp > 0) parts.push(" ", el("span", {cls: "badge warn", text: rsp + (rsp === 1 ? " respawn" : " respawns")}));
+    else if (rsp < 0) parts.push(" ", el("span", {cls: "badge bad", text: "abandoned"}));
+    return el("span", {cls: res === 0 && rsp === 0 ? "muted" : null, title: tip}, parts);
+  }
   function sessionRows(sessions) {
     return sessions.map(function (s) {
-      // a vendor that reports a turn's sum only (agy): no first call, no calls per wake
-      var perCall = PER_TURN_USAGE.indexOf(s.vendor || "claude") < 0;
-      var over = perCall && s.start_context !== null && s.start_context_target && s.start_context > s.start_context_target;
-      var u = s.usage || {};
+      var m = sessionMetrics(s);
       var flags = [];
       if (s.stalled_at !== null && s.state !== "ended" && s.state !== "lost") flags.push(badge("stalled"));
       if (s.waiting_since !== null) flags.push(el("span", {cls: "muted", text: " waiting"}));
       return el("tr", null,
-        td(s.role), td(s.vendor || "claude"), td([badge(s.state), " ", flags]), td(rel(s.last_activity)),
+        td(s.role), td(s.vendor || "–"), td([badge(s.state), " ", flags]), td(rel(s.last_activity)),
         td(s.task_id ? [el("code", {text: s.task_id}), " ", s.task_title || ""] : el("span", {cls: "muted", text: "–"}), "wrap"),
         td(el("code", {text: s.session_id})),
-        td(el("span", {cls: over ? "over" : null, title: perCall ? "start context / target (tokens)"
-                         : "n/a: " + s.vendor + " reports usage per turn, not per model call",
-                       text: (perCall ? num(s.start_context) : "n/a") + " / " + num(s.start_context_target)})),
-        td(el("span", {title: perCall ? "API calls, reads (input + cache read + cache write)"
-                         : "n/a: " + s.vendor + " reports usage per turn, not per model call",
-                       text: !perCall ? "n/a"
-                         : (s.last_wake_calls === null ? "–" : s.last_wake_calls) + " calls, " + num(s.last_wake_reads)})),
-        td(el("span", {cls: "mono", title: "last turn: input / cache read / cache write / output",
-                       text: [u.input, u.cache_read, u.cache_write, u.output].map(num).join(" / ")})),
-        td(String(s.respawns || 0)));
+        td(contextCell(m.context)),
+        td(wakeCell(m.wake)),
+        td(tokensCell(m)),
+        td(resumesCell(m)));
     });
   }
-  var SESSION_HEAD = ["role", "vendor", "state", "last activity", "task", "session", "start ctx / target",
-                      "last wake", "wake tokens in / cr / cw / out", "respawns"];
+  var SESSION_HEAD = ["role", "vendor", "state", "last activity", "task", "session", "context",
+                      "wake", "session miss / hit / hit% / out", "resumes"];
 
   function taskRows(tasks) {
     return tasks.map(function (t) {
@@ -263,7 +391,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
          stalled ? [" ", badge("stalled")] : null, mine ? [" ", badge("failed", "question for you")] : null),
       el("div", {cls: "meta"},
         el("span", null, el("code", {text: c.order_id})),
-        el("span", {title: "the CLI the order's sessions run"}, "vendor ", c.vendor || "claude"),
+        el("span", {title: "the CLI the order's sessions run"}, "vendor ", c.vendor || "–"),
         el("span", null, "age ", rel(c.created_at)),
         el("span", null, el("code", {text: c.branch})),
         el("span", null, "PR to ", c.default_branch, ": ",
@@ -358,7 +486,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     add(sec, graphView(p.graph));
     if (p.finished.length) add(sec, [el("h4", {text: "finished (failed until purged; others for a day)"}),
       table(["order", "vendor", "title", "state", "reason", "PR to main", "when"], p.finished.map(function (f) {
-        return el("tr", null, td(el("code", {text: f.order_id})), td(f.vendor || "claude"), td(f.title, "wrap"), td(badge(f.state)),
+        return el("tr", null, td(el("code", {text: f.order_id})), td(f.vendor || "–"), td(f.title, "wrap"), td(badge(f.state)),
           td(f.reason || ""), td(prLink(f.main_pr, f.main_pr_url)), td(rel(f.updated_at)));
       }))]);
     return sec;
