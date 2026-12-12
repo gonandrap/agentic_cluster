@@ -55,6 +55,8 @@ def main() -> int:
         state["failure"] = {
             "code": launch.get("fail_code", "vendor_failed"),
             "detail": launch.get("fail_detail", "refused to start"),
+            "at": time.time(),
+            "holder": os.getpid(),
         }
         write_json(d / "state.json", state)
         print(f"{verb}: failing early", file=sys.stderr, flush=True)
@@ -72,21 +74,37 @@ def main() -> int:
         state["pid"] = os.getpid()
         state["verb"] = verb
         state["starts"] = int(state.get("starts") or 0) + 1
-        if mode == "crash_on_signal":
+        if mode in ("crash_on_signal", "fail_after_lock"):
             state["locked"] = True
             write_json(d / "state.json", state)
             print("holder crashing on signal", file=sys.stderr, flush=True)
             deadline = time.monotonic() + 30.0
             while not (d / "die").exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
+            if mode == "fail_after_lock":
+                state["failure"] = {
+                    "code": launch.get("fail_code", "usage_limit"),
+                    "detail": launch.get("fail_detail", "quota exceeded"),
+                    "at": time.time(),
+                    "holder": os.getpid(),
+                }
+                write_json(d / "state.json", state)
             return 1
 
-        if mode == "never_ready":
+        if mode in ("never_ready", "fail_on_stop"):
             print("stuck before ready", file=sys.stderr, flush=True)
             write_json(d / "state.json", state)
             deadline = time.monotonic() + 30.0
             while not (d / "stop").exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
+            if mode == "fail_on_stop":
+                state["failure"] = {
+                    "code": launch.get("fail_code", "auth_failed"),
+                    "detail": launch.get("fail_detail", "expired while stopping"),
+                    "at": time.time(),
+                    "holder": os.getpid(),
+                }
+                write_json(d / "state.json", state)
             return 0
 
         state["conversation_id"] = state.get("conversation_id") or "conv-1"
@@ -531,6 +549,129 @@ def test_wait_detects_holder_dying_after_being_seen_alive(
     assert "holder crashing on signal" in exc.value.detail
 
 
+def test_wait_preserves_failure_recorded_on_exit_after_lock(
+        tmp_path: Path, fake_env: tuple[dict[str, str], Path, list[Path]]) -> None:
+    env, cluster_bin, tracked = fake_env
+    d = tmp_path / "s-fail-exit"
+    tracked.append(d)
+    d.mkdir()
+    launch = {
+        "cluster_bin": str(cluster_bin),
+        "mode": "fail_after_lock",
+        "fail_code": "usage_limit",
+        "fail_detail": "quota exceeded",
+    }
+    holder.write_json(d / "launch.json", launch)
+    holder._spawn(d, launch, env, cli="fake-cli", verb="fake-holder")
+
+    seen_locked = 0
+
+    def ready(state: dict[str, Any]) -> bool:
+        nonlocal seen_locked
+        if state.get("locked"):
+            seen_locked += 1
+            if seen_locked == 2:
+                (d / "die").write_text("")
+        return False
+
+    with pytest.raises(holder.HolderError) as exc:
+        holder._wait(d, ready, "fake-holder")
+    assert exc.value.code == "usage_limit"
+    assert exc.value.detail == "quota exceeded"
+
+
+def test_wait_preserves_failure_recorded_while_stopping_at_deadline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_env: tuple[dict[str, str], Path, list[Path]]) -> None:
+    env, cluster_bin, tracked = fake_env
+    d = tmp_path / "s-fail-stop"
+    tracked.append(d)
+    real_spawn = holder._spawn
+
+    def spawn_and_wait(*args: Any, **kwargs: Any) -> None:
+        real_spawn(*args, **kwargs)
+        _wait_until(
+            lambda: holder.alive(d) and "stuck before ready" in (d / "holder.log").read_text()
+        )
+
+    monkeypatch.setattr(holder, "_spawn", spawn_and_wait)
+    monkeypatch.setattr(holder, "START_WAIT_S", 0.25)
+    launch = {
+        "cluster_bin": str(cluster_bin),
+        "mode": "fail_on_stop",
+        "fail_code": "auth_failed",
+        "fail_detail": "expired while stopping",
+    }
+    with pytest.raises(holder.HolderError) as exc:
+        holder.start_holder(d, launch, "hi", env, cli="fake-cli", verb="fake-holder")
+    assert exc.value.code == "auth_failed"
+    assert exc.value.detail == "expired while stopping"
+    assert not list((d / "inbox").glob("*.msg")) if (d / "inbox").exists() else True
+
+
+def test_deliver_leaves_no_inbox_file_on_spawn_or_wait_failure(
+        tmp_path: Path, fake_env: tuple[dict[str, str], Path, list[Path]]) -> None:
+    env, cluster_bin, tracked = fake_env
+    d = tmp_path / "s-deliver-retry"
+    tracked.append(d)
+    d.mkdir()
+
+    # 1. _spawn failure (cli_missing) leaves no .msg behind
+    holder.write_json(d / "launch.json", {"cluster_bin": str(cluster_bin), "mode": "ok"})
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    with pytest.raises(holder.HolderError) as exc:
+        holder.deliver(
+            d, "retry me", {"PATH": str(empty_bin)}, cli="no-such-cli", verb="fake-holder"
+        )
+    assert exc.value.code == "cli_missing"
+    assert not (d / "inbox").exists() or list((d / "inbox").glob("*.msg")) == []
+
+    # 2. _wait failure (usage_limit) leaves no .msg behind
+    fail_launch = {
+        "cluster_bin": str(cluster_bin),
+        "mode": "fail_early",
+        "fail_code": "usage_limit",
+        "fail_detail": "rate limited",
+    }
+    with pytest.raises(holder.HolderError) as exc:
+        holder.deliver(
+            d, "retry me", env, cli="fake-cli", verb="fake-holder", launch=fail_launch
+        )
+    assert exc.value.code == "usage_limit"
+    assert not (d / "inbox").exists() or list((d / "inbox").glob("*.msg")) == []
+
+    # 3. Retrying once healthy delivers the message exactly once
+    ok_launch = {"cluster_bin": str(cluster_bin), "mode": "ok"}
+    holder.deliver(d, "retry me", env, cli="fake-cli", verb="fake-holder", launch=ok_launch)
+    _wait_until(lambda: holder.read_json(d / "state.json").get("seen") == ["retry me"])
+
+
+def test_bare_deliver_and_write_launch_clear_prior_pause_and_failure_markers(
+        tmp_path: Path, fake_env: tuple[dict[str, str], Path, list[Path]]) -> None:
+    env, cluster_bin, tracked = fake_env
+    d = tmp_path / "s-stale-markers"
+    tracked.append(d)
+    d.mkdir()
+    holder.write_json(d / "launch.json", {"cluster_bin": str(cluster_bin), "mode": "ok"})
+    holder.write_json(d / "state.json", {
+        "conversation_id": "conv-1",
+        "failure": {"code": "gate_failed", "detail": "old", "at": 1.0, "holder": 99},
+        "later_failures": [{"code": "extra", "detail": "x"}],
+        "pause_pending": None,
+        "pause_done": True,
+    })
+
+    # Bare resume (launch=None) clears all prior failure/pause markers before spawning
+    holder.deliver(d, "resumed", env, cli="fake-cli", verb="fake-holder")
+    state = holder.read_json(d / "state.json")
+    assert "failure" not in state
+    assert "later_failures" not in state
+    assert "pause_pending" not in state
+    assert "pause_done" not in state
+    assert state["earlier_failure"]["code"] == "gate_failed"
+
+
 def test_stop_holder_and_remove_holder_return_false_on_timeout(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         fake_env: tuple[dict[str, str], Path, list[Path]]) -> None:
@@ -573,11 +714,17 @@ def test_base_init_save_and_record_transcript(cluster_home: Path, tmp_path: Path
     holder.write_json(d / "state.json", {
         "conversation_id": "conv-prev",
         "failure": {"code": "prev_err", "detail": "from prior holder"},
+        "later_failures": [{"code": "prev_later", "detail": "x"}],
+        "pause_pending": {"code": "gate_failed", "detail": "x", "error": "busy"},
+        "pause_done": True,
     })
 
     h = _StubHolder(d)
     assert h.stopping is False
     assert "failure" not in h.state
+    assert "later_failures" not in h.state
+    assert "pause_pending" not in h.state
+    assert "pause_done" not in h.state
     assert h.state["earlier_failure"] == {"code": "prev_err", "detail": "from prior holder"}
 
     h.save(busy=True, pid=os.getpid())
@@ -656,20 +803,79 @@ def test_base_fail_pausing_pauses_order_and_only_on_first_failure(
     h.fail("gate_failed", "tool bypassed hook")
     assert h.stopping is True
     assert h.killed == 1
-    assert holder.read_json(d / "state.json")["pause_pending"] is None
+    persisted = holder.read_json(d / "state.json")
+    assert persisted["pause_pending"] is None
+    assert persisted["pause_done"] is True
     order_state = conn.execute(
-        "SELECT state FROM orders WHERE order_id = 'o-1'"
-    ).fetchone()["state"]
-    assert order_state == "paused"
+        "SELECT state, reason FROM orders WHERE order_id = 'o-1'"
+    ).fetchone()
+    assert order_state["state"] == "paused"
+    assert order_state["reason"] == "gate_failed"
     ev = conn.execute("SELECT type, payload FROM events WHERE type = 'guard_refused'").fetchall()
     assert len(ev) == 1
-    assert json.loads(ev[0]["payload"])["rule"] == "gate_failed"
+    payload = json.loads(ev[0]["payload"])
+    assert payload["rule"] == "gate_failed"
+    assert payload["failure_id"] == holder.failure_id(persisted["failure"])
 
     # A second pausing failure kills again and logs to later_failures, but does not re-pause
     h.fail("unverified", "second check")
     assert h.killed == 2
     ev_after = conn.execute("SELECT type FROM events WHERE type = 'guard_refused'").fetchall()
     assert len(ev_after) == 1
+
+
+def test_base_pause_replaces_auto_resumed_and_skips_permanent_or_terminal(
+        cluster_home: Path, tmp_path: Path, conn) -> None:
+    # 1. Order paused for AUTO_RESUMED reason (`usage_limit`): replaced for good + 1 event
+    rows.order(conn, "o-auto", state="paused", cluster_id=CID)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET reason = 'usage_limit' WHERE order_id = 'o-auto'")
+    rows.session(conn, SID, state="working", order_id="o-auto", task_id=TASK)
+    d1 = tmp_path / "s-auto"
+    d1.mkdir()
+    holder.write_json(d1 / "launch.json", _make_spec(cluster_home, d1))
+    h1 = _StubHolder(d1)
+    h1.fail("gate_failed", "bypassed hook during quota pause")
+    row = conn.execute("SELECT state, reason FROM orders WHERE order_id = 'o-auto'").fetchone()
+    assert row["state"] == "paused" and row["reason"] == "gate_failed"
+    ev = conn.execute(
+        "SELECT payload FROM events WHERE order_id = 'o-auto' AND type = 'guard_refused'"
+    ).fetchall()
+    assert len(ev) == 1
+    assert json.loads(ev[0]["payload"])["failure_id"] == holder.failure_id(
+        holder.read_json(d1 / "state.json")["failure"]
+    )
+
+    # 2. Order already paused for good (non-AUTO_RESUMED): no change, no spurious event
+    rows.order(conn, "o-perm", state="paused", cluster_id="k-perm")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET reason = 'guard_tampered' WHERE order_id = 'o-perm'")
+    rows.session(conn, "s-perm", state="working", order_id="o-perm", task_id=TASK)
+    d2 = tmp_path / "s-perm"
+    d2.mkdir()
+    spec2 = {**_make_spec(cluster_home, d2), "session_id": "s-perm"}
+    holder.write_json(d2 / "launch.json", spec2)
+    h2 = _StubHolder(d2)
+    h2.fail("gate_failed", "already paused permanently")
+    assert conn.execute(
+        "SELECT reason FROM orders WHERE order_id = 'o-perm'"
+    ).fetchone()["reason"] == "guard_tampered"
+    assert conn.execute(
+        "SELECT 1 FROM events WHERE order_id = 'o-perm' AND type = 'guard_refused'"
+    ).fetchall() == []
+
+    # 3. Terminal order (`done`): no spurious event
+    rows.order(conn, "o-done", state="done", cluster_id="k-done")
+    rows.session(conn, "s-done", state="ended", order_id="o-done", task_id=TASK)
+    d3 = tmp_path / "s-done"
+    d3.mkdir()
+    spec3 = {**_make_spec(cluster_home, d3), "session_id": "s-done"}
+    holder.write_json(d3 / "launch.json", spec3)
+    h3 = _StubHolder(d3)
+    h3.fail("gate_failed", "after completion")
+    assert conn.execute(
+        "SELECT 1 FROM events WHERE order_id = 'o-done' AND type = 'guard_refused'"
+    ).fetchall() == []
 
 
 def test_base_pause_noop_when_store_or_session_absent(
@@ -733,7 +939,9 @@ def test_base_pause_retried_clears_pending_after_transient_error(
     monkeypatch.setattr(h, "pause", flaky_pause)
     h.pause_retried("gate_failed", "ok on retry")
     assert attempts == 2
-    assert holder.read_json(d / "state.json")["pause_pending"] is None
+    persisted = holder.read_json(d / "state.json")
+    assert persisted["pause_pending"] is None
+    assert persisted["pause_done"] is True
 
 
 def test_base_hook_runs_post_tool_use_and_stop_in_process(

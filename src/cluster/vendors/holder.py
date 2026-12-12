@@ -143,34 +143,52 @@ def post(d: Path, text: str) -> None:
     os.replace(tmp, inbox / f"{name}.msg")
 
 
+def failure_id(f: Mapping[str, Any]) -> str:
+    """The recorded failure's id (`<holder pid>:<at>`): the `guard_refused` event of its pause
+    carries it, so the pause is one event whoever makes it (the holder, the supervisor)"""
+    return f"{f.get('holder')}:{f.get('at')}"
+
+
+_PRIOR_FAILURE_KEYS = ("later_failures", "pause_pending", "pause_done")
+
+
+def _clear_prior_failure(state: dict[str, Any]) -> None:
+    """Archive a prior holder's `failure` as `earlier_failure` and clear its failure/pause
+    markers so a new holder starts clean"""
+    earlier = state.pop("failure", None)
+    if earlier:
+        state["earlier_failure"] = earlier
+    for k in _PRIOR_FAILURE_KEYS:
+        state.pop(k, None)
+
+
 def start_holder(d: Path, launch: Mapping[str, Any], prompt: str, env: Mapping[str, str], *,
                  cli: str, verb: str) -> None:
-    """Write the launch, post the first prompt, start the holder; return once the vendor gave
-    its session id"""
+    """Write the launch, start the holder, wait for the vendor's session id, then post the
+    first prompt"""
     if alive(d):
         raise HolderError("start_failed", f"a holder already runs for {d.name}")
     _write_launch(d, launch, conversation=None)
-    post(d, prompt)
     _spawn(d, launch, env, cli=cli, verb=verb)
     _wait(d, lambda s: bool(s.get("conversation_id")), verb)
+    post(d, prompt)
 
 
 def deliver(d: Path, message: str, env: Mapping[str, str], *, cli: str, verb: str,
             launch: Mapping[str, Any] | None = None, conversation: str | None = None) -> None:
     """A message for the session (with a new launch, when given). No live holder: one is
-    started, which resumes the vendor's session; return once it is ready"""
+    started, which resumes the vendor's session; return once it is ready and the message is
+    posted"""
     if launch is not None:
         _write_launch(d, launch, conversation)
-    post(d, message)
     if not alive(d):
         state = read_json(d / "state.json")
         state.pop("ready_at", None)
-        earlier = state.pop("failure", None)  # the last holder's: never read as this start's
-        if earlier:
-            state["earlier_failure"] = earlier
+        _clear_prior_failure(state)
         write_json(d / "state.json", state)
         _spawn(d, read_json(d / "launch.json"), env, cli=cli, verb=verb)
         _wait(d, lambda s: bool(s.get("ready_at")), verb)
+    post(d, message)
 
 
 def stop_holder(d: Path, wait: float) -> bool:
@@ -208,23 +226,37 @@ def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str], *, cli: s
 
 
 def _wait(d: Path, ready: Callable[[dict[str, Any]], bool], verb: str) -> None:
-    """Until `ready(state)`, or the holder's failure; a holder that never comes is stopped"""
+    """Until `ready(state)`, or the holder's failure; a holder that never comes is stopped.
+    Liveness is read once a pass, and every way out that is not `ready` reads the failure
+    the holder recorded after it ended: a holder ending between two reads is not taken for
+    one that never started"""
     deadline = time.monotonic() + START_WAIT_S
     seen_alive = False
     while True:
+        live = alive(d)
         state = read_json(d / "state.json")
-        failure = state.get("failure")
-        if isinstance(failure, dict) and not alive(d):
-            raise HolderError(str(failure.get("code") or "start_failed"),
-                              str(failure.get("detail") or ""))
-        if ready(state) and alive(d):
+        if live and ready(state):
             return
-        seen_alive = seen_alive or alive(d)
-        if time.monotonic() >= deadline or (seen_alive and not alive(d)):
+        seen_alive = seen_alive or live
+        ended = seen_alive and not live
+        if not live:
+            _raise_recorded(d, any_age=ended)
+        if ended or time.monotonic() >= deadline:
             stop_holder(d, STOP_GRACE_S)
+            _raise_recorded(d, any_age=True)
             raise HolderError("start_failed", f"the {verb} did not start: "
                               + _tail(d / "holder.log"))
         time.sleep(0.05)
+
+
+def _raise_recorded(d: Path, any_age: bool) -> None:
+    """The holder's recorded failure, as a `HolderError`; one recorded before this start
+    (`_write_launch` clears the last) counts only from a holder seen in this start"""
+    failure = read_json(d / "state.json").get("failure")
+    if not isinstance(failure, dict) or not failure.get("code"):
+        return
+    if any_age or float(failure.get("at") or 0) >= time.time() - START_WAIT_S - 5:
+        raise HolderError(str(failure["code"]), str(failure.get("detail") or ""))
 
 
 def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) -> None:
@@ -234,9 +266,7 @@ def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) ->
     state = read_json(d / "state.json")
     if conversation:
         state["conversation_id"] = conversation
-    earlier = state.pop("failure", None)
-    if earlier:
-        state["earlier_failure"] = earlier
+    _clear_prior_failure(state)
     write_json(d / "launch.json", dict(spec))
     write_json(d / "state.json", state)
 
@@ -303,9 +333,7 @@ class Base:
         self.d = d
         self.spec: dict[str, Any] = read_json(d / "launch.json")
         self.state: dict[str, Any] = read_json(d / "state.json")
-        earlier = self.state.pop("failure", None)  # a previous holder's: kept, never reused
-        if earlier:
-            self.state["earlier_failure"] = earlier
+        _clear_prior_failure(self.state)
         self.stopping = False
 
     def save(self, **fields: Any) -> None:
@@ -359,14 +387,15 @@ class Base:
         raise NotImplementedError
 
     def pause_retried(self, reason: str, detail: str) -> None:
-        """`pause`, retried for `PAUSE_RETRY_S`; still failing: `pause_pending` in
-        `state.json`, which the supervisor acts on"""
+        """`pause`, retried for `PAUSE_RETRY_S`; never changes the recorded failure. Still
+        failing: `pause_pending` in `state.json`, which the supervisor acts on; done:
+        `pause_done`"""
         deadline = time.monotonic() + PAUSE_RETRY_S
         wait = 0.2
         while True:
             try:
                 self.pause(reason, detail)
-                self.save(pause_pending=None)
+                self.save(pause_pending=None, pause_done=True)
                 return
             except Exception as e:  # noqa: BLE001 - the store may be busy; retried, then left
                 if time.monotonic() >= deadline:
@@ -393,11 +422,16 @@ class Base:
                                    (self.spec["session_id"],)).fetchone()
                 if row is None:
                     return
-                events.append_for_order(conn, "guard_refused", row["order_id"],
-                                        session_id=self.spec["session_id"], rule=reason,
-                                        tool=None, detail=detail[:300])
-                capply.pause_order(conn, order_row(conn, row["order_id"]), reason, db.now(),
-                                   {"detail": detail[:300]})
+                # for good: an order paused for a reason the supervisor lifts by itself
+                # (a usage limit) takes this one, so the limit's reset does not resume it.
+                # The event only with a pause made (the supervisor's `pauses` stage alike)
+                if capply.pause_for_good(conn, order_row(conn, row["order_id"]), reason,
+                                         db.now()):
+                    events.append_for_order(conn, "guard_refused", row["order_id"],
+                                            failure_id=failure_id(
+                                                self.state.get("failure") or {}),
+                                            session_id=self.spec["session_id"], rule=reason,
+                                            tool=None, detail=detail[:300])
         finally:
             conn.close()
 
