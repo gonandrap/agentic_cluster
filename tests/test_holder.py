@@ -1,5 +1,6 @@
 """Unit tests for the vendor-neutral session holder core (`cluster.vendors.holder`)."""
 
+import contextlib
 import json
 import os
 import signal
@@ -24,6 +25,7 @@ CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
 #: runs cleanly regardless of PYTHONPATH or `-I`.
 FAKE_HOLDER_SCRIPT = """\
 import fcntl
+import contextlib
 import json
 import os
 import sys
@@ -989,3 +991,403 @@ def test_guards_context_accepts_spec_env(cluster_home: Path, tmp_path: Path) -> 
     assert ctx.session == SID
     assert ctx.role == "worker"
     assert ctx.cluster_id == CID
+
+
+# -- session mark, process-group reap, and orphan sweep
+
+
+_DAEMON = """\
+import os, sys, time
+if os.fork():
+    os._exit(0)
+os.setsid()
+if os.fork():
+    os._exit(0)
+pidfile, how = sys.argv[1], sys.argv[2]
+child_code = (
+    "import os, sys, time\\n"
+    "end = time.monotonic() + 5.0\\n"
+    "while os.getppid() != 1 and time.monotonic() < end:\\n"
+    "    time.sleep(0.01)\\n"
+    "tmp = sys.argv[1] + '.tmp'\\n"
+    "open(tmp, 'w').write(str(os.getpid()))\\n"
+    "os.replace(tmp, sys.argv[1])\\n"
+    "time.sleep(30)\\n"
+)
+if how == "scrub":
+    os.environ.pop("CLUSTER_SESSION_MARK", None)
+    os.execv(sys.executable, [sys.executable, "-c", child_code, pidfile])
+if how == "away":
+    os.chdir("/")
+    os.environ.pop("CLUSTER_SESSION_MARK", None)
+    os.execv(sys.executable, [sys.executable, "-c", child_code, pidfile])
+end = time.monotonic() + 5.0
+while os.getppid() != 1 and time.monotonic() < end:
+    time.sleep(0.01)
+tmp = pidfile + ".tmp"
+open(tmp, "w").write(str(os.getpid()))
+os.replace(tmp, pidfile)
+time.sleep(30)
+"""
+
+
+_READY_SLEEP = (
+    "import sys, time; from pathlib import Path; "
+    "Path(sys.argv[1]).write_text('ok'); time.sleep(30)"
+)
+
+
+def _own_group(tmp_path: Path, name: str) -> tuple[subprocess.Popen[bytes], Path]:
+    ready = tmp_path / f"{name}.ready"
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", f": > {ready}; sleep 30; : > {tmp_path / name}"],
+        start_new_session=True,
+    )
+    return proc, ready
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _kill_and_wait(pid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+    _wait_until(lambda: not _pid_alive(pid), timeout=10.0)
+
+
+def _daemon(tmp_path: Path, mark: str, how: str) -> int:
+    pidfile = tmp_path / f"pid-{how}-{os.urandom(4).hex()}"
+    tree = tmp_path / "tree"
+    tree.mkdir(exist_ok=True)
+    env = {**os.environ, holder.MARK_ENV: mark}
+    subprocess.run([sys.executable, "-c", _DAEMON, str(pidfile), how], cwd=tree, env=env,
+                   check=True)
+    _wait_until(pidfile.exists, timeout=10.0)
+    return int(pidfile.read_text())
+
+
+def _orphan(tmp_path: Path, cwd: Path, tag: str) -> int:
+    """A daemon (parent init) of this user, with no mark, running in `cwd`"""
+    cwd.mkdir(parents=True, exist_ok=True)
+    pidfile = tmp_path / f"pid-{tag}"
+    env = {k: v for k, v in os.environ.items() if k != holder.MARK_ENV}
+    subprocess.run([sys.executable, "-c", _DAEMON, str(pidfile), "scrub"],
+                   cwd=cwd, env=env, check=True)
+    _wait_until(pidfile.exists, timeout=10.0)
+    return int(pidfile.read_text())
+
+
+def test_mark_env_avoids_codex_default_policy_excludes() -> None:
+    """Codex's default `shell_environment_policy` excludes `*KEY*`, `*SECRET*`, `*TOKEN*`;
+    `MARK_ENV` avoids all three so tool shells inherit it."""
+    assert holder.MARK_ENV == "CLUSTER_SESSION_MARK"
+    upper = holder.MARK_ENV.upper()
+    for excluded in ("KEY", "SECRET", "TOKEN"):
+        assert excluded not in upper
+
+
+def test_start_time_and_group_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert holder.start_time(os.getpid())
+    assert holder._group_live(os.getpgid(0)) is True
+
+    # A freshly reaped child's pid is gone
+    short = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_pid = short.pid
+    short.wait(timeout=10)
+    assert holder.start_time(dead_pid) is None
+
+    # Another user's group (PermissionError) is not treated as our live child group
+    def deny(pgid: int, sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "killpg", deny)
+    assert holder._group_live(os.getpgid(0)) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "secs"),
+    [
+        ("00:31", 31),
+        ("1:02:03", 3723),
+        ("2-00:00:01", 172801),
+        ("10-23:59:59", 950399),
+        ("x", None),
+        ("1", None),
+        ("", None),
+        ("bad-00:10", None),
+    ],
+)
+def test_ps_elapsed_times_are_read(text: str, secs: int | None) -> None:
+    assert holder._elapsed_s(text) == secs
+
+
+def test_darwin_environ_reads_child_env_on_macos_else_none(tmp_path: Path) -> None:
+    if sys.platform != "darwin":
+        assert holder._darwin_environ(os.getpid()) is None
+        return
+
+    token = os.urandom(12).hex()
+    ready = tmp_path / "darwin.ready"
+    p = subprocess.Popen(
+        [sys.executable, "-c", _READY_SLEEP, str(ready)],
+        env={**os.environ, "CLUSTER_TEST_DARWIN_ENV": token},
+    )
+    try:
+        _wait_until(ready.exists)
+        entries = holder._darwin_environ(p.pid)
+        assert entries is not None
+        assert f"CLUSTER_TEST_DARWIN_ENV={token}".encode() in entries
+    finally:
+        p.kill()
+        p.wait(timeout=10)
+    assert holder._darwin_environ(p.pid) is None
+
+
+def test_orphan_cwds_finds_daemon_cwd_and_respects_since(tmp_path: Path) -> None:
+    cwd = tmp_path / "orphan-dir"
+    pid = _orphan(tmp_path, cwd, f"cwds-{os.urandom(4).hex()}")
+    try:
+        cwds = holder._orphan_cwds()
+        assert pid in cwds
+        assert os.path.realpath(cwds[pid]) == os.path.realpath(cwd)
+        assert pid not in holder._orphan_cwds(since=time.time() + 60)
+    finally:
+        _kill_and_wait(pid)
+
+
+def test_reap_child_ends_the_tool_groups_the_holder_recorded(tmp_path: Path) -> None:
+    d = tmp_path / "s"
+    d.mkdir()
+    tool, tool_ready = _own_group(tmp_path, "late")
+    other, other_ready = _own_group(tmp_path, "other")
+    for p in (tool, other):  # its parent reaps it (a zombie still holds a group on Linux)
+        threading.Thread(target=p.wait, daemon=True).start()
+    try:
+        _wait_until(lambda: tool_ready.exists() and other_ready.exists())
+        tool_started = holder.start_time(tool.pid)
+        assert tool_started is not None
+        holder.write_json(d / "state.json", {"child_groups": [
+            [tool.pid, tool_started],
+            [other.pid, "Thu Jan  1 00:00:00 1970"],  # a later process with that pid
+        ]})
+        assert holder.reap_child(d, grace=5.0)
+        tool.wait(timeout=10)
+        assert tool.returncode is not None and tool.returncode != 0
+        assert other.poll() is None  # proven not the recorded group: left alone
+    finally:
+        for p in (tool, other):
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=10)
+    assert not (tmp_path / "late").exists()
+
+
+def test_stop_holder_reaps_orphaned_child_pgid_when_holder_already_dead(tmp_path: Path) -> None:
+    """A holder killed by SIGKILL leaves its lock free and its child group running;
+    `stop_holder` calls `reap_child` to end that group."""
+    d = tmp_path / "s-sigkilled"
+    d.mkdir()
+    child, ready = _own_group(tmp_path, "child-late")
+    threading.Thread(target=child.wait, daemon=True).start()
+    try:
+        _wait_until(ready.exists)
+        started = holder.start_time(child.pid)
+        assert started is not None
+        holder.write_json(d / "state.json", {"child_pgid": child.pid, "child_started": started})
+        assert holder.alive(d) is False
+        assert holder.stop_holder(d, wait=1.0) is True
+        child.wait(timeout=10)
+        assert child.returncode is not None and child.returncode != 0
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=10)
+    assert not (tmp_path / "child-late").exists()
+
+
+@pytest.mark.parametrize("how", ["plain", "scrub"])
+def test_reap_child_ends_a_daemon_that_left_every_group(tmp_path: Path, how: str) -> None:
+    """`plain`: it keeps the session's mark in its environment; `scrub`: it removed the mark
+    but runs in the session's tree"""
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, how)
+    try:
+        assert os.getpgid(pid) != os.getpgid(0) and _pid_alive(pid)
+        d = tmp_path / "session"
+        d.mkdir()
+        holder.write_json(d / "state.json", {
+            "tool_mark": mark,
+            "tool_roots": [str(tmp_path / "tree")],
+        })
+        assert holder.reap_child(d, grace=5.0)
+        _wait_until(lambda: not _pid_alive(pid), timeout=10.0)
+        assert not _pid_alive(pid)
+    finally:
+        _kill_and_wait(pid)
+
+
+def test_a_daemon_without_the_mark_outside_the_session_is_the_residual(tmp_path: Path) -> None:
+    """Removed the mark and left the tree: nothing the holder can read ties it to the session
+    (docs 5.1); `reap_child` does not claim more than it verified: this is not one it saw"""
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, "away")
+    try:
+        assert pid not in holder.marked(mark, (str(tmp_path / "tree"),))
+    finally:
+        _kill_and_wait(pid)
+
+
+def test_a_failures_reap_gives_no_grace(tmp_path: Path) -> None:
+    """`polite=False`: SIGKILL at once; a tool that works when asked to end never does"""
+    out = tmp_path / "late.txt"
+    ready = tmp_path / "trap.ready"
+    p = subprocess.Popen(
+        ["/bin/sh", "-c", f"trap 'echo late > {out}; exit 0' TERM; : > {ready}; sleep 30 & wait"],
+        start_new_session=True,
+    )
+    try:
+        _wait_until(ready.exists)
+        # the leader is this test's child: a zombie until waited for (Linux counts it live)
+        holder.reap_group(p.pid, holder.start_time(p.pid), grace=0.5, polite=False)
+        assert p.wait(timeout=10) == -signal.SIGKILL  # killed outright: its TERM trap never ran
+        _wait_until(lambda: not holder._group_live(p.pid), timeout=10.0)
+        assert not out.exists()
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait(timeout=10)
+
+
+def test_reap_group_ignores_invalid_or_self_pgid_and_escalates_to_sigkill(tmp_path: Path) -> None:
+    for bad in (None, True, False, 0, 1, -5, os.getpgid(0), "123"):
+        assert holder.reap_group(bad, None, grace=0.1) is True
+
+    ready = tmp_path / "ignore-term.ready"
+    code = (
+        "import signal, sys, time; from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "Path(sys.argv[1]).write_text('ok')\n"
+        "time.sleep(30)\n"
+    )
+    p = subprocess.Popen([sys.executable, "-c", code, str(ready)], start_new_session=True)
+    threading.Thread(target=p.wait, daemon=True).start()
+    try:
+        _wait_until(ready.exists)
+        started = holder.start_time(p.pid)
+        assert started is not None
+        assert holder.reap_group(p.pid, started, grace=1.0, polite=True) is True
+        assert p.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait(timeout=10)
+
+
+def test_a_daemon_older_than_the_session_is_not_its(tmp_path: Path) -> None:
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, "scrub")
+    try:
+        roots = (str(tmp_path / "tree"),)
+        assert pid in holder.marked(mark, roots)
+        assert pid not in holder.marked(mark, roots, since=time.time() + 60)
+    finally:
+        _kill_and_wait(pid)
+
+
+@pytest.mark.parametrize("where", ["elsewhere", "another_sessions_tree", "a_sibling_prefix"])
+def test_the_sweep_leaves_a_daemon_outside_the_session_alone(tmp_path: Path, where: str) -> None:
+    """Parent init, same user, started after the session, no mark: outside the session's tree
+    and temp dir it is not the session's, whatever else it shares (`t-1` vs `t-12`)"""
+    since = time.time() - 1
+    tree = tmp_path / "wt" / "t-1"
+    tree.mkdir(parents=True)
+    cwd = {
+        "elsewhere": tmp_path / "elsewhere",
+        "another_sessions_tree": tmp_path / "wt" / "t-2",
+        "a_sibling_prefix": tmp_path / "wt" / "t-12",
+    }[where]
+    tag = f"orphan-{os.urandom(6).hex()}"
+    pid = _orphan(tmp_path, cwd, tag)
+    try:
+        mark = os.urandom(16).hex()
+        assert pid not in holder.marked(mark, (str(tree),), since)
+        assert holder.sweep_marked(mark, (str(tree),), grace=1.0, since=since)
+        assert _pid_alive(pid)
+    finally:
+        _kill_and_wait(pid)
+
+
+def test_a_pid_reused_between_the_scan_and_the_kill_is_left_alone(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The start time read before the signal is not the one read at the scan: another process
+    has that pid now, and it is not signalled"""
+    mark = os.urandom(16).hex()
+    pid = _daemon(tmp_path, mark, "plain")
+    try:
+        real = holder.start_time
+        seen: dict[int, int] = {}
+
+        def reused(p: int) -> str | None:
+            seen[p] = seen.get(p, 0) + 1
+            st = real(p)
+            # each read after the first: yet another process on that pid
+            return st if seen[p] == 1 or st is None else f"{st} #{seen[p]}"
+
+        monkeypatch.setattr(holder, "start_time", reused)
+        assert not holder.sweep_marked(mark, (), grace=0.3)
+        assert _pid_alive(pid)
+    finally:
+        _kill_and_wait(pid)
+
+
+@pytest.mark.parametrize("how", ["argv", "value_after_space", "value_prefix"])
+def test_a_mark_outside_an_exact_environment_entry_is_not_the_sessions(
+        tmp_path: Path, how: str) -> None:
+    """The mark in a process's arguments, or inside another variable's value, is not the
+    session's: such a process is never signalled by mark"""
+    mark = os.urandom(16).hex()
+    want = f"{holder.MARK_ENV}={mark}"
+    ready = tmp_path / f"mark-{how}.ready"
+    env = {k: v for k, v in os.environ.items() if k != holder.MARK_ENV}
+    argv = [sys.executable, "-c", _READY_SLEEP, str(ready)]
+    if how == "argv":
+        argv.append(want)
+    elif how == "value_after_space":
+        env["FOO"] = f"a {want}"
+    else:
+        env[holder.MARK_ENV] = f"{mark}x"
+    p = subprocess.Popen(argv, env=env)
+    try:
+        _wait_until(ready.exists)
+        assert p.pid not in holder.marked(mark)
+        assert holder.sweep_marked(mark, grace=0.5)
+        assert p.poll() is None
+    finally:
+        p.kill()
+        p.wait(timeout=10)
+
+
+def test_an_exact_environment_entry_is_the_sessions(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mark = os.urandom(16).hex()
+    ready = tmp_path / "exact.ready"
+    p = subprocess.Popen(
+        [sys.executable, "-c", _READY_SLEEP, str(ready)],
+        env={**os.environ, holder.MARK_ENV: mark},
+    )
+    try:
+        _wait_until(ready.exists)
+        assert holder.marked(mark) == [p.pid]
+        # Marks shorter than 16 chars are ignored
+        assert holder.marked(mark[:15]) == []
+        # Current process is never included
+        monkeypatch.setenv(holder.MARK_ENV, mark)
+        assert os.getpid() not in holder.marked(mark)
+    finally:
+        p.kill()
+        p.wait(timeout=10)

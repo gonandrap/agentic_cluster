@@ -16,7 +16,19 @@ long-lived mode and speaks its protocol. Its session directory `<dir>` holds:
     stop          asks the holder to stop
     hooks.log     the tool call ids the PreToolUse hook saw (the holder's per-turn check)
 
-The vendor's session id is `state.json`'s `conversation_id`.
+The vendor's session id is `state.json`'s `conversation_id`; the vendor process the holder
+started is `child_pgid` (its own process group) and `child_started` (its start time): a holder
+killed by SIGKILL leaves it running, and `reap_child` ends it (at a stop, and before a new
+holder starts another on the same directory). A vendor that runs each tool in a process group
+of its own (Codex) has its holder record those groups as `child_groups` ([pgid, start time]
+of each): `reap_child` ends them too. A tool can leave every group and its parent (a double
+fork into a new session), so the holder also marks its child's environment with a random
+token (`MARK_ENV`, `state.json` `tool_mark`) that every descendant inherits, and `reap_child`
+kills every process whose environment carries it, and every daemon whose working directory
+is in the session's tree or temp dir (`tool_roots`; `marked`). `reap_child` is True when the
+recorded groups are gone and no marked process is left: what was verified. A daemon that
+removed the mark from its environment (or, on macOS, a platform binary, whose environment
+`ps` does not show) and left the session's directories is not found (the residual, 5.1).
 """
 
 import fcntl
@@ -24,6 +36,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -192,7 +205,12 @@ def deliver(d: Path, message: str, env: Mapping[str, str], *, cli: str, verb: st
 
 
 def stop_holder(d: Path, wait: float) -> bool:
-    """Ask the holder to stop (it ends the turn and its own child); True once its lock is free"""
+    """Ask the holder to stop (it ends the turn and its own child); True once its lock is free
+    and `reap_child` verified what it can see gone: the recorded groups and the processes it
+    can tie to the session (`marked`). True never means that nothing of the session remains:
+    a process that removed the mark and left the session's directories is not seen (a session
+    that ended by a failure records `tools_unverified` for that reason). A holder that died
+    (SIGKILL) leaves its child running: that group is ended here"""
     if alive(d):
         (d / "stop").write_text("")
         deadline = time.monotonic() + max(wait, 0.0)
@@ -200,7 +218,260 @@ def stop_holder(d: Path, wait: float) -> bool:
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.05)
+    return reap_child(d)
+
+
+def start_time(pid: int) -> str | None:
+    """A live process's start time, as `ps` prints it (None: no such process). The one place
+    a holder reads `ps`: telling the recorded child from a later process with its pid"""
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=5, env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.strip() or None
+
+
+def _group_live(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False  # a group of another user: not the child a holder started
     return True
+
+
+#: The environment variable a holder sets on its child, with a random value per session: every
+#: process the child starts inherits it unless it removes it (not `*TOKEN*` or `*KEY*`, which
+#: Codex's default `shell_environment_policy` leaves out of a tool's shell)
+MARK_ENV = "CLUSTER_SESSION_MARK"
+
+
+def _elapsed_s(text: str) -> int | None:
+    """`ps`'s `etime`, `[[dd-]hh:]mm:ss`, in seconds"""
+    days, _, rest = text.strip().rpartition("-")
+    parts = rest.split(":")
+    if not (1 < len(parts) <= 3 and all(x.isdigit() for x in parts)) or (
+            days and not days.isdigit()):
+        return None
+    secs = 0
+    for x in parts:
+        secs = secs * 60 + int(x)
+    return secs + int(days or 0) * 86400
+
+
+def _orphan_cwds(since: float | None = None) -> dict[int, str]:
+    """pid -> working directory of this user's processes whose parent is init (1): what a
+    daemon becomes; with `since` (epoch seconds), only those started after it. `/proc` on
+    Linux; `ps` and `lsof` elsewhere (macOS)"""
+    me = os.getpid()
+    out: dict[int, str] = {}
+    proc = Path("/proc")
+    if (proc / "self" / "stat").exists():
+        boot = None
+        try:  # a process's start: boot time plus its `starttime` field (clock ticks)
+            boot = next(float(x.split()[1]) for x in (proc / "stat").read_text().splitlines()
+                        if x.startswith("btime "))
+        except (OSError, StopIteration, ValueError, IndexError):
+            pass
+        tick = os.sysconf("SC_CLK_TCK")
+        for d in proc.iterdir():
+            if not d.name.isdigit() or int(d.name) == me:
+                continue
+            try:
+                fields = (d / "stat").read_text().rsplit(")", 1)[1].split()
+                ppid, started = int(fields[1]), int(fields[19])
+                late = since is None or boot is None or boot + started / tick >= since - 2
+                if ppid == 1 and late:
+                    out[int(d.name)] = os.readlink(d / "cwd")
+            except (OSError, ValueError, IndexError):
+                continue
+        return out
+    env = {"PATH": "/bin:/usr/bin:/usr/sbin", "LC_ALL": "C"}
+    try:
+        ps = subprocess.run(["ps", "-x", "-o", "pid=,ppid=,etime="], capture_output=True,
+                            text=True, timeout=10, env=env)
+        age = None if since is None else time.time() - since + 2
+        pids = []
+        for ln in ps.stdout.splitlines():
+            f = ln.split()
+            if len(f) != 3 or f[1] != "1" or f[0] == str(me):
+                continue
+            el = _elapsed_s(f[2])
+            if age is None or el is None or el <= age:
+                pids.append(f[0])
+        if not pids:
+            return out
+        ls = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(pids)],
+                            capture_output=True, text=True, timeout=20, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return out
+    pid = None
+    for line in ls.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None:
+            out[pid] = line[1:]
+    return out
+
+
+def _darwin_environ(pid: int) -> list[bytes] | None:
+    """A process's environment entries exactly, as the kernel keeps them (macOS
+    `KERN_PROCARGS2`: argc, the executable path, argv, then the environment, NUL-separated);
+    None when it cannot be read (another user's process, a platform binary's, gone)"""
+    import ctypes
+    import ctypes.util
+
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+    except (OSError, AttributeError, ValueError):
+        return None
+    data = buf.raw[:size.value]
+    argc = int.from_bytes(data[:4], sys.byteorder)
+    _path, sep, rest = data[4:].partition(b"\0")
+    if not sep:
+        return None
+    parts = rest.lstrip(b"\0").split(b"\0")
+    if len(parts) < argc:
+        return None
+    return [p for p in parts[argc:] if p]
+
+
+def marked(mark: str, roots: tuple[str, ...] = (), since: float | None = None) -> list[int]:
+    """The session's processes that left every recorded group and parent: every process of
+    this user (its uid) with an environment entry exactly `MARK_ENV=<mark>`: never the mark in
+    its arguments or inside another variable's value (`/proc/<pid>/environ` on Linux; on
+    macOS `ps -E` picks the candidates and the kernel's own copy, `_darwin_environ`, decides:
+    one that cannot be read is not taken; macOS hides a platform binary's, `/bin/sleep`),
+    and every daemon (parent init) whose working directory is inside one of `roots` (the
+    session's tree, its temp dir), started after `since` when given. Never this process"""
+    me = os.getpid()
+    found: set[int] = set()
+    if mark and len(mark) >= 16:
+        want = f"{MARK_ENV}={mark}"
+        proc = Path("/proc")
+        if (proc / "self" / "environ").exists():
+            for d in proc.iterdir():
+                if not d.name.isdigit() or int(d.name) == me:
+                    continue
+                try:
+                    if d.stat().st_uid != os.getuid():
+                        continue
+                    env = (d / "environ").read_bytes()
+                except OSError:
+                    continue
+                if want.encode() in env.split(b"\0"):
+                    found.add(int(d.name))
+        else:
+            try:
+                p = subprocess.run(["ps", "-A", "-E", "-ww", "-o", "pid=,uid=,command="],
+                                   capture_output=True, timeout=10,
+                                   env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+                for line in p.stdout.decode("utf-8", "replace").splitlines():
+                    f = line.split(None, 2)
+                    if len(f) < 3 or not f[0].isdigit() or int(f[0]) == me \
+                            or f[1] != str(os.getuid()) or want not in f[2]:
+                        continue
+                    env_ = _darwin_environ(int(f[0]))
+                    if env_ is not None and want.encode() in env_:
+                        found.add(int(f[0]))
+            except (OSError, subprocess.SubprocessError):
+                pass
+    tops = tuple(os.path.realpath(r) for r in roots if r)
+    if tops:
+        for pid, cwd in _orphan_cwds(since).items():
+            real = os.path.realpath(cwd)
+            if any(real == t or real.startswith(t + "/") for t in tops):
+                found.add(pid)
+    found.discard(me)
+    return sorted(found)
+
+
+def sweep_marked(mark: str, roots: tuple[str, ...] = (), grace: float = 1.0,
+                 since: float | None = None) -> bool:
+    """SIGKILL every process `marked` finds; True once none is left within `grace`.
+
+    Only the session's: a process is one when it carries the mark, or when its parent is init
+    AND it started after the session AND its working directory is inside the session's tree
+    or temp dir (`marked`). A pid is signalled only as the process the scans saw: found by two
+    scans with its start time read between them, and that start time read again unchanged
+    right before the signal (a pid reused in between is another process, left alone). The
+    window left is the one between that last read and the signal, as for `reap_group`"""
+    deadline = time.monotonic() + grace
+    while True:
+        first = marked(mark, roots, since)
+        if not first:
+            return True
+        started = {pid: start_time(pid) for pid in first}
+        again = set(marked(mark, roots, since))
+        for pid, st in started.items():
+            if st is None or pid not in again or start_time(pid) != st:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.05)
+        if time.monotonic() >= deadline:
+            return not marked(mark, roots, since)
+
+
+def reap_child(d: Path, grace: float = 5.0) -> bool:
+    """End what is left of the child a holder started (`child_pgid`, `child_started`) and of
+    the tool process groups it recorded (`child_groups`): each group, SIGTERM then SIGKILL;
+    then every process carrying the session's mark (`tool_mark`, `sweep_marked`). True when
+    every recorded group is empty or proven not the recorded one (a group whose leader runs
+    with another start time is another group) and no marked process is left: what could be
+    verified, never more, and never "nothing remains" (`stop_holder`). A live group whose
+    leader's start time is not known is taken as the recorded one, and ended"""
+    state = read_json(d / "state.json")
+    groups = [(state.get("child_pgid"), state.get("child_started"))]
+    for g in state.get("child_groups") or []:
+        if isinstance(g, list) and len(g) == 2:
+            groups.append((g[0], g[1]))
+    ok = True
+    for pgid, started in groups:
+        ok = reap_group(pgid, started, grace) and ok
+    mark = state.get("tool_mark")
+    roots = tuple(r for r in state.get("tool_roots") or [] if isinstance(r, str))
+    since = state.get("tool_since")
+    since = float(since) if isinstance(since, (int, float)) else None
+    if isinstance(mark, str) or roots:
+        ok = sweep_marked(mark if isinstance(mark, str) else "", roots, min(grace, 2.0),
+                          since) and ok
+    return ok
+
+
+def reap_group(pgid: Any, started: Any, grace: float = 5.0, polite: bool = True) -> bool:
+    """`reap_child` for one group (`pgid`, its leader's recorded start time): SIGTERM, `grace`,
+    SIGKILL; `polite=False` (a failure's end): SIGKILL at once, no tool gets a grace"""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1 \
+            or pgid == os.getpgid(0) or not _group_live(pgid):
+        return True
+    leader = start_time(pgid)
+    if isinstance(started, str) and leader is not None and leader != started:
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL) if polite else (signal.SIGKILL,):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+        deadline = time.monotonic() + grace
+        while _group_live(pgid):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        else:
+            return True
+    return not _group_live(pgid)
 
 
 def remove_holder(d: Path) -> bool:
