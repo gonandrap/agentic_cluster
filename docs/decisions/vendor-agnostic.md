@@ -14,11 +14,16 @@ existing client and order file keeps working. New refusals (`unknown_vendor`, `b
 only reachable by a client that names a vendor or an effort the vendor does not take.
 
 **V3. `vendor` is in `args_hash` only when it is not `claude`.** A replay of a push from before the
-option existed hashes as it did, and naming the default is the same push as leaving it out.
+option existed hashes as it did, and naming the default is the same push as leaving it out. The
+per-role values (`--role-model`, `--role-effort`) follow the same rule: in `args_hash` only when
+given, so a push without them hashes as it did before they existed.
 
 **V4. The effort is checked at push against the order's vendor (`bad_effort`).** Before, a bad
 effort was accepted at push and failed later at composition. `task new --effort` and a session's
-start check against the order's vendor too, with their existing `bad_args`.
+start check against the order's vendor too, with their existing `bad_args`. A per-role value
+(`--role-model`, `--role-effort`) is checked at push the same way: its effort with
+`effort_refusal` (`bad_effort`), its model with the vendor's `check_model` (`bad_args`), so an
+order that would not start is refused before it is held.
 
 ## The store
 
@@ -31,13 +36,15 @@ treat a missing column as `claude`.
 **V6. `sessions.claude_session_id` keeps its name.** Renaming a column costs a table rebuild and
 touches every reader; it holds the CLI's own session id.
 
-**V7. A schema bump is never rolled back by `cluster upgrade`.** The new code migrates the
-store on its first open, and the previous code refuses a newer store. So when the store's
-schema went up during an upgrade whose verify then fails, the rollback is refused and says so;
-the new code stays installed and running, with the commands to go back by hand. The store is
-copied with SQLite's backup API before the new code starts, but not restored automatically:
-between its start and the failed verify the new supervisor may have spawned sessions, merged or
-pushed, and a restored store would not know them.
+**V7. A schema bump is rolled back by `cluster upgrade` only when asked for and with a copy.**
+The new code migrates the store on its first open, and the previous code refuses a newer store.
+The store is copied with SQLite's backup API before the new code starts. A commit that raises
+the schema runs only with `--wait-quiet` or `--allow-schema-change`. With either flag and the
+copy present, when the store's schema went up and the verify then fails, the rollback switches
+back to the previous code and then restores the copy (`restored`); what the new code wrote since
+its start (sessions spawned, merges, pushes) is lost, and the report says so. Without either flag
+or without the copy, the rollback is refused (`schema_moved`): the new code stays installed and
+running, with the commands to go back by hand.
 
 ## The interface
 
@@ -118,6 +125,19 @@ glob, paren or word check runs on it (`$(( 3*(1+2) ))`). Only what runs in it is
 `;` outside a `for`, a quote: `$((git push))`) may run as a command in bash and zsh, so it is
 read as shell source, as before.
 
+A here-document the text never closes is refused (`heredoc_unclosed`): its terminator line
+differs (`EOF x`, `  EOF` after `<<-`, which strips tabs only) or is missing, or the line ends
+right after `<<EOF`. bash and zsh read its body to the end of the text and run the line, so a
+mention scan of the unparsed text (what such a line got before) let a write through to a target
+it could not read (`cat > ${X:-.claude}/settings.json <<EOF ... EOF x`). The delimiter gets
+quote removal only (no parameter, command or tilde expansion; `$'...'`, `$"..."` and
+substitutions in it are refused as `zsh_syntax`), `<<-` strips leading tabs on body lines as
+fed to a nested command, and a terminator split or prefixed across `\<newline>` in an unquoted
+body (or a tab at `\<newline>` under `<<-`) is refused (`zsh_syntax`), where bash, zsh and
+dash diverge. `$'...'` octal escapes mask to 8 bits and raw hex/octal bytes `0` or `>= 0x80`
+become unknown (`OPAQUE`). This is the same at any depth (`bash -c '...'`). A here-string
+(`<<<`) is not a here-document.
+
 **V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, an expansion among git's
 options and an expansion before gh's command are refused (`git_unreadable`, `gh_unreadable`): the
 guard decides by the verb and cannot read one the shell makes up. For gh, both the group and its
@@ -188,7 +208,12 @@ a `git -C` and every target are resolved through links and read back in the name
 (`/private/tmp` is `/tmp`), then checked both as named and as they really are: a link never turns
 a guarded place into an allowed name, and a link to another task's tree is that tree. The guarded
 places are also compared by their own real paths, for refusing only, so a home reached through a
-link keeps its guards. `$TMPDIR` is a write area only when it is the user's own private
+link keeps its guards. A write target is also judged with only its parent resolved, plus its last
+name, whatever the name as written gives: `mv`, `ln -sf` and `rm` act on the last component
+itself. So with `/tmp/o -> ~` and `~/.bashrc -> /tmp/t`, `mv /tmp/a /tmp/o/.bashrc` is the home's
+`.bashrc` (`write_outside`), not the temp file it points to; the same through `<worktree>/o -> ~`
+or a write glob or expansion after a link (`<area>/[o]/.bashrc`, `<area>/**/.bashrc`,
+`<area>/o/${X:-.zshrc}`). `$TMPDIR` is a write area only when it is the user's own private
 directory (no link, the user's, writable by no one else) outside the session's places and the
 cluster home. A temporary root never covers the cluster home: one made under `/tmp` (Linux) keeps
 its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see
@@ -543,9 +568,9 @@ Code, a killed wrapper is the open issue named above.
 **V26. agy sessions run on agy's own long-lived mode, `agy acp`, held by one thin process per
 session.** agy has no daemon and ACP is stdio, so something must hold each session's stdin and
 stdout. The holder (`cluster agy-holder`) does only that. It runs one `agy acp`, turns inbox files
-into prompts, answers permission requests, writes the transcript and ends turns. It does not host
-several sessions, restart agy or snapshot process trees; it reads `ps` only for the start
-time of the one agy it recorded. Liveness is the flock on the
+into prompts, answers permission requests, writes the transcript, ends turns and cancels a
+silent one (V35). It does not host several sessions, restart agy or snapshot process trees;
+it reads `ps` only for the start time of the one agy it recorded. Liveness is the flock on the
 session's lock file, held by the holder and never passed to agy: agy hands the fds it
 inherits to its tools, which could then hold or release the lock. A holder that died may leave
 its agy running; the next holder ends that agy's process group (recorded with its leader's
@@ -555,9 +580,13 @@ next resume starts a new one, which loads the conversation (`session/load`).
 **V27. Two gates, the same guard in both.** The hook answers `deny` or `force_ask`, never allow.
 `force_ask` makes agy send a permission request for the call, and the holder answers it with the
 guard's decision in-process, allowing only an explicit allow. agy fails open when the hook fails,
-so the permission request is the gate that holds. For the tools that do not ask without the hook
+so the permission request is the gate that holds. The hook is kept from failing open by timing
+out: its `/bin/sh` wrapper has its own deadline, counted from its own start, under agy's hook
+timeout, and denies when the deadline passes. A slow Python start cannot use up agy's 30 s
+before the guard's 8 s deadline even starts. A call the wrapper denied by itself is recorded as
+the hook's deny (`hooks.denied/`, taken into `hooks.log`), so it does not pause the order. For the tools that do not ask without the hook
 (in-workspace reads, web search and the other non-shell tools), a per-turn check pauses the order
-when a call ran without the holder's allow or without a hook entry
+when a call ran without the holder's allow or without the hook's `force_ask` entry
 (`agy_unguarded_tool_call`, `agy_hook_missing`). An allow holds for one turn, one call id and
 one tool. A call counts as stopped by a gate only when agy also reports it did not run, in
 agy's own words for that gate, never by its status alone. The check runs on each call as its
@@ -568,7 +597,10 @@ end; vendors.md 4.2 lists what is fail-closed and what is not.
 prompt's usage. The holder sums one turn's answers into one assistant entry with Claude's usage
 fields, so `transcript.usage` and telemetry read agy sessions unchanged. agy's `outputTokens`
 already includes thought tokens and its `inputTokens` excludes cached reads, matching Claude's
-fields. The transcript is kept when the session directory is removed.
+fields. A turn cut short (a failure, a pause, a stop) still writes its entry, with the usage
+agy reported before it ended; none reported, no entry. Only agy's answers are read: the running
+prompt of an agy that was killed is lost, never estimated (vendors.md 4.3). The transcript is
+kept when the session directory is removed.
 
 **V29. One failure path, first failure wins, the pause is separate.** Every exit path of the
 holder (a turn's end, a call as it arrives, a late call, a malformed request, a root or a
@@ -604,6 +636,22 @@ repository that tracks one cannot run on agy; there is no allowance. AGENTS.md a
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 
+**V36. An agy session may Read its own saved tool output, and nothing else under the agy
+state.** agy cuts a long tool result short and saves the whole of it in the session's own
+gemini dir (`.../brain/<conversation>/.system_generated/steps/<N>/output.txt`); `vendor_dir`
+refused the model's `read_file` of it, so a worker never saw the full output of a large
+command and re-ran it in slices. Two ways were weighed, in this order. (A) Stop agy cutting, or
+make it cut later: agy has no setting, flag or variable for it (vendors.md 4.4), so this is not
+possible; it would also put every large output whole into the context. (B), taken: one exact
+allowance (`guards.own_output`, declared as data in `VendorFacts.saved_output`): Read only,
+of exactly that file, under the session's own state dir as its identity names it, by its exact
+spelling, with no link below the cluster home and one hard link (vendors.md 4.5 lists the
+conditions and what stays refused). It exposes nothing new: the file is the output of a call
+both gates allowed, whose preview the model already got. No session can write into the state
+dir; code the guard cannot read could swap in a link between the check and the read, and such
+code can read that link's target itself. A shell read of the file (`cat`, `sed -n`) stays
+refused: the guard would have to parse the path out of every reader, and `read_file` pages it.
+
 **V32. A version the self-test has not passed pauses the order.** agy updates itself (the
 cluster disables that for its own runs, but the user's agy updates). The self-test runs the gates
 through the real `agy acp`, three small model turns: hook on, cancel and load, then hook off to
@@ -614,7 +662,17 @@ reports another version than the verdict's, pauses the order (`agy_unverified`) 
 warning: a release that stopped loading the hook would otherwise run unguarded. A run that
 says nothing about the gates (an error, a timeout, a model that did not follow the prompt) is
 inconclusive: kept apart from a failure, so one flaky model turn never blocks a version for 15
-minutes; the order waits and the run is retried after 5.
+minutes; the order waits and the run is retried after 5, with nothing started before then. A
+hook deny that agy ignored (it asked permission for the denied call) is a failure, not a model
+that did not follow the prompt: gate 1 is broken whatever gate 2 did. Three inconclusive runs in
+a row count as a failure and pause the order (`agy_unverified`): a cause that does not clear (no
+login, no quota) must not leave an order waiting for good. A running order whose verdict goes
+missing (a guard change, an agy update) is paused by its next session start, where the holder
+reads the verdict (`agy_unverified`); the supervisor, which alone starts the self-test, turns
+that pause into one it lifts (`agy_verifying`) while the verdict is to come, starts the test,
+and resumes the order on a pass. The holder stays as it is: it is guard code (a change would be
+another guard hash), and its pause stops every session of the order: no session starts on that
+guard before a pass.
 `verified_version` is the version the facts were checked on. It is shown, not enforced; the
 self-test is the gate.
 
@@ -626,3 +684,32 @@ the same items unread (the lead's digest cursor did not move) doubles that wait,
 `lead_unread_s`; reading them starts over. So a lead that ignores its items costs a turn per
 30 s, 60 s, 120 s, ... instead of one per tick. A resume of a live idle agy session only adds to
 its inbox (`live_resume` True), so a wake does not restart agy.
+
+**V35. A silent turn is cancelled through ACP and continued; only an agy that ignores the cancel
+is ended.** agy's model request has no deadline, and agy offers none to set. A network drop
+left a turn `busy` for 2 hours with nothing on the ACP stream, and the stall nudge, being mail,
+only queued into that turn. The holder watches each turn: a prompt pending and no progress from
+agy (text, a thought, a plan, a tool call, a permission request; never `usage_update` or a
+prompt's answer, which agy sends with its request hung) for `turn_silence_s` (default 10 min) is
+a silent turn; with a tool call of the turn not ended, for `turn_tool_silence_s` (60 min). It
+sends `session/cancel` first, which agy answers at once even with its request hung (probe, agy
+1.5.28) and which keeps the conversation, then records the recovery (the event waits at most
+2 s for the store), and on agy's `cancelled` prompts the session to continue. Each recovery
+of the same silence doubles the limit up to 60 min; agy's progress resets it. agy that does not
+answer the cancel in `turn_cancel_wait_s` (30 s) is ended (`agy_unresponsive`), and the
+supervisor resumes the session as after any agy exit.
+
+Why cancel-and-continue and not a restart, nor waiting for the network: a cancel is agy's own
+mechanism and costs only the model request in flight, so a session that would recover by
+itself (as the hung one did, 2 minutes after the network came back) loses nothing it would
+have kept. A restart while the network is down risks the new holder's start (`session/load`,
+under `SETUP_TIMEOUT_S`) and a respawn of the role's few; it is kept for an agy that no longer
+answers the protocol. Waiting while the network is known to be down needs a network probe of
+the holder's own, and the supervisor's `queue_error` fetch failures are another host's view:
+the backoff bounds the cost of an outage instead (one cancel per hour). A continue sent while
+the network is still down does not make it worse: agy keeps it pending and answers once the
+network is back, and never answers it with an error (probe), so no recovery pauses the order.
+A tool call not ended gets the hour, not the 10 minutes: agy runs a call past 10 s in the
+background and the model waits on it in silence (142 s for a 150 s `sleep`, probe), so a long
+build or test run is never taken for a hang; the cost is that a hang during such a call, or a
+call announced and never run, is caught at the hour.

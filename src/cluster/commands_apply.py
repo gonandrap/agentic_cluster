@@ -28,8 +28,8 @@ refused (`order_paused`, at record time and again when applied): `resume` first.
 back) mails `RESUMED` to the lead and to idle workers of running or repair tasks, so the mail
 stage wakes them.
 (3) On an order already paused for a reason the supervisor lifts by itself (`usage_limit`,
-`guard_unavailable`) it is accepted and the pause becomes `client_pause`: no automatic resume
-lifts it and nothing is woken; only `resume` does.
+`guard_unavailable`, `agy_verifying`) it is accepted and the pause becomes `client_pause`: no
+automatic resume lifts it and nothing is woken; only `resume` does.
 (4) A round is already in progress: the text is mailed to the lead ("additional review feedback
 from the client"), which the mail stage wakes with it (an order `paused` keeps it until
 resumed, since the mail stage serves only running orders); `client_feedback` records it.
@@ -270,6 +270,7 @@ def resume_order(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
     lead and idle workers with work in progress are woken (`_wake`)"""
     oid = order["order_id"]
     _wake(conn, oid, now)
+    qs.put(conn, verification_key(oid), None)
     h = hold(conn, oid)
     if h is not None:
         qs.put(conn, hold_key(oid), None)
@@ -321,21 +322,59 @@ def pause_order(conn: sqlite3.Connection, order: sqlite3.Row, reason: str, now: 
     return order_row(conn, oid)
 
 
-#: Pauses the supervisor lifts by itself (a usage limit's reset, the hook self-test passing)
-AUTO_RESUMED = ("usage_limit", "guard_unavailable")
+#: Pauses the supervisor lifts by itself (a usage limit's reset, the hook self-test passing,
+#: the agy self-test passing)
+AUTO_RESUMED = ("usage_limit", "guard_unavailable", "agy_verifying")
+VERIFICATION_KEY = "supervisor/{order_id}/verification"
+#: Substrings unique to `agy_selftest.check`'s `pending` reasons (no verdict yet, an
+#: inconclusive run, a retry due): a holder pause whose `guard_refused` carries one was waiting
+#: on a verdict, not reporting a broken gate
+_PENDING_REASONS = (
+    " has no self-test verdict yet",
+    ": the self-test was inconclusive (",
+    ": the self-test failed (",
+    ": the self-test gave up after inconclusive runs (",
+)
 
 
-def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
-                   now: float) -> bool:
-    """Inside the caller's write: pause the order with `reason`, which only the client's
-    `resume` lifts. An order already paused for a reason the supervisor lifts by itself
-    (`AUTO_RESUMED`) takes `reason` instead (one `cluster_state` event says so). False when
-    nothing changed (already paused for good, or terminal)"""
-    oid = order["order_id"]
-    if not is_paused(conn, order):
-        return pause_order(conn, order, reason, now) is not None
-    if pause_reason(conn, order) not in AUTO_RESUMED:
+def verification_key(order_id: str) -> str:
+    return VERIFICATION_KEY.format(order_id=order_id)
+
+
+def was_pending_unverified(conn: sqlite3.Connection, order_id: str) -> bool:
+    """Whether `order_id`'s current `agy_unverified` pause came from a `pending` check"""
+    row = conn.execute(
+        "SELECT json_extract(payload, '$.detail') FROM events WHERE order_id = ? AND"
+        " type = 'guard_refused' AND json_extract(payload, '$.rule') = 'agy_unverified'"
+        " AND id > COALESCE((SELECT MAX(id) FROM events WHERE order_id = ? AND type ="
+        " 'cluster_state'), 0) ORDER BY id DESC LIMIT 1",
+        (order_id, order_id)).fetchone()
+    detail = str(row[0] or "") if row else ""
+    return any(s in detail for s in _PENDING_REASONS)
+
+
+def auto_resumed(conn: sqlite3.Connection, order: sqlite3.Row) -> bool:
+    """Whether the supervisor lifts `order`'s current pause by itself: one of `AUTO_RESUMED`,
+    or a holder's pending `agy_unverified` pause that `stage_verification` has not yet turned
+    into `agy_verifying`"""
+    reason = pause_reason(conn, order)
+    if reason in AUTO_RESUMED:
+        return True
+    if reason != "agy_unverified":
         return False
+    oid = order["order_id"]
+    h = hold(conn, oid)
+    since = h.get("at") if h is not None else order["paused_at"]
+    if since is not None and qs.get(conn, verification_key(oid)) == since:
+        return False
+    return was_pending_unverified(conn, oid)
+
+
+def set_pause_reason(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
+                     now: float) -> None:
+    """Inside the caller's write: a paused (or held) order's pause takes `reason`, keeping
+    since when it is paused; one `cluster_state` event says so"""
+    oid = order["order_id"]
     h = hold(conn, oid)
     if h is not None:
         qs.put(conn, hold_key(oid), {**h, "reason": reason})
@@ -344,6 +383,19 @@ def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
                      " state = 'paused'", (reason, now, oid))
     events.append_for_order(conn, "cluster_state", oid, ts=now, held=h is not None,
                             **{"from": order["state"], "to": order["state"], "reason": reason})
+
+
+def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
+                   now: float) -> bool:
+    """Inside the caller's write: pause the order with `reason`, which only the client's
+    `resume` lifts. An order already paused for a reason the supervisor lifts by itself
+    (`auto_resumed`) takes `reason` instead (one `cluster_state` event says so). False when
+    nothing changed (already paused for good, or terminal)"""
+    if not is_paused(conn, order):
+        return pause_order(conn, order, reason, now) is not None
+    if not auto_resumed(conn, order):
+        return False
+    set_pause_reason(conn, order, reason, now)
     return True
 
 

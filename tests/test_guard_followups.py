@@ -282,13 +282,14 @@ def test_an_array_value_is_unseen_at_its_use(w, command):
 
 
 def test_a_path_after_an_unreadable_cd_and_dotdot_is_refused_not_a_crash(w):
-    """The transcript line: `..` after an unreadable `cd` once handed a NUL to realpath"""
+    """The transcript line: `..` after an unreadable `cd` once handed a NUL to realpath. Since
+    main's #92 (a write judged by its physical parent) its `ln` is refused before that word;
+    the helper's own `ValueError` is covered by the per-helper tests below"""
     command = ("cd $TMPDIR/rv && rm -rf sh && mkdir -p sh/a sh/v/sub && ln -s ../v/sub sh/a/d"
                " && bash -c 'cd sh/a && cd -P d/.. && pwd'; bash -c 'cd sh/a && cd d/.. && pwd';"
                " python3 -c \"import os;print(os.path.realpath('sh/a/d/..'))\"")
     refusal = guards.check_command(command, w.ctx()).refusal
     assert refusal is not None and refusal.rule == "path_unreadable"
-    assert "ValueError" in refusal.detail
 
 
 def _boom(*_a, **_k):

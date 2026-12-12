@@ -88,7 +88,7 @@ from . import (
     vendors,
 )
 from .errors import Busy, StateChanged, VerbError
-from .orders import order_row
+from .orders import order_row, role_value
 
 #: Seconds a session without a process that we did not stop gets to come back by itself
 #: (step 6: the CLI restarted a killed session about 16 s later)
@@ -508,11 +508,15 @@ def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
 
 
 def recompose(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
-              home: Path | None = None) -> None:
+              env: Mapping[str, str] | None = None, home: Path | None = None) -> None:
     """Write the session's settings file again from the store, before a resume reads it: a
     reopened task's worker runs on the task's new branch (`CLUSTER_BRANCH`, design 3.11). The
-    path is the same, so the saved options still carry it (resume guard 2)"""
+    path is the same, so the saved options still carry it (resume guard 2); a live-resume
+    holder (`agy`) is stopped first so the resume starts one on the new `launch.json`"""
     row = session_row(conn, session_id)
+    v = vendors.for_teardown(row)
+    if v is not None and v.live_resume and row["short_id"]:
+        stop(conn, session_id, env=env, home=home)
     _compose(conn, row, order_row(conn, row["order_id"]), cluster_bin, home).write()
 
 
@@ -557,8 +561,10 @@ def spawn(conn: sqlite3.Connection, order_id: str, role: str, task_id: str | Non
           now: float | None = None, model: str | None = None,
           effort: str | None = None) -> sqlite3.Row:
     """Start the order's `role` session (for `task_id`; none for the lead) and return its row.
-    `model`/`effort` (a task's `task new --model/--effort`) win over the order's and the
-    role's; the effort must be one the order's vendor takes, the model a name it could take.
+    `model`/`effort` (a task's `task new --model/--effort`) win over the order's per-role
+    value (`--role-model/--role-effort`), which wins over the order's `--model/--effort`, which
+    wins over the bundle's role; the effort must be one the order's vendor takes, the model a
+    name it could take.
 
     Idempotent: while the order has a non-terminal session for this role and task, that one is
     returned; only the caller that claims an unrecorded row runs the CLI, so nothing is started
@@ -629,8 +635,10 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
-                     model or order["model"] or vendors.of(order).role_model(spec["model"]),
-                     effort or order["effort"] or spec["effort"], order["vendor"], ts))
+                     model or role_value(order, "role_models", role) or order["model"]
+                     or vendors.of(order).role_model(spec["model"]),
+                     effort or role_value(order, "role_efforts", role) or order["effort"]
+                     or spec["effort"], order["vendor"], ts))
             except sqlite3.IntegrityError:
                 continue
             row = session_row(conn, sid)
@@ -765,8 +773,32 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         with db.write(conn):
             conn.execute("UPDATE sessions SET stopped_at = ? WHERE session_id = ?",
                          (db.now(), session_id))
-    # 4. bare resume; a different short id is a copy
-    got, said = v.resume(cid, message, cwd=row["cwd"], env=base)
+    # 4. bare resume (for a stopped live-resume holder, a fresh launch clears any prior
+    # recorded failure once no unapplied pause waits on it, and carries the current branch,
+    # `cluster_bin` and guard inputs); a different short id is a copy
+    full = None
+    inbox: Path | None = None
+    before_inbox: set[Path] = set()
+    if v.live_resume and not entry.alive:
+        for short, _sid, reason, detail, _fid in v.pending_pauses(
+                {**base, "CLUSTER_HOME": str(layout.home_dir(home))}):
+            if short == entry.short_id:
+                err = StartFailed(detail)
+                err.code = err.error = reason
+                raise err
+        full = _compose(conn, row, order, cluster_bin, home)
+        full.write()
+        sdir = full.settings.get("dir") if isinstance(full.settings, dict) else None
+        inbox = Path(sdir) / "inbox" if isinstance(sdir, str) and sdir else None
+        before_inbox = set(inbox.iterdir()) if inbox and inbox.is_dir() else set()
+    try:
+        got, said = v.resume(cid, message, cwd=row["cwd"], env=base,
+                             name=row["name"] if full is not None else None, full=full)
+    except StartFailed:
+        if inbox and inbox.is_dir():  # a holder start that failed never took the posted prompt
+            for p in set(inbox.iterdir()) - before_inbox:
+                p.unlink(missing_ok=True)
+        raise
     if got != entry.short_id:
         _drop_copy(conn, session_id, got, "forked", base, stop_wait, said, home)
     return _resumed(conn, session_id, entry.short_id)

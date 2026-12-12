@@ -159,6 +159,65 @@ def test_a_link_outside_the_write_area_into_a_temp_root_stays_outside(layout):
         assert edit.refusal and edit.refusal.rule == "write_outside", rel
 
 
+@pytest.mark.parametrize("via", ["tmp", "wt"])
+def test_a_link_out_of_the_write_area_and_back_into_a_temp_root_stays_outside(layout, via):
+    """The mirror of the test above (review of #71): `<area>/o -> home` and
+    `home/.bashrc -> <tmp>/t`. Lexically `<area>/o/.bashrc` is in the write area, and with
+    every link resolved it is the temp root's `t`; with only its parent resolved it is the
+    home's `.bashrc`, which `mv`, `ln -sf` and `rm` replace or remove: refused"""
+    c = _ctx(layout)
+    home, tmp = layout["home"], layout["tmp"]
+    area = tmp if via == "tmp" else c.cwd
+    Path(area).mkdir(parents=True, exist_ok=True)
+    Path(tmp, "t").write_text("x")
+    Path(home, ".bashrc").symlink_to(f"{tmp}/t")
+    Path(area, "o").symlink_to(home)
+    rc = f"{area}/o/.bashrc"
+    assert _write(rc, c) == "write_outside"
+    edit = guards.decide("Edit", {"file_path": rc, "old_string": "a", "new_string": "b"}, c)
+    assert edit.refusal and edit.refusal.rule == "write_outside"
+    for command in (f"mv {tmp}/a {rc}", f"ln -sf {tmp}/a {rc}", f"rm {rc}", f"unlink {rc}",
+                    f"sed -i '' s/a/b/ {rc}", f"cp -f {tmp}/a {rc}", f"echo x > {rc}",
+                    f"mv {tmp}/a {area}/[o]/.bashrc", f"rm {area}/[o]/.bashrc",
+                    f"echo evil > {area}/[o]/.bashrc", f"echo evil > {area}/[o]/.new_zshrc",
+                    f"mv {tmp}/a {area}/[o]/",
+                    f"cp -f {tmp}/a {area}/**/.bashrc",
+                    f"echo evil > {area}/**/.new_zshrc",
+                    f"cp -f {tmp}/a {area}/**",
+                    f"echo evil > {area}/o/${{X:-.zshrc}}",
+                    f"echo evil > {area}/o${{X:-/.zshrc}}",
+                    f"mv {tmp}/a {area}/[o]/${{X:-.bashrc}}",
+                    f"echo evil > {area}/[o]${{X:-/.zshrc}}"):
+        assert _bash(command, c) == "write_outside", command
+    # `..` before a glob or OPAQUE after a link (`<tmp>/lnk -> home/sub`)
+    Path(home, "sub").mkdir(exist_ok=True)
+    Path(area, "lnk").symlink_to(f"{home}/sub")
+    assert _bash(f"echo evil > {area}/lnk/../[.]bashrc", c) == "write_outside"
+    assert _bash(f"echo evil > {area}/lnk/../[.]new_zshrc", c) == "write_outside"
+    assert _bash(f"echo evil > {area}/lnk/../${{X:-.zshrc}}", c) == "write_outside"
+    assert _bash(f"echo evil > {area}/${{X:-lnk}}/../.zshrc", c) is not None
+    # main allows this read; #73 refuses a `${NAME<op>...}` form in any argument (V19)
+    assert _bash(f"cat {area}/${{X:-lnk}}/../foo", c) == "path_unreadable"
+    # normal opaque writes inside the write area stay allowed even with `<area>/o -> home`
+    assert _bash("echo x > $f", c) is None
+    assert _bash(f"echo x > {area}/$f", c) is None
+    assert _bash(f"echo x > {area}/prefix_$f", c) is None
+    # a guarded dir not matched by component name anywhere (`~/.config/git -> <wt>/gdir`),
+    # with `ignore -> <tmp>/t`, directly exercises `_real_rule(parent)` + `ctx.guarded_real`
+    # (`parent` is `<wt>/gdir/ignore`, which `path_rule` alone would allow)
+    Path(c.cwd, "gdir").mkdir(parents=True, exist_ok=True)
+    Path(c.cwd, "gdir", "ignore").symlink_to(f"{tmp}/t")
+    Path(home, ".config").mkdir(exist_ok=True)
+    Path(home, ".config", "git").symlink_to(f"{c.cwd}/gdir")
+    guards._place_realpath.cache_clear()
+    c2 = _ctx(layout)
+    assert _write(f"{area}/o/.config/git/ignore", c2) == "git_global_config"
+    assert _bash(f"mv {tmp}/a {area}/o/.config/git/ignore", c2) == "git_global_config"
+    assert _bash(f"mv {tmp}/a {area}/[o]/.config/git/ignore", c2) == "git_global_config"
+    # the write area's own files stay writable
+    assert _bash(f"echo x > {area}/ok", c2) is None
+
+
 def test_a_tool_write_with_dotdot_after_a_link_is_refused_if_either_reading_refuses(layout):
     """`<tmp>/lnk/../x` with `lnk -> home/sub`: lexically the temp root's `x`, physically the
     home's `x` (a tool resolving `..` after the link writes there): refused"""

@@ -4,7 +4,6 @@ import json
 import os
 import re
 import subprocess
-import time
 
 import pytest
 
@@ -158,11 +157,14 @@ def test_crashed_session_is_restarted_by_the_cli_same_id(work, settings, fake_cl
 
 
 def test_stop_cancels_the_cli_restart(work, settings, fake_claude):
-    fake_claude.configure(crash_restart_s=0.2)
+    # the restart is held off until the stop is in, then made due: the next roster read would
+    # restart the session unless the stop cancelled it. No sleep: on a loaded runner a short
+    # window could pass before `claude stop` reads the roster, and the test would prove nothing
+    fake_claude.configure(crash_restart_s=600)
     short = spawn(work, settings[0])
     fake_claude.crash(short)
     claude("stop", short, cwd=work)
-    time.sleep(0.3)
+    fake_claude.configure(crash_restart_s=0)
     row = roster(work)[0]
     assert "pid" not in row and row["state"] == "stopped"
 
