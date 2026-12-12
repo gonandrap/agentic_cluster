@@ -328,11 +328,30 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     else if (rsp < 0) parts.push(" ", el("span", {cls: "badge bad", text: "abandoned"}));
     return el("span", {cls: res === 0 && rsp === 0 ? "muted" : null, title: tip}, parts);
   }
+  function activityBadge(act) {
+    if (!act || !act.phase) return null;
+    var phase = act.phase;
+    var label = phase === "running_tool" && act.active_tool ? "tool: " + act.active_tool : phase;
+    var rec = act.silent_recoveries || 0;
+    if (rec > 0) label += " (r" + rec + ")";
+    var tips = ["phase: " + phase];
+    if (phase === "running_tool" && act.active_tool) {
+      tips.push("tool: " + act.active_tool + (act.active_tool_since ? " (" + relText(act.active_tool_since) + ")" : ""));
+    }
+    if (act.last_progress_at) tips.push("last progress: " + relText(act.last_progress_at));
+    if (rec > 0) tips.push("silent recoveries: " + rec);
+    var toneCls = phase === "cancelling" || rec > 0 ? "warn" : "info";
+    return el("span", {cls: "badge " + toneCls, title: tips.join("; "), text: label});
+  }
   function sessionRows(sessions) {
     return sessions.map(function (s) {
       var m = sessionMetrics(s);
       var flags = [];
       if (s.stalled_at !== null && s.state !== "ended" && s.state !== "lost") flags.push(badge("stalled"));
+      if (s.activity && s.activity.phase && (s.activity.phase !== "idle" || s.state === "working")) {
+        if (flags.length) flags.push(" ");
+        flags.push(activityBadge(s.activity));
+      }
       if (s.waiting_since !== null) flags.push(el("span", {cls: "muted", text: " waiting"}));
       return el("tr", null,
         td(s.role), td(s.vendor || "–"), td([badge(s.state), " ", flags]), td(rel(s.last_activity)),
@@ -459,7 +478,13 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     },
     ready_for_main: function (n) { return ["PR ", prLink(n.main_pr, n.url), " to main is ready: review and merge it"]; },
     failed: function (n) { return ["failed" + (n.reason ? ": " + n.reason : "")]; },
-    stalled: function (n) { return [n.role + " ", el("code", {text: n.session_id}), " stalled"]; },
+    stalled: function (n) {
+      var parts = [n.role + " ", el("code", {text: n.session_id}), " stalled"];
+      if (n.activity && n.activity.phase && n.activity.phase !== "idle") {
+        parts.push(" ", activityBadge(n.activity));
+      }
+      return parts;
+    },
     paused: function () { return ["paused: resume or cancel"]; }
   };
   function needsView(items) {

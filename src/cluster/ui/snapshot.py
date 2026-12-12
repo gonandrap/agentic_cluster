@@ -9,9 +9,10 @@ contents: every added field is picked by name below, never copied wholesale from
 """
 
 import json
+import re
 import shlex
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,37 @@ TEXT_MAX = 200
 TITLE_MAX = 120
 #: Event payload fields the UI never forwards (a path into the user's transcripts)
 EVENT_HIDDEN = frozenset({"transcript_path"})
+#: Safe live session activity enums and bare tool-name pattern (no paths, args, or raw text)
+_SAFE_PHASES = frozenset({"idle", "waiting_model", "running_tool", "cancelling"})
+_SAFE_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _safe_activity(raw: Any) -> dict[str, Any] | None:
+    """Pick only safe non-secret live phase fields (zero paths, args, or log text)"""
+    if not isinstance(raw, Mapping):
+        return None
+    phase = raw.get("phase")
+    if not isinstance(phase, str) or phase not in _SAFE_PHASES:
+        return None
+    raw_tool = raw.get("active_tool")
+    tool = (raw_tool if phase == "running_tool" and isinstance(raw_tool, str)
+            and _SAFE_TOOL_NAME.fullmatch(raw_tool) else None)
+    raw_since = raw.get("active_tool_since")
+    tool_since = (float(raw_since) if tool is not None and isinstance(raw_since, int | float)
+                  and not isinstance(raw_since, bool) else None)
+    raw_prog = raw.get("last_progress_at")
+    last_progress = (float(raw_prog) if isinstance(raw_prog, int | float)
+                     and not isinstance(raw_prog, bool) else None)
+    raw_rec = raw.get("silent_recoveries")
+    recoveries = (int(raw_rec) if isinstance(raw_rec, int) and not isinstance(raw_rec, bool)
+                  and raw_rec >= 0 else 0)
+    return {
+        "phase": phase,
+        "active_tool": tool,
+        "active_tool_since": tool_since,
+        "last_progress_at": last_progress,
+        "silent_recoveries": recoveries,
+    }
 
 TargetFor = Callable[[str | None, str], int | None]
 
@@ -181,7 +213,14 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
         "lead_respawns": o["lead_respawns"], "main_pr_state": main_state,
         "main_pr_url": _main_pr_url(conn, oid, main_pr, prs),
     })
+    c.pop("local_test_run", None)
     for s in c["sessions"]:
+        if "activity" in s:
+            act = _safe_activity(s["activity"])
+            if act is not None:
+                s["activity"] = act
+            else:
+                s.pop("activity", None)
         s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
                                 resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     for t in c["tasks"]:
@@ -198,6 +237,12 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
                   "test_state": pr["test_state"] if pr else None,
                   "review_state": pr["review_state"] if pr else None})
         for s in t["sessions"]:
+            if "activity" in s:
+                act = _safe_activity(s["activity"])
+                if act is not None:
+                    s["activity"] = act
+                else:
+                    s.pop("activity", None)
             s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
                                     resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     questions = {q["question_id"]: q for q in conn.execute(
@@ -261,8 +306,11 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
             every = c["sessions"] + [s for t in c["tasks"] for s in t["sessions"]]
             for s in every:
                 if s["stalled_at"] is not None and s["state"] not in ("ended", "lost"):
-                    found.append((3, {**base, "kind": "stalled", "session_id": s["session_id"],
-                                      "role": s["role"], "since": s["stalled_at"]}))
+                    item = {**base, "kind": "stalled", "session_id": s["session_id"],
+                            "role": s["role"], "since": s["stalled_at"]}
+                    if s.get("activity") is not None:
+                        item["activity"] = s["activity"]
+                    found.append((3, item))
             if c["state"] == "paused":
                 found.append((4, {**base, "kind": "paused", "since": c["paused_at"]}))
         for f in p["finished"]:
@@ -282,7 +330,8 @@ def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) ->
                 "projects": {}, "needs_you": [], "events": []}
     target_for = target_reader(cluster_home)
     with db.read(conn):
-        out = status._status(conn, None, None)  # noqa: SLF001 - inside our own snapshot
+        out = status._status(conn, None, None, cluster_home=cluster_home,  # noqa: SLF001
+                             include_local_tests=False)
         for name, p in out["projects"].items():
             for c in p["clusters"]:
                 _enrich_cluster(conn, c, target_for)

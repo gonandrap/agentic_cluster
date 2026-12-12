@@ -112,6 +112,9 @@ RECORD_BUSY_S = 2.0
 #: its model request hung, or at once for mail it queues)
 PROGRESS = frozenset({"agent_message_chunk", "agent_thought_chunk", "tool_call",
                       "tool_call_update", "plan"})
+#: Minimum interval between progress-only `last_progress_at` writes to `state.json`
+#: (state transitions write at once)
+PROGRESS_FLUSH_S = 5.0
 
 
 class Failure(Exception):
@@ -200,6 +203,7 @@ class Holder:
         self.cancel_at: float | None = None
         self.cancel_quiet = 0.0
         self.cancel_limit = 0.0
+        self._progress_written_mono = 0.0
         # calls still running when a recovery cancelled their turn: each one's later updates
         # (never a new start) are late, until its ending one
         self.unfinished: set[str] = set()
@@ -209,6 +213,56 @@ class Holder:
     def save(self, **fields: Any) -> None:
         self.state.update(fields)
         agy._write(self.d / "state.json", self.state)
+
+    def _active_tool(self) -> tuple[bool, str | None, float | None]:
+        """(any_unfinished, safe_tool_name, started_at) across unfinished calls of this turn"""
+        tools = self.turn.get("tools") if isinstance(self.turn, dict) else None
+        if not isinstance(tools, dict):
+            return False, None, None
+        unfinished = [t for t in tools.values()
+                      if isinstance(t, dict) and t.get("status") not in ("completed", "failed")]
+        if not unfinished:
+            return False, None, None
+        latest = max(unfinished, key=lambda t: float(t.get("started_at") or 0.0))
+        name = agy.safe_tool_name(latest.get("name"))
+        raw_since = latest.get("started_at")
+        since = (float(raw_since)
+                 if name is not None and isinstance(raw_since, int | float)
+                 and not isinstance(raw_since, bool) else None)
+        return True, name, since
+
+    def _sync_phase(self, *, progress: bool = False, phase: str | None = None,
+                    force: bool = False) -> None:
+        """Persist non-secret live turn-phase metadata into `state.json` on transitions, or
+        throttled (`PROGRESS_FLUSH_S`) for progress-only updates"""
+        if phase is None:
+            if self.cancel_at is not None:
+                phase = "cancelling"
+            elif not self.pending or not self.turn:
+                phase = "idle"
+            else:
+                running, _, _ = self._active_tool()
+                phase = "running_tool" if running else "waiting_model"
+        if phase == "running_tool":
+            _, active_tool, active_tool_since = self._active_tool()
+        else:
+            active_tool, active_tool_since = None, None
+        core: dict[str, Any] = {
+            "phase": phase,
+            "active_tool": active_tool,
+            "active_tool_since": active_tool_since,
+            "silent_recoveries": 0 if phase == "idle" else self.silences,
+        }
+        changed = any(self.state.get(k) != v for k, v in core.items())
+        now_mono = time.monotonic()
+        if changed or force:
+            if progress or self.state.get("last_progress_at") is None:
+                core["last_progress_at"] = time.time()
+                self._progress_written_mono = now_mono
+            self.save(**core)
+        elif progress and now_mono - self._progress_written_mono >= PROGRESS_FLUSH_S:
+            self._progress_written_mono = now_mono
+            self.save(last_progress_at=time.time())
 
     def record(self, entry: dict[str, Any]) -> None:
         path = Path(self.spec["transcript"])
@@ -456,7 +510,11 @@ class Holder:
                            ("thought_level", s["effort"])):
             self.call("session/set_config_option", {"sessionId": self.sid, "configId": key,
                                                     "value": value})
-        self.save(conversation_id=self.sid, status="idle", ready_at=time.time())
+        now_wall = time.time()
+        self._progress_written_mono = time.monotonic()
+        self.save(conversation_id=self.sid, status="idle", ready_at=now_wall,
+                  phase="idle", active_tool=None, active_tool_since=None,
+                  last_progress_at=now_wall, silent_recoveries=0)
 
     # -- the loop
 
@@ -524,7 +582,11 @@ class Holder:
                          "no": self.turn_no}
             self.sweep_hook_calls()
             self.hooks_mark[self.turn_no] = len(self.hook_entries())
-            self.save(status="busy")
+            now_wall = time.time()
+            self._progress_written_mono = time.monotonic()
+            self.save(status="busy", phase="waiting_model", active_tool=None,
+                      active_tool_since=None, last_progress_at=now_wall,
+                      silent_recoveries=self.silences)
         self.record({"type": "user", "message": {"role": "user", "content": text}})
         self.pending.add(self.acp.request("session/prompt", {
             "sessionId": self.sid, "prompt": [{"type": "text", "text": text}]}))
@@ -570,6 +632,7 @@ class Holder:
         self.acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
         self.recovered("cancel", quiet, limit)
         self.cancel_at, self.cancel_quiet, self.cancel_limit = time.monotonic(), quiet, limit
+        self._sync_phase(progress=True)
 
     def recovered(self, action: str, quiet: float, limit: float) -> None:
         """A recovery of a silent turn: the transcript, stderr, and one `turn_recovery` event
@@ -626,6 +689,7 @@ class Holder:
         seen = self.first_seen.setdefault(tid, turn)
         if self.turn and seen == turn and self.cancel_at is None:
             self.heard = time.monotonic()  # agy's progress
+            self._sync_phase(progress=True)
         if self.stopping:
             why: str | None = "stopping"
         elif self.cancel_at is not None:
@@ -678,16 +742,25 @@ class Holder:
             content = u.get("content") or {}
             if isinstance(content, dict) and isinstance(content.get("text"), str):
                 self.turn["text"].append(content["text"])
+            if self.cancel_at is None:
+                self._sync_phase(progress=True)
+        elif kind in ("agent_thought_chunk", "plan"):
+            if self.cancel_at is None:
+                self._sync_phase(progress=True)
         elif kind in ("tool_call", "tool_call_update"):
             tid = u.get("toolCallId")
             key = tid if isinstance(tid, str) and tid else f"<no id {len(self.turn['tools'])}>"
             first = self.first_seen.setdefault(key, self.turn_no)
             seen = self.turn["tools"].setdefault(key, {"name": u.get("name"), "status": None,
                                                        "turn": self.turn_no})
+            if not seen.get("name") and u.get("name"):
+                seen["name"] = u.get("name")
             if first != self.turn_no:
                 seen["reused"] = True
             if u.get("status"):
                 seen["status"] = u["status"]
+            if seen.get("status") not in ("completed", "failed"):
+                seen.setdefault("started_at", time.time())
             if u.get("status") in ("completed", "failed"):
                 seen["raw"] = u.get("rawOutput")
                 self.record({"type": "tool", "toolCallId": tid, "name": u.get("name"),
@@ -699,6 +772,8 @@ class Holder:
                     self.turn["failure"] = self.turn["failure"] or failure
                     self.fail(*failure)
                     return
+            if self.cancel_at is None:
+                self._sync_phase(progress=True)
             if u.get("status") == "completed":
                 self.post_tool(u)
 
@@ -800,7 +875,12 @@ class Holder:
         if not self.stopping and not recovered:
             self.hook("Stop", {})
         if not recovered or self.stopping:
-            self.save(status="idle")  # after Stop: the store has the turn's end
+            self.silences = 0
+            now_wall = time.time()
+            self._progress_written_mono = time.monotonic()
+            # after Stop: the store has the turn's end
+            self.save(status="idle", phase="idle", active_tool=None, active_tool_since=None,
+                      last_progress_at=now_wall, silent_recoveries=0)
         if recovered and not self.stopping:
             self.silences += 1
             self.prompt(CONTINUE.format(quiet=_duration(quiet)))
@@ -919,6 +999,7 @@ class Holder:
         if self.pending and self.sid and acp.p.poll() is None:
             try:
                 acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
+                self._sync_phase(phase="cancelling", progress=True)
                 deadline = time.monotonic() + CANCEL_WAIT_S
                 while self.pending and time.monotonic() < deadline and acp.p.poll() is None:
                     self.step(0.1)
@@ -1075,7 +1156,8 @@ def main(_verb: str, argv: list[str]) -> int:
         try:
             holder.stop()
         finally:
-            holder.save(status="stopped")
+            holder.save(status="stopped", phase="idle", active_tool=None, active_tool_since=None,
+                        silent_recoveries=0)
             (d / "stop").unlink(missing_ok=True)
     return 0
 
