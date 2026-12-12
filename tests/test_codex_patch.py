@@ -427,6 +427,48 @@ def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
         (f'sh -o stdin x <<"EOF"\napply_patch {shlex.quote(etc_patch)}\nEOF', "write_outside"),
         (f'fish -C {shlex.quote("apply_patch " + shlex.quote(etc_patch))}', "write_outside"),
         (f'fish --command={shlex.quote("apply_patch " + shlex.quote(etc_patch))}', "write_outside"),
+        # bundled shell flags (`-uo pipefail -c`, `-xo shinstdin`, `-o shin-stdin`, `+o no...`)
+        (f'bash -uo pipefail -c {shlex.quote("apply_patch " + shlex.quote(etc_patch))}',
+         "write_outside"),
+        (f'zsh -xo shinstdin dummy <<"EOF"\napply_patch {shlex.quote(etc_patch)}\nEOF',
+         "write_outside"),
+        (f'zsh -o shin-stdin dummy <<"EOF"\napply_patch {shlex.quote(etc_patch)}\nEOF',
+         "write_outside"),
+        (f'zsh +o noshinstdin dummy <<"EOF"\napply_patch {shlex.quote(etc_patch)}\nEOF',
+         "write_outside"),
+        # GNU `env -a` / `--argv0`
+        (f'env -a true apply_patch {shlex.quote(etc_patch)}', "write_outside"),
+        (f'env --argv0 true apply_patch {shlex.quote(etc_patch)}', "write_outside"),
+        # split untracked-var 0-arg opaque program reading stdin & `uv run "$A$B" "$BODY"`
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-push; '
+         'printf "%s\\n" "$S$S$S Begin $H" "$S$S$S Add $F $D$E" "+x" "$S$S$S End $H" | "$A$B"',
+         "patch_unreadable"),
+        ('export A=ap B=ply_patch; "$A$B" < /tmp/p', "patch_unreadable"),
+        ('export A=ap B=ply_patch; ( "$A$B" ) < /tmp/p', "patch_unreadable"),
+        ('export A=ap B=ply_patch; exec < /tmp/p; "$A$B"', "patch_unreadable"),
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-push; '
+         'uv run "$A$B" "$S$S$S Begin $H\n$S$S$S Add $F $D$E\n+x\n$S$S$S End $H"',
+         "patch_unreadable"),
+        ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-push; '
+         'uv run --color false "$A$B" "$S$S$S Begin $H\n$S$S$S Add $F $D$E\n+x\n$S$S$S End $H"',
+         "patch_unreadable"),
+        # globbed program words (`/bin/s?`, `/bin/zs?`, `/path/to/apply_patc?`)
+        (f'/bin/s? <<"EOF"\napply_patch {shlex.quote(etc_patch)}\nEOF', "patch_unreadable"),
+        (f'/bin/zs? <<"EOF"\napply_patch {shlex.quote(etc_patch)}\nEOF', "patch_unreadable"),
+        (f'/usr/local/bin/apply_patc? <<"EOF"\n{etc_patch}\nEOF', "write_outside"),
+        # `echo -e` / `printf %b` `\43` without leading `0`, `printf -v`, zsh `echo -n -`
+        (f'echo -e "true \\43; apply_patch <<\\"EOF\\"\\n{etc_patch}\\nEOF" | sh',
+         "patch_unreadable"),
+        (f'echo -e "true \\43; apply_patch {shlex.quote(etc_patch)}" | sh', "write_outside"),
+        (f'printf "%b\\n" "true \\43; apply_patch <<\\"EOF\\"\\n{etc_patch}\\nEOF" | zsh',
+         "patch_unreadable"),
+        (f'printf "%b\\n" "true \\43; apply_patch {shlex.quote(etc_patch)}" | zsh',
+         "write_outside"),
+        ('(printf "command "; printf -v X x; printf " apply_p"; '
+         f'printf "atch {shlex.quote(etc_patch)}") | bash', "generated_code"),
+        ('(printf "sh "; echo -n -; echo -n -; '
+         f'printf " -s <<\\"EOF\\"\\napply_p"; printf "atch {shlex.quote(etc_patch)}\\nEOF") | zsh',
+         "write_outside"),
         # `cat <<EOF` unquoted heredoc and `cat 3<<"EOF"` non-stdin heredoc piped to `sh`
         ('A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-push N=";" '
          'sh -c \'cat <<EOF | sh\necho ok$N$A$B "$S$S$S Begin $H\n$S$S$S Add $F $D$E\n'

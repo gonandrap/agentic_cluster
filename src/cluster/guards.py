@@ -1298,7 +1298,7 @@ def _skip_opts(words: list[Word], i: int, with_arg: Iterable[str]) -> int:
 
 #: Wrappers that run the rest of their words as a command: options taking a value
 _WRAPPERS: dict[str, tuple[str, ...]] = {
-    "env": ("-u", "--unset", "-C", "--chdir", "-P"),
+    "env": ("-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"),
     "sudo": ("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group",
              "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
              "--command-timeout", "--close-from"),
@@ -2042,6 +2042,9 @@ def _ruled_program(text: str) -> bool:
 
 _ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|0?[0-7]{1,3}"
                      r"|[abcefnrtv\\'\"])")
+#: Bash `echo -e`, zsh `echo`/`echo -e`, and POSIX `printf %b` require a leading `0` on octal
+_OCTAL_ZERO_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|"
+                                r"0[0-7]{1,3}|[abcefnrtv\\'\"])")
 #: In a `printf` format string, octal escapes take at most 3 digits (`\0120` is `\n` + `0`),
 #: and zsh builtin `printf` treats `\c` as early-stop (refused via `stopped` in `_printf`)
 _PRINTF_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}"
@@ -2050,9 +2053,10 @@ _SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r":
                    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"'}
 
 
-def _decode_escapes_inner(text: str, *, printf_fmt: bool = False) -> tuple[str, bool]:
+def _decode_escapes_inner(text: str, *, printf_fmt: bool = False,
+                          octal_zero: bool = False) -> tuple[str, bool]:
     """Decode printf / `echo -e` escapes into (text, stopped_by_backslash_c)"""
-    rx = _PRINTF_ESCAPE if printf_fmt else _ESCAPE
+    rx = _PRINTF_ESCAPE if printf_fmt else (_OCTAL_ZERO_ESCAPE if octal_zero else _ESCAPE)
     buf = bytearray()
     pos = 0
     stopped = False
@@ -2103,7 +2107,7 @@ def _parse_printf_int(value: str) -> int | None:
         return None
 
 
-def _printf(fmt: str, args: list[str]) -> str | None:
+def _printf(fmt: str, args: list[str], *, octal_zero: bool = True) -> str | None:
     """What `printf fmt args...` prints, repeating `fmt` for excess args and modelling field
     widths, `%c`, `%q`, `%.Ns`, `%b` `\\c` stop, and integer `%d`/`%i`/`%u`/`%x`/`%X`; None on
     dynamic `*`, positional `%n$`, `\\c` in format, precision on `%b`/`%c`/`%q`, control chars
@@ -2137,7 +2141,7 @@ def _printf(fmt: str, args: list[str]) -> str | None:
             if conv == "b":
                 if prec is not None:
                     return None  # bash/zsh ignore precision on %b
-                val, stopped = _decode_escapes_inner(value)
+                val, stopped = _decode_escapes_inner(value, octal_zero=octal_zero)
             elif conv == "s":
                 val = value[:prec] if prec is not None else value
             elif conv == "c":
@@ -2202,23 +2206,37 @@ def _printed_variants(cmd: Command, line_src: str = "") -> list[str] | None:
                 elif ch == "E":
                     escapes = False
             args = args[1:]
-        text = " ".join(args)
         nl = "\n" if newline else ""
-        if escapes is True:
-            dec, stopped = _decode_escapes_inner(text)
-            return [dec + ("" if stopped else nl)]
-        if escapes is False or "\\" not in text:
-            return [text + nl]
-        # no `-e`/`-E`: bash prints literally, zsh decodes escapes; judge both
-        dec, stopped = _decode_escapes_inner(text)
-        dec_out = dec + ("" if stopped else nl)
-        lit_out = text + nl
-        return [dec_out, lit_out] if dec_out != lit_out else [lit_out]
+        # zsh `echo` consumes a lone `-` option-end token; bash prints it literally
+        arg_lists = [args[1:], args] if args[:1] == ["-"] else [args]
+        out_vars: list[str] = []
+        for a in arg_lists:
+            text = " ".join(a)
+            if escapes is True:
+                for oz in (True, False):
+                    dec, stopped = _decode_escapes_inner(text, octal_zero=oz)
+                    out_vars.append(dec + ("" if stopped else nl))
+            elif escapes is False or "\\" not in text:
+                out_vars.append(text + nl)
+            else:
+                # no `-e`/`-E`: zsh decodes escapes (`\0NNN`), bash prints literally
+                for oz in (True, False):
+                    dec, stopped = _decode_escapes_inner(text, octal_zero=oz)
+                    out_vars.append(dec + ("" if stopped else nl))
+                out_vars.append(text + nl)
+        return list(dict.fromkeys(out_vars))
     if prog == "printf":
         if args[:1] == ["--"]:
             args = args[1:]
-        out = _printf(args[0], args[1:]) if args else ""
-        return None if out is None else [out]
+        elif args and args[0].startswith("-") and args[0] != "-":
+            return None  # `printf -v VAR ...` (or any option): fail closed
+        if not args:
+            return [""]
+        p0 = _printf(args[0], args[1:], octal_zero=True)
+        if p0 is None:
+            return None
+        p1 = _printf(args[0], args[1:], octal_zero=False)
+        return list(dict.fromkeys([p0, *([p1] if p1 is not None else [])]))
     if prog == "cat" and not args and cmd.heredocs:
         if any(r.op == ">&" for r in cmd.redirects):
             return None
@@ -2275,6 +2293,7 @@ class _Checker:
         self.line_nested: list[str] = []  # its substitutions' bodies
         self.line_src: str = top_src  # the shell source of the line being checked
         self.in_pipe: bool = False  # inside a line holding `|` or `|&` (zsh MULTIOS)
+        self.has_stdin_redir: bool = False  # ancestor/line redirects stdin (`<`/`<&`/`<>`/`>&`)
         self.saw_dollar_quote: bool = False  # `$'...'` / `$"..."` seen in parsed words
         self.uncertain_cwds: tuple[str, ...] = ()  # prior cwds still reachable after uncertain cd
         self.from_generated: bool = False  # inside `env -S`, `xargs`, `sh <<EOF` or `produced`
@@ -2327,10 +2346,13 @@ class _Checker:
                           and not any(w.text in _RESERVED for c in parsed.commands
                                       for w in c.words[:1]))
             outer = (self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe,
-                     self.uncertain_cwds)
+                     self.has_stdin_redir, self.uncertain_cwds)
             self.line, self.line_seps, self.line_nested, self.line_src = (
                 parsed.commands, parsed.separators, parsed.nested, src)
             self.in_pipe = self.in_pipe or any(s in ("|", "|&") for s in parsed.separators)
+            self.has_stdin_redir = self.has_stdin_redir or any(
+                r.op in ("<", "<&", "<>", ">&", "<<<")
+                for c in parsed.commands for r in c.redirects)
             try:
                 for cmd in parsed.commands:
                     prev_here = here
@@ -2342,7 +2364,7 @@ class _Checker:
                         self.uncertain_cwds = (*self.uncertain_cwds, prev_here)
             finally:
                 (self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe,
-                 self.uncertain_cwds) = outer
+                 self.has_stdin_redir, self.uncertain_cwds) = outer
         finally:
             self.saw_dollar_quote = outer_dq
         if depth == 0:
@@ -2750,7 +2772,7 @@ class _Checker:
             # a word a brace expansion made, taken for a program (`env {git,push}`)
             return Refusal("program_unreadable", f"a brace expansion as a program ({head.raw})"
                            ), cwd
-        if head.opaque:
+        if head.opaque or (head.glob and head.text not in ("[", "[[")):
             return self.opaque_program(words, cmd, cwd, depth, tail_opaque), cwd
         prog = _base(head)
         args = words[1:]
@@ -2794,7 +2816,7 @@ class _Checker:
             return None, cwd
         if prog == "env":
             sub_cwd = cwd
-            env_short_takes = {"u", "C", "P", "S"}
+            env_short_takes = {"u", "C", "P", "S", "a"}
             j = 0
             while j < len(args):
                 t = args[j].text
@@ -2806,7 +2828,7 @@ class _Checker:
                     continue
                 if not t.startswith("-"):
                     break
-                lo = _abbrev_of(t, ("--split-string", "--chdir", "--unset"))
+                lo = _abbrev_of(t, ("--split-string", "--chdir", "--unset", "--argv0"))
                 short = _short_arg_opt(t, env_short_takes)
                 if lo == "--split-string" or (short is not None and short[0] == "S"):
                     if any(w.opaque or brace_expansion(w.raw) or brace_expansion(w.text)
@@ -2868,7 +2890,7 @@ class _Checker:
                         sub_cwd = self._chdir(target, sub_cwd) if target else OPAQUE
                     j += 2 if val is None else 1
                     continue
-                j += 2 if (lo == "--unset" and "=" not in t) else 1
+                j += 2 if (lo in ("--unset", "--argv0") and "=" not in t) else 1
             if j >= len(args):
                 return None, cwd
             refusal, _ = self.program(args[j:], cmd, sub_cwd, depth, True, tail_opaque)
@@ -3016,11 +3038,14 @@ class _Checker:
                 return refusal
         # it may be a patch program when the line names one, passes patch markers (even
         # quote-split, in args, here-strings, or piped producers), carries a here-document or
-        # here-string, or has a non-trivial literal piece of a patch program name
+        # here-string, reads stdin with 0 positional args (pipe or input redirect), passes an
+        # opaque/multiline single argument, or has a non-trivial literal piece of a patch name
         dequoted_cmd = " ".join([*(w.text for w in words[1:]),
                                  *(r.target.text for r in cmd.redirects), *cmd.heredocs])
         dequoted_line = " ".join(w.text for c in self.line
                                  for w in [*c.words, *(r.target for r in c.redirects)])
+        reads_stdin = (self.in_pipe or self.has_stdin_redir or bool(cmd.heredocs)
+                       or any(r.op in ("<", "<&", "<>", ">&", "<<<") for r in cmd.redirects))
         if self.ctx.patch_programs and (
                 self._patch_hint(self.top_src)
                 or self._patch_hint(re.sub(r"['\"\\]", "", self.top_src))
@@ -3028,6 +3053,8 @@ class _Checker:
                 or self._patch_hint(dequoted_line)
                 or bool(cmd.heredocs)
                 or any(r.op == "<<<" for r in cmd.redirects)
+                or (not words[1:] and reads_stdin)
+                or (len(words) == 2 and (words[1].opaque or "\n" in words[1].text))
                 or (len(stripped) >= 3
                     and any(_fold(stripped) in p for p in self.ctx.patch_programs))):
             refusal = self.patch(self.ctx.patch_programs[0], patch_args, cmd, cwd)
@@ -3061,14 +3088,17 @@ class _Checker:
             for j, w in enumerate(args):
                 if _text_arg(prog, args, j):
                     continue  # `pytest -k agy`: text, not a command
-                if w.opaque and OPAQUE in w.text:
+                if (w.opaque and OPAQUE in w.text) or (w.glob and "/" in w.text):
                     rest = " ".join([*(x.raw for x in args[j:]), *cmd.heredoc_src])
                     rest_text = " ".join([*(x.text for x in args[j:]),
                                           *(r.target.text for r in cmd.redirects), *cmd.heredocs])
+                    opaque_pair = (len(args) - j == 2
+                                   and (args[j + 1].opaque or "\n" in args[j + 1].text))
                     if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
                             or self._patch_hint(self.top_src) or self._patch_hint(rest_text)
                             or (self.ctx.patch_programs and (
                                 bool(cmd.heredocs)
+                                or opaque_pair
                                 or any(r.op == "<<<" for r in cmd.redirects)))):
                         refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                         if refusal:
@@ -3089,16 +3119,20 @@ class _Checker:
                     j_interp = bool(_INTERPRETERS.fullmatch(j_base))
                     for k in range(j + 1, len(args)):
                         ak = args[k]
-                        if ak.opaque and OPAQUE in ak.text:
+                        if (ak.opaque and OPAQUE in ak.text) or (ak.glob and "/" in ak.text):
                             rest = " ".join([*(x.raw for x in args[k:]), *cmd.heredoc_src])
                             rest_text = " ".join([*(x.text for x in args[k:]),
                                                   *(r.target.text for r in cmd.redirects),
                                                   *cmd.heredocs])
+                            opaque_pair = (len(args) - k == 2
+                                           and (args[k + 1].opaque or "\n" in args[k + 1].text))
                             if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
                                     or self._patch_hint(self.top_src)
                                     or self._patch_hint(rest_text)
                                     or (self.ctx.patch_programs and (
                                         any(cmd.heredoc_live)
+                                        or opaque_pair
+                                        or (ak.glob and bool(cmd.heredocs))
                                         or any(r.op == "<<<" for r in cmd.redirects)))):
                                 refusal = self.opaque_program(args[k:], cmd, cwd, depth, False)
                                 if refusal:
@@ -3356,24 +3390,18 @@ class _Checker:
             return refusal
         j = 0
         from_stdin = False
+        from_c = False
         while prog not in ("source", ".") and j < len(args) and args[j].text.startswith(
                 ("-", "+")) and args[j].text not in ("-", "+"):
             t = args[j].text
             if t == "--":
                 j += 1
                 break
-            if t in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-                if (t == "-o" and j + 1 < len(args)
-                        and _fold(args[j + 1].text).replace("_", "") in ("shinstdin", "stdin")):
-                    from_stdin = True
+            if t in ("--rcfile", "--init-file"):
                 j += 2
                 continue
-            if t.startswith("-o") and len(t) > 2:
-                if _fold(t[2:]).replace("_", "") in ("shinstdin", "stdin"):
-                    from_stdin = True
-                j += 1
-                continue
-            if t.startswith("--") and _fold(t[2:]).replace("_", "") in ("shinstdin", "stdin"):
+            if t.startswith("--") and _fold(t[2:]).replace("_", "").replace("-", "") in (
+                    "shinstdin", "stdin"):
                 from_stdin = True
                 j += 1
                 continue
@@ -3396,13 +3424,34 @@ class _Checker:
                     return None
                 j += 1
                 continue
-            if not t.startswith("--") and "c" in t[1:]:
-                if j + 1 < len(args):
-                    return self.text(args[j + 1].text, cwd, depth, args[j + 1].raw)
-                return Refusal("too_deep", "shell -c without a command")
-            if not t.startswith("--") and t.startswith("-") and "s" in t[1:]:
-                from_stdin = True
+            if not t.startswith(("--", "++")):
+                sign = t[0]
+                opt_arg: str | None = None
+                took_next = False
+                for idx, ch in enumerate(t[1:], 1):
+                    if ch in ("o", "O"):
+                        if idx + 1 < len(t):
+                            opt_arg = t[idx + 1:]
+                        else:
+                            opt_arg = args[j + 1].text if j + 1 < len(args) else ""
+                            took_next = True
+                        if ch == "o" and opt_arg:
+                            norm = _fold(opt_arg).replace("_", "").replace("-", "")
+                            if (sign == "-" and norm in ("shinstdin", "stdin")) or (
+                                    sign == "+" and norm in ("noshinstdin", "nostdin")):
+                                from_stdin = True
+                        break
+                    if sign == "-" and ch == "c":
+                        from_c = True
+                    elif sign == "-" and ch == "s":
+                        from_stdin = True
+                j += 2 if took_next else 1
+                continue
             j += 1
+        if from_c:
+            if j < len(args):
+                return self.text(args[j].text, cwd, depth, args[j].raw)
+            return Refusal("too_deep", "shell -c without a command")
         script = None if from_stdin else (args[j] if j < len(args) else None)
         if script is not None and not script.opaque and script.text not in (
                 "-", "/dev/stdin") and not script.text.startswith(("/dev/fd/", "/proc/self/fd/")):
