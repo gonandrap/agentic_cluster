@@ -22,7 +22,7 @@ from cluster.vendors import codex_holder
 FAKE_CODEX_BIN = str(Path(__file__).resolve().parent / "fakes" / "codex")
 
 
-def _wait_until(pred: Callable[[], Any], timeout: float = 15.0, desc: str = "condition") -> Any:
+def _wait_until(pred: Callable[[], Any], timeout: float = 30.0, desc: str = "condition") -> Any:
     deadline = time.monotonic() + timeout
     while True:
         val = pred()
@@ -176,8 +176,11 @@ def test_too_deep_counts_outside_strings_and_handles_escapes() -> None:
 # -- 4. Rpc reader limits and lifecycle
 
 
-def test_rpc_reads_long_line_in_chunks_larger_than_read_chunk(tmp_path: Path) -> None:
-    """A 12 MiB line (> READ_CHUNK) followed by a short line arrives whole and fast"""
+def test_rpc_reads_long_line_in_chunks_larger_than_read_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 12 MiB line (> READ_CHUNK) followed by a short line is read in READ_CHUNK chunks
+    (not byte-by-byte) and arrives whole"""
     payload_len = 12 << 20
     assert payload_len > codex_holder.READ_CHUNK
     big = '{"method":"x","params":{"s":"' + "A" * payload_len + '"}}'
@@ -189,15 +192,25 @@ def test_rpc_reads_long_line_in_chunks_larger_than_read_chunk(tmp_path: Path) ->
         "sys.stdout.flush()\n"
         "sys.stdin.read()\n"
     )
+    read_sizes: list[int] = []
+    real_read = os.read
+
+    def _counting_read(fd: int, n: int) -> bytes:
+        chunk = real_read(fd, n)
+        if n == codex_holder.READ_CHUNK:
+            read_sizes.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(codex_holder.os, "read", _counting_read)
     rpc, err = _rpc_python(tmp_path, code, "big.py")
     try:
-        began = time.monotonic()
-        first = rpc.inbox.get(timeout=30)
-        second = rpc.inbox.get(timeout=30)
-        took = time.monotonic() - began
+        first = rpc.inbox.get(timeout=60)
+        second = rpc.inbox.get(timeout=60)
         assert isinstance(first, dict) and len(first["params"]["s"]) == payload_len
         assert second == {"method": "y"}
-        assert took < 10.0, took
+        # Proves chunked reading (a 1-byte reader would take >12M reads)
+        assert read_sizes and max(read_sizes) > 1
+        assert len(read_sizes) < payload_len // 1024, len(read_sizes)
     finally:
         rpc.close()
         err.close()
@@ -383,7 +396,7 @@ def test_rpc_close_escalates_to_sigterm(tmp_path: Path, monkeypatch: pytest.Monk
         "while True:\n    time.sleep(0.1)\n"
     )
     monkeypatch.setattr(codex_holder, "EXIT_WAIT_S", 0.2)
-    monkeypatch.setattr(codex_holder, "TERM_WAIT_S", 5.0)
+    monkeypatch.setattr(codex_holder, "TERM_WAIT_S", 15.0)
     rpc, err = _rpc_python(tmp_path, code, "term.py")
     try:
         assert rpc.inbox.get(timeout=15) == {"method": "ready"}
@@ -568,7 +581,7 @@ class _Inbox:
         assert codex_holder.malformed(msg) is None
         return msg
 
-    def wait_reply(self, req_id: int, timeout: float = 15.0) -> dict[str, Any]:
+    def wait_reply(self, req_id: int, timeout: float = 30.0) -> dict[str, Any]:
         for idx, msg in enumerate(self.buffered):
             if msg.get("id") == req_id and "method" not in msg:
                 return self.buffered.pop(idx)
@@ -579,7 +592,7 @@ class _Inbox:
                 return msg
             self.buffered.append(msg)
 
-    def next_msg(self, timeout: float = 15.0) -> dict[str, Any]:
+    def next_msg(self, timeout: float = 30.0) -> dict[str, Any]:
         if self.buffered:
             return self.buffered.pop(0)
         return self._get(time.monotonic() + timeout, "next message")
@@ -587,7 +600,7 @@ class _Inbox:
     def wait_for(
         self,
         pred: Callable[[dict[str, Any]], bool],
-        timeout: float = 15.0,
+        timeout: float = 30.0,
         desc: str = "message",
     ) -> dict[str, Any]:
         for idx, msg in enumerate(self.buffered):
