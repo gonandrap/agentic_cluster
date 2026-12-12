@@ -124,8 +124,34 @@ def codex_home(d: Path) -> Path:
 # -- the session's CODEX_HOME
 
 
+_TOML_ESCAPES = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t",
+                 "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+
+
 def _toml(v: Any) -> str:
-    return json.dumps(v)  # a JSON string, bool or list of strings is valid TOML
+    """Encode a string (or bool/list of strings) as TOML 1.0. Unlike `json.dumps`, non-BMP
+    Unicode scalars use `\\UXXXXXXXX` (never UTF-16 surrogate pairs) and `U+007F` is escaped"""
+    if isinstance(v, str):
+        out = ['"']
+        for ch in v:
+            esc = _TOML_ESCAPES.get(ch)
+            if esc is not None:
+                out.append(esc)
+            else:
+                cp = ord(ch)
+                if cp < 0x20 or cp == 0x7F:
+                    out.append(f"\\u{cp:04x}")
+                elif cp > 0xFFFF:
+                    out.append(f"\\U{cp:08x}")
+                else:
+                    out.append(ch)
+        out.append('"')
+        return "".join(out)
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml(x) for x in v) + "]"
+    return json.dumps(v, ensure_ascii=False)
 
 
 def zdotdir(home: Path) -> Path:
@@ -283,7 +309,8 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not the git dir the "
                         "cluster made (a link on its path, or another directory)")
     back = _read_small(os.path.join(expected, "gitdir"))
-    if back is None or "\0" in back or os.path.realpath(back.strip()) != os.path.join(tree, ".git"):
+    bm = re.fullmatch(r"(/[^\n\0]+)\n?", back) if back is not None else None
+    if bm is None or os.path.realpath(bm.group(1)) != os.path.join(tree, ".git"):
         raise _tampered(f"{expected} is another worktree's git dir: its gitdir names "
                         f"{(back or '').strip()[:200]!r}, not {tree}/.git")
     return expected
@@ -489,9 +516,10 @@ def write_home(home: Path, spec: Mapping[str, Any], hooks: str) -> None:
     zdotdir(home).mkdir(exist_ok=True)
     session_tmp(spec, create=True)
     link = home / LOGIN_FILE
-    if not link.is_symlink():
+    target = str(users / LOGIN_FILE)
+    if not link.is_symlink() or os.readlink(link) != target:
         link.unlink(missing_ok=True)
-        link.symlink_to(users / LOGIN_FILE)
+        link.symlink_to(target)
     holder.write_json(home / CATALOG_FILE, {"models": models})
     (home / "hooks.json").write_text(hooks)
     (home / "config.toml").write_text(config_toml(spec, home))
@@ -540,6 +568,8 @@ def app_server_env(base: Mapping[str, str], spec: Mapping[str, Any]) -> dict[str
     tmp = session_tmp(spec)
     if tmp is not None:
         env["TMPDIR"] = tmp
+    else:
+        env.pop("TMPDIR", None)
     return env
 
 

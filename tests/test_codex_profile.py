@@ -121,6 +121,42 @@ def test_a_user_codex_home_elsewhere_is_the_one_linked_copied_and_denied(cluster
     assert codex.user_codex(spec(cluster_home)) == Path(os.environ["HOME"]) / ".codex"
 
 
+def test_write_home_relinks_auth_when_codex_home_changes(cluster_home, tmp_path):
+    """Re-running `write_home` on resume after `CODEX_HOME` or `user_home` changes updates
+    `home/auth.json` even when the existing symlink is dangling"""
+    first = tmp_path / "codex-one"
+    second = tmp_path / "codex-two"
+    _write_catalog(first, [{"slug": "m1"}])
+    _write_catalog(second, [{"slug": "m2"}])
+    home = tmp_path / "session-home"
+    s1 = {**spec(cluster_home), "guard": {"CODEX_HOME": str(first)}}
+    codex.write_home(home, s1, "{}")
+    # dangling symlink (first/auth.json was never created)
+    assert (home / codex.LOGIN_FILE).is_symlink()
+    assert os.readlink(home / codex.LOGIN_FILE) == str(first / codex.LOGIN_FILE)
+    s2 = {**spec(cluster_home), "guard": {"CODEX_HOME": str(second)}}
+    codex.write_home(home, s2, "{}")
+    assert os.readlink(home / codex.LOGIN_FILE) == str(second / codex.LOGIN_FILE)
+
+
+def test_toml_encoding_handles_non_bmp_unicode_and_del(cluster_home, tmp_path):
+    """TOML 1.0 forbids UTF-16 surrogate pairs (`json.dumps` for U+10000..U+10FFFF) and
+    unescaped U+007F (DEL); paths and hook keys holding them must round-trip cleanly"""
+    weird_codex = tmp_path / "codex-\U0001f680-\x7f"
+    s = {**spec(cluster_home), "guard": {"CODEX_HOME": str(weird_codex)}}
+    home = tmp_path / "home-\U0001f680"
+    home.mkdir()
+    text = codex.config_toml(s, home)
+    parsed = tomllib.loads(text)
+    assert parsed["model_catalog_json"] == str(home / codex.CATALOG_FILE)
+    fs = parsed["permissions"][codex.PROFILE]["filesystem"]
+    assert fs[str(weird_codex)] == "deny"
+    key = "PreToolUse:\U0001f680:\x7f"
+    digest = "hash-\U0001f680-\x7f"
+    trust = tomllib.loads(codex.trust_toml([{"key": key, "currentHash": digest}]))
+    assert trust == {"hooks": {"state": {key: {"trusted_hash": digest}}}}
+
+
 def test_trust_toml_emits_trusted_hashes_and_skips_incomplete_entries():
     text = codex.trust_toml([
         {"key": "PreToolUse:0", "currentHash": "abc123"},
@@ -290,8 +326,9 @@ def test_a_suffixed_git_dir_that_is_another_tasks_name_is_refused(cluster_home):
     assert e.value.code == "codex_tree_tampered"
 
 
-@pytest.mark.parametrize("bad", ["link", "missing", "other"])
-def test_a_git_dir_whose_back_pointer_is_not_this_trees_is_refused(cluster_home, tmp_path, bad):
+@pytest.mark.parametrize("bad", ["link", "missing", "other", "relative"])
+def test_a_git_dir_whose_back_pointer_is_not_this_trees_is_refused(cluster_home, tmp_path,
+                                                                    monkeypatch, bad):
     s = spec(cluster_home)
     clone = _worktree(cluster_home, s)
     back = clone / ".git" / "worktrees" / TASK / "gitdir"
@@ -302,6 +339,9 @@ def test_a_git_dir_whose_back_pointer_is_not_this_trees_is_refused(cluster_home,
         back.symlink_to(real)
     elif bad == "missing":
         back.unlink()
+    elif bad == "relative":
+        back.write_text(".git\n")
+        monkeypatch.chdir(s["cwd"])  # even from the tree, a relative back-pointer is refused
     else:
         back.write_text(f"{tmp_path}/elsewhere/.git\n")
     with pytest.raises(holder.HolderError) as e:
@@ -611,6 +651,7 @@ def test_shell_vars_and_app_server_env_scrub_and_pin_the_environment(cluster_hom
         "CLUSTER_EXTRA": "drop-me",
         "XDG_CONFIG_HOME": "/inherited/xdg",
         "CODEX_HOME": "/inherited/codex",
+        "TMPDIR": "/var/folders/ab/cd/T",
     }
     env = codex.app_server_env(base, s)
     assert "BASH_ENV" not in env and "ENV" not in env and "CLUSTER_EXTRA" not in env
@@ -623,7 +664,7 @@ def test_shell_vars_and_app_server_env_scrub_and_pin_the_environment(cluster_hom
     assert env["CLUSTER_SESSION"] == SID
     assert env["CLUSTER_ROLE"] == "worker"
     assert env["CLUSTER_BRANCH"] == s["branch"]
-    assert "TMPDIR" not in env  # session_tmp not created yet
+    assert "TMPDIR" not in env  # host TMPDIR popped when session_tmp is None
 
 
 def test_the_guard_env_names_the_session_codex(cluster_home):
