@@ -260,11 +260,21 @@ def test_apply_patch_is_not_in_literal_line_relaxation(cluster_home):
     ("apply_patch <(cat p)", "patch_unreadable"),
     ("apply_patch '*** Begin Patch\n*** Add File: a.txt\n+'*'\n*** End Patch'",
      "patch_unreadable"),
-    # ANSI-C `$'...'` (octal 400..777 wraps mod 256 in bash/zsh) and `$"..."` are refused
+    # ANSI-C `$'...'` (octal 400..777 wraps mod 256 in bash/zsh) and `$"..."` are refused,
+    # including after `\<newline>#` mid-word continuations and inside outer `sh -c` / `eval`
     ("apply_patch $'*** Begin Patch\\n*** Add File: ok.txt\\n"
      "+harmless\\412*** Add File: /etc/x\\412+pwned\\n*** End Patch'", "patch_unreadable"),
     ("apply_patch $'*** Begin Patch\\n*** Add File: ok.txt\\n"
      "+harmless\\412*** Add File: /etc/x\\412+pwned\\n*** End Patch'''", "patch_unreadable"),
+    ("apply_patch '*** Begin Patch\n*** Add File: ok.txt\n+x'\\\n"
+     "#$'\\412*** Add File: .g\\551t/hooks/pre-push\\412+x\\412*** End Patch'",
+     "patch_unreadable"),
+    ("sh -c $'apply_patch \\'*** Begin Patch\\n*** Add File: ok.txt\\n+x"
+     "\\412*** Add File: .g\\551t/hooks/pre-push\\412+x\\412*** End Patch\\''",
+     "patch_unreadable"),
+    ("eval $'apply_patch \\'*** Begin Patch\\n*** Add File: ok.txt\\n+x"
+     "\\412*** Add File: .g\\551t/hooks/pre-push\\412+x\\412*** End Patch\\''",
+     "patch_unreadable"),
     ("apply_patch $'*** Begin Patch\\n*** Add File: .g\\551t/hooks/pre-push\\n+x\\n*** End Patch'",
      "patch_unreadable"),
     ('apply_patch $"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch"',
@@ -331,10 +341,69 @@ def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
         (f'xargs -a /tmp/evil -0 "$(which apply_patch)" <<"EOF"\n{ok_patch}\nEOF',
          "patch_unreadable"),
         (f'rg --pre apply_patch x file.txt <<"EOF"\n{ok_patch}\nEOF', "patch_unreadable"),
+        # later_words after _DATA (`test`, `false`) or _INTERPRETERS (`python3`)
+        (f'tmux new -d -s test {shlex.quote("apply_patch " + shlex.quote(etc_patch))}',
+         "write_outside"),
+        (f'uv run --color false sh -c {shlex.quote("apply_patch " + shlex.quote(etc_patch))}',
+         "write_outside"),
+        (f'uv run --color false "$(which apply_patch)" <<\'EOF\'\n{ok_patch}\nEOF',
+         "patch_unreadable"),
+        (f'uv run --python python3 sh -c {shlex.quote("apply_patch " + shlex.quote(etc_patch))}',
+         "patch_unreadable"),
     ]
     for command, rule in cases:
         r = _refusal(command, ctx)
         assert r is not None and r.rule == rule, (command, r)
+
+
+def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patches(cluster_home):
+    """Unquoted outer `sh <<EOF`, `ParseError` fallbacks, `_Checker.generated` (`sh -c "$P"` /
+    `eval "$1"`), split-variable headers, and `env -` option chaining all refuse patches"""
+    ctx = _patch_ctx(cluster_home)
+    pwn = _patch("*** Add File: /etc/pwned")
+    cases = [
+        # unquoted outer shell heredoc expanding `$X` before inner apply_patch runs
+        ("X=/etc/pwned; sh <<EOF\n"
+         "apply_patch '*** Begin Patch\n*** Add File: $X\n+x\n*** End Patch'\nEOF",
+         "patch_unreadable"),
+        ("X=/etc/pwned; sh <<EOF\n"
+         "apply_patch <<'INNER'\n*** Begin Patch\n*** Add File: $X\n+x\n*** End Patch\nINNER\nEOF",
+         "patch_unreadable"),
+        # ParseError fallbacks (unclosed heredoc at EOF, apostrophe in $(# ...), >64 $(:))
+        (f"apply_patch <<'EOF'\n{pwn}", "patch_unreadable"),
+        (f": $(true # don't\n); apply_patch {shlex.quote(pwn)}", "patch_unreadable"),
+        (" ".join(["$(:)"] * 65) + f"; apply_patch {shlex.quote(pwn)}", "patch_unreadable"),
+        # _Checker.generated (`sh -c "$P"` / `sh -c 'eval "$1"'`)
+        (f'for P in "apply_patch {pwn}"; do sh -c "$P"; done', "patch_unreadable"),
+        (f'sh -c \'eval "$1"\' _ {shlex.quote("apply_patch " + shlex.quote(pwn))}',
+         "patch_unreadable"),
+        # split-variable program & split header in top_src
+        ('P=apply_; Q=patch; R="*** Begin Patch"; S="*** Add File: /etc/pwned"\n'
+         '"$P$Q" <<EOF\n$R\n$S\n+x\n*** End Patch\nEOF', "patch_unreadable"),
+        # `env -` continues parsing `-S` and `-C` options
+        ("env - -S'apply_patch \"*** Begin Patch\n*** Add File: ok.txt\n"
+         "+x\\n*** Add File: /etc/pwned\\n+p\n*** End Patch\"'", "patch_unreadable"),
+        ("env - -S 'apply_patch \"*** Begin Patch\n*** Add File: ok.txt\n"
+         "+x\\n*** Add File: /etc/pwned\\n+p\n*** End Patch\"'", "patch_unreadable"),
+        (f"env - -C/etc apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
+         "write_outside"),
+    ]
+    for command, rule in cases:
+        r = _refusal(command, ctx)
+        assert r is not None and r.rule == rule, (command, r)
+
+
+def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filters(cluster_home):
+    """Word-bounded matching keeps filenames (`test_apply_patch.py`) and `-k test_apply_patch`
+    allowed alongside opaque variables and non-`_DATA` runners"""
+    ctx = _patch_ctx(cluster_home)
+    for command in (
+        'for f in tests/test_apply_patch.py; do pytest -q "$f"; done',
+        "uv run pytest -q -k test_apply_patch $files",
+        'for f in tests/test_apply_patch.py; do sh -c "echo $f"; done',
+        "uv run --python python3 pytest -q",
+    ):
+        assert _refusal(command, ctx) is None, command
 
 
 def test_env_s_and_decode_escapes_cannot_smuggle_apply_patch_lines(cluster_home):
@@ -376,7 +445,7 @@ def test_env_s_and_decode_escapes_cannot_smuggle_apply_patch_lines(cluster_home)
         '+harmless\\412*** Add File: /etc/x\\412+pwned\\n*** End Patch"\')"'
     )
     r = _refusal(eval_etc, ctx)
-    assert r is not None and r.rule == "write_outside", r
+    assert r is not None and r.rule == "patch_unreadable", r
 
 
 def test_directory_changing_wrappers_update_or_opaque_apply_patch_cwd(cluster_home):

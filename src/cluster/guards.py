@@ -1202,6 +1202,21 @@ _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.age
                             r"\.ssh|\.netrc|projects")
 
 
+#: Patch-grammar markers that identify a file patch in unparsed or opaque shell text
+_PATCH_HINT = re.compile(r"\b(?:Begin Patch|End Patch|Add File:|Update File:|Delete File:|"
+                         r"Move to:)")
+
+
+def _patch_word(text: str, ctx: Context) -> bool:
+    """Whether `text` names one of `ctx.patch_programs` as a word (not as a substring of
+    another identifier or filename such as `test_apply_patch.py`)"""
+    if not ctx.patch_programs:
+        return False
+    low = _fold(text)
+    return any(re.search(_CLI_WORD + re.escape(p) + r"(?![\w.-])", low)
+               for p in ctx.patch_programs)
+
+
 def mention_rule(text: str, ctx: Context) -> str | None:
     """A rule the text names, for text that is not checked as commands"""
     if len(text) > MAX_SCAN:
@@ -1234,6 +1249,9 @@ def mention_rule(text: str, ctx: Context) -> str | None:
         return "gh_unreadable"
     if _API_WRITE.search(text):
         return "gh_api_write"
+    if _patch_word(text, ctx) or (ctx.patch_programs and "***" in text
+                                  and _PATCH_HINT.search(text)):
+        return "patch_unreadable"
     return None
 
 
@@ -1757,7 +1775,7 @@ def _plain(w: Word) -> bool:
 def _has_dollar_quote(src: str) -> bool:
     """Whether shell source `src` uses unquoted `$'...'` (ANSI-C quoting, whose octal
     400..777 and >= 0x80 escapes bash and zsh decode by byte) or `$"..."` (locale
-    translation)"""
+    translation). Does not skip `#` comments: `#` after `\\<newline>` is mid-word"""
     i, n = 0, len(src)
     while i < n:
         c = src[i]
@@ -1771,9 +1789,6 @@ def _has_dollar_quote(src: str) -> bool:
             while i < n and src[i] != '"':
                 i += 2 if src[i] == "\\" else 1
             i += 1
-        elif c == "#" and (i == 0 or src[i - 1] in " \t\n;&|()"):
-            end = src.find("\n", i)
-            i = n if end < 0 else end + 1
         elif c == "$" and i + 1 < n and src[i + 1] in ("'", '"'):
             return True
         else:
@@ -1996,6 +2011,8 @@ class _Checker:
         rule = mention_rule(raw, self.ctx)
         if rule is None and _ACTION_WORDS.search(raw):
             rule = "program_unreadable"
+        if rule is None and self._patch_hint(self.top_src):
+            rule = "patch_unreadable"
         if rule:
             return Refusal(rule, "command not readable")
         if depth > MAX_DEPTH:
@@ -2049,6 +2066,10 @@ class _Checker:
         return (OPAQUE not in text and not text.startswith("-")
                 and _fold(posixpath.basename(text)) in self.ctx.patch_programs)
 
+    def _patch_hint(self, text: str) -> bool:
+        return bool(self.ctx.patch_programs) and (
+            _patch_word(text, self.ctx) or "***" in text or bool(_PATCH_HINT.search(text)))
+
     def _chdir(self, target: str, base: str) -> str:
         """The working directory after a wrapper's `-C`/`--chdir`/`-D` target; OPAQUE when
         unreadable or relative from an unknown base"""
@@ -2094,7 +2115,8 @@ class _Checker:
             return Refusal("patch_unreadable", f"{prog}: input or descriptor redirection")
         if len(args) == 1 and not cmd.heredocs:
             if (not _plain(args[0]) or not args[0].raw
-                    or _has_dollar_quote(args[0].raw) or _has_dollar_quote(self.line_src)):
+                    or _has_dollar_quote(args[0].raw) or _has_dollar_quote(self.line_src)
+                    or _has_dollar_quote(self.top_src)):
                 return Refusal("patch_unreadable", f"{prog}: argument is not a plain word")
             body = args[0].text
         elif not args and len(cmd.heredocs) == 1:
@@ -2412,7 +2434,8 @@ class _Checker:
                     else:
                         s, rest = t[t.index("S") + 1:], args[j + 1:]
                     if self.ctx.patch_programs and (
-                            any(p in _fold(s) for p in self.ctx.patch_programs) or "***" in s):
+                            _patch_word(s.replace(r"\_", " "), self.ctx)
+                            or "***" in s or _PATCH_HINT.search(s)):
                         return Refusal("patch_unreadable", "patch inside env -S"), cwd
                     prev_gen = self.from_generated
                     self.from_generated = True
@@ -2424,6 +2447,9 @@ class _Checker:
                 if t == "--":
                     j += 1
                     break
+                if t == "-":
+                    j += 1
+                    continue
                 if t in ("-C", "--chdir"):
                     sub_cwd = (self._chdir(args[j + 1].text, sub_cwd)
                                if j + 1 < len(args) else OPAQUE)
@@ -2575,12 +2601,12 @@ class _Checker:
             if refusal:
                 return refusal
         # it may be a patch program when the line names one or passes patch markers
-        if self.ctx.patch_programs and (
-                any(p in _fold(self.top_src) for p in self.ctx.patch_programs)
-                or any("***" in t for t in [*(w.raw for w in words[1:]), *cmd.heredoc_src])):
-            refusal = self.patch(self.ctx.patch_programs[0], patch_args, cmd, cwd)
-            if refusal:
-                return refusal
+        if self._patch_hint(self.top_src) or any(
+                "***" in t for t in [*(w.raw for w in words[1:]), *cmd.heredoc_src]):
+            if self.ctx.patch_programs:
+                refusal = self.patch(self.ctx.patch_programs[0], patch_args, cmd, cwd)
+                if refusal:
+                    return refusal
         # it may be git or gh: the arguments are checked as either
         for guess in ("git", "gh"):
             # a guess: git's and gh's own "a plain word" checks are for the real programs
@@ -2612,9 +2638,7 @@ class _Checker:
                 if w.opaque and OPAQUE in w.text:
                     rest = " ".join([*(x.raw for x in args[j:]), *cmd.heredoc_src])
                     if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
-                            or (self.ctx.patch_programs and (
-                                any(p in _fold(self.top_src) for p in self.ctx.patch_programs)
-                                or "***" in rest))):
+                            or self._patch_hint(self.top_src)):
                         refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                         if refusal:
                             return refusal
@@ -2623,14 +2647,34 @@ class _Checker:
                         or self._patch_program(w.text)
                         or (not w.opaque and _fold(w.text) in _DATA)):
                     # the command from here on is the known program's: its rules read the rest;
-                    # allowed, any later guarded program word is still checked from there
-                    # (`direnv exec . git push`, `foo echo git push`, `foo rm -f x git push`)
+                    # allowed, any later guarded program, shell, wrapper, interpreter, opaque
+                    # program or patch-carrying command string is still checked from there
+                    # (`direnv exec . git push`, `uv run --color false sh -c ...`,
+                    # `tmux new -d -s test "apply_patch ..."`)
                     refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
                     if refusal:
                         return refusal
                     for k in range(j + 1, len(args)):
-                        if _guarded_program(args[k].text) or self._patch_program(args[k].text):
+                        ak = args[k]
+                        if ak.opaque and OPAQUE in ak.text:
+                            rest = " ".join([*(x.raw for x in args[k:]), *cmd.heredoc_src])
+                            if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
+                                    or self._patch_hint(self.top_src)):
+                                refusal = self.opaque_program(args[k:], cmd, cwd, depth, False)
+                                if refusal:
+                                    return refusal
+                            continue
+                        b = _fold(posixpath.basename(ak.text)) if not ak.opaque else ""
+                        if (_guarded_program(ak.text) or self._patch_program(ak.text)
+                                or b in (_SHELLS | frozenset(_WRAPPERS) | {"eval"})
+                                or bool(_INTERPRETERS.fullmatch(b))):
                             refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
+                            if refusal:
+                                return refusal
+                        elif (self._patch_hint(ak.text)
+                              and (re.search(r"[\s;&|`]", ak.text)
+                                   or (ak.opaque and "$(" in ak.raw))):
+                            refusal = self.text(ak.text, cwd, depth, ak.raw)
                             if refusal:
                                 return refusal
                     return None
@@ -2878,8 +2922,14 @@ class _Checker:
             refusal = self.generated(script.raw, cwd, depth)
             if refusal:
                 return refusal
-        for body in cmd.heredocs:
-            refusal = self.text(body, cwd, depth)
+        for idx, body in enumerate(cmd.heredocs):
+            live = idx < len(cmd.heredoc_live) and bool(cmd.heredoc_live[idx])
+            prev_gen = self.from_generated
+            self.from_generated = self.from_generated or live
+            try:
+                refusal = self.text(body, cwd, depth)
+            finally:
+                self.from_generated = prev_gen
             if refusal:
                 return refusal
         strings = [r.target for r in cmd.redirects if r.op == "<<<"]
