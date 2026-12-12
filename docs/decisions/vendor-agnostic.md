@@ -408,6 +408,22 @@ repository that tracks one cannot run on agy; there is no allowance. AGENTS.md a
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 
+**V36. An agy session may Read its own saved tool output, and nothing else under the agy
+state.** agy cuts a long tool result short and saves the whole of it in the session's own
+gemini dir (`.../brain/<conversation>/.system_generated/steps/<N>/output.txt`); `vendor_dir`
+refused the model's `read_file` of it, so a worker never saw the full output of a large
+command and re-ran it in slices. Two ways were weighed, in this order. (A) Stop agy cutting, or
+make it cut later: agy has no setting, flag or variable for it (vendors.md 4.4), so this is not
+possible; it would also put every large output whole into the context. (B), taken: one exact
+allowance (`guards.own_output`, declared as data in `VendorFacts.saved_output`): Read only,
+of exactly that file, under the session's own state dir as its identity names it, by its exact
+spelling, with no link below the cluster home and one hard link (vendors.md 4.5 lists the
+conditions and what stays refused). It exposes nothing new: the file is the output of a call
+both gates allowed, whose preview the model already got. No session can write into the state
+dir; code the guard cannot read could swap in a link between the check and the read, and such
+code can read that link's target itself. A shell read of the file (`cat`, `sed -n`) stays
+refused: the guard would have to parse the path out of every reader, and `read_file` pages it.
+
 **V32. A version the self-test has not passed pauses the order.** agy updates itself (the
 cluster disables that for its own runs, but the user's agy updates). The self-test runs the gates
 through the real `agy acp`, three small model turns: hook on, cancel and load, then hook off to

@@ -248,6 +248,197 @@ def test_a_recursive_reader_at_the_home_or_root_keeps_the_original_rule(cluster_
     assert _tool(s, "Grep", {"pattern": "x", "path": f"{home}/.gemini"}, vendor) == "vendor_dir"
 
 
+# -- a session's own saved tool output (`guards.own_output`): agy cuts a long tool result
+# short and saves the whole of it under the session's own state dir; a Read of exactly that
+# file, by its exact path, is the one read under the agy state any session gets
+
+
+CONV = "04d6fe0e-d25f-45d7-8784-01a23f367ddc"
+
+
+def _steps(d: Path | str, conv: str = CONV) -> Path:
+    return Path(d) / "gemini/antigravity-cli/brain" / conv / ".system_generated/steps"
+
+
+def _saved(d: Path | str, n: str = "5", conv: str = CONV, text: str = "OUT") -> Path:
+    f = _steps(d, conv) / n / "output.txt"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text)
+    return f
+
+
+def _read(s: dict, path: str | Path, vendor: str = "agy") -> str | None:
+    return _tool(s, "Read", {"file_path": str(path)}, vendor)
+
+
+def test_a_session_reads_its_own_saved_tool_output(cluster_home):
+    s = spec(cluster_home)
+    f = _saved(s["dir"])
+    assert _read(s, f) is None
+    for n in ("0", "17", "123456"):
+        assert _read(s, _saved(s["dir"], n)) is None, n
+    for role in ("lead", "reviewer"):
+        assert _read(spec(cluster_home, role), f) is None, role
+    assert _read({**s, "role": "integrator"}, f) is None
+    # both gates: the hook's answer (force_ask: the holder decides) and the holder's (allow)
+    args = {"Path": str(f), "StartLine": 1, "EndLine": 330}
+    assert agy.permission(s, "read_file", args) is None
+    raw = json.dumps({"hookEventName": "PreToolUse", "conversationId": CONV, "cwd": s["cwd"],
+                      "toolCall": {"id": "c1", "name": "read_file", "args": args}})
+    flags = ["--home", s["cluster_home"], "--session", SID, "--role", s["role"], "--branch",
+             s["branch"], "--user-home", s["user_home"], "--dir", s["dir"]]
+    assert json.loads(agy.hook_decide(flags, raw))["decision"] == "force_ask"
+
+
+def test_a_cluster_home_reached_through_a_link_keeps_the_allowance(cluster_home, tmp_path):
+    # a link above the cluster home (its own path) is the user's layout, not the session's
+    cluster_home.mkdir(parents=True, exist_ok=True)
+    link = tmp_path / "home-link"
+    link.symlink_to(cluster_home)
+    s = spec(link)
+    f = _saved(s["dir"])
+    named = str(link) + str(f)[len(os.path.realpath(cluster_home)):]
+    # agy names the real path (the session dir is made from the resolved home); the cluster
+    # home as given names the same file
+    assert _read(s, f) is None and _read(s, named) is None
+    # a link below the cluster home is still no way in
+    (link / "agy" / CID / "s-0000bbbb").symlink_to(link / "agy" / CID / SID)
+    via = str(f).replace(f"/{SID}/", "/s-0000bbbb/")
+    assert Path(via).exists() and _read(s, via) == "vendor_dir"
+
+
+def test_another_sessions_or_clusters_saved_output_is_refused(cluster_home):
+    s = spec(cluster_home)
+    _saved(s["dir"])
+    root = agy.agy_root(cluster_home)
+    for d in (root / CID / "s-0000bbbb", root / "k-ffff0000" / SID,
+              Path(s["user_home"]) / ".gemini", Path(s["user_home"]) / ".gemini/x"):
+        f = _saved(d)
+        assert _read(s, f) == "vendor_dir", f
+    # a session whose identity is not a cluster id and a session id gets no allowance
+    for sid in ("s-0000aaa", "S-0000AAAA", "x"):
+        env = agy.identity_env(s["cluster_home"], sid, s["role"], s["branch"], s["user_home"])
+        env["PATH"] = AGY_PATH
+        d = agy.session_dir(cluster_home, CID, sid)
+        f = _saved(d)
+        ctx = guards.context(env, s["cwd"])
+        r = guards.decide("Read", {"file_path": str(f)}, ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", sid
+
+
+def test_only_the_exact_saved_output_file_is_read(cluster_home):
+    s = spec(cluster_home)
+    d = Path(s["dir"])
+    _saved(d)
+    steps = _steps(d)
+    conv = steps.parent.parent
+    near = [steps / "5" / "output.txt.bak", steps / "5" / "Output.txt",
+            steps / "5" / "OUTPUT.TXT", steps / "5" / "output.json", steps / "5" / "x.txt",
+            steps / "5", steps, steps.parent / "messages" / f"{CONV}.json",
+            steps.parent / "tasks" / "task-5.log", steps.parent / "logs" / "output.txt",
+            conv / "scratch" / "output.txt", conv / "output.txt", conv.parent,
+            d / "gemini/antigravity-cli/settings.json", d / "gemini/config/hooks.json",
+            d / "gemini/antigravity-cli/conversation_summaries.db", d / "launch.json",
+            d / "state.json", d / "hooks.log", d / "zdotdir" / "output.txt"]
+    for n in ("05", "-1", "x", "5a", " 5", "1234567", ""):
+        near.append(steps / n / "output.txt")
+    for c in (CONV.upper(), CONV[:-1], CONV + "0", "..", ".", "x"):
+        near.append(_steps(d, c) / "5" / "output.txt")
+    for f in near:
+        if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x")
+        assert _read(s, f) == "vendor_dir", f
+    # as written: no `..`, no `.`, no `//`, no relative or `~` spelling, even of the right file
+    good = str(steps / "5" / "output.txt")
+    for p in (f"{steps}/5/../5/output.txt", f"{steps}/5/./output.txt",
+              f"{steps}//5/output.txt", good.replace("/gemini/", "/gemini/./"),
+              os.path.relpath(good, s["cwd"])):
+        assert _read(s, p) == "vendor_dir", p
+    # a missing file and a directory at the name are no saved output
+    assert _read(s, steps / "6" / "output.txt") == "vendor_dir"
+    (steps / "8" / "output.txt").mkdir(parents=True)
+    assert _read(s, steps / "8" / "output.txt") == "vendor_dir"
+
+
+def test_a_link_at_or_above_the_saved_output_widens_nothing(cluster_home):
+    s = spec(cluster_home)
+    d = Path(s["dir"])
+    _saved(d)
+    steps = _steps(d)
+    home = Path(s["user_home"])
+    (home / ".gemini").mkdir(exist_ok=True)
+    creds = home / ".gemini" / "oauth_creds.json"
+    creds.write_text("{}")
+    settings = d / "gemini/antigravity-cli/settings.json"
+    settings.write_text("{}")
+    other = _saved(agy.agy_root(cluster_home) / CID / "s-0000bbbb")
+    tree_file = Path(s["cwd"]) / "README.md"
+    tree_file.parent.mkdir(parents=True, exist_ok=True)
+    tree_file.write_text("x")
+    # a link at output.txt, whatever it points to
+    for n, target in (("10", creds), ("11", settings), ("12", other), ("13", tree_file),
+                      ("14", steps / "5" / "output.txt")):
+        f = steps / n / "output.txt"
+        f.parent.mkdir(parents=True)
+        f.symlink_to(target)
+        assert _read(s, f) is not None, target
+        assert _read(s, f) != "credentials" or target == creds
+    # a link at a parent: the step, `steps`, `.system_generated`, the conversation
+    (steps / "20").symlink_to(other.parent)
+    assert _read(s, steps / "20" / "output.txt") == "vendor_dir"
+    conv2 = "11111111-2222-3333-4444-555555555555"
+    brain = steps.parent.parent.parent
+    (brain / conv2).symlink_to(other.parent.parent.parent.parent)
+    assert _read(s, brain / conv2 / ".system_generated/steps/5/output.txt") == "vendor_dir"
+    conv3 = "21111111-2222-3333-4444-555555555555"
+    (brain / conv3).mkdir()
+    (brain / conv3 / ".system_generated").symlink_to(other.parent.parent.parent)
+    assert _read(s, brain / conv3 / ".system_generated/steps/5/output.txt") == "vendor_dir"
+    # a hard link to another file of the vendor dir (a second name for it)
+    f = steps / "30" / "output.txt"
+    f.parent.mkdir()
+    os.link(settings, f)
+    assert _read(s, f) == "vendor_dir"
+
+
+def test_a_saved_output_is_never_written_or_reached_by_another_tool(cluster_home):
+    s = spec(cluster_home)
+    f = _saved(s["dir"])
+    for tool, tool_input in (("Write", {"file_path": str(f), "content": "x"}),
+                             ("Edit", {"file_path": str(f)}),
+                             ("Grep", {"pattern": "x", "path": str(f)}),
+                             ("Grep", {"pattern": "x", "path": str(f.parent)}),
+                             ("Glob", {"pattern": str(f)}),
+                             ("Glob", {"pattern": f"{f.parent.parent}/*/output.txt"}),
+                             ("LS", {"path": str(f.parent)}),
+                             ("Read", {"file_path": f"{f.parent.parent}/*/output.txt"})):
+        assert _tool(s, tool, tool_input) == "vendor_dir", (tool, tool_input)
+    for command in (f"cat {f}", f"head -n 5 {f}", f"sed -n 1,5p {f}", f"grep x {f}",
+                    f"tail {f}", f"wc -l {f}", f"cp {f} /tmp/x", f"less {f}",
+                    f"python3 -c \"print(open('{f}').read())\"", f"echo x > {f}"):
+        assert _bash(s, command) is not None, command
+    # through agy's own tools: write_file and edit_file are refused at both gates
+    for tool, args in (("write_file", {"Path": str(f), "Content": "x"}),
+                       ("edit_file", {"Path": str(f), "Target": "a", "Replacement": "b"}),
+                       ("run_command", {"CommandLine": f"cat {f}"})):
+        assert agy.permission(s, tool, args) is not None, tool
+
+
+def test_a_session_of_a_vendor_without_saved_outputs_gets_no_allowance(cluster_home):
+    # a Claude session (no `CLUSTER_VENDOR`) with the same ids: Claude declares no saved
+    # outputs, so even a file of that shape at its would-be state dir stays refused
+    s = spec(cluster_home)
+    f = _saved(s["dir"])
+    env = agy.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"])
+    env = {k: v for k, v in env.items() if k != "CLUSTER_VENDOR"}
+    env["PATH"] = AGY_PATH
+    ctx = guards.context(env, s["cwd"])
+    assert ctx.saved_output == ("", "")
+    r = guards.decide("Read", {"file_path": str(f)}, ctx).refusal
+    assert r is not None and r.rule == "vendor_dir"
+
+
 # -- the ZDOTDIR reset follows no link (#69 round 2, blocking 1)
 
 
