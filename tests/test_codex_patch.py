@@ -281,6 +281,18 @@ def test_apply_patch_is_not_in_literal_line_relaxation(cluster_home):
     (': "$(sh -c $\'apply_patch \\\'*** Begin Patch\\n*** Add File: ok.txt\\n+x'
      '\\412*** Add File: .g\\551t/hooks/pre-push\\412+x\\412*** End Patch\\\'\')"',
      "patch_unreadable"),
+    # ANSI-C dollar-single-quote with heredoc, trailing comment apostrophe, prior heredoc,
+    # and double-quoted $(...) containing escaped quotes
+    ("sh -c $'apply_patch <<\\'EOF\\'\\n*** Begin Patch\\n*** Add File: ok.txt\\n"
+     "+harmless\\412*** Add File: /etc/pwned\\412+x\\n*** End Patch\\nEOF'", "patch_unreadable"),
+    ("sh -c $'apply_patch \\'*** Begin Patch\\n*** Add File: ok.txt\\n+x"
+     "\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\'' #'", "patch_unreadable"),
+    ("true #'\nsh -c $'apply_patch \\'*** Begin Patch\\n*** Add File: ok.txt\\n+x"
+     "\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\''", "patch_unreadable"),
+    ("cat <<EOF\n'\nEOF\nsh -c $'apply_patch \\'*** Begin Patch\\n*** Add File: ok.txt\\n+x"
+     "\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\''", "patch_unreadable"),
+    (': "$(echo \'\\"\')" && sh -c $\'apply_patch \\\'*** Begin Patch\\n*** Add File: ok.txt\\n+x'
+     '\\412*** Add File: /etc/pwned\\412+x\\412*** End Patch\\\'\'', "patch_unreadable"),
     ("apply_patch $'*** Begin Patch\\n*** Add File: .g\\551t/hooks/pre-push\\n+x\\n*** End Patch'",
      "patch_unreadable"),
     ('apply_patch $"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch"',
@@ -361,6 +373,51 @@ def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
         (f'uv run --color false "$(which apply_patch)" <<\'EOF\'\n{ok_patch}\nEOF',
          "patch_unreadable"),
         (f'uv run --python python3 sh -c {shlex.quote("apply_patch " + shlex.quote(etc_patch))}',
+         "patch_unreadable"),
+        # quote-splitting after `_DATA` (`test`) and split program + split header in opaque heredoc
+        ('tmux new -d -s test "apply\\"\\"_patch \\"*\\"\\"** Be\\"\\"gin Patch\n'
+         '*\\"\\"** Ad\\"\\"d File: /etc/pwned\n+x\n*\\"\\"** En\\"\\"d Patch\\""',
+         "write_outside"),
+        ('for P in apply_; do for S in "**"; do "${P}patch" <<EOF\n'
+         '${S}* Be${X}gin Patch\n${S}* Ad${X}d File: /etc/pwned\n+x\n${S}* En${X}d Patch\nEOF\n'
+         'done; done', "patch_unreadable"),
+        # bundled short flags ending in an arg-taking option (`env -vu`, `xargs -0I`, `sudo -Ep`)
+        (f"env -vu true apply_patch {shlex.quote(hook_patch)}", "git_hooks"),
+        (f"printf x | xargs -0I true apply_patch {shlex.quote(etc_patch)}", "patch_unreadable"),
+        (f"sudo -Ep true apply_patch {shlex.quote(etc_patch)}", "write_outside"),
+        ("env -vu -Ca/b/c/d/e apply_patch "
+         f"{shlex.quote(_patch('*** Add File: ../../../../../outside.txt'))}", "write_outside"),
+        # concatenated produced stream & printf excess-arg repeat / %c / %.Ns truncation
+        ('(printf "apply_"; printf "patch \'*** Begin Patch\\n*** Add File: .g"; '
+         'printf "it/hooks/pre-push\\n+x\\n*** End Patch\'") | sh', "git_hooks"),
+        (f'printf "%s\\n" true {shlex.quote("apply_patch " + shlex.quote(etc_patch))} | sh',
+         "write_outside"),
+        (f'printf "true %c apply_patch {shlex.quote(etc_patch)}\\n" ";#" | sh', "write_outside"),
+        (f'printf "true %.1s apply_patch {shlex.quote(etc_patch)}\\n" ";#" | sh', "write_outside"),
+    ]
+    for command, rule in cases:
+        r = _refusal(command, ctx)
+        assert r is not None and r.rule == rule, (command, r)
+
+
+def test_uncertain_cd_and_git_exec_hooks_cannot_launder_apply_patch_cwd(cluster_home):
+    """Subshells, `||`, `;`, `&`, functions, and `git rebase -x`/`bisect run`/`submodule
+    foreach` never hide the real cwd from `_Checker.patch`"""
+    ctx = _patch_ctx(cluster_home)
+    escape = shlex.quote(_patch("*** Add File: ../../../../../outside.txt"))
+    codex_cfg = shlex.quote(_patch("*** Add File: .codex/config.toml"))
+    cases = [
+        (f"cd no1/no2/no3/no4/no5 || apply_patch {escape}", "write_outside"),
+        (f"cd no1/no2/no3/no4/no5; apply_patch {escape}", "write_outside"),
+        (f"(cd a/b/c/d/e) && apply_patch {escape}", "write_outside"),
+        (f"f() {{ cd a/b/c/d/e; }}; apply_patch {escape}", "write_outside"),
+        (f"(cd /tmp) && apply_patch {codex_cfg}", "vendor_config"),
+        (f"cd /tmp & apply_patch {codex_cfg}", "vendor_config"),
+        (f"if false; then cd /tmp; fi; apply_patch {codex_cfg}", "vendor_config"),
+        (f"cd a/b/c/d/e && git rebase -x {shlex.quote('apply_patch ' + escape)}",
+         "patch_unreadable"),
+        (f"cd a/b/c/d/e && git bisect run apply_patch {escape}", "patch_unreadable"),
+        (f"cd a/b/c/d/e && git submodule foreach {shlex.quote('apply_patch ' + escape)}",
          "patch_unreadable"),
     ]
     for command, rule in cases:
