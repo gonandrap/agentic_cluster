@@ -1830,15 +1830,29 @@ _SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r":
 
 
 def decode_escapes(text: str) -> str:
-    """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`"""
-    def one(m: re.Match[str]) -> str:
+    """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`: octal
+    and `\\x` emit single bytes (octal wrapping mod 256, as printf and echo -e do), then
+    decoded as UTF-8 with replacement (`\\ufffd` on invalid bytes)"""
+    buf = bytearray()
+    pos = 0
+    for m in _ESCAPE.finditer(text):
+        if m.start() > pos:
+            buf += text[pos:m.start()].encode("utf-8", errors="replace")
         e = m.group(1)
-        if e[0] in "xuU":
-            return chr(int(e[1:], 16))
-        if e[0] in "01234567":
-            return chr(int(e, 8) & 0x10FFFF)
-        return _SIMPLE_ESCAPES[e]
-    return _ESCAPE.sub(one, text)
+        if e[0] == "x":
+            buf.append(int(e[1:], 16) & 0xFF)
+        elif e[0] in "uU":
+            cp = int(e[1:], 16)
+            buf += (chr(cp) if cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF)
+                    else "\ufffd").encode("utf-8")
+        elif e[0] in "01234567":
+            buf.append(int(e, 8) & 0xFF)
+        else:
+            buf += _SIMPLE_ESCAPES[e].encode("utf-8")
+        pos = m.end()
+    if pos < len(text):
+        buf += text[pos:].encode("utf-8", errors="replace")
+    return buf.decode("utf-8", errors="replace")
 
 
 def _printf(fmt: str, args: list[str]) -> str:
@@ -1924,6 +1938,9 @@ class _Checker:
         self.line_seps: list[str] = []  # the operators between its commands
         self.line_nested: list[str] = []  # its substitutions' bodies
         self.line_src: str = top_src  # the shell source of the line being checked
+        self.in_pipe: bool = False  # inside a line holding `|` or `|&` (zsh MULTIOS)
+        self.from_generated: bool = False  # inside `env -S` or `self.produced`
+        self.untrusted_wrapper: bool = False  # behind an unknown outer program (`later_words`)
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
     # entry
@@ -1951,16 +1968,17 @@ class _Checker:
             if refusal:
                 return refusal
         here = cwd
-        outer = (self.line, self.line_seps, self.line_nested, self.line_src)
+        outer = (self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe)
         self.line, self.line_seps, self.line_nested, self.line_src = (
             parsed.commands, parsed.separators, parsed.nested, src)
+        self.in_pipe = self.in_pipe or any(s in ("|", "|&") for s in parsed.separators)
         try:
             for cmd in parsed.commands:
                 refusal, here = self.command(cmd, here, depth)
                 if refusal:
                     return refusal
         finally:
-            self.line, self.line_seps, self.line_nested, self.line_src = outer
+            self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe = outer
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
         return None
@@ -2007,7 +2025,12 @@ class _Checker:
             if text is None:
                 return Refusal("generated_code", " ".join(w.raw for w in cmd.words)[:60]
                                or "a redirection")
-            refusal = self.shell(text, cwd, depth + 1) if text.strip() else None
+            prev_gen = self.from_generated
+            self.from_generated = True
+            try:
+                refusal = self.shell(text, cwd, depth + 1) if text.strip() else None
+            finally:
+                self.from_generated = prev_gen
             if refusal:
                 return refusal
         return None
@@ -2075,6 +2098,8 @@ class _Checker:
                 return Refusal("patch_unreadable", f"{prog}: argument is not a plain word")
             body = args[0].text
         elif not args and len(cmd.heredocs) == 1:
+            if self.in_pipe:
+                return Refusal("patch_unreadable", f"{prog}: piped here-document")
             if len(cmd.heredoc_live) != 1 or cmd.heredoc_live[0] != "":
                 return Refusal("patch_unreadable", f"{prog}: an unquoted here-document")
             head_src = (self.line_src.replace(cmd.heredoc_src[0], "")
@@ -2095,6 +2120,10 @@ class _Checker:
                 return refusal
             if OPAQUE in cwd and not path.startswith("/"):
                 return Refusal("patch_unreadable", f"{prog}: working directory is not known")
+        if self.from_generated:
+            return Refusal("patch_unreadable", f"{prog}: generated command")
+        if self.untrusted_wrapper:
+            return Refusal("patch_unreadable", f"{prog}: behind an unknown program")
         return None
 
     def write_target(self, w: Word, cwd: str, removed: bool = False) -> Refusal | None:
@@ -2368,15 +2397,30 @@ class _Checker:
             j = 0
             while j < len(args):
                 t = args[j].text
-                if t in ("-S", "--split-string") or t.startswith(("-S", "--split-string=")):
+                if (t in ("-S", "--split-string") or t.startswith(("-S", "--split-string="))
+                        or (t.startswith("-") and not t.startswith("--") and "S" in t[1:])):
                     if any(w.opaque or brace_expansion(w.raw) or brace_expansion(w.text)
                            for w in args[j:]):
                         return Refusal("generated_code",
                                        "env -S with a word the guard cannot read"), cwd
-                    s = args[j + 1].text if t in ("-S", "--split-string") and j + 1 < len(
-                        args) else t.split("=", 1)[1] if "=" in t else t[2:]
-                    return self.text(s + " " + " ".join(w.text for w in args[j + 2:]), sub_cwd,
-                                     depth), cwd
+                    if t in ("-S", "--split-string") or (
+                            t.startswith("-") and not t.startswith("--") and t.endswith("S")):
+                        s = args[j + 1].text if j + 1 < len(args) else ""
+                        rest = args[j + 2:]
+                    elif "=" in t:
+                        s, rest = t.split("=", 1)[1], args[j + 1:]
+                    else:
+                        s, rest = t[t.index("S") + 1:], args[j + 1:]
+                    if self.ctx.patch_programs and (
+                            any(p in _fold(s) for p in self.ctx.patch_programs) or "***" in s):
+                        return Refusal("patch_unreadable", "patch inside env -S"), cwd
+                    prev_gen = self.from_generated
+                    self.from_generated = True
+                    try:
+                        return self.text(s + " " + " ".join(w.text for w in rest), sub_cwd,
+                                         depth), cwd
+                    finally:
+                        self.from_generated = prev_gen
                 if t == "--":
                     j += 1
                     break
@@ -2416,7 +2460,8 @@ class _Checker:
                 j += 1  # the duration
             if j >= len(args):
                 return None, cwd
-            refusal, _ = self.program(args[j:], cmd, sub_cwd, depth, True,
+            sub_cmd = Command(args[j:]) if prog == "xargs" else cmd
+            refusal, _ = self.program(args[j:], sub_cmd, sub_cwd, depth, True,
                                       tail_opaque or prog == "xargs")
             return refusal, cwd
         if prog == "alias":
@@ -2490,7 +2535,7 @@ class _Checker:
                 # rg runs it on every file it searches: a program, judged as one
                 if OPAQUE in v.text:
                     return Refusal("program_unreadable", "rg --pre"), cwd
-                refusal, _ = self.program([v], cmd, cwd, depth, True, False)
+                refusal, _ = self.program([v], Command([v]), cwd, depth, True, True)
                 if refusal:
                     return refusal, cwd
         if prog in _DATA:
@@ -2509,8 +2554,9 @@ class _Checker:
             return Refusal("agy_child", head.raw)
         if looked and _fold(looked.group(1)) == "codex":
             return Refusal("codex_child", head.raw)
+        patch_args = [*words[1:], Word(OPAQUE, "")] if tail_opaque else words[1:]
         if looked and _fold(looked.group(1)) in self.ctx.patch_programs:
-            return self.patch(_fold(looked.group(1)), words[1:], cmd, cwd)
+            return self.patch(_fold(looked.group(1)), patch_args, cmd, cwd)
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
             if refusal and not re.fullmatch(
@@ -2532,7 +2578,7 @@ class _Checker:
         if self.ctx.patch_programs and (
                 any(p in _fold(self.top_src) for p in self.ctx.patch_programs)
                 or any("***" in t for t in [*(w.raw for w in words[1:]), *cmd.heredoc_src])):
-            refusal = self.patch(self.ctx.patch_programs[0], words[1:], cmd, cwd)
+            refusal = self.patch(self.ctx.patch_programs[0], patch_args, cmd, cwd)
             if refusal:
                 return refusal
         # it may be git or gh: the arguments are checked as either
@@ -2557,41 +2603,44 @@ class _Checker:
         """An unknown program: any later word that names a guarded program runs it from there
         (`uv run git push`, `strace git push`, `ssh host git push`); an argument holding a
         command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
-        for j, w in enumerate(args):
-            if _text_arg(prog, args, j):
-                continue  # `pytest -k agy`: text, not a command
-            if w.opaque and OPAQUE in w.text:
-                rest = " ".join([*(x.raw for x in args[j:]), *cmd.heredoc_src])
-                if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
-                        or (self.ctx.patch_programs and (
-                            any(p in _fold(self.top_src) for p in self.ctx.patch_programs)
-                            or "***" in rest))):
-                    refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
-                    if refusal:
-                        return refusal
-                continue
-            if (_guarded_program(w.text) or _ruled_program(w.text)
-                    or self._patch_program(w.text)
-                    or (not w.opaque and _fold(w.text) in _DATA)):
-                # the command from here on is the known program's: its rules read the rest;
-                # allowed, any later guarded program word is still checked from there
-                # (`direnv exec . git push`, `foo echo git push`, `foo rm -f x git push`)
-                sub_cwd = OPAQUE if self._patch_program(w.text) else cwd
-                refusal, _ = self.program(args[j:], cmd, sub_cwd, depth, True, False)
-                if refusal:
-                    return refusal
-                for k in range(j + 1, len(args)):
-                    if _guarded_program(args[k].text) or self._patch_program(args[k].text):
-                        k_cwd = OPAQUE if self._patch_program(args[k].text) else cwd
-                        refusal, _ = self.program(args[k:], cmd, k_cwd, depth, True, False)
+        prev_untrusted = self.untrusted_wrapper
+        self.untrusted_wrapper = True
+        try:
+            for j, w in enumerate(args):
+                if _text_arg(prog, args, j):
+                    continue  # `pytest -k agy`: text, not a command
+                if w.opaque and OPAQUE in w.text:
+                    rest = " ".join([*(x.raw for x in args[j:]), *cmd.heredoc_src])
+                    if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
+                            or (self.ctx.patch_programs and (
+                                any(p in _fold(self.top_src) for p in self.ctx.patch_programs)
+                                or "***" in rest))):
+                        refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                         if refusal:
                             return refusal
-                return None
-            elif re.search(r"[\s;&|`]", w.text) or (w.opaque and "$(" in w.raw):
-                refusal = self.text(w.text, cwd, depth, w.raw)
-                if refusal:
-                    return refusal
-        return None
+                    continue
+                if (_guarded_program(w.text) or _ruled_program(w.text)
+                        or self._patch_program(w.text)
+                        or (not w.opaque and _fold(w.text) in _DATA)):
+                    # the command from here on is the known program's: its rules read the rest;
+                    # allowed, any later guarded program word is still checked from there
+                    # (`direnv exec . git push`, `foo echo git push`, `foo rm -f x git push`)
+                    refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
+                    if refusal:
+                        return refusal
+                    for k in range(j + 1, len(args)):
+                        if _guarded_program(args[k].text) or self._patch_program(args[k].text):
+                            refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
+                            if refusal:
+                                return refusal
+                    return None
+                elif re.search(r"[\s;&|`]", w.text) or (w.opaque and "$(" in w.raw):
+                    refusal = self.text(w.text, cwd, depth, w.raw)
+                    if refusal:
+                        return refusal
+            return None
+        finally:
+            self.untrusted_wrapper = prev_untrusted
 
     def cd(self, prog: str, args: list[Word], cwd: str) -> str:
         """The working directory after `cd` / `pushd` / `popd`; OPAQUE when unknown"""

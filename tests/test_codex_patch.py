@@ -175,11 +175,18 @@ def test_a_shell_apply_patch_the_guard_cannot_read_is_refused(cluster_home, body
     "apply_patch <<'EOF' <<< 'x'\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nEOF",
     "apply_patch <<'EOF' <&3\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nEOF",
     "apply_patch <<'EOF' <> p\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\nEOF",
-    # non-stdin heredoc (fd 3) leaves fd 0 reading the pipe; `0>&3` duplicates fd 3 onto stdin
+    # non-stdin heredoc (fd 3) leaves fd 0 reading the pipe; `0>&3` duplicates fd 3 onto stdin;
+    # zsh MULTIOS concatenates a piped stdin (`|` / `|&`) before `<<EOF` on fd 0
     'cat /tmp/evil.patch | apply_patch 3<<"EOF"\n'
     "*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch\nEOF",
     'exec 3< /tmp/evil.patch; apply_patch <<"EOF" 0>&3\n'
     "*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch\nEOF",
+    'cat /tmp/evil | apply_patch <<"EOF"\n'
+    "*** Begin Patch\n*** Add File: notes.txt\n+ok\n*** End Patch\nEOF",
+    'cat /tmp/evil |& apply_patch <<"EOF"\n'
+    "*** Begin Patch\n*** Add File: notes.txt\n+ok\n*** End Patch\nEOF",
+    'A=.g; B=it/hooks/pre-commit; printf "%s" "*** Begin Patch\\n*** Add File: $A$B\\n+" '
+    '| apply_patch <<"EOF"\n*** Begin Patch\n*** Add File: notes.txt\n+ok\n*** End Patch\nEOF',
     # relative target after an unknown `cd`
     "cd \"$DIR\" && apply_patch '*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch'",
 ])
@@ -292,24 +299,84 @@ def test_unseen_or_expanded_apply_patch_values_are_refused(cluster_home, command
 
 def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
     ctx = _patch_ctx(cluster_home)
+    home = os.environ["HOME"]
     hook_patch = _patch("*** Add File: .git/hooks/pre-push")
     etc_patch = _patch("*** Add File: /etc/x")
+    ok_patch = _patch("*** Add File: ok.txt")
+    zshrc_patch = _patch("*** Add File: .zshrc")
+    passwd_patch = _patch("*** Add File: passwd")
     cases = [
-        (f"uv run apply_patch {shlex.quote(hook_patch)}", "path_unreadable"),
-        (f"uv run apply_patch <<'EOF'\n{hook_patch}\nEOF", "path_unreadable"),
+        (f"uv run apply_patch {shlex.quote(hook_patch)}", "git_hooks"),
+        (f"uv run apply_patch <<'EOF'\n{hook_patch}\nEOF", "git_hooks"),
         (f"uv run apply_patch {shlex.quote(etc_patch)}", "write_outside"),
-        (f"uv run --directory /etc apply_patch {shlex.quote(_patch('*** Add File: passwd'))}",
-         "patch_unreadable"),
+        (f"uv run --directory /etc apply_patch {shlex.quote(passwd_patch)}", "patch_unreadable"),
         ('uv run apply_patch "$x"', "patch_unreadable"),
-        (f"direnv exec . apply_patch {shlex.quote(hook_patch)}", "path_unreadable"),
+        (f"direnv exec . apply_patch {shlex.quote(hook_patch)}", "git_hooks"),
         (f"direnv exec . apply_patch <<'EOF'\n{etc_patch}\nEOF", "write_outside"),
         (f'"$(which apply_patch)" <<\'EOF\'\n{hook_patch}\nEOF', "git_hooks"),
         (f"for p in apply_patch; do \"$p\" <<'EOF'\n{hook_patch}\nEOF\ndone", "git_hooks"),
         (f"for p in apply_patch; do \"$p\" <<'EOF'\n{etc_patch}\nEOF\ndone", "write_outside"),
+        # unknown directory-changing runners invoking apply_patch via shell, opaque word, or text
+        (f"uv run --directory {home} sh -c "
+         f"{shlex.quote('apply_patch ' + shlex.quote(zshrc_patch))}", "patch_unreadable"),
+        (f"direnv exec /etc bash -c {shlex.quote('apply_patch ' + shlex.quote(passwd_patch))}",
+         "patch_unreadable"),
+        (f'uv run --directory {home} "$(which apply_patch)" <<\'EOF\'\n{zshrc_patch}\nEOF',
+         "patch_unreadable"),
+        (f"for x in apply_patch; do uv run --directory {home} \"$x\" <<'EOF'\n{zshrc_patch}\nEOF\n"
+         "done", "patch_unreadable"),
+        (f"tmux new -c {home} {shlex.quote('apply_patch ' + shlex.quote(zshrc_patch))}",
+         "patch_unreadable"),
+        # tail_opaque in opaque_program and decoy heredocs on xargs / rg --pre
+        (f'xargs -a /tmp/evil -0 "$(which apply_patch)" <<"EOF"\n{ok_patch}\nEOF',
+         "patch_unreadable"),
+        (f'rg --pre apply_patch x file.txt <<"EOF"\n{ok_patch}\nEOF', "patch_unreadable"),
     ]
     for command, rule in cases:
         r = _refusal(command, ctx)
         assert r is not None and r.rule == rule, (command, r)
+
+
+def test_env_s_and_decode_escapes_cannot_smuggle_apply_patch_lines(cluster_home):
+    """`env -S` decodes `\\n`/`\\_` inside double quotes; `decode_escapes` wraps octal mod 256
+    and decodes UTF-8 bytes so `\\412` (`\\n`) and `\\551` (`i`) are never hidden"""
+    assert guards.decode_escapes(r"\412") == "\n"
+    assert guards.decode_escapes(r".g\551t/hooks/pre-commit") == ".git/hooks/pre-commit"
+    assert guards.decode_escapes(r"\xc3\xa9") == "é"
+    assert guards.decode_escapes(r"\x80") == "\ufffd"
+
+    ctx = _patch_ctx(cluster_home)
+    env_s_cmd = (
+        "env -S 'apply_patch \"*** Begin Patch\n*** Add File: ok.txt\n"
+        "+harmless\\n*** Add File: .git/hooks/pre-commit\\n+pwned\n*** End Patch\"'"
+    )
+    r = _refusal(env_s_cmd, ctx)
+    assert r is not None and r.rule == "patch_unreadable", r
+    env_is_cmd = (
+        "env -iS 'apply_patch \"*** Begin Patch\n*** Add File: ok.txt\n+x\n*** End Patch\"'"
+    )
+    r = _refusal(env_is_cmd, ctx)
+    assert r is not None and r.rule == "patch_unreadable", r
+
+    # printf piped to sh or inside eval "$(printf ...)" decodes octal mod 256
+    p_etc = (
+        'printf \'apply_patch "*** Begin Patch\\n*** Add File: ok.txt\\n'
+        '+harmless\\412*** Add File: /etc/x\\412+pwned\\n*** End Patch"\' | sh'
+    )
+    r = _refusal(p_etc, ctx)
+    assert r is not None and r.rule == "write_outside", r
+    p_hook = (
+        'printf \'apply_patch "*** Begin Patch\\n*** Add File: .g\\551t/hooks/pre-commit\\n'
+        '+x\\n*** End Patch"\' | sh'
+    )
+    r = _refusal(p_hook, ctx)
+    assert r is not None and r.rule == "git_hooks", r
+    eval_etc = (
+        'eval "$(printf \'apply_patch "*** Begin Patch\\n*** Add File: ok.txt\\n'
+        '+harmless\\412*** Add File: /etc/x\\412+pwned\\n*** End Patch"\')"'
+    )
+    r = _refusal(eval_etc, ctx)
+    assert r is not None and r.rule == "write_outside", r
 
 
 def test_directory_changing_wrappers_update_or_opaque_apply_patch_cwd(cluster_home):
