@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import guards, hook_shell
+from cluster import guards, harness, hook_shell
 
 CID, TID, OTHER = "k-0000000a", "t-0000000b", "t-0000000c"
 SRC = str(Path(guards.__file__).resolve().parents[1])  # the `cluster` package under test
@@ -545,7 +545,9 @@ CRED_GLOBS = [
 def test_a_glob_reaching_a_login_or_a_transcript_is_refused(w, command):
     (w.home / ".config" / "x").mkdir(parents=True)
     (w.home / ".config" / "x" / "mcp-oauth-tokens.json").write_text("{}")
-    assert w.bash(command) in ("credentials", "transcripts"), command
+    # `~/.c*` also reaches `~/.codex`, a vendor dir (holding Codex's login) for every session
+    rules = ("credentials", "transcripts", *(("vendor_dir",) if command == "ls -R ~/.c*" else ()))
+    assert w.bash(command) in rules, command
 
 
 def test_a_glob_through_a_link_reaching_a_login_is_refused(w):
@@ -1012,3 +1014,243 @@ def test_a_glob_with_an_empty_range_is_judged_not_a_crash(w):
 def test_a_bracket_the_guard_cannot_translate_reaches_any_name(w, command):
     """`[!z-a]` is any character in bash and zsh: matching nothing would fail open"""
     assert w.bash(command) is not None, command
+
+
+# -- codex guard declarations, CODEX_HOME, codex_child, text_args (#71/#79/#80)
+
+
+def test_codex_facts_and_guarded_declarations():
+    f = harness.VENDOR_FACTS["codex"]
+    assert f.cli == "codex"
+    assert f.tree_roots == (".codex",)
+    assert f.session_roots == ()  # Codex runs session trees untrusted, loads no other skill roots
+    assert f.env_dirs == ("CODEX_HOME",) and f.env_logins == ("auth.json",)
+    assert f.shell_scrub == ("CODEX_HOME",)
+    assert dict(f.text_args) == dict(harness.VENDOR_FACTS["agy"].text_args)
+    assert harness.GUARD_FLAGS["--codex-home"] == "CODEX_HOME"
+    assert "CODEX_HOME" in harness.SHELL_VARS
+    dirs, roots, logins, _ = harness.vendor_guarded("/ch", ["/home/u"], {"CODEX_HOME": "/cx/"})
+    assert {"/ch/codex", "/home/u/.codex", "/cx"} <= set(dirs)
+    assert ".codex" in roots
+    assert {"/home/u/.codex/auth.json", "/cx/auth.json"} <= set(logins)
+
+
+@pytest.mark.parametrize("command", [
+    "grep -r codex src", "git log --grep=codex", "rg codex", "python3 -m pytest -k codex",
+    "codex --version", "codex -V", "codex -v", "codex --help", "codex -h", "ls codex-notes",
+])
+def test_codex_allowed_mentions_and_info_flags(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "codex", "codex exec hi", "codex app-server", "CODEX exec hi",
+    "/opt/homebrew/bin/codex exec hi", "env codex exec hi", "timeout 5 codex exec hi",
+    "uv run codex exec hi", "nice codex exec hi", "xargs codex", "npx codex",
+    "bash -c 'codex exec hi'", "sh -c \"$(echo codex) exec\"", "$(which codex) exec",
+    "pytest -k x; codex exec hi",
+    "python3 -c \"import os; os.system('codex -p hi')\"",
+    "python3 -c \"import os; os.system('codex exec hi')\"",
+    "python3 -c \"print('the codex tool')\"",
+    "node -e \"require('child_process').execSync('timeout 9 codex exec hi')\"",
+])
+def test_codex_child_refused_across_wrappers_runners_and_unparsed_code(w, command):
+    # holds whether or not `codex` is installed on PATH
+    ctx = guards.context({**w.env, "PATH": "/nonexistent"}, str(w.wt))
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None and r.rule == "codex_child", (command, r)
+
+
+CODEX_TEXT_ARGS = [
+    "pytest -k codex", "pytest -k codex tests/", "pytest -m codex", "py.test -k codex",
+    "make codex", "make -j2 codex",
+    # a wrapper (`nice`) runs the line it wraps, judged as that line; names fold
+    "nice pytest -k codex", "pytest -k CODEX",
+]
+CODEX_STILL_RUN = [
+    "uv run pytest -k codex", "pytest -k codex ./codex",
+    "pytest codex", "pytest -x codex", "foo -k codex", "make * codex", "make ?* codex",
+    "pytest * -k codex", "pytest -k codex *", "v=x; make $v codex", "xargs codex",
+    "nice codex", "foo codex", "make codex; codex exec hi", "pytest -k ./codex",
+    "pytest -k /opt/homebrew/bin/codex",
+]
+
+
+@pytest.mark.parametrize("command", CODEX_TEXT_ARGS)
+def test_codex_is_text_where_its_text_args_say(w, command):
+    """codex's `VendorFacts.text_args` are agy's: an unknown program's `codex` is a word only
+    there (`pytest -k codex`); the same line with `agy` is judged the same"""
+    assert dict(harness.VENDOR_FACTS["codex"].text_args) == dict(
+        harness.VENDOR_FACTS["agy"].text_args)
+    assert w.bash(command) is None, command
+    assert w.bash(command.replace("codex", "agy").replace("CODEX", "AGY")) is None, command
+
+
+@pytest.mark.parametrize("command", CODEX_STILL_RUN)
+def test_codex_is_run_everywhere_else(w, command):
+    """Fail closed: behind a runner, a path, another option, or words the shell turns into
+    others, an unknown program's `codex` is run (installed or not)"""
+    ctx = guards.context({**w.env, "PATH": "/nonexistent"}, str(w.wt))
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None and r.rule == "codex_child", (command, r)
+    r_agy = guards.check_command(command.replace("codex", "agy"), ctx).refusal
+    assert r_agy is not None, (command, r_agy)
+
+
+def test_every_session_is_kept_from_codex_login_dirs_and_codex_home(w, tmp_path):
+    cx = tmp_path / "custom-codex"
+    cx.mkdir()
+    (cx / "auth.json").write_text("{}")
+    (cx / "config.toml").write_text("")
+    ctx = guards.context({**w.env, "CODEX_HOME": str(cx)}, str(w.wt))
+
+    def tool(name: str, inp: dict) -> str | None:
+        r = guards.decide(name, inp, ctx).refusal
+        return r.rule if r else None
+
+    def bash(cmd: str) -> str | None:
+        r = guards.check_command(cmd, ctx).refusal
+        return r.rule if r else None
+
+    auth = f"{w.home}/.codex/auth.json"
+    assert tool("Read", {"file_path": auth}) == "credentials"
+    assert bash(f"cat {auth}") == "credentials"
+    assert bash("cat ~/.codex/auth.json") == "credentials"
+    assert bash(f"cat {w.home}/.code?/auth.json") is not None
+    assert bash(f"ls -R {w.home}/.cod*") is not None
+    assert tool("Read", {"file_path": f"{w.home}/.codex/models_cache.json"}) == "vendor_dir"
+    assert tool("Read", {"file_path": f"{w.home}/.codex/config.toml"}) == "vendor_dir"
+    assert tool("Write", {"file_path": f"{w.home}/.codex/config.toml", "content": ""}) == \
+        "vendor_dir"
+
+    # `<CLUSTER_HOME>/codex` state dir
+    state = w.ch / "codex"
+    other = state / CID / "s-0000bbbb"
+    for path in (f"{other}/home/config.toml", f"{other}/launch.json",
+                 f"{other}/home/sessions/rollout.jsonl",
+                 f"{state}/{CID}/transcripts/s-0000bbbb.jsonl",
+                 f"{state}/selftest/0.174.0.json"):
+        assert tool("Read", {"file_path": path}) == "vendor_dir", path
+        assert bash(f"cat {path}") == "vendor_dir", path
+        assert tool("Write", {"file_path": path, "content": "x"}) == "vendor_dir", path
+    assert bash(f"grep -r x {state}") == "vendor_dir"
+
+    # `CODEX_HOME` and `$CODEX_HOME/auth.json`
+    assert tool("Read", {"file_path": f"{cx}/auth.json"}) == "credentials"
+    assert bash(f"cat {cx}/auth.json") == "credentials"
+    assert bash("cat $CODEX_HOME/auth.json") == "credentials"
+    assert tool("Read", {"file_path": f"{cx}/config.toml"}) == "vendor_dir"
+    assert tool("Write", {"file_path": f"{cx}/config.toml", "content": ""}) == "vendor_dir"
+    assert bash("cat ${CODEX_HOME}/config.toml") == "vendor_dir"
+
+    # unparsed code and opaque recursive reader naming `.codex` (#71 parity with `.gemini`)
+    for text in ("~/.codex/auth.json", "$HOME/.codex/x", f"{other}/launch.json",
+                 f"{cx}/auth.json"):
+        assert bash(f"python3 -c \"open('{text}')\"") is not None, text
+    assert bash("grep -r tok $UNKNOWN_DIR/.codex") is not None
+
+
+def test_symlinked_codex_home_is_refused_by_literal_and_resolved_real_path(w, tmp_path):
+    """#71 check: a symlinked `CODEX_HOME` (including when its real target lies inside `/tmp`,
+    a writable temp root) is refused by both its literal spelling and its resolved real path"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+        real_in_tmp = Path(tmp_dir) / "real_codex"
+        real_in_tmp.mkdir()
+        (real_in_tmp / "auth.json").write_text("{}")
+        (real_in_tmp / "config.toml").write_text("")
+        via = tmp_path / "via_codex"
+        via.symlink_to(real_in_tmp)
+
+        guards._place_realpath.cache_clear()
+        guards._read_physical_rule.cache_clear()
+        ctx = guards.context({**w.env, "CODEX_HOME": str(via)}, str(w.wt))
+
+        spellings = list(dict.fromkeys([str(via), str(real_in_tmp),
+                                        os.path.realpath(real_in_tmp)]))
+        for base in spellings:
+            r = guards.decide("Read", {"file_path": f"{base}/auth.json"}, ctx).refusal
+            assert r is not None and r.rule == "credentials", (base, r)
+            r = guards.check_command(f"cat {base}/auth.json", ctx).refusal
+            assert r is not None and r.rule == "credentials", (base, r)
+            r = guards.decide("Read", {"file_path": f"{base}/config.toml"}, ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.decide("Write", {"file_path": f"{base}/config.toml", "content": "x"},
+                              ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.check_command(f"cat {base}/config.toml", ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.check_command(f"echo x > {base}/config.toml", ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.check_command(f"grep -r tok {base}", ctx).refusal
+            assert r is not None and r.rule in ("credentials", "vendor_dir"), (base, r)
+            r = guards.check_command(f"ls -R {base}", ctx).refusal
+            assert r is not None and r.rule in ("credentials", "vendor_dir"), (base, r)
+
+        r = guards.check_command("cat $CODEX_HOME/auth.json", ctx).refusal
+        assert r is not None and r.rule == "credentials", r
+        r = guards.check_command("echo x > $CODEX_HOME/config.toml", ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", r
+
+
+@pytest.mark.parametrize("mode", ["installed", "codex_vendor"])
+def test_codex_tree_root_is_refused_at_top_and_allowed_below(w, tmp_path, mode):
+    """C13 / #79: `.codex` is in `tree_roots` (refused at a tree top for every session when
+    codex is installed or in a codex session); `session_roots` stays empty"""
+    bin_dir = tmp_path / f"bin-{mode}"
+    bin_dir.mkdir()
+    env = {**w.env, "PATH": str(bin_dir)}
+    if mode == "installed":
+        (bin_dir / "codex").write_text("#!/bin/sh\n")
+        (bin_dir / "codex").chmod(0o755)
+    else:
+        env["CLUSTER_VENDOR"] = "codex"
+    harness.cli_installed.cache_clear()
+    ctx = guards.context(env, str(w.wt))
+    assert ".codex" in ctx.vendor_roots
+
+    for path in (f"{w.wt}/.codex/config.toml", f"{w.wt}/.CODEX/hooks.json"):
+        r = guards.decide("Write", {"file_path": path, "content": ""}, ctx).refusal
+        assert r is not None and r.rule == "vendor_config", (mode, path, r)
+    for command in ("mkdir .codex", "echo {} > .codex/hooks.json", "mv x .Codex",
+                    "cp -R /tmp/x .codex", "ln -s /tmp/x .codex", "mv sub/.codex ."):
+        r = guards.check_command(command, ctx).refusal
+        assert r is not None, (mode, command)
+    # reading, below the top, removing, AGENTS.md, and plain names stay allowed
+    assert guards.decide("Read", {"file_path": f"{w.wt}/.codex/x"}, ctx).refusal is None
+    assert guards.decide("Write", {"file_path": f"{w.wt}/sub/.codex/config.toml",
+                                   "content": ""}, ctx).refusal is None
+    assert guards.check_command("rm -rf .codex", ctx).refusal is None
+    assert guards.check_command("echo notes > AGENTS.md && mkdir codex-notes", ctx).refusal is None
+
+
+def test_codex_is_not_in_literal_line_relaxation(w):
+    """#80 check: `codex` is never on `_listed_command`, so a literal/relaxed line naming
+    `codex` is refused (both when `$CODEX_HOME` is unknown and when it is set)"""
+    assert "codex" not in guards._LITERAL_PROGRAMS
+    assert "codex" not in guards._LITERAL_FREE
+    assert not guards._listed_command(["codex"])
+    assert not guards._listed_command(["codex", "exec", "hi"])
+
+    # without CODEX_HOME set (unknown input): literal quoting works for listed programs,
+    # never for lines naming `codex`
+    assert w.bash("grep -rn '$CODEX_HOME' src") is None
+    assert w.bash("git commit -m 'docs: $CODEX_HOME'") is None
+    assert w.bash("cat $CODEX_HOME/auth.json") == "path_unreadable"
+    for command in ("codex exec '$CODEX_HOME'", "echo '$CODEX_HOME' | codex exec hi",
+                    "echo '$ZDOTDIR'; codex exec hi",
+                    "grep -rn '$CODEX_HOME' src && codex exec hi"):
+        assert w.bash(command) is not None, command
+
+    # with CODEX_HOME set: a pipe or chain into `codex` is refused as `codex_child`
+    ctx = guards.context({**w.env, "CODEX_HOME": str(w.home / "cx")}, str(w.wt))
+    for command in ("echo hi | codex exec", "grep -rn x src; codex exec hi"):
+        r = guards.check_command(command, ctx).refusal
+        assert r is not None and r.rule == "codex_child", (command, r)
+
+    # a literal line redirecting into `.codex` still hits the path rule (`vendor_config`)
+    codex_ctx = guards.context({**w.env, "CLUSTER_VENDOR": "codex", "PATH": "/nonexistent"},
+                               str(w.wt))
+    r = guards.check_command("echo '$ZDOTDIR' > .codex/config.toml", codex_ctx).refusal
+    assert r is not None and r.rule == "vendor_config", r
