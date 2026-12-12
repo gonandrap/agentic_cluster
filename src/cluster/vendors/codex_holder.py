@@ -264,9 +264,15 @@ class Rpc:
     def send(self, obj: dict[str, Any]) -> None:
         """One message; codex gone (a closed pipe) is `codex_exited`"""
         assert self.p.stdin is not None
+        data = (json.dumps({"jsonrpc": "2.0", **obj}) + "\n").encode()
+        view = memoryview(data)
         with self.lock:
             try:
-                self.p.stdin.write((json.dumps({"jsonrpc": "2.0", **obj}) + "\n").encode())
+                while view:
+                    n = self.p.stdin.write(view)
+                    if not n:
+                        raise Failure("codex_exited", "codex is gone (short write)")
+                    view = view[n:]
                 self.p.stdin.flush()
             except (OSError, ValueError) as e:
                 raise Failure("codex_exited", f"codex is gone ({type(e).__name__})") from None

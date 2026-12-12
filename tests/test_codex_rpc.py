@@ -460,6 +460,79 @@ def test_rpc_send_raises_codex_exited_on_dead_child_or_closed_stdin(tmp_path: Pa
         err.close()
 
 
+def test_rpc_send_handles_short_writes_and_zero_write() -> None:
+    """Raw FileIO stdin can return partial counts on interrupted writes; Rpc.send loops over a
+    memoryview until the full line is written, and treats 0/None as codex_exited"""
+    class ShortWriter:
+        def __init__(self, chunk: int) -> None:
+            self.chunk = chunk
+            self.buf = bytearray()
+            self.flushed = False
+
+        def write(self, data: memoryview) -> int:
+            part = bytes(data[:self.chunk])
+            self.buf.extend(part)
+            return len(part)
+
+        def flush(self) -> None:
+            self.flushed = True
+
+    rpc = codex_holder.Rpc.__new__(codex_holder.Rpc)
+    rpc.lock = threading.Lock()
+    writer = ShortWriter(chunk=17)
+    setattr(rpc, "p", type("P", (), {"stdin": writer})())  # noqa: B010 - stand-in process
+    payload = {"id": 1, "method": "turn/start", "params": {"text": "A" * 500}}
+    rpc.send(payload)
+    assert writer.flushed
+    assert json.loads(writer.buf.decode()) == {"jsonrpc": "2.0", **payload}
+    assert writer.buf.endswith(b"\n")
+
+    for zero_ret in (0, None):
+        class ZeroWriter:
+            def write(self, _data: memoryview, _r: Any = zero_ret) -> Any:
+                return _r
+
+            def flush(self) -> None:
+                pass
+
+        setattr(rpc, "p", type("P", (), {"stdin": ZeroWriter()})())  # noqa: B010
+        with pytest.raises(codex_holder.Failure) as exc:
+            rpc.send({"method": "ping"})
+        assert exc.value.code == "codex_exited"
+
+
+def test_rpc_send_large_message_survives_sigalrm_short_write(tmp_path: Path) -> None:
+    """A >64 KiB outbound line sent over unbuffered stdin while SIGALRM fires arrives intact,
+    without corrupting the next message"""
+    code = (
+        "import json, sys, time\n"
+        "time.sleep(0.05)\n"  # let parent fill the pipe buffer and hit a signal mid-write
+        "for _ in range(2):\n"
+        "    line = sys.stdin.readline()\n"
+        "    msg = json.loads(line)\n"
+        "    p = msg.get('params') or {}\n"
+        "    sys.stdout.write(json.dumps({'method': msg['method'], 'n': len(p.get('s', ''))}) "
+        "+ '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "sys.stdin.read()\n"
+    )
+    rpc, err = _rpc_python(tmp_path, code, "large_in.py")
+    old_handler = signal.signal(signal.SIGALRM, lambda *_: None)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.005, 0.005)
+        big_len = 500_000
+        rpc.send({"method": "big", "params": {"s": "B" * big_len}})
+        rpc.send({"method": "after", "params": {"s": "ok"}})
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        assert rpc.inbox.get(timeout=15) == {"method": "big", "n": big_len}
+        assert rpc.inbox.get(timeout=15) == {"method": "after", "n": 2}
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old_handler)
+        rpc.close()
+        err.close()
+
+
 def test_process_table_includes_current_process() -> None:
     table = codex_holder.process_table()
     me = os.getpid()
@@ -724,6 +797,194 @@ def test_fake_codex_clean_during_running_exec_does_not_crash_turn_and_reaps_chil
             if msg.get("method") == "turn/completed":
                 assert msg["params"]["turn"]["status"] == "completed"
                 break
+    finally:
+        rpc.close()
+        err.close()
+        fake.kill_all()
+
+    assert fake.live() == []
+
+
+def test_fake_codex_reports_result_before_notification_and_patch_options(tmp_path: Path) -> None:
+    """FakeCodex writes .result before flushing notifications that may trigger immediate client
+    teardown; patch creates nested parent dirs and sets asked=False when approval is skipped"""
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    fake = FakeCodex(state)
+    fake.config(skip_approval=True, patch_unasked=True)
+    env = {**os.environ, STATE_ENV: str(state), "CODEX_HOME": str(home)}
+
+    err = open(tmp_path / "fake_patch.err", "ab")
+    rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    try:
+        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        rpc.send({"method": "initialized"})
+        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        thread_id = ts["result"]["thread"]["id"]
+        _wait_reply(rpc, rpc.request("turn/start", {
+            "threadId": thread_id, "input": [{"type": "text", "text": "go"}],
+        }))
+
+        # Patch into a brand-new nested directory with patch_unasked=True
+        patch_res = fake.act(
+            thread_id,
+            {"patch": [{"path": "sub/dir/file.txt", "kind": "add"}],
+             "run": True, "content": "hello"},
+            timeout=15.0,
+        )
+        assert patch_res["blocked"] is False
+        assert patch_res["asked"] is False
+        assert (work / "sub" / "dir" / "file.txt").read_text() == "hello"
+
+        # Action whose notification triggers immediate client stdin-EOF teardown must still
+        # deliver its .result cleanly to a wait=True caller
+        outcome: dict[str, Any] = {}
+
+        def _do_exec() -> None:
+            try:
+                outcome["res"] = fake.exec(thread_id, "echo hi", run=False, timeout=15.0)
+            except BaseException as e:  # noqa: BLE001
+                outcome["err"] = e
+
+        t = threading.Thread(target=_do_exec, daemon=True)
+        t.start()
+
+        deadline = time.monotonic() + 15.0
+        while True:
+            left = deadline - time.monotonic()
+            assert left > 0, "timed out waiting for exec item/completed"
+            msg = rpc.inbox.get(timeout=left)
+            assert isinstance(msg, dict)
+            if (msg.get("method") == "item/completed"
+                    and msg["params"]["item"].get("type") == "commandExecution"):
+                rpc.close()  # immediately tear down fake_codex on receipt
+                break
+
+        t.join(timeout=15.0)
+        assert not t.is_alive(), "FakeCodex.exec hung after client closed on item/completed"
+        assert "err" not in outcome, outcome.get("err")
+        assert outcome["res"]["blocked"] is False
+        assert outcome["res"]["asked"] is False
+    finally:
+        rpc.close()
+        err.close()
+        fake.kill_all()
+
+    assert fake.live() == []
+
+
+def test_fake_codex_calls_records_after_clean_and_ignores_partial_line(tmp_path: Path) -> None:
+    """calls.jsonl is written after state mutations (e.g. kill_procs on clean), and
+    FakeCodex.calls() ignores a truncated trailing line from a concurrent append"""
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    fake = FakeCodex(state)
+    fake.config(skip_approval=True)
+    env = {**os.environ, STATE_ENV: str(state), "CODEX_HOME": str(home)}
+
+    # Partial trailing line tolerance
+    (state / "calls.jsonl").write_text('{"method":"initialize"}\n{"method":"trunc')
+    assert fake.calls() == [{"method": "initialize"}]
+    (state / "calls.jsonl").unlink()
+
+    err = open(tmp_path / "fake_calls.err", "ab")
+    rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    try:
+        server_pid = rpc.p.pid
+        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        rpc.send({"method": "initialized"})
+        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        thread_id = ts["result"]["thread"]["id"]
+        _wait_reply(rpc, rpc.request("turn/start", {
+            "threadId": thread_id, "input": [{"type": "text", "text": "go"}],
+        }))
+
+        fake.exec(thread_id, "sleep 30", run=True, background=True, timeout=15.0)
+        bg_pids: list[int] = _wait_until(
+            lambda: [p for p in fake.live() if p != server_pid],
+            desc="bg tool pid",
+        )
+        bg_pid = bg_pids[0]
+
+        rpc.request("thread/backgroundTerminals/clean", {"threadId": thread_id})
+        _wait_until(
+            lambda: fake.calls("thread/backgroundTerminals/clean"),
+            desc="clean recorded in calls.jsonl",
+        )
+        # By the time clean appears in calls.jsonl, kill_procs() has already killed & reaped bg_pid
+        assert bg_pid not in fake.live()
+        assert bg_pid not in codex_holder.process_table()
+
+        fake.end_turn(thread_id)
+    finally:
+        rpc.close()
+        err.close()
+        fake.kill_all()
+
+    assert fake.live() == []
+
+
+def test_fake_codex_interrupt_does_not_drop_queued_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Waking Server.actions() on turn/interrupt leaves any pending ctl action untouched rather
+    than unlinking it and hanging FakeCodex.act"""
+    from fakes.fake_codex import Server
+
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    fake = FakeCodex(state)
+    monkeypatch.setenv(STATE_ENV, str(state))
+
+    # Deterministic check: if turn["status"] is set when actions() checks ctl/, it must not
+    # unlink or yield the queued action
+    srv = Server(home, str(work))
+    srv.tid = "t-unit"
+    srv.turn = {"id": "turn-1", "status": "interrupted"}
+    ctl_dir = state / "ctl" / srv.tid
+    ctl_dir.mkdir(parents=True)
+    queued = ctl_dir / "00000000000000000001.json"
+    queued.write_text('{"text":"pending"}')
+    assert list(srv.actions()) == []
+    assert queued.exists()
+
+    env = {**os.environ, STATE_ENV: str(state), "CODEX_HOME": str(home)}
+    err = open(tmp_path / "fake_int.err", "ab")
+    rpc = codex_holder.Rpc([FAKE_CODEX_BIN, "app-server"], str(work), env, err)
+    try:
+        _wait_reply(rpc, rpc.request("initialize", {"clientInfo": {"name": "t", "version": "1"}}))
+        rpc.send({"method": "initialized"})
+        ts = _wait_reply(rpc, rpc.request("thread/start", {"approvalPolicy": "untrusted"}))
+        thread_id = ts["result"]["thread"]["id"]
+        _wait_reply(rpc, rpc.request("turn/start", {
+            "threadId": thread_id, "input": [{"type": "text", "text": "t1"}],
+        }))
+
+        _wait_reply(rpc, rpc.request("turn/interrupt", {"threadId": thread_id}))
+        deadline = time.monotonic() + 15.0
+        while True:
+            left = deadline - time.monotonic()
+            assert left > 0
+            msg = rpc.inbox.get(timeout=left)
+            assert isinstance(msg, dict)
+            if msg.get("method") == "turn/completed":
+                assert msg["params"]["turn"]["status"] == "interrupted"
+                break
+
+        _wait_reply(rpc, rpc.request("turn/start", {
+            "threadId": thread_id, "input": [{"type": "text", "text": "t2"}],
+        }))
+        assert fake.act(thread_id, {"text": "still works"}, timeout=15.0) == {}
+        fake.end_turn(thread_id)
     finally:
         rpc.close()
         err.close()

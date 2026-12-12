@@ -137,16 +137,21 @@ class Server:
 
     # -- requests
 
-    def handle(self, msg: dict[str, Any]) -> None:
+    def record(self, msg: dict[str, Any]) -> None:
+        """`calls.jsonl`, written once the fake has applied `msg`'s state change"""
         with open(_state() / "calls.jsonl", "a") as f:
             f.write(json.dumps({"pid": os.getpid(), **msg}) + "\n")
+
+    def handle(self, msg: dict[str, Any]) -> None:
         method, p, i = msg.get("method"), msg.get("params") or {}, msg.get("id")
         if method is None:  # an answer to our approval request
             with self.cv:
                 self.answers[str(i)] = msg
+                self.record(msg)
                 self.cv.notify_all()
             return
         if i is None:
+            self.record(msg)
             return  # `initialized`
         result: Any = {}
         if method == "initialize":
@@ -171,6 +176,7 @@ class Server:
             else:
                 self.tid = p.get("threadId")
                 if not self.rollout().exists():
+                    self.record(msg)
                     return self.send({"id": i, "error": {"code": -32600,
                                                          "message": "no rollout found"}})
             result = {"thread": {"id": self.tid, "path": str(self.rollout())},
@@ -180,15 +186,18 @@ class Server:
         elif method == "turn/start":
             with self.cv:
                 if self.turn is not None:
+                    self.record(msg)
                     return self.send({"id": i, "error": {"code": -32600, "message": "busy"}})
                 self.turn = {"id": str(uuid.uuid4()), "status": None}
-            self.send({"id": i, "result": {"turn": {"id": self.turn["id"],
-                                                    "status": "inProgress"}}})
+                tid = self.turn["id"]
+                self.record(msg)
+            self.send({"id": i, "result": {"turn": {"id": tid, "status": "inProgress"}}})
             threading.Thread(target=self.run_turn, daemon=True).start()
             return
         elif method == "turn/steer":
             with self.cv:
                 if self.turn is None or p.get("expectedTurnId") != self.turn["id"]:
+                    self.record(msg)
                     return self.send({"id": i, "error": {"code": -32600,
                                                          "message": "no active turn"}})
             result = {"turnId": p["expectedTurnId"]}
@@ -200,7 +209,9 @@ class Server:
         elif method == "thread/backgroundTerminals/clean":
             self.kill_procs()
         else:
+            self.record(msg)
             return self.send({"id": i, "error": {"code": -32601, "message": "unknown"}})
+        self.record(msg)
         self.send({"id": i, "result": result})
 
     def kill_procs(self) -> None:
@@ -234,7 +245,15 @@ class Server:
         ctl = _state() / "ctl" / str(self.tid)
         ctl.mkdir(parents=True, exist_ok=True)
         while True:
+            with self.cv:
+                assert self.turn is not None
+                if self.turn["status"]:
+                    return
             for f in sorted(ctl.glob("*.json")):
+                with self.cv:
+                    assert self.turn is not None
+                    if self.turn["status"]:
+                        return
                 cmd = json.loads(f.read_text())
                 f.unlink()
                 cmd["_result"] = str(f.with_suffix(".result"))
@@ -249,19 +268,28 @@ class Server:
         assert self.turn is not None
         usage = dict(USAGE)
         for act in self.actions():
+            result_path: str | None = act.get("_result")
             if self.turn["status"]:
+                if result_path:
+                    _report(result_path, {"interrupted": True})
                 break
             res: dict[str, Any] = {}
             if "exec" in act:
-                res = self.exec(act["exec"], bool(act.get("run")), bool(act.get("background")))
+                res = self.exec(act["exec"], bool(act.get("run")), bool(act.get("background")),
+                                result_path)
             elif "patch" in act:
-                res = self.patch(act["patch"], bool(act.get("run")), act.get("content", ""))
+                res = self.patch(act["patch"], bool(act.get("run")), act.get("content", ""),
+                                 result_path)
             elif "stdin" in act:
+                if result_path:  # first: the holder may kill codex as the message lands
+                    _report(result_path, {})
                 self.note("item/commandExecution/terminalInteraction",
                           {"itemId": "call_x", "processId": "1", "stdin": act["stdin"]})
             elif "item" in act:
                 self.n += 1
                 item = {"type": act["item"], "id": f"call_{os.getpid()}_{self.n}"}
+                if result_path:
+                    _report(result_path, {})
                 self.note("item/started", {"item": item})
                 self.note("item/completed", {"item": item})
             elif "request" in act:  # another request of the app-server: its answer
@@ -275,30 +303,40 @@ class Server:
                         self.cv.wait(0.1)
                     res = self.answers.pop(rid, {})
             elif "raw" in act:  # one message exactly as given (a malformed one)
+                if result_path:
+                    _report(result_path, {})
                 self.send(act["raw"])
             elif "raw_bytes" in act:  # one line of these bytes (hex), as they are
+                if result_path:
+                    _report(result_path, {})
                 with self.out:
                     end = b"" if act.get("unended") else b"\n"  # a line never ended
                     sys.stdout.buffer.write(bytes.fromhex(act["raw_bytes"]) + end)
                     sys.stdout.buffer.flush()
             elif "foreign" in act:  # a notification naming another thread
+                if result_path:
+                    _report(result_path, {})
                 self.send({"method": act["foreign"], "params": {
                     "threadId": "another-thread", "item": {"type": "commandExecution",
                                                            "id": "call_f", "status": "completed"},
                     "tokenUsage": {"last": {"outputTokens": 1}}}})
             elif "usage" in act:  # one model call's usage
+                if result_path:
+                    _report(result_path, {})
                 self.note("thread/tokenUsage/updated", {"turnId": self.turn["id"],
                                                         "tokenUsage": {"last": act["usage"]}})
             elif "text" in act:
                 item = {"type": "agentMessage", "id": f"msg_{self.n}", "text": act["text"]}
+                if result_path:
+                    _report(result_path, {})
                 self.note("item/completed", {"item": item})
             elif "end" in act:
                 usage.update(act["end"].get("usage") or {})
-                if act.get("_result"):
-                    _report(act["_result"], {})
+                if result_path:
+                    _report(result_path, {})
                 break
-            if act.get("_result"):
-                _report(act["_result"], res)
+            if result_path and not Path(result_path).exists():
+                _report(result_path, res)
         self.note("thread/tokenUsage/updated", {"turnId": self.turn["id"], "tokenUsage": {
             "last": usage, "total": usage}})
         with self.cv:
@@ -350,8 +388,18 @@ class Server:
         ok = (ans.get("result") or {}).get("decision") == "accept"
         return ok or bool(_config().get("ignore_decline"))
 
-    def exec(self, args: dict[str, Any], run: bool, background: bool = False
-             ) -> dict[str, Any]:
+    def exec(self, args: dict[str, Any], run: bool, background: bool = False,
+             result: str | None = None) -> dict[str, Any]:
+        """One command call. Its result goes to the test (`result`) before codex reports the
+        call's end: the holder may kill codex as that report arrives"""
+
+        def end(res: dict[str, Any], item_done: dict[str, Any] | None = None) -> dict[str, Any]:
+            if result:
+                _report(result, res)
+            if item_done is not None:
+                self.note("item/completed", {"item": item_done})
+            return res
+
         self.n += 1
         call = f"call_{os.getpid()}_{self.n}"
         with open(self.rollout(), "a") as f:
@@ -361,7 +409,7 @@ class Server:
         cmd = str(args.get("cmd"))
         if self.hook("Bash", {"command": cmd}, call,
                      os.path.normpath(os.path.join(self.cwd, args.get("workdir") or ""))):
-            return {"blocked": True, "asked": False, "id": call}
+            return end({"blocked": True, "asked": False, "id": call})
         login = "allow_login_shell = false" not in self.config_text()
         command = f"/bin/zsh {'-lc' if login else '-c'} {shlex.quote(cmd)}"
         where = os.path.normpath(os.path.join(self.cwd, args.get("workdir") or ""))
@@ -369,11 +417,12 @@ class Server:
         item = {"type": "commandExecution", "id": call, "command": command, "cwd": told,
                 "status": "inProgress"}
         self.note("item/started", {"item": item})
+        asked = not _config().get("skip_approval")
         ok = self.ask("item/commandExecution/requestApproval",
                       {"itemId": call, "command": command, "cwd": told})
         if not ok:
-            self.note("item/completed", {"item": {**item, "status": "declined"}})
-            return {"blocked": True, "asked": True, "id": call}
+            return end({"blocked": True, "asked": asked, "id": call},
+                       {**item, "status": "declined"})
         out, code = "ok", 0
         if run:
             proc = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=where, text=True,
@@ -388,8 +437,8 @@ class Server:
                     if not (self.turn or {}).get("status"):
                         self.cv.wait(0.05)
             if proc.poll() is None:  # interrupted, or put in the background: it keeps running
-                self.note("item/completed", {"item": {**item, "status": "inProgress"}})
-                return {"blocked": False, "asked": True, "id": call, "running": True}
+                return end({"blocked": False, "asked": asked, "id": call, "running": True},
+                           {**item, "status": "inProgress"})
             out = proc.stdout.read() if proc.stdout else ""
             if proc.stdout:
                 proc.stdout.close()
@@ -398,35 +447,48 @@ class Server:
                 if proc in self.procs:
                     self.procs.remove(proc)
             (_state() / "pids" / str(proc.pid)).unlink(missing_ok=True)
-        self.note("item/completed", {"item": {**item, "status": "completed" if code == 0
-                                              else "failed", "exitCode": code,
-                                              "aggregatedOutput": out}})
-        return {"blocked": False, "asked": not _config().get("skip_approval"), "id": call,
-                "output": out, "exit_code": code}
+        return end({"blocked": False, "asked": asked, "id": call,
+                    "output": out, "exit_code": code},
+                   {**item, "status": "completed" if code == 0 else "failed",
+                    "exitCode": code, "aggregatedOutput": out})
 
-    def patch(self, changes: list[dict[str, Any]], run: bool, content: str) -> dict[str, Any]:
+    def patch(self, changes: list[dict[str, Any]], run: bool, content: str,
+              result: str | None = None) -> dict[str, Any]:
+        """One patch call. Reports `result` before `item/completed` in case the holder ends
+        codex on the completion notification"""
+
+        def end(res: dict[str, Any], item_done: dict[str, Any] | None = None) -> dict[str, Any]:
+            if result:
+                _report(result, res)
+            if item_done is not None:
+                self.note("item/completed", {"item": item_done})
+            return res
+
         self.n += 1
         call = f"call_{os.getpid()}_{self.n}"
         text = "*** Begin Patch\n" + "".join(
             f"*** {c.get('kind', 'add').capitalize()} File: {c['path']}\n+{content}\n"
             for c in changes) + "*** End Patch\n"
         if self.hook("apply_patch", {"command": text}, call):
-            return {"blocked": True, "asked": False, "id": call}
+            return end({"blocked": True, "asked": False, "id": call})
         item = {"type": "fileChange", "id": call, "status": "inProgress", "changes": [
             {"path": os.path.join(self.cwd, c["path"]), "kind": {"type": c.get("kind", "add")},
              "diff": content}
             for c in changes]}
         self.note("item/started", {"item": item})
         # `patch_unasked`: a version that applies patches without asking
+        asked = not _config().get("patch_unasked") and not _config().get("skip_approval")
         if not _config().get("patch_unasked") and \
                 not self.ask("item/fileChange/requestApproval", {"itemId": call, "reason": None}):
-            self.note("item/completed", {"item": {**item, "status": "declined"}})
-            return {"blocked": True, "asked": True, "id": call}
+            return end({"blocked": True, "asked": asked, "id": call},
+                       {**item, "status": "declined"})
         if run:
             for c in changes:
-                Path(self.cwd, c["path"]).write_text(content)
-        self.note("item/completed", {"item": {**item, "status": "completed"}})
-        return {"blocked": False, "asked": True, "id": call}
+                target = Path(self.cwd, c["path"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+        return end({"blocked": False, "asked": asked, "id": call},
+                   {**item, "status": "completed"})
 
 
 def main() -> int:
@@ -514,9 +576,15 @@ class FakeCodex:
 
     def calls(self, method: str | None = None) -> list[dict[str, Any]]:
         try:
-            rows = [json.loads(x) for x in (self.state / "calls.jsonl").read_text().splitlines()]
+            text = (self.state / "calls.jsonl").read_text()
         except OSError:
             return []
+        rows = []
+        for line in text.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue  # a concurrent append still mid-line
         return [r for r in rows if method is None or r.get("method") == method]
 
     def live(self) -> list[int]:
