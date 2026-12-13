@@ -1622,7 +1622,11 @@ def test_steer_error_waits_for_next_turn_without_spin_or_duplicate_user_entry(cl
     h.on_note("turn/completed", {"threadId": "th-1",
                                  "turn": {"id": "t1", "status": "completed"}})
     h.drain_inbox()
-    assert [m["method"] for m in rpc.sent if m["method"] == "turn/start"] == ["turn/start"]
+    starts = [m for m in rpc.sent if m["method"] == "turn/start"]
+    assert len(starts) == 1
+    rpc.inbox.put({"id": starts[0]["id"],
+                   "result": {"turn": {"id": "t2", "status": "inProgress"}}})
+    h.step(0.0)
     users = [json.loads(x) for x in path.read_text().splitlines()
              if json.loads(x)["type"] == "user"]
     assert [u["message"]["content"] for u in users] == ["follow-up"]
@@ -1710,3 +1714,128 @@ def test_item_id_zero_and_bool_normalized_consistently(cluster_home):
         "id": 0, "type": "commandExecution", "status": "declined",
     }})
     assert "failure" not in h.state
+
+
+# -- review round 5 regressions: inbox durability & FIFO ordering, strict JSON-RPC responses,
+#    and CODEX_HOME test isolation
+
+
+def test_unanswered_inbox_messages_survive_exit_and_stop(cluster_home):
+    """Round 5 #1a: `.msg` files stay on disk in `inbox/` until `turn/start` or `turn/steer`
+    is answered with a valid result, so `codex_exited` or `stop()` never loses delivered mail"""
+    # Unanswered turn/start survives codex_exited
+    h, d = _bare_holder(cluster_home)
+    rpc = _StubRpc([])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    holder.post(d, "initial brief")
+    h.drain_inbox()
+    assert [m["method"] for m in rpc.sent] == ["turn/start"]
+    rpc.closed = True
+    h.ended("codex_exited", "codex exited (1)")
+    h.stop()
+    remaining = [f.read_text() for f in sorted((d / "inbox").glob("*.msg"))]
+    assert remaining == ["initial brief"]
+
+    # Unanswered turn/steer survives stop()
+    for f in (d / "inbox").glob("*.msg"):
+        f.unlink()
+    h2, d2 = _bare_holder(cluster_home)
+    rpc2 = _StubRpc([])
+    h2.rpc = rpc2  # type: ignore[assignment]
+    h2.tid = "th-1"
+    h2.turn_no = 1
+    h2.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    holder.post(d2, "urgent mail")
+    h2.drain_inbox()
+    assert [m["method"] for m in rpc2.sent] == ["turn/steer"]
+    rpc2.closed = True
+    h2.stop()
+    remaining2 = [f.read_text() for f in sorted((d2 / "inbox").glob("*.msg"))]
+    assert remaining2 == ["urgent mail"]
+
+
+def test_turn_completed_while_steer_in_flight_preserves_order_and_next_turn(cluster_home,
+                                                                            monkeypatch):
+    """Round 5 #1b: if `turn/completed` arrives while a `turn/steer` is in flight, `end_turn`
+    defers Stop/idle, `drain_inbox` waits so newer `.msg` files never jump ahead of the
+    steered message, and the late steer error never sets `no_steer` on Turn 2"""
+    h, d = _bare_holder(cluster_home)
+    rpc = _StubRpc([])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.save(status="busy")
+    stops: list[str] = []
+    monkeypatch.setattr(h, "hook", lambda _sid, ev, _ex: stops.append(ev) or "")
+
+    inbox = d / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    (inbox / "0001.msg").write_text("first")
+    (inbox / "0002.msg").write_text("second")
+
+    # Sends only turn/steer for "first"; leaves 0001.msg on disk and does not send "second"
+    h.drain_inbox()
+    assert [(m["method"], m["params"]["input"][0]["text"]) for m in rpc.sent] == [
+        ("turn/steer", "first"),
+    ]
+
+    # Turn 1 completes while steer #1 is still in flight
+    h.on_note("turn/completed", {"threadId": "th-1",
+                                 "turn": {"id": "t1", "status": "completed"}})
+    assert stops == [] and h.state["status"] == "busy"
+    # drain_inbox must NOT start Turn 2 with "second" ahead of "first"
+    h.drain_inbox()
+    assert [m["method"] for m in rpc.sent] == ["turn/steer", "thread/backgroundTerminals/clean"]
+
+    # Late error for Turn 1's steer arrives -> drain_inbox starts Turn 2 with "first"
+    rpc.inbox.put({"id": 1, "error": {"code": -32600, "message": "no active turn"}})
+    h.step(0.0)
+    h.drain_inbox()
+    starts = [m for m in rpc.sent if m["method"] == "turn/start"]
+    assert len(starts) == 1 and starts[0]["params"]["input"][0]["text"] == "first"
+
+    # Turn 2's turn/start succeeds -> 0001.msg unlinked, Turn 2 is steerable -> "second" steers
+    rpc.inbox.put({"id": starts[0]["id"],
+                   "result": {"turn": {"id": "t2", "status": "inProgress"}}})
+    h.step(0.0)
+    assert not (inbox / "0001.msg").exists() and (inbox / "0002.msg").exists()
+    assert not h.turn.get("no_steer")
+    h.drain_inbox()
+    steers = [m for m in rpc.sent if m["method"] == "turn/steer"]
+    assert len(steers) == 2 and steers[-1]["params"]["input"][0]["text"] == "second"
+    assert steers[-1]["params"]["expectedTurnId"] == "t2"
+
+
+@pytest.mark.parametrize("bad_resp", [
+    {"id": 1},
+    {"id": 1, "result": {}, "error": {"code": -1, "message": "both"}},
+    {"id": 1, "result": None},
+    {"id": 1, "error": None},
+    {"id": 1, "error": "not-an-object"},
+])
+def test_malformed_rejects_invalid_jsonrpc_responses_and_preserves_steer(cluster_home,
+                                                                         bad_resp):
+    """Round 5 #2: responses missing both result and error, having both, with null result, or
+    with non-dict error fail with `codex_malformed_request` without dropping steered mail"""
+    assert codex_holder.malformed(bad_resp) is not None
+    h, d = _bare_holder(cluster_home)
+    rpc = _StubRpc([bad_resp])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    holder.post(d, "keep-me")
+    h.drain_inbox()
+    h.step(0.0)
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+    assert [f.read_text() for f in (d / "inbox").glob("*.msg")] == ["keep-me"]
+
+
+def test_fake_codex_clears_codex_home_and_uses_isolated_user_home(fake_codex, cluster_home):
+    """Round 5 #3: `CODEX_HOME` from the host environment is cleared so `codex.user_codex`
+    resolves to the test's isolated `$HOME/.codex`, never a host `CODEX_HOME`"""
+    assert "CODEX_HOME" not in os.environ
+    s = spec(cluster_home)
+    assert codex.user_codex(s) == Path(os.environ["HOME"]) / ".codex"

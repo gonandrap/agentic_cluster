@@ -106,8 +106,13 @@ def malformed(msg: Mapping[str, Any]) -> str | None:
         if "id" not in msg or isinstance(msg["id"], bool) \
                 or not isinstance(msg["id"], (str, int)):
             return f"response: id is a {type(msg.get('id')).__name__}"
-        if msg.get("result") is not None and not isinstance(msg["result"], dict):
+        has_result, has_error = "result" in msg, "error" in msg
+        if has_result == has_error:
+            return "response: must have exactly one of result or error"
+        if has_result and not isinstance(msg["result"], dict):
             return f"response: result is a {type(msg['result']).__name__}"
+        if has_error and not isinstance(msg["error"], dict):
+            return f"response: error is a {type(msg['error']).__name__}"
         return None
     if not isinstance(msg["method"], str):
         return f"method is a {type(msg['method']).__name__}"
@@ -410,10 +415,14 @@ class Holder(holder.Base):
         self.model = ""
         self.waiting: dict[int, Any] = {}
         self.calls: set[int] = set()  # setup requests whose answers `call` waits for
-        self.steering: dict[int, str] = {}  # turn/steer requests not answered yet: their text
+        # turn/steer requests not answered yet: id -> (text, target_turn_no, inbox file)
+        self.steering: dict[int, tuple[str, int, Path | None]] = {}
         self.turn: dict[str, Any] = {}  # the running turn; {} between turns
         self.turn_no = 0
         self.starting: int | None = None  # a turn/start not answered yet
+        self._starting_text = ""
+        self._starting_file: Path | None = None
+        self._deferred_idle = False
         self.grant: str | None = None  # the git dir the profile grants (`codex.own_git_dir`)
         # every approval answered by `(turn_no, item_id, item_kind)`, plus item ids answered
         # or completed in this holder (never reused across calls or turns)
@@ -566,8 +575,6 @@ class Holder(holder.Base):
         if "error" in msg:
             raise Failure(_error_code(msg["error"]), f"{method}: {json.dumps(msg['error'])}")
         res = msg.get("result")
-        if res is None:
-            return {}
         if not isinstance(res, dict):
             raise Failure("codex_malformed_request",
                           f"{method}: result is a {type(res).__name__}")
@@ -721,6 +728,8 @@ class Holder(holder.Base):
             if isinstance(mid, int) and not isinstance(mid, bool):
                 if mid == self.starting:
                     self.starting = None
+                    start_text, start_file = self._starting_text, self._starting_file
+                    self._starting_text, self._starting_file = "", None
                     if "error" in msg and self.turn:
                         self.turn["failure"] = ("codex_turn_failed",
                                                 json.dumps(msg["error"])[:300])
@@ -733,16 +742,29 @@ class Holder(holder.Base):
                             self.fail("codex_malformed_request",
                                       f"turn/start gave no turn id: {json.dumps(res)[:200]}")
                             return
+                        if start_file is not None:
+                            start_file.unlink(missing_ok=True)
+                        if start_text:
+                            self.record({"type": "user",
+                                         "message": {"role": "user", "content": start_text}})
                         self.turn["id"] = tid
                 elif mid in self.steering:
-                    text = self.steering.pop(mid)
-                    if "error" in msg:  # the turn ended first or refused steer: wait for next turn
-                        if self.turn:
+                    text, target_turn, msg_file = self.steering.pop(mid)
+                    if "error" in msg:  # turn ended first or refused steer: wait for next turn
+                        if self.turn and self.turn.get("no") == target_turn:
                             self.turn["no_steer"] = True
-                        holder.post(self.d, text)
+                        if msg_file is None:
+                            holder.post(self.d, text)
                     else:
+                        if msg_file is not None:
+                            msg_file.unlink(missing_ok=True)
                         self.record({"type": "user",
                                      "message": {"role": "user", "content": text}})
+                        if self._deferred_idle and not self.steering and not self.turn:
+                            self._deferred_idle = False
+                            if not self.stopping:
+                                self.hook(self.tid, "Stop", {})
+                            self.save(status="idle")
                 elif mid in self.calls:
                     self.waiting[mid] = msg
 
@@ -824,11 +846,14 @@ class Holder(holder.Base):
     def drain_inbox(self) -> None:
         inbox = self.d / "inbox"
         for f in sorted(inbox.glob("*.msg")) if inbox.is_dir() else []:
-            if self.stopping or (self.turn and (not self.turn.get("id")
-                                                or self.turn.get("no_steer"))):
-                return  # wait for turn id, or for this turn to end after a steer error
-            self.prompt(f.read_text())
-            f.unlink(missing_ok=True)
+            if (self.stopping
+                    or self.starting is not None
+                    or self.steering
+                    or (self.turn and (not self.turn.get("id")
+                                       or self.turn.get("no_steer")))):
+                return  # one in-flight start/steer at a time: preserves order & durability
+            self.prompt(f.read_text(), msg_file=f)
+            return  # wait for Codex's answer before unlinking or sending the next message
 
     def grant_changed(self) -> str | None:
         """Why the git dir the profile grants is no longer the one the cluster made, every
@@ -855,20 +880,24 @@ class Holder(holder.Base):
         if why is not None:
             raise Failure("codex_tree_tampered", why)
 
-    def prompt(self, text: str) -> None:
+    def prompt(self, text: str, *, msg_file: Path | None = None) -> None:
         assert self.rpc is not None
         self.check_grant()
         inp = [{"type": "text", "text": text, "text_elements": []}]
         if self.turn:
-            self.steering[self.rpc.request("turn/steer", {
-                "threadId": self.tid, "input": inp, "expectedTurnId": self.turn["id"]})] = text
+            target_turn = int(self.turn.get("no", self.turn_no))
+            req_id = self.rpc.request("turn/steer", {
+                "threadId": self.tid, "input": inp, "expectedTurnId": self.turn["id"]})
+            self.steering[req_id] = (text, target_turn, msg_file)
             return
-        self.record({"type": "user", "message": {"role": "user", "content": text}})
+        self._deferred_idle = False
         self.turn_no += 1
         self.hooks_mark[self.turn_no] = len(self._hook_entries())
         self.turn = {"id": None, "no": self.turn_no, "items": {}, "usage": {}, "text": [],
                      "failure": None}
         self.save(status="busy")
+        self._starting_text = text
+        self._starting_file = msg_file
         self.starting = self.rpc.request("turn/start", {
             "threadId": self.tid, "input": inp, "effort": self.spec["effort"],
             **({"model": self.spec["model"]} if self.spec.get("model") else {})})
@@ -1086,6 +1115,11 @@ class Holder(holder.Base):
         if failure is not None:
             self.fail(*failure)
             return
+        if self.steering:
+            # a steer is still in flight for this turn: keep `busy` and wait for its answer
+            # before emitting Stop/idle or starting the next turn
+            self._deferred_idle = True
+            return
         if not self.stopping:
             self.hook(self.tid, "Stop", {})
         self.save(status="idle")  # after Stop: `idle` means the store has the turn's end
@@ -1134,6 +1168,17 @@ class Holder(holder.Base):
                 return "codex_tree_tampered", tampered
         return None
 
+    def _repost_unanswered(self) -> None:
+        """Any unanswered `prompt(text)` without an inbox file on disk is re-posted before
+        exit; messages from `drain_inbox()` already stay on disk until Codex answers"""
+        if self._starting_file is None and self._starting_text:
+            holder.post(self.d, self._starting_text)
+        self.starting, self._starting_text, self._starting_file = None, "", None
+        for text, _turn_no, msg_file in self.steering.values():
+            if msg_file is None and text:
+                holder.post(self.d, text)
+        self.steering.clear()
+
     def ended(self, code: str, detail: str) -> None:
         """The holder ends on a failure (the app-server exited, a setup that failed, an
         error): drain any unread app-server output, check an unfinished turn and the grant
@@ -1147,65 +1192,69 @@ class Holder(holder.Base):
             self.fail(code, detail)
         else:
             self.record_failure(code, detail)
+        self._repost_unanswered()
 
     # -- stop
 
     def stop(self) -> None:
         """Interrupt the turn, clean its terminals, then close the app-server"""
         self.stopping = True
-        rpc = self.rpc
-        if rpc is None or self._tools_ended:
-            return
         try:
-            self.drain_rpc()
-            if self.turn and not self._tools_ended:
-                sent_interrupt = False
-                if self.turn.get("id") and rpc.running():
-                    rpc.request("turn/interrupt", {"threadId": self.tid,
-                                                   "turnId": self.turn["id"]})
-                    sent_interrupt = True
-                deadline = time.monotonic() + INTERRUPT_WAIT_S
-                while self.turn and not self._tools_ended and time.monotonic() < deadline:
-                    if not rpc.running() and rpc.inbox.empty():
-                        self.drain_rpc(wait_eof=0.5)
-                        break
-                    self.step(0.1)
-                    if (not sent_interrupt and self.turn and self.turn.get("id")
-                            and rpc.running()):
+            rpc = self.rpc
+            if rpc is None or self._tools_ended:
+                return
+            try:
+                self.drain_rpc()
+                if self.turn and not self._tools_ended:
+                    sent_interrupt = False
+                    if self.turn.get("id") and rpc.running():
                         rpc.request("turn/interrupt", {"threadId": self.tid,
                                                        "turnId": self.turn["id"]})
                         sent_interrupt = True
-            if self.tid and rpc.running() and not self._tools_ended:
-                rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
-                time.sleep(0.2)
-        except (Failure, OSError, ValueError):
-            pass  # the app-server is gone: drained & checked below before teardown finishes
-        except Exception as e:  # noqa: BLE001 - record error, never skip closing rpc & tools
-            code, detail = uncaught(e, started=self.started)
-            if code in PAUSING:
-                self.fail(code, detail)
-            else:
-                self.record_failure(code, detail)
-        self.drain_rpc(wait_eof=0.5 if not rpc.running() else 0.0)
-        if not self._tools_ended:
+                    deadline = time.monotonic() + INTERRUPT_WAIT_S
+                    while self.turn and not self._tools_ended and time.monotonic() < deadline:
+                        if not rpc.running() and rpc.inbox.empty():
+                            self.drain_rpc(wait_eof=0.5)
+                            break
+                        self.step(0.1)
+                        if (not sent_interrupt and self.turn and self.turn.get("id")
+                                and rpc.running()):
+                            rpc.request("turn/interrupt", {"threadId": self.tid,
+                                                           "turnId": self.turn["id"]})
+                            sent_interrupt = True
+                if self.tid and rpc.running() and not self._tools_ended:
+                    rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
+                    time.sleep(0.2)
+            except (Failure, OSError, ValueError):
+                pass  # the app-server is gone: drained & checked below before teardown finishes
+            except Exception as e:  # noqa: BLE001 - record error, never skip closing rpc & tools
+                code, detail = uncaught(e, started=self.started)
+                if code in PAUSING:
+                    self.fail(code, detail)
+                else:
+                    self.record_failure(code, detail)
+            self.drain_rpc(wait_eof=0.5 if not rpc.running() else 0.0)
+            if not self._tools_ended:
+                failure = self._check_turn_and_grant()
+                if failure is not None:
+                    self.fail(*failure)
+                    return
+            if self._tools_ended:
+                return
+            self.track_tools()
+            rpc.close()
+            self.drain_rpc(wait_eof=0.5)
+            if self._tools_ended:
+                return
+            ok = self.kill_tool_groups()
+            if not (self.sweep() and ok):
+                self.save(tools_unverified="codex_tools_unverified")
+            # a tool or late output may have tampered with the grant during polite shutdown
             failure = self._check_turn_and_grant()
             if failure is not None:
                 self.fail(*failure)
-                return
-        if self._tools_ended:
-            return
-        self.track_tools()
-        rpc.close()
-        self.drain_rpc(wait_eof=0.5)
-        if self._tools_ended:
-            return
-        ok = self.kill_tool_groups()
-        if not (self.sweep() and ok):
-            self.save(tools_unverified="codex_tools_unverified")
-        # a tool or late output may have tampered with the grant during polite shutdown
-        failure = self._check_turn_and_grant()
-        if failure is not None:
-            self.fail(*failure)
+        finally:
+            self._repost_unanswered()
 
 
 def _error_code(error: Any) -> str:

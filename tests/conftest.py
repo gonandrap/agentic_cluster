@@ -86,7 +86,7 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-config"))
     monkeypatch.setenv("GH_CONFIG_DIR", str(root / "gh-config"))
-    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO"):
+    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO", "CODEX_HOME"):
         monkeypatch.delenv(var, raising=False)
     # a suite run from a Claude Code session must not record that session as a project
     # lead (`thin_client.leadcost`): the ids it would find are the running session's
@@ -238,6 +238,7 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
     state = tmp_path / "fake-codex"
     monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_CODEX_STATE", str(state))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     fake = FakeCodex(state)
     assert Path(os.environ["HOME"]).resolve() != REAL_HOME  # never the user's own ~/.codex
     user = Path(os.environ["HOME"]) / ".codex"
