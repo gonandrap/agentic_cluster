@@ -595,8 +595,9 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
         ("X=/etc/pwned; sh <<EOF\n"
          "apply_patch <<'INNER'\n*** Begin Patch\n*** Add File: $X\n+x\n*** End Patch\nINNER\nEOF",
          "patch_unreadable"),
-        # ParseError fallbacks (unclosed heredoc at EOF, apostrophe in $(# ...), >64 $(:))
-        (f"apply_patch <<'EOF'\n{pwn}", "patch_unreadable"),
+        # Unclosed heredoc at EOF (#92: `heredoc_unclosed`) and ParseError fallbacks
+        # (apostrophe in $(# ...), >64 $(:))
+        (f"apply_patch <<'EOF'\n{pwn}", "heredoc_unclosed"),
         (f": $(true # don't\n); apply_patch {shlex.quote(pwn)}", "patch_unreadable"),
         (" ".join(["$(:)"] * 65) + f"; apply_patch {shlex.quote(pwn)}", "patch_unreadable"),
         # _Checker.generated (`sh -c "$P"` / `sh -c 'eval "$1"'`)
@@ -643,15 +644,16 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
          "\\052\\052\\052 A\\144d F\\151le: /etc/pwned\\n+x\\n"
          "\\052\\052\\052 E\\156d P\\141tch\"'}",
          "generated_code"),
-        # heredoc body "3" / "$" cannot strip fd or `$`; expanded `<<"$X"` / `<<~` refused
+        # heredoc body "3" / "$" cannot strip fd or `$`; `<<"$X"` / `<<~` close on `$X` / `~`
+        # (quote removal only, #92) so the smuggled `apply_patch` is caught directly
         (f'printf "%s\\n" {shlex.quote("apply_patch " + shlex.quote(pwn))} '
          '| sh -c \'cat 3<<"EOF" | sh\n3\nEOF\'', "generated_code"),
         (f"cat <<EOF\n$\nEOF\ncat >/dev/null <<$'\\505OF'\nEOF\n"
          f"apply_patch {shlex.quote(pwn)}\n\u0145OF", "zsh_syntax"),
         (f'X=true; cat >/dev/null <<"$X"\n$X\napply_patch {shlex.quote(pwn)}\ntrue',
-         "zsh_syntax"),
+         "write_outside"),
         (f'cat >/dev/null <<~\n~\napply_patch {shlex.quote(pwn)}\n{os.environ["HOME"]}',
-         "zsh_syntax"),
+         "write_outside"),
         # shell_program: `+c`, `+s`, standalone `+`, `--rcfile <(...)`, opaque `$F` before `<`
         (f'bash +c {shlex.quote("apply_patch " + shlex.quote(pwn))}', "write_outside"),
         (f'zsh +c {shlex.quote("apply_patch " + shlex.quote(pwn))}', "write_outside"),
@@ -782,11 +784,15 @@ def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filt
 
 def test_env_s_and_decode_escapes_cannot_smuggle_apply_patch_lines(cluster_home):
     """`env -S` decodes `\\n`/`\\_` inside double quotes; `decode_escapes` wraps octal mod 256
-    and decodes UTF-8 bytes so `\\412` (`\\n`) and `\\551` (`i`) are never hidden"""
+    so `\\412` (`\\n`) and `\\551` (`i`) are never hidden, and turns NUL / raw bytes >= 0x80
+    into `OPAQUE` (matching `hook_shell.ansi_c`, #92)"""
+    from cluster.hook_shell import OPAQUE
+
     assert guards.decode_escapes(r"\412") == "\n"
     assert guards.decode_escapes(r".g\551t/hooks/pre-commit") == ".git/hooks/pre-commit"
-    assert guards.decode_escapes(r"\xc3\xa9") == "é"
-    assert guards.decode_escapes(r"\x80") == "\ufffd"
+    assert OPAQUE in guards.decode_escapes(r"\xc3\xa9")
+    assert OPAQUE in guards.decode_escapes(r"\x80")
+    assert OPAQUE in guards.decode_escapes(r"\400")
 
     ctx = _patch_ctx(cluster_home)
     env_s_cmd = (

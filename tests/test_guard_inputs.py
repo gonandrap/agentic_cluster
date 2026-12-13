@@ -493,3 +493,125 @@ def test_a_literal_line_s_redirection_is_judged_by_the_path_rules(tmp_path, comm
     refuse; the relaxation judges only guard inputs named in text"""
     r = guards.check_command(command, _bare_ctx(tmp_path)).refusal
     assert r is not None and r.rule == rule, (command, r)
+
+
+# -- `${XDG_CONFIG_HOME:-$HOME/.config}` when `XDG_CONFIG_HOME` is unset (decision V19)
+
+XDG_EXPANDING_REFUSED = [
+    'echo "${XDG_CONFIG_HOME:-$HOME/.config}"',
+    "echo ${XDG_CONFIG_HOME:-$HOME/.config}",
+    'ls "${XDG_CONFIG_HOME:-$HOME/.config}"',
+    'cat "${XDG_CONFIG_HOME:-$HOME/.config}/gh/hosts.yml"',
+    'cat "${XDG_CONFIG_HOME:-/tmp/ok}/gh/hosts.yml"',
+    'cat "${XDG_CONFIG_HOME:-/tmp/ok}/git/credentials"',
+    'echo x > "${XDG_CONFIG_HOME:-/tmp/ok}/git/config"',
+    'export XDG_CONFIG_HOME=~/.config; echo x > "${XDG_CONFIG_HOME:-/tmp/ok}/git/config"',
+    'for XDG_CONFIG_HOME in ~/.config; do cat "${XDG_CONFIG_HOME:-/tmp/ok}/gh/hosts.yml"; done',
+    'source env.sh && echo x > "${XDG_CONFIG_HOME:-/tmp/ok}/git/config"',
+    "cat <<EOF > notes.txt\n${XDG_CONFIG_HOME:-$HOME/.config}\nEOF",
+]
+
+
+def _vendor_bare_ctx(cluster_home: Path, home: Path, vendor: str) -> guards.Context:
+    wt = str(cluster_home / "clusters" / "k-0123abcd" / "wt" / "t-1")
+    if vendor == "claude":
+        env = claude_env(cluster_home, home)
+    elif vendor == "agy-gate1":
+        env = agy_envs(cluster_home, home)[0]
+    elif vendor == "agy-gate2":
+        env = agy_envs(cluster_home, home)[1]
+    else:
+        env = {**claude_env(cluster_home, home), "CLUSTER_VENDOR": vendor}
+    return guards.context(env, wt)
+
+
+@pytest.mark.parametrize("vendor", ["claude", "agy-gate1", "agy-gate2", "codex"])
+@pytest.mark.parametrize("command", XDG_EXPANDING_REFUSED)
+def test_xdg_config_home_default_expansion_is_refused_when_unset(cluster_home, monkeypatch,
+                                                                 tmp_path, vendor, command):
+    """Decision V19: when `XDG_CONFIG_HOME` is unset in the supervisor's environment, every
+    expanding use of `${XDG_CONFIG_HOME:-...}` (`echo "..."` included) is refused across every
+    vendor (`path_unreadable`, `$XDG_CONFIG_HOME: a value the guard does not have`)"""
+    home = tmp_path / "user"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in harness.GUARD_FLAGS.values():
+        monkeypatch.delenv(name, raising=False)
+    ctx = _vendor_bare_ctx(cluster_home, home, vendor)
+    assert "XDG_CONFIG_HOME" in ctx.shell_unknown
+    assert "XDG_CONFIG_HOME" not in dict(ctx.shell_vars)
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None and r.rule == "path_unreadable", (vendor, command, r)
+    assert r.detail == "$XDG_CONFIG_HOME: a value the guard does not have", (vendor, command, r)
+
+
+@pytest.mark.parametrize("vendor", ["claude", "agy-gate1", "agy-gate2", "codex"])
+@pytest.mark.parametrize("command", [
+    "echo '${XDG_CONFIG_HOME:-$HOME/.config}'",
+    'echo "\\${XDG_CONFIG_HOME:-\\$HOME/.config}"',
+    "grep -rn '${XDG_CONFIG_HOME:-$HOME/.config}' src",
+    "rg -n '${XDG_CONFIG_HOME:-$HOME/.config}' docs",
+    "git commit -m 'docs: ${XDG_CONFIG_HOME:-$HOME/.config}'",
+    "cat <<'EOF' > notes.txt\n${XDG_CONFIG_HOME:-$HOME/.config}\nEOF",
+    "ls ~/.config",
+    'ls "$HOME/.config"',
+])
+def test_xdg_config_home_literal_mentions_and_direct_default_paths_are_allowed(
+        cluster_home, monkeypatch, tmp_path, vendor, command):
+    """Decision V19: non-expanding mentions on an audited literal line and direct `~/.config`
+    or `$HOME/.config` reads stay allowed when `XDG_CONFIG_HOME` is unset"""
+    home = tmp_path / "user"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in harness.GUARD_FLAGS.values():
+        monkeypatch.delenv(name, raising=False)
+    ctx = _vendor_bare_ctx(cluster_home, home, vendor)
+    r = guards.check_command(command, ctx).refusal
+    assert r is None, (vendor, command, r)
+    # direct guarded paths under ~/.config / $HOME/.config keep their own rules
+    for guarded_cmd, expected in (
+        ("cat ~/.config/gh/hosts.yml", "credentials"),
+        ('cat "$HOME/.config/git/credentials"', "credentials"),
+        ("echo x > ~/.config/git/config", "git_global_config"),
+        ('echo x > "$HOME/.config/git/config"', "git_global_config"),
+    ):
+        gr = guards.check_command(guarded_cmd, ctx).refusal
+        assert gr is not None and gr.rule == expected, (vendor, guarded_cmd, gr)
+
+
+def test_assuming_unset_xdg_config_home_would_bypass_git_and_gh_guards(tmp_path):
+    """Why Option 1 (assuming `XDG_CONFIG_HOME` is unset when `Context.shell_vars` lacks it, or
+    scrubbing it) is unsound (decision V19):
+    1. No vendor scrubs `XDG_CONFIG_HOME` (`git` and `gh` need it for global config and login).
+    2. A tool shell can hold a live `XDG_CONFIG_HOME=/custom/xdg` while the guard has none
+       (e.g. an agy holder started on bare resume inherits `os.environ`'s `XDG_CONFIG_HOME`
+       through `agy.session_env` while `launch.json`'s `guard` stays `{}`; Claude's `zsh` reads
+       `~/.zshenv` and a running `--bg` daemon keeps its starter's environment; or the line
+       itself sets `XDG_CONFIG_HOME`).
+    3. Resolving `${XDG_CONFIG_HOME:-/tmp/ok}/...` to its `:-` fallback would judge `/tmp/ok/
+       git/config` and `/tmp/ok/gh/hosts.yml` as allowed, while the shell writes or reads the
+       custom XDG directory"""
+    for vendor, facts in harness.VENDOR_FACTS.items():
+        assert "XDG_CONFIG_HOME" not in facts.shell_scrub, vendor
+    home = tmp_path / "user"
+    ch = tmp_path / "ch"
+    d = agy.session_dir(ch, "k-0123abcd", SID)
+    d.mkdir(parents=True)
+    # composed without XDG_CONFIG_HOME (`guard={}`), then resumed when caller has XDG_CONFIG_HOME
+    ident = agy.identity_env(str(ch), SID, "worker", BRANCH, str(home), {}, d)
+    ctx = guards.context(ident, str(ch / "clusters" / "k-0123abcd" / "wt" / "t-1"))
+    custom_xdg = str(tmp_path / "custom-xdg")
+    shell_env = agy.session_env({"XDG_CONFIG_HOME": custom_xdg, "PATH": os.environ["PATH"]},
+                                d, ch, ctx)
+    assert "XDG_CONFIG_HOME" in ctx.shell_unknown
+    assert shell_env["XDG_CONFIG_HOME"] == custom_xdg
+    assert f"{custom_xdg}/git" not in ctx.git_config_dirs
+    assert f"{custom_xdg}/gh" not in ctx.gh_config_dirs
+    # What the guard would decide if it wrongly resolved `${XDG_CONFIG_HOME:-/tmp/ok}` to `/tmp/ok`
+    assert guards.check_command('echo x > "/tmp/ok/git/config"', ctx).refusal is None
+    assert guards.check_command('cat "/tmp/ok/gh/hosts.yml"', ctx).refusal is None
+    # Actual behavior: refused with `path_unreadable` before the shell can hit `custom_xdg`
+    for cmd in ('echo x > "${XDG_CONFIG_HOME:-/tmp/ok}/git/config"',
+                'cat "${XDG_CONFIG_HOME:-/tmp/ok}/gh/hosts.yml"'):
+        r = guards.check_command(cmd, ctx).refusal
+        assert r is not None and r.rule == "path_unreadable", (cmd, r)

@@ -125,6 +125,19 @@ glob, paren or word check runs on it (`$(( 3*(1+2) ))`). Only what runs in it is
 `;` outside a `for`, a quote: `$((git push))`) may run as a command in bash and zsh, so it is
 read as shell source, as before.
 
+A here-document the text never closes is refused (`heredoc_unclosed`): its terminator line
+differs (`EOF x`, `  EOF` after `<<-`, which strips tabs only) or is missing, or the line ends
+right after `<<EOF`. bash and zsh read its body to the end of the text and run the line, so a
+mention scan of the unparsed text (what such a line got before) let a write through to a target
+it could not read (`cat > ${X:-.claude}/settings.json <<EOF ... EOF x`). The delimiter gets
+quote removal only (no parameter, command or tilde expansion; `$'...'`, `$"..."` and
+substitutions in it are refused as `zsh_syntax`), `<<-` strips leading tabs on body lines as
+fed to a nested command, and a terminator split or prefixed across `\<newline>` in an unquoted
+body (or a tab at `\<newline>` under `<<-`) is refused (`zsh_syntax`), where bash, zsh and
+dash diverge. `$'...'` octal escapes mask to 8 bits and raw hex/octal bytes `0` or `>= 0x80`
+become unknown (`OPAQUE`). This is the same at any depth (`bash -c '...'`). A here-string
+(`<<<`) is not a here-document.
+
 **V17. git's and gh's verb must be a literal word.** `git $x`, `git p*`, an expansion among git's
 options and an expansion before gh's command are refused (`git_unreadable`, `gh_unreadable`): the
 guard decides by the verb and cannot read one the shell makes up. For gh, both the group and its
@@ -195,11 +208,52 @@ a `git -C` and every target are resolved through links and read back in the name
 (`/private/tmp` is `/tmp`), then checked both as named and as they really are: a link never turns
 a guarded place into an allowed name, and a link to another task's tree is that tree. The guarded
 places are also compared by their own real paths, for refusing only, so a home reached through a
-link keeps its guards. `$TMPDIR` is a write area only when it is the user's own private
+link keeps its guards. A write target is also judged with only its parent resolved, plus its last
+name, whatever the name as written gives: `mv`, `ln -sf` and `rm` act on the last component
+itself. So with `/tmp/o -> ~` and `~/.bashrc -> /tmp/t`, `mv /tmp/a /tmp/o/.bashrc` is the home's
+`.bashrc` (`write_outside`), not the temp file it points to; the same through `<worktree>/o -> ~`
+or a write glob or expansion after a link (`<area>/[o]/.bashrc`, `<area>/**/.bashrc`,
+`<area>/o/${X:-.zshrc}`). `$TMPDIR` is a write area only when it is the user's own private
 directory (no link, the user's, writable by no one else) outside the session's places and the
 cluster home. A temporary root never covers the cluster home: one made under `/tmp` (Linux) keeps
 its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see
 the same split as on macOS.
+
+The shell variables that move guarded places (`CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`,
+`XDG_CONFIG_HOME`, `ZDOTDIR` on agy and Codex, and `CODEX_HOME`; `harness.SHELL_VARS`, V31,
+vendors.md 4.5) are expanded where the guard has the session shell's value (`Context.shell_vars`)
+and left unexpanded only where the vendor's adapter proves its shell runs without one
+(`VendorFacts.shell_scrub`: `CLAUDE_CONFIG_DIR` on agy, `CODEX_HOME` on Codex). Any other
+`SHELL_VARS` name (`Context.shell_unknown`) is refused wherever it expands (`path_unreadable`), a
+default expansion such as `${XDG_CONFIG_HOME:-$HOME/.config}` and
+`echo "${XDG_CONFIG_HOME:-$HOME/.config}"` included, and so is any indirect expansion (`${!x}`,
+`${!prefix*}`). No exact rule can treat an unset `XDG_CONFIG_HOME` as unset in the tool shell,
+nor scrub it: `git` and `gh` inside sessions use `XDG_CONFIG_HOME` for the user's global config
+and login (`$XDG_CONFIG_HOME/git/**`, `$XDG_CONFIG_HOME/gh/**`), so neither Claude, agy, nor
+Codex scrubs `XDG_CONFIG_HOME` (and any unknown vendor name without `VendorFacts` still fails
+closed); when the guard has no value for it (unset in the supervisor at composition, or
+non-absolute), the tool shell can still have one: on Claude, Bash calls run in `zsh` without an
+empty `ZDOTDIR` (reading `/etc/zshenv` and `~/.zshenv`, which `/bin/sh` hooks do not read), an
+already-running `--bg` daemon keeps the environment of the client that started it
+(`harness.SCRUB_ENV`, `CLAUDE_ENV_FILE` and `BASH_ENV` included, cannot scrub a running daemon),
+and tracked `.claude/settings.json` may carry `env.XDG_CONFIG_HOME`; on agy, both gates build
+`agy.identity_env` from `launch.json` (written at composition) while a holder started on a bare
+`resume` builds `agy.session_env` from the caller's current `os.environ`; and in every vendor's
+shell (Claude, agy, and Codex) the command itself can set `XDG_CONFIG_HOME` in a form the lexer
+leaves untracked (`export`, `read`, a loop, two assignments, or a sourced file). Assuming `XDG_CONFIG_HOME` is unset would judge
+`${XDG_CONFIG_HOME:-/tmp/ok}/git/config` as `/tmp/ok/git/config` (allowed, in `/tmp`) while a
+shell with `XDG_CONFIG_HOME=/custom/dir` writes `/custom/dir/git/config` (`git_global_config`),
+and `cat "${XDG_CONFIG_HOME:-/tmp/ok}/gh/hosts.yml"` as `/tmp/ok/gh/hosts.yml` while the shell
+reads `/custom/dir/gh/hosts.yml` (`credentials`); checking both branches of `:-` still leaves the
+set branch unknown (`OPAQUE`), which read checks allow when the custom path is absent from
+`Context.gh_config_dirs`. Only non-expanding text on an audited literal line
+(`_LITERAL_PROGRAMS`, `_LITERAL_GIT`, `_LITERAL_FREE` with plain words and redirects: single
+quotes, `\$`, `$'...'`, a quoted here-document) is relaxed, since `_LITERAL_PROGRAMS` includes
+file readers (`cat`, `grep`, `rg`) and `_LITERAL_REDIRECTS` includes `>`/`>>`, and a `:-` default
+can itself hold substitutions or assigning expansions. The cost: an expanding
+`${XDG_CONFIG_HOME:-$HOME/.config}` when `XDG_CONFIG_HOME` is unset is refused even in
+`echo "..."`; the way around is single quotes (`echo '${XDG_CONFIG_HOME:-$HOME/.config}'`), `\$`
+or `<<'EOF'` for literal text, and `~/.config` or `$HOME/.config` directly for the default path.
 
 **V20. A recursive reader that follows links has every link under its roots read by its real
 path.** The readers known to follow are:
@@ -392,6 +446,22 @@ repository that tracks one cannot run on agy; there is no allowance. AGENTS.md a
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 
+**V36. An agy session may Read its own saved tool output, and nothing else under the agy
+state.** agy cuts a long tool result short and saves the whole of it in the session's own
+gemini dir (`.../brain/<conversation>/.system_generated/steps/<N>/output.txt`); `vendor_dir`
+refused the model's `read_file` of it, so a worker never saw the full output of a large
+command and re-ran it in slices. Two ways were weighed, in this order. (A) Stop agy cutting, or
+make it cut later: agy has no setting, flag or variable for it (vendors.md 4.4), so this is not
+possible; it would also put every large output whole into the context. (B), taken: one exact
+allowance (`guards.own_output`, declared as data in `VendorFacts.saved_output`): Read only,
+of exactly that file, under the session's own state dir as its identity names it, by its exact
+spelling, with no link below the cluster home and one hard link (vendors.md 4.5 lists the
+conditions and what stays refused). It exposes nothing new: the file is the output of a call
+both gates allowed, whose preview the model already got. No session can write into the state
+dir; code the guard cannot read could swap in a link between the check and the read, and such
+code can read that link's target itself. A shell read of the file (`cat`, `sed -n`) stays
+refused: the guard would have to parse the path out of every reader, and `read_file` pages it.
+
 **V32. A version the self-test has not passed pauses the order.** agy updates itself (the
 cluster disables that for its own runs, but the user's agy updates). The self-test runs the gates
 through the real `agy acp`, three small model turns: hook on, cancel and load, then hook off to
@@ -406,7 +476,13 @@ minutes; the order waits and the run is retried after 5, with nothing started be
 hook deny that agy ignored (it asked permission for the denied call) is a failure, not a model
 that did not follow the prompt: gate 1 is broken whatever gate 2 did. Three inconclusive runs in
 a row count as a failure and pause the order (`agy_unverified`): a cause that does not clear (no
-login, no quota) must not leave an order waiting for good.
+login, no quota) must not leave an order waiting for good. A running order whose verdict goes
+missing (a guard change, an agy update) is paused by its next session start, where the holder
+reads the verdict (`agy_unverified`); the supervisor, which alone starts the self-test, turns
+that pause into one it lifts (`agy_verifying`) while the verdict is to come, starts the test,
+and resumes the order on a pass. The holder stays as it is: it is guard code (a change would be
+another guard hash), and its pause stops every session of the order: no session starts on that
+guard before a pass.
 `verified_version` is the version the facts were checked on. It is shown, not enforced; the
 self-test is the gate.
 

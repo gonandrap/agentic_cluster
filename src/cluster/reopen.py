@@ -458,7 +458,7 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
                    "files_changed": None if done["files"] is None else len(done["files"])}
             qs.put(conn, key(task_id), rec)
     try:
-        sessions.recompose(conn, sid, cluster_bin=cluster_bin, home=home)  # the new branch
+        sessions.recompose(conn, sid, cluster_bin=cluster_bin, env=env, home=home)  # the new branch
         sessions.send(conn, sid, cluster_bin=cluster_bin, env=env, config=config, home=home,
                       states=sessions.REOPEN_STATES)
     except (sessions.ResumeRefused, sessions.ResumeForked) as exc:
@@ -467,6 +467,8 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
     except (sessions.UsageLimit, sessions.AuthFailed, sessions.CliMissing):
         raise
     except (VerbError, OSError) as exc:  # busy, a stop that failed, a CLI error: try again
+        if getattr(exc, "error", None) == "agy_unverified":
+            raise  # the holder's check paused the order: no reopen attempt spent
         return _count(conn, task_id, rec, f"resume failed: {getattr(exc, 'error', exc)}", now)
     with db.write(conn):
         rec = {**rec, "state": "resumed", "resumed_at": now}

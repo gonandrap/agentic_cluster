@@ -96,9 +96,9 @@ def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict
     if verb == "feedback" and args.get("kind") == "review" and projected in MID_ROUND_STATES:
         return {}  # more guidance for the round in progress: mailed, no state move
     if verb == "pause" and order["state"] == "paused" and projected == "paused":
-        from .commands_apply import AUTO_RESUMED, pause_reason
+        from .commands_apply import auto_resumed
 
-        if pause_reason(conn, order) in AUTO_RESUMED:
+        if auto_resumed(conn, order):
             return {}  # becomes the client's own pause: no automatic resume lifts it
     if projected not in accepts or (to is not None and not CLUSTER.legal(projected, to)):
         raise VerbError("invalid_state", order_id=order_id, state=order["state"],

@@ -36,11 +36,15 @@ Step 6 (`docs/probes/2026-12-04-step6-real-cli.md`) behaviours modelled here:
 """
 
 import contextlib
+import ctypes
+import errno
 import fcntl
+import functools
 import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -97,15 +101,69 @@ def _write_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
-def _alive(pid) -> bool:
-    if not isinstance(pid, int):
+_CTL_KERN = 1
+_KERN_PROC = 14
+_KERN_PROC_PID = 1
+_DARWIN_SZOMB = 5
+_DARWIN_KINFO_MIN = 44  # extern_proc through p_stat (36) and p_pid (40..43) on LP64 Darwin
+_DARWIN_BUF_SIZE = 1024  # sizeof(struct kinfo_proc) is 648 on 64-bit Darwin
+
+
+@functools.cache
+def _darwin_sysctl():
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    fn = libc.sysctl
+    fn.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                   ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _darwin_alive(pid: int) -> bool:
+    """Process `pid` on Darwin (after `kill(pid, 0)` found it): not `SZOMB` (`p_stat`)"""
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return True
+    mib = (ctypes.c_int * 4)(_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid)
+    buf = ctypes.create_string_buffer(_DARWIN_BUF_SIZE)
+    size = ctypes.c_size_t(_DARWIN_BUF_SIZE)
+    ctypes.set_errno(0)
+    if _darwin_sysctl()(mib, 4, buf, ctypes.byref(size), None, 0) != 0:
+        return ctypes.get_errno() != errno.ESRCH
+    if size.value == 0:
         return False
+    if size.value < _DARWIN_KINFO_MIN or struct.unpack_from("@i", buf.raw, 40)[0] != pid:
+        return True
+    return buf.raw[36] != _DARWIN_SZOMB
+
+
+def _proc_stat_alive(stat: str) -> bool:
+    """Whether `/proc/<pid>/stat` text names a live, non-zombie process"""
+    rest = stat.rsplit(")", 1)
+    fields = rest[1].split() if len(rest) == 2 else []
+    return bool(fields) and fields[0] != "Z"
+
+
+def _alive(pid: object, *, proc: Path = Path("/proc")) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or not (0 < pid <= 0x7FFFFFFF):
+        return False
+    eperm = False
     try:
         os.kill(pid, 0)
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except (OSError, ProcessLookupError):
+    except ProcessLookupError:
         return False
-    return stat.rsplit(")", 1)[-1].split()[0] != "Z"
+    except PermissionError:
+        eperm = True
+    except OSError:
+        return False
+    if sys.platform == "darwin" and proc == Path("/proc"):
+        return _darwin_alive(pid)
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except PermissionError:
+        return True
+    except OSError:
+        return eperm if (proc / "self" / "stat").exists() else True
+    return _proc_stat_alive(stat)
 
 
 def _no_process(row: dict) -> None:

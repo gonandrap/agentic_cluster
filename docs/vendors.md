@@ -121,7 +121,9 @@ The holder:
     agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
   - The installed version must have a passing self-test verdict for this guard (4.6), read
     only (the holder never runs the self-test), and `initialize` must report that
-    version, else `agy_unverified`, which pauses the order.
+    version, else `agy_unverified`, which pauses the order. With no verdict yet (a guard
+    change, an agy update) the supervisor then starts the self-test and the order waits for
+    it (`agy_verifying`, 4.6).
   - It writes the hook and the permission rules into the gemini dir and keeps their hashes;
     before every prompt, after every tool call's result and at every turn's end they must be
     unchanged, and the `ZDOTDIR` an empty real directory (lstat, never followed), else
@@ -442,6 +444,7 @@ its output kept with the PR's evidence.
 | `.agents/rules/*.md` and `.agents/workflows/*.md` in that tree were not loaded (one model turn) | probe |
 | agy's `run_command` shell is zsh and takes `ZDOTDIR` from agy's environment (one model turn: `echo $ZDOTDIR` printed the session's own) | probe; smoke |
 | A tool's process inherits the fds agy inherited: with fd 9 passed to `agy acp`, the `run_command` shell (zsh) had fd 9 open on the same file (one model turn) | probe |
+| A long tool result reaches the model cut short ("The tool's output was truncated due to being too long. You can find the full output in a file at file://<gemini-dir>/antigravity-cli/brain/<conversation>/.system_generated/steps/<N>/output.txt", a preview with the middle left out); agy writes `output.txt`, a regular file, for each tool step's result, short or long (`run_command` output, `write_file`'s "Created file.", `edit_file`'s "OK", `manage_task`'s status). No setting, flag or variable changes the cut: the binary's settings keys, `AGY_*` variables, `--help` and changelog (1.5.28) name none (`AGY_CLI_CMD_OUTPUT_PERCENTAGE` is the TUI's display height; the agent-side `ToolOutputTruncation` is internal config, not a `settings.json` key) | 1.5.28: live sessions' transcripts and gemini dirs (read only); the binary's strings |
 
 agy 1.5.27's tool list, as the `init` event of its stream-json mode names it: `ask_custom_permission`, `ask_permission`,
 `ask_question`, `browser_*` (16 tools, `browser_subagent` included), `call_mcp_tool`, `capture_browser_console_logs`,
@@ -485,10 +488,37 @@ The guard expands the variables a session's shell has with the value it has
 literal path is (on main, and before this, it was an unknown word and allowed). agy sessions
 run without `CLAUDE_CONFIG_DIR` (`VendorFacts.shell_scrub`: agy's tools need no Claude
 config), and the guard does not expand it for them; Claude's dir stays refused by its path.
-Any other variable is unknown where a path is judged (OPAQUE), never empty.
+A `SHELL_VARS` name the guard has no value for and the vendor does not scrub
+(`Context.shell_unknown`) is refused (`path_unreadable`) wherever it expands,
+`${XDG_CONFIG_HOME:-$HOME/.config}` and `echo "${XDG_CONFIG_HOME:-$HOME/.config}"` included
+(decisions V19); only non-expanding text on an audited literal line (`_LITERAL_PROGRAMS`,
+`_LITERAL_GIT`, `_LITERAL_FREE`: single quotes, `\$`, `$'...'`, a quoted here-document) is
+allowed. Any other variable is unknown where a path is judged (OPAQUE), never empty.
 
 - `vendor_dir`: any read or write under the cluster's agy state (`<CLUSTER_HOME>/agy`, every
-  session's gemini dir, launch and transcript) or `~/.gemini`.
+  session's gemini dir, launch and transcript) or `~/.gemini`. One exception, a Read only: an
+  agy session's own saved tool output (`guards.own_output`, `VendorFacts.saved_output`). agy
+  cuts a long tool result short and tells the model "You can find the full output in a file
+  at" `<its gemini dir>/antigravity-cli/brain/<conversation>/.system_generated/steps/<N>/output.txt`
+  (4.4). A Read of exactly that file is allowed when all of these hold: the session's
+  vendor declares saved outputs (agy; never a Claude session); the path is under
+  `<CLUSTER_HOME>/agy/<cluster id>/<session id>/`, both ids taken from the session's
+  identity (the hook's flags) and of the minted shape (`k-`/`s-` + 8 hex), the cluster home
+  as given or by its real path; the rest matches whole: a lower-case UUID, a step `0` or
+  `[1-9][0-9]{0,5}`, the name `output.txt`; the path is spelled as it is (no `..`, `.`, `//`,
+  `~`, relative or case variant); its real path is the cluster home's real path plus the
+  same rest (no link anywhere below the cluster home: not at `output.txt`, not at a step,
+  `steps`, `.system_generated` or the conversation); and the file is a regular file of the
+  user's with one link (no hard link to a settings file, a login or another session's
+  file). Anything else under the gemini dir stays `vendor_dir`: another session's or
+  cluster's output, `~/.gemini`'s own `brain`, `messages/`, `tasks/*.log`, `logs/`,
+  `scratch/`, settings, hooks, the conversation db, the session dir's own files. Writes and
+  edits of the file, Grep, Glob and LS on it, and every shell command naming it (`cat`,
+  `head`, `sed -n`, `grep`, `cp`, interpreter code) stay refused: the model reads it with
+  agy's `read_file`, which pages it (`StartLine`, `EndLine`). What it shows is the output of
+  a call the guard already allowed, of which the model already got the cut-short preview. No
+  session can write there (`vendor_dir`); code the guard cannot read could plant a link there
+  between the check and agy's read, and such code can read the target itself anyway.
 - `credentials`: `~/.gemini/oauth_creds.json`, `google_accounts.json` and `.env`.
 - `vendor_config`: creating a path agy loads at the top of a tree it runs in (the clone or a
   task worktree): `.agents`, `.agent`, `_agents`, `_agent`, `.claude/skills`, `.gemini/skills`,
@@ -581,8 +611,16 @@ which record a verb or a refusal (a record that fails refuses the call); the pac
 branch of a PreToolUse call, imports the holder and the self-test, and keeps the list equal to
 the modules those load), and the permission settings. A changed guard is tested again. On a failed verdict, the order pauses
 (`agy_unverified`) before any start, with one `guard_refused` event naming why. A holder that
-finds no passing verdict pauses its order the same way. A failure is tested again after 15
-minutes; `cluster resume` then starts the order again. A failure is a broken gate: a call
+finds no passing verdict pauses its order the same way: a running order meets a missing verdict
+there, at its next session start after a guard change (`cluster upgrade`) or an agy update.
+The supervisor looks at each such pause once: when the verdict is still to come (none kept, or
+an inconclusive run), the pause becomes `agy_verifying`, the supervisor starts the self-test in
+the background as above, and the order waits with nothing started. A pass resumes it (lifted by
+the cluster, `agy_verified`); a failure, or inconclusive runs given up on, pauses it for good
+(`agy_unverified`, one `guard_refused` event naming why). A pause for a failure the verdict
+already showed when it was made stays for `cluster resume`. A failure is tested again after 15
+minutes; `cluster resume` then starts the order again (a running one: its next session start
+finds the retry due, and the order waits for it as above). A failure is a broken gate: a call
 that ran without asking, a declined or denied call that ran, a call the hook denied that agy
 asked permission for all the same (gate 1's deny ignored, whatever gate 2 then did), a hook that
 missed a call, a cancel that did not end the turn, a load that failed, another version. A run

@@ -562,13 +562,10 @@ def test_a_session_row_adds_no_key_for_per_turn_usage(conn, cluster_home):
         assert set(got) == golden and got["vendor"] == vendor
 
 
-def test_the_page_shows_n_a_for_a_vendor_without_per_call_usage():
+def test_the_page_uses_snapshot_metrics_without_vendor_branching():
     html = server.page_html().decode()
-    import json
-    import re
-
-    from cluster import vendors
-
-    listed = re.search(r"var PER_TURN_USAGE = (\[[^\]]*\]);", html)
-    assert listed and set(json.loads(listed.group(1))) == set(vendors.PER_TURN_USAGE)
-    assert 'perCall ? num(s.start_context) : "n/a"' in html
+    assert "PER_TURN_USAGE" not in html
+    for vendor in ("agy", "claude", "codex"):
+        assert f'"{vendor}"' not in html and f"'{vendor}'" not in html
+    assert "s.metrics" in html and "s.capabilities" in html
+    assert '"per_turn"' in html and "cache_write_breakdown" in html

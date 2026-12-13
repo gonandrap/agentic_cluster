@@ -62,6 +62,39 @@ class Vendor(ABC):
     #: Whether a live, idle session takes a resume's message as it runs (agy's holder: an
     #: inbox). False (Claude): a resume first stops the session's process
     live_resume: bool = False
+    #: Whether the CLI reports usage per model call (Claude, default). False (agy): one sum per
+    #: prompt/turn, so per-call start context and wake call counts are unavailable
+    reports_per_call_usage: bool = True
+    #: Whether the vendor reports explicit cache-creation tokens (`cache_write`, optional 5m/1h
+    #: split) distinct from plain uncached input (True for Claude; False for implicit-cache
+    #: vendors like agy or codex)
+    explicit_cache_write: bool = False
+
+    def reporting_capabilities(self) -> dict[str, bool]:
+        """The UI/reporting capabilities of this vendor (plain JSON-serializable flags)"""
+        return {"per_call_usage": self.reports_per_call_usage,
+                "explicit_cache_write": self.explicit_cache_write}
+
+    def normalize_usage(self, raw_usage: Mapping[str, Any] | None, *,
+                        start_context: int | None = None,
+                        start_context_target: int | None = None,
+                        last_wake_calls: int | None = None,
+                        last_wake_reads: int | None = None,
+                        resumes: int = 0,
+                        respawns: int = 0) -> dict[str, Any]:
+        """Normalize raw session usage and wake/context fields into a vendor-agnostic display
+        view for the UI (raw billing token buckets stay untouched in storage)"""
+        return _normalize_usage(
+            raw_usage,
+            per_call=self.reports_per_call_usage,
+            explicit_cache_write=self.explicit_cache_write,
+            start_context=start_context,
+            start_context_target=start_context_target,
+            last_wake_calls=last_wake_calls,
+            last_wake_reads=last_wake_reads,
+            resumes=resumes,
+            respawns=respawns,
+        )
     @property
     def facts(self) -> harness.VendorFacts:
         """What the guard keeps every session from for this CLI (`harness.VENDOR_FACTS`: the
@@ -221,6 +254,151 @@ PER_TURN_USAGE = frozenset({"agy"})
 def per_call_usage(name: str | None) -> bool:
     """Whether `name`'s CLI reports usage per model call (Claude); False for `PER_TURN_USAGE`"""
     return (name or DEFAULT) not in PER_TURN_USAGE
+
+
+_USAGE_PRESENT_KEYS = ("input", "output", "cache_read", "cache_write", "api_calls", "context_now")
+
+
+def _nonneg_int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _opt_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _normalize_usage(raw_usage: Mapping[str, Any] | None, *,
+                     per_call: bool,
+                     explicit_cache_write: bool,
+                     start_context: int | None = None,
+                     start_context_target: int | None = None,
+                     last_wake_calls: int | None = None,
+                     last_wake_reads: int | None = None,
+                     resumes: int = 0,
+                     respawns: int = 0) -> dict[str, Any]:
+    """Build the vendor-agnostic UI `metrics` object from raw session usage and metadata"""
+    u = raw_usage if isinstance(raw_usage, Mapping) else None
+    has_usage = u is not None and any(u.get(k) is not None for k in _USAGE_PRESENT_KEYS)
+    if has_usage:
+        assert u is not None
+        raw_input = _nonneg_int(u.get("input"))
+        raw_cache_write = _nonneg_int(u.get("cache_write"))
+        raw_cache_read = _nonneg_int(u.get("cache_read"))
+        raw_output = _nonneg_int(u.get("output"))
+        uncached_input: int | None = raw_input + raw_cache_write
+        cached_input: int | None = raw_cache_read
+        total_input = uncached_input + cached_input
+        cache_hit_rate: float | None = (
+            None if total_input == 0 else round(cached_input / total_input, 4)
+        )
+        output: int | None = raw_output
+        context_now = _opt_int(u.get("context_now"))
+        api_calls = _opt_int(u.get("api_calls"))
+        breakdown: dict[str, int | None] | None = (
+            {"input": raw_input, "cache_write": raw_cache_write,
+             "cache_write_5m": _opt_int(u.get("cache_write_5m")),
+             "cache_write_1h": _opt_int(u.get("cache_write_1h"))}
+            if explicit_cache_write or raw_cache_write > 0 else None
+        )
+    else:
+        uncached_input = cached_input = output = context_now = api_calls = None
+        cache_hit_rate = None
+        breakdown = None
+
+    ctx_start = _opt_int(start_context) if per_call else None
+    ctx_target = _opt_int(start_context_target)
+    ctx_current = context_now if per_call else None
+    over_target = bool(
+        per_call and ctx_start is not None and ctx_target is not None and ctx_start > ctx_target
+    )
+    context: dict[str, Any] = {
+        "available": per_call,
+        "start": ctx_start,
+        "target": ctx_target,
+        "current": ctx_current,
+        "over_target": over_target,
+    }
+    if per_call:
+        wake: dict[str, Any] = {
+            "mode": "per_call",
+            "calls": _opt_int(last_wake_calls),
+            "reads": _opt_int(last_wake_reads),
+            "total_calls": api_calls,
+            "turns": None,
+            "last_turn_tokens": None,
+        }
+    else:
+        wake = {
+            "mode": "per_turn",
+            "calls": None,
+            "reads": None,
+            "total_calls": None,
+            "turns": api_calls,
+            "last_turn_tokens": context_now,
+        }
+    return {
+        "usage_scope": "session",
+        "has_usage": has_usage,
+        "uncached_input": uncached_input,
+        "cached_input": cached_input,
+        "cache_hit_rate": cache_hit_rate,
+        "output": output,
+        "context_now": context_now,
+        "cache_write_breakdown": breakdown,
+        "resumes": resumes if isinstance(resumes, int) and not isinstance(resumes, bool) else 0,
+        "respawns": (respawns if isinstance(respawns, int) and not isinstance(respawns, bool)
+                     else 0),
+        "context": context,
+        "wake": wake,
+    }
+
+
+def _adapter_or_none(name: str | None) -> Vendor | None:
+    found = REGISTERED.get(name or DEFAULT)
+    return None if found is None else found()
+
+
+def reporting_capabilities(name: str | None) -> dict[str, bool]:
+    """The UI/reporting capabilities for `name` (defaults to `DEFAULT`; an unregistered or
+    unknown vendor like `codex` falls back to sensible defaults without raising)"""
+    v = _adapter_or_none(name)
+    if v is not None:
+        return v.reporting_capabilities()
+    return {"per_call_usage": per_call_usage(name), "explicit_cache_write": False}
+
+
+def normalize_usage(name: str | None, raw_usage: Mapping[str, Any] | None, *,
+                    start_context: int | None = None,
+                    start_context_target: int | None = None,
+                    last_wake_calls: int | None = None,
+                    last_wake_reads: int | None = None,
+                    resumes: int = 0,
+                    respawns: int = 0) -> dict[str, Any]:
+    """Normalize a session's raw usage through `name`'s vendor adapter, or sensible defaults
+    when `name` is not registered on this install (e.g. `codex` or a future vendor)"""
+    v = _adapter_or_none(name)
+    if v is not None:
+        return v.normalize_usage(
+            raw_usage,
+            start_context=start_context,
+            start_context_target=start_context_target,
+            last_wake_calls=last_wake_calls,
+            last_wake_reads=last_wake_reads,
+            resumes=resumes,
+            respawns=respawns,
+        )
+    caps = reporting_capabilities(name)
+    return _normalize_usage(
+        raw_usage,
+        per_call=caps["per_call_usage"],
+        explicit_cache_write=caps["explicit_cache_write"],
+        start_context=start_context,
+        start_context_target=start_context_target,
+        last_wake_calls=last_wake_calls,
+        last_wake_reads=last_wake_reads,
+        resumes=resumes,
+        respawns=respawns,
+    )
 
 
 #: The CLI each known vendor runs (doctor looks for it on PATH, registered or not)

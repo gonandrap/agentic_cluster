@@ -64,7 +64,12 @@ def test_the_interface_holds_only_what_the_core_calls():
                        "compose", "trust", "untrust", "ensure_trusted", "start", "resume",
                        "settings_carried", "stop", "remove", "roster", "classify",
                        "doctor", "role_model", "background_wait", "live_resume",
+                       "reports_per_call_usage", "explicit_cache_write",
+                       "reporting_capabilities", "normalize_usage",
                        "facts", "pending_pauses", "pause_taken", "verification"}
+    for name in vendors.names():
+        v = vendors.get(name)
+        assert v.reports_per_call_usage == vendors.per_call_usage(name)
 
 
 def test_claude_adapter_is_todays_behaviour(tmp_path):
