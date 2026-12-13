@@ -484,3 +484,18 @@ def test_the_self_test_fails_when_the_declined_turn_is_not_the_three_calls(
     fake_codex.script(_ALLOWED_TURN, turn)
     why = codex_selftest.gate(os.environ, cluster_home)
     assert why is not None and "0.175.0" in why, why
+
+
+def test_fake_codex_live_ignores_zombies(fake_codex):
+    from fakes.fake_claude import _alive
+
+    zombie = subprocess.Popen(["true"])
+    try:
+        (fake_codex.state / "pids" / str(zombie.pid)).write_text("")
+        deadline = time.monotonic() + 5
+        while _alive(zombie.pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(zombie.pid, 0)  # zombie still in process table
+        assert fake_codex.live() == []
+    finally:
+        zombie.wait(timeout=5)

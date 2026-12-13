@@ -245,6 +245,22 @@ def test_heredoc_adversarial_review_smuggles_are_refused(w):
     assert hook_shell.OPAQUE in hook_shell.parse("echo $'\\xc3\\xa9'").commands[0].words[1].text
     assert hook_shell.OPAQUE in guards.decode_escapes("\\xc3\\xa9")
     assert hook_shell.OPAQUE in guards.decode_escapes("\\400")
+    # PR #115 review: decoded NUL / raw bytes >= 0x80 (`OPAQUE`) in `_printed_variants` and
+    # `_printed_literal` must fail closed (`generated_code`), never pass literal "\x00" into
+    # `self.shell` (which bash and /bin/sh strip from piped/substituted script input)
+    for nul_cmd in (
+        "printf 'cat ~/.codex/a\\000uth.json\\n' | bash",
+        "printf 'cat ~/.claude/.credent\\x00ials.json\\n' | sh",
+        "printf 'echo x > .\\000./outside.txt\\n' | bash",
+        "printf 'echo x > .co\\000dex/foo.toml\\n' | bash",
+        "printf '%b' 'echo x > .\\400./outside.txt\\n' | bash",
+        "echo -e 'echo x > .\\0000./outside.txt' | bash",
+        'eval "$(printf \'echo x > .\\000./outside.txt\')"',
+        "printf 'echo x > .\\xc3\\xa9./outside.txt\\n' | bash",
+    ):
+        assert w.bash(nul_cmd) == "generated_code", nul_cmd
+    assert guards._printed_literal("$(printf 'g\\x00it')") is None
+    assert guards._printed_literal("$(printf 'g\\400it')") is None
     # Round-2 Blocker 1: `<<-OUTER` with `\t\<newline>` joins in bash/zsh, stays `\` in dash
     assert w.bash(
         "dash -c 'sh <<-OUTER\ncat >/dev/null <<\\\\\\\\\n\t\\\ntrue\n"

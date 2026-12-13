@@ -2214,7 +2214,7 @@ def _printf(fmt: str, args: list[str], *, octal_zero: bool = True) -> str | None
     dynamic `*`, positional `%n$`, `\\c` in format, precision on `%b`/`%c`/`%q`, control chars
     in `%q`, unsupported `%` specifiers, or output exceeding `_MAX_PRINTF_OUT`"""
     decoded, fmt_stopped = _decode_escapes_inner(fmt, printf_fmt=True)
-    if fmt_stopped or re.search(r"%[1-9]\d*\$", decoded):
+    if fmt_stopped or OPAQUE in decoded or re.search(r"%[1-9]\d*\$", decoded):
         return None
     matches = list(_FMT_SPEC.finditer(decoded))
     has_conv = any(m.group(1) != "%" for m in matches)
@@ -2256,6 +2256,8 @@ def _printf(fmt: str, args: list[str], *, octal_zero: bool = True) -> str | None
                 if prec is not None:
                     return None  # bash/zsh ignore precision on %b
                 val, stopped = _decode_escapes_inner(value, octal_zero=octal_zero)
+                if OPAQUE in val:
+                    return None
             elif conv == "s":
                 val = value[:prec] if prec is not None else value
             elif conv == "c":
@@ -2658,10 +2660,10 @@ def _printed_variants(cmd: Command, line_src: str = "") -> list[str] | None:
             result = [""]
         else:
             p0 = _printf(args[0], args[1:], octal_zero=True)
-            if p0 is None:
-                return None
             p1 = _printf(args[0], args[1:], octal_zero=False)
-            result = list(dict.fromkeys([p0, *([p1] if p1 is not None else [])]))
+            if p0 is None or p1 is None:
+                return None
+            result = list(dict.fromkeys([p0, p1]))
     elif prog == "cat" and not args and cmd.heredocs:
         if any(r.op == ">&" for r in cmd.redirects):
             return None
@@ -2671,7 +2673,7 @@ def _printed_variants(cmd: Command, line_src: str = "") -> list[str] | None:
         if nonstdin:
             return None
         result = [cmd.heredocs[0] + "\n"]
-    if result is None:
+    if result is None or any(OPAQUE in s for s in result):
         return None
     return list(dict.fromkeys(["", *result])) if has_out_redir else result
 
@@ -2688,7 +2690,7 @@ def _printed_literal(raw: str) -> str | None:
     out = _PRINT_SUB.sub(lambda m: decode_escapes(
         m.group(2) if m.group(2) is not None else m.group(4)), raw)
     out = out.replace('"', "").replace("'", "")
-    return None if re.search(r"[$`\\]", out) else out
+    return None if OPAQUE in out or re.search(r"[$`\\]", out) else out
 
 
 def _option_values(args: list[Word], names: tuple[str, ...]) -> list[Word]:

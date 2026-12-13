@@ -98,6 +98,8 @@ class Codex(Vendor):
     efforts = EFFORTS
     background_wait = False
     live_resume = True
+    reports_per_call_usage = False
+    explicit_cache_write = False
 
     # what the guard keeps every session from: `harness.VENDOR_FACTS["codex"]` (`facts`),
     # data on the guard's path; `codex.CLI`, `STATE_DIR` and `LOGIN_FILE` must agree with it

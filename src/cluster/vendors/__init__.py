@@ -62,8 +62,9 @@ class Vendor(ABC):
     #: Whether a live, idle session takes a resume's message as it runs (agy's holder: an
     #: inbox). False (Claude): a resume first stops the session's process
     live_resume: bool = False
-    #: Whether the CLI reports usage per model call (Claude, default). False (agy): one sum per
-    #: prompt/turn, so per-call start context and wake call counts are unavailable
+    #: Whether the CLI reports usage per model call (Claude, default). False (agy, codex): one
+    #: sum per prompt/turn in the transcript, so per-call start context and wake call counts
+    #: are unavailable
     reports_per_call_usage: bool = True
     #: Whether the vendor reports explicit cache-creation tokens (`cache_write`, optional 5m/1h
     #: split) distinct from plain uncached input (True for Claude; False for implicit-cache
@@ -244,11 +245,12 @@ def get(name: str | None) -> Vendor:
     return found()
 
 
-#: The vendors whose CLI reports usage once per prompt, never per model call (agy's ACP: one
-#: sum per turn). Their sessions have no first call's reads (`start_context`), no calls per
-#: wake and no price: shown `n/a`, never a turn's sum passed off as one call's. Plain data, so
-#: a store read without the adapter (the UI, a report) knows it
-PER_TURN_USAGE = frozenset({"agy"})
+#: The vendors whose transcript records usage once per turn, never per model call (agy's ACP
+#: and codex's holder: one sum per turn). Their sessions have no first call's reads
+#: (`start_context`), no calls per wake and no price: shown `n/a`, never a turn's sum passed
+#: off as one call's. Plain data, so a store read without the adapter (the UI, a report) knows
+#: it
+PER_TURN_USAGE = frozenset({"agy", "codex"})
 
 
 def per_call_usage(name: str | None) -> bool:
@@ -360,7 +362,7 @@ def _adapter_or_none(name: str | None) -> Vendor | None:
 
 def reporting_capabilities(name: str | None) -> dict[str, bool]:
     """The UI/reporting capabilities for `name` (defaults to `DEFAULT`; an unregistered or
-    unknown vendor like `codex` falls back to sensible defaults without raising)"""
+    unknown vendor falls back to sensible defaults without raising)"""
     v = _adapter_or_none(name)
     if v is not None:
         return v.reporting_capabilities()
@@ -375,7 +377,7 @@ def normalize_usage(name: str | None, raw_usage: Mapping[str, Any] | None, *,
                     resumes: int = 0,
                     respawns: int = 0) -> dict[str, Any]:
     """Normalize a session's raw usage through `name`'s vendor adapter, or sensible defaults
-    when `name` is not registered on this install (e.g. `codex` or a future vendor)"""
+    when `name` is not registered on this install (e.g. a future vendor)"""
     v = _adapter_or_none(name)
     if v is not None:
         return v.normalize_usage(
