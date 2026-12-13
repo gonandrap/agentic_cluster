@@ -803,3 +803,73 @@ def test_an_array_holding_agys_login_is_refused(cluster_home, vendor, command):
     session, whatever its vendor"""
     s = spec(cluster_home)
     assert _bash(s, command, vendor) is not None, command
+
+
+def test_hook_answer_normalizes_root_conversation_id_and_restricts_child(cluster_home, conn):
+    """S8: `agy._hook_answer` normalizes `session_id` to `rootConversationId` while carrying
+    a child marker when `conversationId != rootConversationId`, refusing mutating cluster
+    verbs, allowing `cluster status`, and letting allowed recorded verbs authenticate against
+    the parent row without `forged_session`."""
+    import rows
+
+    from cluster import db, identity
+
+    s = spec(cluster_home)
+    Path(s["cwd"]).mkdir(parents=True, exist_ok=True)
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    parent_conv = "11111111-1111-1111-1111-111111111111"
+    child_conv = "22222222-2222-2222-2222-222222222222"
+    rows.order(conn, "o-1", state="running", cluster_id=CID)
+    rows.session(conn, SID, "working", task_id="t-1", role="worker")
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET claude_session_id = ?, cwd = ? WHERE session_id = ?",
+                     (parent_conv, s["cwd"], SID))
+
+    flags = ["--home", s["cluster_home"], "--session", SID, "--role", s["role"], "--branch",
+             s["branch"], "--user-home", s["user_home"], "--dir", s["dir"]]
+
+    def decide(conv: str, root: str | None, tool: str, args: dict, call_id: str) -> dict:
+        body: dict = {"hookEventName": "PreToolUse", "conversationId": conv, "cwd": s["cwd"],
+                      "toolCall": {"id": call_id, "name": tool, "args": args}}
+        if root is not None:
+            body["rootConversationId"] = root
+        return json.loads(agy.hook_decide(flags, json.dumps(body)))
+
+    # Child mutating cluster verbs are refused with subagent_verb_refused
+    for i, cmd in enumerate(["cluster delivered --pr 1", "cluster ask 'q?'",
+                             "cluster send lead 'hi'", "cluster complete --summary x",
+                             "cluster task new --title t --brief b", "cluster review 1 --pass"]):
+        ans = decide(child_conv, parent_conv, "run_command", {"CommandLine": cmd}, f"c-ref-{i}")
+        assert ans["decision"] == "deny" and "subagent_verb_refused" in ans["reason"], (cmd, ans)
+
+    # Child read-only cluster status is allowed
+    ans = decide(child_conv, parent_conv, "run_command", {"CommandLine": "cluster status"},
+                 "c-status")
+    assert ans["decision"] == "force_ask", ans
+
+    # Child write inside wt is allowed; write outside wt is denied
+    ans_in = decide(child_conv, parent_conv, "write_file",
+                    {"Path": f"{s['cwd']}/child.py", "Content": "x"}, "c-w-in")
+    assert ans_in["decision"] == "force_ask", ans_in
+    ans_out = decide(child_conv, parent_conv, "write_file",
+                     {"Path": "/etc/outside.txt", "Content": "x"}, "c-w-out")
+    assert ans_out["decision"] == "deny" and "write_outside" in ans_out["reason"], ans_out
+
+    # Child allowed recorded verb records parent rootConversationId -> no forged_session
+    ans_learn = decide(child_conv, parent_conv, "run_command",
+                       {"CommandLine": "cluster learning 'from child'"}, "c-learn")
+    assert ans_learn["decision"] == "force_ask", ans_learn
+    rec = conn.execute("SELECT claude_session_id, session_id FROM verb_calls"
+                       " WHERE tool_use_id = 'c-learn'").fetchone()
+    assert (rec["claude_session_id"], rec["session_id"]) == (parent_conv, SID)
+    env = agy.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"])
+    caller = identity.authenticate(conn, "learning", ["from child"], env, cwd=s["cwd"])
+    assert caller.session_id == SID
+
+    # Parent (same rootConversationId == conversationId) still calls cluster delivered freely
+    ans_parent = decide(parent_conv, parent_conv, "run_command",
+                        {"CommandLine": "cluster delivered --pr 9"}, "c-deliv")
+    assert ans_parent["decision"] == "force_ask", ans_parent
+    rec_p = conn.execute("SELECT claude_session_id FROM verb_calls"
+                         " WHERE tool_use_id = 'c-deliv'").fetchone()
+    assert rec_p["claude_session_id"] == parent_conv
