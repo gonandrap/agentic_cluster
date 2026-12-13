@@ -5,6 +5,7 @@ input to a running process, a tool the cluster never allows, other requests)"""
 
 import json
 import os
+import queue
 import shlex
 import signal
 import subprocess
@@ -918,3 +919,212 @@ def test_an_own_ref_made_a_symref_mid_turn_is_tampering(cluster_home, fake_codex
         fake_codex.act(r.conv, {"item": "webSearch"}, wait=False)
         r.failed("codex_unguarded_tool_call")
         assert "not an object id" in r.state["tree_tampered"]
+
+
+# -- review regressions: setup abort, ended/stop open-turn & grant checks, child_groups reset
+
+
+class _StubProc:
+    pid = -1
+    stdin = None
+
+    def poll(self) -> int | None:
+        return None
+
+    def wait(self, _timeout: float) -> int:
+        return 0
+
+
+class _StubRpc:
+    """In-process stand-in for `Rpc` to drive `call()`, `ended()`, and `stop()` deterministically"""
+
+    def __init__(self, messages: list[Any], *, fail_requests: bool = False) -> None:
+        self.p = _StubProc()
+        self.inbox: queue.Queue[Any] = queue.Queue()
+        for m in messages:
+            self.inbox.put(m)
+        self.partial_since: float | None = None
+        self.next_id = 0
+        self.sent: list[dict[str, Any]] = []
+        self.killed = False
+        self.closed = False
+        self.fail_requests = fail_requests
+
+    def running(self) -> bool:
+        return not (self.killed or self.closed)
+
+    def send(self, obj: dict[str, Any]) -> None:
+        self.sent.append(obj)
+
+    def request(self, method: str, params: dict[str, Any]) -> int:
+        if self.fail_requests:
+            raise codex_holder.Failure("codex_exited", "codex is gone (BrokenPipeError)")
+        self.next_id += 1
+        self.sent.append({"id": self.next_id, "method": method, "params": params})
+        return self.next_id
+
+    def close(self) -> None:
+        self.closed = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _bare_holder(cluster_home: Path) -> tuple[codex_holder.Holder, Path]:
+    s = spec(cluster_home)
+    Path(s["cwd"]).mkdir(parents=True, exist_ok=True)
+    d = Path(s["dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    holder.write_json(d / "launch.json", s)
+    holder.write_json(d / "state.json", {})
+    return codex_holder.Holder(d), d
+
+
+def test_call_aborts_immediately_on_reader_failure_or_stop_during_setup(cluster_home):
+    """Finding 1a: a ReaderFailure (no trailing None) or SIGTERM / stop file during setup
+    aborts `call()` right away instead of spinning for SETUP_TIMEOUT_S (90s)"""
+    # ReaderFailure during initialize
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([codex_holder.ReaderFailure("codex_malformed_request", "bad utf-8")])  # type: ignore[assignment]
+    began = time.monotonic()
+    with pytest.raises(codex_holder._Abort):
+        h.call("initialize", {})
+    assert time.monotonic() - began < 2.0
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+    assert "later_failures" not in h.state
+    assert "ready_at" not in h.state and "conversation_id" not in h.state
+
+    # SIGTERM (`h.stopping = True`) during setup
+    h2, _d2 = _bare_holder(cluster_home)
+    h2.rpc = _StubRpc([])  # type: ignore[assignment]
+    h2.stopping = True
+    began = time.monotonic()
+    with pytest.raises(codex_holder.Failure) as e:
+        h2.call("initialize", {})
+    assert e.value.code == "start_failed"
+    assert time.monotonic() - began < 2.0
+
+    # `stop` file during setup
+    h3, d3 = _bare_holder(cluster_home)
+    h3.rpc = _StubRpc([])  # type: ignore[assignment]
+    (d3 / "stop").write_text("")
+    began = time.monotonic()
+    with pytest.raises(codex_holder.Failure) as e3:
+        h3.call("initialize", {})
+    assert e3.value.code == "start_failed"
+    assert time.monotonic() - began < 2.0
+
+
+def test_call_never_returns_buffered_reply_after_malformed_message_in_setup(cluster_home):
+    """Finding 1b: if Codex emits a malformed message followed by the setup reply in the same
+    read, `call()` aborts on the failure and never returns the reply to `setup()`"""
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([  # type: ignore[assignment]
+        {"method": "item/started", "params": ["bad-shape"]},
+        {"id": 1, "result": {"thread": {"id": "th-1", "path": "/tmp/r"},
+                             "approvalPolicy": "untrusted",
+                             "activePermissionProfile": {"id": "cluster"}}},
+    ])
+    with pytest.raises(codex_holder._Abort):
+        h.call("thread/start", {})
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+    assert "conversation_id" not in h.state
+    assert "ready_at" not in h.state
+    assert h.state.get("status") != "idle"
+
+
+@pytest.mark.parametrize("tamper", ["symref", "symlink"])
+def test_ended_catches_grant_tampering_when_codex_exits_mid_turn(cluster_home, tmp_path,
+                                                                 tamper):
+    """Finding 2a: if an accepted tool tampers with the granted git dir or writes a symref
+    into the own branch ref and Codex exits before item/completed or turn/completed, `ended()`
+    still pauses with `codex_tree_tampered` and records `tree_tampered`"""
+    r = Run(cluster_home, None)
+    clone = _real_worktree(r)
+    d = r.d
+    d.mkdir(parents=True, exist_ok=True)
+    holder.write_json(d / "launch.json", r.spec)
+    holder.write_json(d / "state.json", {})
+    h = codex_holder.Holder(d)
+    h.grant = codex.own_git_dir(r.spec)
+    h.started = True
+    h.tid = "th-1"
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.turn = {"id": "turn-1", "items": {}, "usage": {}, "text": [], "failure": None}
+
+    if tamper == "symref":
+        ref = clone / ".git" / "refs" / "heads" / Path(str(r.spec["branch"]))
+        ref.write_text(f"ref: refs/heads/work/{CID}/t-0000beef\n")
+    else:
+        _swap_for_link(clone, tmp_path)
+
+    h.ended("codex_exited", "codex exited (1)")
+    assert h.state["failure"]["code"] == "codex_tree_tampered"
+    assert h.state.get("tree_tampered")
+    assert h.state["tools_unverified"] == "codex_tools_unverified"
+
+
+@pytest.mark.parametrize("case", ["unguarded_id_none", "unguarded_exited_on_interrupt",
+                                  "symref_on_stop"])
+def test_stop_checks_open_turn_and_grant_when_turn_never_completes(cluster_home, monkeypatch,
+                                                                   case):
+    """Finding 2b: when `stop()` runs on stop file / SIGTERM and an open turn never emits
+    `turn/completed` (turn id still None, codex exited during interrupt, or interrupt timed
+    out), `stop()` still checks `self.turn` items and `grant_changed()`"""
+    monkeypatch.setattr(codex_holder, "INTERRUPT_WAIT_S", 0.15)
+    r = Run(cluster_home, None)
+    clone = _real_worktree(r)
+    d = r.d
+    d.mkdir(parents=True, exist_ok=True)
+    holder.write_json(d / "launch.json", r.spec)
+    holder.write_json(d / "state.json", {})
+    h = codex_holder.Holder(d)
+    h.grant = codex.own_git_dir(r.spec)
+    h.started = True
+    h.tid = "th-1"
+
+    if case == "unguarded_id_none":
+        h.rpc = _StubRpc([])  # type: ignore[assignment]
+        h.turn = {"id": None, "items": {
+            "call_1": {"type": "commandExecution", "status": "inProgress"},
+        }, "usage": {}, "text": [], "failure": None}
+        h.stop()
+        assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+    elif case == "unguarded_exited_on_interrupt":
+        h.rpc = _StubRpc([], fail_requests=True)  # type: ignore[assignment]
+        h.turn = {"id": "turn-1", "items": {
+            "call_2": {"type": "commandExecution", "status": "inProgress"},
+        }, "usage": {}, "text": [], "failure": None}
+        h.stop()
+        assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+    else:
+        h.rpc = _StubRpc([], fail_requests=True)  # type: ignore[assignment]
+        h.turn = {"id": "turn-1", "items": {}, "usage": {}, "text": [], "failure": None}
+        ref = clone / ".git" / "refs" / "heads" / Path(str(r.spec["branch"]))
+        ref.write_text(f"ref: refs/heads/work/{CID}/t-0000beef\n")
+        h.stop()
+        assert h.state["failure"]["code"] == "codex_tree_tampered"
+        assert "not an object id" in h.state["tree_tampered"]
+
+
+def test_resumed_holder_clears_prior_child_groups_in_state(cluster_home, fake_codex):
+    """Finding 3: after `setup()` reaps a prior holder, `child_groups` in `state.json` is
+    reset to `[]` so dead PGIDs (including `[pgid, None]`) are never retained into a later
+    `reap_child`"""
+    r = Run(cluster_home, fake_codex)
+    r.start()
+    r.wait(lambda: r.state.get("conversation_id") and r.state.get("status") == "busy")
+    pid = _running(r, fake_codex)
+    assert r.state.get("child_groups")
+    os.kill(int(r.state["pid"]), signal.SIGKILL)
+    r.wait(lambda: not holder.alive(r.d))
+    # Also simulate a prior entry whose leader had already exited (`[pgid, None]`)
+    st = r.state
+    st["child_groups"] = [*st["child_groups"], [999999, None]]
+    holder.write_json(r.d / "state.json", st)
+
+    _deliver(r.d, "resumed without spawning tools")
+    r.wait(lambda: _pid_dead(pid))
+    assert r.state["child_groups"] == []
+    r.end_turn()
+    assert r.state["child_groups"] == []

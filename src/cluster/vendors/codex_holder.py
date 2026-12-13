@@ -138,6 +138,10 @@ class Failure(Exception):
         self.code, self.detail = code, detail
 
 
+class _Abort(Exception):
+    """Setup stopped because `self.fail()` already recorded a failure and ended the server"""
+
+
 #: The longest line the reader takes from the app-server, and the deepest nesting it parses
 MAX_LINE = 16 << 20
 #: What the reader takes from the app-server's output per read
@@ -412,7 +416,7 @@ class Holder(holder.Base):
         self.sweep()
         # whatever failed first: a tree tampered with is on record before the supervisor's
         # own git runs in it (a reopen's `checkout -B` writes through a symref own ref)
-        if self.grant is not None:
+        if self.started or self.grant is not None:
             tampered = self.grant_changed()
             if tampered is not None:
                 self.save(tree_tampered=tampered[:300])
@@ -459,18 +463,29 @@ class Holder(holder.Base):
 
     # -- setup
 
+    def _check_setup_stop(self, where: str) -> None:
+        if not (self.stopping or (self.d / "stop").exists()):
+            return
+        if self.state.get("failure"):
+            raise _Abort
+        raise Failure("start_failed", f"{where}: holder stopping")
+
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """A setup request, answered while everything else is handled"""
         assert self.rpc is not None
         i = self.rpc.request(method, params)
         self.calls.add(i)
-        deadline = time.monotonic() + SETUP_TIMEOUT_S
-        while i not in self.waiting:
-            if time.monotonic() >= deadline:
-                raise Failure("start_failed", f"{method}: no answer from codex")
-            self.step(0.2)
-        msg = self.waiting.pop(i)
-        self.calls.discard(i)
+        try:
+            deadline = time.monotonic() + SETUP_TIMEOUT_S
+            while i not in self.waiting:
+                self._check_setup_stop(method)
+                if time.monotonic() >= deadline:
+                    raise Failure("start_failed", f"{method}: no answer from codex")
+                self.step(0.2)
+            self._check_setup_stop(method)
+            msg = self.waiting.pop(i)
+        finally:
+            self.calls.discard(i)
         if "error" in msg:
             raise Failure(_error_code(msg["error"]), f"{method}: {json.dumps(msg['error'])}")
         return msg.get("result") or {}
@@ -523,7 +538,7 @@ class Holder(holder.Base):
         self.roots = [r for r in (os.path.realpath(str(s["cwd"])), codex.session_tmp(s)) if r]
         self.since = time.time()
         self.save(tool_mark=self.mark, tool_roots=self.roots, tool_since=self.since,
-                  tools_unverified=None)
+                  tools_unverified=None, child_groups=[])
         env = app_server_env(s, home)
         env[holder.MARK_ENV] = self.mark
         with open(self.d / "codex.stderr", "ab") as stderr:
@@ -567,6 +582,7 @@ class Holder(holder.Base):
         if profile.get("id") != codex.PROFILE:
             raise Failure("codex_unverified", f"permission profile {profile!r}")
         self.model = str(s.get("model") or got.get("model") or "unknown")
+        self._check_setup_stop("setup")
         # the hook reads a call's workdir from the rollout (`codex.hook_decide`)
         self.save(conversation_id=self.tid, rollout=self.rollout, model=self.model,
                   status="idle",
@@ -619,7 +635,10 @@ class Holder(holder.Base):
             self.waiting[msg["id"]] = msg
 
     def run(self) -> None:
-        self.setup()
+        try:
+            self.setup()
+        except _Abort:
+            return
         self.started = True
         while not self.stopping:
             if (self.d / "stop").exists():
@@ -842,14 +861,26 @@ class Holder(holder.Base):
                 return failure
         return None
 
-    def ended(self, code: str, detail: str) -> None:
-        """The holder ends on a failure (the app-server exited, a setup that failed, an
-        error): a turn that was running is checked over what Codex reported so far, and its
-        verdict comes first; then this failure"""
+    def _check_turn_and_grant(self) -> tuple[str, str] | None:
+        """Check an unfinished turn's reported items and whether the granted git dir or own
+        branch ref was tampered with (once setup established the grant)"""
         if self.turn:
             failure = self.turn.get("failure") or self.check(self.turn)
             if failure is not None:
-                self.fail(*failure)
+                return failure
+        if self.started or self.grant is not None:
+            tampered = self.grant_changed()
+            if tampered is not None:
+                return "codex_tree_tampered", tampered
+        return None
+
+    def ended(self, code: str, detail: str) -> None:
+        """The holder ends on a failure (the app-server exited, a setup that failed, an
+        error): an unfinished turn and the grant are checked first, and their verdict comes
+        before this failure"""
+        failure = self._check_turn_and_grant()
+        if failure is not None:
+            self.fail(*failure)
         if code in PAUSING:
             self.fail(code, detail)
         else:
@@ -864,22 +895,42 @@ class Holder(holder.Base):
         if rpc is None or self._tools_ended:
             return
         try:
-            if self.turn and self.turn.get("id") and rpc.running():
-                rpc.request("turn/interrupt", {"threadId": self.tid,
-                                               "turnId": self.turn["id"]})
+            if self.turn and rpc.running():
+                sent_interrupt = False
+                if self.turn.get("id"):
+                    rpc.request("turn/interrupt", {"threadId": self.tid,
+                                                   "turnId": self.turn["id"]})
+                    sent_interrupt = True
                 deadline = time.monotonic() + INTERRUPT_WAIT_S
-                while self.turn and time.monotonic() < deadline and rpc.running():
+                while (self.turn and not self._tools_ended
+                       and time.monotonic() < deadline and rpc.running()):
                     self.step(0.1)
-            if self.tid and rpc.running():
+                    if not sent_interrupt and self.turn and self.turn.get("id") and rpc.running():
+                        rpc.request("turn/interrupt", {"threadId": self.tid,
+                                                       "turnId": self.turn["id"]})
+                        sent_interrupt = True
+            if self.tid and rpc.running() and not self._tools_ended:
                 rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
                 time.sleep(0.2)
         except (Failure, OSError, ValueError):
-            pass  # the app-server is gone: what it reported is checked by `main`
+            pass  # the app-server is gone: checked below before teardown finishes
+        if not self._tools_ended:
+            failure = self._check_turn_and_grant()
+            if failure is not None:
+                self.fail(*failure)
+                return
+        if self._tools_ended:
+            return
         self.track_tools()
         rpc.close()
         ok = self.kill_tool_groups()
         if not (self.sweep() and ok):
             self.save(tools_unverified="codex_tools_unverified")
+        # a tool may have tampered with the grant during polite shutdown before exit
+        if self.started or self.grant is not None:
+            tampered = self.grant_changed()
+            if tampered is not None:
+                self.fail("codex_tree_tampered", tampered)
 
 
 def _error_code(error: Any) -> str:
