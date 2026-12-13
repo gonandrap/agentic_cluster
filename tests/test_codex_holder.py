@@ -1128,3 +1128,288 @@ def test_resumed_holder_clears_prior_child_groups_in_state(cluster_home, fake_co
     assert r.state["child_groups"] == []
     r.end_turn()
     assert r.state["child_groups"] == []
+
+
+# -- review round 2 regressions: declined/empty id, id & hooks.log scoping, response shapes,
+#    inbox draining on exit/stop, multi-file & move PostToolUse
+
+
+def test_declined_second_request_on_accepted_item_never_masks_missing_hook(cluster_home):
+    """Round 2 #1: declining a second approval request (e.g. escalation with approvalId) for
+    an already-accepted item never exempts it from the hook-allow check"""
+    h, d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.rollout = str(d / "rollout.jsonl")
+    Path(h.rollout).write_text(json.dumps({
+        "type": "response_item",
+        "payload": {"type": "function_call", "name": "exec_command", "call_id": "c1",
+                    "arguments": json.dumps({"cmd": "echo hi"})},
+    }) + "\n")
+    h.turn_no = 1
+    h.hooks_mark[1] = 0
+    h.turn = {"id": "turn-1", "no": 1, "items": {
+        "c1": {"type": "commandExecution", "turn": 1, "command": "/bin/zsh -c 'echo hi'"},
+    }, "usage": {}, "text": [], "failure": None}
+    req = {"id": "r1", "method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "th-1", "turnId": "turn-1", "itemId": "c1",
+        "command": "/bin/zsh -c 'echo hi'", "cwd": h.spec["cwd"],
+    }}
+    h.on_request(req)
+    # Second request (escalation) is declined, while hooks.log has NO allow for c1
+    h.on_request({"id": "r2", "method": req["method"],
+                  "params": {**req["params"], "approvalId": "sub-1"}})
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "c1", "type": "commandExecution", "status": "declined",
+    }})
+    assert h.state["failure"]["code"] == "codex_hook_missing"
+
+
+def test_empty_item_id_declined_request_never_exempts_empty_item_completion(cluster_home):
+    """Round 2 #1: a declined approval request with missing/empty itemId never adds '' to
+    `self.declined`, and an item with missing/empty id always fails unguarded"""
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.turn = {"id": "turn-1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.on_request({"id": "r1", "method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "th-1", "turnId": "turn-1", "command": "/bin/zsh -c 'ls'",
+        "cwd": h.spec["cwd"],
+    }})
+    assert not any(iid == "" for _, iid, _ in h.declined)
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "", "type": "commandExecution", "status": "declined",
+    }})
+    assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+
+
+@pytest.mark.parametrize("same_turn", [True, False])
+def test_reused_item_id_within_or_across_turns_fails_unguarded(cluster_home, same_turn):
+    """Round 2 #2: an item id allowed and completed once cannot be reused unasked later in the
+    same turn or in a later turn"""
+    h, d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.hooks_mark[1] = 0
+    (d / "hooks.log").write_text("call_1\tBash\tallow\n")
+    h.allowed.add((1, "call_1", "commandExecution"))
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.on_note("item/started", {"threadId": "th-1", "item": {
+        "id": "call_1", "type": "commandExecution", "command": "/bin/zsh -c 'true'",
+    }})
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "call_1", "type": "commandExecution", "status": "completed",
+    }})
+    assert "failure" not in h.state
+
+    if not same_turn:
+        h.on_note("turn/completed", {"threadId": "th-1",
+                                     "turn": {"id": "t1", "status": "completed"}})
+        h.turn_no = 2
+        h.hooks_mark[2] = len(h._hook_entries())
+        h.turn = {"id": "t2", "no": 2, "items": {}, "usage": {}, "text": [], "failure": None}
+
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "call_1", "type": "commandExecution", "status": "completed",
+    }})
+    assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+
+
+def test_resumed_holder_ignores_prior_hooks_log_and_scopes_by_tool_kind(cluster_home):
+    """Round 2 #2: a new holder ignores stale `hooks.log` allows written by a prior holder,
+    and a `Bash` hook allow never satisfies a `fileChange` item with the same id"""
+    s = spec(cluster_home)
+    Path(s["cwd"]).mkdir(parents=True, exist_ok=True)
+    d = Path(s["dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    holder.write_json(d / "launch.json", s)
+    holder.write_json(d / "state.json", {})
+    # Stale allow from a prior holder process
+    (d / "hooks.log").write_text("call_1\tBash\tallow\n")
+
+    h = codex_holder.Holder(d)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.hooks_mark[1] = h.hooks_start
+    h.allowed.add((1, "call_1", "commandExecution"))
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "call_1", "type": "commandExecution", "status": "completed",
+    }})
+    assert h.state["failure"]["code"] == "codex_hook_missing"
+
+    # Wrong tool kind: Bash allow in current turn never satisfies a fileChange item
+    h2 = codex_holder.Holder(d)
+    h2.rpc = _StubRpc([])  # type: ignore[assignment]
+    h2.tid = "th-1"
+    h2.turn_no = 1
+    h2.hooks_mark[1] = h2.hooks_start
+    with open(d / "hooks.log", "a") as f:
+        f.write("call_2\tBash\tallow\n")
+    h2.allowed.add((1, "call_2", "fileChange"))
+    h2.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h2.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "call_2", "type": "fileChange", "status": "completed",
+    }})
+    assert h2.state["failure"]["code"] == "codex_hook_missing"
+
+
+@pytest.mark.parametrize("bad_msg", [
+    {"id": [7], "result": {}},
+    {"id": True, "result": {}},
+    {"id": False, "result": {}},
+    {"id": None, "result": {}},
+    {"result": {}},
+    {"id": 1, "result": "bad"},
+    {"id": 1, "result": [1]},
+    {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": "bad"}}},
+])
+def test_bad_response_shapes_and_token_usage_last_fail_malformed(cluster_home, bad_msg):
+    """Round 2 #3: unhashable/bool response ids, non-dict results, and non-dict
+    `tokenUsage.last` fail closed with pausing `codex_malformed_request` instead of raising
+    TypeError/AttributeError or matching request id 1 with True"""
+    assert codex_holder.malformed(bad_msg) is not None
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([bad_msg])  # type: ignore[assignment]
+    h.calls.add(1)
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.step(0.0)
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+    assert 1 not in h.waiting
+
+
+@pytest.mark.parametrize("res", [
+    {},
+    {"turn": "not-a-dict"},
+    {"turn": {}},
+    {"turn": {"id": ""}},
+    {"turn": {"id": 123}},
+])
+def test_turn_start_response_missing_or_bad_turn_id_fails_malformed(cluster_home, res):
+    """Round 2 #3: a `turn/start` response with missing/non-string/empty `turn.id` fails
+    immediately with `codex_malformed_request` rather than leaving `turn['id']` falsy"""
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([{"id": 5, "result": res}])  # type: ignore[assignment]
+    h.starting = 5
+    h.turn = {"id": None, "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.step(0.0)
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+
+
+def test_trust_hook_rejects_non_list_or_non_dict_data_as_malformed(cluster_home):
+    """Round 2 #3: malformed `hooks/list` payloads fail with pausing `codex_malformed_request`
+    instead of AttributeError/TypeError"""
+    for payload in ({"data": "bad"}, {"data": ["bad"]}, {"data": [{"hooks": "bad"}]},
+                    {"data": [{"hooks": [1]}]}):
+        h, d = _bare_holder(cluster_home)
+        h.rpc = _StubRpc([{"id": 1, "result": payload}])  # type: ignore[assignment]
+        with pytest.raises(codex_holder.Failure) as e:
+            h.trust_hook(d / "home")
+        assert e.value.code == "codex_malformed_request"
+
+
+@pytest.mark.parametrize("unread,expected", [
+    ({"method": "item/completed", "params": {"threadId": "th-1", "item": {
+        "id": "call_w", "type": "webSearch", "status": "completed"}}},
+     "codex_unguarded_tool_call"),
+    (codex_holder.ReaderFailure("codex_malformed_request", "truncated line"),
+     "codex_malformed_request"),
+])
+def test_ended_drains_unread_rpc_messages_before_recording_codex_exited(cluster_home, unread,
+                                                                        expected):
+    """Round 2 #4: if `prompt()` hits BrokenPipeError (`codex_exited`) while an unguarded
+    item or `ReaderFailure` is unread on `rpc.inbox`, `ended()` drains `rpc.inbox` first so
+    the pausing failure wins over `codex_exited`"""
+    h, _d = _bare_holder(cluster_home)
+    rpc = _StubRpc([unread, None])
+    rpc.closed = True  # simulate exited child
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.ended("codex_exited", "codex is gone (BrokenPipeError)")
+    assert h.state["failure"]["code"] == expected
+
+
+def test_stop_drains_queued_messages_after_rpc_exited(cluster_home):
+    """Round 2 #4: `stop()` drains `rpc.inbox` even when `rpc.running()` is already False
+    (both for an open turn's queued usage+completion and for a late/unguarded item when idle)"""
+    # (a) Open turn with queued usage + turn/completed after rpc exited
+    h, _d = _bare_holder(cluster_home)
+    rpc = _StubRpc([
+        {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": "th-1",
+            "tokenUsage": {"last": {"inputTokens": 40, "cachedInputTokens": 10,
+                                    "outputTokens": 7}},
+        }},
+        {"method": "turn/completed", "params": {
+            "threadId": "th-1", "turn": {"id": "t1", "status": "completed"},
+        }},
+        None,
+    ])
+    rpc.closed = True
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.model = "gpt-test"
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": ["done"], "failure": None}
+    h.stop()
+    assert "failure" not in h.state
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    assist = [r for r in rows if r["type"] == "assistant"]
+    assert assist and assist[-1]["message"]["usage"]["output_tokens"] == 7
+
+    # (b) Idle holder with queued ReaderFailure after rpc exited
+    h2, _d2 = _bare_holder(cluster_home)
+    rpc2 = _StubRpc([codex_holder.ReaderFailure("codex_malformed_request", "half line")])
+    rpc2.closed = True
+    h2.rpc = rpc2  # type: ignore[assignment]
+    h2.tid = "th-1"
+    h2.stop()
+    assert h2.state["failure"]["code"] == "codex_malformed_request"
+
+
+def test_post_tool_reports_all_patch_paths_moves_seen_fallback_and_bad_shapes(cluster_home,
+                                                                              monkeypatch):
+    """Round 2 #5: `post_tool` passes every change path and `kind.move_path` to `PostToolUse`,
+    falls back to `seen['changes']` when `item/completed` omits `changes`, and ignores
+    malformed `changes` without raising AttributeError"""
+    h, _d = _bare_holder(cluster_home)
+    h.tid = "th-1"
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_hook(_sid: str | None, event: str, extra: dict[str, Any]) -> str:
+        assert event == "PostToolUse"
+        recorded.append((extra["tool_name"], extra["tool_input"]))
+        return ""
+
+    monkeypatch.setattr(h, "hook", fake_hook)
+
+    # Multi-file patch with a move_path
+    changes = [
+        {"path": "/wt/a.txt", "kind": {"type": "add"}},
+        {"path": "/wt/b.txt", "kind": {"type": "update", "move_path": "/wt/c.txt"}},
+        {"path": "/wt/d.txt", "kind": {"type": "delete"}},
+    ]
+    h.post_tool({"id": "p1", "type": "fileChange", "changes": changes})
+    assert recorded == [
+        ("Write", {"file_path": "/wt/a.txt"}),
+        ("Write", {"file_path": "/wt/b.txt"}),
+        ("Write", {"file_path": "/wt/c.txt"}),
+        ("Write", {"file_path": "/wt/d.txt"}),
+    ]
+
+    # item/completed omits changes -> falls back to seen['changes']
+    recorded.clear()
+    h.post_tool({"id": "p2", "type": "fileChange"}, seen={"changes": changes[:2]})
+    assert recorded == [
+        ("Write", {"file_path": "/wt/a.txt"}),
+        ("Write", {"file_path": "/wt/b.txt"}),
+        ("Write", {"file_path": "/wt/c.txt"}),
+    ]
+
+    # Malformed changes shapes never raise AttributeError
+    for bad in ([1], "x", [{"path": 123, "kind": "bad"}]):
+        recorded.clear()
+        h.post_tool({"id": "p3", "type": "fileChange", "changes": bad})
+        assert recorded == [("Write", {"file_path": ""})]

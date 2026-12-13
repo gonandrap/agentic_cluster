@@ -97,11 +97,17 @@ OBJECT_PARAMS = ("item", "turn", "tokenUsage")
 
 def malformed(msg: Mapping[str, Any]) -> str | None:
     """THE shape check, at the single reader, before any handler reads the message: why it is
-    not one the holder can read, or None. A request's or a notification's `method` a string,
-    a request's `id` a string or an integer, `params` absent or an object, and its
-    `OBJECT_PARAMS` absent or objects"""
+    not one the holder can read, or None. A response's `id` is a string or an integer (never a
+    bool) and its `result` absent or an object; a request's or a notification's `method` a
+    string, a request's `id` a string or an integer, `params` absent or an object, its
+    `OBJECT_PARAMS` absent or objects, and `params.tokenUsage.last` absent or an object"""
     if "method" not in msg:
-        return None  # an answer: matched by its id, read by the request's owner
+        if "id" not in msg or isinstance(msg["id"], bool) \
+                or not isinstance(msg["id"], (str, int)):
+            return f"response: id is a {type(msg.get('id')).__name__}"
+        if msg.get("result") is not None and not isinstance(msg["result"], dict):
+            return f"response: result is a {type(msg['result']).__name__}"
+        return None
     if not isinstance(msg["method"], str):
         return f"method is a {type(msg['method']).__name__}"
     if "id" in msg and (isinstance(msg["id"], bool) or not isinstance(msg["id"], (str, int))):
@@ -114,6 +120,9 @@ def malformed(msg: Mapping[str, Any]) -> str | None:
     for k in OBJECT_PARAMS:
         if params.get(k) is not None and not isinstance(params[k], dict):
             return f"{msg['method']}: params.{k} is a {type(params[k]).__name__}"
+    tu = params.get("tokenUsage")
+    if isinstance(tu, dict) and tu.get("last") is not None and not isinstance(tu["last"], dict):
+        return f"{msg['method']}: params.tokenUsage.last is a {type(tu['last']).__name__}"
     return None
 
 
@@ -345,6 +354,29 @@ def app_server_env(spec: Mapping[str, Any], home: Path) -> dict[str, str]:
     return env
 
 
+#: Item type -> PreToolUse tool name logged in `hooks.log` (`codex.py`)
+_ITEM_HOOK_TOOL = {"commandExecution": codex.SHELL_TOOL, "fileChange": codex.PATCH_TOOL}
+
+
+def _change_paths(changes: Any) -> list[str]:
+    """Every path a `fileChange` item touched (`path` and any `kind.move_path`), deduplicated
+    in order; malformed entries are ignored rather than raising"""
+    if not isinstance(changes, list):
+        return []
+    out: list[str] = []
+    for c in changes:
+        if not isinstance(c, dict):
+            continue
+        p = c.get("path")
+        if isinstance(p, str) and p and p not in out:
+            out.append(p)
+        kind = c.get("kind")
+        mp = kind.get("move_path") if isinstance(kind, dict) else None
+        if isinstance(mp, str) and mp and mp not in out:
+            out.append(mp)
+    return out
+
+
 class Holder(holder.Base):
     pausing = PAUSING
     name = "codex-holder"
@@ -359,11 +391,19 @@ class Holder(holder.Base):
         self.calls: set[int] = set()  # setup requests whose answers `call` waits for
         self.steering: dict[int, str] = {}  # turn/steer requests not answered yet: their text
         self.turn: dict[str, Any] = {}  # the running turn; {} between turns
+        self.turn_no = 0
         self.starting: int | None = None  # a turn/start not answered yet
         self.grant: str | None = None  # the git dir the profile grants (`codex.own_git_dir`)
-        # every approval the holder answered, by item id, for the session's life
-        self.allowed: set[str] = set()
-        self.declined: set[str] = set()
+        # every approval answered by `(turn_no, item_id, item_kind)`, plus item ids answered
+        # or completed in this holder (never reused across calls or turns)
+        self.allowed: set[tuple[int, str, str]] = set()
+        self.declined: set[tuple[int, str, str]] = set()
+        self.answered_ids: set[str] = set()
+        self.completed_ids: set[str] = set()
+        # `hooks.log` entry offset at holder start and per turn: prior holders' and prior
+        # turns' entries never satisfy a later call
+        self.hooks_start = len(self._hook_entries())
+        self.hooks_mark: dict[int, int] = {}
         # the tool process groups seen below the app-server: pgid -> its leader's start time
         self.tool_groups: dict[int, str | None] = {}
         self.tracked_at = 0.0
@@ -372,6 +412,19 @@ class Holder(holder.Base):
         self.roots: list[str] = []
         self.since: float | None = None
         self._tools_ended = False
+        self._rpc_eof = False
+
+    def _hook_entries(self) -> list[tuple[str, str, str]]:
+        """`hooks.log` lines as `(call_id, tool_name, decision)` in order"""
+        out: list[tuple[str, str, str]] = []
+        try:
+            for line in (self.d / "hooks.log").read_text().splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    out.append((parts[0], parts[1], parts[2]))
+        except OSError:
+            pass
+        return out
 
     def track_tools(self) -> None:
         """Record every process group below the app-server other than its own (`ps`), with
@@ -488,7 +541,13 @@ class Holder(holder.Base):
             self.calls.discard(i)
         if "error" in msg:
             raise Failure(_error_code(msg["error"]), f"{method}: {json.dumps(msg['error'])}")
-        return msg.get("result") or {}
+        res = msg.get("result")
+        if res is None:
+            return {}
+        if not isinstance(res, dict):
+            raise Failure("codex_malformed_request",
+                          f"{method}: result is a {type(res).__name__}")
+        return res
 
     def trust_hook(self, home: Path) -> None:
         """Trust the cluster's PreToolUse hook by the hash Codex reports, then require Codex to
@@ -499,7 +558,24 @@ class Holder(holder.Base):
 
         def ours() -> list[dict[str, Any]]:
             got = self.call("hooks/list", {"cwds": [cwd]})
-            rows = [h for e in got.get("data") or [] for h in e.get("hooks") or []]
+            data = got.get("data")
+            if data is None:
+                data = []
+            if not isinstance(data, list):
+                raise Failure("codex_malformed_request",
+                              f"hooks/list: data is a {type(data).__name__}")
+            rows: list[dict[str, Any]] = []
+            for e in data:
+                if not isinstance(e, dict):
+                    raise Failure("codex_malformed_request",
+                                  f"hooks/list: data entry is a {type(e).__name__}")
+                hooks = e.get("hooks")
+                if hooks is None:
+                    continue
+                if not isinstance(hooks, list) or any(not isinstance(h, dict) for h in hooks):
+                    raise Failure("codex_malformed_request",
+                                  "hooks/list: hooks is not a list of objects")
+                rows.extend(hooks)
             return [h for h in rows if os.path.realpath(str(h.get("sourcePath") or "/")) ==
                     source and h.get("eventName") == "preToolUse"
                     and h.get("command") == command]
@@ -539,6 +615,7 @@ class Holder(holder.Base):
         self.since = time.time()
         self.save(tool_mark=self.mark, tool_roots=self.roots, tool_since=self.since,
                   tools_unverified=None, child_groups=[])
+        self.hooks_start = len(self._hook_entries())
         env = app_server_env(s, home)
         env[holder.MARK_ENV] = self.mark
         with open(self.d / "codex.stderr", "ab") as stderr:
@@ -572,14 +649,19 @@ class Holder(holder.Base):
             got = self.call("thread/resume", {**params, "threadId": conv, "excludeTurns": True})
         else:
             got = self.call("thread/start", params)
-        thread = got.get("thread") or {}
-        self.tid, self.rollout = str(thread.get("id") or ""), str(thread.get("path") or "")
+        thread = got.get("thread")
+        if not isinstance(thread, dict):
+            raise Failure("codex_malformed_request",
+                          f"thread response: thread is a {type(thread).__name__}")
+        raw_tid, raw_rollout = thread.get("id"), thread.get("path")
+        self.tid = raw_tid if isinstance(raw_tid, str) else ""
+        self.rollout = raw_rollout if isinstance(raw_rollout, str) else ""
         if not self.tid or (conv and self.tid != conv):
-            raise Failure("start_failed", f"codex gave thread {self.tid!r}")
+            raise Failure("codex_malformed_request", f"codex gave thread {raw_tid!r}")
         if got.get("approvalPolicy") != codex.APPROVAL:
             raise Failure("codex_unverified", f"approval policy {got.get('approvalPolicy')!r}")
-        profile = got.get("activePermissionProfile") or {}
-        if profile.get("id") != codex.PROFILE:
+        profile = got.get("activePermissionProfile")
+        if not isinstance(profile, dict) or profile.get("id") != codex.PROFILE:
             raise Failure("codex_unverified", f"permission profile {profile!r}")
         self.model = str(s.get("model") or got.get("model") or "unknown")
         self._check_setup_stop("setup")
@@ -589,6 +671,75 @@ class Holder(holder.Base):
                   ready_at=time.time())
 
     # -- the loop
+
+    def _consume_one(self, msg: dict[str, Any] | ReaderFailure) -> None:
+        """Handle one non-EOF item from `self.rpc.inbox`"""
+        if isinstance(msg, ReaderFailure):
+            self._rpc_eof = True
+            self.fail(msg.code, msg.detail)
+            return
+        why = malformed(msg)
+        if why is not None:
+            self.record({"type": "permission", "request": str(msg.get("method"))[:100],
+                         "allowed": False, "reason": f"malformed: {why}"})
+            self.fail("codex_malformed_request", why)
+            return
+        if "method" in msg and "id" in msg:
+            self.on_request(msg)
+        elif "method" in msg:
+            self.on_note(msg["method"], msg.get("params") or {})
+        else:
+            mid = msg.get("id")
+            if isinstance(mid, int) and not isinstance(mid, bool):
+                if mid == self.starting:
+                    self.starting = None
+                    if "error" in msg and self.turn:
+                        self.turn["failure"] = ("codex_turn_failed",
+                                                json.dumps(msg["error"])[:300])
+                        self.end_turn()
+                    elif self.turn:
+                        res = msg.get("result")
+                        turn = res.get("turn") if isinstance(res, dict) else None
+                        tid = turn.get("id") if isinstance(turn, dict) else None
+                        if not isinstance(tid, str) or not tid:
+                            self.fail("codex_malformed_request",
+                                      f"turn/start gave no turn id: {json.dumps(res)[:200]}")
+                            return
+                        self.turn["id"] = tid
+                elif mid in self.steering:
+                    text = self.steering.pop(mid)
+                    if "error" in msg:  # the turn ended first: the message starts the next one
+                        holder.post(self.d, text)
+                elif mid in self.calls:
+                    self.waiting[mid] = msg
+
+    def drain_rpc(self, *, wait_eof: float = 0.0) -> None:
+        """Process every unread message or `ReaderFailure` on `self.rpc.inbox` without raising
+        `codex_exited`; when `wait_eof > 0` and the child has exited, wait up to `wait_eof`
+        for the reader thread to finish posting buffered output and its end"""
+        rpc = self.rpc
+        if rpc is None:
+            return
+        deadline = time.monotonic() + wait_eof
+        while not self._tools_ended:
+            try:
+                msg = rpc.inbox.get_nowait()
+            except queue.Empty:
+                if (self._rpc_eof or wait_eof <= 0 or rpc.running()
+                        or time.monotonic() >= deadline):
+                    return
+                left = min(0.02, max(deadline - time.monotonic(), 0.0))
+                try:
+                    msg = rpc.inbox.get(timeout=left)
+                except queue.Empty:
+                    continue
+            if msg is None:
+                self._rpc_eof = True
+                return
+            try:
+                self._consume_one(msg)
+            except Failure:
+                return  # a handler tried to send to a dead child
 
     def step(self, timeout: float) -> None:
         assert self.rpc is not None
@@ -602,37 +753,14 @@ class Holder(holder.Base):
                       f"{holder.GATE_DEADLINE_S:.0f} s")
             return
         try:
-            msg = self.rpc.inbox.get(timeout=timeout)
+            msg = (self.rpc.inbox.get_nowait() if timeout <= 0
+                   else self.rpc.inbox.get(timeout=timeout))
         except queue.Empty:
             return
         if msg is None:
+            self._rpc_eof = True
             raise Failure("codex_exited", f"codex exited ({self.rpc.p.poll()})")
-        if isinstance(msg, ReaderFailure):
-            self.fail(msg.code, msg.detail)
-            return
-        why = malformed(msg)
-        if why is not None:
-            self.record({"type": "permission", "request": str(msg.get("method"))[:100],
-                         "allowed": False, "reason": f"malformed: {why}"})
-            self.fail("codex_malformed_request", why)
-            return
-        if "method" in msg and "id" in msg:
-            self.on_request(msg)
-        elif "method" in msg:
-            self.on_note(msg["method"], msg.get("params") or {})
-        elif msg.get("id") == self.starting:
-            self.starting = None
-            if "error" in msg and self.turn:
-                self.turn["failure"] = ("codex_turn_failed", json.dumps(msg["error"])[:300])
-                self.end_turn()
-            elif self.turn:
-                self.turn["id"] = ((msg.get("result") or {}).get("turn") or {}).get("id")
-        elif msg.get("id") in self.steering:
-            text = self.steering.pop(msg["id"])
-            if "error" in msg:  # the turn ended first: the message starts the next one
-                holder.post(self.d, text)
-        elif msg.get("id") in self.calls:
-            self.waiting[msg["id"]] = msg
+        self._consume_one(msg)
 
     def run(self) -> None:
         try:
@@ -640,10 +768,17 @@ class Holder(holder.Base):
         except _Abort:
             return
         self.started = True
+        assert self.rpc is not None
         while not self.stopping:
             if (self.d / "stop").exists():
                 return
+            while not self.stopping and not self.rpc.inbox.empty():
+                self.step(0.0)
+            if self.stopping:
+                return
             self.drain_inbox()
+            if self.stopping:
+                return
             self.step(POLL_S)
 
     def drain_inbox(self) -> None:
@@ -688,7 +823,10 @@ class Holder(holder.Base):
             self.steering[self.rpc.request("turn/steer", {
                 "threadId": self.tid, "input": inp, "expectedTurnId": self.turn["id"]})] = text
             return
-        self.turn = {"id": None, "items": {}, "usage": {}, "text": [], "failure": None}
+        self.turn_no += 1
+        self.hooks_mark[self.turn_no] = len(self._hook_entries())
+        self.turn = {"id": None, "no": self.turn_no, "items": {}, "usage": {}, "text": [],
+                     "failure": None}
         self.save(status="busy")
         self.starting = self.rpc.request("turn/start", {
             "threadId": self.tid, "input": inp, "effort": self.spec["effort"],
@@ -726,12 +864,21 @@ class Holder(holder.Base):
                                                       "message": f"{method} is refused"}})
             self.record({"type": "permission", "request": method, "allowed": False})
             return
-        if not item or item in self.allowed or item in self.declined:
+        item_kind = ("commandExecution" if method == "item/commandExecution/requestApproval"
+                     else "fileChange")
+        turn_no = int(self.turn.get("no", self.turn_no)) if self.turn else self.turn_no
+        key = (turn_no, item, item_kind)
+        if not item or item in self.answered_ids or item in self.completed_ids:
             why = why or f"an approval request for item {item!r} answered before"
         # every accept passes here: the grant is checked last, right before it
         tampered = self.grant_changed() if why is None else None
         why = why or tampered
-        (self.allowed if why is None else self.declined).add(item)
+        if item:
+            self.answered_ids.add(item)
+            if why is None:
+                self.allowed.add(key)
+            elif key not in self.allowed:
+                self.declined.add(key)
         self.rpc.send({"id": msg["id"], "result": {"decision": codex.ACCEPT if why is None
                                                    else "decline"}})
         self.record({"type": "permission", "toolCallId": item, "request": method,
@@ -761,8 +908,13 @@ class Holder(holder.Base):
             return
         if method not in ("item/started", "item/completed"):
             if method == "thread/tokenUsage/updated" and self.turn:
-                last = (p.get("tokenUsage") or {}).get("last") or {}
-                for k, v in last.items():
+                tu = p.get("tokenUsage")
+                last = tu.get("last") if isinstance(tu, dict) else None
+                if last is not None and not isinstance(last, dict):
+                    self.fail("codex_malformed_request",
+                              f"tokenUsage.last is a {type(last).__name__}")
+                    return
+                for k, v in (last or {}).items():
                     if isinstance(v, int) and not isinstance(v, bool):
                         self.turn["usage"][k] = self.turn["usage"].get(k, 0) + max(v, 0)
             return
@@ -776,10 +928,25 @@ class Holder(holder.Base):
         if kind not in codex.TOOL_ITEMS:
             self.fail("codex_unguarded_tool_call", f"a {kind} item {iid}")
             return
-        seen = {"type": kind}
+        if not iid:
+            self.fail("codex_unguarded_tool_call", f"a {kind} item with no id")
+            return
+        if iid in self.completed_ids:
+            self.fail("codex_unguarded_tool_call",
+                      f"{kind} {iid} reused an earlier item id")
+            return
+        turn_no = int(self.turn.get("no", self.turn_no)) if self.turn else self.turn_no
+        seen: dict[str, Any] = {"type": kind, "turn": turn_no}
         if self.turn:
+            existing = self.turn["items"].get(iid)
+            if existing is not None and (method == "item/started"
+                                         or existing.get("type") != kind):
+                self.fail("codex_unguarded_tool_call",
+                          f"{kind} {iid} reused an existing item id")
+                return
             seen = self.turn["items"].setdefault(iid, seen)
-        seen.update({k: it[k] for k in ("status", "changes", "command") if k in it})
+        seen.update({k: it[k] for k in ("status", "changes", "command")
+                     if it.get(k) is not None})
         if method != "item/completed":
             return
         self.record({"type": "tool", "toolCallId": iid, "name": kind,
@@ -787,6 +954,7 @@ class Holder(holder.Base):
                      "status": it.get("status"), "exitCode": it.get("exitCode"),
                      "late": not self.turn})
         failure = self.check_item(iid, seen)
+        self.completed_ids.add(iid)
         if failure is None:
             # every call that completed may have swapped a granted component: checked now,
             # not only before the next accept or at the turn's end
@@ -795,21 +963,27 @@ class Holder(holder.Base):
         if failure is not None:
             self.fail(*failure)
         elif it.get("status") == "completed" and self.turn:
-            self.post_tool(it)
+            self.post_tool(it, seen)
 
-    def post_tool(self, it: dict[str, Any]) -> None:
+    def post_tool(self, it: dict[str, Any], seen: Mapping[str, Any] | None = None) -> None:
         """The canonical PostToolUse; mail it delivered is steered into the turn"""
         if it.get("type") == "commandExecution":
-            tool, tool_input = "Bash", {"command": str(it.get("command") or "")}
+            calls: list[tuple[str, dict[str, Any]]] = [
+                ("Bash", {"command": str(it.get("command") or (seen or {}).get("command") or "")}),
+            ]
         else:
-            tool, tool_input = "Write", {"file_path": str(((it.get("changes") or [{}])[0]
-                                                           or {}).get("path") or "")}
-        out = self.hook(self.tid, "PostToolUse", {
-            "tool_name": tool, "tool_input": tool_input, "tool_use_id": it.get("id"),
-            "tool_response": {"exit_code": it.get("exitCode"),
-                              "output": it.get("aggregatedOutput")}})
-        for context in holder.mail_of(out):
-            holder.post(self.d, context)
+            raw_changes = it.get("changes")
+            if not isinstance(raw_changes, list):
+                raw_changes = (seen or {}).get("changes")
+            paths = _change_paths(raw_changes)
+            calls = [("Write", {"file_path": p}) for p in (paths or [""])]
+        for tool, tool_input in calls:
+            out = self.hook(self.tid, "PostToolUse", {
+                "tool_name": tool, "tool_input": tool_input, "tool_use_id": it.get("id"),
+                "tool_response": {"exit_code": it.get("exitCode"),
+                                  "output": it.get("aggregatedOutput")}})
+            for context in holder.mail_of(out):
+                holder.post(self.d, context)
 
     def end_turn(self) -> None:
         assert self.rpc is not None
@@ -831,6 +1005,7 @@ class Holder(holder.Base):
         if failure is None:
             tampered = self.grant_changed()  # a swap in the last turn is no clean end
             failure = None if tampered is None else ("codex_tree_tampered", tampered)
+        self.completed_ids.update(t["items"])
         self.turn = {}
         if failure is not None:
             self.fail(*failure)
@@ -840,16 +1015,25 @@ class Holder(holder.Base):
         self.save(status="idle")  # after Stop: `idle` means the store has the turn's end
 
     def check_item(self, iid: str, seen: Mapping[str, Any]) -> tuple[str, str] | None:
-        """One command or patch Codex reported: it ran, or may have, unless the holder declined
-        it and Codex reports it `declined` (the only exemption: positive evidence a gate
-        stopped it; a call the hook refused has no item at all). Else it must have had the
-        holder's accept and a hook allow"""
-        kind = seen.get("type")
-        if seen.get("status") == "declined" and iid in self.declined:
+        """One command or patch Codex reported: it ran, or may have, unless the holder never
+        accepted it, declined it, and Codex reports it `declined` (the only exemption:
+        positive evidence a gate stopped it; a call the hook refused has no item at all). Else
+        it must have had the holder's accept for this turn and item kind, and a hook allow
+        recorded in this turn for this tool"""
+        kind = str(seen.get("type") or "")
+        if not iid:
+            return "codex_unguarded_tool_call", f"{kind} with no item id"
+        turn_no = int(seen.get("turn", self.turn_no))
+        key = (turn_no, iid, kind)
+        if seen.get("status") == "declined" and key not in self.allowed and key in self.declined:
             return None
-        if iid not in self.allowed:
+        if key not in self.allowed:
             return "codex_unguarded_tool_call", f"{kind} {iid} ran without the holder's accept"
-        if holder.hook_log(self.d).get(iid) != "allow":
+        mark = self.hooks_mark.get(turn_no, self.hooks_start)
+        hook_tool = _ITEM_HOOK_TOOL.get(kind)
+        mine = [e[2] for e in self._hook_entries()[mark:]
+                if e[0] == iid and e[1] == hook_tool]
+        if not mine or mine[-1] != "allow":
             return "codex_hook_missing", f"{kind} {iid} ran with no hook allow"
         return None
 
@@ -876,11 +1060,13 @@ class Holder(holder.Base):
 
     def ended(self, code: str, detail: str) -> None:
         """The holder ends on a failure (the app-server exited, a setup that failed, an
-        error): an unfinished turn and the grant are checked first, and their verdict comes
-        before this failure"""
-        failure = self._check_turn_and_grant()
-        if failure is not None:
-            self.fail(*failure)
+        error): drain any unread app-server output, check an unfinished turn and the grant
+        first, and let their verdict come before this failure"""
+        self.drain_rpc(wait_eof=0.5 if self.rpc is not None and not self.rpc.running() else 0.0)
+        if not self._tools_ended:
+            failure = self._check_turn_and_grant()
+            if failure is not None:
+                self.fail(*failure)
         if code in PAUSING:
             self.fail(code, detail)
         else:
@@ -895,17 +1081,21 @@ class Holder(holder.Base):
         if rpc is None or self._tools_ended:
             return
         try:
-            if self.turn and rpc.running():
+            self.drain_rpc()
+            if self.turn and not self._tools_ended:
                 sent_interrupt = False
-                if self.turn.get("id"):
+                if self.turn.get("id") and rpc.running():
                     rpc.request("turn/interrupt", {"threadId": self.tid,
                                                    "turnId": self.turn["id"]})
                     sent_interrupt = True
                 deadline = time.monotonic() + INTERRUPT_WAIT_S
-                while (self.turn and not self._tools_ended
-                       and time.monotonic() < deadline and rpc.running()):
+                while self.turn and not self._tools_ended and time.monotonic() < deadline:
+                    if not rpc.running() and rpc.inbox.empty():
+                        self.drain_rpc(wait_eof=0.5)
+                        break
                     self.step(0.1)
-                    if not sent_interrupt and self.turn and self.turn.get("id") and rpc.running():
+                    if (not sent_interrupt and self.turn and self.turn.get("id")
+                            and rpc.running()):
                         rpc.request("turn/interrupt", {"threadId": self.tid,
                                                        "turnId": self.turn["id"]})
                         sent_interrupt = True
@@ -913,7 +1103,8 @@ class Holder(holder.Base):
                 rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
                 time.sleep(0.2)
         except (Failure, OSError, ValueError):
-            pass  # the app-server is gone: checked below before teardown finishes
+            pass  # the app-server is gone: drained & checked below before teardown finishes
+        self.drain_rpc(wait_eof=0.5 if not rpc.running() else 0.0)
         if not self._tools_ended:
             failure = self._check_turn_and_grant()
             if failure is not None:
@@ -923,14 +1114,16 @@ class Holder(holder.Base):
             return
         self.track_tools()
         rpc.close()
+        self.drain_rpc(wait_eof=0.5)
+        if self._tools_ended:
+            return
         ok = self.kill_tool_groups()
         if not (self.sweep() and ok):
             self.save(tools_unverified="codex_tools_unverified")
-        # a tool may have tampered with the grant during polite shutdown before exit
-        if self.started or self.grant is not None:
-            tampered = self.grant_changed()
-            if tampered is not None:
-                self.fail("codex_tree_tampered", tampered)
+        # a tool or late output may have tampered with the grant during polite shutdown
+        failure = self._check_turn_and_grant()
+        if failure is not None:
+            self.fail(*failure)
 
 
 def _error_code(error: Any) -> str:
