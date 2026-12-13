@@ -641,7 +641,10 @@ class Holder(holder.Base):
             for name in harness.GUARD_FLAGS.values():
                 env.pop(name, None)
             env.update(harness.guard_inputs(guard))
-        version, why = codex_selftest.verify(env, Path(self.spec["cluster_home"]))
+        try:
+            version, why = codex_selftest.verify(env, Path(self.spec["cluster_home"]))
+        except holder.HolderError as e:
+            raise Failure(e.code, e.detail) from None
         if why is not None or not version:
             raise Failure("codex_unverified", why or "codex --version printed no version")
         self.version = version

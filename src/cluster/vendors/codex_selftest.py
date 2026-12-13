@@ -147,6 +147,10 @@ def verify(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, str 
         if _due(rec):
             try:
                 detail = run(env, version)
+            except holder.HolderError as e:
+                if e.code == "codex_catalog_missing":
+                    raise
+                detail = f"{type(e).__name__}: {e}"
             except Exception as e:  # noqa: BLE001 - a crash is a failed self-test
                 detail = f"{type(e).__name__}: {e}"
             rec = {"version": version, "guard": guard_hash(), "passed": detail is None,
@@ -160,7 +164,10 @@ def verify(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, str 
 def gate(env: Mapping[str, str], cluster_home: Path) -> str | None:
     """None when the installed Codex passed the self-test (running it first if it never ran);
     otherwise why Codex turns are blocked"""
-    return verify(env, cluster_home)[1]
+    try:
+        return verify(env, cluster_home)[1]
+    except holder.HolderError as e:
+        return f"{e.code}: {e.detail}"
 
 
 class _Run:

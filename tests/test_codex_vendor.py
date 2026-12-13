@@ -38,8 +38,11 @@ def _tool(s: dict, tool: str, tool_input: dict) -> str | None:
 def test_registered_with_its_declarations():
     assert "codex" in vendors.names() and vendors.get("codex") is V
     assert not V.background_wait and V.live_resume
-    assert V.check_model("gpt-5.6-luna") and not V.check_model("opus")
-    assert V.role_model("opus") == "" and V.role_model("gpt-6-luna") == "gpt-6-luna"
+    for ok in ("gpt-5.6-luna", "gpt-5", "codex-mini-latest", "o1", "o3", "o4-mini",
+               "o3-mini", "o3-pro", "o3-mini-2025-01-31"):
+        assert V.check_model(ok) and V.role_model(ok) == ok, ok
+    for bad in ("opus", "claude-opus-4", "o", "o3-", "o3.", "gpt-", "codex-", "o3; rm -rf /"):
+        assert not V.check_model(bad) and V.role_model(bad) == "", bad
     dirs, roots, logins, _ = harness.vendor_guarded("/ch", ["/home/u"], {})
     assert {"/ch/codex", "/home/u/.codex"} <= set(dirs)
     assert ".codex" in roots and "/home/u/.codex/auth.json" in logins
@@ -372,6 +375,30 @@ def test_selftest_declines_unexpected_calls_during_turn_one(cluster_home, fake_c
     why = codex_selftest.gate(os.environ, cluster_home)
     assert why is not None and "unexpected during accept turn" in why, why
     assert not target.exists()
+
+
+def test_selftest_does_not_cache_missing_catalog_as_failed_verdict(cluster_home, fake_codex):
+    """Missing/empty models_cache.json is a local setup precondition (`codex_catalog_missing`),
+    never a failed Codex version verdict: verify() re-raises it without writing the cache file,
+    doctor stays `not run`, and creating the catalog lets the next run pass immediately"""
+    fake_codex.config(version="0.175.0")
+    cache = Path(os.environ["HOME"]) / ".codex" / codex.MODELS_CACHE
+    cache.unlink()
+    verdict = codex_selftest.cache_file(cluster_home, "0.175.0")
+    with pytest.raises(holder.HolderError) as e:
+        codex_selftest.verify(os.environ, cluster_home)
+    assert e.value.code == "codex_catalog_missing"
+    assert not verdict.exists()
+    assert V.doctor(os.environ)["selftest"] == "not run"
+    # gate() reports the error without caching a failure either
+    why = codex_selftest.gate(os.environ, cluster_home)
+    assert why is not None and "codex_catalog_missing" in why
+    assert not verdict.exists()
+    # once models_cache.json is created, the self-test runs immediately without RETRY_S lockout
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-test", "tool_mode": "code"}]}))
+    fake_codex.script(_ALLOWED_TURN, DEAD_TURN)
+    assert codex_selftest.gate(os.environ, cluster_home) is None
+    assert V.doctor(os.environ)["selftest"] == "passed"
 
 
 @pytest.mark.parametrize("bad_resume", [

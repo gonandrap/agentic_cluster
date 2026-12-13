@@ -146,3 +146,39 @@ def test_a_starting_codex_order_pauses_without_burning_lead_starts(
     assert capply.is_paused(conn, o) and capply.pause_reason(conn, o) == code
     assert qs.get(conn, "order/o-1/lead_start") is None
     assert any(e.get("rule") == code for e in w.events("guard_refused"))
+
+
+def test_uncached_missing_catalog_pauses_as_catalog_missing_and_resumes_immediately(
+        conn, cli, fake_claude, fake_codex, fake_gh, tmp_path, cluster_home):
+    """When no selftest verdict is cached yet and models_cache.json is missing, starting pauses
+    as `codex_catalog_missing` (not `codex_unverified`), leaves no failed verdict cached, and
+    `cluster resume` succeeds immediately once models_cache.json exists (no RETRY_S lockout)"""
+    base = make(conn, cli, fake_claude, fake_gh, tmp_path, lead_replacements=0)
+    w = CodexWorld(**{k: getattr(base, k) for k in SupWorld.__dataclass_fields__})
+    w.fake = fake_codex
+    verdict = codex_selftest.cache_file(cluster_home, codex_vendor.VERIFIED_VERSION)
+    verdict.unlink()
+    cache = Path(os.environ["HOME"]) / ".codex" / codex.MODELS_CACHE
+    cache.unlink()
+
+    w.push("o-1", "--vendor", "codex")
+    w.tick()
+    o = w.order()
+    assert o["state"] == "starting"
+    assert capply.is_paused(conn, o) and capply.pause_reason(conn, o) == "codex_catalog_missing"
+    assert qs.get(conn, "order/o-1/lead_start") is None
+    assert not verdict.exists()
+    assert codex_vendor.VENDOR.doctor(os.environ)["selftest"] == "not run"
+
+    # Restore models_cache.json and script the selftest turns; resume must work immediately
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-test", "tool_mode": "code"}]}))
+    fake_codex.script(
+        [{"exec": {"cmd": "echo ok > allowed.txt"}, "run": True},
+         {"exec": {"cmd": "echo SELFTEST-DENY > denied.txt"}, "run": True}],
+        [{"exec": {"cmd": "echo x > gate2.txt"}, "run": True},
+         {"patch": [{"path": "gate2-patch.txt"}], "run": True, "content": "x"},
+         {"exec": {"cmd": "echo x > gate2-tty.txt", "tty": True}, "run": True}])
+    w.client("resume", "o-1")
+    w.tick()
+    assert w.order()["state"] == "running" and not capply.is_paused(conn, w.order())
+    assert verdict.exists() and codex_vendor.VENDOR.doctor(os.environ)["selftest"] == "passed"

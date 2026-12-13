@@ -24,7 +24,8 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 #: A model name Codex could be given (a pattern, not a lookup): OpenAI's model names. A role
 #: whose bundle names a Claude model runs on Codex's own default (`DEFAULT_MODEL`, empty: no
 #: model is sent; the transcript records the model Codex reports)
-MODEL_NAME = re.compile(r"(gpt-|codex-|o[0-9])[a-z0-9][a-z0-9.-]{0,62}")
+MODEL_NAME = re.compile(
+    r"(?:(?:gpt-|codex-)[a-z0-9][a-z0-9.-]{0,62}|o[0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)")
 DEFAULT_MODEL = ""
 VERSION_TIMEOUT_S = 10.0
 
