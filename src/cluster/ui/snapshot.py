@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import CONTRACT, db, harness, machines, status, vendors
+from .. import CONTRACT, db, graph, harness, machines, status, vendors
 from . import graph_read
 
 #: Spec 3.5 targets, used when a session's bundle cannot be read
@@ -180,8 +180,68 @@ def _pr_extra(row: sqlite3.Row) -> dict[str, Any]:
             "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
 
+def _order_wait(conn: sqlite3.Connection, o: sqlite3.Row, now: float) -> dict[str, Any] | None:
+    """`graph.order_wait` with sanitized PR URLs and clipped titles for UI display"""
+    wait = graph.order_wait(conn, o, now=now)
+    if wait is None:
+        return None
+    on: list[dict[str, Any]] = []
+    for entry in wait["on"]:
+        raw_url = entry.get("url")
+        url = safe_url(raw_url)
+        if url is None and raw_url is None and entry.get("main_pr") is not None:
+            url = _main_pr_url(conn, entry["order_id"], entry["main_pr"], {})
+        on.append({**entry, "title": _clip(entry.get("title"), TITLE_MAX), "url": url})
+    return {**wait, "on": on}
+
+
+def _blocked_by_orders(conn: sqlite3.Connection, oid: str) -> list[dict[str, Any]]:
+    """Active order-level blocking edges for `oid`, aggregated by target order"""
+    edges = graph.order_blocking_edges(conn, oid)
+    if not edges:
+        return []
+    grouped: dict[str, dict[str, Any]] = {}
+    for e in edges:
+        target = e.to_order or e.to_id
+        bucket = grouped.get(target)
+        if bucket is None:
+            bucket = {"kinds": set(), "paths": set(), "edge_count": 0}
+            grouped[target] = bucket
+        bucket["kinds"].add(e.kind)
+        bucket["paths"].update(e.paths)
+        bucket["edge_count"] += 1
+    out: list[dict[str, Any]] = []
+    for target, bucket in grouped.items():
+        row = conn.execute(
+            "SELECT order_id, title, state, main_pr FROM orders WHERE order_id = ?",
+            (target,),
+        ).fetchone()
+        pr = row["main_pr"] if row is not None else None
+        url: str | None = None
+        if pr is not None:
+            got = conn.execute(
+                "SELECT url FROM prs WHERE order_id = ? AND number = ?",
+                (target, pr),
+            ).fetchone()
+            if got is not None:
+                url = safe_url(got["url"])
+            else:
+                url = _main_pr_url(conn, target, pr, {})
+        out.append({
+            "order_id": target,
+            "title": _clip(row["title"], TITLE_MAX) if row is not None else None,
+            "state": row["state"] if row is not None else None,
+            "main_pr": pr,
+            "url": url,
+            "kinds": sorted(bucket["kinds"]),
+            "paths": sorted(bucket["paths"]),
+            "edge_count": bucket["edge_count"],
+        })
+    return out
+
+
 def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
-                    target_for: TargetFor) -> None:
+                    target_for: TargetFor, now: float) -> None:
     """Add the UI's fields to one `status` cluster object, in place; nothing of status's own
     values changes"""
     oid = c["order_id"]
@@ -212,6 +272,8 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
         "paused_at": o["paused_at"], "updated_at": o["updated_at"],
         "lead_respawns": o["lead_respawns"], "main_pr_state": main_state,
         "main_pr_url": _main_pr_url(conn, oid, main_pr, prs),
+        "order_wait": _order_wait(conn, o, now),
+        "blocked_by_orders": _blocked_by_orders(conn, oid),
     })
     c.pop("local_test_run", None)
     for s in c["sessions"]:
@@ -334,7 +396,7 @@ def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) ->
                              include_local_tests=False)
         for name, p in out["projects"].items():
             for c in p["clusters"]:
-                _enrich_cluster(conn, c, target_for)
+                _enrich_cluster(conn, c, target_for, now)
             p["cap"] = None  # the cap lives in the client's config, not in the store
             p["held_orders"] = _held(conn, name)
             p["finished"] = _finished(conn, name, now)

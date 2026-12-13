@@ -4,8 +4,10 @@ import http.client
 import json
 import re
 import shlex
+import shutil
 import socket
 import sqlite3
+import subprocess
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -569,3 +571,211 @@ def test_the_page_uses_snapshot_metrics_without_vendor_branching():
         assert f'"{vendor}"' not in html and f"'{vendor}'" not in html
     assert "s.metrics" in html and "s.capabilities" in html
     assert '"per_turn"' in html and "cache_write_breakdown" in html
+
+
+# -- cross-order dependency visibility
+
+
+def test_graph_read_keeps_active_cross_order_integrated_edges_until_target_merges(conn):
+    order(conn, "o-target", "running", created_at=NOW - 4000)
+    order(conn, "o-wait", "finishing", created_at=NOW - 3000)
+    for tid, oid, state in (
+            ("t-t1", "o-target", "integrated"),
+            ("t-t2", "o-target", "integrated"),
+            ("t-tdead", "o-target", "failed"),
+            ("t-w1", "o-wait", "integrated"),
+            ("t-wdead", "o-wait", "cancelled")):
+        insert(conn, "tasks", task_id=tid, order_id=oid, kind="work", title=f"task {tid}",
+               brief="b", state=state, created_at=NOW - 2000, updated_at=NOW - 1000)
+    for eid, frm, to, state, paths in (
+            ("e-cross", "t-w1", "t-t1", "active", ["src/a.py", "src/b.py"]),
+            ("e-intra-int", "t-t2", "t-t1", "active", ["src/c.py"]),
+            ("e-dead-to", "t-w1", "t-tdead", "active", ["src/d.py"]),
+            ("e-dead-from", "t-wdead", "t-t1", "active", ["src/e.py"]),
+            ("e-cross-drop", "t-w1", "t-t1", "dropped", ["src/f.py"])):
+        insert(conn, "edges", edge_id=eid, project="p", kind="observed", from_type="task",
+               from_id=frm, to_type="task", to_id=to, paths=json.dumps(paths), state=state,
+               reason="lead_override" if state == "dropped" else None, created_at=NOW - 500)
+
+    with db.read(conn):
+        g = graph_read.read_graph(conn, "p")
+    assert [e["edge_id"] for e in g["edges"]] == ["e-cross"]
+    edge = g["edges"][0]
+    assert edge["level"] == "order"
+    assert edge["from_order"] == "o-wait" and edge["to_order"] == "o-target"
+    assert edge["paths"] == ["src/a.py", "src/b.py"]
+    assert {"o-target", "o-wait", "t-t1", "t-w1"} <= {n["id"] for n in g["nodes"]}
+
+    # Once the target order merges, the cross-order edge between integrated tasks drops out.
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'merged' WHERE order_id = 'o-target'")
+    with db.read(conn):
+        g_after = graph_read.read_graph(conn, "p")
+    assert g_after["edges"] == []
+
+
+def test_graph_read_edge_levels_for_intra_task_and_declared_order_edges(conn):
+    order(conn, "o-1", "running")
+    order(conn, "o-2", "held")
+    insert(conn, "tasks", task_id="t-1", order_id="o-1", kind="work", title="t1", brief="b",
+           state="running", created_at=NOW - 200, updated_at=NOW - 100)
+    insert(conn, "tasks", task_id="t-2", order_id="o-1", kind="work", title="t2", brief="b",
+           state="running", created_at=NOW - 150, updated_at=NOW - 100)
+    insert(conn, "edges", edge_id="e-task", project="p", kind="observed", from_type="task",
+           from_id="t-2", to_type="task", to_id="t-1", paths='["x.py"]', state="active",
+           created_at=NOW - 100)
+    insert(conn, "edges", edge_id="e-order", project="p", kind="declared", from_type="order",
+           from_id="o-2", to_type="order", to_id="o-1", paths="[]", state="active",
+           created_at=NOW - 90)
+    with db.read(conn):
+        by_id = {e["edge_id"]: e for e in graph_read.read_graph(conn, "p")["edges"]}
+    assert by_id["e-task"]["level"] == "task"
+    assert (by_id["e-task"]["from_order"], by_id["e-task"]["to_order"]) == ("o-1", "o-1")
+    assert by_id["e-order"]["level"] == "order"
+    assert (by_id["e-order"]["from_order"], by_id["e-order"]["to_order"]) == ("o-2", "o-1")
+
+
+@pytest.mark.parametrize("pr_url,expected_url", [
+    ("https://example.invalid/pr/99", "https://example.invalid/pr/99"),
+    ("javascript:alert(1)", None),
+])
+def test_snapshot_exposes_order_wait_and_blocked_by_orders(
+        conn, cluster_home, pr_url, expected_url):
+    set_as_of(conn, NOW - 5)
+    order(conn, "o-target", "running", title="Target vendor", main_pr=99, created_at=NOW - 4000)
+    order(conn, "o-fin", "finishing", title="Finishing phase1", created_at=NOW - 3000,
+          updated_at=NOW - 600)
+    order(conn, "o-run2", "running", title="Running phase2", created_at=NOW - 2000)
+    insert(conn, "prs", order_id="o-target", number=99, base="main", head_sha="abc",
+           state="open", url=pr_url, created_at=NOW - 1000, updated_at=NOW - 500)
+    for tid, oid in (("t-t1", "o-target"), ("t-f1", "o-fin"), ("t-f2", "o-fin"),
+                     ("t-r1", "o-run2")):
+        insert(conn, "tasks", task_id=tid, order_id=oid, kind="work", title=f"task {tid}",
+               brief="b", state="integrated", created_at=NOW - 1500, updated_at=NOW - 900)
+    for eid, frm, to, paths in (
+            ("e-1", "t-f1", "t-t1", ["src/b.py", "src/a.py"]),
+            ("e-2", "t-f2", "t-t1", ["src/c.py", "src/a.py"]),
+            ("e-3", "t-r1", "t-t1", ["src/d.py"])):
+        insert(conn, "edges", edge_id=eid, project="p", kind="observed", from_type="task",
+               from_id=frm, to_type="task", to_id=to, paths=json.dumps(paths), state="active",
+               created_at=NOW - 800)
+
+    out = snap(cluster_home)
+    p = out["projects"]["p"]
+    by_oid = {c["order_id"]: c for c in p["clusters"]}
+
+    # Finishing order: both order_wait and blocked_by_orders populated, URL sanitized
+    fin = by_oid["o-fin"]
+    assert fin["order_wait"] is not None
+    assert fin["order_wait"]["reason"] == "orders"
+    assert fin["order_wait"]["waited_s"] >= 0
+    assert fin["order_wait"]["on"] == [{
+        "order_id": "o-target", "title": "Target vendor", "state": "running",
+        "main_pr": 99, "url": expected_url,
+    }]
+    assert {e["edge_id"] for e in fin["order_wait"]["edges"]} == {"e-1", "e-2"}
+    assert fin["blocked_by_orders"] == [{
+        "order_id": "o-target", "title": "Target vendor", "state": "running",
+        "main_pr": 99, "url": expected_url, "kinds": ["observed"],
+        "paths": ["src/a.py", "src/b.py", "src/c.py"], "edge_count": 2,
+    }]
+
+    # Running order: order_wait is None, but blocked_by_orders already surfaces the dependency
+    run2 = by_oid["o-run2"]
+    assert run2["order_wait"] is None
+    assert run2["blocked_by_orders"] == [{
+        "order_id": "o-target", "title": "Target vendor", "state": "running",
+        "main_pr": 99, "url": expected_url, "kinds": ["observed"],
+        "paths": ["src/d.py"], "edge_count": 1,
+    }]
+
+    # Target order has no blockers
+    assert by_oid["o-target"]["order_wait"] is None
+    assert by_oid["o-target"]["blocked_by_orders"] == []
+
+    # Graph keeps all 3 active cross-order edges over integrated tasks
+    assert {e["edge_id"] for e in p["graph"]["edges"]} == {"e-1", "e-2", "e-3"}
+    assert all(e["level"] == "order" and e["to_order"] == "o-target" for e in p["graph"]["edges"])
+
+    # Once target merges, order_wait and blocked_by_orders clear
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'merged' WHERE order_id = 'o-target'")
+    after = {c["order_id"]: c for c in snap(cluster_home)["projects"]["p"]["clusters"]}
+    assert after["o-fin"]["order_wait"] is None and after["o-fin"]["blocked_by_orders"] == []
+    assert after["o-run2"]["blocked_by_orders"] == []
+
+
+def test_page_renders_cross_order_dependencies_safely(conn, cluster_home):
+    html = server.page_html().decode()
+    for token in ("order_wait", "blocked_by_orders", "from_order", "to_order",
+                  "order dependencies", "dur("):
+        assert token in html, token
+    test_page_has_no_external_urls()
+    test_page_never_writes_markup_from_strings()
+
+    node = shutil.which("node")
+    if node is None:
+        return
+    m = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
+    assert m is not None
+    script = m.group(1)
+
+    set_as_of(conn, NOW - 5)
+    order(conn, "o-target", "running", title="Target vendor", created_at=NOW - 4000)
+    order(conn, "o-fin", "finishing", title="Finishing phase1",
+          depends_on=json.dumps(["o-target", "o-earlier"]),
+          created_at=NOW - 3000, updated_at=NOW - 125)
+    for tid, oid in (("t-t1", "o-target"), ("t-f1", "o-fin")):
+        insert(conn, "tasks", task_id=tid, order_id=oid, kind="work", title=f"task {tid}",
+               brief="b", state="integrated", created_at=NOW - 1500, updated_at=NOW - 900)
+    insert(conn, "edges", edge_id="e-1", project="p", kind="observed", from_type="task",
+           from_id="t-f1", to_type="task", to_id="t-t1",
+           paths=json.dumps(["src/a.py", "src/b.py"]), state="active", created_at=NOW - 800)
+
+    data = snap(cluster_home)
+    harness = r"""
+const scriptSrc = process.argv[1];
+const snap = JSON.parse(process.argv[2]);
+function makeNode(tag, text) {
+  return {
+    tag: tag || "#text", textContent: text !== undefined ? String(text) : "",
+    className: "", attrs: {}, childNodes: [], open: false,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    appendChild(c) { this.childNodes.push(c); return c; },
+    addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+  };
+}
+const byId = {root: makeNode("div"), asof: makeNode("span"),
+              reconcile: makeNode("span"), conn: makeNode("span")};
+global.document = {
+  getElementById(id) { return byId[id] || null; },
+  createElement(tag) { return makeNode(tag); },
+  createTextNode(text) { return makeNode("#text", text); },
+};
+global.fetch = () => Promise.resolve({status: 200, json: () => Promise.resolve(snap)});
+global.setTimeout = () => 0;
+function textOf(n) {
+  if (n.tag === "#text") return n.textContent;
+  return (n.textContent || "") + n.childNodes.map(textOf).join("");
+}
+require("vm").runInThisContext(scriptSrc);
+setImmediate(() => setImmediate(() => {
+  process.stdout.write(JSON.stringify({conn: textOf(byId.conn), text: textOf(byId.root)}));
+}));
+"""
+    proc = subprocess.run([node, "-e", harness, script, json.dumps(data)],
+                          capture_output=True, text=True, check=False, timeout=15)
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    rendered = json.loads(proc.stdout)
+    assert rendered["conn"] == ""
+    text = rendered["text"]
+    assert "waiting on o-target" in text
+    assert "blocked by o-target (1 edge)" in text
+    assert "after o-earlier" in text
+    assert "after o-target" not in text
+    assert "no PR yet" in text
+    assert "shared paths: src/a.py, src/b.py" in text
+    assert "order dependencies:" in text
+    assert "o-fin waits on o-target (1 edge: src/a.py, src/b.py)" in text
+    assert "[o-fin]" in text and "[o-target]" in text
