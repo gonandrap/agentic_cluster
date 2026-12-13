@@ -213,6 +213,24 @@ def role_subcluster(order: sqlite3.Row, role: str) -> bool | None:
     return role_subclusters_of(order).get(role)
 
 
+def order_uses_subcluster(order: sqlite3.Row, cluster_home: Path | None = None) -> bool:
+    """Whether any role of `order` resolves to `allow_subcluster = True` (checking order
+    `role_subclusters` overrides on top of the order's bundle defaults)"""
+    overrides = role_subclusters_of(order)
+    if any(overrides.values()):
+        return True
+    ch = home.cluster_home() if cluster_home is None else cluster_home
+    try:
+        bundle = harness.load(
+            harness.bundle_dir(ch, order["bundle"] or harness.DEFAULT_REF))
+    except (harness.BundleError, OSError):
+        return False
+    return any(
+        harness.resolve_allow_subcluster(bundle.roles[role], overrides.get(role))
+        for role in harness.ROLES
+    )
+
+
 def validation_contract_of(order: sqlite3.Row) -> str:
     """The order's validation contract (`outer_owns_review` when NULL or before schema 4)"""
     if "validation_contract" not in order.keys():

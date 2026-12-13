@@ -331,9 +331,13 @@ VERIFICATION_KEY = "supervisor/{order_id}/verification"
 #: on a verdict, not reporting a broken gate
 _PENDING_REASONS = (
     " has no self-test verdict yet",
+    " has no subcluster self-test verdict yet",
     ": the self-test was inconclusive (",
+    ": the subcluster self-test was inconclusive (",
     ": the self-test failed (",
+    ": the subcluster self-test failed (",
     ": the self-test gave up after inconclusive runs (",
+    ": the subcluster self-test gave up after inconclusive runs (",
 )
 
 
@@ -342,10 +346,12 @@ def verification_key(order_id: str) -> str:
 
 
 def was_pending_unverified(conn: sqlite3.Connection, order_id: str) -> bool:
-    """Whether `order_id`'s current `agy_unverified` pause came from a `pending` check"""
+    """Whether `order_id`'s current `agy_unverified` / `agy_subcluster_unverified` pause came
+    from a `pending` check"""
     row = conn.execute(
         "SELECT json_extract(payload, '$.detail') FROM events WHERE order_id = ? AND"
-        " type = 'guard_refused' AND json_extract(payload, '$.rule') = 'agy_unverified'"
+        " type = 'guard_refused' AND json_extract(payload, '$.rule')"
+        " IN ('agy_unverified', 'agy_subcluster_unverified')"
         " AND id > COALESCE((SELECT MAX(id) FROM events WHERE order_id = ? AND type ="
         " 'cluster_state'), 0) ORDER BY id DESC LIMIT 1",
         (order_id, order_id)).fetchone()
@@ -355,12 +361,12 @@ def was_pending_unverified(conn: sqlite3.Connection, order_id: str) -> bool:
 
 def auto_resumed(conn: sqlite3.Connection, order: sqlite3.Row) -> bool:
     """Whether the supervisor lifts `order`'s current pause by itself: one of `AUTO_RESUMED`,
-    or a holder's pending `agy_unverified` pause that `stage_verification` has not yet turned
-    into `agy_verifying`"""
+    or a holder's pending `agy_unverified` / `agy_subcluster_unverified` pause that
+    `stage_verification` has not yet turned into `agy_verifying`"""
     reason = pause_reason(conn, order)
     if reason in AUTO_RESUMED:
         return True
-    if reason != "agy_unverified":
+    if reason not in ("agy_unverified", "agy_subcluster_unverified"):
         return False
     oid = order["order_id"]
     h = hold(conn, oid)
