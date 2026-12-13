@@ -216,9 +216,15 @@ class Server:
             if self.turn["cancelled"]:
                 break
             if "tool" in act:
-                res = self.tool(act["tool"], act.get("args") or {}, bool(act.get("run")),
-                                bool(act.get("late")), act.get("id"),
-                                bool(act.get("fail_none")), act.get("_result"))
+                res = self.tool(
+                    act["tool"], act.get("args") or {}, bool(act.get("run")),
+                    bool(act.get("late")), act.get("id"), bool(act.get("fail_none")),
+                    act.get("_result"), child_conv=act.get("child_conv"),
+                    spawn_conv=act.get("spawn_conv"),
+                    root_conv=act.get("root_conv"), no_prefix=bool(act.get("no_prefix")),
+                    skip_permission=act.get("skip_permission"),
+                    children=act.get("children"),
+                )
                 if act.get("_result") and not Path(act["_result"]).exists():
                     _report(act["_result"], res)
             elif "raw" in act:
@@ -236,31 +242,50 @@ class Server:
                              "content": {"type": "text", "text": act["text"]}})
             elif "end" in act:
                 with self.cv:
-                    self.turn["usage"].update(act["end"].get("usage") or {})
+                    end_usage = act["end"].get("usage")
+                    if "usage" in act["end"] and end_usage is None:
+                        self.turn["usage"] = None
+                    elif isinstance(end_usage, dict):
+                        if self.turn["usage"] is None:
+                            self.turn["usage"] = {}
+                        self.turn["usage"].update(end_usage)
                 if act.get("_result"):
                     Path(act["_result"]).write_text("{}")
                 break
         with self.cv:
             ids, cancelled, usage = self.turn["ids"], self.turn["cancelled"], self.turn["usage"]
             reason = "cancelled" if cancelled else "end_turn"
+            res_body: dict[str, Any] = {"stopReason": reason}
+            if usage is not None and not _config().get("no_usage"):
+                res_body["usage"] = usage
             for i in ids:
-                self.send({"id": i, "result": {"stopReason": reason, "usage": usage}})
+                self.send({"id": i, "result": res_body})
             self.turn = None
         time.sleep(0.2)
         for u in self.deferred:  # calls that went async finish after the turn
             self.update(u)
         self.deferred = []
 
-    def hook(self, name: str, args: dict[str, Any], tid: str) -> dict[str, Any] | None:
+    def hook(self, name: str, args: dict[str, Any], tid: str, *,
+             child_conv: str | None = None, root_conv: str | None = None
+             ) -> dict[str, Any] | None:
         try:
             hooks = json.loads((self.g / "config" / "hooks.json").read_text())
             command = hooks["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
         except (OSError, ValueError, KeyError, IndexError):
             return None
-        payload = {"hookEventName": "PreToolUse", "conversationId": self.sid, "cwd": self.cwd,
-                   "workspacePaths": [self.cwd], "stepIdx": 1, "lastUserInput": "x",
-                   "toolCall": {"name": name, "args": args, "id": tid},
-                   "transcriptPath": str(self.g / "t.jsonl")}
+        conv_id = child_conv or self.sid
+        payload: dict[str, Any] = {
+            "hookEventName": "PreToolUse", "conversationId": conv_id, "cwd": self.cwd,
+            "workspacePaths": [self.cwd], "stepIdx": 1, "lastUserInput": "x",
+            "toolCall": {"name": name, "args": args, "id": tid},
+            "transcriptPath": str(self.g / "t.jsonl"),
+        }
+        if root_conv is not None:
+            if root_conv != "":
+                payload["rootConversationId"] = root_conv
+        elif self.sid is not None:
+            payload["rootConversationId"] = self.sid
         if _config().get("hook_crash"):
             return None  # the hook failed before it decided (or logged): agy goes on
         try:
@@ -276,7 +301,10 @@ class Server:
 
     def tool(self, name: str, args: dict[str, Any], run: bool, late: bool = False,
              given: str | None = None, fail_none: bool = False,
-             result: str | None = None) -> dict[str, Any]:
+             result: str | None = None, *, child_conv: str | None = None,
+             spawn_conv: str | None = None, root_conv: str | None = None,
+             no_prefix: bool = False, skip_permission: bool | None = None,
+             children: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """One tool call. Its result goes to the test (`result`) before agy reports the
         call's end: the holder may kill agy as that report arrives"""
 
@@ -289,22 +317,28 @@ class Server:
 
         self.n += 1
         tid = given or f"call_{os.getpid()}_{self.n}"
-        prefix = _config().get("acp_prefix")
-        acp_id = f"{prefix}:{tid}" if prefix else tid
+        is_invoke = name == "invoke_subagent"
+        if child_conv and not no_prefix:
+            acp_id = f"{child_conv}:{tid}"
+        else:
+            prefix = _config().get("acp_prefix")
+            acp_id = f"{prefix}:{tid}" if (prefix and not no_prefix) else tid
         base = {"toolCallId": acp_id, "name": name, "args": args, "rawInput": args,
                 "kind": KIND.get(name, "other"), "title": name}
         self.update({"sessionUpdate": "tool_call", **base, "status": "in_progress"})
         if fail_none:
             return end({"blocked": True, "reason": "failed", "asked": False},
                        {"sessionUpdate": "tool_call_update", **base, "status": "failed"})
-        decision = self.hook(name, args, tid)
+        decision = self.hook(name, args, tid, child_conv=child_conv, root_conv=root_conv)
         if decision and decision.get("decision") == "deny" and not _config().get("ignore_deny"):
             out = f"tool call denied by pre-tool hook: {decision.get('reason')}"
             return end({"blocked": True, "reason": decision.get("reason"), "asked": False},
                        {"sessionUpdate": "tool_call_update", **base, "status": "failed",
                         "rawOutput": out})
+        skip_perm = (_config().get("skip_permission") if skip_permission is None
+                     else bool(skip_permission))
         ask = ((decision or {}).get("decision") == "force_ask"
-               or base["kind"] in ("execute", "edit")) and not _config().get("skip_permission")
+               or base["kind"] in ("execute", "edit")) and not skip_perm
         if ask:
             pid = f"perm_{acp_id}"
             self.update({"sessionUpdate": "tool_call_update", **base, "status": "pending"})
@@ -323,6 +357,40 @@ class Server:
                            {"sessionUpdate": "tool_call_update", **base, "status": "failed",
                             "rawOutput": f'permission check failed for {name} "x": user '
                                          f"denied permission for {kind}(x)"})
+        if is_invoke:
+            spawned = spawn_conv or f"child-{uuid.uuid4()}"
+            final = {"sessionUpdate": "tool_call_update", **base, "status": "completed",
+                     "rawOutput": {"conversationId": spawned}}
+            res: dict[str, Any] = {"blocked": False, "asked": ask, "conversationId": spawned}
+            if children:
+                self.update(final)
+                child_results = []
+                for c in children:
+                    if self.turn and self.turn["cancelled"]:
+                        break
+                    c_res = self.tool(
+                        c["tool"], c.get("args") or {}, bool(c.get("run")),
+                        bool(c.get("late")), c.get("id"), bool(c.get("fail_none")),
+                        None, child_conv=c.get("child_conv") or spawned,
+                        root_conv=c.get("root_conv"), no_prefix=bool(c.get("no_prefix")),
+                        skip_permission=c.get("skip_permission"),
+                    )
+                    child_results.append(c_res)
+                    if self.turn and isinstance(self.turn.get("usage"), dict):
+                        self.turn["usage"]["inputTokens"] = (
+                            self.turn["usage"].get("inputTokens", 0) + 25)
+                        self.turn["usage"]["outputTokens"] = (
+                            self.turn["usage"].get("outputTokens", 0) + 5)
+                        self.turn["usage"]["totalTokens"] = (
+                            self.turn["usage"].get("totalTokens", 0) + 30)
+                res["children"] = child_results
+                if result:
+                    _report(result, res)
+                return res
+            if late:
+                self.deferred.append(final)
+                return end(res, None)
+            return end(res, final)
         out, code = "ok", 0
         if run:
             out, code = self.execute(name, args)
@@ -434,10 +502,37 @@ class FakeAgy:
 
     def tool(self, conv: str, name: str, args: dict[str, Any], run: bool = False,
              timeout: float = 20.0, late: bool = False, id: str | None = None,
-             fail_none: bool = False) -> dict[str, Any]:
+             fail_none: bool = False, *, child_conv: str | None = None,
+             spawn_conv: str | None = None, root_conv: str | None = None,
+             no_prefix: bool = False, skip_permission: bool | None = None,
+             children: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """One tool call in the open turn; `late`: its end is reported after the turn"""
-        return self._ctl(conv, {"tool": name, "args": args, "run": run, "late": late,
-                                "id": id, "fail_none": fail_none}, timeout)
+        cmd: dict[str, Any] = {"tool": name, "args": args, "run": run, "late": late,
+                               "id": id, "fail_none": fail_none}
+        if child_conv is not None:
+            cmd["child_conv"] = child_conv
+        if spawn_conv is not None:
+            cmd["spawn_conv"] = spawn_conv
+        if root_conv is not None:
+            cmd["root_conv"] = root_conv
+        if no_prefix:
+            cmd["no_prefix"] = True
+        if skip_permission is not None:
+            cmd["skip_permission"] = skip_permission
+        if children is not None:
+            cmd["children"] = children
+        return self._ctl(conv, cmd, timeout)
+
+    def child_tool(self, conv: str, child_conv: str, name: str, args: dict[str, Any],
+                   run: bool = False, timeout: float = 20.0, late: bool = False,
+                   id: str | None = None, fail_none: bool = False, *,
+                   root_conv: str | None = None, no_prefix: bool = False,
+                   skip_permission: bool | None = None) -> dict[str, Any]:
+        """One child subagent tool call in the open turn: hook gets
+        `conversationId=child_conv, rootConversationId=conv`, ACP gets `<child_conv>:<id>`."""
+        return self.tool(conv, name, args, run=run, timeout=timeout, late=late, id=id,
+                         fail_none=fail_none, child_conv=child_conv, root_conv=root_conv,
+                         no_prefix=no_prefix, skip_permission=skip_permission)
 
     def raw(self, conv: str, msg: dict[str, Any], timeout: float = 20.0) -> None:
         self._ctl(conv, {"raw": msg}, timeout)

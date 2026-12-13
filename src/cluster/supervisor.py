@@ -143,7 +143,7 @@ from .adapter import (
 )
 from .errors import Busy, VerbError
 from .lead_verbs import task_overrides
-from .orders import order_row
+from .orders import order_row, order_uses_subcluster
 
 STAGES = ("commands", "limits", "selftest", "verification", "fuse", "hold", "starting",
           "guards", "pauses", "reconcile",
@@ -167,7 +167,9 @@ GUARD_UNAVAILABLE = "guard_unavailable"
 #: A vendor's session start found no verdict of its check (agy's self-test: a guard change, an
 #: agy update) and paused the order for good (`agy_unverified`); while that verdict is to come
 #: the pause is this one, which the supervisor lifts on a pass (`stage_verification`)
-UNVERIFIED, VERIFYING = "agy_unverified", "agy_verifying"
+UNVERIFIED, SUBCLUSTER_UNVERIFIED, VERIFYING = (
+    "agy_unverified", "agy_subcluster_unverified", "agy_verifying",
+)
 #: The pause `supervisor stop-all` records: only the client's `resume` lifts it
 CLIENT_STOP = "client_stop"
 #: VerbError codes of `setup_clone` that no retry fixes: the order fails with the code
@@ -511,26 +513,39 @@ class Supervisor:
 
     # -- a vendor's own check (agy: its self-test) for an order that waits on it
 
+    def _verify_order(self, v: vendors.Vendor, o: sqlite3.Row, env: Mapping[str, str], *,
+                      start: bool) -> tuple[str, str | None, str]:
+        """Run base verification and, when `o` resolves any role to `allow_subcluster = True`,
+        subcluster verification too. Returns `(status, why, fail_rule)`."""
+        status, why = v.verification(env, start=start)
+        if status != "passed":
+            return status, why, f"{v.name}_unverified"
+        if order_uses_subcluster(o, self.rt.home):
+            sub_status, sub_why = v.verification(env, start=start, subcluster=True)
+            if sub_status != "passed":
+                return sub_status, sub_why, f"{v.name}_subcluster_unverified"
+        return "passed", None, f"{v.name}_unverified"
+
     def stage_verification(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """A session start that finds no verdict of its vendor's check (agy's self-test: a
         guard change, an agy update, of a running order) pauses the order for good
-        (`agy_unverified`), and only `_start` starts the check, for `starting` orders. So
-        each such pause is looked at once (its `since`): when the verdict is still to come
-        (`pending`), the pause becomes `agy_verifying`. That one waits for the check, started
-        here in the background (`verification(start=True)`: one at a time, never twice, a
-        retry only when due): a pass lifts it (`agy_verified`), a failure pauses the order for
-        good (`agy_unverified`, one `guard_refused` event naming why). A pause for a failure
-        known when it was made is left to `cluster resume`; nothing starts while either
-        lasts"""
+        (`agy_unverified` / `agy_subcluster_unverified`), and only `_start` starts the check,
+        for `starting` orders. So each such pause is looked at once (its `since`): when the
+        verdict is still to come (`pending`), the pause becomes `agy_verifying`. That one waits
+        for the check, started here in the background (`verification(start=True)`: one at a
+        time, never twice, a retry only when due): a pass lifts it (`agy_verified`), a failure
+        pauses the order for good (`agy_unverified` / `agy_subcluster_unverified`, one
+        `guard_refused` event naming why). A pause for a failure known when it was made is left
+        to `cluster resume`; nothing starts while either lasts"""
         env = os.environ if self.rt.env is None else self.rt.env
         out: dict[str, Any] = {}
         for o in _orders(conn, NON_TERMINAL_ORDER):
             oid, reason = o["order_id"], capply.pause_reason(conn, o)
             v = vendors.for_teardown(o)
-            if v is None or reason not in (UNVERIFIED, VERIFYING):
+            if v is None or reason not in (UNVERIFIED, SUBCLUSTER_UNVERIFIED, VERIFYING):
                 continue
             seen = capply.verification_key(oid)
-            if reason == UNVERIFIED:
+            if reason in (UNVERIFIED, SUBCLUSTER_UNVERIFIED):
                 h = capply.hold(conn, oid)
                 since = h.get("at") if h is not None else o["paused_at"]
                 if since is not None and qs.get(conn, seen) == since:
@@ -539,16 +554,16 @@ class Supervisor:
                     with db.write(conn):
                         qs.put(conn, seen, since)
                     continue
-                status, why = v.verification(env, start=self._guard_ok)
+                status, why, rule = self._verify_order(v, o, env, start=self._guard_ok)
                 with db.write(conn):
                     qs.put(conn, seen, since)
                     capply.set_pause_reason(conn, order_row(conn, oid), VERIFYING, now)
             else:
-                status, why = v.verification(env, start=self._guard_ok)
+                status, why, rule = self._verify_order(v, o, env, start=self._guard_ok)
             if status == "pending":
                 out[oid] = "waiting_verification"
             elif status != "passed":
-                out[oid] = self._unverified(conn, oid, UNVERIFIED, why or status, now)
+                out[oid] = self._unverified(conn, oid, rule, why or status, now)
             elif self._guard_ok:  # a failing hook self-test keeps every order paused
                 with db.write(conn):
                     capply.resume_order(conn, order_row(conn, oid), "agy_verified", now)
@@ -582,12 +597,12 @@ class Supervisor:
         if v is not None:
             # the vendor's own check (agy: its self-test), never run inside a session's start:
             # started in the background, the order waits; a failure pauses it
-            status, why = v.verification(os.environ if self.rt.env is None else self.rt.env,
-                                         start=True)
+            status, why, rule = self._verify_order(
+                v, o, os.environ if self.rt.env is None else self.rt.env, start=True)
             if status == "pending":
                 return "waiting_verification"
             if status != "passed":
-                return self._unverified(conn, oid, f"{v.name}_unverified", why or status, now)
+                return self._unverified(conn, oid, rule, why or status, now)
         attempts_key = _key(oid, "setup")
         try:
             clones.setup_clone(conn, oid, self.config.source(o), config=self.rt.claude_config,
@@ -619,7 +634,7 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
-                if exc.code == "agy_unverified":
+                if exc.code in (UNVERIFIED, SUBCLUSTER_UNVERIFIED):
                     # the holder's own check failed (the verdict changed since the above):
                     # it paused the order, no start is spent
                     return {"paused": exc.code}

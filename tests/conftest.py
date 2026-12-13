@@ -218,6 +218,8 @@ def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
     cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION)
     cache.parent.mkdir(parents=True)
     cache.write_text(json.dumps({"version": agy.VERIFIED_VERSION, "passed": True}))
+    sub_cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION, subcluster=True)
+    sub_cache.write_text(json.dumps({"version": agy.VERIFIED_VERSION, "passed": True}))
     yield fake
     for d in agy.agy_root(cluster_home).glob("k-*/s-*"):
         (d / "stop").write_text("")

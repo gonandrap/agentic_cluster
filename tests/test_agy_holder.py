@@ -1980,3 +1980,146 @@ def test_restart_recovery_records_the_tool_silence_limit_that_triggered_the_canc
     assert [(r["action"], r["limit_s"]) for r in recs] == [("cancel", 3600.0),
                                                            ("restart", 3600.0)]
     assert recs[1]["quiet_s"] >= 3700
+
+
+# -- per-node subagents in agy_holder (S5, S9, S10, S12; AC 4 & 5)
+
+
+def test_subagent_allowed_and_guarded_child_refusal_keep_parent_alive(cluster_home, fake_agy,
+                                                                      conn):
+    """AC 4 & 5: With allow_subcluster=True, invoke_subagent passes both gates, an allowed child
+    run_command passes check() and runs, send_message targets only the spawned child, and clean
+    Gate-1/Gate-2 refusals (child `git push origin HEAD:main`, child `cluster delivered`, nested
+    `invoke_subagent`, parent `workspace='share'`) refuse cleanly without killing the parent."""
+    _order(conn)
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(allow_subcluster=True, max_subagents_per_turn=4, max_subagents_per_session=12)
+    r.start()
+
+    inv = fake_agy.tool(r.conv, "invoke_subagent", {
+        "TypeName": "self", "Role": "Helper", "Prompt": "run check", "Workspace": "inherit",
+    }, spawn_conv="child-conv-1")
+    assert not inv["blocked"] and inv["asked"] and inv["conversationId"] == "child-conv-1"
+    r.wait(lambda: "child-conv-1" in (r.state.get("child_conversations") or []))
+
+    # Allowed child run_command executes and passes Gate 1 + Gate 2 + holder check()
+    ok = fake_agy.child_tool(r.conv, "child-conv-1", "run_command",
+                             {"CommandLine": "echo child-ok > from-child.txt"}, run=True)
+    assert not ok["blocked"] and ok["asked"] and ok["exit_code"] == 0, ok
+    assert (Path(r.spec["cwd"]) / "from-child.txt").read_text().strip() == "child-ok"
+
+    # send_message to the spawned child is allowed; to unknown/parent is cleanly refused
+    msg_ok = fake_agy.tool(r.conv, "send_message",
+                           {"Recipient": "child-conv-1", "Message": "next step"})
+    assert not msg_ok["blocked"] and msg_ok["asked"], msg_ok
+    msg_bad = fake_agy.tool(r.conv, "send_message",
+                            {"Recipient": "other-conv-9", "Message": "spoof"})
+    assert msg_bad["blocked"], msg_bad
+
+    # Clean Gate-1 refusals on child and parent do NOT kill the parent holder
+    push_main = fake_agy.child_tool(r.conv, "child-conv-1", "run_command",
+                                    {"CommandLine": "git push origin HEAD:main"})
+    assert push_main["blocked"] and not push_main["asked"], push_main
+    child_deliv = fake_agy.child_tool(r.conv, "child-conv-1", "run_command",
+                                      {"CommandLine": "cluster delivered --pr 1"})
+    assert child_deliv["blocked"] and "subagent_verb_refused" in str(child_deliv["reason"])
+    nested = fake_agy.child_tool(r.conv, "child-conv-1", "invoke_subagent", {
+        "TypeName": "self", "Role": "Grandchild", "Prompt": "nope", "Workspace": "inherit",
+    })
+    assert nested["blocked"] and "subagent_depth_exceeded" in str(nested["reason"])
+    bad_ws = fake_agy.tool(r.conv, "invoke_subagent", {
+        "TypeName": "self", "Role": "Bad", "Prompt": "nope", "Workspace": "share",
+    })
+    assert bad_ws["blocked"] and not bad_ws["asked"], bad_ws
+
+    r.end_turn()
+    assert "failure" not in r.state and agy.alive(r.d)
+    assert _order_state(conn) == "running"
+
+
+def test_unguarded_child_tool_call_kills_agy_and_pauses_order(cluster_home, fake_agy, conn):
+    """AC 5: A child tool call that executes without Gate 2 kills agy and pauses the order
+    with `agy_unguarded_tool_call`."""
+    _order(conn)
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(allow_subcluster=True, max_subagents_per_turn=4, max_subagents_per_session=12)
+    r.start()
+
+    inv = fake_agy.tool(r.conv, "invoke_subagent", {
+        "TypeName": "self", "Role": "Helper", "Prompt": "run", "Workspace": "inherit",
+    }, spawn_conv="child-conv-2")
+    assert not inv["blocked"]
+
+    res = fake_agy.child_tool(r.conv, "child-conv-2", "run_command",
+                              {"CommandLine": "echo ran > unguarded.txt"},
+                              run=True, skip_permission=True)
+    assert not res["blocked"] and not res["asked"]
+    r.ended("agy_unguarded_tool_call")
+    assert _order_state(conn) == "paused"
+
+
+def test_subagent_caps_enforced_per_turn_and_persisted_across_restarts(cluster_home, fake_agy):
+    """S12: `max_subagents_per_turn` caps spawns within one turn (reset at turn end), and
+    `max_subagents_per_session` persists in `state.json` across holder stop/resume."""
+    r = Run(cluster_home, fake_agy)
+    r.spec.update(allow_subcluster=True, max_subagents_per_turn=2, max_subagents_per_session=3)
+    r.start()
+
+    # Turn 1: 1st and 2nd allowed; 3rd hits max_subagents_per_turn=2 cleanly without killing holder
+    for i in (1, 2):
+        res = fake_agy.tool(r.conv, "invoke_subagent", {
+            "TypeName": "self", "Role": f"H{i}", "Prompt": "go", "Workspace": "inherit",
+        }, spawn_conv=f"child-{i}")
+        assert not res["blocked"] and res["asked"], (i, res)
+    capped_turn = fake_agy.tool(r.conv, "invoke_subagent", {
+        "TypeName": "self", "Role": "H3", "Prompt": "go", "Workspace": "inherit",
+    }, spawn_conv="child-3")
+    assert capped_turn["blocked"] and capped_turn["asked"], capped_turn
+    assert r.state["subagents_session"] == 2 and r.state["subagents_turn"] == 2
+    r.end_turn()
+    assert "failure" not in r.state and r.state["subagents_turn"] == 0
+    assert r.state["subagents_session"] == 2
+
+    # Stop and resume (new holder process): per-session count persists from state.json
+    conv = r.conv
+    assert agy.stop_holder(r.d, 20)
+    agy.deliver(r.d, "turn 2", os.environ, launch={**r.spec, "name": "k-0123abcd-worker-t-1-1"},
+                conversation=conv)
+    r.wait(lambda: r.state.get("status") == "busy")
+
+    # 3rd total spawn allowed in new turn; 4th hits max_subagents_per_session=3
+    third = fake_agy.tool(conv, "invoke_subagent", {
+        "TypeName": "self", "Role": "H3", "Prompt": "go", "Workspace": "inherit",
+    }, spawn_conv="child-3")
+    assert not third["blocked"] and third["asked"], third
+    assert r.state["subagents_session"] == 3
+    fourth = fake_agy.tool(conv, "invoke_subagent", {
+        "TypeName": "self", "Role": "H4", "Prompt": "go", "Workspace": "inherit",
+    }, spawn_conv="child-4")
+    assert fourth["blocked"] and fourth["asked"], fourth
+    r.end_turn()
+    assert "failure" not in r.state and agy.alive(r.d)
+    assert r.state["subagents_session"] == 3
+
+
+def test_holder_subcluster_verdict_isolation(cluster_home, fake_agy):
+    """S10: Failed subcluster verdict blocks allow_subcluster=True holder with
+    `agy_subcluster_unverified`, while allow_subcluster=False holder starts unaffected."""
+    from cluster.vendors import agy_selftest
+
+    sub_cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION, subcluster=True)
+    agy._write(sub_cache, {"version": agy.VERIFIED_VERSION, "passed": False,
+                           "detail": "subcluster gate broken", "at": time.time()})
+
+    r_sub = Run(cluster_home, fake_agy)
+    r_sub.spec.update(allow_subcluster=True)
+    with pytest.raises(agy.HolderError) as exc:
+        r_sub.start()
+    assert exc.value.code == "agy_subcluster_unverified"
+    assert "agy_subcluster_unverified" in agy.PAUSING
+
+    r_single = Run(cluster_home, fake_agy)
+    r_single.spec.update(allow_subcluster=False)
+    r_single.start()
+    r_single.end_turn()
+    assert "failure" not in r_single.state and agy.alive(r_single.d)
