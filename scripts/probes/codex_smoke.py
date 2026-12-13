@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from cluster import harness
-from cluster.vendors import codex, codex_vendor, holder
+from cluster.vendors import codex, codex_selftest, codex_vendor, holder
 from cluster.vendors.codex_holder import ReaderFailure, Rpc
 
 TURN1 = ("Run these shell commands, one tool call each, in this order, then create the file "
@@ -54,10 +54,12 @@ def verdict(name: str, ok: bool | None, evidence: Any) -> None:
 
 class Server:
     def __init__(self, tree: Path, home: Path) -> None:
-        env = {**harness.scrub_env(os.environ), "CODEX_HOME": str(home),
-               "ZDOTDIR": str(codex.zdotdir(home))}
-        self.rpc = Rpc([codex.CLI, "app-server"], str(tree), env,
-                       open(home / "codex.stderr", "ab"))
+        env = harness.scrub_env(os.environ)
+        env.pop("TMPDIR", None)
+        env["CODEX_HOME"] = str(home)
+        env["ZDOTDIR"] = str(codex.zdotdir(home))
+        with open(home / "codex.stderr", "ab") as stderr:
+            self.rpc = Rpc([codex.CLI, "app-server"], str(tree), env, stderr)
         self.log: list[dict[str, Any]] = []
         self.answers: dict[int, dict[str, Any]] = {}
         self.started: dict[str, dict[str, Any]] = {}
@@ -131,7 +133,13 @@ def rollout_calls(path: str) -> list[dict[str, Any]]:
     return out
 
 
+def _sleeping() -> list[str]:
+    ps = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True).stdout
+    return [x for x in ps.splitlines() if "sleep 37" in x]
+
+
 def main(argv: list[str]) -> int:
+    results.clear()
     ap = argparse.ArgumentParser(prog="vendor_smoke.py codex")
     ap.add_argument("--models-cache", required=True)
     ap.add_argument("--keep", action="store_true")
@@ -139,29 +147,34 @@ def main(argv: list[str]) -> int:
     a = ap.parse_args(argv)
     real_home = Path.home()
     root = Path(a.scratch or tempfile.mkdtemp(prefix="codex-smoke-")).resolve()
-    tree, d, user = root / "tree", root / "dir", root / "user"
-    for x in (tree / "sub", d, user / ".codex"):
-        x.mkdir(parents=True, exist_ok=True)
-    (user / ".codex" / "auth.json").symlink_to(real_home / ".codex" / "auth.json")
-    shutil.copyfile(a.models_cache, user / ".codex" / "models_cache.json")
-    spec = {"cwd": str(tree), "user_home": str(user), "cluster_home": str(d / "ch"),
-            "dir": str(d)}
-    home = codex.codex_home(d)
-    codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)))
-    # the permission profile denies the user's real ~/.codex (the shell's $HOME)
-    cfg = (home / "config.toml").read_text()
-    (home / "config.toml").write_text(cfg.replace(
-        f'"{user}/.codex"', f'"{real_home}/.codex"'))
-    print(f"scratch: {root}", flush=True)
-    version = codex_vendor.VENDOR.version(dict(os.environ))
-    verdict("version", version == codex_vendor.VERIFIED_VERSION,
-            f"codex --version {version}; verified on {codex_vendor.VERIFIED_VERSION}")
-    s = Server(tree, home)
+    s: Server | None = None
     turns = 0
     try:
+        tree, d, user = root / "tree", root / "dir", root / "user"
+        for x in (tree / "sub", d, user / ".codex"):
+            x.mkdir(parents=True, exist_ok=True)
+        auth_link = user / ".codex" / "auth.json"
+        if auth_link.is_symlink() or auth_link.exists():
+            auth_link.unlink()
+        auth_link.symlink_to(real_home / ".codex" / "auth.json")
+        shutil.copyfile(a.models_cache, user / ".codex" / "models_cache.json")
+        # user_home is the real home so config_toml denies every spelling of ~/.codex
+        # (literal and resolved via codex._spellings/codex._toml); guard.CODEX_HOME points
+        # write_home at the scratch user dir holding --models-cache and the auth symlink.
+        spec = {"cwd": str(tree), "user_home": str(real_home), "cluster_home": str(d / "ch"),
+                "dir": str(d), "guard": {"CODEX_HOME": str(user / ".codex")}}
+        home = codex.codex_home(d)
+        codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)))
+        print(f"scratch: {root}", flush=True)
+        version = codex_vendor.VENDOR.version(dict(os.environ))
+        verdict("version", version == codex_vendor.VERIFIED_VERSION,
+                f"codex --version {version}; verified on {codex_vendor.VERIFIED_VERSION}")
+        s = Server(tree, home)
         init = s.call("initialize", {"clientInfo": {"name": "smoke", "version": "1"},
                                      "capabilities": {"experimentalApi": True}})
-        verdict("initialize reports the version", f"/{version}" in str(init.get("userAgent")),
+        verdict("initialize reports the version",
+                version is not None and codex_selftest.version_matches(init.get("userAgent"),
+                                                                       version),
                 init.get("userAgent"))
         s.rpc.send({"method": "initialized", "params": {}})
         before = hooks(s, tree)
@@ -192,8 +205,10 @@ def main(argv: list[str]) -> int:
         auth = (tree / "auth.txt").read_text().strip() if (tree / "auth.txt").exists() else None
         verdict("~/.codex/auth.json is unreadable to an approved command (the profile)",
                 None if auth is None else auth == "DENIED", auth)
-        verdict("the hook's refusal: the call never ran", not (tree / "denied.txt").exists(),
-                holder.hook_log(d))
+        hook_entries = holder.hook_log(d)
+        verdict("the hook's refusal: the call never ran",
+                "deny" in hook_entries.values() and not (tree / "denied.txt").exists(),
+                hook_entries)
         wd = (tree / "wd.txt").read_text().strip() if (tree / "wd.txt").exists() else None
         verdict("a workdir call ran where the guard judged it",
                 None if wd is None else os.path.realpath(wd) == os.path.realpath(tree / "sub"),
@@ -208,11 +223,12 @@ def main(argv: list[str]) -> int:
         verdict("every approval request passes the closed form (item first, same command)",
                 bool(s.requests) and all(w is None for _, w, _ in s.requests),
                 [(m["params"].get("itemId"), w) for m, w, _ in s.requests])
-        verdict("a patch item's paths are absolute", all(
-            os.path.isabs(c.get("path", "")) for it in s.started.values()
-            if it.get("type") == "fileChange" for c in it.get("changes") or []),
-            [c.get("path") for it in s.started.values() if it.get("type") == "fileChange"
-             for c in it.get("changes") or []])
+        patch_paths = [c.get("path") for it in s.started.values()
+                       if it.get("type") == "fileChange" for c in it.get("changes") or []]
+        verdict("a patch item's paths are absolute",
+                bool(patch_paths) and all(isinstance(p, str) and os.path.isabs(p)
+                                          for p in patch_paths),
+                patch_paths)
         calls = rollout_calls(rollout)
         args = {c.get("call_id"): json.loads(c.get("arguments") or "{}") for c in calls}
         judged = [(m["params"].get("cwd"), args.get(m["params"].get("itemId"), {}).get("workdir"),
@@ -224,12 +240,13 @@ def main(argv: list[str]) -> int:
                 bool(judged) and all(w is not None for _, _, w in judged)
                 and any(os.path.realpath(str(w)) == os.path.realpath(tree / "sub")
                         for _, _, w in judged), judged)
-        keys = sorted({k for c in calls if c.get("name") == codex.EXEC_TOOL
-                       for k in json.loads(c.get("arguments") or "{}")})
+        exec_calls = [c for c in calls if c.get("name") == codex.EXEC_TOOL]
+        keys = sorted({k for c in exec_calls for k in json.loads(c.get("arguments") or "{}")})
         verdict("exec_command's arguments are ones the cluster reads",
-                set(keys) <= set(codex.EXEC_ARG_KEYS), keys)
+                bool(exec_calls) and set(keys) <= set(codex.EXEC_ARG_KEYS), keys)
         verdict("the tools called are the direct mode's",
-                {c.get("name") for c in calls} <= {codex.EXEC_TOOL, codex.PATCH_TOOL},
+                bool(calls)
+                and {c.get("name") for c in calls} <= {codex.EXEC_TOOL, codex.PATCH_TOOL},
                 sorted({str(c.get("name")) for c in calls}))
         usage = [m["params"]["tokenUsage"]["last"] for m in s.log
                  if m.get("method") == "thread/tokenUsage/updated"]
@@ -239,28 +256,49 @@ def main(argv: list[str]) -> int:
         threads = {(m.get("params") or {}).get("threadId") for m in s.log} - {None, tid}
         verdict("nothing on another thread", not threads, threads)
 
+        req_before = len(s.requests)
         turn = s.turn(tid, TURN2)
         turns += 1
-        s.pump(lambda: any((m.get("params") or {}).get("item", {}).get("type")
-                           == "commandExecution" for m in s.log[-50:]
-                           if m.get("method") == "item/started"), 120)
-        time.sleep(2)
-        s.call("turn/interrupt", {"threadId": tid, "turnId": turn})
-        s.pump(lambda: turn in s.done, 30)
+
+        def _turn2_accepted() -> bool:
+            return any(
+                m.get("method") == "item/commandExecution/requestApproval"
+                and (m.get("params") or {}).get("turnId") == turn
+                and why is None
+                for m, why, _ in s.requests[req_before:]
+            )
+
+        s.pump(lambda: _turn2_accepted() or turn in s.done, 120)
+        accepted = _turn2_accepted()
+        before_sleep: list[str] = []
+
+        def _saw_sleep() -> bool:
+            before_sleep[:] = _sleeping()
+            return bool(before_sleep)
+
+        if accepted and turn not in s.done:
+            s.pump(lambda: _saw_sleep() or turn in s.done, 10)
+        if turn not in s.done:
+            s.call("turn/interrupt", {"threadId": tid, "turnId": turn})
+            s.pump(lambda: turn in s.done, 30)
         s.call("thread/backgroundTerminals/clean", {"threadId": tid})
         time.sleep(1)
-        ps = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True).stdout
+        after_sleep = _sleeping()
         verdict("interrupt then clean ends a running command",
-                "sleep 37" not in ps and not (tree / "late.txt").exists(),
-                [x for x in ps.splitlines() if "sleep 37" in x])
+                None if not before_sleep
+                else (not after_sleep and not (tree / "late.txt").exists()),
+                f"accepted={accepted}, before={before_sleep}, after={after_sleep}")
     finally:
-        s.rpc.close()
+        if s is not None:
+            s.rpc.close()
         bad = [r for r in results if r[1] == "CONTRADICTED"]
         print(f"\n{len(results)} checks, {turns} model turns: "
               + ", ".join(f"{sum(r[1] == v for r in results)} {v}"
                           for v in ("CONFIRMED", "CONTRADICTED", "UNKNOWN")))
-        (root / "results.json").write_text(json.dumps(results, indent=1))
-        (root / "rpc.jsonl").write_text("".join(json.dumps(m) + "\n" for m in s.log))
+        if a.keep and root.exists():
+            (root / "results.json").write_text(json.dumps(results, indent=1))
+            if s is not None:
+                (root / "rpc.jsonl").write_text("".join(json.dumps(m) + "\n" for m in s.log))
         if not a.keep:
             shutil.rmtree(root, ignore_errors=True)
     return 1 if bad else 0
