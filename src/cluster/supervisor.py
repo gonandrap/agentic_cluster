@@ -24,7 +24,8 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `lost`: a lost worker respawned with what was done, up to a cap; a lost lead replaced with
   a handover from the records (`git log`, `claude --bg`).
 - `questions`: `questions.tick`.
-- `answers`: a parked worker's answer by resume, then delivered (`claude --resume`).
+- `answers`: an idle or parked asker's answer by resume (unless a fresh `cluster wait` will
+  deliver it), then delivered (`claude --resume`).
 - `reopen`: a lead's reopen of a merged task: its resting worker's branch refreshed onto the
   integration head, the request mailed with what moved, the same session resumed (`git`,
   `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`). A
@@ -1001,16 +1002,19 @@ class Supervisor:
         return questions.tick(conn, now)
 
     def stage_answers(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        """A parked worker gets its answer by resume, then the answer is marked delivered
-        (a lead reads its answers in `cluster wait`)"""
+        """Any idle or parked asker (lead included) gets its answer by resume, then the answer
+        is marked delivered, unless a fresh `cluster wait` heartbeat is active (which delivers
+        it via `waitverb.collect`)"""
         out: dict[str, Any] = {}
         for q in questions.undelivered_answers(conn):
             s = sessions.session_row(conn, q["asker_session_id"])
             o = order_row(conn, q["order_id"])
-            if (s["role"] == "lead" or s["state"] not in ("idle", "parked")
+            waiting = (s["waiting_since"] is not None
+                       and now - float(s["waiting_since"]) < waitverb.STALE_WAIT_S)
+            if (waiting or s["state"] not in ("idle", "parked") or not s["claude_session_id"]
                     or o["state"] not in ACTIVE or self._over(o["order_id"])
                     or limited(conn, o["order_id"], now)):
-                continue  # a working asker gets it once its turn ends
+                continue  # a working asker gets it once its turn ends; a live wait delivers it
             with self._timed(o["order_id"]):
                 # who decided, named plainly: a client answer never reads as the lead's
                 text = (f"Answer to your question {q['question_id']} from "
