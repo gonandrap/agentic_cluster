@@ -264,14 +264,17 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
 
     if spec.get("role") not in guards.PUSHERS:
         return None
+    homes = set(_spellings(spec["cluster_home"]))
     home = os.path.realpath(str(spec["cluster_home"]))
     cid = str(spec["cluster_id"])
     cwd = str(spec["cwd"])
-    task = os.path.basename(cwd.rstrip("/"))
+    cwd_lit = cwd.rstrip("/")
+    task = os.path.basename(cwd_lit)
     if not os.path.lexists(cwd):
         return None  # no tree yet: nothing to grant
     tree = real_dirs_below(home, ["clusters", cid, "wt", task])
-    if tree is None or os.path.realpath(cwd) != tree:
+    trees = {f"{h.rstrip('/')}/clusters/{cid}/wt/{task}" for h in homes}
+    if tree is None or cwd_lit not in trees or os.path.realpath(cwd) != tree:
         raise _tampered(f"{cwd} is not the worktree the cluster made, or a link is on its path")
     try:
         fd = os.open(os.path.join(tree, ".git"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -301,16 +304,20 @@ def own_git_dir(spec: Mapping[str, Any]) -> str | None:
     if other_task or not re.fullmatch(_WORKTREE_NAME.format(task=re.escape(task)), name):
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not its own git dir")
     expected = real_dirs_below(home, ["clusters", cid, "clone", ".git", "worktrees", name])
+    gitdirs = {f"{h.rstrip('/')}/clusters/{cid}/clone/.git/worktrees/{name}" for h in homes}
     state = os.path.realpath(str(codex_root(home)))
     users = {os.path.realpath(os.path.join(str(spec["user_home"]), ".codex")),
              os.path.realpath(user_codex(spec))}
-    if (expected is None or os.path.realpath(m.group(1)) != expected
+    if (expected is None or m.group(1).rstrip("/") not in gitdirs
+            or os.path.realpath(m.group(1)) != expected
             or any(expected == d or expected.startswith(d + "/") for d in (state, *users))):
         raise _tampered(f"{tree}/.git names {text.strip()[:200]!r}, not the git dir the "
                         "cluster made (a link on its path, or another directory)")
     back = _read_small(os.path.join(expected, "gitdir"))
     bm = re.fullmatch(r"(/[^\n\0]+)\n?", back) if back is not None else None
-    if bm is None or os.path.realpath(bm.group(1)) != os.path.join(tree, ".git"):
+    gitfiles = {f"{t}/.git" for t in trees}
+    if (bm is None or bm.group(1) not in gitfiles
+            or os.path.realpath(bm.group(1)) != os.path.join(tree, ".git")):
         raise _tampered(f"{expected} is another worktree's git dir: its gitdir names "
                         f"{(back or '').strip()[:200]!r}, not {tree}/.git")
     return expected
@@ -499,6 +506,37 @@ def user_codex(spec: Mapping[str, Any]) -> Path:
     return Path(str(spec["user_home"])) / ".codex"
 
 
+def _ensure_ref_parents(spec: Mapping[str, Any]) -> None:
+    """Create missing real parent directories (`refs/heads/work/<cid>`,
+    `logs/refs/heads/work/<cid>`) for a pusher's own branch ref before `config_toml` runs
+    `profile_writes`: `git pack-refs --all` / `git gc --auto` prunes empty loose-ref dirs,
+    leaving `refs/heads` read-only in the sandbox with no parent dir for `git commit` to
+    write the branch's loose ref into. Every step is verified with `real_dirs_below` so a
+    symlink is never followed"""
+    gitdir = own_git_dir(spec)
+    if gitdir is None:
+        return
+    home = os.path.realpath(str(spec["cluster_home"]))
+    cid = str(spec["cluster_id"])
+    common = ["clusters", cid, "clone", ".git"]
+    if real_dirs_below(home, common) is None:
+        return
+    branch = own_branch(spec, gitdir).split("/")
+    for base in OWN_REF_BASES:
+        steps = [*base.split("/"), *branch[:-1]]
+        for i in range(1, len(steps) + 1):
+            part = [*common, *steps[:i]]
+            if real_dirs_below(home, part) is None:
+                try:
+                    os.mkdir(os.path.join(home, *part))
+                except FileExistsError:
+                    pass
+                except OSError:
+                    break
+                if real_dirs_below(home, part) is None:
+                    break
+
+
 def write_home(home: Path, spec: Mapping[str, Any], hooks: str) -> None:
     """The session's CODEX_HOME: the login linked to the user's (never copied), the catalog
     from the user's `models_cache.json` with every model direct, config and hooks.
@@ -515,6 +553,7 @@ def write_home(home: Path, spec: Mapping[str, Any], hooks: str) -> None:
     home.mkdir(parents=True, exist_ok=True)
     zdotdir(home).mkdir(exist_ok=True)
     session_tmp(spec, create=True)
+    _ensure_ref_parents(spec)
     link = home / LOGIN_FILE
     target = str(users / LOGIN_FILE)
     if not link.is_symlink() or os.readlink(link) != target:

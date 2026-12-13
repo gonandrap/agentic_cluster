@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -349,6 +350,56 @@ def test_a_git_dir_whose_back_pointer_is_not_this_trees_is_refused(cluster_home,
     assert e.value.code == "codex_tree_tampered"
 
 
+@pytest.mark.parametrize("which", ["cwd", "gitfile", "back_pointer"])
+def test_a_symlink_outside_cluster_home_to_the_real_tree_or_gitdir_is_tampered(
+        cluster_home, tmp_path, which):
+    """`own_git_dir` requires written paths (`cwd`, gitfile target, back-pointer) to match a
+    `<cluster_home_spelling>` layout path, never a symlink outside `cluster_home` pointing to
+    the same real directory (which could later be retargeted to a rogue gitdir)"""
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    fake = tmp_path / "outside-fake"
+    fake.mkdir()
+    real_gitdir = clone / ".git" / "worktrees" / TASK
+    if which == "cwd":
+        alias = fake / TASK
+        alias.symlink_to(s["cwd"])
+        s = {**s, "cwd": str(alias)}
+    elif which == "gitfile":
+        alias = fake / TASK
+        alias.symlink_to(real_gitdir)
+        (Path(s["cwd"]) / ".git").write_text(f"gitdir: {alias}\n")
+    else:
+        alias = fake / "wt-link"
+        alias.symlink_to(s["cwd"])
+        (real_gitdir / "gitdir").write_text(f"{alias}/.git\n")
+    with pytest.raises(holder.HolderError) as e:
+        codex.own_git_dir(s)
+    assert e.value.code == "codex_tree_tampered"
+
+
+def test_own_git_dir_accepts_worktree_under_symlinked_cluster_home(tmp_path):
+    """When `CLUSTER_HOME` itself lies under a symlinked root (e.g. macOS `/tmp` ->
+    `/private/tmp`), `own_git_dir` accepts paths written with either spelling of
+    `cluster_home`"""
+    root = Path(os.path.realpath(tmp_path))
+    real_dir = root / "real"
+    real_dir.mkdir()
+    lnk = root / "lnk"
+    lnk.symlink_to(real_dir)
+    ch_lit = lnk / "ch"
+    s = spec(ch_lit)
+    clone = _worktree(ch_lit, s)
+    expected = os.path.realpath(clone / ".git" / "worktrees" / TASK)
+    assert codex.own_git_dir(s) == expected
+    # gitfile and back-pointer written with the literal symlinked cluster_home spelling too
+    (Path(s["cwd"]) / ".git").write_text(
+        f"gitdir: {ch_lit}/clusters/{CID}/clone/.git/worktrees/{TASK}\n")
+    (clone / ".git" / "worktrees" / TASK / "gitdir").write_text(
+        f"{ch_lit}/clusters/{CID}/wt/{TASK}/.git\n")
+    assert codex.own_git_dir(s) == expected
+
+
 # -- real_dirs_below
 
 
@@ -515,6 +566,57 @@ def test_an_own_ref_that_is_an_object_id_is_granted(cluster_home, tmp_path, sha2
     else:
         assert re.fullmatch(r"[0-9a-f]{40}\n", ref.read_text())
     assert os.path.realpath(ref) in [p for p, m in _modes(s, tmp_path).items() if m == "write"]
+
+
+def test_write_home_recreates_pruned_packed_ref_parent_dirs(cluster_home, tmp_path):
+    """`git pack-refs --all` / `git gc --auto` packs loose refs into `packed-refs` and prunes
+    empty `refs/heads/work/<cid>` and `refs/heads/work` dirs; `write_home` recreates the
+    missing real parent dirs so `profile_writes` still grants the branch ref and `.lock`
+    files writable for `git commit` inside the sandbox"""
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    subprocess.run(["git", "-C", str(clone), "pack-refs", "--all"], check=True,
+                   env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+    ref_parent = clone / ".git" / "refs" / "heads" / "work"
+    log_parent = clone / ".git" / "logs" / "refs" / "heads" / "work"
+    shutil.rmtree(log_parent, ignore_errors=True)
+    assert not ref_parent.exists()
+    assert not log_parent.exists()
+
+    _write_catalog(Path(os.environ["HOME"]) / ".codex", [{"slug": "m"}])
+    home = tmp_path / "session-home"
+    codex.write_home(home, s, "{}")
+
+    assert (ref_parent / CID).is_dir() and not (ref_parent / CID).is_symlink()
+    assert (log_parent / CID).is_dir() and not (log_parent / CID).is_symlink()
+    git = os.path.realpath(clone / ".git")
+    modes = tomllib.loads((home / "config.toml").read_text())["permissions"][codex.PROFILE][
+        "filesystem"]
+    writes = [p for p, m in modes.items() if m == "write"]
+    for base in codex.OWN_REF_BASES:
+        for suffix in ("", ".lock"):
+            assert f"{git}/{base}/work/{CID}/{TASK}{suffix}" in writes
+
+
+def test_write_home_never_creates_ref_dirs_through_a_symlink(cluster_home, tmp_path):
+    s = spec(cluster_home)
+    clone = _worktree(cluster_home, s)
+    subprocess.run(["git", "-C", str(clone), "pack-refs", "--all"], check=True,
+                   env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
+    away = tmp_path / "away-refs"
+    away.mkdir()
+    (clone / ".git" / "refs" / "heads" / "work").symlink_to(away)
+
+    _write_catalog(Path(os.environ["HOME"]) / ".codex", [{"slug": "m"}])
+    home = tmp_path / "session-home"
+    codex.write_home(home, s, "{}")
+
+    assert not (away / CID).exists()
+    modes = tomllib.loads((home / "config.toml").read_text())["permissions"][codex.PROFILE][
+        "filesystem"]
+    writes = [p for p, m in modes.items() if m == "write"]
+    assert not any("/.git/refs/heads/" in p for p in writes), writes
+    assert not any(p.startswith(str(away)) for p in writes)
 
 
 # -- session_tmp (TMPDIR) and #71 interaction
