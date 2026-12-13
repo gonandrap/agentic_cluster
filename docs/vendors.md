@@ -7,19 +7,19 @@ specifies what the `vendor` option adds.
 ## 1. The option
 
 An order names the CLI its sessions run on. Every session of the order (lead, workers, reviewers,
-integrators) runs on that vendor. `claude` (Claude Code, the default) and `agy` (Google
-Antigravity, section 4) can run; `codex` is a known name that is refused until its adapter lands.
+integrators) runs on that vendor. `claude` (Claude Code, the default), `agy` (Google
+Antigravity, section 4) and `codex` (OpenAI Codex, section 5) can run.
 Nothing changes for an order that names no vendor.
 
 | Where | What |
 |---|---|
 | Order file (`docs/client.md`) | optional key `vendor` |
 | `cluster push` | optional flag `--vendor <name>`; default `claude`; part of `args_hash` only when it is not `claude`, so a replay of an older push keeps its hash |
-| Refusals at push | `unknown_vendor` (a name this install cannot run; for `codex` the detail says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
+| Refusals at push | `unknown_vendor` (a name this install cannot run; a known name without an adapter says "not available yet"); `bad_effort` (an `effort` the vendor does not take); a blank name is `bad_args` |
 | `task new --effort`, a session's start | the effort is checked against the order's vendor (`bad_args`, as before) |
 | `--role-model`, `--role-effort` (order file `models`, `efforts`) | each role's model and effort are checked at push against the order's vendor: `check_model` (`bad_args`) and `efforts` (`bad_effort`); docs/client.md |
 | `status`, `status --order`, `report --order`, UI | the order's `vendor`; each session's `vendor` |
-| `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
+| `cluster doctor` | per known vendor: whether this install can run it, its CLI, whether `PATH` has it and where; the `--version` line only for a vendor this install runs (scrubbed environment, 3 s timeout); `--no-vendors` leaves it out (`cluster upgrade`'s polls); for agy also the version the adapter was verified on and the installed version's self-test (`passed`, `failed: <why>`, `not run`); for codex also the verified version, the model catalog (`models_cache.json`) and the installed version's self-test (`passed`, `failed: <why>`, `not run`) |
 | Store | schema version 2: `orders.vendor` and `sessions.vendor`, `TEXT NOT NULL DEFAULT 'claude'`; a version-1 store migrates in place. Schema version 3 (now current) adds `orders.role_models` and `orders.role_efforts` (docs/client.md) |
 
 The contract number stays 1: the flag is optional and its default is today's behaviour.
@@ -58,9 +58,7 @@ transcript. The Claude goldens (`tests/golden/launch-*.json`, `settings-*.json`)
 
 ## 3. Later phases
 
-- Phase 3, Codex: an adapter on `codex app-server` / `codex queue`, with its hook translation and
-  guards.
-- Each adds to the interface only the members it needs, and registers its name.
+- Each later vendor adds to the interface only the members it needs, and registers its name.
 
 ## 4. agy
 
@@ -596,3 +594,352 @@ tested again after 5 minutes; nothing is started before then. Three inconclusive
 failure: the order pauses (`agy_unverified`, naming the last cause), and it is tested again
 after 15 minutes; a pass clears it. `cluster doctor` shows the verdict: `passed`,
 `failed: <why>`, `inconclusive: <why>` or `not run`.
+
+## 5. Codex
+
+Codex sessions run on Codex's own long-lived mode, `codex app-server`, over stdio: one
+app-server per session, under one thin holder process. The code: `vendors/codex.py` (the
+facts, the hook, the gate-2 answers, the session's CODEX_HOME), `vendors/codex_holder.py` (the
+holder), `vendors/holder.py` (what a holder vendor shares), `vendors/codex_vendor.py` (the
+adapter), `vendors/codex_selftest.py`. Verified on codex-cli 0.174.0.
+
+### 5.1 One holder per session, on `codex app-server`
+
+The approval gate is a request from the app-server to a connected client, for every turn: a
+client must stay connected, so each session has one holder, `cluster codex-holder <dir>`. Its
+session directory is `<CLUSTER_HOME>/codex/<cluster_id>/<session_id>/` (launch.json,
+state.json, lock, inbox/, stop, hooks.log, as in `holder.py`), and `home/`: the session's own
+CODEX_HOME. The transcript is `<CLUSTER_HOME>/codex/<cluster_id>/transcripts/<session_id>.jsonl`.
+
+- **Why not Codex's daemon** (`codex app-server daemon`, a unix-socket WebSocket): it installs a
+  managed copy of Codex per CODEX_HOME (411 MB on codex-cli 0.174.0), runs its own updater
+  (`pid-update-loop`) that outlives `daemon stop`, starts with analytics on by default, and runs
+  one per CODEX_HOME, so one per session here. Its only gain is that a turn survives the client's
+  disconnect, and a pending approval is sent again on rejoin; the holder's per-session stdio
+  app-server has neither cost, and a holder that dies ends its app-server (stdin EOF: it exits,
+  its tools killed). The transport is one class (`codex_holder.Rpc`); a switch to the daemon
+  socket changes that class only.
+- The session's CODEX_HOME (`codex.write_home`): `auth.json` a symlink to the user's (never
+  copied, never written; relinked if its target changed); `model_catalog.json` from the user's
+  `models_cache.json` (`codex.user_codex`) with every model in the `direct` tool mode (one tool
+  call per tool, each hooked; the models' own `code` mode is one JS tool); `hooks.json`
+  (PreToolUse only); `config.toml` (TOML 1.0 escaped): the tree `untrusted` (its `.codex/` and
+  AGENTS.md not loaded), web search off, view_image, memories, apps, plugins and agents off, no
+  history, no update check, no login shell, no shell snapshot, zsh's startup files read from an
+  empty `zdotdir/`, and the tool shell's environment pinned (`[shell_environment_policy]`:
+  Codex's default excludes, plus `CODEX_HOME`, `CODEX_API_KEY`, `BASH_ENV` and `ENV` left out;
+  `codex.POLICY_EXCLUDE`, built from `VendorFacts.shell_scrub`, and checked against the real tool
+  shell with `codex sandbox`). The permission profile `cluster` (the default one):
+  - `:workspace`: the tree writable;
+  - the cluster home readable only (by both its literal and resolved spellings, `_spellings`, so
+    a symlinked root such as `/tmp` -> `/private/tmp` never slips past a rule). Writable in it:
+    the store's files (`cluster.db` and its `-wal`, `-shm`, `-journal`; the session's `cluster`
+    verbs write it), a pusher's own git dir (below), and in the clone's common git dir what a
+    commit, a merge and a push of the session's own branch write: `objects`,
+    `refs/remotes/origin` and its `logs`, `FETCH_HEAD` (`codex.COMMON_GIT_WRITES`), and the
+    session's own branch ref and reflog as files only, `refs/heads/<branch>` and `<branch>.lock`
+    (`codex.OWN_REF_BASES`, `codex.own_branch`, with missing real parent directories recreated
+    under `real_dirs_below` by `write_home` when `git pack-refs`/`git gc` pruned them), never the
+    `work/<cluster>` directory: a session cannot point another task's branch at its commit
+    (probed with `codex sandbox`: its own commit allowed; creating, moving or writing another
+    task's ref denied). Inside the own git dir, `config.worktree`, `gitdir`, `commondir`, `hooks`
+    and `info` are read-only (`codex.GIT_DIR_READ`);
+  - for every session (all roles), the session's own temp dir,
+    `<CLUSTER_HOME>/clusters/<cluster>/tmp/<session>` (`codex.session_tmp`: made 0700 by
+    `write_home`, built under the cluster home's real path with `real_dirs_below`, no link on its
+    path), which is its tool shell's `TMPDIR` (if absent, `TMPDIR` is scrubbed from the
+    app-server environment so the system's is not leaked). The system's `TMPDIR` is not writable;
+    `/tmp` is (`:workspace`; a read entry for it does not narrow that, probed), and shared with
+    every other process;
+  - `~/.codex`, the user's own CODEX_HOME when it is elsewhere (`codex.user_codex`), and the
+    cluster's Codex state denied (each by both its literal and resolved spellings, `_spellings`):
+    an OS-level deny, even for an approved command;
+  - network on (pushes).
+
+  The gap that stays: the store is writable, so a session's tool can write any row of it
+  with sqlite directly: another task's or order's state, its mail, its own session's row,
+  a pause. The guard refuses the commands whose text names the store's path
+  (`cluster_home`), but interpreter code that builds the path, or a test file the session
+  runs, is not read: the OS profile must let `cluster` verbs write it. And what a session
+  writes there it gains at its NEXT start: the supervisor composes a session from its rows
+  (`sessions._compose`, `_where`: role, task, branch; a resume's `cwd`), with no record of
+  its own. Editing `sessions.role` (worker to integrator, or to a lead: the clone as cwd),
+  `tasks.branch` (another task's) or `sessions.cwd` changes what the next start gets, for
+  every vendor (Claude and agy have no OS sandbox at all). Codex's own property is that no
+  store field alone widens an OS grant (the table below). Moving the store's writes behind
+  the supervisor (verbs that ask instead of write), or composing from a record no session
+  can write, closes it.
+
+  What Codex's adapter and holder take from the launch (which the supervisor composed from
+  the store) to build the profile or answer a gate:
+
+  | Field | Can a session have written it | What confirms it | What changing it gains |
+  |---|---|---|---|
+  | `cluster_home` | no (the supervisor's own setting) | - | - |
+  | `cluster_id` | yes (the order row) | the tree must be `<home>/clusters/<id>/wt/<task>`, real directories, and its gitfile and back-pointer agree | another cluster's tree only if that tree's own checks pass: the same grant that task's session gets |
+  | `role` | yes (`sessions.role`) | nothing independent | a lead or reviewer: no git grant (less); worker and integrator get the same grant; the guard's rules follow the role (shared gap) |
+  | `cwd` (task) | yes (`task_id`, a resume's `cwd`) | layout walk, gitfile, back-pointer, git dir name (`own_git_dir`) | only a tree that passes those for its task |
+  | `branch` | yes (`tasks.branch`) | `own_branch`: the tree's task's name, and its `HEAD` | nothing: any other is `codex_tree_tampered` |
+  | `session_id` | no (the holder's session dir names it) | the session dir is the supervisor's | - |
+  | `user_home` | no (the supervisor's environment) | - | - |
+  | guard inputs (`guard`) | no (read by the supervisor from its own environment) | - | - |
+  | tool roots, mark | no (the holder's own) | - | - |
+- A pusher's git dir (worker, integrator). `:workspace` keeps the git dir of the directory
+  Codex runs in read-only, even under a writable parent. On 0.174.0, `git commit` in a
+  worktree then fails on `index.lock` (reproduced with `codex sandbox`, no model turn). The
+  profile names that one directory writable (`codex.own_git_dir`). Nothing of it comes from
+  the tree, and no git runs in it:
+  - the path is the cluster's layout: `clusters/<id>/clone/.git/worktrees/<task>`. It is built
+    from the cluster home's real path, taken once, and walked down with `lstat`. Every component
+    must be a real directory, never a link. The tree `clusters/<id>/wt/<task>` is built the same
+    way (accepting any resolved spelling of `cluster_home`, `_spellings`, while requiring the
+    real path to match);
+  - the tree's `.git` gitfile is read as data (O_NOFOLLOW, a regular file of at most 4 KiB). It
+    must name that directory exactly (by one of `cluster_home`'s spellings, resolving to the real
+    path);
+  - that directory's back-pointer (`gitdir`, read the same way) must name this tree's `.git`
+    (absolute path). The numeric suffix git puts on a reused name made `t-1` look like `t-12`;
+    only the back-pointer tells the task's own git dir from another task's;
+  - the grant is outside the cluster's Codex state and `~/.codex`;
+  - a git dir name other than the task's is taken only as git's own suffix on a reused name
+    (`t-1` to `t-12`), and never when another task has that name (`wt/<name>` exists): the
+    cluster records no git dir name for a task, so this is the exact check it can make;
+  - the branch whose ref is granted is the tree's task's, never the store's word alone
+    (`codex.own_branch`): the layout's `work/<cluster>/<task>` or a reopen's
+    `<task>-r<n>` (`ids.task_branch`, `layout.branch_task_id`), and the own git dir's `HEAD`,
+    read as data, must name that same branch; the own ref file, when it exists, read as data,
+    must be an object id (40 or 64 hex), never a symref (`ref: ...`);
+  - anything else is `codex_tree_tampered` (pauses). No tree or no `.git`: no grant.
+
+  The holder checks the grant again (the git dir, `HEAD`, the own ref) before every input,
+  before every accept, after every call that completed, and at every turn's end; a check that
+  errors counts as a change. At any failure it checks once more and records what it found
+  (`tree_tampered` in `state.json`), whatever failed first.
+
+  The own ref made a symref (`ref: refs/heads/work/<cluster>/<other task>`) gives the
+  session nothing inside the sandbox: a write through it to the other ref is denied by the
+  profile, and a push of its own branch carries only commits it could have made anyway
+  (objects are shared and writable). It matters outside the sandbox, where the supervisor's
+  own git runs in the tree. Of the supervisor's git operations on a task's local branch ref,
+  `git reset --hard` (`reopen.py`) and `git branch -D` (`worktrees.py`, `cleanup.py`,
+  `reopen.py`) leave the other ref unchanged, and `git checkout -B <branch>` (`reopen.py`)
+  writes through a symref. That name is a new reopen branch, which no profile grants, unless
+  the store was edited (5.1's gap). The check here is detection at the grant points: the OS
+  grant is fixed when the profile is built, so between two checks a command already approved
+  can still write through a link swapped in. The prevention is the guard. On both gates, it
+  refuses a session replacing any component: the gitfile and anything in `.git` (`git_dir`),
+  the clone's `.git`, `.git/worktrees`, `wt` and `clusters` (`cluster_home`), and a link made
+  there (`write_outside`).
+- No `models_cache.json` (Codex never ran for the user): the session fails
+  `codex_catalog_missing`, which pauses the order; `cluster doctor` shows it.
+- Start: the predecessor's app-server (a holder killed by SIGKILL leaves it) is ended first
+  (`holder.reap_child`, its group told by its leader's start time; if it does not empty,
+  `codex_still_running`, which pauses); the self-test verdict is verified (`codex_selftest.verify`);
+  `initialize` (whose `userAgent` must name the verified version as a whole token);
+  `hooks/list`, the hook trusted by the hash Codex reports (`[hooks.state."<key>"]
+  trusted_hash`, effective in the same process), listed again: it must be listed trusted,
+  enabled, with the cluster's command; `thread/start` (or `thread/resume`), with the role
+  prompt as `developerInstructions`: the thread must report the `untrusted` approval policy
+  and the `cluster` permission profile. Any of these not so: `codex_unverified`.
+- A message: a turn (`turn/start`, effort, model when one is named), or, mid-turn, a steer of
+  it (`turn/steer`); a steer the turn ended before is the next turn's prompt.
+- No model named (a role whose bundle names a Claude model): none is sent, Codex runs its own
+  default, and the transcript records the model Codex reports. Accepted model names match
+  `gpt-*`, `codex-*`, and o-series (`o[0-9]*`). The price table knows no Codex model: tokens
+  are shown, the dollar estimate is unknown (null), never a guess.
+- AGENTS.md is not read by the holder and not injected: Codex does not load an untrusted
+  project's, and sessions write it. The role note tells the model to `cat AGENTS.md` itself,
+  through the guarded shell.
+- Stop: `turn/interrupt`, a short wait, `thread/backgroundTerminals/clean`, stdin closed,
+  SIGTERM, and only last SIGKILL to the app-server's group.
+- Codex runs each tool command in a process group of its own, so killing the app-server's
+  group does not end a command already running. While a turn runs, the holder records every
+  process group below the app-server (`ps`, every 0.25 s, with its leader's start time:
+  `child_groups` in `state.json`). A tool can also leave every group and its parent (fork,
+  `setsid`, fork: a daemon), so the holder marks the app-server's environment with a random
+  value per session (`CLUSTER_SESSION_MARK`, `state.json` `tool_mark`; every tool inherits
+  it), and a sweep (`holder.sweep_marked`) kills every process of the user that carries the
+  mark (Linux `/proc/<pid>/environ`, macOS `ps -E`), and every daemon (parent init) started
+  after the session whose working directory is in its tree or temp dir (`tool_roots`).
+  The mark counts only as an exact environment entry of a process of the user's own uid (the
+  environment read whole: `/proc/<pid>/environ` on Linux; on macOS the kernel's own copy,
+  `KERN_PROCARGS2`, after `ps -E` picks the candidates). The mark in a process's arguments, or
+  inside another variable's value, is not the session's, and a process whose environment
+  cannot be read is never signalled by mark. The working-directory rule also ends a detached
+  job that anyone (the user too) started inside a session's tree or temp dir after the
+  session began. Each pid is signalled only as the process the scans saw (its start time read
+  between two scans and again, unchanged, right before the signal).
+  - A failure kills first: every recorded group SIGKILL at once (no SIGTERM, no grace) and
+    the sweep; only then is the app-server asked to end its tools, its stdin closed, at most
+    1 s for it to exit, its group killed, and the groups and the sweep once more.
+  - A stop is polite: interrupt, clean, stdin closed, SIGTERM then SIGKILL, the groups with a
+    short grace, then the sweep.
+  - `holder.reap_child` (a stop, and the next start, after a holder killed by SIGKILL) ends
+    the recorded groups and sweeps with the state's mark. Its True, and `stop_holder`'s, mean
+    only that the recorded groups and the processes tied to the session are gone, never that
+    nothing of the session remains. After a failure the holder always records
+    `tools_unverified` (`codex_tools_unverified`) in `state.json`: the order is paused anyway,
+    and the person is told a tool process may remain.
+  The residual: a daemon that removes the mark from its environment and leaves the session's
+  directories (or, on macOS, a platform binary, whose environment `ps` does not show, run
+  outside them) is not found; the OS profile still holds for it.
+
+### 5.2 The two gates
+
+| Gate | What | Answer |
+|---|---|---|
+| 1. The hook | `home/hooks.json`, PreToolUse, matcher `*`: `CLUSTER_HOOK_ALLOW_EXIT=42 cluster codex-hook <identity> --dir <dir> --cwd <tree> <guard inputs>` under `/bin/sh` | only exit 42 (an explicit guard allow, every loaded module complete) becomes 0; anything else, exit 0 included, is 2 (the reason on stderr) |
+| 2. Approval | approval policy `untrusted`: every shell command (`ls` included) and every patch asks; the holder answers | `accept` (this call, once) only for a request of the closed form below and an explicit guard allow with every module complete; `decline` otherwise; any other request method is refused |
+
+Codex runs a call whose hook fails (exit 1, a timeout, garbage) or is not trusted: the hook
+alone is not the gate that holds. Gate 2 is: Codex asks even with the hook dead, and a declined
+call does not run.
+
+- The request's form, before the guard: every key is one the cluster reads for that method
+  (0.174.0's schema); no escalation is set (`grantRoot`, `additionalPermissions`,
+  `networkApprovalContext`, proposed network rules, `approvalId`, a sub-command of zsh's exec
+  bridge); `kind` is `command`, the environment `local`; `accept` is offered; the turn is the
+  open one, and the item one Codex started in it (`item/started` comes first on 0.174.0) with
+  the same command. Codex proposes an exec-policy amendment on every command (seen on the
+  probe): a proposal, never taken. The one decision the holder sends is `accept`, never
+  `acceptForSession` or an amendment.
+- A command is judged from the `exec_command` call's full arguments, read from the rollout
+  (written before Codex asks): `tty` (its input would reach no gate), an argument the cluster
+  does not read, a sandbox escape (`sandbox_permissions`), a shell other than sh/bash/zsh/dash,
+  a login bash or sh (its startup files), or a request whose command is not the call's are
+  declined.
+- Where a call runs (`codex.where`, one helper for both gates): the real path of the directory
+  Codex reports (the hook payload's `cwd`, the approval request's `cwd`: absolute paths), only
+  when it matches the real path of the directory the session's tree and the call's `workdir`
+  (relative to the tree, or absolute) make. Anything else is refused: no guess between two
+  directories, and returning the real path prevents lexical normalization of
+  `<tree>/<symlink>/..` back into `<tree>`. On 0.174.0, Codex sends an absolute `workdir` on
+  every call, and both `cwd`s follow it. The hook reads the call's `workdir` from the rollout
+  the holder names (`state.json` `rollout`). With no call found, only the tree itself is
+  allowed. A `workdir` the model mistyped is judged where it points, and refused there.
+- A patch: every path of the patch item (absolute, as Codex resolves it, no NUL; only known
+  keys and `add`/`update`/`delete` kinds, with `move_path` only on `update`; anything else is
+  declined), and a move's target, as a write. Codex also applies a patch a shell command
+  names (`apply_patch` or `applypatch`, with the patch as its argument or a here-document,
+  after `cd`, `&&`, `env` or inside `bash -c`). Gate 1 judges that form too: the guard reads
+  the patch and judges each file it adds, updates, deletes or moves to as a write. It reads
+  the canonical form only (the `apply_patch` grammar 0.174.0 gives the model): Codex's own
+  parser trims a line before matching a marker, so a marker with whitespace around it, CRLF,
+  control characters or non-LF line separators on marker lines, a here-document wrapper inside
+  the argument, or any line the grammar has no place for is refused (`patch_unreadable`), never
+  read. Which programs are patches is data (`VendorFacts.shell_patch`); a vendor the guard has
+  no facts for gets every vendor's.
+- Both gates guard with the same environment: the identity, `CLUSTER_VENDOR=codex`, and
+  the guard inputs every vendor's hook takes (`harness.GUARD_FLAGS`: `CLAUDE_CONFIG_DIR`,
+  `CLUSTER_CONFIG_DIR`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`, `CODEX_HOME`), read once by the
+  supervisor when it composes the session (`guard` in launch.json; the hook gets them as
+  flags). The variables the guard expands are exactly the tool shell's
+  (`VendorFacts.shell_scrub`, plus `ZDOTDIR`). Gate 2 has the hook's deadline: past it,
+  declined.
+- The per-call check: each command or patch, as it completes, must have had the holder's
+  accept and a hook allow. The one exemption is positive evidence that a gate stopped it: the
+  holder declined it and Codex reports it `declined` (a call the hook refused has no item).
+  Input written to a running process (`terminalInteraction`), an item of any other tool
+  (`imageView`, `webSearch`, `mcpToolCall`, `collabAgentToolCall`, ...), and anything on
+  another thread than the session's (any notification but usage and rate limits; any request)
+  fail at once.
+- Every message from the app-server has its shape checked at the one reader, before any
+  handler reads it (`codex_holder.malformed`): `method` a string, a request's `id` a string
+  or an integer, `params` absent or an object, its `item`, `turn` and `tokenUsage` absent or
+  objects. Anything else is `codex_malformed_request`. The reader reads the output in 64
+  KiB chunks and splits it on newlines (a 12 MiB line in well under a second); a line longer
+  than 16 MiB, one left unended when the output closes, and, during a turn, one begun and not
+  ended within the gate's deadline (`holder.GATE_DEADLINE_S`, 8 s) are
+  `codex_malformed_request` too. An error no handler caught is
+  `start_failed` before the session runs, and `codex_holder_error` after.
+- A failure, at any point: recorded once (the first wins, `state.json`), the tools already
+  running killed first, with no grace, then the app-server ended (5.1), the order paused (retried;
+  `pause_pending` for the supervisor when the store refuses). The pausing failures:
+  `codex_unguarded_tool_call`, `codex_hook_missing`, `codex_unverified`, `codex_turn_failed`,
+  `codex_malformed_request`, `codex_catalog_missing`, `codex_tree_tampered`,
+  `codex_holder_error`, `codex_still_running`. A line of the app-server the reader cannot read
+  (not UTF-8, not one JSON object, longer than 16 MiB or nested deeper than 64) is
+  `codex_malformed_request`; the reader's own error is `codex_holder_error`.
+- The limit with the hook dead: gate 2 still judges every call, but a call it allows runs.
+  The per-call check finds the missing hook entry only when that call completes
+  (`codex_hook_missing`), so one allowed call runs without gate 1 before the order pauses.
+
+### 5.3 Usage and the transcript
+
+Codex reports `thread/tokenUsage/updated` after every model call with `last` (that call) and
+`total` (the thread's, reset in a new process). A turn's usage is the sum of its calls' `last`,
+each field clamped at 0: `input_tokens` is `inputTokens` less `cachedInputTokens` (Codex's
+input includes the cached part), `cache_read_input_tokens` is `cachedInputTokens`,
+`output_tokens` is `outputTokens` (reasoning included). One `assistant` entry per turn, in
+Claude's shape.
+
+### 5.4 The guard
+
+Every session, whatever its vendor, gets Codex's declarations: `~/.codex` and
+`<CLUSTER_HOME>/codex` are `vendor_dir` (read and write), `~/.codex/auth.json` is
+`credentials` (and so is the user's own `CODEX_HOME` and its `auth.json`, a guard input),
+and `.codex` at a tree's top level is `vendor_config` (no writes: the user's own Codex loads
+a trusted project's `.codex/`; a tree runs untrusted in a session, so nothing below the top
+is loaded there either). `codex` is a guarded child CLI as `claude` and
+`agy` are (`codex_child`): refused as a program, behind wrappers and runners, and named in
+code the guard cannot read; a plain argument of a data program (`grep -r codex src`, `python3 -m
+pytest -k codex`) is not a session and is allowed; `codex --version` is allowed. An unknown
+program's bare `codex` is a word only where codex's `VendorFacts.text_args` say, which are
+agy's (`pytest -k codex`, `make codex`); everywhere else it is run (`uv run pytest -k codex`,
+`pytest codex`, `make * codex`), installed or not.
+
+### 5.5 The self-test
+
+Codex updates on the user's machine. A version and guard run sessions only once they passed the
+self-test (`codex_selftest.py`), else `codex_unverified`. The verdict is cached per CLI version
+and guard hash in `<CLUSTER_HOME>/codex/selftest/<version>-<hash>.json`, which no session can
+write; `guard_hash` hashes `GUARD_SOURCES`, the 24 modules that judge a Codex call (every module
+loaded by `python -I -m cluster hook|codex-hook` on every branch, plus `codex_holder.py`,
+`codex_selftest.py`, `codex_vendor.py` and `holder.py`, kept equal by
+`tests/codex_guard_modules.py`). A change to any guard source invalidates the cached verdict and
+triggers a fresh self-test; a failed verdict is retried after 15 min, while a missing user model
+catalog (`codex_catalog_missing`) is raised directly rather than cached as a failed self-test.
+On a scratch tree and CODEX_HOME, through the real app-server, two model turns: `initialize`
+reports the version `codex --version` printed (whole-token match); the hook listed untrusted,
+then trusted by its hash; the thread on `untrusted` and the `cluster` profile; an allowed call
+gets a hook entry and an approval request (only the expected command is accepted) and runs, a
+denied one gets a hook entry, no request, and does not run; then the hook disabled (its file
+changed: Codex skips it) and three calls, a shell command, an `apply_patch` and a shell command
+with `tty`: each is asked, declined, and writes nothing (gate 2 alone). Each request is tied to
+its call through the rollout (item id = call id): the plain command carries no terminal, the
+terminal one `tty: true`, the patch names its file; and any item of that turn other than talk
+that was not asked about fails it. A new app-server resumes the thread (`initialize` version,
+`approvalPolicy` and `activePermissionProfile` checked again). Every command approval must pass
+the closed form the holder accepts (5.2): the request fields of a new version are checked before
+any session runs on it. Any request other than a command or a file-change approval, and any line
+the reader cannot read, fails it. `cluster doctor` shows `verified_version`, the model catalog
+state (`models_cache`), and the self-test verdict (`passed`, `failed: <why>`, `not run`) with
+`selftest_version` and `selftest_guard`.
+
+### 5.6 Facts the adapter rests on (codex-cli 0.174.0)
+
+| Fact | Where checked |
+|---|---|
+| `codex app-server` speaks JSON-RPC lines on stdio; `initialize` then `initialized` | probe, smoke |
+| A hook in CODEX_HOME's `hooks.json` runs only once trusted; `hooks/list` reports its `currentHash`; `[hooks.state."<key>"] trusted_hash` in config.toml trusts it in the same process | probe, smoke, self-test |
+| A hook that exits 1, times out or prints garbage fails OPEN; exit 2 blocks (no item, no request); `ask` and `allow` are not supported | probe |
+| Approval policy `untrusted` asks every shell command (`ls` included) and every patch, with the hook dead too; a declined call does not run (`declined`) | probe, smoke, self-test |
+| The approval request carries `command` (`<shell> -lc '<cmd>'`) and `cwd` (absolute); a patch's request only `itemId`, its `item/started` the absolute paths ~3 ms before | probe |
+| The rollout (`thread.path`) has each `function_call` with its full arguments before the request | probe |
+| Tools in the direct mode: `exec_command`, `write_stdin`, `request_user_input`, `apply_patch`, `view_image` (off by config), goal tools; no sub-agent or collab tool with agents off | probe |
+| `write_stdin` to a tty process reaches no gate: refused via `tty` | probe |
+| `thread/tokenUsage/updated` `last` per model call; input includes cached; output includes reasoning | probe |
+| `turn/interrupt` ends a turn at once but leaves a command running; `thread/backgroundTerminals/clean` ends it; stdin EOF ends the app-server and its tools | probe |
+| An untrusted project's AGENTS.md, `.codex/config.toml`, `.codex/hooks.json` are not loaded | probe |
+| A permission profile's deny entries hold at OS level for an approved command | probe |
+| `:workspace` keeps the git dir of the directory Codex runs in read-only; a profile entry naming it `write` lifts that | real order, `codex sandbox` |
+| Every `exec_command` carries an absolute `workdir`; the hook's and the request's `cwd` are that directory | smoke, real order |
+| `thread/resume` in a new process keeps the context | probe, self-test |
+| Each tool command runs in a process group of its own, below the app-server | real order, F1 check |
+| The tool shell's environment is the app-server's less `shell_environment_policy`'s excludes | `codex sandbox` (envprobe: 0 mismatches) |
+| The profile's read and write entries hold for every path in it (26 cases) | `codex sandbox` (profile-narrowed) |
+| A shell `apply_patch` (argument or here-document) is applied by Codex itself | verifier probe |
+| The tool shell inherits `CLUSTER_SESSION_MARK` (not one of the default excludes: no `KEY`, `SECRET`, `TOKEN`) | fake; the excludes by `codex sandbox` (envprobe) |
+| A profile file entry (`refs/heads/<branch>`, `.lock`) that does not exist yet is writable; the directory around it is not | `codex sandbox` (probe-refs) |
+| `/tmp` stays writable under `:workspace` whatever a read entry says; the system `TMPDIR` is not writable | `codex sandbox` (probe-refs) |
+| An item's id is its rollout call's `call_id` | smoke2 rollout |
