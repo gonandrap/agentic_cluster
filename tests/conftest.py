@@ -232,8 +232,9 @@ def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
 @pytest.fixture
 def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
     """The fake `codex` first on PATH, with its own state; the user's Codex login and model
-    catalog in `~/.codex`. At the end every fake and every codex holder of the test is gone"""
-    from cluster.vendors import codex, holder
+    catalog in `~/.codex`, and its version passed the self-test. At the end every fake and
+    every codex holder of the test is gone"""
+    from cluster.vendors import codex, codex_selftest, codex_vendor, holder
 
     state = tmp_path / "fake-codex"
     monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
@@ -246,6 +247,9 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
     (user / "auth.json").write_text('{"fake": true}')
     (user / "models_cache.json").write_text(json.dumps({"models": [
         {"slug": "gpt-test", "tool_mode": "code"}]}))
+    cache = codex_selftest.cache_file(cluster_home, codex_vendor.VERIFIED_VERSION)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"version": codex_vendor.VERIFIED_VERSION, "passed": True}))
     yield fake
     for d in codex.codex_root(cluster_home).glob("k-*/s-*"):
         (d / "stop").write_text("")

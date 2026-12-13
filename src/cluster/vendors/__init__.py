@@ -7,7 +7,7 @@ payload and its exit protocol, the transcript. The interface holds only what the
 and the Claude adapter does now; a later vendor adds the members it needs.
 
 **Registry.** `KNOWN` is every name the design knows; `REGISTERED` the ones this install can
-run. A known name without an adapter (`codex`) is refused like an unknown one
+run. A known name without an adapter is refused like an unknown one
 (`unknown_vendor`), with a detail that says it is not available yet. Teardown paths use
 `for_teardown`, which never raises: a row whose vendor this install cannot run still ends.
 """
@@ -184,8 +184,14 @@ def _agy() -> Vendor:
     return VENDOR
 
 
+def _codex() -> Vendor:
+    from .codex_vendor import VENDOR
+
+    return VENDOR
+
+
 #: The adapters this install has, by name (loaded on first use)
-REGISTERED = {"claude": _claude, "agy": _agy}
+REGISTERED = {"claude": _claude, "agy": _agy, "codex": _codex}
 
 
 def names() -> tuple[str, ...]:

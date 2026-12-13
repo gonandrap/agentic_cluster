@@ -415,6 +415,7 @@ class Holder(holder.Base):
         self.tid: str | None = None
         self.rollout: str = ""
         self.model = ""
+        self.version = "?"
         self.waiting: dict[int, Any] = {}
         self.calls: set[int] = set()  # setup requests whose answers `call` waits for
         # turn/steer requests not answered yet: id -> (text, target_turn_no, inbox file)
@@ -626,6 +627,28 @@ class Holder(holder.Base):
             raise Failure("codex_unverified", "the cluster's hook is not listed trusted and "
                           f"enabled: {json.dumps(found)[:300]}")
 
+    def verify(self) -> None:
+        """The installed Codex must have passed the self-test (`codex_selftest.verify`, which
+        runs it the first time a version is seen); else `codex_unverified`, which pauses"""
+        from . import codex_selftest
+
+        env = dict(os.environ)
+        user_home = self.spec.get("user_home")
+        if isinstance(user_home, str) and user_home:
+            env["HOME"] = user_home
+        guard = self.spec.get("guard")
+        if isinstance(guard, Mapping):
+            for name in harness.GUARD_FLAGS.values():
+                env.pop(name, None)
+            env.update(harness.guard_inputs(guard))
+        try:
+            version, why = codex_selftest.verify(env, Path(self.spec["cluster_home"]))
+        except holder.HolderError as e:
+            raise Failure(e.code, e.detail) from None
+        if why is not None or not version:
+            raise Failure("codex_unverified", why or "codex --version printed no version")
+        self.version = version
+
     def setup(self) -> None:
         s = self.spec
         # the hook's and gate 2's, alike: as the supervisor read them composing the session
@@ -634,10 +657,11 @@ class Holder(holder.Base):
             s["guard"] if isinstance(s.get("guard"), dict) else os.environ)
         self.save(guard=s["guard"])
         # the app-server of a holder that died (SIGKILL) may still run, with its background
-        # terminals: ended before rewriting CODEX_HOME or starting a second one on it
+        # terminals: ended before verifying, rewriting CODEX_HOME or starting a second one
         if not holder.reap_child(self.d):
             raise Failure("codex_still_running", "the app-server of an earlier holder did "
                           "not end")
+        self.verify()
         home = codex.codex_home(self.d)
         try:
             codex.write_home(home, s, codex.hooks_json(s))
@@ -674,9 +698,14 @@ class Holder(holder.Base):
                 self.rpc.p.wait(5)
             raise Failure("codex_unrecorded", "the start time of the app-server just started "
                           "could not be read; it was ended")
-        self.call("initialize", {"clientInfo": {"name": "cluster", "title": "cluster",
-                                                "version": "1"},
-                                 "capabilities": {"experimentalApi": True}})
+        from . import codex_selftest
+
+        init = self.call("initialize", {"clientInfo": {"name": "cluster", "title": "cluster",
+                                                       "version": "1"},
+                                        "capabilities": {"experimentalApi": True}})
+        if not codex_selftest.version_matches(init.get("userAgent"), self.version):
+            raise Failure("codex_unverified", f"the app-server reports {init.get('userAgent')!r}"
+                          f", not the version that passed the self-test ({self.version})")
         self.rpc.send({"method": "initialized", "params": {}})
         self.trust_hook(home)
         # no model named: none is sent, and Codex runs its own default (recorded as it
