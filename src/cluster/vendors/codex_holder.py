@@ -155,6 +155,8 @@ def uncaught(e: BaseException, *, started: bool) -> tuple[str, str]:
 #: unknown method) is a failure: the holder owns the whole app-server, and a thread it did not
 #: start is one no gate is known to cover
 FOREIGN_HARMLESS = frozenset({"thread/tokenUsage/updated", "account/rateLimits/updated"})
+#: Valid terminal statuses of a `turn/completed` notification
+TURN_STATUSES = frozenset({"completed", "interrupted", "failed"})
 
 
 class Failure(Exception):
@@ -422,7 +424,10 @@ class Holder(holder.Base):
         self.starting: int | None = None  # a turn/start not answered yet
         self._starting_text = ""
         self._starting_file: Path | None = None
+        self._completed_starting_tid: str | None = None
         self._deferred_idle = False
+        self._pending_failure: tuple[str, str] | None = None
+        self._stopped = False
         self.grant: str | None = None  # the git dir the profile grants (`codex.own_git_dir`)
         # every approval answered by `(turn_no, item_id, item_kind)`, plus item ids answered
         # or completed in this holder (never reused across calls or turns)
@@ -729,12 +734,17 @@ class Holder(holder.Base):
                 if mid == self.starting:
                     self.starting = None
                     start_text, start_file = self._starting_text, self._starting_file
+                    completed_tid = self._completed_starting_tid
                     self._starting_text, self._starting_file = "", None
-                    if "error" in msg and self.turn:
-                        self.turn["failure"] = ("codex_turn_failed",
-                                                json.dumps(msg["error"])[:300])
-                        self.end_turn()
-                    elif self.turn:
+                    self._completed_starting_tid = None
+                    if "error" in msg:
+                        detail = json.dumps(msg["error"])[:300]
+                        if self.turn:
+                            self.turn["failure"] = ("codex_turn_failed", detail)
+                            self.end_turn()
+                        else:
+                            self.fail("codex_turn_failed", detail)
+                    else:
                         res = msg.get("result")
                         turn = res.get("turn") if isinstance(res, dict) else None
                         tid = turn.get("id") if isinstance(turn, dict) else None
@@ -742,12 +752,22 @@ class Holder(holder.Base):
                             self.fail("codex_malformed_request",
                                       f"turn/start gave no turn id: {json.dumps(res)[:200]}")
                             return
+                        if completed_tid is not None and tid != completed_tid:
+                            self.fail("codex_malformed_request",
+                                      f"turn/start gave turn {tid!r}, not {completed_tid!r}")
+                            return
                         if start_file is not None:
                             start_file.unlink(missing_ok=True)
                         if start_text:
                             self.record({"type": "user",
                                          "message": {"role": "user", "content": start_text}})
-                        self.turn["id"] = tid
+                        if self.turn:
+                            self.turn["id"] = tid
+                        elif self._deferred_idle and not self.steering:
+                            self._deferred_idle = False
+                            if not self.stopping:
+                                self.hook(self.tid, "Stop", {})
+                            self.save(status="idle")
                 elif mid in self.steering:
                     text, target_turn, msg_file = self.steering.pop(mid)
                     if "error" in msg:  # turn ended first or refused steer: wait for next turn
@@ -760,7 +780,8 @@ class Holder(holder.Base):
                             msg_file.unlink(missing_ok=True)
                         self.record({"type": "user",
                                      "message": {"role": "user", "content": text}})
-                    if self._deferred_idle and not self.steering and not self.turn:
+                    if (self._deferred_idle and not self.steering
+                            and self.starting is None and not self.turn):
                         self._deferred_idle = False
                         if not self.stopping:
                             self.hook(self.tid, "Stop", {})
@@ -799,8 +820,8 @@ class Holder(holder.Base):
                 code, detail = uncaught(e, started=self.started)
                 if code in PAUSING:
                     self.fail(code, detail)
-                else:
-                    self.record_failure(code, detail)
+                elif self._pending_failure is None:
+                    self._pending_failure = (code, detail)
                 return
 
     def step(self, timeout: float) -> None:
@@ -970,12 +991,26 @@ class Holder(holder.Base):
                           f"{method} on thread {p.get('threadId')}, not the session's")
             return
         if method == "turn/completed":
-            if self.turn:
-                t = p.get("turn") or {}
-                if t.get("status") == "failed":
-                    self.turn["failure"] = ("codex_turn_failed",
-                                            json.dumps(t.get("error"))[:300])
-                self.end_turn()
+            t = p.get("turn")
+            if not isinstance(t, dict):
+                self.fail("codex_malformed_request", "turn/completed without a turn object")
+                return
+            tid, status = t.get("id"), t.get("status")
+            if not isinstance(tid, str) or not tid or status not in TURN_STATUSES:
+                self.fail("codex_malformed_request",
+                          f"turn/completed with invalid turn id={tid!r} status={status!r}")
+                return
+            if not self.turn:
+                return
+            cur_id = self.turn.get("id")
+            if cur_id is not None and tid != cur_id:
+                return  # stale turn/completed for another turn: keep current turn open
+            if status == "failed":
+                self.turn["failure"] = ("codex_turn_failed",
+                                        json.dumps(t.get("error"))[:300])
+            if self.starting is not None and cur_id is None:
+                self._completed_starting_tid = tid
+            self.end_turn()
             return
         if method == "item/commandExecution/terminalInteraction":
             self.fail("codex_unguarded_tool_call",
@@ -1115,9 +1150,9 @@ class Holder(holder.Base):
         if failure is not None:
             self.fail(*failure)
             return
-        if self.steering:
-            # a steer is still in flight for this turn: keep `busy` and wait for its answer
-            # before emitting Stop/idle or starting the next turn
+        if self.steering or self.starting is not None:
+            # a steer or this turn's own turn/start reply is still in flight: keep `busy`
+            # and wait for its answer before emitting Stop/idle or starting the next turn
             self._deferred_idle = True
             return
         if not self.stopping:
@@ -1174,31 +1209,47 @@ class Holder(holder.Base):
         if self._starting_file is None and self._starting_text:
             holder.post(self.d, self._starting_text)
         self.starting, self._starting_text, self._starting_file = None, "", None
+        self._completed_starting_tid = None
         for text, _turn_no, msg_file in self.steering.values():
             if msg_file is None and text:
                 holder.post(self.d, text)
         self.steering.clear()
 
+    def _flush_pending_failure(self) -> None:
+        if self._pending_failure is not None:
+            code, detail = self._pending_failure
+            self._pending_failure = None
+            self.record_failure(code, detail)
+
     def ended(self, code: str, detail: str) -> None:
         """The holder ends on a failure (the app-server exited, a setup that failed, an
-        error): drain any unread app-server output, check an unfinished turn and the grant
-        first, and let their verdict come before this failure"""
-        self.drain_rpc(wait_eof=0.5 if self.rpc is not None and not self.rpc.running() else 0.0)
-        if not self._tools_ended:
-            failure = self._check_turn_and_grant()
-            if failure is not None:
-                self.fail(*failure)
+        error): pausing failures kill tools immediately; non-pausing failures run full `stop()`
+        teardown (draining output, closing rpc, reaping tools, checking turn/grant) BEFORE
+        recording the non-pausing code so any pausing violation found during teardown wins"""
         if code in PAUSING:
+            self.drain_rpc(
+                wait_eof=0.5 if self.rpc is not None and not self.rpc.running() else 0.0)
+            if not self._tools_ended:
+                failure = self._check_turn_and_grant()
+                if failure is not None:
+                    self.fail(*failure)
             self.fail(code, detail)
-        else:
-            self.record_failure(code, detail)
-        self._repost_unanswered()
+            self.drain_rpc(wait_eof=0.5)
+            self._repost_unanswered()
+            self._stopped = True
+            return
+        if self._pending_failure is None:
+            self._pending_failure = (code, detail)
+        self.stop()
+        self._flush_pending_failure()
 
     # -- stop
 
     def stop(self) -> None:
         """Interrupt the turn, clean its terminals, then close the app-server"""
         self.stopping = True
+        if self._stopped:
+            return
         try:
             rpc = self.rpc
             if rpc is None or self._tools_ended:
@@ -1231,8 +1282,8 @@ class Holder(holder.Base):
                 code, detail = uncaught(e, started=self.started)
                 if code in PAUSING:
                     self.fail(code, detail)
-                else:
-                    self.record_failure(code, detail)
+                elif self._pending_failure is None:
+                    self._pending_failure = (code, detail)
             self.drain_rpc(wait_eof=0.5 if not rpc.running() else 0.0)
             if not self._tools_ended:
                 failure = self._check_turn_and_grant()
@@ -1254,7 +1305,9 @@ class Holder(holder.Base):
             if failure is not None:
                 self.fail(*failure)
         finally:
+            self._stopped = True
             self._repost_unanswered()
+            self._flush_pending_failure()
 
 
 def _error_code(error: Any) -> str:

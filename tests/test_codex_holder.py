@@ -1841,3 +1841,156 @@ def test_fake_codex_clears_codex_home_and_uses_isolated_user_home(fake_codex, cl
     assert "CODEX_HOME" not in os.environ
     s = spec(cluster_home)
     assert codex.user_codex(s) == Path(os.environ["HOME"]) / ".codex"
+
+
+# -- review round 7 regressions: deferred non-pausing failure through stop(), turn/completed
+#    validation & arrival ahead of turn/start reply
+
+
+def test_non_pausing_ended_lets_stop_pausing_violation_win_and_pause(cluster_home,
+                                                                     monkeypatch):
+    """Round 7 #1: when `ended('codex_exited', ...)` runs while `rpc.running()` is still True,
+    the non-pausing code is NOT recorded before `stop()` closes `rpc` and drains final output,
+    so a pausing violation flushed on close wins `state['failure']` and calls `pause_retried`"""
+    h, _d = _bare_holder(cluster_home)
+
+    class _FlushOnCloseRpc(_StubRpc):
+        def close(self) -> None:
+            self.closed = True
+            self.inbox.put(codex_holder.ReaderFailure("codex_malformed_request", "half line"))
+
+    rpc = _FlushOnCloseRpc([])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.started = True
+    paused: list[str] = []
+    monkeypatch.setattr(h, "pause_retried", lambda code, _detail: paused.append(code))
+
+    h.ended("codex_exited", "codex is gone (BrokenPipeError)")
+    h.stop()
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+    assert paused == ["codex_malformed_request"]
+    assert any(f["code"] == "codex_exited" for f in h.state.get("later_failures") or [])
+
+
+def test_non_pausing_ended_keeps_inflight_starting_so_stop_can_interrupt(cluster_home):
+    """Round 7 #1: `ended()` does not clear `self.starting` before `stop()` drains, so a
+    queued `turn/start` reply sets `turn['id']`, unlinks the `.msg`, and lets `stop()` send
+    `turn/interrupt`"""
+    h, d = _bare_holder(cluster_home)
+
+    class _InterruptRpc(_StubRpc):
+        def request(self, method: str, params: dict[str, Any]) -> int:
+            rid = super().request(method, params)
+            if method == "turn/interrupt":
+                self.inbox.put({"method": "turn/completed", "params": {
+                    "threadId": "th-1", "turn": {"id": params["turnId"],
+                                                 "status": "interrupted"}}})
+            return rid
+
+    rpc = _InterruptRpc([])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    holder.post(d, "hello")
+    h.drain_inbox()
+    assert h.starting == 1
+    rpc.inbox.put({"id": 1, "result": {"turn": {"id": "t1", "status": "inProgress"}}})
+
+    h.ended("start_failed", "simulated non-pausing end")
+    h.stop()
+    assert list((d / "inbox").glob("*.msg")) == []
+    assert any(m["method"] == "turn/interrupt" and m["params"]["turnId"] == "t1"
+               for m in rpc.sent)
+
+
+@pytest.mark.parametrize("bad_turn", [
+    None,
+    {},
+    {"id": "", "status": "completed"},
+    {"id": 123, "status": "completed"},
+    {"id": "t1", "status": "bogus"},
+    {"id": "t1"},
+])
+def test_turn_completed_rejects_invalid_turn_and_ignores_stale_id(cluster_home, bad_turn):
+    """Round 7 #2a: `turn/completed` with missing/bad `turn.id` or `turn.status` fails with
+    `codex_malformed_request`, while a stale `turn/completed` for another turn id is ignored"""
+    assert codex_holder.malformed({"method": "turn/completed",
+                                   "params": {"turn": None}}) is None
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.on_note("turn/completed", {"threadId": "th-1", "turn": bad_turn})
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+
+    # Stale turn/completed for an earlier turn id leaves current turn open
+    h2, _d2 = _bare_holder(cluster_home)
+    h2.rpc = _StubRpc([])  # type: ignore[assignment]
+    h2.tid = "th-1"
+    h2.turn_no = 2
+    h2.turn = {"id": "t2", "no": 2, "items": {}, "usage": {}, "text": [], "failure": None}
+    h2.on_note("turn/completed", {"threadId": "th-1",
+                                  "turn": {"id": "t1", "status": "completed"}})
+    assert "failure" not in h2.state and h2.turn.get("id") == "t2"
+    h2.on_note("item/started", {"threadId": "th-1", "item": {
+        "id": "call_2", "type": "commandExecution", "command": "/bin/zsh -c 'ls'"}})
+    assert "failure" not in h2.state
+
+
+def test_turn_completed_before_turn_start_reply_unlinks_records_and_validates(cluster_home,
+                                                                              monkeypatch):
+    """Round 7 #2b: if `turn/completed` arrives before `turn/start`'s JSON-RPC response,
+    `end_turn` defers Stop/idle until the reply lands, which unlinks the `.msg`, records the
+    `user` entry, validates the turn id / error, and emits Stop/idle"""
+    # (a) Matching turn/start reply arrives after turn/completed
+    h, d = _bare_holder(cluster_home)
+    rpc = _StubRpc([])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    stops: list[str] = []
+    monkeypatch.setattr(h, "hook", lambda _sid, ev, _ex: stops.append(ev) or "")
+    holder.post(d, "run once")
+    h.drain_inbox()
+    assert h.starting == 1
+    h.on_note("turn/completed", {"threadId": "th-1",
+                                 "turn": {"id": "t1", "status": "completed"}})
+    assert stops == [] and h.state["status"] == "busy"
+    assert len(list((d / "inbox").glob("*.msg"))) == 1
+    h.drain_inbox()
+    assert len([m for m in rpc.sent if m["method"] == "turn/start"]) == 1  # no duplicate send
+
+    rpc.inbox.put({"id": 1, "result": {"turn": {"id": "t1", "status": "inProgress"}}})
+    h.step(0.0)
+    assert list((d / "inbox").glob("*.msg")) == []
+    assert stops == ["Stop"] and h.state["status"] == "idle"
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    users = [r["message"]["content"] for r in rows if r["type"] == "user"]
+    assert users == ["run once"]
+
+    # (b) turn/start error arriving after turn/completed still fails codex_turn_failed
+    h2, d2 = _bare_holder(cluster_home)
+    rpc2 = _StubRpc([])
+    h2.rpc = rpc2  # type: ignore[assignment]
+    h2.tid = "th-1"
+    holder.post(d2, "bad")
+    h2.drain_inbox()
+    h2.on_note("turn/completed", {"threadId": "th-1",
+                                  "turn": {"id": "t1", "status": "completed"}})
+    rpc2.inbox.put({"id": 1, "error": {"code": -32600, "message": "failed"}})
+    h2.step(0.0)
+    assert h2.state["failure"]["code"] == "codex_turn_failed"
+
+    # (c) turn/start reply with mismatched turn id fails codex_malformed_request
+    for f in (d2 / "inbox").glob("*.msg"):
+        f.unlink()
+    h3, d3 = _bare_holder(cluster_home)
+    rpc3 = _StubRpc([])
+    h3.rpc = rpc3  # type: ignore[assignment]
+    h3.tid = "th-1"
+    holder.post(d3, "mismatch")
+    h3.drain_inbox()
+    h3.on_note("turn/completed", {"threadId": "th-1",
+                                  "turn": {"id": "t1", "status": "completed"}})
+    rpc3.inbox.put({"id": 1, "result": {"turn": {"id": "t999", "status": "inProgress"}}})
+    h3.step(0.0)
+    assert h3.state["failure"]["code"] == "codex_malformed_request"
