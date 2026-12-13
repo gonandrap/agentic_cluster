@@ -938,7 +938,8 @@ class _StubProc:
 class _StubRpc:
     """In-process stand-in for `Rpc` to drive `call()`, `ended()`, and `stop()` deterministically"""
 
-    def __init__(self, messages: list[Any], *, fail_requests: bool = False) -> None:
+    def __init__(self, messages: list[Any], *, fail_requests: bool = False,
+                 fail_send: bool = False) -> None:
         self.p = _StubProc()
         self.inbox: queue.Queue[Any] = queue.Queue()
         for m in messages:
@@ -949,11 +950,14 @@ class _StubRpc:
         self.killed = False
         self.closed = False
         self.fail_requests = fail_requests
+        self.fail_send = fail_send
 
     def running(self) -> bool:
         return not (self.killed or self.closed)
 
     def send(self, obj: dict[str, Any]) -> None:
+        if self.fail_send:
+            raise codex_holder.Failure("codex_exited", "codex is gone (BrokenPipeError)")
         self.sent.append(obj)
 
     def request(self, method: str, params: dict[str, Any]) -> int:
@@ -1413,3 +1417,173 @@ def test_post_tool_reports_all_patch_paths_moves_seen_fallback_and_bad_shapes(cl
         recorded.clear()
         h.post_tool({"id": "p3", "type": "fileChange", "changes": bad})
         assert recorded == [("Write", {"file_path": ""})]
+
+
+# -- review round 3 regressions: outside-turn & late item lifecycle, dead-pipe send/request,
+#    unhashable item.type, and start_time=None child reap
+
+
+def test_tool_item_started_outside_active_turn_fails_immediately(cluster_home):
+    """Round 3 #1a: a TOOL_ITEMS `item/started` outside any active turn (during setup or
+    idle between turns) fails immediately as `codex_unguarded_tool_call`"""
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    assert h.turn == {}
+    h.on_note("item/started", {"threadId": "th-1", "item": {
+        "id": "call_idle", "type": "commandExecution", "command": "/bin/zsh -c 'ls'",
+    }})
+    assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+
+
+@pytest.mark.parametrize("new_turn_started", [False, True])
+def test_late_item_completed_after_interrupted_turn_uses_original_turn(cluster_home,
+                                                                       new_turn_started):
+    """Round 3 #1b: an allowed item started in Turn 1 whose `item/completed` arrives after
+    Turn 1 ended (interrupted) — whether idle or after Turn 2 started — is checked under
+    Turn 1 without false failure, while any subsequent reuse of its id still fails"""
+    h, d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.hooks_mark[1] = 0
+    (d / "hooks.log").write_text("call_1\tBash\tallow\n")
+    h.allowed.add((1, "call_1", "commandExecution"))
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+    h.on_note("item/started", {"threadId": "th-1", "item": {
+        "id": "call_1", "type": "commandExecution", "command": "/bin/zsh -c 'sleep 30'",
+    }})
+    # Turn 1 ends (interrupted) before call_1 completes
+    h.on_note("turn/completed", {"threadId": "th-1",
+                                 "turn": {"id": "t1", "status": "interrupted"}})
+    assert "failure" not in h.state
+
+    if new_turn_started:
+        h.turn_no = 2
+        h.hooks_mark[2] = len(h._hook_entries())
+        h.turn = {"id": "t2", "no": 2, "items": {}, "usage": {}, "text": [], "failure": None}
+
+    # Late completion of call_1 succeeds under Turn 1's approval & hook mark
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "call_1", "type": "commandExecution", "status": "failed", "exitCode": -9,
+    }})
+    assert "failure" not in h.state
+
+    # A second completion reusing call_1 still fails
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": "call_1", "type": "commandExecution", "status": "completed",
+    }})
+    assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+
+
+def test_drain_rpc_continues_past_dead_pipe_request_to_catch_queued_violation(cluster_home):
+    """Round 3 #2a: if a queued request precedes a queued violation on `rpc.inbox` after
+    stdin closed, `drain_rpc` continues past the dead-pipe `Failure` and catches the violation"""
+    h, _d = _bare_holder(cluster_home)
+    rpc = _StubRpc([
+        {"id": "req_1", "method": "item/tool/requestUserInput",
+         "params": {"threadId": "th-1", "itemId": "req_1"}},
+        {"method": "item/completed", "params": {"threadId": "th-1", "item": {
+            "id": "call_w", "type": "webSearch", "status": "completed"}}},
+        None,
+    ], fail_send=True)
+    rpc.closed = True
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.drain_rpc()
+    assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+
+
+def test_on_request_fails_foreign_thread_and_tampered_even_on_dead_pipe(cluster_home, tmp_path):
+    """Round 3 #2b: foreign-thread requests and tampered-grant approvals record their refusal
+    and fail with the pausing code even if `rpc.send` raises `Failure('codex_exited')`"""
+    # Foreign thread on dead pipe
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([], fail_send=True)  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.on_request({"id": "r1", "method": "item/commandExecution/requestApproval",
+                  "params": {"threadId": "other", "itemId": "c1"}})
+    assert h.state["failure"]["code"] == "codex_unguarded_tool_call"
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    assert any(r["type"] == "permission" and r["reason"] == "thread other" for r in rows)
+
+    # Tampered grant on dead pipe
+    r = Run(cluster_home, None)
+    clone = _real_worktree(r)
+    r.d.mkdir(parents=True, exist_ok=True)
+    holder.write_json(r.d / "launch.json", r.spec)
+    holder.write_json(r.d / "state.json", {})
+    h2 = codex_holder.Holder(r.d)
+    h2.grant = codex.own_git_dir(r.spec)
+    h2.rpc = _StubRpc([], fail_send=True)  # type: ignore[assignment]
+    h2.tid = "th-1"
+    h2.rollout = str(r.d / "rollout.jsonl")
+    Path(h2.rollout).write_text(json.dumps({
+        "type": "response_item",
+        "payload": {"type": "function_call", "name": "exec_command", "call_id": "c1",
+                    "arguments": json.dumps({"cmd": "echo hi"})},
+    }) + "\n")
+    h2.turn = {"id": "t1", "no": 1, "items": {
+        "c1": {"type": "commandExecution", "turn": 1, "command": "/bin/zsh -c 'echo hi'"},
+    }, "usage": {}, "text": [], "failure": None}
+    _swap_for_link(clone, tmp_path)
+    h2.on_request({"id": "r2", "method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "th-1", "turnId": "t1", "itemId": "c1",
+        "command": "/bin/zsh -c 'echo hi'", "cwd": r.spec["cwd"],
+    }})
+    assert h2.state["failure"]["code"] == "codex_tree_tampered"
+
+
+def test_end_turn_preserves_usage_when_clean_hits_dead_pipe(cluster_home):
+    """Round 3 #2c: a broken pipe on `thread/backgroundTerminals/clean` in `end_turn` never
+    drops `turns` or the assistant usage entry"""
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([], fail_requests=True)  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.model = "gpt-test"
+    h.turn = {"id": "t1", "no": 1, "items": {},
+              "usage": {"inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 9},
+              "text": ["hi"], "failure": None}
+    h.end_turn()
+    assert h.state["turns"] == 1
+    rows = [json.loads(x) for x in Path(h.spec["transcript"]).read_text().splitlines()]
+    assist = [r for r in rows if r["type"] == "assistant"]
+    assert assist and assist[-1]["message"]["usage"]["output_tokens"] == 9
+
+
+@pytest.mark.parametrize("bad_msg", [
+    {"method": "item/started", "params": {"item": {"id": "1", "type": ["webSearch"]}}},
+    {"method": "item/completed", "params": {"item": {"id": "1", "type": {"a": 1}}}},
+    {"method": "item/started", "params": {"item": {"id": ["1"], "type": "commandExecution"}}},
+    {"method": "item/started", "params": {"item": {"id": True, "type": "commandExecution"}}},
+])
+def test_unhashable_item_type_or_id_fails_malformed_without_type_error(cluster_home, bad_msg):
+    """Round 3 #3: non-string `params.item.type` or invalid `params.item.id` is rejected as
+    pausing `codex_malformed_request` in both `step()` and `drain_rpc()`, never `TypeError`"""
+    assert codex_holder.malformed(bad_msg) is not None
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([bad_msg, None])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.drain_rpc()
+    assert h.state["failure"]["code"] == "codex_malformed_request"
+
+
+def test_setup_kills_and_reaps_own_child_when_start_time_unreadable(cluster_home, fake_codex,
+                                                                    monkeypatch):
+    """Round 3 #4: when `holder.start_time(rpc.pgid)` returns None in `setup()`, the holder
+    kills and wait()s its own child directly instead of spinning 10s in `reap_child` on its
+    own zombie"""
+    r = Run(cluster_home, fake_codex)
+    r.d.mkdir(parents=True, exist_ok=True)
+    holder.write_json(r.d / "launch.json", r.spec)
+    holder.write_json(r.d / "state.json", {})
+    h = codex_holder.Holder(r.d)
+    monkeypatch.setattr(holder, "start_time", lambda _pid: None)
+    began = time.monotonic()
+    with pytest.raises(codex_holder.Failure) as e:
+        h.setup()
+    took = time.monotonic() - began
+    assert e.value.code == "codex_unrecorded"
+    assert took < 4.0, took
+    assert h.rpc is not None and not h.rpc.running()
+    assert fake_codex.live() == []

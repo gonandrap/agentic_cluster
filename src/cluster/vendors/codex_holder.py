@@ -59,6 +59,7 @@ new one, which resumes the thread (after `holder.reap_child` ended what the last
 It signals only the groups it recorded, each proven by its leader's start time.
 """
 
+import contextlib
 import json
 import os
 import queue
@@ -123,6 +124,13 @@ def malformed(msg: Mapping[str, Any]) -> str | None:
     tu = params.get("tokenUsage")
     if isinstance(tu, dict) and tu.get("last") is not None and not isinstance(tu["last"], dict):
         return f"{msg['method']}: params.tokenUsage.last is a {type(tu['last']).__name__}"
+    item = params.get("item")
+    if isinstance(item, dict):
+        if item.get("type") is not None and not isinstance(item["type"], str):
+            return f"{msg['method']}: params.item.type is a {type(item['type']).__name__}"
+        if item.get("id") is not None and (isinstance(item["id"], bool)
+                                           or not isinstance(item["id"], (str, int))):
+            return f"{msg['method']}: params.item.id is a {type(item['id']).__name__}"
     return None
 
 
@@ -400,6 +408,9 @@ class Holder(holder.Base):
         self.declined: set[tuple[int, str, str]] = set()
         self.answered_ids: set[str] = set()
         self.completed_ids: set[str] = set()
+        # items started in an ended/interrupted turn whose late `item/completed` has not
+        # arrived yet: keeps their original turn number and kind until completion
+        self.pending_items: dict[str, dict[str, Any]] = {}
         # `hooks.log` entry offset at holder start and per turn: prior holders' and prior
         # turns' entries never satisfy a later call
         self.hooks_start = len(self._hook_entries())
@@ -631,7 +642,11 @@ class Holder(holder.Base):
         self.save(pid=os.getpid(), child_pgid=self.rpc.pgid, child_started=started,
                   status="starting")
         if started is None:
-            holder.reap_child(self.d)
+            # the holder's own child: killed and waited for (a group of the holder's own
+            # zombie never empties for `reap_child`)
+            self.rpc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.rpc.p.wait(5)
             raise Failure("codex_unrecorded", "the start time of the app-server just started "
                           "could not be read; it was ended")
         self.call("initialize", {"clientInfo": {"name": "cluster", "title": "cluster",
@@ -739,7 +754,7 @@ class Holder(holder.Base):
             try:
                 self._consume_one(msg)
             except Failure:
-                return  # a handler tried to send to a dead child
+                continue  # e.g. a reply to a dead child: keep draining queued violations
 
     def step(self, timeout: float) -> None:
         assert self.rpc is not None
@@ -839,10 +854,11 @@ class Holder(holder.Base):
         method, p = msg["method"], msg.get("params") or {}
         item = str(p.get("itemId") or "")
         if p.get("threadId") not in (None, self.tid):
-            self.rpc.send({"id": msg["id"], "error": {"code": -32601,
-                                                      "message": "another thread: refused"}})
             self.record({"type": "permission", "request": method, "allowed": False,
                          "reason": f"thread {p.get('threadId')}"})
+            with contextlib.suppress(Failure):
+                self.rpc.send({"id": msg["id"], "error": {"code": -32601,
+                                                          "message": "another thread: refused"}})
             self.fail("codex_unguarded_tool_call",
                       f"{method} for thread {p.get('threadId')}, not the session's")
             return
@@ -860,15 +876,16 @@ class Holder(holder.Base):
                 why = codex.approve_changes(self.spec, (seen or {}).get("changes"),
                                             str(self.spec["cwd"]))
         else:
+            self.record({"type": "permission", "request": method, "allowed": False})
             self.rpc.send({"id": msg["id"], "error": {"code": -32601,
                                                       "message": f"{method} is refused"}})
-            self.record({"type": "permission", "request": method, "allowed": False})
             return
         item_kind = ("commandExecution" if method == "item/commandExecution/requestApproval"
                      else "fileChange")
         turn_no = int(self.turn.get("no", self.turn_no)) if self.turn else self.turn_no
         key = (turn_no, item, item_kind)
-        if not item or item in self.answered_ids or item in self.completed_ids:
+        if (not item or item in self.answered_ids or item in self.completed_ids
+                or item in self.pending_items):
             why = why or f"an approval request for item {item!r} answered before"
         # every accept passes here: the grant is checked last, right before it
         tampered = self.grant_changed() if why is None else None
@@ -879,12 +896,15 @@ class Holder(holder.Base):
                 self.allowed.add(key)
             elif key not in self.allowed:
                 self.declined.add(key)
-        self.rpc.send({"id": msg["id"], "result": {"decision": codex.ACCEPT if why is None
-                                                   else "decline"}})
         self.record({"type": "permission", "toolCallId": item, "request": method,
                      "allowed": why is None, "reason": why})
         if tampered is not None:
+            with contextlib.suppress(Failure):
+                self.rpc.send({"id": msg["id"], "result": {"decision": "decline"}})
             self.fail("codex_tree_tampered", tampered)
+            return
+        self.rpc.send({"id": msg["id"], "result": {"decision": codex.ACCEPT if why is None
+                                                   else "decline"}})
 
     # -- notifications
 
@@ -919,7 +939,11 @@ class Holder(holder.Base):
                         self.turn["usage"][k] = self.turn["usage"].get(k, 0) + max(v, 0)
             return
         it = p.get("item") or {}
-        iid, kind = str(it.get("id") or ""), it.get("type")
+        raw_id, kind = it.get("id"), it.get("type")
+        if not isinstance(kind, str):
+            self.fail("codex_malformed_request", f"item.type is a {type(kind).__name__}")
+            return
+        iid = str(raw_id) if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
         if kind in codex.TALK_ITEMS:
             if self.turn and method == "item/completed" and kind == "agentMessage" \
                     and isinstance(it.get("text"), str):
@@ -935,24 +959,47 @@ class Holder(holder.Base):
             self.fail("codex_unguarded_tool_call",
                       f"{kind} {iid} reused an earlier item id")
             return
-        turn_no = int(self.turn.get("no", self.turn_no)) if self.turn else self.turn_no
-        seen: dict[str, Any] = {"type": kind, "turn": turn_no}
-        if self.turn:
-            existing = self.turn["items"].get(iid)
-            if existing is not None and (method == "item/started"
-                                         or existing.get("type") != kind):
+        if method == "item/started":
+            if not self.turn:
+                self.fail("codex_unguarded_tool_call",
+                          f"{kind} {iid} started outside an active turn")
+                return
+            if iid in self.pending_items or iid in self.turn["items"]:
                 self.fail("codex_unguarded_tool_call",
                           f"{kind} {iid} reused an existing item id")
                 return
-            seen = self.turn["items"].setdefault(iid, seen)
+            turn_no = int(self.turn.get("no", self.turn_no))
+            seen: dict[str, Any] = {"type": kind, "turn": turn_no}
+            seen.update({k: it[k] for k in ("status", "changes", "command")
+                         if it.get(k) is not None})
+            self.turn["items"][iid] = seen
+            return
+        # method == "item/completed"
+        late = False
+        if iid in self.pending_items:
+            seen = self.pending_items.pop(iid)
+            if seen.get("type") != kind:
+                self.fail("codex_unguarded_tool_call",
+                          f"{kind} {iid} changed type from {seen.get('type')}")
+                return
+            late = True
+        elif self.turn:
+            existing = self.turn["items"].get(iid)
+            if existing is not None and existing.get("type") != kind:
+                self.fail("codex_unguarded_tool_call",
+                          f"{kind} {iid} changed type from {existing.get('type')}")
+                return
+            turn_no = int(self.turn.get("no", self.turn_no))
+            seen = self.turn["items"].setdefault(iid, {"type": kind, "turn": turn_no})
+        else:
+            seen = {"type": kind, "turn": self.turn_no}
+            late = True
         seen.update({k: it[k] for k in ("status", "changes", "command")
                      if it.get(k) is not None})
-        if method != "item/completed":
-            return
         self.record({"type": "tool", "toolCallId": iid, "name": kind,
                      "input": it.get("command") or it.get("changes"),
                      "status": it.get("status"), "exitCode": it.get("exitCode"),
-                     "late": not self.turn})
+                     "late": late})
         failure = self.check_item(iid, seen)
         self.completed_ids.add(iid)
         if failure is None:
@@ -962,7 +1009,7 @@ class Holder(holder.Base):
             failure = None if tampered is None else ("codex_tree_tampered", tampered)
         if failure is not None:
             self.fail(*failure)
-        elif it.get("status") == "completed" and self.turn:
+        elif it.get("status") == "completed" and self.turn and not late:
             self.post_tool(it, seen)
 
     def post_tool(self, it: dict[str, Any], seen: Mapping[str, Any] | None = None) -> None:
@@ -990,7 +1037,8 @@ class Holder(holder.Base):
         t = self.turn
         u = t["usage"]
         if self.rpc.running():
-            self.rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
+            with contextlib.suppress(Failure):
+                self.rpc.request("thread/backgroundTerminals/clean", {"threadId": self.tid})
         n = int(self.state.get("turns") or 0) + 1
         self.save(turns=n)
         cached = u.get("cachedInputTokens", 0)
@@ -1005,7 +1053,9 @@ class Holder(holder.Base):
         if failure is None:
             tampered = self.grant_changed()  # a swap in the last turn is no clean end
             failure = None if tampered is None else ("codex_tree_tampered", tampered)
-        self.completed_ids.update(t["items"])
+        for iid, seen in t["items"].items():
+            if iid not in self.completed_ids:
+                self.pending_items[iid] = seen
         self.turn = {}
         if failure is not None:
             self.fail(*failure)
