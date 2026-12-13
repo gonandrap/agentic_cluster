@@ -673,14 +673,23 @@ def gate_env(spec: Mapping[str, Any]) -> dict[str, str]:
 
 def parse_patch(text: Any, cwd: str) -> list[str]:
     """The paths a patch adds, updates, deletes or moves to (relative ones from `cwd`);
-    ValueError for a line starting `***` that is no marker the cluster reads"""
+    ValueError for CR/NUL/undecodable bytes, control or non-LF separator characters on a
+    marker line, or a line starting `***` that is no marker the cluster reads"""
     if not isinstance(text, str):
         raise ValueError("a patch that is not text")
+    if "\r" in text or "\0" in text or "\ufffd" in text:
+        raise ValueError("a patch with CR, NUL or undecodable bytes")
     paths = []
-    for line in text.splitlines():
+    # Split only on LF (matching Rust `str::lines()` once CR is rejected), never
+    # `str.splitlines()` which also splits on `\v`, `\f`, `\x1c-\x1e`, `\x85`, `\u2028`, `\u2029`.
+    for line in text.split("\n"):
         t = line.strip()
         if not t.startswith("***"):
             continue
+        # Reject ASCII control chars (including `\x1c-\x1f`, which Python `strip()`/`\s` treat
+        # as whitespace unlike Rust `str::trim()`) and non-LF line separators on marker lines.
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "\x85\u2028\u2029" for ch in line):
+            raise ValueError(f"a patch marker line with control characters: {line[:80]!r}")
         m = PATCH_FILE.fullmatch(t) or PATCH_MOVE.fullmatch(t)
         if m:
             paths.append(os.path.join(cwd, m.groups()[-1].strip()))
@@ -830,13 +839,15 @@ def rollout_call(path: str | Path, call_id: str, wait: float = 2.0) -> dict[str,
     deadline = time.monotonic() + wait
     while True:
         try:
-            lines = Path(path).read_text().splitlines()
+            raw_lines = Path(path).read_bytes().split(b"\n")
         except OSError:
-            lines = []
-        for line in reversed(lines):
+            raw_lines = []
+        for raw_line in reversed(raw_lines):
+            if not raw_line:
+                continue
             try:
-                p = json.loads(line).get("payload") or {}
-            except (ValueError, AttributeError):
+                p = json.loads(raw_line.decode("utf-8")).get("payload") or {}
+            except (UnicodeDecodeError, ValueError, AttributeError):
                 continue
             if not isinstance(p, dict):
                 continue
@@ -855,10 +866,11 @@ def rollout_call(path: str | Path, call_id: str, wait: float = 2.0) -> dict[str,
 
 
 def where(thread_cwd: Any, reported: Any, workdir: Any) -> str | None:
-    """Where a call runs, for both gates: the directory Codex reports (absolute), when it is
-    the one the session's thread directory and the call's `workdir` (relative to it, or
-    absolute) make, compared as real paths; None (refused) when either is missing or they
-    differ"""
+    """Where a call runs, for both gates: the real path of the directory Codex reports
+    (absolute), when it is the one the session's thread directory and the call's `workdir`
+    (relative to it, or absolute) make, compared as real paths; None (refused) when either
+    is missing or they differ. Returning the real path prevents `guards.context` from
+    lexically normalizing `<tree>/<symlink>/..` back into `<tree>`"""
     if not isinstance(thread_cwd, str) or "\0" in thread_cwd or not os.path.isabs(thread_cwd):
         return None
     if not isinstance(reported, str) or "\0" in reported or not os.path.isabs(reported):
@@ -866,9 +878,10 @@ def where(thread_cwd: Any, reported: Any, workdir: Any) -> str | None:
     if workdir is not None and (not isinstance(workdir, str) or not workdir or "\0" in workdir):
         return None
     made = os.path.join(thread_cwd, workdir or "")
-    if os.path.realpath(made) != os.path.realpath(reported):
+    real = os.path.realpath(reported)
+    if os.path.realpath(made) != real:
         return None
-    return reported
+    return real
 
 
 def _decide(spec: Mapping[str, Any], tool: str, tool_input: dict[str, Any],

@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -63,6 +64,48 @@ def test_translate_reads_the_shell_and_the_patch_tool():
 def test_translate_refuses_what_it_does_not_read(tool, args):
     with pytest.raises(ValueError):
         codex.translate(tool, args, "/t")
+
+
+@pytest.mark.parametrize("patch", [
+    "*** Begin Patch\n*** Add File: sub\u2028/../.claude/settings.json\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: sub\u2029/../.claude/settings.json\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: sub\r/../.claude/settings.json\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: sub\x85/../.claude/settings.json\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: sub\x0b/../.claude/settings.json\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: sub\x0c/../.claude/settings.json\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: \x1f/tmp/a.txt\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: \x1c/tmp/a.txt\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: \x1d/tmp/a.txt\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: \x1e/tmp/a.txt\n+x\n*** End Patch\n",
+    "*** Begin Patch\n\t*** Add File: /etc/x\n+x\n*** End Patch\n",
+    "*** Begin Patch\n*** Add File: a\0b\n+x\n*** End Patch\n",
+    "*** Begin Patch\r\n*** Add File: a.txt\r\n+x\r\n*** End Patch\r\n",
+    "*** Begin Patch\n*** Add File: a\ufffd.txt\n+x\n*** End Patch\n",
+])
+def test_parse_patch_rejects_cr_nul_and_non_lf_separators_or_controls(cluster_home, patch):
+    """PR #110 review: `parse_patch` splits only on LF and rejects CR/NUL/undecodable bytes
+    plus control chars (including `\\x1c-\\x1f`) and non-LF line separators on marker lines"""
+    with pytest.raises(ValueError):
+        codex.parse_patch(patch, "/t")
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    payload = {"hook_event_name": "PreToolUse", "session_id": "th", "cwd": s["cwd"],
+               "tool_name": "apply_patch", "tool_input": {"command": patch}, "tool_use_id": "p1"}
+    assert codex.hook_decide(hook_argv(s), json.dumps(payload))[0] == 2
+
+
+def test_parse_patch_allows_tab_in_hunk_and_catches_unicode_ws_marker(cluster_home):
+    # tabs inside hunk body lines are normal code, allowed
+    good = "*** Begin Patch\n*** Add File: a.py\n+\treturn 1\n*** End Patch\n"
+    assert codex.parse_patch(good, "/t") == ["/t/a.py"]
+    # NBSP before a marker is trimmed by Rust `str::trim()`: caught as a marker, refused by gate 1
+    nbsp = "*** Begin Patch\n\u00a0*** Add File: /etc/passwd\n+x\n*** End Patch\n"
+    assert codex.parse_patch(nbsp, "/t") == ["/etc/passwd"]
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    payload = {"hook_event_name": "PreToolUse", "session_id": "th", "cwd": s["cwd"],
+               "tool_name": "apply_patch", "tool_input": {"command": nbsp}, "tool_use_id": "p2"}
+    assert codex.hook_decide(hook_argv(s), json.dumps(payload))[0] == 2
 
 
 def hook_argv(s: dict) -> list[str]:
@@ -249,26 +292,39 @@ def test_the_call_is_judged_where_codex_runs_it_or_declined(cluster_home, tmp_pa
                                                             monkeypatch):
     s = spec(cluster_home)
     tree = s["cwd"]
+    real_tree = os.path.realpath(tree)
     Path(tree, "sub").mkdir(parents=True)
-    assert codex.where(tree, tree, None) == tree
-    assert codex.where(tree, f"{tree}/sub", "sub") == f"{tree}/sub"
-    assert codex.where(tree, f"{tree}/sub", "./sub/../sub") == f"{tree}/sub"
+    assert codex.where(tree, tree, None) == real_tree
+    assert codex.where(tree, f"{tree}/sub", "sub") == f"{real_tree}/sub"
+    assert codex.where(tree, f"{tree}/sub", "./sub/../sub") == f"{real_tree}/sub"
     link = tmp_path / "link"
     link.symlink_to(Path(tree, "sub"))
-    assert codex.where(tree, f"{tree}/sub", str(link)) == f"{tree}/sub"  # one real directory
-    # a symlinked child followed by `..` resolves through the symlink target (OS chdir semantics)
+    assert codex.where(tree, f"{tree}/sub", str(link)) == f"{real_tree}/sub"  # one real dir
+    # a symlinked child followed by `..` resolves through the symlink target (OS chdir semantics),
+    # and `where` returns the canonical real path so `guards.context` cannot lexically collapse
+    # `<tree>/escape/..` back into `<tree>` (PR #110 review)
     elsewhere = tmp_path / "outside" / "inner"
     elsewhere.mkdir(parents=True)
+    real_outside = os.path.realpath(elsewhere.parent)
     (Path(tree) / "escape").symlink_to(elsewhere)
     assert codex.where(tree, tree, "escape/..") is None
-    assert codex.where(tree, str(elsewhere.parent), "escape/..") == str(elsewhere.parent)
+    assert codex.where(tree, str(elsewhere.parent), "escape/..") == real_outside
+    assert codex.where(tree, f"{tree}/escape/..", "escape/..") == real_outside
+    # both gates refuse writing a relative file when Codex reports `<tree>/escape/..`
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    _rollout(s, tmp_path, cmd="echo x > pwned.txt", workdir="escape/..")
+    code, why = _hook(s, "echo x > pwned.txt", f"{tree}/escape/..")
+    assert code == 2, why
+    assert codex.approve_command(
+        s, call("echo x > pwned.txt", workdir="escape/.."),
+        "/bin/zsh -c 'echo x > pwned.txt'", f"{tree}/escape/..") is not None
     for reported, workdir in ((tree, "sub"),  # Codex says the tree, workdir says sub
                               (f"{tree}/sub", None), (s["user_home"], None),
                               (s["user_home"], s["user_home"]),  # agree, but the guard judges
                               ("sub", "sub"), (None, None), (tree, ""), (tree, 3),
                               (f"{tree}\0", None), (tree, "sub\0")):
         got = codex.where(tree, reported, workdir)
-        assert got is None or got == s["user_home"], (reported, workdir)
+        assert got is None or got == os.path.realpath(s["user_home"]), (reported, workdir)
     assert codex.where("rel", tree, None) is None
     assert codex.where(f"{tree}\0", tree, None) is None
     monkeypatch.chdir(tree)  # a relative directory Codex reports is refused, wherever it resolves
@@ -336,6 +392,44 @@ def test_rollout_call_finds_the_call_by_id_or_nothing(tmp_path):
     assert codex.rollout_call(path, "", wait=0.1) is None
     assert codex.rollout_call(path, "c2", wait=0.1) is None
     assert codex.rollout_call(tmp_path / "missing", "c1", wait=0.1) is None
+
+
+def test_rollout_call_handles_truncated_utf8_and_unicode_line_separators(tmp_path):
+    """PR #110 review: `rollout_call` decodes per LF-delimited line so truncated multi-byte
+    UTF-8 at EOF retries instead of raising `UnicodeDecodeError`, and literal U+2028/U+2029
+    inside a JSON string does not split a JSONL record"""
+    path = tmp_path / "rollout.jsonl"
+    rec_u = {"type": "response_item", "payload": {
+        "type": "function_call", "call_id": "cu", "name": "exec_command",
+        "arguments": json.dumps({"cmd": "echo a\u2028b\u2029c"}, ensure_ascii=False)}}
+    # literal UTF-8 U+2028/U+2029 plus an incomplete multi-byte UTF-8 sequence at EOF
+    raw_u = (json.dumps(rec_u, ensure_ascii=False) + "\n").encode("utf-8")
+    path.write_bytes(raw_u + b"\xe2\x80")
+    assert codex.rollout_call(path, "cu", wait=0.1) == {
+        "name": "exec_command", "arguments": {"cmd": "echo a\u2028b\u2029c"}}
+    assert codex.rollout_call(path, "missing", wait=0.1) is None
+
+    # concurrent writer finishes a split multi-byte UTF-8 record mid-poll
+    rec_late = {"type": "response_item", "payload": {
+        "type": "function_call", "call_id": "clate", "name": "exec_command",
+        "arguments": json.dumps({"cmd": "echo \u2014"}, ensure_ascii=False)}}
+    full = (json.dumps(rec_late, ensure_ascii=False) + "\n").encode("utf-8")
+    cut = full.index("\u2014".encode()) + 2  # split inside 3-byte UTF-8 sequence (\xe2\x80 | \x94)
+    late_path = tmp_path / "late.jsonl"
+    late_path.write_bytes(full[:cut])
+
+    def finish() -> None:
+        time.sleep(0.08)
+        with open(late_path, "ab") as f:
+            f.write(full[cut:])
+
+    t = threading.Thread(target=finish, daemon=True)
+    t.start()
+    try:
+        assert codex.rollout_call(late_path, "clate", wait=1.0) == {
+            "name": "exec_command", "arguments": {"cmd": "echo \u2014"}}
+    finally:
+        t.join(2)
 
 
 def test_the_hook_command_runs_cluster_codex_hook(cluster_home):
