@@ -35,6 +35,10 @@ h4 { font-size: 12px; margin: 10px 0 4px; color: var(--muted); text-transform: u
 .banner { margin: 10px 0; padding: 8px 10px; border-radius: 4px; }
 .banner.bad { background: var(--bad-bg); color: var(--bad); }
 .banner.warn { background: var(--warn-bg); color: var(--warn); }
+.wait-callout { margin: 6px 0 8px; padding: 6px 10px; border-radius: 4px;
+  border-left: 3px solid var(--warn); background: var(--warn-bg); font-size: 12px; }
+.wait-callout ul { margin: 4px 0 0; padding-left: 16px; }
+.wait-callout li { margin: 2px 0; }
 .needs { border: 2px solid var(--bad); border-radius: 6px; padding: 6px 10px; margin: 12px 0; }
 .needs h2 { margin: 2px 0 6px; color: var(--bad); }
 .needs ul { margin: 0; padding-left: 18px; }
@@ -153,6 +157,14 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
     if (n >= 1e4) return (n / 1e3).toFixed(1) + "K";
     return String(n);
+  }
+  function dur(s) {
+    if (s === null || s === undefined) return "–";
+    var a = Math.max(0, Math.round(s));
+    if (a < 60) return a + "s";
+    if (a < 3600) return Math.floor(a / 60) + "m" + (a % 60 && a < 600 ? " " + (a % 60) + "s" : "");
+    if (a < 86400) return Math.floor(a / 3600) + "h" + (a < 36000 ? " " + Math.floor(a % 3600 / 60) + "m" : "");
+    return Math.floor(a / 86400) + "d";
   }
   var nowS = Date.now() / 1000;
   function relText(ts) {
@@ -394,6 +406,35 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     });
   }
 
+  function orderWaitView(w) {
+    if (!w) return null;
+    var seenPaths = {};
+    var paths = [];
+    (w.edges || []).forEach(function (e) {
+      (e.paths || []).forEach(function (p) {
+        if (!seenPaths[p]) { seenPaths[p] = true; paths.push(p); }
+      });
+    });
+    paths.sort();
+    var edgeCount = (w.edges || []).length;
+    var items = (w.on || []).map(function (o) {
+      return el("li", null,
+        el("code", {text: o.order_id}),
+        o.title ? " " + o.title + " " : " ",
+        o.state ? badge(o.state) : null,
+        " · ",
+        o.main_pr !== null && o.main_pr !== undefined
+          ? ["PR ", prLink(o.main_pr, o.url)]
+          : el("span", {cls: "muted", text: "no PR yet"}));
+    });
+    return el("div", {cls: "wait-callout"},
+      el("strong", {text: "Waiting on " + (items.length === 1 ? "order" : "orders") +
+        " (" + dur(w.waited_s) +
+        (edgeCount ? ", " + edgeCount + (edgeCount === 1 ? " edge" : " edges") : "") + ")"}),
+      items.length ? el("ul", null, items) : null,
+      paths.length ? el("div", {cls: "muted mono"}, "shared paths: " + paths.join(", ")) : null);
+  }
+
   function clusterView(c, project) {
     var key = project + "/" + c.order_id;
     var all = c.sessions.slice();
@@ -405,8 +446,18 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     if (openState[key] !== false) d.open = true;
     d.addEventListener("toggle", function () { openState[key] = d.open; });
     var live = all.filter(function (s) { return s.state !== "ended" && s.state !== "lost"; }).length;
+    var waitBadge = null;
+    if (c.order_wait && c.order_wait.on && c.order_wait.on.length) {
+      var waitTargets = c.order_wait.on.map(function (o) { return o.order_id; }).join(", ");
+      waitBadge = [" ", badge("finishing", "waiting on " + waitTargets)];
+    }
+    var blocked = c.blocked_by_orders || [];
+    var blockedIds = {};
+    blocked.forEach(function (b) { blockedIds[b.order_id] = true; });
+    var declaredOnly = (c.depends_on || []).filter(function (id) { return !blockedIds[id]; });
     d.appendChild(el("summary", null,
       el("h3", null, c.title + " ", badge(c.state), c.reason ? el("span", {cls: "muted", text: " " + c.reason}) : null,
+         waitBadge,
          stalled ? [" ", badge("stalled")] : null, mine ? [" ", badge("failed", "question for you")] : null),
       el("div", {cls: "meta"},
         el("span", null, el("code", {text: c.order_id})),
@@ -417,8 +468,13 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
            c.main_pr === null ? el("span", {text: "not yet"}) : [prLink(c.main_pr, c.main_pr_url), " ", badge(c.main_pr_state)]),
         el("span", {text: c.tasks.length + " tasks, " + live + " live sessions"}),
         c.lead_respawns ? el("span", {text: "lead respawns " + c.lead_respawns}) : null,
-        c.depends_on.length ? el("span", {text: "after " + c.depends_on.join(", ")}) : null)));
+        declaredOnly.length ? el("span", {text: "after " + declaredOnly.join(", ")}) : null,
+        blocked.length ? el("span", null, "blocked by ", blocked.map(function (b, i) {
+          return [i ? ", " : "", el("code", {text: b.order_id}),
+                  " (" + b.edge_count + (b.edge_count === 1 ? " edge" : " edges") + ")"];
+        })) : null)));
     var body = el("div", {cls: "body"});
+    if (c.order_wait) add(body, orderWaitView(c.order_wait));
     var sess = table(SESSION_HEAD, sessionRows(all));
     var tasks = table(TASK_HEAD, taskRows(c.tasks));
     if (!sess && !tasks) add(body, el("p", {cls: "muted", text: "No sessions or tasks yet."}));
@@ -434,8 +490,56 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
   function graphView(g) {
     if (!g.edges.length) return null;
     var byId = {};
-    g.nodes.forEach(function (n) { byId[n.type + ":" + n.id] = n; });
+    var orderSet = {};
+    g.nodes.forEach(function (n) {
+      byId[n.type + ":" + n.id] = n;
+      if (n.order_id) orderSet[n.order_id] = true;
+    });
+    g.edges.forEach(function (e) {
+      if (e.from_order) orderSet[e.from_order] = true;
+      if (e.to_order) orderSet[e.to_order] = true;
+    });
+    var multiOrder = Object.keys(orderSet).length > 1;
     var active = g.edges.filter(function (e) { return e.state === "active"; });
+    var orderDepMap = {};
+    var orderDeps = [];
+    active.forEach(function (e) {
+      var fn = byId[e.from_type + ":" + e.from];
+      var tn = byId[e.to_type + ":" + e.to];
+      var fromOrder = e.from_order || (e.from_type === "order" ? e.from : (fn && fn.order_id));
+      var toOrder = e.to_order || (e.to_type === "order" ? e.to : (tn && tn.order_id));
+      var level = e.level || (e.from_type === "order" || e.to_type === "order" || fromOrder !== toOrder ? "order" : "task");
+      if (level !== "order" || !fromOrder || !toOrder) return;
+      var pair = fromOrder + "\0" + toOrder;
+      var bucket = orderDepMap[pair];
+      if (!bucket) {
+        bucket = {from: fromOrder, to: toOrder, count: 0, paths: {}, kinds: {}};
+        orderDepMap[pair] = bucket;
+        orderDeps.push(bucket);
+      }
+      bucket.count += 1;
+      if (e.kind) bucket.kinds[e.kind] = true;
+      (e.paths || []).forEach(function (p) { bucket.paths[p] = true; });
+    });
+    var orderSummary = null;
+    if (orderDeps.length) {
+      orderSummary = [
+        el("div", {cls: "muted", text: "order dependencies:"}),
+        el("ul", {cls: "tree"}, orderDeps.map(function (od) {
+          var paths = Object.keys(od.paths).sort();
+          var kinds = Object.keys(od.kinds).sort();
+          var detail = od.count + (od.count === 1 ? " edge" : " edges") +
+            (paths.length ? ": " + paths.join(", ") : (kinds.length ? ", " + kinds.join(", ") : ""));
+          var tn = byId["order:" + od.to];
+          return el("li", null,
+            el("code", {text: od.from}),
+            " waits on ",
+            el("code", {text: od.to}),
+            " (" + detail + ")",
+            tn ? [" ", badge(tn.state)] : null);
+        }))
+      ];
+    }
     var outs = {};  // from -> edges (from depends on to)
     g.edges.forEach(function (e) { (outs[e.from_type + ":" + e.from] = outs[e.from_type + ":" + e.from] || []).push(e); });
     var depth = {};
@@ -459,16 +563,23 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     list.forEach(function (k) {
       var n = byId[k], pad = depth[k] * 2;
       var id = k.split(":").slice(1).join(":");
+      var orderTag = multiOrder && n && n.type === "task" && n.order_id
+        ? [el("span", {cls: "muted", text: "[" + n.order_id + "]"}), " "]
+        : null;
       ul.appendChild(el("li", {style: "padding-left:" + pad + "ch"},
-        "● ", el("code", {text: id}), " ", n ? [n.title + " ", badge(n.state)] : el("span", {cls: "muted", text: "(not in view)"})));
+        "● ", el("code", {text: id}), " ", orderTag,
+        n ? [n.title + " ", badge(n.state)] : el("span", {cls: "muted", text: "(not in view)"})));
       (outs[k] || []).forEach(function (e) {
         var why = e.kind + (e.paths && e.paths.length ? ": " + e.paths.join(", ") : "") +
                   (e.state !== "active" ? "; dropped" + (e.reason ? " (" + e.reason + ")" : "") : (e.reason ? "; " + e.reason : ""));
+        var toTag = multiOrder && e.to_type === "task" && e.to_order && e.to_order !== e.from_order
+          ? [" ", el("span", {cls: "muted", text: "[" + e.to_order + "]"})]
+          : null;
         ul.appendChild(el("li", {cls: "edge" + (e.state !== "active" ? " dropped" : ""), style: "padding-left:" + (pad + 2) + "ch"},
-          "└ waits on ", el("code", {text: e.to}), " (" + why + ") ", el("span", {cls: "muted", text: e.edge_id})));
+          "└ waits on ", el("code", {text: e.to}), toTag, " (" + why + ") ", el("span", {cls: "muted", text: e.edge_id})));
       });
     });
-    return [el("h4", {text: "dependency graph (" + active.length + " active edges)"}), ul];
+    return [el("h4", {text: "dependency graph (" + active.length + " active edges)"}), orderSummary, ul];
   }
 
   var NEEDS = {
