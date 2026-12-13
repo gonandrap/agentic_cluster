@@ -1587,3 +1587,126 @@ def test_setup_kills_and_reaps_own_child_when_start_time_unreadable(cluster_home
     assert took < 4.0, took
     assert h.rpc is not None and not h.rpc.running()
     assert fake_codex.live() == []
+
+
+# -- review round 4 regressions: steer error spin, codex_still_running & write_home order,
+#    drain_rpc uncaught exception, and itemId 0/bool normalization
+
+
+def test_steer_error_waits_for_next_turn_without_spin_or_duplicate_user_entry(cluster_home):
+    """Round 4 #1: when `turn/steer` errors before `turn/completed` arrives, the message is
+    held in `inbox/` until the current turn ends — no tight retry spin and no duplicate `user`
+    transcript entries"""
+    h, _d = _bare_holder(cluster_home)
+    rpc = _StubRpc([])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+
+    h.prompt("follow-up")
+    assert [m["method"] for m in rpc.sent] == ["turn/steer"]
+    # Steer fails before turn/completed arrives
+    rpc.inbox.put({"id": 1, "error": {"code": -32600, "message": "no active turn"}})
+    h.step(0.0)
+    # Repeated drain_inbox while turn 1 is still open must NOT retry turn/steer
+    h.drain_inbox()
+    h.drain_inbox()
+    assert [m["method"] for m in rpc.sent] == ["turn/steer"]
+    path = Path(h.spec["transcript"])
+    users = ([json.loads(x) for x in path.read_text().splitlines() if '"user"' in x]
+             if path.exists() else [])
+    assert users == []
+
+    # Once turn/completed clears self.turn, drain_inbox starts the next turn once
+    h.on_note("turn/completed", {"threadId": "th-1",
+                                 "turn": {"id": "t1", "status": "completed"}})
+    h.drain_inbox()
+    assert [m["method"] for m in rpc.sent if m["method"] == "turn/start"] == ["turn/start"]
+    users = [json.loads(x) for x in path.read_text().splitlines()
+             if json.loads(x)["type"] == "user"]
+    assert [u["message"]["content"] for u in users] == ["follow-up"]
+
+
+def test_codex_still_running_pauses_and_never_overwrites_config_toml(cluster_home,
+                                                                     monkeypatch):
+    """Round 4 #2: `codex_still_running` is in `PAUSING`, and `setup()` runs `reap_child`
+    before `write_home` so a still-running earlier app-server's `config.toml` is never
+    overwritten without `trusted_hash`"""
+    assert "codex_still_running" in codex_holder.PAUSING
+    h, d = _bare_holder(cluster_home)
+    cfg = codex.codex_home(d) / "config.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    original = '[hooks.state."k"]\ntrusted_hash = "sha256:keep"\n'
+    cfg.write_text(original)
+    monkeypatch.setattr(holder, "reap_child", lambda _d: False)
+
+    with pytest.raises(codex_holder.Failure) as e:
+        h.setup()
+    assert e.value.code == "codex_still_running"
+    assert cfg.read_text() == original
+
+    paused: list[str] = []
+    monkeypatch.setattr(h, "pause_retried", lambda code, _detail: paused.append(code))
+    h.ended(e.value.code, e.value.detail)
+    assert h.state["failure"]["code"] == "codex_still_running"
+    assert paused == ["codex_still_running"]
+
+
+def test_drain_rpc_catches_unexpected_exception_and_completes_stop_teardown(cluster_home,
+                                                                            monkeypatch):
+    """Round 4 #3: an unexpected Exception in `_consume_one` during `stop()`/`ended()` is
+    recorded as pausing `codex_holder_error` and still kills `rpc` instead of aborting
+    teardown"""
+    h, _d = _bare_holder(cluster_home)
+    rpc = _StubRpc([{"method": "item/started", "params": {"item": {"id": "1", "type": "x"}}}])
+    h.rpc = rpc  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.started = True
+
+    def boom(_msg: Any) -> None:
+        raise RuntimeError("boom in drain")
+
+    monkeypatch.setattr(h, "_consume_one", boom)
+    h.stop()
+    assert h.state["failure"]["code"] == "codex_holder_error"
+    assert "boom in drain" in h.state["failure"]["detail"]
+    assert rpc.killed
+    assert h.state["tools_unverified"] == "codex_tools_unverified"
+
+
+def test_item_id_zero_and_bool_normalized_consistently(cluster_home):
+    """Round 4 #4: integer itemId `0` is recorded as `'0'` (not `''`), and boolean itemId
+    `True` is rejected by `malformed()` and never collides with string id `'True'`"""
+    assert codex_holder.malformed({
+        "id": 1, "method": "item/commandExecution/requestApproval", "params": {"itemId": True},
+    }) is not None
+    assert codex_holder.malformed({
+        "id": 1, "method": "item/commandExecution/requestApproval", "params": {"itemId": 0},
+    }) is None
+
+    h, _d = _bare_holder(cluster_home)
+    h.rpc = _StubRpc([])  # type: ignore[assignment]
+    h.tid = "th-1"
+    h.turn_no = 1
+    h.turn = {"id": "t1", "no": 1, "items": {}, "usage": {}, "text": [], "failure": None}
+
+    # Boolean True passed directly never records "True"
+    h.on_request({"id": "r_bool", "method": "item/commandExecution/requestApproval",
+                  "params": {"threadId": "th-1", "turnId": "t1", "itemId": True}})
+    assert "True" not in h.answered_ids
+    assert not any(iid == "True" for _, iid, _ in h.declined)
+
+    # Integer 0 started, declined, and completed as declined passes check_item cleanly
+    h.on_note("item/started", {"threadId": "th-1", "item": {
+        "id": 0, "type": "commandExecution", "command": "/bin/zsh -c 'ls'",
+    }})
+    h.on_request({"id": "r0", "method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "th-1", "turnId": "t1", "itemId": 0, "grantRoot": "/",
+        "command": "/bin/zsh -c 'ls'", "cwd": h.spec["cwd"],
+    }})
+    assert (1, "0", "commandExecution") in h.declined
+    h.on_note("item/completed", {"threadId": "th-1", "item": {
+        "id": 0, "type": "commandExecution", "status": "declined",
+    }})
+    assert "failure" not in h.state

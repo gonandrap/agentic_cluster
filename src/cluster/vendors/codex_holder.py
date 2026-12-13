@@ -90,7 +90,7 @@ END_WAIT_S = 1.0
 #: session failure: the supervisor treats it as a crashed session
 PAUSING = frozenset({"codex_unguarded_tool_call", "codex_hook_missing", "codex_unverified",
                      "codex_turn_failed", "codex_malformed_request", "codex_catalog_missing",
-                     "codex_tree_tampered", "codex_holder_error"})
+                     "codex_tree_tampered", "codex_holder_error", "codex_still_running"})
 
 #: The members of a message's `params` the holder reads as objects
 OBJECT_PARAMS = ("item", "turn", "tokenUsage")
@@ -124,6 +124,9 @@ def malformed(msg: Mapping[str, Any]) -> str | None:
     tu = params.get("tokenUsage")
     if isinstance(tu, dict) and tu.get("last") is not None and not isinstance(tu["last"], dict):
         return f"{msg['method']}: params.tokenUsage.last is a {type(tu['last']).__name__}"
+    if params.get("itemId") is not None and (isinstance(params["itemId"], bool)
+                                            or not isinstance(params["itemId"], (str, int))):
+        return f"{msg['method']}: params.itemId is a {type(params['itemId']).__name__}"
     item = params.get("item")
     if isinstance(item, dict):
         if item.get("type") is not None and not isinstance(item["type"], str):
@@ -364,6 +367,16 @@ def app_server_env(spec: Mapping[str, Any], home: Path) -> dict[str, str]:
 
 #: Item type -> PreToolUse tool name logged in `hooks.log` (`codex.py`)
 _ITEM_HOOK_TOOL = {"commandExecution": codex.SHELL_TOOL, "fileChange": codex.PATCH_TOOL}
+
+
+def _item_id(raw: Any) -> str:
+    """Normalize a protocol item id (`str` or non-bool `int`, including `0`) to its string
+    key; anything else becomes `""`"""
+    if isinstance(raw, bool):
+        return ""
+    if isinstance(raw, (str, int)):
+        return str(raw)
+    return ""
 
 
 def _change_paths(changes: Any) -> list[str]:
@@ -608,17 +621,17 @@ class Holder(holder.Base):
         s["guard"] = harness.guard_inputs(
             s["guard"] if isinstance(s.get("guard"), dict) else os.environ)
         self.save(guard=s["guard"])
+        # the app-server of a holder that died (SIGKILL) may still run, with its background
+        # terminals: ended before rewriting CODEX_HOME or starting a second one on it
+        if not holder.reap_child(self.d):
+            raise Failure("codex_still_running", "the app-server of an earlier holder did "
+                          "not end")
         home = codex.codex_home(self.d)
         try:
             codex.write_home(home, s, codex.hooks_json(s))
             self.grant = codex.own_git_dir(s)  # the profile's: checked again every turn
         except holder.HolderError as e:
             raise Failure(e.code, e.detail) from None
-        # the app-server of a holder that died (SIGKILL) may still run, with its background
-        # terminals: ended before a second one starts on the same CODEX_HOME
-        if not holder.reap_child(self.d):
-            raise Failure("codex_still_running", "the app-server of an earlier holder did "
-                          "not end")
         # this session's mark (the last one's was swept just above, from `state.json`), in
         # the app-server's environment: every tool inherits it. Saved before it starts
         self.mark = secrets.token_hex(16)
@@ -723,8 +736,13 @@ class Holder(holder.Base):
                         self.turn["id"] = tid
                 elif mid in self.steering:
                     text = self.steering.pop(mid)
-                    if "error" in msg:  # the turn ended first: the message starts the next one
+                    if "error" in msg:  # the turn ended first or refused steer: wait for next turn
+                        if self.turn:
+                            self.turn["no_steer"] = True
                         holder.post(self.d, text)
+                    else:
+                        self.record({"type": "user",
+                                     "message": {"role": "user", "content": text}})
                 elif mid in self.calls:
                     self.waiting[mid] = msg
 
@@ -755,6 +773,13 @@ class Holder(holder.Base):
                 self._consume_one(msg)
             except Failure:
                 continue  # e.g. a reply to a dead child: keep draining queued violations
+            except Exception as e:  # noqa: BLE001 - never abort ended()/stop() teardown
+                code, detail = uncaught(e, started=self.started)
+                if code in PAUSING:
+                    self.fail(code, detail)
+                else:
+                    self.record_failure(code, detail)
+                return
 
     def step(self, timeout: float) -> None:
         assert self.rpc is not None
@@ -799,8 +824,9 @@ class Holder(holder.Base):
     def drain_inbox(self) -> None:
         inbox = self.d / "inbox"
         for f in sorted(inbox.glob("*.msg")) if inbox.is_dir() else []:
-            if self.stopping or (self.turn and not self.turn.get("id")):
-                return  # the turn's id is not known yet: steer once it is
+            if self.stopping or (self.turn and (not self.turn.get("id")
+                                                or self.turn.get("no_steer"))):
+                return  # wait for turn id, or for this turn to end after a steer error
             self.prompt(f.read_text())
             f.unlink(missing_ok=True)
 
@@ -832,12 +858,12 @@ class Holder(holder.Base):
     def prompt(self, text: str) -> None:
         assert self.rpc is not None
         self.check_grant()
-        self.record({"type": "user", "message": {"role": "user", "content": text}})
         inp = [{"type": "text", "text": text, "text_elements": []}]
         if self.turn:
             self.steering[self.rpc.request("turn/steer", {
                 "threadId": self.tid, "input": inp, "expectedTurnId": self.turn["id"]})] = text
             return
+        self.record({"type": "user", "message": {"role": "user", "content": text}})
         self.turn_no += 1
         self.hooks_mark[self.turn_no] = len(self._hook_entries())
         self.turn = {"id": None, "no": self.turn_no, "items": {}, "usage": {}, "text": [],
@@ -852,7 +878,7 @@ class Holder(holder.Base):
     def on_request(self, msg: dict[str, Any]) -> None:
         assert self.rpc is not None
         method, p = msg["method"], msg.get("params") or {}
-        item = str(p.get("itemId") or "")
+        item = _item_id(p.get("itemId"))
         if p.get("threadId") not in (None, self.tid):
             self.record({"type": "permission", "request": method, "allowed": False,
                          "reason": f"thread {p.get('threadId')}"})
@@ -939,11 +965,11 @@ class Holder(holder.Base):
                         self.turn["usage"][k] = self.turn["usage"].get(k, 0) + max(v, 0)
             return
         it = p.get("item") or {}
-        raw_id, kind = it.get("id"), it.get("type")
+        kind = it.get("type")
         if not isinstance(kind, str):
             self.fail("codex_malformed_request", f"item.type is a {type(kind).__name__}")
             return
-        iid = str(raw_id) if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
+        iid = _item_id(it.get("id"))
         if kind in codex.TALK_ITEMS:
             if self.turn and method == "item/completed" and kind == "agentMessage" \
                     and isinstance(it.get("text"), str):
@@ -1154,6 +1180,12 @@ class Holder(holder.Base):
                 time.sleep(0.2)
         except (Failure, OSError, ValueError):
             pass  # the app-server is gone: drained & checked below before teardown finishes
+        except Exception as e:  # noqa: BLE001 - record error, never skip closing rpc & tools
+            code, detail = uncaught(e, started=self.started)
+            if code in PAUSING:
+                self.fail(code, detail)
+            else:
+                self.record_failure(code, detail)
         self.drain_rpc(wait_eof=0.5 if not rpc.running() else 0.0)
         if not self._tools_ended:
             failure = self._check_turn_and_grant()
