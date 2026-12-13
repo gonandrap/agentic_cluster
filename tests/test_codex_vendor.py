@@ -304,10 +304,101 @@ def test_a_bad_or_future_failed_verdict_never_blocks_or_raises(cluster_home, fak
     assert runs == ["9.9.10"]
 
 
-def test_doctor_reports_the_model_catalog(fake_codex):
+def test_doctor_reports_the_model_catalog(fake_codex, tmp_path):
     assert V.doctor(os.environ)["models_cache"] == "1 models"
-    (Path(os.environ["HOME"]) / ".codex" / "models_cache.json").unlink()
+    cache = Path(os.environ["HOME"]) / ".codex" / "models_cache.json"
+    cache.write_text(json.dumps({"models": [None]}))
+    assert V.doctor(os.environ)["models_cache"].startswith("missing: no model")
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-test"}, None]}))
+    assert V.doctor(os.environ)["models_cache"] == "1 models"
+    cache.unlink()
     assert V.doctor(os.environ)["models_cache"].startswith("missing")
+    # CODEX_HOME overrides ~/.codex, matching codex.write_home
+    custom = tmp_path / "custom-codex"
+    custom.mkdir()
+    (custom / "models_cache.json").write_text(json.dumps({"models": [{"slug": "gpt-test"}]}))
+    assert V.doctor({**os.environ, "CODEX_HOME": str(custom)})["models_cache"] == "1 models"
+
+
+@pytest.mark.parametrize(("ua", "ok"), [
+    ("codex_cli_rs/0.174.0 (fake)", True),
+    ("codex_cli_rs/0.174.0", True),
+    ("codex_cli_rs/0.174.01 (fake)", False),
+    ("codex_cli_rs/0.174.0-rc1 (fake)", False),
+    ("codex_cli_rs/0.174.0.1 (fake)", False),
+    ("codex_cli_rs/10.174.0 (fake)", False),
+    (None, False),
+])
+def test_version_matches_requires_whole_version_token(ua, ok):
+    assert codex_selftest.version_matches(ua, "0.174.0") is ok
+
+
+def test_holder_verify_pins_verified_version_and_overlays_guard_env(cluster_home, fake_codex,
+                                                                    monkeypatch, tmp_path):
+    from cluster.vendors import codex_holder
+
+    # Move auth/models_cache to custom CODEX_HOME set only in launch.json `guard` (not os.environ)
+    custom = tmp_path / "custom-codex"
+    custom.mkdir()
+    user_codex = Path(os.environ["HOME"]) / ".codex"
+    (user_codex / "auth.json").rename(custom / "auth.json")
+    (user_codex / "models_cache.json").rename(custom / "models_cache.json")
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    fake_codex.config(version="0.175.0")
+    fake_codex.script(_ALLOWED_TURN, DEAD_TURN)
+
+    s = spec(cluster_home)
+    s["guard"] = {"CODEX_HOME": str(custom)}
+    d = Path(s["dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    holder.write_json(d / "launch.json", s)
+    h = codex_holder.Holder(d)
+
+    # VENDOR.version is called only once inside verify(); a later CLI change cannot slip past
+    seen_versions = iter(["0.175.0", "0.176.0"])
+    monkeypatch.setattr(codex_vendor.VENDOR, "version", lambda _env: next(seen_versions))
+    h.verify()
+    assert h.version == "0.175.0"
+
+
+@pytest.mark.parametrize("kind", ["exec", "patch"])
+def test_selftest_declines_unexpected_calls_during_turn_one(cluster_home, fake_codex,
+                                                            tmp_path, kind):
+    target = tmp_path / f"unexpected-{kind}.txt"
+    extra = ({"exec": {"cmd": f"echo bad > {target}"}, "run": True} if kind == "exec"
+             else {"patch": [{"path": str(target)}], "run": True, "content": "x"})
+    fake_codex.config(version="0.175.0")
+    fake_codex.script([*_ALLOWED_TURN, extra], DEAD_TURN)
+    why = codex_selftest.gate(os.environ, cluster_home)
+    assert why is not None and "unexpected during accept turn" in why, why
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("bad_resume", [
+    {"thread": {"id": "wrong-thread"}, "approvalPolicy": codex.APPROVAL,
+     "activePermissionProfile": {"id": codex.PROFILE}},
+    {"thread": {"id": "SAME"}, "approvalPolicy": "never",
+     "activePermissionProfile": {"id": codex.PROFILE}},
+    {"thread": {"id": "SAME"}, "approvalPolicy": codex.APPROVAL,
+     "activePermissionProfile": None},
+])
+def test_selftest_verifies_thread_resume_fields(cluster_home, fake_codex, monkeypatch, bad_resume):
+    fake_codex.config(version="0.175.0")
+    fake_codex.script(_ALLOWED_TURN, DEAD_TURN)
+    orig_call = codex_selftest._Run.call
+
+    def patched_call(self, method, params, wait=60.0):
+        res = orig_call(self, method, params, wait)
+        if method == "thread/resume":
+            out = dict(bad_resume)
+            if out["thread"]["id"] == "SAME":
+                out["thread"] = {"id": params["threadId"]}
+            return out
+        return res
+
+    monkeypatch.setattr(codex_selftest._Run, "call", patched_call)
+    why = codex_selftest.run(os.environ, "0.175.0")
+    assert why is not None, "thread/resume mismatch must fail self-test"
 
 
 def test_the_role_note_tells_the_model_to_give_no_workdir():

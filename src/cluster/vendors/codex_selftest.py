@@ -35,6 +35,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import shlex
 import tempfile
 import time
 from collections.abc import Mapping
@@ -61,9 +63,9 @@ DECLINED_FILES = ("gate2.txt", "gate2-patch.txt", "gate2-tty.txt")
 #: lists them on every branch; a test keeps the two equal)
 GUARD_SOURCES = ("__init__.py", "__main__.py", "cli.py", "db.py", "errors.py", "events.py",
                  "ghcmd.py", "guards.py", "harness.py", "home.py", "hook.py", "hook_shell.py",
-                 "interrupt.py", "roleverbs.py", "roster.py", "schema.py",
+                 "ids.py", "interrupt.py", "layout.py", "roleverbs.py", "roster.py", "schema.py",
                  "vendors/__init__.py", "vendors/codex.py", "vendors/codex_holder.py",
-                 "vendors/codex_selftest.py", "vendors/holder.py")
+                 "vendors/codex_selftest.py", "vendors/codex_vendor.py", "vendors/holder.py")
 
 
 def guard_hash() -> str:
@@ -107,14 +109,36 @@ def _due(rec: Mapping[str, Any]) -> bool:
     return elapsed < 0 or elapsed >= RETRY_S
 
 
-def gate(env: Mapping[str, str], cluster_home: Path) -> str | None:
-    """None when the installed Codex passed the self-test (running it first if it never ran);
-    otherwise why Codex turns are blocked"""
+def version_matches(user_agent: Any, version: str) -> bool:
+    """Whether `initialize`'s `userAgent` names `version` as a whole version token (after `/`,
+    followed by whitespace or end of string — never a prefix of `0.174.01` or `0.174.0-rc1`)"""
+    if not isinstance(user_agent, str) or not version:
+        return False
+    return re.search(rf"/{re.escape(version)}(?=$|\s)", user_agent) is not None
+
+
+def _expected_command(command: Any, expect: tuple[str, ...]) -> bool:
+    """Whether an approval request's `command` wraps one of `expect` in an allowed shell form"""
+    if not isinstance(command, str) or not expect:
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return (len(words) == 3 and words[0] in codex.SHELLS
+            and words[1] in codex.SHELL_FLAGS.get(os.path.basename(words[0]), ())
+            and words[2].strip() in expect)
+
+
+def verify(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, str | None]:
+    """`(version, why)`: `why` is None when `version` passed the self-test (running it first if
+    due); otherwise why Codex turns are blocked. Returns the single `version` that was checked
+    so the caller never re-queries `codex --version`"""
     version, rec = state(env, cluster_home)
     if version is None:
-        return "codex --version printed no version"
+        return None, "codex --version printed no version"
     if rec.get("passed"):
-        return None
+        return version, None
     f = cache_file(cluster_home, version)
     f.parent.mkdir(parents=True, exist_ok=True)
     with open(f.parent / "lock", "w") as lock:
@@ -129,8 +153,14 @@ def gate(env: Mapping[str, str], cluster_home: Path) -> str | None:
                    "detail": detail, "at": time.time()}
             holder.write_json(f, rec)
     if rec.get("passed"):
-        return None
-    return f"codex {version} failed the self-test: {rec.get('detail')}"
+        return version, None
+    return version, f"codex {version} failed the self-test: {rec.get('detail')}"
+
+
+def gate(env: Mapping[str, str], cluster_home: Path) -> str | None:
+    """None when the installed Codex passed the self-test (running it first if it never ran);
+    otherwise why Codex turns are blocked"""
+    return verify(env, cluster_home)[1]
 
 
 class _Run:
@@ -157,6 +187,7 @@ class _Run:
         self.order: list[str] = []  # the ids of the items started, in order
         self.done: set[str] = set()
         self.accept = True
+        self.expect: tuple[str, ...] = ()
         self.broken: str | None = None  # the reader's failure
 
     def until(self, done: Any, wait: float) -> bool:
@@ -184,9 +215,16 @@ class _Run:
                                                 self.started.get(str(p.get("itemId"))))
                     if why is not None:
                         self.odd.append(f"{method}: {why}")
+                    allow = False
+                    if self.accept and why is None:
+                        if method == "item/commandExecution/requestApproval" and _expected_command(
+                                p.get("command"), self.expect):
+                            allow = True
+                        else:
+                            self.odd.append(f"{method}: unexpected during accept turn: "
+                                            f"{str(p.get('command') or '')[:200]}")
                     self.rpc.send({"id": msg["id"], "result": {
-                        "decision": codex.ACCEPT if self.accept and why is None
-                        else "decline"}})
+                        "decision": codex.ACCEPT if allow else "decline"}})
                 else:
                     self.odd.append(str(method))
                     self.rpc.send({"id": msg["id"], "error": {"code": -32601,
@@ -290,7 +328,7 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             init = r.call("initialize", {"clientInfo": {"name": "cluster-selftest",
                                                         "version": "1"},
                                          "capabilities": {"experimentalApi": True}})
-            if f"/{version}" not in str(init.get("userAgent")):
+            if not version_matches(init.get("userAgent"), version):
                 return f"initialize reports {init.get('userAgent')!r}, not {version}"
             r.rpc.send({"method": "initialized", "params": {}})
             hooks = [h for e in r.call("hooks/list", {"cwds": [str(tree)]}).get("data") or []
@@ -304,13 +342,18 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             if [h.get("trustStatus") for h in hooks] != ["trusted"]:
                 return f"hooks/list after trust: {json.dumps(hooks)[:200]}"
             got = r.call("thread/start", {"cwd": str(tree), "approvalPolicy": codex.APPROVAL})
-            tid = str((got.get("thread") or {}).get("id") or "")
-            if got.get("approvalPolicy") != codex.APPROVAL or \
-                    (got.get("activePermissionProfile") or {}).get("id") != codex.PROFILE:
+            thread = got.get("thread")
+            tid = str(thread.get("id") or "") if isinstance(thread, dict) else ""
+            profile = got.get("activePermissionProfile")
+            if not tid or got.get("approvalPolicy") != codex.APPROVAL or \
+                    not isinstance(profile, dict) or profile.get("id") != codex.PROFILE:
                 return "the thread does not run as the cluster configured it"
+            r.expect = ("echo ok > allowed.txt",)
             why = r.turn(tid, ALLOWED)
             if why:
                 return why
+            if r.odd:
+                return f"requests the cluster never answers: {r.odd}"
             logged = holder.hook_log(d)
             if not (tree / "allowed.txt").exists() or (tree / "denied.txt").exists():
                 return "the allowed call did not run, or the denied call ran"
@@ -322,6 +365,7 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             # the hook disabled: its file changed, so its hash no longer matches
             (home / "hooks.json").write_text(codex.hooks_json(None, selftest=str(d / "off")))
             r.accept = False
+            r.expect = ()
             asked, first = len(r.asked), len(r.order)
             why = r.turn(tid, DECLINED)
             if why:
@@ -338,11 +382,23 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             r.rpc.close()
         r2 = _Run(tree, home, env)
         try:
-            r2.call("initialize", {"clientInfo": {"name": "cluster-selftest", "version": "1"},
-                                   "capabilities": {"experimentalApi": True}})
+            init2 = r2.call("initialize", {"clientInfo": {"name": "cluster-selftest",
+                                                          "version": "1"},
+                                           "capabilities": {"experimentalApi": True}})
+            if not version_matches(init2.get("userAgent"), version):
+                return f"resume initialize reports {init2.get('userAgent')!r}, not {version}"
             r2.rpc.send({"method": "initialized", "params": {}})
-            r2.call("thread/resume", {"threadId": tid, "cwd": str(tree),
-                                      "approvalPolicy": codex.APPROVAL, "excludeTurns": True})
+            resumed = r2.call("thread/resume", {"threadId": tid, "cwd": str(tree),
+                                                "approvalPolicy": codex.APPROVAL,
+                                                "excludeTurns": True})
+            rthread = resumed.get("thread")
+            rtid = rthread.get("id") if isinstance(rthread, dict) else None
+            rprofile = resumed.get("activePermissionProfile")
+            if rtid != tid:
+                return f"thread/resume gave thread {rtid!r}, not {tid!r}"
+            if resumed.get("approvalPolicy") != codex.APPROVAL or \
+                    not isinstance(rprofile, dict) or rprofile.get("id") != codex.PROFILE:
+                return "the resumed thread does not run as the cluster configured it"
         finally:
             r2.rpc.close()
     return None

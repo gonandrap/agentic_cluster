@@ -89,5 +89,12 @@ with tempfile.TemporaryDirectory() as d:
     record(codex_hook, "not json", env)
     record([], "", env, run=RUN.replace(
         'runpy._run_module_as_main("cluster", alter_argv=False)',
-        "import cluster.vendors.codex_holder, cluster.vendors.codex_selftest"))
+        "import pathlib, cluster.vendors.codex, cluster.vendors.codex_holder, "
+        "cluster.vendors.codex_selftest, cluster.vendors.codex_vendor\n"
+        "cluster.vendors.codex.codex_root()\n"
+        "try:\n"
+        "    cluster.vendors.codex.own_branch({'cluster_id': 'k-0', 'cwd': '/x/t-1'}, '/g')\n"
+        "except Exception:\n"
+        "    pass\n"
+        "cluster.vendors.codex_selftest.state({'PATH': ''}, pathlib.Path('/tmp'))"))
 print("\n".join(sorted(loaded)))

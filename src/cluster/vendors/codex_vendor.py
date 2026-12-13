@@ -265,13 +265,19 @@ class Codex(Vendor):
 
 
 def catalog_state(env: Mapping[str, str]) -> str:
-    """`~/.codex/models_cache.json` as a session would copy it: `<n> models`, or why not"""
-    path = Path(env.get("HOME") or Path.home()) / ".codex" / codex.MODELS_CACHE
+    """The user's `models_cache.json` as a session would copy it (`CODEX_HOME` when an
+    absolute path, else `~/.codex`): `<n> models`, or why not"""
+    user_home = env.get("HOME") or str(Path.home())
+    users = codex.user_codex({"user_home": user_home, "guard": harness.guard_inputs(env)})
+    path = users / codex.MODELS_CACHE
     try:
-        models = json.loads(path.read_text())["models"]
+        raw = json.loads(path.read_text())["models"]
     except (OSError, ValueError, KeyError, TypeError) as e:
         return f"missing: {type(e).__name__} (run `codex` once so it writes its model catalog)"
-    if not isinstance(models, list) or not models:
+    if not isinstance(raw, list):
+        return "missing: no model (run `codex` once so it writes its model catalog)"
+    models = [m for m in raw if isinstance(m, dict)]
+    if not models:
         return "missing: no model (run `codex` once so it writes its model catalog)"
     return f"{len(models)} models"
 

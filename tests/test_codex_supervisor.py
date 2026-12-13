@@ -3,6 +3,7 @@ git, the fake `gh`, the real holders and hooks): push to merged, the lead woken 
 waiting in the background, and the cleanup removing every codex session directory it owns"""
 
 import json
+import os
 import shlex
 import subprocess
 import time
@@ -13,8 +14,10 @@ from typing import Any
 import pytest
 from supfix import REPO, SupWorld, make
 
+from cluster import commands_apply as capply
 from cluster import layout, transcript
-from cluster.vendors import codex, codex_vendor, holder
+from cluster import queuestate as qs
+from cluster.vendors import codex, codex_selftest, codex_vendor, holder
 
 
 @dataclass
@@ -120,3 +123,26 @@ def test_an_unguarded_tool_call_pauses_the_order(w):
         time.sleep(0.05)
     assert w.order()["reason"] == "codex_unguarded_tool_call"
     assert any(e.get("rule") == "codex_unguarded_tool_call" for e in w.events("guard_refused"))
+
+
+@pytest.mark.parametrize("code", ["codex_unverified", "codex_catalog_missing"])
+def test_a_starting_codex_order_pauses_without_burning_lead_starts(
+        conn, cli, fake_claude, fake_codex, fake_gh, tmp_path, cluster_home, code):
+    """A pausing failure in Holder.setup pauses the starting order in place without burning
+    lead_start attempts or failing the order as lead_lost (even when lead_replacements=0)"""
+    base = make(conn, cli, fake_claude, fake_gh, tmp_path, lead_replacements=0)
+    w = CodexWorld(**{k: getattr(base, k) for k in SupWorld.__dataclass_fields__})
+    w.fake = fake_codex
+    if code == "codex_unverified":
+        f = codex_selftest.cache_file(cluster_home, codex_vendor.VERIFIED_VERSION)
+        holder.write_json(f, {"version": codex_vendor.VERIFIED_VERSION, "passed": False,
+                              "detail": "no hook", "at": time.time()})
+    else:
+        (Path(os.environ["HOME"]) / ".codex" / codex.MODELS_CACHE).unlink()
+    w.push("o-1", "--vendor", "codex")
+    w.tick()
+    o = w.order()
+    assert o["state"] == "starting"
+    assert capply.is_paused(conn, o) and capply.pause_reason(conn, o) == code
+    assert qs.get(conn, "order/o-1/lead_start") is None
+    assert any(e.get("rule") == code for e in w.events("guard_refused"))

@@ -566,9 +566,10 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
-                if exc.code == "agy_unverified":
-                    # the holder's own check failed (the verdict changed since the above):
-                    # it paused the order, no start is spent
+                if exc.code == "agy_unverified" or capply.is_paused(conn, order_row(conn, oid)):
+                    # the holder's own check failed and paused the order: no start is spent
+                    return {"paused": exc.code}
+                if self.stage_pauses(conn, now) and capply.is_paused(conn, order_row(conn, oid)):
                     return {"paused": exc.code}
                 held = note_start_failure(conn, oid, exc.code, exc.detail, now)
                 if held is not None:

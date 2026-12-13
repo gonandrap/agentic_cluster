@@ -628,15 +628,23 @@ class Holder(holder.Base):
                           f"enabled: {json.dumps(found)[:300]}")
 
     def verify(self) -> None:
-        """The installed Codex must have passed the self-test (`codex_selftest.gate`, which runs
-        it the first time a version is seen); else `codex_unverified`, which pauses"""
+        """The installed Codex must have passed the self-test (`codex_selftest.verify`, which
+        runs it the first time a version is seen); else `codex_unverified`, which pauses"""
         from . import codex_selftest
-        from .codex_vendor import VENDOR
 
-        why = codex_selftest.gate(os.environ, Path(self.spec["cluster_home"]))
-        if why is not None:
-            raise Failure("codex_unverified", why)
-        self.version = VENDOR.version(os.environ) or "?"
+        env = dict(os.environ)
+        user_home = self.spec.get("user_home")
+        if isinstance(user_home, str) and user_home:
+            env["HOME"] = user_home
+        guard = self.spec.get("guard")
+        if isinstance(guard, Mapping):
+            for name in harness.GUARD_FLAGS.values():
+                env.pop(name, None)
+            env.update(harness.guard_inputs(guard))
+        version, why = codex_selftest.verify(env, Path(self.spec["cluster_home"]))
+        if why is not None or not version:
+            raise Failure("codex_unverified", why or "codex --version printed no version")
+        self.version = version
 
     def setup(self) -> None:
         s = self.spec
@@ -687,10 +695,12 @@ class Holder(holder.Base):
                 self.rpc.p.wait(5)
             raise Failure("codex_unrecorded", "the start time of the app-server just started "
                           "could not be read; it was ended")
+        from . import codex_selftest
+
         init = self.call("initialize", {"clientInfo": {"name": "cluster", "title": "cluster",
                                                        "version": "1"},
                                         "capabilities": {"experimentalApi": True}})
-        if f"/{self.version}" not in str(init.get("userAgent")):
+        if not codex_selftest.version_matches(init.get("userAgent"), self.version):
             raise Failure("codex_unverified", f"the app-server reports {init.get('userAgent')!r}"
                           f", not the version that passed the self-test ({self.version})")
         self.rpc.send({"method": "initialized", "params": {}})
