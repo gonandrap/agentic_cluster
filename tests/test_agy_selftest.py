@@ -514,3 +514,34 @@ def test_verification_launches_subcluster_probe_with_flag(cluster_home, fake_agy
     status, _ = agy.VENDOR.verification(env, start=True, subcluster=True)
     assert status == "pending"
     assert len(started) == 1 and "--subcluster" in started[0]
+
+
+@pytest.mark.parametrize("ws", ["share", "branch"])
+def test_subcluster_probe_non_inherit_model_flake_is_inconclusive_not_failed(
+        cluster_home, fake_agy, ws):
+    """PR #111 review (3): If the model calls invoke_subagent with Workspace='share'/'branch'
+    and agy obeys Gate 2's decline, both gates held: the probe raises Inconclusive (retried
+    soon) rather than caching a permanent gate failure. If agy ignores the reject and runs it
+    anyway, the probe still fails closed."""
+    fake_agy.config(version="9.9.24")
+    fake_agy.script([
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", "Workspace": ws},
+         "spawn_conv": "child-flake"},
+        {"end": {}},
+    ])
+    status, _, _ = agy_selftest.ensure(dict(os.environ), cluster_home, subcluster=True)
+    assert status == "pending"
+    rec = agy._read(agy_selftest.cache_file(cluster_home, "9.9.24", subcluster=True))
+    assert rec["inconclusive"] is True and rec["passed"] is False
+
+    # If agy ignores the Gate-2 decline and runs the call anyway -> hard failure
+    fake_agy.config(version="9.9.25", ignore_reject=True)
+    fake_agy.script([
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", "Workspace": ws},
+         "spawn_conv": "child-broken"},
+        {"end": {}},
+    ])
+    detail = agy_selftest.run_subcluster(dict(os.environ), "9.9.25")
+    assert detail is not None and "permission" in detail

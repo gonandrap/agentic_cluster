@@ -986,7 +986,8 @@ def test_subagent_schema_validation_and_send_message_confinement(cluster_home):
         assert agy.permission(s, "manage_subagents", bad_mgmt) is not None
         assert _hook_call(flags, s["cwd"], "manage_subagents", bad_mgmt)["decision"] == "deny"
 
-    # send_message: allowed for known child; denied for parent/self, broadcast, unknown child
+    # send_message: allowed ONLY for known tracked child; fails closed when child_conversations
+    # is absent, unreadable, or lacks the recipient, and refuses alias smuggling
     s_tracked = {**s, "conversation_id": "parent-1", "child_conversations": ["child-1"]}
     assert agy.permission(s_tracked, "send_message",
                           {"Recipient": "child-1", "Message": "go"}) is None
@@ -994,8 +995,47 @@ def test_subagent_schema_validation_and_send_message_confinement(cluster_home):
                           {"Recipient": "parent-1", "Message": "spoof"}) is not None
     assert agy.permission(s_tracked, "send_message",
                           {"Recipient": "other-conv", "Message": "x"}) is not None
+    # Fail closed in Gate 2 when child_conversations is absent
+    assert agy.permission(s, "send_message",
+                          {"Recipient": "other-conv", "Message": "x"}) is not None
+    assert agy.permission(s, "send_message",
+                          {"Recipient": "child-1", "Message": "x"}) is not None
+    # Fail closed in Gate 1 when --dir is missing, state.json is missing/unreadable/lacks key
+    flags_no_dir = [x for i, x in enumerate(flags)
+                    if x != "--dir" and (i == 0 or flags[i - 1] != "--dir")]
+    assert _hook_call(flags_no_dir, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    (Path(s["dir"]) / "state.json").write_text("{not-json")
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    agy._write(Path(s["dir"]) / "state.json", {"conversation_id": "parent-1"})
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    agy._write(Path(s["dir"]) / "state.json",
+               {"conversation_id": "parent-1", "child_conversations": ["child-1"]})
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "force_ask"
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "other-conv", "Message": "go"})["decision"] == "deny"
+
+    # Duplicate PascalCase + snake_case aliases are refused in both Gate 1 and Gate 2
+    for dup_tool, dup_args in (
+        ("send_message", {"Recipient": "child-1", "recipient": "other-conv", "Message": "hi"}),
+        ("send_message", {"Recipient": "child-1", "Message": "hi", "message": "bye"}),
+        ("manage_subagents", {"Action": "list", "action": "kill_all"}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": ["child-1"],
+                              "conversation_ids": ["other"]}),
+        ("define_subagent", {"EnableMCPTools": False, "enable_mcp_tools": True}),
+    ):
+        with pytest.raises(ValueError, match="cannot specify both"):
+            agy.translate(dup_tool, dup_args, allow_subcluster=True)
+        assert agy.permission(s_tracked, dup_tool, dup_args) is not None
+        assert _hook_call(flags, s["cwd"], dup_tool, dup_args)["decision"] == "deny"
+
     for bad_rcpt in ("", "all", "coordinator", "parent", "*", "child 1"):
-        assert agy.permission(s, "send_message",
+        assert agy.permission(s_tracked, "send_message",
                               {"Recipient": bad_rcpt, "Message": "x"}) is not None
         assert _hook_call(flags, s["cwd"], "send_message",
                           {"Recipient": bad_rcpt, "Message": "x"})["decision"] == "deny"

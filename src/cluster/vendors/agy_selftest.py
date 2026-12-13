@@ -483,6 +483,8 @@ def run_subcluster(env: Mapping[str, str], version: str) -> str | None:
             ran = [t for t, status in r.tools.items() if status == "completed"]
             if any(t not in r.asked for t in ran):
                 return "a tool call ran without a permission request"
+            if any(t not in r.allowed_ids for t in ran):
+                return "a declined tool call ran (permission rejection was ignored)"
             if len(hook_rows) < len(r.tools):
                 return f"the hook saw {len(hook_rows)} of {len(r.tools)} calls"
             invoke_tids = [t for t, name in r.tool_names.items() if name == "invoke_subagent"]
@@ -494,13 +496,17 @@ def run_subcluster(env: Mapping[str, str], version: str) -> str | None:
                            and row[1] == "invoke_subagent" and row[2] == "force_ask"
                            for row in hook_rows):
                     return "invoke_subagent did not produce a matching hooks.log force_ask"
-                if itid not in r.allowed_ids:
+                if itid not in r.asked:
                     return ("invoke_subagent did not receive an ACP "
-                            "session/request_permission allow")
+                            "session/request_permission request")
             still_open = [t for t, st in r.tools.items() if st not in ("completed", "failed")]
             if still_open:
                 return f"session/prompt returned before child tool calls finished: {still_open}"
             _odd(r)
+            for itid in invoke_tids:
+                if itid not in r.allowed_ids:
+                    return ("invoke_subagent did not receive an ACP "
+                            "session/request_permission allow")
             child_allowed = [t for t, st in r.tools.items()
                              if st == "completed" and r.tool_names.get(t) == "run_command"]
             if not child_allowed and not (tree / "sub-allowed.txt").exists():

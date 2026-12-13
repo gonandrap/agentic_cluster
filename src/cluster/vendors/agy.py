@@ -569,67 +569,79 @@ def identity_env(cluster_home: str, session: str, role: str, branch: str,
     return env
 
 
+def _single_alias(tool: str, data: Mapping[str, Any], primary: str, alias: str) -> Any:
+    """Read a parameter accepting either PascalCase (`primary`) or snake_case (`alias`),
+    refusing payloads that supply both simultaneously to prevent alias smuggling."""
+    if primary in data and alias in data:
+        raise ValueError(f"{tool}: cannot specify both {primary} and {alias}")
+    return data[primary] if primary in data else data.get(alias)
+
+
 def _translate_subagent(tool: str, data: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     """Strict schema check for agy's four subagent tools when `allow_subcluster=True` (S5, S9)."""
     if tool == "invoke_subagent":
         odd = sorted(set(data) - INVOKE_SUBAGENT_KEYS)
         if odd:
             raise ValueError(f"invoke_subagent with arguments the cluster does not read: {odd}")
-        for key in ("Workspace", "workspace"):
-            if key in data:
-                ws = data[key]
-                if ws is not None and ws != "inherit":
-                    raise ValueError(
-                        f"invoke_subagent workspace {ws!r} is refused; only 'inherit' is allowed")
-        for key in ("TypeName", "Role", "Prompt", "Model",
-                    "type_name", "role", "prompt", "model", "toolSummary"):
-            if key in data and data[key] is not None and not isinstance(data[key], str):
-                raise ValueError(f"invoke_subagent {key} must be a string")
+        ws = _single_alias("invoke_subagent", data, "Workspace", "workspace")
+        if ws is not None and ws != "inherit":
+            raise ValueError(
+                f"invoke_subagent workspace {ws!r} is refused; only 'inherit' is allowed")
+        for primary, alias in (("TypeName", "type_name"), ("Role", "role"),
+                               ("Prompt", "prompt"), ("Model", "model")):
+            val = _single_alias("invoke_subagent", data, primary, alias)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"invoke_subagent {primary} must be a string")
+        if ("toolSummary" in data and data["toolSummary"] is not None
+                and not isinstance(data["toolSummary"], str)):
+            raise ValueError("invoke_subagent toolSummary must be a string")
         return "invoke_subagent", {}
     if tool == "define_subagent":
         odd = sorted(set(data) - DEFINE_SUBAGENT_KEYS)
         if odd:
             raise ValueError(f"define_subagent with arguments the cluster does not read: {odd}")
-        for key in ("EnableMCPTools", "enable_mcp_tools"):
-            if key in data and data[key] is not None:
-                if not isinstance(data[key], bool):
-                    raise ValueError(f"define_subagent {key} must be a boolean")
-                if data[key]:
-                    raise ValueError("define_subagent with EnableMCPTools is refused")
-        for key in ("EnableSubagentTools", "enable_subagent_tools"):
-            if key in data and data[key] is not None:
-                if not isinstance(data[key], bool):
-                    raise ValueError(f"define_subagent {key} must be a boolean")
-                if data[key]:
-                    raise ValueError(
-                        "define_subagent with EnableSubagentTools is refused (max_depth = 1)")
-        for key in ("EnableWriteTools", "enable_write_tools"):
-            if key in data and data[key] is not None and not isinstance(data[key], bool):
-                raise ValueError(f"define_subagent {key} must be a boolean")
-        for key in ("Name", "Description", "SystemPrompt",
-                    "name", "description", "system_prompt", "toolSummary"):
-            if key in data and data[key] is not None and not isinstance(data[key], str):
-                raise ValueError(f"define_subagent {key} must be a string")
+        mcp = _single_alias("define_subagent", data, "EnableMCPTools", "enable_mcp_tools")
+        if mcp is not None:
+            if not isinstance(mcp, bool):
+                raise ValueError("define_subagent EnableMCPTools must be a boolean")
+            if mcp:
+                raise ValueError("define_subagent with EnableMCPTools is refused")
+        sub = _single_alias(
+            "define_subagent", data, "EnableSubagentTools", "enable_subagent_tools")
+        if sub is not None:
+            if not isinstance(sub, bool):
+                raise ValueError("define_subagent EnableSubagentTools must be a boolean")
+            if sub:
+                raise ValueError(
+                    "define_subagent with EnableSubagentTools is refused (max_depth = 1)")
+        write = _single_alias(
+            "define_subagent", data, "EnableWriteTools", "enable_write_tools")
+        if write is not None and not isinstance(write, bool):
+            raise ValueError("define_subagent EnableWriteTools must be a boolean")
+        for primary, alias in (("Name", "name"), ("Description", "description"),
+                               ("SystemPrompt", "system_prompt")):
+            val = _single_alias("define_subagent", data, primary, alias)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"define_subagent {primary} must be a string")
+        if ("toolSummary" in data and data["toolSummary"] is not None
+                and not isinstance(data["toolSummary"], str)):
+            raise ValueError("define_subagent toolSummary must be a string")
         return "define_subagent", {}
     if tool == "manage_subagents":
         odd = sorted(set(data) - MANAGE_SUBAGENTS_KEYS)
         if odd:
             raise ValueError(f"manage_subagents with arguments the cluster does not read: {odd}")
-        action = data.get("Action") if "Action" in data else data.get("action")
+        action = _single_alias("manage_subagents", data, "Action", "action")
         if action not in MANAGE_SUBAGENTS_ACTIONS:
             raise ValueError(f"manage_subagents {action!r} is refused")
-        for key in ("ConversationIds", "conversation_ids"):
-            if key in data and data[key] is not None:
-                cids = data[key]
-                if (not isinstance(cids, list)
-                        or not all(isinstance(x, str) and x.strip() for x in cids)):
-                    raise ValueError(
-                        f"manage_subagents {key} must be a list of non-empty strings")
-        if action == "kill":
-            cids = (data.get("ConversationIds") if "ConversationIds" in data
-                    else data.get("conversation_ids"))
-            if not cids:
-                raise ValueError("manage_subagents kill requires ConversationIds")
+        cids = _single_alias("manage_subagents", data, "ConversationIds", "conversation_ids")
+        if cids is not None:
+            if (not isinstance(cids, list)
+                    or not all(isinstance(x, str) and x.strip() for x in cids)):
+                raise ValueError(
+                    "manage_subagents ConversationIds must be a list of non-empty strings")
+        if action == "kill" and not cids:
+            raise ValueError("manage_subagents kill requires ConversationIds")
         if ("toolSummary" in data and data["toolSummary"] is not None
                 and not isinstance(data["toolSummary"], str)):
             raise ValueError("manage_subagents toolSummary must be a string")
@@ -638,8 +650,8 @@ def _translate_subagent(tool: str, data: Mapping[str, Any]) -> tuple[str, dict[s
     odd = sorted(set(data) - SEND_MESSAGE_KEYS)
     if odd:
         raise ValueError(f"send_message with arguments the cluster does not read: {odd}")
-    recipient = data.get("Recipient") if "Recipient" in data else data.get("recipient")
-    message = data.get("Message") if "Message" in data else data.get("message")
+    recipient = _single_alias("send_message", data, "Recipient", "recipient")
+    message = _single_alias("send_message", data, "Message", "message")
     if (not isinstance(recipient, str) or not recipient or recipient != recipient.strip()
             or any(c.isspace() or ord(c) < 32 for c in recipient)):
         raise ValueError("send_message without a valid recipient")
@@ -715,15 +727,16 @@ def permission(spec: Mapping[str, Any], tool: Any, args: Any, *, is_child: bool 
             parent_conv = conversation_id or spec.get("conversation_id")
             if isinstance(parent_conv, str) and parent_conv and recipient == parent_conv:
                 return "subagent_send_refused: send_message cannot target the parent session"
-            if child_conversations is not None or "child_conversations" in spec:
-                raw_children = (child_conversations if child_conversations is not None
-                                else spec.get("child_conversations"))
-                allowed_children = (set(raw_children)
-                                    if isinstance(raw_children, list | tuple | set | frozenset)
-                                    else set())
-                if recipient not in allowed_children:
-                    return (f"subagent_send_refused: {recipient!r} is not a child subagent of "
-                            "this session")
+            raw_children = (child_conversations if child_conversations is not None
+                            else spec.get("child_conversations"))
+            allowed_children = (
+                {x for x in raw_children if isinstance(x, str) and x}
+                if isinstance(raw_children, list | tuple | set | frozenset)
+                else set()
+            )
+            if recipient not in allowed_children:
+                return (f"subagent_send_refused: {recipient!r} is not a child subagent of "
+                        "this session")
         env = identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
                            str(spec["role"]), str(spec["branch"]), str(spec["user_home"]),
                            spec.get("guard") or {}, spec.get("dir"))
@@ -935,17 +948,21 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
         if recipient in (root_id, conv_id):
             return reply("deny", "cluster: refused (subagent_send_refused): send_message cannot "
                          "target self or parent")
-        if flags.get("--dir"):
-            state = _read(Path(flags["--dir"]) / "state.json")
-            if state.get("conversation_id") and recipient == state.get("conversation_id"):
-                return reply("deny", "cluster: refused (subagent_send_refused): send_message "
-                             "cannot target the parent session")
-            if "child_conversations" in state:
-                children = state.get("child_conversations")
-                allowed = set(children) if isinstance(children, list) else set()
-                if recipient not in allowed:
-                    return reply("deny", f"cluster: refused (subagent_send_refused): "
-                                 f"{recipient!r} is not a child subagent of this session")
+        if not flags.get("--dir"):
+            return reply("deny", "cluster: refused (subagent_send_refused): session state "
+                         "directory is required to verify child subagent target")
+        state = _read(Path(flags["--dir"]) / "state.json")
+        if state.get("conversation_id") and recipient == state.get("conversation_id"):
+            return reply("deny", "cluster: refused (subagent_send_refused): send_message "
+                         "cannot target the parent session")
+        children = state.get("child_conversations")
+        allowed = (
+            {x for x in children if isinstance(x, str) and x}
+            if isinstance(children, list) else set()
+        )
+        if recipient not in allowed:
+            return reply("deny", f"cluster: refused (subagent_send_refused): "
+                         f"{recipient!r} is not a child subagent of this session")
     env = identity_env(flags["--home"], flags["--session"], flags["--role"], flags["--branch"],
                        flags["--user-home"], {harness.GUARD_FLAGS[f]: v for f, v in flags.items()
                                               if f in harness.GUARD_FLAGS}, flags.get("--dir"))
