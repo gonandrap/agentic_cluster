@@ -63,12 +63,12 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import db, transcript
+from . import db, transcript, vendors
 
 KEY = "subagents/{order_id}"
 #: Defaults of the supervisor's `Config` (`subagent_tick_bytes`, `subagent_tick_s`,
@@ -89,6 +89,36 @@ _DIGEST = 8
 #: Bytes from a file's start whose digest the cursor keeps (`head`): with the inode, the size
 #: and the bytes just before the cursor (`tail`), what tells a file replaced
 HEAD = 256
+#: Subagent cost modes (`vendors.subagent_cost_mode`, Decision S11) whose per-child transcripts
+#: live under `<stem>/subagents/*.jsonl`:
+#: - `"separate_jsonl"` (Claude, default): CLI writes child JSONL files there directly.
+#: - `"thread_stream"` (Codex Phase 3): adapter writes per-child-thread JSONL records there in
+#:   Claude's canonical shape so `Counter` scans them unchanged once Phase 3 lands.
+#: Modes outside this set (`"folded_in_parent"`, e.g. `agy`) already aggregate child usage into
+#: the parent session's transcript, so `Counter` skips filesystem scanning completely.
+SCANNED_MODES = frozenset({"separate_jsonl", "thread_stream"})
+
+
+def cost_mode(row: sqlite3.Row | Mapping[str, Any] | None = None, *,
+              vendor: str | None = None) -> str:
+    """The subagent cost mode (`vendors.subagent_cost_mode`) for a session row or vendor name.
+    `vendor` overrides `row["vendor"]`; omitted or pre-schema-2 rows default to Claude's
+    `"separate_jsonl"`"""
+    if vendor is not None:
+        name: str | None = vendor
+    elif row is not None and "vendor" in row.keys():
+        val = row["vendor"]
+        name = val if isinstance(val, str) else None
+    else:
+        name = None
+    return vendors.subagent_cost_mode(name)
+
+
+def is_folded(row: sqlite3.Row | Mapping[str, Any] | None = None, *,
+              vendor: str | None = None) -> bool:
+    """Whether child subagent usage is already folded into the parent session's transcript
+    (`"folded_in_parent"`, e.g. `agy`), so `<stem>/subagents/*.jsonl` must not be scanned"""
+    return cost_mode(row, vendor=vendor) == "folded_in_parent"
 
 
 def key(order_id: str) -> str:
@@ -143,10 +173,20 @@ def _add(into: dict[str, dict[str, int]], model: str, counts: dict[str, int]) ->
         acc[k] = int(acc.get(k) or 0) + (1 if k == "api_calls" else int(counts.get(k) or 0))
 
 
-def session_view(state: dict[str, Any], row: sqlite3.Row) -> dict[str, Any] | None:
+def session_view(state: dict[str, Any], row: sqlite3.Row, *,
+                 vendor: str | None = None) -> dict[str, Any] | None:
     """One session's subagents as counted: `{by_model, files, missing, skipped_lines, uncounted,
-    capped_files, capped_bytes, pending, pending_files, pending_bytes, error}`; null when they
-    were never read (`ordercost` tells pending from never counted by the order's state)"""
+    capped_files, capped_bytes, pending, pending_files, pending_bytes, lost_files, lost_bytes,
+    error}`; null when they were never read (`ordercost` tells pending from never counted by
+    the order's state). For a `"folded_in_parent"` vendor (`agy`), child usage is already
+    aggregated in the parent transcript, so returns an empty complete view with
+    `subagents_folded: True` without requiring any directory scan"""
+    if is_folded(row, vendor=vendor):
+        return {"by_model": {}, "files": 0, "missing": 0, "skipped_lines": 0,
+                "uncounted": 0, "capped_files": 0, "capped_bytes": 0,
+                "pending": False, "pending_files": 0, "pending_bytes": 0,
+                "lost_files": 0, "lost_bytes": 0, "error": None,
+                "subagents_folded": True}
     sid = row["session_id"]
     entry = (state.get("sessions") or {}).get(sid)
     if not isinstance(entry, dict):
@@ -462,6 +502,8 @@ class Counter:
         for row in todo:
             if budget.spent():
                 break
+            if cost_mode(row) not in SCANNED_MODES:
+                continue
             sid = row["session_id"]
             entry = sess.setdefault(sid, {"mark": None, "pending": True})
             entry.pop("error", None)
@@ -572,10 +614,12 @@ def _pack(ids: Iterable[int]) -> str:
     return base64.b64encode(b"".join(i.to_bytes(_DIGEST, "big") for i in ids)).decode()
 
 
-def _needs(state: dict[str, Any], row: sqlite3.Row) -> bool:
+def _needs(state: dict[str, Any], row: sqlite3.Row, *, vendor: str | None = None) -> bool:
     """A session has something to read: never read, read before it was last counted, or bytes
-    left in one of its files"""
+    left in one of its files. Folded-in-parent vendors (`agy`) are never scanned"""
     if state.get("done"):
+        return False
+    if cost_mode(row, vendor=vendor) not in SCANNED_MODES:
         return False
     entry = (state.get("sessions") or {}).get(row["session_id"])
     if not isinstance(entry, dict):

@@ -47,3 +47,49 @@ def test_the_lead_spend_and_coverage_lines_are_n_a_too():
     cov = next(x for x in lines if "coverage" in x)
     assert "$0.00" not in spend and "1 calls" not in spend and "n/a" in spend
     assert "calls priced n/a" in cov
+    assert "subagents folded into parent" not in cov
+
+
+def test_cost_lines_notes_subagents_folded_when_present():
+    c = {"coverage": {"sessions_with_usage": 1, "sessions": 1, "calls_priced": 0,
+                      "calls_read": 1},
+         "lead_spend": {k: {"api_calls": 0, "usd": None} for k in
+                        ("waiting", "working", "unplaced")},
+         "prices_as_of": "2026-01-01", "estimated": False, "usd_total": None,
+         "usd_complete": False, "usd_by_role": {}, "known_gaps": [],
+         "subagents_folded": True,
+         "wall_s": 1, "held_before_release_s": 0, "paused_usage_limit_s": 0,
+         "paused_other_s": 0, "waiting_on_orders_s": 0, "ready_for_main_s": 0,
+         "working_s": 1}
+    lines = report._cost_lines(c, per_call=False)
+    cov = next(x for x in lines if "coverage" in x)
+    assert "calls priced n/a; subagents folded into parent" in cov
+
+
+def test_agy_order_report_notes_subagents_folded_and_no_missing_subagent_gap(conn, tmp_path):
+    import costfix as f
+
+    from cluster import sessions, subagents
+
+    f.order(conn, "o-agy", state="merged", vendor="agy")
+    t = f.transcript(tmp_path, "agy-w",
+                     f.prompt("go", 1) + f.call("agy-s-w-1", 2, inp=120, out=30,
+                                                model="gemini-2.5-pro", split=False))
+    f.session(conn, "s-w", "worker", 1, t, order_id="o-agy", task="t-1", vendor="agy")
+    assert sessions.record_usage(conn, "s-w") is not None
+    # Counter skips agy even when no subagents dir exists
+    assert subagents.Counter().tick(conn, 100.0)["orders"] == 0
+
+    r = report.report(conn, "o-agy")
+    assert r["vendor"] == "agy"
+    assert r["subagents_folded"] is True
+    assert r["cost"]["subagents_folded"] is True
+    [s] = r["sessions"]
+    assert s["subagents"]["subagents_folded"] is True
+    assert s["subagents"]["files"] == 0 and s["subagents"]["error"] is None
+    subagent_gaps = {"subagents_not_counted", "subagents_pending", "subagents_unreadable",
+                     "subagents_lost", "subagents_capped", "subagents_uncounted"}
+    assert not (subagent_gaps & set(r["cost"]["known_gaps"]))
+    rendered = report.render(r)
+    assert "subagents folded into parent" in rendered
+    assert "calls priced n/a" in rendered

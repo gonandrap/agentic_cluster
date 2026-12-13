@@ -1132,7 +1132,9 @@ def test_an_orphaned_agy_is_ended_by_stop(cluster_home, fake_agy):
     r.wait(lambda: not agy.alive(r.d))
     assert fake_agy.live()  # the holder is gone, its agy is not
     assert agy.stop_holder(r.d, 10)
-    assert fake_agy.live() == []
+    # on macOS XNU, killpg(pgid, 0) returns ESRCH as soon as exit1() sets P_LEXIT, before
+    # VM teardown completes and p_stat transitions to SZOMB (what fake_agy.live() checks)
+    r.wait(lambda: fake_agy.live() == [])
 
 
 def test_a_new_holder_ends_the_old_agy_before_it_starts_one(cluster_home, fake_agy):
