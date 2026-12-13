@@ -22,6 +22,7 @@ OPEN_ORDER_STATES = tuple(sorted(machines.CLUSTER.states - machines.CLUSTER.term
 #: `integrated` has one move (the lead's reopen) but is not open work
 OPEN_TASK_STATES = tuple(sorted(machines.TASK.states - machines.TASK.terminal
                                 - {"integrated"}))
+DEAD_TASK_STATES = tuple(sorted(machines.TASK.terminal))
 MAX_EDGES = 300
 MAX_NODES = 500
 TITLE_MAX = 120
@@ -37,28 +38,47 @@ def _marks(values: tuple[str, ...]) -> str:
 
 def read_graph(conn: sqlite3.Connection, project: str) -> dict[str, Any]:
     """`{nodes: [{type, id, order_id, title, state}], edges: [{edge_id, kind, state, reason,
-    from_type, from, to_type, to, paths, created_at}], truncated}` for `project`; the caller
-    holds the read snapshot. Edges oldest first."""
-    oo, ot = _marks(OPEN_ORDER_STATES), _marks(OPEN_TASK_STATES)
+    from_type, from, to_type, to, paths, created_at, level, from_order, to_order}], truncated}`
+    for `project`; the caller holds the read snapshot. Edges oldest first."""
+    oo = _marks(OPEN_ORDER_STATES)
+    ot = _marks(OPEN_TASK_STATES)
+    dt = _marks(DEAD_TASK_STATES)
     open_cte = (
         f"WITH oo AS (SELECT order_id AS id FROM orders WHERE project = ? AND state IN ({oo})),"
         f" ot AS (SELECT task_id AS id FROM tasks WHERE order_id IN (SELECT id FROM oo)"
         f" AND state IN ({ot}))")
-    is_open = ("(({side}_type = 'order' AND {side}_id IN (SELECT id FROM oo))"
-               " OR ({side}_type = 'task' AND {side}_id IN (SELECT id FROM ot)))")
+    is_open = ("((e.{side}_type = 'order' AND e.{side}_id IN (SELECT id FROM oo))"
+               " OR (e.{side}_type = 'task' AND e.{side}_id IN (SELECT id FROM ot)))")
     frm, to = is_open.format(side="from"), is_open.format(side="to")
+    # Active cross-order task -> task edges keep holding the dependent order's PR to main even
+    # after both tasks are `integrated`, while both orders stay open and neither task is dead.
+    cross_order = (
+        f"(e.from_type = 'task' AND e.to_type = 'task'"
+        f" AND ft.order_id IN (SELECT id FROM oo) AND tt.order_id IN (SELECT id FROM oo)"
+        f" AND ft.order_id != tt.order_id"
+        f" AND ft.state NOT IN ({dt}) AND tt.state NOT IN ({dt}))")
     rows = conn.execute(
-        f"{open_cte} SELECT * FROM edges WHERE project = ? AND ("
-        f" (state = 'active' AND ({frm} OR {to}))"
-        f" OR (state = 'dropped' AND {frm} AND {to}))"
-        " ORDER BY created_at DESC, rowid DESC LIMIT ?",
-        (project, *OPEN_ORDER_STATES, *OPEN_TASK_STATES, project, MAX_EDGES + 1)).fetchall()
+        f"{open_cte} SELECT e.*,"
+        " CASE WHEN e.from_type = 'order' THEN e.from_id ELSE ft.order_id END AS from_order,"
+        " CASE WHEN e.to_type = 'order' THEN e.to_id ELSE tt.order_id END AS to_order"
+        " FROM edges e"
+        " LEFT JOIN tasks ft ON e.from_type = 'task' AND ft.task_id = e.from_id"
+        " LEFT JOIN tasks tt ON e.to_type = 'task' AND tt.task_id = e.to_id"
+        " WHERE e.project = ? AND ("
+        f" (e.state = 'active' AND ({frm} OR {to} OR {cross_order}))"
+        f" OR (e.state = 'dropped' AND {frm} AND {to}))"
+        " ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?",
+        (project, *OPEN_ORDER_STATES, *OPEN_TASK_STATES, project,
+         *DEAD_TASK_STATES, *DEAD_TASK_STATES, MAX_EDGES + 1)).fetchall()
     truncated = len(rows) > MAX_EDGES
     edges = [{"edge_id": e["edge_id"], "kind": e["kind"], "state": e["state"],
               "reason": e["reason"], "from_type": e["from_type"], "from": e["from_id"],
               "to_type": e["to_type"], "to": e["to_id"],
               "paths": json.loads(e["paths"]) if e["paths"] else [],
-              "created_at": e["created_at"]}
+              "created_at": e["created_at"],
+              "level": ("order" if (e["from_type"] == "order" or e["to_type"] == "order"
+                                    or e["from_order"] != e["to_order"]) else "task"),
+              "from_order": e["from_order"], "to_order": e["to_order"]}
              for e in reversed(rows[:MAX_EDGES])]
 
     nodes: list[dict[str, Any]] = []
