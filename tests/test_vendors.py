@@ -67,6 +67,10 @@ def test_the_interface_holds_only_what_the_core_calls():
     for name in vendors.names():
         v = vendors.get(name)
         assert v.reports_per_call_usage == vendors.per_call_usage(name)
+        assert v.subagent_cost_mode == vendors.subagent_cost_mode(name)
+    assert vendors.subagent_cost_mode(None) == "separate_jsonl"
+    assert vendors.subagent_cost_mode("") == "separate_jsonl"
+    assert vendors.subagent_cost_mode("codex") == "thread_stream"
 
 
 def test_claude_adapter_is_todays_behaviour(tmp_path):
