@@ -707,6 +707,12 @@ class VendorFacts:
     #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
     #: holding one (agy: `vendor_files_in_tree`)
     session_roots: tuple[str, ...] = ()
+    #: Where the CLI saves the whole output of a tool call it cut short in the conversation:
+    #: a regex, matched whole, of a path relative to the session's own state dir
+    #: (`<cluster home>/<state_dirs[0]>/<cluster id>/<session id>/`). The one read under
+    #: `vendor_dir` a session of this CLI gets: Read only, of its own such file, exactly
+    #: (`guards.own_output`)
+    saved_output: str = ""
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
@@ -722,7 +728,12 @@ VENDOR_FACTS = {
                        shell_scrub=("CLAUDE_CONFIG_DIR",),
                        text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
                                   ("make", ("",))),
-                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills")),
+                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills"),
+                       # "The tool's output was truncated ... You can find the full output
+                       # in a file at file://<this>" (agy 1.5.27, 1.5.28; docs/vendors.md 4.4)
+                       saved_output=(r"gemini/antigravity-cli/brain/[0-9a-f]{8}-[0-9a-f]{4}-"
+                                     r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/\.system_generated"
+                                     r"/steps/(?:0|[1-9][0-9]{0,5})/output\.txt")),
     # codex-cli 0.174.0: `.codex` holds the login (`auth.json`), and a trusted project's
     # configuration in a tree (the cluster runs no tree trusted; the user's own Codex may).
     # Its tool shell runs without CODEX_HOME.

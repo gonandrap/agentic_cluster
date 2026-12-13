@@ -793,9 +793,9 @@ stage, 60 s after it, once per such turn and `review_redrives` times per session
 starts before the reset time the CLI printed, else a backoff from 5 minutes doubling to an hour. The supervisor
 lifts a usage-limit pause itself; the others wait for the user's `resume`. In a state with no
 edge to `paused` the order is held in place instead (2.1 `pause`), as are guard-tamper pauses.
-`cluster pause` on an order already paused for `usage_limit` or `guard_unavailable` is accepted
-and makes it a `client_pause`: no automatic resume lifts it and nothing of it is woken; only
-`cluster resume` does.
+`cluster pause` on an order already paused for `usage_limit`, `guard_unavailable` or
+`agy_verifying` is accepted and makes it a `client_pause`: no automatic resume lifts it and
+nothing of it is woken; only `cluster resume` does.
 
 **Safety fuse** (a brake on runaway totals, not a limit on parallel agents): an order past
 `max_sessions_per_order` sessions ever started (default 60) or `max_hours` of wall time in

@@ -118,7 +118,8 @@ guarded target, or if its arguments would be refused to git or gh. A variable th
 set in a way the lexer cannot follow (a loop, `read`, `export`, `declare`, a second
 assignment, any assignment to a `CLUSTER_*` or `HOME` name) is unknown. Text that cannot
 be split as commands (an interpreter's `-c` code or here-document, a pipe into a shell, an
-unparseable line) is refused when it mentions a guarded target.
+unparseable line) is refused when it mentions a guarded target; a line whose here-document
+is never closed is refused outright (`heredoc_unclosed`).
 
 What this cannot stop (design 6), and does not pretend to: a script file, Makefile, test or
 package script that pushes or merges (`bash push.sh`, `make release`, `npm test`), since only
@@ -159,6 +160,7 @@ from .hook_shell import (
     WRITE_REDIRECTS,
     Command,
     ParseError,
+    UnclosedHeredoc,
     Word,
     ZshSyntax,
     assigning_words,
@@ -247,6 +249,8 @@ RULES: dict[str, str] = {
     "cluster_not_simple": "a cluster command must be one simple command",
     "cluster_role": "this role may not call that verb",
     "git_unreadable": "a git command the guard cannot read",
+    "heredoc_unclosed": "a here-document the command never closes: the shell reads the rest "
+                        "of the text as its body; end it with its delimiter alone on a line",
     "too_deep": "nested too deeply to check",
     "over_budget": "a call the guard cannot check within its time and size budgets",
     "zsh_syntax": "a construct zsh reads differently from POSIX sh (a parameter flag such as "
@@ -332,6 +336,10 @@ class Context:
     #: Programs the session's vendor runs as a file patch (`VendorFacts.shell_patch`; a vendor
     #: the guard has no facts for: every vendor's): each file a patch names is a write
     patch_programs: tuple[str, ...] = ()
+    #: The session's own state dir in the cluster home (`<state dir>/<cluster id>/<session
+    #: id>/`, from its identity) and the regex of its vendor's saved tool outputs in it
+    #: (`VendorFacts.saved_output`): empty but for a session of such a vendor (`own_output`)
+    saved_output: tuple[str, str] = ("", "")
 
     @property
     def variables(self) -> dict[str, str]:
@@ -432,6 +440,12 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
                           if k not in unset and k not in dict(shell_vars))
     patch_programs = facts.shell_patch if facts is not None else tuple(dict.fromkeys(
         p for f in harness.VENDOR_FACTS.values() for p in f.shell_patch))
+    # the session's own saved outputs: its state dir named from its identity alone, never
+    # from a path a tool call gives, and only for ids of the shape the cluster mints
+    saved = ("", "")
+    if (facts is not None and facts.saved_output and facts.state_dirs
+            and _CLUSTER_ID.fullmatch(cluster_id) and _SESSION_ID.fullmatch(session)):
+        saved = (f"{facts.state_dirs[0]}/{cluster_id}/{session}/", facts.saved_output)
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
@@ -444,9 +458,42 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
-        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found)
+        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found,
+        saved_output=saved)
 
 
+#: A cluster id and a session id as `ids.new_id` mints them
+_CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
+_SESSION_ID = re.compile(r"s-[0-9a-f]{8}")
+
+
+def own_output(path: str, ctx: Context) -> bool:
+    """`path`, as a Read gives it, is one of the session's own saved tool outputs
+    (`VendorFacts.saved_output`): the one read under `vendor_dir` any session gets. Exactly:
+    an absolute path spelled as it is (no `..`, `.`, `//`, `~`, case variant) under the
+    session's own state dir as its identity names it, in the cluster home as given or by its
+    real path (agy names the real one: `layout.home_dir` resolves it), the whole rest
+    matching the vendor's pattern. Physically: no link below the cluster home on the way (the
+    path's real path is the cluster home's real path plus the same rest), and the file is a
+    regular file of the user's with one name (no hard link to another file). Anything else
+    is judged by the read rules as before (`vendor_dir`)"""
+    rel, pattern = ctx.saved_output
+    if not rel or _norm(path) != path:
+        return False
+    ch = ctx.cluster_home
+    real_ch = _place_realpath(ch)
+    for home in dict.fromkeys((ch, real_ch)):
+        own = f"{home}/{rel}"
+        if (path.startswith(own) and re.fullmatch(pattern, path[len(own):])
+                and _realpath(path) == real_ch + path[len(home):]):
+            break
+    else:
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
 
 
 #: The patch format's markers, exactly (Codex 0.174.0's `apply_patch` grammar, the one its
@@ -705,11 +752,10 @@ def _physical(raw: str, ctx: "Context") -> str:
     return _mapped(_realpath(raw), ctx.real_roots)
 
 
-def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
-    """The rule `raw`'s real path breaks, read both as named (`_mapped`) and as it is: the
-    renamed form never stands alone in the decision (only "outside the write area" is left
-    to the renamed form, which is what the renaming is for)"""
-    real = _realpath(raw)
+def _real_rule(real: str, ctx: "Context", write: bool) -> str | None:
+    """The rule a resolved path breaks, read both as named (`_mapped`) and as it is, plus
+    through `guarded_real`: the renamed form never stands alone in the decision (only "outside
+    the write area" is left to the renamed form, which is what the renaming is for)"""
     named = _mapped(real, ctx.real_roots)
     rule = path_rule(named, ctx, write)
     if rule is None and named != real:
@@ -724,25 +770,49 @@ def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
     return rule
 
 
+def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
+    """The rule `raw`'s real path breaks (`_real_rule`)"""
+    return _real_rule(_realpath(raw), ctx, write)
+
+
 def _write_target_rule(p: str, raw: str, ctx: "Context") -> str | None:
     """The rule a write to `raw` (`p` its lexical form) breaks: as written, then where it
     really is. Only "outside the write area" defers to the real path: a temporary root named
     by its real spelling (`/private/tmp/x`, `/private/var/folders/.../T/x` on macOS) is the
     root, judged by `_physical_rule` in the rules' names; every other refusal as written
     stands. The real path only allows what the name with just its parent resolved allows
-    too: a write acts on the last component itself (`mv`, `ln -sf`, `rm`, `sed -i` replace
-    or remove a link), so `~/.bashrc -> /tmp/t` stays outside"""
+    too, whatever the name as written gives: a write acts on the last component itself
+    (`mv`, `ln -sf`, `rm`, `sed -i` replace or remove a link), so `~/.bashrc -> /tmp/t`
+    stays outside, written as itself or through a link to the home (`/tmp/o -> ~`,
+    `/tmp/o/.bashrc`)"""
     rule = path_rule(p, ctx, write=True)
-    if rule in (None, "write_outside") and OPAQUE not in p:
-        outside = rule == "write_outside"
+    if rule in (None, "write_outside") and OPAQUE not in p and OPAQUE not in raw:
         rule = _physical_rule(raw, ctx, write=True)
-        if rule is None and outside:
+        if rule is None:
             head, _, name = raw.rstrip("/").rpartition("/")
-            if name in ("", ".", ".."):
-                named = _realpath(raw)
+            if name not in ("", ".", ".."):
+                parent = _realpath(head or "/").rstrip("/") + "/" + name
+                rule = _real_rule(parent, ctx, write=True)
+    elif rule in (None, "write_outside") and not p.startswith(OPAQUE):
+        if OPAQUE in raw and re.search(r"/\.\.(?:/|$)", raw[raw.index(OPAQUE):]):
+            return "path_unreadable"
+        for src in dict.fromkeys((p, raw)):
+            if not src.startswith("/") or OPAQUE not in src:
+                continue
+            before = src[:src.index(OPAQUE)]
+            if before.endswith("/"):
+                prefix = before.rstrip("/") or "/"
+                rule = _write_target_rule(_norm(prefix), prefix, ctx)
             else:
-                named = _realpath(head or "/").rstrip("/") + "/" + name
-            rule = path_rule(_mapped(named, ctx.real_roots), ctx, write=True)
+                for m in _glob_walk(before + "*", create=False):
+                    rule = _write_target_rule(_norm(m), m, ctx)
+                    if rule:
+                        break
+                if not rule:
+                    prefix = before.rsplit("/", 1)[0] or "/"
+                    rule = _write_target_rule(_norm(prefix), prefix, ctx)
+            if rule:
+                break
     return rule
 
 
@@ -1014,17 +1084,18 @@ def _reaches(pattern: tuple[str, ...], guarded: tuple[str, ...], ancestors: bool
     return m(0, 0)
 
 
-def _glob_walk(p: str) -> Iterable[str]:
+def _glob_walk(p: str, create: bool = False) -> Iterable[str]:
     """What an absolute glob matches on disk, as the shell expands it, every directory entry
     it lists paid from the walk budget: `*`, `?`, `[...]` within a component (a leading
     wildcard skips dotfiles); zsh's `**` any number of directories, not through links, and
-    `***` through links"""
+    `***` through links. With `create`, non-existent literal components after a matched
+    directory are yielded too so a write through `<area>/[o]/.new_zshrc` is judged"""
     comps = p.split("/")
     todo: list[tuple[str, int]] = [("", 1)]
     while todo:
         base, i = todo.pop()
         if i >= len(comps):
-            if os.path.lexists(base or "/"):
+            if create or os.path.lexists(base or "/"):
                 yield base or "/"
             continue
         c = comps[i]
@@ -1048,6 +1119,8 @@ def _glob_walk(p: str) -> Iterable[str]:
                         continue
                     if enter:
                         todo.append((e.path, i))
+                    elif not e.name.startswith(".") and (i + 1 >= len(comps) or e.is_symlink()):
+                        todo.append((e.path, i + 1))
                 elif _comp_match(c, e.name):
                     todo.append((e.path, i + 1))
 
@@ -1088,11 +1161,23 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
             if parts[-1].startswith(".") and _reaches(parts[:-1], tuple(d.split("/")), False):
                 return "credentials"
     if OPAQUE in p:
+        if write and not p.startswith(OPAQUE):
+            before = p[:p.index(OPAQUE)]
+            walk_pat = (before.rstrip("/") or "/") if before.endswith("/") else before + "*"
+            if any(ch in walk_pat for ch in "*?["):
+                for match in _glob_walk(walk_pat, create=True):
+                    rule = _write_target_rule(_norm(match), match, ctx)
+                    if rule:
+                        return rule
         return None
     # the shell's own expansion: each match by its real path (a link among the matches or
     # in a matched directory leads elsewhere); one real path per directory and per link
     parents: dict[str, str] = {}
-    for match in _glob_walk(p):
+    for match in _glob_walk(p, create=write):
+        if write:
+            rule = _write_target_rule(_norm(match), match, ctx)
+            if rule:
+                return rule
         head, _, name = match.rpartition("/")
         if head not in parents:
             parents[head] = _realpath(head or "/")
@@ -1124,29 +1209,39 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
         return None
     for variant in [text]:
         p = _resolve(variant, cwd)
-        if glob and any(ch in p for ch in "*?["):
-            rule = _glob_rule(p, ctx, cwd, write)
-            if rule:
-                return rule
-            rx = _glob_regex(p.replace(OPAQUE, "*"))
-            for probe in _probes(ctx, cwd):
-                if rx.fullmatch(probe):
-                    rule = path_rule(probe, ctx, write)
-                    if rule:
-                        return rule
-            if write:
-                cut = min(p.find(c) for c in "*?[" if c in p)
-                prefix = p[:cut].rsplit("/", 1)[0] or "/"
-                rule = _write_target_rule(prefix, prefix, ctx)
+        raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
+        if glob and any(ch in raw for ch in "*?["):
+            pats = tuple(dict.fromkeys(x for x in (p, raw)
+                                       if x.startswith("/") and any(ch in x for ch in "*?[")))
+            for pat in pats:
+                rule = _glob_rule(pat, ctx, cwd, write)
                 if rule:
                     return rule
+            for pat in pats or (p,):
+                rx = _glob_regex(pat.replace(OPAQUE, "*"))
+                for probe in _probes(ctx, cwd):
+                    if rx.fullmatch(probe):
+                        rule = path_rule(probe, ctx, write)
+                        if rule:
+                            return rule
+            if write:
+                if not any(ch in p for ch in "*?["):
+                    rule = _write_target_rule(p, p, ctx)
+                    if rule:
+                        return rule
+                for pat in pats:
+                    cut = min(pat.find(c) for c in "*?[" if c in pat)
+                    prefix = pat[:cut].rsplit("/", 1)[0] or "/"
+                    rule = _write_target_rule(_norm(prefix), prefix, ctx)
+                    if rule:
+                        return rule
             continue
-        raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
         if write:
             rule = _write_target_rule(p, raw, ctx)
         else:
             rule = path_rule(p, ctx, write)
-        if rule is None and OPAQUE not in p and not write and not variant.startswith("-"):
+        if (rule is None and OPAQUE not in p and OPAQUE not in raw and not write
+                and not variant.startswith("-")):
             rule = _read_physical_rule(raw, ctx)
             if rule not in READ_GUARDED:
                 rule = None  # a read through a link: only where reads are guarded
@@ -2056,39 +2151,41 @@ _SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r":
 
 def _decode_escapes_inner(text: str, *, printf_fmt: bool = False,
                           octal_zero: bool = False) -> tuple[str, bool]:
-    """Decode printf / `echo -e` escapes into (text, stopped_by_backslash_c)"""
+    """Decode printf / `echo -e` escapes into (text, stopped_by_backslash_c). Octal wraps mod
+    256 (matching `ansi_c` and POSIX/bash/zsh `printf`), and NUL or raw non-ASCII bytes
+    (`>= 0x80`) or invalid `\\u`/`\\U` code points become `OPAQUE`"""
     rx = _PRINTF_ESCAPE if printf_fmt else (_OCTAL_ZERO_ESCAPE if octal_zero else _ESCAPE)
-    buf = bytearray()
+    out: list[str] = []
     pos = 0
     stopped = False
     for m in rx.finditer(text):
         if m.start() > pos:
-            buf += text[pos:m.start()].encode("utf-8", errors="replace")
+            out.append(text[pos:m.start()])
         e = m.group(1)
         if e == "c":
             stopped = True
             pos = len(text)
             break
         if e[0] == "x":
-            buf.append(int(e[1:], 16) & 0xFF)
+            v = int(e[1:], 16)
+            out.append(chr(v) if 0 < v < 0x80 else OPAQUE)
         elif e[0] in "uU":
-            cp = int(e[1:], 16)
-            buf += (chr(cp) if cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF)
-                    else "\ufffd").encode("utf-8")
+            v = int(e[1:], 16)
+            out.append(chr(v) if 0 < v <= 0x10FFFF and not (0xD800 <= v <= 0xDFFF) else OPAQUE)
         elif e[0] in "01234567":
-            buf.append(int(e, 8) & 0xFF)
+            v = int(e, 8) & 0xFF
+            out.append(chr(v) if 0 < v < 0x80 else OPAQUE)
         else:
-            buf += _SIMPLE_ESCAPES[e].encode("utf-8")
+            out.append(_SIMPLE_ESCAPES[e])
         pos = m.end()
     if pos < len(text):
-        buf += text[pos:].encode("utf-8", errors="replace")
-    return buf.decode("utf-8", errors="replace"), stopped
+        out.append(text[pos:])
+    return "".join(out), stopped
 
 
 def decode_escapes(text: str, *, printf_fmt: bool = False) -> str:
     """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`: octal
-    and `\\x` emit single bytes (octal wrapping mod 256, as printf and echo -e do), then
-    decoded as UTF-8 with replacement (`\\ufffd` on invalid bytes)"""
+    wraps mod 256, and NUL or raw non-ASCII bytes (`>= 0x80`) become `OPAQUE`"""
     return _decode_escapes_inner(text, printf_fmt=printf_fmt)[0]
 
 
@@ -2117,7 +2214,7 @@ def _printf(fmt: str, args: list[str], *, octal_zero: bool = True) -> str | None
     dynamic `*`, positional `%n$`, `\\c` in format, precision on `%b`/`%c`/`%q`, control chars
     in `%q`, unsupported `%` specifiers, or output exceeding `_MAX_PRINTF_OUT`"""
     decoded, fmt_stopped = _decode_escapes_inner(fmt, printf_fmt=True)
-    if fmt_stopped or re.search(r"%[1-9]\d*\$", decoded):
+    if fmt_stopped or OPAQUE in decoded or re.search(r"%[1-9]\d*\$", decoded):
         return None
     matches = list(_FMT_SPEC.finditer(decoded))
     has_conv = any(m.group(1) != "%" for m in matches)
@@ -2159,6 +2256,8 @@ def _printf(fmt: str, args: list[str], *, octal_zero: bool = True) -> str | None
                 if prec is not None:
                     return None  # bash/zsh ignore precision on %b
                 val, stopped = _decode_escapes_inner(value, octal_zero=octal_zero)
+                if OPAQUE in val:
+                    return None
             elif conv == "s":
                 val = value[:prec] if prec is not None else value
             elif conv == "c":
@@ -2282,8 +2381,8 @@ def _skip_parens(s: str, i: int) -> int:
 def _heredoc_scan(src: str) -> tuple[bool, bool, bool]:
     """Scan `src` while skipping here-document bodies by exact delimiter line (never `.replace`).
     Returns `(bad_delim, has_nonstdin_fd, has_heredoc)`:
-    - `bad_delim`: a here-document delimiter uses `$'...'`, `$"..."`, unquoted/double-quoted `$`
-      or backticks, or unquoted `~`, which `hook_shell` expands differently from bash/zsh.
+    - `bad_delim`: a here-document delimiter uses `$'...'`, `$"..."`, `$(...)`, `${...}`, or
+      backticks (including across `\\<newline>`), which bash/zsh/dash treat inconsistently.
     - `has_nonstdin_fd`: a here-document targets a non-zero or brace-variable fd (`3<<`, `{fd}<<`).
     - `has_heredoc`: `src` declares at least one here-document (including on compound commands)."""
     bad_delim = False
@@ -2416,7 +2515,7 @@ def _heredoc_scan(src: str) -> tuple[bool, bool, bool]:
                             else:
                                 delim_chars.append(src[i:i + 2])
                                 i += 2
-                        elif src[i] in "$`":
+                        elif src[i] == "`" or src.startswith(("$(", "${"), i):
                             bad_delim = True
                             delim_chars.append(src[i])
                             i += 1
@@ -2425,23 +2524,26 @@ def _heredoc_scan(src: str) -> tuple[bool, bool, bool]:
                             i += 1
                     i += 1
                     continue
-                if dc in "$`~":
+                if dc == "`":
                     bad_delim = True
+                elif dc == "$":
                     k = i + 1
                     while src.startswith("\\\n", k):
                         k += 2
-                    if dc == "$" and k < n and src[k] == "'":
-                        i = k + 1
-                        while i < n and src[i] != "'":
-                            i += 2 if src[i] == "\\" else 1
-                        i += 1
-                        continue
-                    if dc == "$" and k < n and src[k] == '"':
-                        i = k + 1
-                        while i < n and src[i] != '"':
-                            i += 2 if src[i] == "\\" else 1
-                        i += 1
-                        continue
+                    if k < n and src[k] in ("'", '"', "(", "{"):
+                        bad_delim = True
+                        if src[k] == "'":
+                            i = k + 1
+                            while i < n and src[i] != "'":
+                                i += 2 if src[i] == "\\" else 1
+                            i += 1
+                            continue
+                        if src[k] == '"':
+                            i = k + 1
+                            while i < n and src[i] != '"':
+                                i += 2 if src[i] == "\\" else 1
+                            i += 1
+                            continue
                 delim_chars.append(dc)
                 i += 1
             pending.append(("".join(delim_chars), strip_tabs))
@@ -2558,10 +2660,10 @@ def _printed_variants(cmd: Command, line_src: str = "") -> list[str] | None:
             result = [""]
         else:
             p0 = _printf(args[0], args[1:], octal_zero=True)
-            if p0 is None:
-                return None
             p1 = _printf(args[0], args[1:], octal_zero=False)
-            result = list(dict.fromkeys([p0, *([p1] if p1 is not None else [])]))
+            if p0 is None or p1 is None:
+                return None
+            result = list(dict.fromkeys([p0, p1]))
     elif prog == "cat" and not args and cmd.heredocs:
         if any(r.op == ">&" for r in cmd.redirects):
             return None
@@ -2571,7 +2673,7 @@ def _printed_variants(cmd: Command, line_src: str = "") -> list[str] | None:
         if nonstdin:
             return None
         result = [cmd.heredocs[0] + "\n"]
-    if result is None:
+    if result is None or any(OPAQUE in s for s in result):
         return None
     return list(dict.fromkeys(["", *result])) if has_out_redir else result
 
@@ -2588,7 +2690,7 @@ def _printed_literal(raw: str) -> str | None:
     out = _PRINT_SUB.sub(lambda m: decode_escapes(
         m.group(2) if m.group(2) is not None else m.group(4)), raw)
     out = out.replace('"', "").replace("'", "")
-    return None if re.search(r"[$`\\]", out) else out
+    return None if OPAQUE in out or re.search(r"[$`\\]", out) else out
 
 
 def _option_values(args: list[Word], names: tuple[str, ...]) -> list[Word]:
@@ -2642,6 +2744,8 @@ class _Checker:
             parsed = parse(src, seeds, untracked)
         except ZshSyntax as e:
             return Refusal("zsh_syntax", str(e))
+        except UnclosedHeredoc as e:
+            return Refusal("heredoc_unclosed", str(e))
         except ParseError as e:
             rule = (mention_rule(src, self.ctx)
                     or mention_rule(re.sub(r"['\"\\]", "", src), self.ctx)
@@ -2757,6 +2861,8 @@ class _Checker:
                 parsed = parse(body, {}, unstable_names(body))
             except ZshSyntax as e:
                 return Refusal("zsh_syntax", str(e))
+            except UnclosedHeredoc as e:
+                return Refusal("heredoc_unclosed", str(e))
             except ParseError:
                 return Refusal("generated_code", "an unreadable substitution")
             refusal = self.produced(parsed.commands, cwd, depth)
@@ -4234,7 +4340,7 @@ class _Checker:
                 continue
             positionals.append(w)
             j += 1
-        if any(OPAQUE in w.text or "$" in w.raw or "`" in w.raw for w in positionals):
+        if any(OPAQUE in w.text or "$" in w.expanding or "`" in w.expanding for w in positionals):
             return Refusal("push_unreadable", "an expansion in the push arguments")
         refspecs = positionals if remote_given else positionals[1:]
         if not remote_given and positionals and positionals[0].text != "origin":
@@ -4566,6 +4672,8 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
             value = tool_input.get(key)
             if isinstance(value, str) and value:
                 if key == "pattern" and not value.startswith(("/", "~")):
+                    continue
+                if tool_name == "Read" and key == "file_path" and own_output(value, ctx):
                     continue
                 value = ctx.home + value[1:] if value.startswith("~") else value
                 raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"

@@ -9,6 +9,8 @@ keys, one JSON value each:
     queue/<order_id>/merge_method    "auto" | "squash" | "merge" | "local"
     queue/<order_id>/local_tests     true: run the order's `test_cmd` here (opt-in)
     queue/<order_id>/tests           {pr, sha, pid, log, exit_file, deadline}: the running one
+    queue/<order_id>/last_test_run   {pr, sha, state, started_at, elapsed_s, deadline, tail}:
+                                     last failed/timed-out local test run (bounded tail)
     queue/<order_id>/sync            {why, at}: a default-branch sync was asked for
     queue/<order_id>/intent          {action, ...}: a default-branch merge about to be pushed
     queue/<order_id>/review/<pr>     {sha}: the head the assigned reviewer was given
@@ -459,6 +461,43 @@ def start_tests(ctx: Ctx, pr: int, sha: str, command: str, deadline: float) -> N
            "deadline": deadline, "started": ctx.now})
 
 
+#: Bounded tail read for local test logs (CLI `status`/`doctor` only, never UI)
+TEST_TAIL_LINES = 15
+TEST_TAIL_MAX_CHARS = 4000
+TEST_TAIL_READ_BYTES = 65536
+
+
+def _read_tail(log: Path, lines: int = TEST_TAIL_LINES,
+               max_chars: int = TEST_TAIL_MAX_CHARS) -> str:
+    """Last `lines` lines of `log` (bounded read and char cap); empty string if unreadable"""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - TEST_TAIL_READ_BYTES))
+            raw = f.read()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    out = "\n".join(text.splitlines()[-lines:])
+    return out[-max_chars:] if len(out) > max_chars else out
+
+
+def _record_last_test_run(ctx: Ctx, run: dict[str, Any], state: str, tail_text: str) -> None:
+    """Persist a bounded summary of a red or timed-out local test run in `meta`"""
+    started = float(run.get("started") or ctx.now)
+    deadline = float(run.get("deadline") or ctx.now)
+    store(ctx.conn, key(ctx.order_id, "last_test_run"), {
+        "pr": int(run["pr"]),
+        "sha": str(run.get("sha") or ""),
+        "state": state,
+        "started_at": started,
+        "elapsed_s": round(max(0.0, ctx.now - started), 1),
+        "deadline": deadline,
+        "tail": tail_text[-TEST_TAIL_MAX_CHARS:],
+    })
+
+
 def poll_tests(ctx: Ctx, pr: int, sha: str) -> tuple[str, str] | None:
     """The recorded run for (`pr`, `sha`): (`green` | `red` | `timeout` | `pending`, the log's
     last lines), or None if no run for that head is recorded"""
@@ -467,24 +506,129 @@ def poll_tests(ctx: Ctx, pr: int, sha: str) -> tuple[str, str] | None:
         return None
     exit_file, log = Path(run["exit_file"]), Path(run["log"])
 
-    def tail() -> str:
-        try:
-            return "\n".join(log.read_text(errors="replace").strip().splitlines()[-15:])
-        except OSError:
-            return ""
-
     if exit_file.exists():
         code = exit_file.read_text().strip()
         if code:
+            tail_text = _read_tail(log)
+            state = "green" if code == "0" else "red"
             store(ctx.conn, key(ctx.order_id, "tests"), None)
-            return ("green" if code == "0" else "red"), tail()
+            if state == "red":
+                _record_last_test_run(ctx, run, "red", tail_text)
+            else:
+                last = get(ctx.conn, key(ctx.order_id, "last_test_run"))
+                if isinstance(last, dict) and last.get("pr") == pr:
+                    store(ctx.conn, key(ctx.order_id, "last_test_run"), None)
+            return state, tail_text
     if ctx.now > float(run["deadline"]):
         kill_tests(ctx)
-        return "timeout", f"test command still running at the CI deadline\n{tail()}"
+        tail_text = _read_tail(log)
+        _record_last_test_run(ctx, run, "timeout", tail_text)
+        return "timeout", f"test command still running at the CI deadline\n{tail_text}"
     if not _alive(int(run["pid"])) and not exit_file.exists():
         store(ctx.conn, key(ctx.order_id, "tests"), None)
-        return "red", f"the test runner ended without an exit status\n{tail()}"
+        tail_text = _read_tail(log)
+        _record_last_test_run(ctx, run, "red",
+                              tail_text or "the test runner ended without an exit status")
+        return "red", f"the test runner ended without an exit status\n{tail_text}"
     return "pending", ""
+
+
+def ci_timeout_prs(conn: sqlite3.Connection, order_id: str) -> list[dict[str, Any]]:
+    """PRs paused on `ci_timeout` for `order_id`: `[{pr, sha, checked}]`, newest checked first"""
+    prefix = key(order_id, "ci_timeout/")
+    rows = conn.execute("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?",
+                        (len(prefix), prefix)).fetchall()
+    out: list[dict[str, Any]] = []
+    for k, raw in rows:
+        tail_key = k[len(prefix):]
+        try:
+            pr = int(tail_key)
+            rec = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(rec, dict):
+            out.append({"pr": pr, "sha": str(rec.get("sha") or ""),
+                        "checked": float(rec.get("checked") or 0.0)})
+    out.sort(key=lambda r: (-r["checked"], r["pr"]))
+    return out
+
+
+def local_test_run(conn: sqlite3.Connection, order_id: str, now: float | None = None, *,
+                   cluster_home: Path | None = None) -> dict[str, Any] | None:
+    """Read-only summary of the active or most recent failed/timed-out local test run for
+    `order_id` (only when `local_tests` is enabled): `{pr, sha, state, started_at, elapsed_s,
+    deadline, tail}`. Never exposes log file paths; CLI `status`/`doctor` only"""
+    if not get(conn, key(order_id, "local_tests")):
+        return None
+    ts = db.now() if now is None else now
+    run = get(conn, key(order_id, "tests"))
+    if isinstance(run, dict) and run.get("pr") is not None:
+        started = float(run.get("started") or ts)
+        deadline = float(run.get("deadline") or ts)
+        state = "running"
+        exit_raw = run.get("exit_file")
+        if isinstance(exit_raw, str) and exit_raw:
+            try:
+                code = Path(exit_raw).read_text().strip()
+            except OSError:
+                code = ""
+            if code:
+                state = "green" if code == "0" else "red"
+        if state == "running" and ts > deadline:
+            state = "timeout"
+        log_raw = run.get("log")
+        tail_text = _read_tail(Path(log_raw)) if isinstance(log_raw, str) and log_raw else ""
+        return {
+            "pr": int(run["pr"]),
+            "sha": str(run.get("sha") or ""),
+            "state": state,
+            "started_at": started,
+            "elapsed_s": round(max(0.0, ts - started), 1),
+            "deadline": deadline,
+            "tail": tail_text,
+        }
+    last = get(conn, key(order_id, "last_test_run"))
+    if isinstance(last, dict) and last.get("pr") is not None and last.get("state") in (
+            "red", "timeout"):
+        return {
+            "pr": int(last["pr"]),
+            "sha": str(last.get("sha") or ""),
+            "state": str(last["state"]),
+            "started_at": (float(last["started_at"])
+                           if last.get("started_at") is not None else None),
+            "elapsed_s": (float(last["elapsed_s"])
+                          if last.get("elapsed_s") is not None else None),
+            "deadline": (float(last["deadline"])
+                         if last.get("deadline") is not None else None),
+            "tail": str(last.get("tail") or "")[-TEST_TAIL_MAX_CHARS:],
+        }
+    # fallback for PRs already paused on `ci_timeout` before `last_test_run` existed
+    paused = ci_timeout_prs(conn, order_id)
+    if not paused:
+        return None
+    row = conn.execute("SELECT cluster_id FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+    if row is None:
+        return None
+    item = paused[0]
+    sha = item["sha"]
+    if not sha:
+        return None
+    try:
+        log = layout.cluster_dir(row["cluster_id"], cluster_home) / "tests" / (
+            f"pr-{item['pr']}-{sha[:12]}.log")
+    except Exception:  # noqa: BLE001 - malformed cluster_id never crashes status/doctor
+        return None
+    if not log.is_file():
+        return None
+    return {
+        "pr": item["pr"],
+        "sha": sha,
+        "state": "timeout",
+        "started_at": None,
+        "elapsed_s": None,
+        "deadline": None,
+        "tail": _read_tail(log),
+    }
 
 
 def short(sha: str | None) -> str:

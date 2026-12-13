@@ -182,3 +182,88 @@ def test_uncached_missing_catalog_pauses_as_catalog_missing_and_resumes_immediat
     w.tick()
     assert w.order()["state"] == "running" and not capply.is_paused(conn, w.order())
     assert verdict.exists() and codex_vendor.VENDOR.doctor(os.environ)["selftest"] == "passed"
+
+
+@pytest.mark.parametrize("code", ["codex_unverified", "codex_catalog_missing"])
+def test_codex_pre_session_pause_does_not_burn_worker_respawns(
+        conn, cli, fake_claude, fake_codex, fake_gh, tmp_path, cluster_home, code):
+    """On a running Codex order with worker_respawns=0, a pre-session Holder.setup pause during
+    a worker spawn must not count against worker_respawns or fail the task as worker_lost"""
+    from cluster import adapter
+
+    assert code in adapter.UNCOUNTED_LOSSES
+    base = make(conn, cli, fake_claude, fake_gh, tmp_path, worker_respawns=0)
+    w = CodexWorld(**{k: getattr(base, k) for k in SupWorld.__dataclass_fields__})
+    w.fake = fake_codex
+    w.push("o-1", "--vendor", "codex")
+    w.tick()
+    assert w.order()["state"] == "running"
+    lead = w.lead()["session_id"]
+
+    # Create a task, then trigger the pre-session gate pause before the worker spawns
+    code_rc, out = w.as_(lead, "task", "new", "--title", "t1", "--brief", "do it")
+    assert code_rc == 0, out
+    t1 = out["task_id"]
+    w.end_turn(lead)
+
+    verdict = codex_selftest.cache_file(cluster_home, codex_vendor.VERIFIED_VERSION)
+    saved_verdict = verdict.read_text()
+    cache = Path(os.environ["HOME"]) / ".codex" / codex.MODELS_CACHE
+    saved_cache = cache.read_text()
+    if code == "codex_unverified":
+        holder.write_json(verdict, {"version": codex_vendor.VERIFIED_VERSION, "passed": False,
+                                    "detail": "no hook", "at": time.time()})
+    else:
+        cache.unlink()
+
+    w.tick()
+    o = w.order()
+    assert capply.is_paused(conn, o) and capply.pause_reason(conn, o) == code
+
+    # Restore gate and resume: worker spawns cleanly without burning worker_respawns (budget=0)
+    verdict.write_text(saved_verdict)
+    cache.write_text(saved_cache)
+    w.client("resume", "o-1")
+    w.until(lambda: any(s["state"] in ("spawning", "working", "idle")
+                        for s in w.sessions_of("worker", t1)))
+    assert not capply.is_paused(conn, w.order())
+    task = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (t1,)).fetchone()
+    assert task["state"] == "running"
+    assert w.worker(t1)["claude_session_id"] is not None
+    rec = qs.get(conn, f"supervisor/{t1}/respawns") or {"count": 0}
+    assert rec["count"] == 0
+
+
+@pytest.mark.parametrize("code", ["codex_unverified", "codex_catalog_missing",
+                                  "codex_still_running", "codex_tree_tampered"])
+def test_codex_pre_session_pause_in_reopen_deliver_reraises_without_counting(
+        conn, tmp_path, monkeypatch, code):
+    """reopen.deliver re-raises Codex pre-session pausing setup codes (matching agy_unverified)
+    instead of counting a failed reopen attempt"""
+    import rows
+
+    from cluster import db, reopen, sessions
+
+    rows.order(conn, "o-1", "running", cluster_id="k-00000001")
+    rows.task(conn, "t-1", "running", order_id="o-1")
+    rows.session(conn, "s-w1", "idle", role="worker", task_id="t-1", order_id="o-1")
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET claude_session_id = 'thr-1' WHERE session_id = 's-w1'")
+        qs.put(conn, reopen.key("t-1"), {
+            "state": "mailed", "session_id": "s-w1", "n": 1, "attempts": 0,
+            "from_pr": 1, "branch": "work/k-00000001/t-1-r1", "head": "abc123",
+            "files_changed": 1, "reason": "fix review",
+        })
+
+    monkeypatch.setattr(sessions, "recompose", lambda *a, **kw: None)
+
+    def boom(*_a, **_kw):
+        raise codex_vendor.VENDOR._failed(code, "gate held")
+
+    monkeypatch.setattr(sessions, "send", boom)
+    with pytest.raises(sessions.StartFailed) as exc_info:
+        reopen.deliver(conn, "t-1", now=time.time(), cluster_bin="cluster",
+                       env={}, config=None, home=tmp_path)
+    assert exc_info.value.code == code and exc_info.value.error == code
+    rec = qs.get(conn, reopen.key("t-1"))
+    assert rec is not None and rec["attempts"] == 0 and rec["state"] == "mailed"
