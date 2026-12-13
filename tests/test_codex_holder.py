@@ -1789,9 +1789,11 @@ def test_turn_completed_while_steer_in_flight_preserves_order_and_next_turn(clus
     h.drain_inbox()
     assert [m["method"] for m in rpc.sent] == ["turn/steer", "thread/backgroundTerminals/clean"]
 
-    # Late error for Turn 1's steer arrives -> drain_inbox starts Turn 2 with "first"
+    # Late error for Turn 1's steer arrives -> deferred Stop/idle fires, then drain_inbox
+    # starts Turn 2 with "first"
     rpc.inbox.put({"id": 1, "error": {"code": -32600, "message": "no active turn"}})
     h.step(0.0)
+    assert stops == ["Stop"] and h.state["status"] == "idle"
     h.drain_inbox()
     starts = [m for m in rpc.sent if m["method"] == "turn/start"]
     assert len(starts) == 1 and starts[0]["params"]["input"][0]["text"] == "first"

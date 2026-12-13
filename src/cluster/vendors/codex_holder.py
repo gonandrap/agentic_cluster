@@ -760,11 +760,11 @@ class Holder(holder.Base):
                             msg_file.unlink(missing_ok=True)
                         self.record({"type": "user",
                                      "message": {"role": "user", "content": text}})
-                        if self._deferred_idle and not self.steering and not self.turn:
-                            self._deferred_idle = False
-                            if not self.stopping:
-                                self.hook(self.tid, "Stop", {})
-                            self.save(status="idle")
+                    if self._deferred_idle and not self.steering and not self.turn:
+                        self._deferred_idle = False
+                        if not self.stopping:
+                            self.hook(self.tid, "Stop", {})
+                        self.save(status="idle")
                 elif mid in self.calls:
                     self.waiting[mid] = msg
 
