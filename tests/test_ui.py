@@ -573,6 +573,56 @@ def test_the_page_uses_snapshot_metrics_without_vendor_branching():
     assert '"per_turn"' in html and "cache_write_breakdown" in html
 
 
+def test_snapshot_exposes_subclusters_and_reads_v3_store_readonly(cluster_home):
+    from cluster import report, schema
+
+    # Build a v3 store without role_subclusters / validation_contract columns
+    db_path = cluster_home / "cluster.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(db_path)
+    for stmt in (*schema.V1, *schema.V2, *schema.V3):
+        raw.execute(stmt)
+    raw.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '3')")
+    raw.execute(
+        "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+        " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+        " VALUES ('o-v3', 'k-v3', 'h', 'p', 'o/r', 'work', 'v3 order', 'b', 45, 'main',"
+        " 'running', ?, ?)", (NOW - 100, NOW - 50)
+    )
+    raw.execute(
+        "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+        " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+        " VALUES ('o-v3-done', 'k-v3d', 'h2', 'p', 'o/r', 'work', 'v3 done', 'b', 45, 'main',"
+        " 'merged', ?, ?)", (NOW - 200, NOW - 10)
+    )
+    raw.commit()
+    raw.close()
+
+    ro = store.open_readonly(db_path)
+    assert ro is not None
+    try:
+        out = snapshot.snapshot(ro, NOW, cluster_home)
+        [c] = out["projects"]["p"]["clusters"]
+        assert c["role_subclusters"] == {}
+        assert c["validation_contract"] == "outer_owns_review"
+        [fin] = out["projects"]["p"]["finished"]
+        assert fin["role_subclusters"] == {}
+        assert fin["validation_contract"] == "outer_owns_review"
+        rep = report.report(ro, "o-v3")
+        assert rep["role_subclusters"] == {}
+        assert rep["validation_contract"] == "outer_owns_review"
+    finally:
+        ro.close()
+
+
+def test_snapshot_exposes_configured_role_subclusters(conn, cluster_home):
+    order(conn, "o-sub", "running", role_subclusters=json.dumps({"worker": True}))
+    out = snap(cluster_home)
+    [c] = out["projects"]["p"]["clusters"]
+    assert c["role_subclusters"] == {"worker": True}
+    assert c["validation_contract"] == "outer_owns_review"
+
+
 # -- cross-order dependency visibility
 
 

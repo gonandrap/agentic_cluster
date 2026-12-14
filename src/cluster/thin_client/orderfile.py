@@ -35,7 +35,10 @@ HEADERS = {
 }
 KEYS = {"kind", "project", "repo", "default_branch", "title", "brief", "brief_file", "order_id",
         "depends_on", "ci_checks", "test_cmd", "ci_timeout_min", "pr", "bundle", "model",
-        "effort", "vendor", "models", "efforts"}
+        "effort", "vendor", "models", "efforts", "subclusters", "validation_contract"}
+ROLES = ("lead", "worker", "reviewer", "integrator")
+SUPPORTED_VALIDATION_CONTRACTS = ("outer_owns_review",)
+UNAVAILABLE_VALIDATION_CONTRACTS = ("inner_owns_task_review",)
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_BRIEF_BYTES = 64 * 1024 - 512  # room for the kind header inside the cluster's 64 KiB
@@ -65,6 +68,8 @@ class Order:
     vendor: str | None = None
     models: dict[str, str] = field(default_factory=dict)
     efforts: dict[str, str] = field(default_factory=dict)
+    subclusters: dict[str, bool] = field(default_factory=dict)
+    validation_contract: str | None = None
 
     @property
     def contract_kind(self) -> str:
@@ -84,7 +89,10 @@ class Order:
                 ("pr", self.pr), ("bundle", self.bundle), ("model", self.model),
                 ("effort", self.effort), ("vendor", self.vendor),
                 *[("role-model", f"{role}={m}") for role, m in sorted(self.models.items())],
-                *[("role-effort", f"{role}={e}") for role, e in sorted(self.efforts.items())]]
+                *[("role-effort", f"{role}={e}") for role, e in sorted(self.efforts.items())],
+                *[("role-subcluster", f"{role}={'true' if v else 'false'}")
+                  for role, v in sorted(self.subclusters.items())],
+                ("validation-contract", self.validation_contract)]
 
 
 def _str(raw: dict[str, Any], key: str, required: bool = False) -> str | None:
@@ -121,6 +129,27 @@ def _table(raw: dict[str, Any], key: str) -> dict[str, str]:
         if role in out:
             raise OrderFileError(f"{key}: role {role!r} given twice")
         out[role] = v.strip()
+    return out
+
+
+def _bool_table(raw: dict[str, Any], key: str) -> dict[str, bool]:
+    """A table of role to bool (`subclusters`); role names and bool types are validated"""
+    value = raw.get(key, {})
+    if not isinstance(value, dict) or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, bool)
+            for k, v in value.items()):
+        raise OrderFileError(f"{key} must be a table of role = true or false")
+    out: dict[str, bool] = {}
+    for k, v in value.items():
+        role = k.strip()
+        if "=" in role:
+            raise OrderFileError(f"{key}: a role name has no '=': {role!r}")
+        if role not in ROLES:
+            raise OrderFileError(f"{key}: unknown role {role!r}; the roles are"
+                                 f" {', '.join(ROLES)}")
+        if role in out:
+            raise OrderFileError(f"{key}: role {role!r} given twice")
+        out[role] = v
     return out
 
 
@@ -183,13 +212,23 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Order:
     bundle = _str(raw, "bundle")
     if bundle is not None and "@" not in bundle:
         raise OrderFileError("bundle must be name@version")
+    validation_contract = _str(raw, "validation_contract")
+    if (validation_contract is not None
+            and validation_contract not in SUPPORTED_VALIDATION_CONTRACTS):
+        if validation_contract in UNAVAILABLE_VALIDATION_CONTRACTS:
+            raise OrderFileError(
+                f"validation_contract {validation_contract!r} is not available yet; available: "
+                f"{', '.join(SUPPORTED_VALIDATION_CONTRACTS)}")
+        raise OrderFileError(
+            f"validation_contract must be one of {', '.join(SUPPORTED_VALIDATION_CONTRACTS)}")
     return Order(kind=kind, order_id=order_id, project=project, repo=repo,
                  default_branch=default_branch, title=title, brief=brief,
                  depends_on=depends_on, ci_checks=ci_checks, test_cmd=test_cmd,
                  ci_timeout_min=_int(raw, "ci_timeout_min"), pr=pr, bundle=bundle,
                  model=_str(raw, "model"), effort=_str(raw, "effort"),
                  vendor=_str(raw, "vendor"), models=_table(raw, "models"),
-                 efforts=_table(raw, "efforts"))
+                 efforts=_table(raw, "efforts"), subclusters=_bool_table(raw, "subclusters"),
+                 validation_contract=validation_contract)
 
 
 def load(path: Path) -> Order:

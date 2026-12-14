@@ -54,7 +54,13 @@ from typing import IO, Any
 from . import guards, harness
 
 PRE, POST, STOP, STOP_FAILURE = "PreToolUse", "PostToolUse", "Stop", "StopFailure"
-EVENTS = (PRE, POST, STOP, STOP_FAILURE)
+SUBAGENT_STOP, USER_PROMPT_SUBMIT = "SubagentStop", "UserPromptSubmit"
+NON_BLOCKING = (POST, STOP, STOP_FAILURE, SUBAGENT_STOP, USER_PROMPT_SUBMIT)
+EVENTS = (PRE, *NON_BLOCKING)
+#: SQLite `meta` key prefixes for per-session subagent fan-out caps (S12)
+SUBAGENTS_TURN_PREFIX = "subagents_turn/"
+SUBAGENTS_SESSION_PREFIX = "subagents_session/"
+SUBAGENTS_STOPPED_PREFIX = "subagents_stopped/"
 #: How long the hook waits for the store's write lock; past it a PreToolUse fails closed
 HOOK_BUSY_MS = 2000
 #: The best-effort `guard_refused` record waits less: the decision is already made
@@ -162,10 +168,41 @@ def main(verb: str, argv: list[str]) -> int:
     return 2
 
 
+def _child_id(payload: Mapping[str, Any]) -> str | None:
+    """The child subagent's own identifier from a hook payload, or None for the root session."""
+    for key in ("agent_id", "child_conversation_id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    conv = payload.get("conversationId")
+    root = payload.get("rootConversationId")
+    if isinstance(conv, str) and conv and isinstance(root, str) and root and conv != root:
+        return conv
+    return None
+
+
+def is_child_payload(payload: Mapping[str, Any]) -> bool:
+    """Whether `payload` comes from a child subagent rather than the root session (S8, S12):
+    Claude sets `agent_id`; agy sets `child_conversation_id` (via `agy._hook_answer`) or
+    distinct `conversationId` and `rootConversationId`."""
+    return _child_id(payload) is not None
+
+
+def _payload_session_id(payload: Mapping[str, Any]) -> str | None:
+    """Canonical root vendor session id from a hook payload: prefers `rootConversationId` over
+    `session_id` / `conversationId` so child hooks authenticate against the parent session row."""
+    for key in ("rootConversationId", "session_id", "conversationId"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    raw = payload.get("session_id")
+    return raw if isinstance(raw, str) else None
+
+
 def _maybe_pre(argv: Sequence[str], raw: str) -> bool:
     """Whether the run may decide a tool call: anything but a known non-blocking event"""
     try:
-        return _event_of(argv, raw) not in (POST, STOP, STOP_FAILURE)
+        return _event_of(argv, raw) not in NON_BLOCKING
     except Exception:  # noqa: BLE001 - when unsure, the deadline holds
         return True
 
@@ -234,7 +271,7 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
             raise ValueError("not a JSON object")
     except ValueError as e:
         err.write(f"cluster: refused (malformed): the hook payload: {e}\n")
-        return 0 if arg_event in (POST, STOP, STOP_FAILURE) else 2
+        return 0 if arg_event in NON_BLOCKING else 2
     named = payload.get("hook_event_name")
     if arg_event is not None and named is not None and arg_event != named:
         err.write(f"cluster: refused (malformed): event {named!r}, argument {arg_event!r}\n")
@@ -242,7 +279,7 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
     event = named or arg_event
     if event == PRE:
         return pre_tool_use(payload, env, out, err, pre_steps)
-    if event not in (POST, STOP, STOP_FAILURE):
+    if event not in NON_BLOCKING:
         if event is None:
             err.write("cluster: refused (malformed): no hook event\n")
             return 2
@@ -253,9 +290,17 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
         err.write(f"cluster hook: unknown event {event!r} ignored\n")
         return 0
     try:
-        first = (post_tool_use(payload, env, out) if event == POST
-                 else stop_event(payload, env))
-        if first is not None and check_agent is not None and "agent_id" not in payload:
+        if event == POST:
+            first = post_tool_use(payload, env, out)
+        elif event in (STOP, STOP_FAILURE):
+            first = stop_event(payload, env)
+        elif event == SUBAGENT_STOP:
+            subagent_stop_event(payload, env)
+            first = None
+        else:
+            user_prompt_submit_event(payload, env)
+            first = None
+        if first is not None and check_agent is not None and not is_child_payload(payload):
             # the session's first hook from its main thread: does it run as its role?
             conn = _connect(first.cluster_home, HOOK_BUSY_MS)
             try:
@@ -277,8 +322,9 @@ def pre_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str], 
                  pre_steps: Sequence[guards.PreStep] = ()) -> int:
     """The guard; 0 allows, 2 refuses. Nothing escapes: an exception refuses"""
     try:
+        child = is_child_payload(payload)
         try:
-            ctx = guards.context(env, payload.get("cwd"))
+            ctx = guards.context(env, payload.get("cwd"), is_child=child)
         except guards.IdentityError as e:
             err.write(f"cluster: refused (identity): {e}\n")
             return 2
@@ -298,6 +344,10 @@ def pre_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str], 
                 break
             tool_input = result
         decision = guards.Decision(refusal) if refusal else guards.decide(tool, tool_input, ctx)
+        if decision.refusal is None and not child and tool == "Agent":
+            cap_refusal = _check_and_count_subagent(ctx, payload)
+            if cap_refusal is not None:
+                decision = guards.Decision(cap_refusal)
         if decision.refusal is not None:
             err.write(f"cluster: refused ({decision.refusal.rule}): {decision.refusal.reason}\n")
             err.flush()
@@ -329,13 +379,118 @@ def _connect(cluster_home: str, busy_ms: int) -> Any:
     return db.connect(path, busy_deadline=busy_ms / 1000)
 
 
+def _meta_int(conn: Any, key: str) -> int:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    if row is None or row["value"] is None:
+        return 0
+    try:
+        return max(0, int(row["value"]))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _set_meta_int(conn: Any, key: str, value: int) -> None:
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                 (key, str(max(0, value))))
+
+
+def _decrement_subagent_turn(conn: Any, session_id: str, child_id: str | None) -> None:
+    """Decrement the active/in-turn subagent count for `session_id` at most once per
+    `child_id` in the current turn (clamped at 0)"""
+    stopped_key = SUBAGENTS_STOPPED_PREFIX + session_id
+    stopped: list[str] = []
+    if child_id is not None:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (stopped_key,)).fetchone()
+        if row is not None and isinstance(row["value"], str):
+            try:
+                parsed = json.loads(row["value"])
+                if isinstance(parsed, list):
+                    stopped = [x for x in parsed if isinstance(x, str)]
+            except ValueError:
+                stopped = []
+        if child_id in stopped:
+            return
+    turn_key = SUBAGENTS_TURN_PREFIX + session_id
+    cur = _meta_int(conn, turn_key)
+    if cur <= 0:
+        return
+    _set_meta_int(conn, turn_key, cur - 1)
+    if child_id is not None:
+        stopped.append(child_id)
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                     (stopped_key, json.dumps(stopped)))
+
+
+def _reset_subagent_turn(conn: Any, session_id: str) -> None:
+    """Reset the active/in-turn subagent count and stopped-child set at parent turn boundary"""
+    key = SUBAGENTS_TURN_PREFIX + session_id
+    if _meta_int(conn, key) > 0:
+        _set_meta_int(conn, key, 0)
+    conn.execute("DELETE FROM meta WHERE key = ?", (SUBAGENTS_STOPPED_PREFIX + session_id,))
+
+
+def _subagent_caps(conn: Any, ctx: guards.Context) -> tuple[int, int]:
+    """`(max_subagents_per_turn, max_subagents_per_session)` for `ctx.role`, reading per-role
+    overrides from the session's bundle manifest (defaulting to 4 and 12)"""
+    default = (harness.DEFAULT_MAX_SUBAGENTS_PER_TURN, harness.DEFAULT_MAX_SUBAGENTS_PER_SESSION)
+    row = conn.execute(
+        "SELECT s.bundle AS session_bundle, o.bundle AS order_bundle"
+        " FROM sessions s LEFT JOIN orders o ON o.order_id = s.order_id"
+        " WHERE s.session_id = ?", (ctx.session,)).fetchone()
+    ref = (row["session_bundle"] or row["order_bundle"]) if row is not None else None
+    try:
+        bundle = harness.load(harness.bundle_dir(ctx.cluster_home, ref or harness.DEFAULT_REF))
+    except (harness.BundleError, OSError):
+        return default
+    spec = bundle.roles.get(ctx.role)
+    if not isinstance(spec, dict):
+        return default
+    return (int(spec.get("max_subagents_per_turn", default[0])),
+            int(spec.get("max_subagents_per_session", default[1])))
+
+
+def _check_and_count_subagent(ctx: guards.Context,
+                              payload: Mapping[str, Any]) -> guards.Refusal | None:
+    """Enforce `max_subagents_per_turn` and `max_subagents_per_session` for a parent `Agent`
+    PreToolUse call in one atomic write transaction; returns a Refusal when capped or when
+    the payload does not match the live session row (a forked copy)"""
+    from . import db
+
+    conn = _connect(ctx.cluster_home, HOOK_BUSY_MS)
+    try:
+        with db.write(conn):
+            row = _session(conn, ctx, payload)
+            if row is None or (row["claude_session_id"] and not _payload_session_id(payload)):
+                return guards.Refusal(
+                    "forged_session",
+                    f"payload session_id does not match live session {ctx.session}")
+            max_turn, max_session = _subagent_caps(conn, ctx)
+            turn_key = SUBAGENTS_TURN_PREFIX + ctx.session
+            sess_key = SUBAGENTS_SESSION_PREFIX + ctx.session
+            turn_count = _meta_int(conn, turn_key)
+            sess_count = _meta_int(conn, sess_key)
+            if sess_count >= max_session:
+                return guards.Refusal(
+                    "subagent_cap_exceeded",
+                    f"max_subagents_per_session ({max_session}) reached for {ctx.session}")
+            if turn_count >= max_turn:
+                return guards.Refusal(
+                    "subagent_cap_exceeded",
+                    f"max_subagents_per_turn ({max_turn}) reached for {ctx.session}")
+            _set_meta_int(conn, turn_key, turn_count + 1)
+            _set_meta_int(conn, sess_key, sess_count + 1)
+            return None
+    finally:
+        conn.close()
+
+
 def _record_verb(ctx: guards.Context, payload: dict[str, Any], command: str) -> None:
     """The role-identity record a session verb takes its caller from (3.7). Raises on any
     failure, which refuses the call"""
     from . import db
 
     use_id = payload.get("tool_use_id")
-    claude_id = payload.get("session_id")
+    claude_id = _payload_session_id(payload)
     if not isinstance(use_id, str) or not use_id or not isinstance(claude_id, str):
         raise ValueError("a session verb needs the payload's tool_use_id and session_id")
     conn = _connect(ctx.cluster_home, HOOK_BUSY_MS)
@@ -380,13 +535,13 @@ def _record_refusal(ctx: guards.Context, tool: Any, rule: str, err: IO[str]) -> 
 # -- PostToolUse
 
 
-def _session(conn: Any, ctx: guards.Context, payload: dict[str, Any]) -> Any:
+def _session(conn: Any, ctx: guards.Context, payload: Mapping[str, Any]) -> Any:
     """This session's row, or None when there is none or the payload names another Claude
     session (a forked copy runs with the same environment)"""
     row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (ctx.session,)).fetchone()
     if row is None:
         return None
-    claude_id = payload.get("session_id")
+    claude_id = _payload_session_id(payload)
     if row["claude_session_id"] and claude_id and row["claude_session_id"] != claude_id:
         return None
     return row
@@ -465,7 +620,8 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
     """Returns the context when this was the session's first hook (the role check's cue)"""
     from . import db, events, machines
 
-    ctx = guards.context(env, payload.get("cwd"))
+    child = is_child_payload(payload)
+    ctx = guards.context(env, payload.get("cwd"), is_child=child)
     paths = touched_paths(payload.get("tool_name"), payload.get("tool_input"), ctx)
     hooks_path = clone_hooks_path(ctx) if payload.get("tool_name") == "Bash" else None
     pinned = f"{ctx.cluster_home}/hooks/session"
@@ -480,7 +636,8 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
             conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?",
                          (now, ctx.session))
             given = payload.get("transcript_path")
-            if isinstance(given, str) and given.startswith("/") and not row["transcript_path"]:
+            if (not child and isinstance(given, str) and given.startswith("/")
+                    and not row["transcript_path"]):
                 # a session stopped before its first turn ends (a reviewer after its verdict)
                 # still has its usage counted when it is stopped
                 conn.execute("UPDATE sessions SET transcript_path = ? WHERE session_id = ?"
@@ -496,7 +653,7 @@ def post_tool_use(payload: dict[str, Any], env: Mapping[str, str], out: IO[str]
                 events.append_for_order(conn, "guard_refused", row["order_id"], ts=now,
                                         session_id=ctx.session, tool="Bash",
                                         rule="hooks_path_changed")
-            context = _deliver(conn, row, now)
+            context = None if child else _deliver(conn, row, now)
             if context is not None:
                 # marked in this transaction, which commits only after the text is flushed:
                 # a failed write rolls the marks back; a failed commit redelivers, and the
@@ -537,14 +694,20 @@ def stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> guards.Contex
     `record_usage` is its only writer"""
     from . import db, machines
 
-    ctx = guards.context(env, payload.get("cwd"))
+    child = is_child_payload(payload)
+    ctx = guards.context(env, payload.get("cwd"), is_child=child)
     conn = _connect(ctx.cluster_home, HOOK_BUSY_MS)
     try:
         with db.write(conn):
             row = _session(conn, ctx, payload)
             if row is None:
-                return
+                return None
             now = db.now()
+            if child:
+                conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?",
+                             (now, ctx.session))
+                _decrement_subagent_turn(conn, ctx.session, _child_id(payload))
+                return None
             first = row["last_hook_at"] is None
             sets: dict[str, Any] = {"last_turn_at": now, "last_hook_at": now}
             given = payload.get("transcript_path")
@@ -555,9 +718,47 @@ def stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> guards.Contex
                          (*sets.values(), ctx.session))
             if row["state"] in ("working", "spawning"):
                 machines.move_session(conn, ctx.session, row["state"], "idle", now=now)
+            _reset_subagent_turn(conn, ctx.session)
     finally:
         conn.close()
     return ctx if first else None
+
+
+def subagent_stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> None:
+    """A child subagent finished: record activity and decrement the per-turn count"""
+    from . import db
+
+    ctx = guards.context(env, payload.get("cwd"), is_child=True)
+    conn = _connect(ctx.cluster_home, HOOK_BUSY_MS)
+    try:
+        with db.write(conn):
+            row = _session(conn, ctx, payload)
+            if row is None:
+                return
+            conn.execute("UPDATE sessions SET last_hook_at = ? WHERE session_id = ?",
+                         (db.now(), ctx.session))
+            _decrement_subagent_turn(conn, ctx.session, _child_id(payload))
+    finally:
+        conn.close()
+
+
+def user_prompt_submit_event(payload: dict[str, Any], env: Mapping[str, str]) -> None:
+    """A new parent turn starts: reset the per-turn subagent count"""
+    from . import db
+
+    child = is_child_payload(payload)
+    ctx = guards.context(env, payload.get("cwd"), is_child=child)
+    if child:
+        return
+    conn = _connect(ctx.cluster_home, HOOK_BUSY_MS)
+    try:
+        with db.write(conn):
+            row = _session(conn, ctx, payload)
+            if row is None:
+                return
+            _reset_subagent_turn(conn, ctx.session)
+    finally:
+        conn.close()
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)

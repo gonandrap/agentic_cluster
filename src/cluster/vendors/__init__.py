@@ -70,6 +70,11 @@ class Vendor(ABC):
     #: split) distinct from plain uncached input (True for Claude; False for implicit-cache
     #: vendors like agy or codex)
     explicit_cache_write: bool = False
+    #: Whether this vendor supports per-node subclusters (internal subagents inside a session)
+    supports_subcluster: bool = False
+    #: How subagent token/cost usage is reported (`separate_jsonl`, `folded_in_parent`, or
+    #: `thread_stream`)
+    subagent_cost_mode: str = "separate_jsonl"
 
     def reporting_capabilities(self) -> dict[str, bool]:
         """The UI/reporting capabilities of this vendor (plain JSON-serializable flags)"""
@@ -106,8 +111,8 @@ class Vendor(ABC):
         """More of this vendor's `cluster doctor` line (agy: the self-test's verdict)"""
         return {}
 
-    def verification(self, env: Mapping[str, str], start: bool = False
-                     ) -> tuple[str, str | None]:
+    def verification(self, env: Mapping[str, str], start: bool = False,
+                     *, subcluster: bool = False) -> tuple[str, str | None]:
         """Whether this vendor's sessions may start: `passed`, `pending` (a check runs or is
         due; with `start`, started in the background) or `failed` (and why). Runs nothing in
         the caller (agy: its self-test's kept verdict)"""
@@ -256,6 +261,28 @@ PER_TURN_USAGE = frozenset({"agy", "codex"})
 def per_call_usage(name: str | None) -> bool:
     """Whether `name`'s CLI reports usage per model call (Claude); False for `PER_TURN_USAGE`"""
     return (name or DEFAULT) not in PER_TURN_USAGE
+
+
+#: How each known vendor reports subagent token/cost usage (Decision S11). Plain data, so
+#: read-only store readers (`subagents`, `ordercost`, `report`, `telemetry`) know without
+#: loading an adapter:
+#: - `"separate_jsonl"` (Claude, default): CLI writes `<stem>/subagents/*.jsonl`.
+#: - `"folded_in_parent"` (`agy`): child token usage is already aggregated into the parent's
+#:   `session/prompt` transcript, so `subagents.Counter` skips scanning `<stem>/subagents/*.jsonl`.
+#: - `"thread_stream"` (Codex Phase 3): adapter writes per-child-thread JSONL records into
+#:   `<stem>/subagents/<thread_id>.jsonl` in Claude's canonical shape so `subagents.Counter`
+#:   scans them like `"separate_jsonl"`.
+SUBAGENT_COST_MODES: dict[str, str] = {
+    "claude": "separate_jsonl",
+    "agy": "folded_in_parent",
+    "codex": "thread_stream",
+}
+
+
+def subagent_cost_mode(name: str | None) -> str:
+    """How `name`'s subagent usage is reported (`separate_jsonl`, `folded_in_parent`, or
+    `thread_stream`; defaults to `separate_jsonl` for None/empty/unknown)"""
+    return SUBAGENT_COST_MODES.get(name or DEFAULT, "separate_jsonl")
 
 
 _USAGE_PRESENT_KEYS = ("input", "output", "cache_read", "cache_write", "api_calls", "context_now")

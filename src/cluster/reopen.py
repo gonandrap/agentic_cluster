@@ -482,8 +482,8 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
 
 #: Pre-session vendor gate pauses that halt a start or resume before any turn runs: never burn
 #: a role's respawn (`adapter.UNCOUNTED_LOSSES`) or a reopen attempt (`deliver`)
-PRE_SESSION_PAUSES = ("agy_unverified", "codex_unverified", "codex_catalog_missing",
-                      "codex_still_running", "codex_tree_tampered")
+PRE_SESSION_PAUSES = ("agy_unverified", "agy_subcluster_unverified", "codex_unverified",
+                      "codex_catalog_missing", "codex_still_running", "codex_tree_tampered")
 #: The reason on the `stalled` event of a reopen whose worker went idle with nothing new
 IDLE_REASON = "reopen_idle"
 #: Seconds a resumed reopen's worker may sit idle with no new commit before the lead is told

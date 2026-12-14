@@ -499,3 +499,35 @@ def test_fake_codex_live_ignores_zombies(fake_codex):
         assert fake_codex.live() == []
     finally:
         zombie.wait(timeout=5)
+
+
+def test_codex_compose_injects_validation_contract_note_for_mode_a(cluster_home):
+    bundle = harness.load_default()
+    v = vendors.get("codex")
+    for role, branch, expect_snippet in (
+        ("lead", f"cluster/{CID}", "Never create review-only tasks"),
+        ("worker", f"work/{CID}/t-1", "Do NOT spawn a code-review subagent"),
+        ("integrator", f"work/{CID}/t-1", "Do NOT spawn a code-review subagent"),
+        ("reviewer", f"cluster/{CID}", None),
+    ):
+        ctx = harness.SessionContext(
+            role=role, session_id=SID, cluster_home=str(cluster_home),
+            home=os.environ["HOME"], branch=branch, settings_path=str(cluster_home / "s.json"),
+            validation_contract="outer_owns_review", allow_subcluster=False,
+            worker_allow_subcluster=False if role == "lead" else None)
+        prompt = v.compose(bundle, role, ctx).settings["system_prompt"]
+        if expect_snippet is not None:
+            assert "## Validation contract" in prompt
+            assert "Active validation_contract: `outer_owns_review`." in prompt
+            assert expect_snippet in prompt
+            assert prompt.endswith(codex_vendor.ROLE_NOTE)
+        else:
+            assert "## Validation contract" not in prompt
+            assert prompt == bundle.agents[role].prompt + codex_vendor.ROLE_NOTE
+    # Direct compose without validation_contract or subcluster flags omits the addendum
+    bare = harness.SessionContext(
+        role="worker", session_id=SID, cluster_home=str(cluster_home),
+        home=os.environ["HOME"], branch=f"work/{CID}/t-1",
+        settings_path=str(cluster_home / "s.json"))
+    assert "## Validation contract" not in v.compose(bundle, "worker", bare).settings[
+        "system_prompt"]

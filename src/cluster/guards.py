@@ -183,6 +183,13 @@ ROLE_VERBS: dict[str, frozenset[str]] = roleverbs.ROLE_VERBS
 SESSION_READS = frozenset({"status"})
 #: Verbs whose call PreToolUse records in `verb_calls` (the verb takes identity from it): all
 RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
+#: Mutating cluster lifecycle verbs a child subagent may never invoke (S8)
+CHILD_REFUSED_VERBS = frozenset({
+    "delivered", "ask", "send", "complete", "review",
+    "task", "edge", "claim", "answer", "escalate", "withdraw",
+})
+#: Subagent-spawning tools refused to child subagents (max_depth = 1, S12)
+SUBAGENT_SPAWN_TOOLS = frozenset({"Agent", "invoke_subagent", "define_subagent"})
 
 #: Every rule the guard refuses by, as `guard_refused.rule` carries it
 RULES: dict[str, str] = {
@@ -248,6 +255,10 @@ RULES: dict[str, str] = {
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
     "cluster_not_simple": "a cluster command must be one simple command",
     "cluster_role": "this role may not call that verb",
+    "subagent_verb_refused": "a subagent may not invoke mutating cluster lifecycle verbs",
+    "subagent_depth_exceeded": "a subagent may not spawn nested subagents (max_depth = 1)",
+    "subagent_cap_exceeded": "subagent spawn cap exceeded",
+    "forged_session": "the hook payload's session does not match this cluster session",
     "git_unreadable": "a git command the guard cannot read",
     "heredoc_unclosed": "a here-document the command never closes: the shell reads the rest "
                         "of the text as its body; end it with its delimiter alone on a line",
@@ -340,6 +351,8 @@ class Context:
     #: id>/`, from its identity) and the regex of its vendor's saved tool outputs in it
     #: (`VendorFacts.saved_output`): empty but for a session of such a vendor (`own_output`)
     saved_output: tuple[str, str] = ("", "")
+    #: True when the hook payload carries a child subagent marker (S8, S12)
+    is_child: bool = False
 
     @property
     def variables(self) -> dict[str, str]:
@@ -355,7 +368,7 @@ def _norm(path: str) -> str:
     return "/" + p.lstrip("/") if p.startswith("//") else p
 
 
-def context(env: Mapping[str, str], cwd: Any = None) -> Context:
+def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) -> Context:
     """The session's identity from the hook's environment (CLUSTER_* come from the settings
     file, 3.6); IdentityError when it does not name a cluster session"""
     role = env.get("CLUSTER_ROLE", "")
@@ -459,7 +472,7 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
         tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found,
-        saved_output=saved)
+        saved_output=saved, is_child=is_child)
 
 
 #: A cluster id and a session id as `ids.new_id` mints them
@@ -4657,6 +4670,8 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
 def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
     if not isinstance(tool_name, str) or not tool_name or not isinstance(tool_input, dict):
         return Decision(Refusal("malformed"))
+    if ctx.is_child and tool_name in SUBAGENT_SPAWN_TOOLS:
+        return Decision(Refusal("subagent_depth_exceeded", tool_name))
     if tool_name.startswith("mcp__"):
         return _mcp(tool_name, tool_input, ctx)
     if tool_name in WRITE_TOOLS:
@@ -4738,6 +4753,8 @@ def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
         return Decision()
     if verb in SESSION_READS:
         return Decision()
+    if ctx.is_child and verb in CHILD_REFUSED_VERBS:
+        return Decision(Refusal("subagent_verb_refused", f"subagent may not call {verb}"))
     if verb not in ROLE_VERBS[ctx.role]:
         return Decision(Refusal("cluster_role", f"{ctx.role} may not call {verb}"))
     return Decision(verb=verb if verb in RECORDED_VERBS else None)

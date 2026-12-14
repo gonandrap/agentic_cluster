@@ -35,7 +35,18 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from . import CONTRACT, db, graph, leadview, ordercost, orderwait, prices, telemetry, vendors
+from . import (
+    CONTRACT,
+    db,
+    graph,
+    leadview,
+    ordercost,
+    orderwait,
+    prices,
+    status,
+    telemetry,
+    vendors,
+)
 from .errors import VerbError
 
 #: `cluster report --help`: what the times and durations are
@@ -120,19 +131,27 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
     waited = sum(float(w.get("waited_s") or 0.0) for w in ended)
     if waiting is not None:
         waited += float(waiting["waited_s"])
-    return {"ok": True, "contract": CONTRACT, "order_id": order_id, "title": o["title"],
-            "state": o["state"], "vendor": o["vendor"], "main_pr": o["main_pr"], "prs": prs,
-            "rounds": tel["rounds"],
-            "totals": tel["totals"], "waiting": waiting, "order_waits": ended,
-            "waited_on_orders_s": round(waited, 1),
-            "client_lead": lead,
-            "client_lead_project": leadview.project_block(client, o["project"], table),
-            "prices": table.describe(), "cost": cost,
-            "sessions": [{"session_id": s["session_id"], "role": s["role"],
-                          "task_id": s["task_id"], "state": s["state"], "vendor": s["vendor"],
-                          "usage": telemetry.session_usage(s["usage"]),
-                          "subagents": tel["subagents"].get(s["session_id"]),
-                          **tel["sessions"][s["session_id"]]} for s in srows]}
+    out: dict[str, Any] = {
+        "ok": True, "contract": CONTRACT, "order_id": order_id, "title": o["title"],
+        "state": o["state"], "vendor": status.vendor_of(o),
+        "role_subclusters": status.role_subclusters_of(o),
+        "validation_contract": status.validation_contract_of(o),
+        "main_pr": o["main_pr"], "prs": prs,
+        "rounds": tel["rounds"],
+        "totals": tel["totals"], "waiting": waiting, "order_waits": ended,
+        "waited_on_orders_s": round(waited, 1),
+        "client_lead": lead,
+        "client_lead_project": leadview.project_block(client, o["project"], table),
+        "prices": table.describe(), "cost": cost,
+        "sessions": [{"session_id": s["session_id"], "role": s["role"],
+                      "task_id": s["task_id"], "state": s["state"],
+                      "vendor": status.vendor_of(s),
+                      "usage": telemetry.session_usage(s["usage"]),
+                      "subagents": tel["subagents"].get(s["session_id"]),
+                      **tel["sessions"][s["session_id"]]} for s in srows]}
+    if cost.get("subagents_folded"):
+        out["subagents_folded"] = True
+    return out
 
 
 # -- the human-readable form
@@ -440,7 +459,8 @@ def _cost_lines(c: dict[str, Any], per_call: bool = True) -> list[str]:
         + ("" if c["usd_complete"] else " (INCOMPLETE: a gap below may hide dollars)")
         + "; " + ", ".join(f"{k} {_role_cell(c['usd_by_role'].get(k))}" for k in ROLE_COLS),
         f"  coverage: sessions {cov['sessions_with_usage']}/{cov['sessions']}, calls priced"
-        f" {priced}",
+        f" {priced}"
+        + ("; subagents folded into parent" if c.get("subagents_folded") else ""),
         "  gaps: " + (", ".join(c["known_gaps"]) or "none"),
         f"  time: wall {_dur(c['wall_s'])}, held before release"
         f" {_dur(c['held_before_release_s'])}, paused (usage limit)"

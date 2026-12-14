@@ -118,8 +118,26 @@ FILE_TOOLS: dict[str, tuple[str, frozenset[str]]] = {
 TASK_TOOL = "manage_task"
 TASK_ACTIONS = ("list", "status", "kill")
 HARMLESS_TOOLS = ("update_steps",)
-#: Everything else is refused by name: web (`search_web`, `read_url_content`), sub-agents,
-#: MCP, browser, `send_message`, `schedule`
+#: Subagent tools allowed ONLY when `allow_subcluster=True`, strictly schema-checked (S5, S9)
+SUBAGENT_TOOLS = frozenset({"invoke_subagent", "define_subagent", "manage_subagents",
+                            "send_message"})
+#: Explicitly excluded tools: unconditionally refused even when `allow_subcluster=True` (S6)
+EXCLUDED_SUBCLUSTER_TOOLS = frozenset({"run_workflow", "swarm", "post_message", "read_board",
+                                       "swarm_wait"})
+INVOKE_SUBAGENT_KEYS = frozenset({"TypeName", "Role", "Prompt", "Model", "Workspace",
+                                  "type_name", "role", "prompt", "model", "workspace",
+                                  "toolSummary"})
+DEFINE_SUBAGENT_KEYS = frozenset({"Name", "Description", "SystemPrompt", "EnableWriteTools",
+                                  "EnableMCPTools", "EnableSubagentTools",
+                                  "name", "description", "system_prompt", "enable_write_tools",
+                                  "enable_mcp_tools", "enable_subagent_tools", "toolSummary"})
+MANAGE_SUBAGENTS_KEYS = frozenset({"Action", "ConversationIds", "action", "conversation_ids",
+                                   "toolSummary"})
+MANAGE_SUBAGENTS_ACTIONS = ("list", "kill", "kill_all")
+SEND_MESSAGE_KEYS = frozenset({"Recipient", "Message", "recipient", "message", "toolSummary"})
+_BAD_RECIPIENTS = frozenset({"all", "coordinator", "parent", "*"})
+#: Everything else is refused by name: web (`search_web`, `read_url_content`), swarm, workflow,
+#: MCP, browser, `schedule`
 
 # ------------------------------------------------------------------------ END OF ASSUMPTIONS
 
@@ -135,7 +153,8 @@ STOP_GRACE_S = 20.0
 #: treats it as a crashed Claude session (resumed, within the role's respawns)
 PAUSING = frozenset({"agy_unguarded_tool_call", "agy_hook_missing", "vendor_files_in_tree",
                      "agy_config_changed", "agy_turn_failed", "agy_malformed_request",
-                     "agy_tool_call_reused", "agy_still_running", "agy_unverified"})
+                     "agy_tool_call_reused", "agy_still_running", "agy_unverified",
+                     "agy_subcluster_unverified"})
 
 #: The cluster's agy state, a directory of the cluster home
 STATE_DIR = FACTS.state_dirs[0]
@@ -552,7 +571,104 @@ def identity_env(cluster_home: str, session: str, role: str, branch: str,
     return env
 
 
-def translate(tool: Any, args: Any) -> tuple[str, dict[str, Any]]:
+def _single_alias(tool: str, data: Mapping[str, Any], primary: str, alias: str) -> Any:
+    """Read a parameter accepting either PascalCase (`primary`) or snake_case (`alias`),
+    refusing payloads that supply both simultaneously to prevent alias smuggling."""
+    if primary in data and alias in data:
+        raise ValueError(f"{tool}: cannot specify both {primary} and {alias}")
+    return data[primary] if primary in data else data.get(alias)
+
+
+def _translate_subagent(tool: str, data: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Strict schema check for agy's four subagent tools when `allow_subcluster=True` (S5, S9)."""
+    if tool == "invoke_subagent":
+        odd = sorted(set(data) - INVOKE_SUBAGENT_KEYS)
+        if odd:
+            raise ValueError(f"invoke_subagent with arguments the cluster does not read: {odd}")
+        ws = _single_alias("invoke_subagent", data, "Workspace", "workspace")
+        if ws is not None and ws != "inherit":
+            raise ValueError(
+                f"invoke_subagent workspace {ws!r} is refused; only 'inherit' is allowed")
+        for primary, alias in (("TypeName", "type_name"), ("Role", "role"),
+                               ("Prompt", "prompt"), ("Model", "model")):
+            val = _single_alias("invoke_subagent", data, primary, alias)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"invoke_subagent {primary} must be a string")
+        if ("toolSummary" in data and data["toolSummary"] is not None
+                and not isinstance(data["toolSummary"], str)):
+            raise ValueError("invoke_subagent toolSummary must be a string")
+        return "invoke_subagent", {}
+    if tool == "define_subagent":
+        odd = sorted(set(data) - DEFINE_SUBAGENT_KEYS)
+        if odd:
+            raise ValueError(f"define_subagent with arguments the cluster does not read: {odd}")
+        mcp = _single_alias("define_subagent", data, "EnableMCPTools", "enable_mcp_tools")
+        if mcp is not None:
+            if not isinstance(mcp, bool):
+                raise ValueError("define_subagent EnableMCPTools must be a boolean")
+            if mcp:
+                raise ValueError("define_subagent with EnableMCPTools is refused")
+        sub = _single_alias(
+            "define_subagent", data, "EnableSubagentTools", "enable_subagent_tools")
+        if sub is not None:
+            if not isinstance(sub, bool):
+                raise ValueError("define_subagent EnableSubagentTools must be a boolean")
+            if sub:
+                raise ValueError(
+                    "define_subagent with EnableSubagentTools is refused (max_depth = 1)")
+        write = _single_alias(
+            "define_subagent", data, "EnableWriteTools", "enable_write_tools")
+        if write is not None and not isinstance(write, bool):
+            raise ValueError("define_subagent EnableWriteTools must be a boolean")
+        for primary, alias in (("Name", "name"), ("Description", "description"),
+                               ("SystemPrompt", "system_prompt")):
+            val = _single_alias("define_subagent", data, primary, alias)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"define_subagent {primary} must be a string")
+        if ("toolSummary" in data and data["toolSummary"] is not None
+                and not isinstance(data["toolSummary"], str)):
+            raise ValueError("define_subagent toolSummary must be a string")
+        return "define_subagent", {}
+    if tool == "manage_subagents":
+        odd = sorted(set(data) - MANAGE_SUBAGENTS_KEYS)
+        if odd:
+            raise ValueError(f"manage_subagents with arguments the cluster does not read: {odd}")
+        action = _single_alias("manage_subagents", data, "Action", "action")
+        if action not in MANAGE_SUBAGENTS_ACTIONS:
+            raise ValueError(f"manage_subagents {action!r} is refused")
+        cids = _single_alias("manage_subagents", data, "ConversationIds", "conversation_ids")
+        if cids is not None:
+            if (not isinstance(cids, list)
+                    or not all(isinstance(x, str) and x.strip() for x in cids)):
+                raise ValueError(
+                    "manage_subagents ConversationIds must be a list of non-empty strings")
+        if action == "kill" and not cids:
+            raise ValueError("manage_subagents kill requires ConversationIds")
+        if ("toolSummary" in data and data["toolSummary"] is not None
+                and not isinstance(data["toolSummary"], str)):
+            raise ValueError("manage_subagents toolSummary must be a string")
+        return "manage_subagents", {}
+    # send_message
+    odd = sorted(set(data) - SEND_MESSAGE_KEYS)
+    if odd:
+        raise ValueError(f"send_message with arguments the cluster does not read: {odd}")
+    recipient = _single_alias("send_message", data, "Recipient", "recipient")
+    message = _single_alias("send_message", data, "Message", "message")
+    if (not isinstance(recipient, str) or not recipient or recipient != recipient.strip()
+            or any(c.isspace() or ord(c) < 32 for c in recipient)):
+        raise ValueError("send_message without a valid recipient")
+    if recipient.casefold() in _BAD_RECIPIENTS:
+        raise ValueError(f"send_message recipient {recipient!r} is refused")
+    if not isinstance(message, str) or not message:
+        raise ValueError("send_message without a message")
+    if ("toolSummary" in data and data["toolSummary"] is not None
+            and not isinstance(data["toolSummary"], str)):
+        raise ValueError("send_message toolSummary must be a string")
+    return "send_message", {"recipient": recipient}
+
+
+def translate(tool: Any, args: Any, *, allow_subcluster: bool = False
+              ) -> tuple[str, dict[str, Any]]:
     """The canonical (tool, input) of one agy tool call; ValueError (the reason) for a tool or
     an argument the cluster does not read"""
     if not isinstance(tool, str) or not tool:
@@ -560,6 +676,8 @@ def translate(tool: Any, args: Any) -> tuple[str, dict[str, Any]]:
     if args is not None and not isinstance(args, dict):
         raise ValueError(f"{tool}: arguments that are not an object")
     data = args or {}
+    if tool in EXCLUDED_SUBCLUSTER_TOOLS:
+        raise ValueError(f"the agy tool {tool!r} is unconditionally refused")
     if tool == SHELL_TOOL:
         odd = sorted(set(data) - SHELL_KEYS)
         if odd:
@@ -587,20 +705,45 @@ def translate(tool: Any, args: Any) -> tuple[str, dict[str, Any]]:
         return tool, {}
     if tool in HARMLESS_TOOLS:
         return tool, {}
+    if tool in SUBAGENT_TOOLS:
+        if not allow_subcluster:
+            raise ValueError(f"the agy tool {tool!r} requires allow_subcluster=true")
+        return _translate_subagent(tool, data)
     raise ValueError(f"the agy tool {tool!r} is not one the cluster allows")
 
 
-def permission(spec: Mapping[str, Any], tool: Any, args: Any) -> str | None:
+def permission(spec: Mapping[str, Any], tool: Any, args: Any, *, is_child: bool = False,
+               child_conversations: Sequence[str] | set[str] | frozenset[str] | None = None,
+               conversation_id: str | None = None) -> str | None:
     """Gate 2, the holder's answer to a permission request: None allows; anything else is the
     reason it is rejected. Only an explicit allow of the guard allows"""
     from .. import guards
 
     try:
-        name, tool_input = translate(tool, args)
+        allow_subcluster = spec.get("allow_subcluster") is True
+        name, tool_input = translate(tool, args, allow_subcluster=allow_subcluster)
+        if is_child and name in ("send_message", "manage_subagents"):
+            return f"subagent_tool_refused: child subagents may not call {name}"
+        if name == "send_message":
+            recipient = str(tool_input["recipient"])
+            parent_conv = conversation_id or spec.get("conversation_id")
+            if isinstance(parent_conv, str) and parent_conv and recipient == parent_conv:
+                return "subagent_send_refused: send_message cannot target the parent session"
+            raw_children = (child_conversations if child_conversations is not None
+                            else spec.get("child_conversations"))
+            allowed_children = (
+                {x for x in raw_children if isinstance(x, str) and x}
+                if isinstance(raw_children, list | tuple | set | frozenset)
+                else set()
+            )
+            if recipient not in allowed_children:
+                return (f"subagent_send_refused: {recipient!r} is not a child subagent of "
+                        "this session")
         env = identity_env(str(spec["cluster_home"]), str(spec["session_id"]),
                            str(spec["role"]), str(spec["branch"]), str(spec["user_home"]),
                            spec.get("guard") or {}, spec.get("dir"))
-        decision = guards.decide(name, tool_input, guards.context(env, spec.get("cwd")))
+        decision = guards.decide(name, tool_input,
+                                 guards.context(env, spec.get("cwd"), is_child=is_child))
     except Exception as e:  # noqa: BLE001 - anything unexpected rejects
         return f"{type(e).__name__}: {e}"
     if decision.refusal is not None:
@@ -625,7 +768,7 @@ def reply(decision: str, reason: str) -> str:
 
 #: The hook flags `hooks_json` writes (identity, the session directory, the guard inputs)
 HOOK_FLAGS = ("--home", "--session", "--role", "--branch", "--user-home", "--dir",
-              *harness.GUARD_FLAGS)
+              "--allow-subcluster", *harness.GUARD_FLAGS)
 #: What the wrapper prints when `cluster agy-hook` cannot run or prints no decision
 WRAPPER_DENY = reply("deny", "cluster hook could not run: tool call refused")
 #: What the wrapper prints for the hook's `force_ask`: its own line, never the hook's text
@@ -669,6 +812,8 @@ def hooks_json(spec: Mapping[str, Any] | None, *, selftest: str | None = None) -
         flags = ["--home", spec["cluster_home"], "--session", spec["session_id"], "--role",
                  spec["role"], "--branch", spec["branch"], "--user-home", spec["user_home"],
                  "--dir", spec["dir"], *harness.guard_flags(spec.get("guard") or {})]
+        if spec.get("allow_subcluster") is True:
+            flags += ["--allow-subcluster", "1"]
         cbin, d = str(spec.get("cluster_bin") or ""), str(spec["dir"])
     inner = shlex.join([*cluster_argv(cbin), "agy-hook", *flags])
     deny = shlex.quote(WRAPPER_DENY)
@@ -750,10 +895,16 @@ def hook_decide(argv: Sequence[str], raw: str) -> str:
         # with a session's identity flags (any other place for it is malformed below)
         flags["--selftest"] = argv[1]
         argv = ()
-    for flag, value in zip(argv[::2], argv[1::2], strict=False):
+    if len(argv) % 2 != 0:
+        return reply("deny", "cluster: refused (malformed): odd hook arguments")
+    for flag, value in zip(argv[::2], argv[1::2], strict=True):
         if flag not in HOOK_FLAGS or flag in flags:
             return reply("deny", f"cluster: refused (malformed): hook argument {flag}")
         flags[flag] = value
+    allow_flag = flags.get("--allow-subcluster")
+    if allow_flag is not None and allow_flag not in ("0", "1", "false", "true"):
+        return reply("deny", f"cluster: refused (malformed): hook argument --allow-subcluster "
+                     f"{allow_flag}")
     payload = json.loads(raw)
     call = payload.get("toolCall") if isinstance(payload, dict) else None
     if not isinstance(call, dict) or payload.get("hookEventName") != "PreToolUse":
@@ -761,8 +912,14 @@ def hook_decide(argv: Sequence[str], raw: str) -> str:
     answer = _hook_answer(flags, payload, call)
     log = flags.get("--selftest") or flags.get("--dir")
     if log:  # the holder's check reads it: the id, the tool, this hook's decision
+        decision = json.loads(answer)["decision"]
         with open(Path(log) / "hooks.log", "a") as f:
-            f.write(f"{call.get('id')}\t{call.get('name')}\t{json.loads(answer)['decision']}\n")
+            if "--selftest" in flags:
+                conv = payload.get("conversationId") or ""
+                root = payload.get("rootConversationId") or ""
+                f.write(f"{call.get('id')}\t{call.get('name')}\t{decision}\t{conv}\t{root}\n")
+            else:
+                f.write(f"{call.get('id')}\t{call.get('name')}\t{decision}\n")
     return answer
 
 
@@ -776,16 +933,48 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
         if "SELFTEST-DENY" in str(args.get("CommandLine") or ""):
             return reply("deny", "self-test deny")
         return reply("force_ask", "self-test")
+    allow_subcluster = flags.get("--allow-subcluster") in ("1", "true")
     try:
-        tool, tool_input = translate(call.get("name"), call.get("args"))
+        tool, tool_input = translate(call.get("name"), call.get("args"),
+                                     allow_subcluster=allow_subcluster)
     except ValueError as e:
         return reply("deny", f"cluster: refused (vendor_tool): {e}")
+    root_id = payload.get("rootConversationId")
+    conv_id = payload.get("conversationId")
+    is_child = bool(root_id and conv_id and conv_id != root_id)
+    if is_child and tool in ("send_message", "manage_subagents"):
+        return reply("deny", f"cluster: refused (subagent_tool_refused): child subagents may not "
+                     f"call {tool}")
+    if tool == "send_message":
+        recipient = str(tool_input["recipient"])
+        if recipient in (root_id, conv_id):
+            return reply("deny", "cluster: refused (subagent_send_refused): send_message cannot "
+                         "target self or parent")
+        if not flags.get("--dir"):
+            return reply("deny", "cluster: refused (subagent_send_refused): session state "
+                         "directory is required to verify child subagent target")
+        state = _read(Path(flags["--dir"]) / "state.json")
+        if state.get("conversation_id") and recipient == state.get("conversation_id"):
+            return reply("deny", "cluster: refused (subagent_send_refused): send_message "
+                         "cannot target the parent session")
+        children = state.get("child_conversations")
+        allowed = (
+            {x for x in children if isinstance(x, str) and x}
+            if isinstance(children, list) else set()
+        )
+        if recipient not in allowed:
+            return reply("deny", f"cluster: refused (subagent_send_refused): "
+                         f"{recipient!r} is not a child subagent of this session")
     env = identity_env(flags["--home"], flags["--session"], flags["--role"], flags["--branch"],
                        flags["--user-home"], {harness.GUARD_FLAGS[f]: v for f, v in flags.items()
                                               if f in harness.GUARD_FLAGS}, flags.get("--dir"))
-    canonical = {"hook_event_name": "PreToolUse", "session_id": payload.get("conversationId"),
-                 "cwd": payload.get("cwd"), "tool_use_id": call.get("id"), "tool_name": tool,
-                 "tool_input": tool_input}
+    canonical: dict[str, Any] = {
+        "hook_event_name": "PreToolUse", "session_id": root_id or conv_id,
+        "cwd": payload.get("cwd"), "tool_use_id": call.get("id"), "tool_name": tool,
+        "tool_input": tool_input,
+    }
+    if is_child:
+        canonical["child_conversation_id"] = conv_id
     out, err = io.StringIO(), io.StringIO()
     code = hook.pre_tool_use(canonical, env, out, err)
     if code == 0 and "updatedInput" not in out.getvalue():
@@ -828,6 +1017,8 @@ class Agy(Vendor):
     live_resume = True
     reports_per_call_usage = False
     explicit_cache_write = False
+    supports_subcluster = True
+    subagent_cost_mode = "folded_in_parent"
     verified_version = VERIFIED_VERSION
 
     def doctor(self, env: Mapping[str, str]) -> dict[str, Any]:
@@ -839,17 +1030,22 @@ class Agy(Vendor):
         from .. import home
         from .agy_selftest import _given_up, guard_hash, state
 
-        version, rec = state(env, Path(_home(env) or home.cluster_home()))
-        verdict = ("not run" if not rec else "passed" if rec.get("passed")
-                   else f"failed: gave up after {rec.get('runs')} inconclusive runs: "
-                        f"{rec.get('detail')}" if _given_up(rec)
-                   else f"inconclusive: {rec.get('detail')}" if rec.get("inconclusive")
-                   else f"failed: {rec.get('detail')}")
-        return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
+        def _fmt(rec: Mapping[str, Any]) -> str:
+            return ("not run" if not rec else "passed" if rec.get("passed")
+                    else f"failed: gave up after {rec.get('runs')} inconclusive runs: "
+                         f"{rec.get('detail')}" if _given_up(rec)
+                    else f"inconclusive: {rec.get('detail')}" if rec.get("inconclusive")
+                    else f"failed: {rec.get('detail')}")
+
+        ch = Path(_home(env) or home.cluster_home())
+        version, rec = state(env, ch)
+        _, sub_rec = state(env, ch, subcluster=True)
+        return {"verified_version": VERIFIED_VERSION, "selftest": _fmt(rec),
+                "selftest_subcluster": _fmt(sub_rec),
                 "selftest_version": version, "selftest_guard": guard_hash()}
 
-    def verification(self, env: Mapping[str, str], start: bool = False
-                     ) -> tuple[str, str | None]:
+    def verification(self, env: Mapping[str, str], start: bool = False,
+                     *, subcluster: bool = False) -> tuple[str, str | None]:
         from .. import home
         from .agy_selftest import check, launch
 
@@ -857,7 +1053,12 @@ class Agy(Vendor):
         status, why, _ = check(env, cluster_home)
         if status == "pending" and start:
             launch(env, cluster_home)
-        return status, why
+        if status != "passed" or not subcluster:
+            return status, why
+        sub_status, sub_why, _ = check(env, cluster_home, subcluster=True)
+        if sub_status == "pending" and start:
+            launch(env, cluster_home, subcluster=True)
+        return sub_status, sub_why
 
     def check_model(self, model: str) -> bool:
         return MODEL_NAME.fullmatch(model) is not None
@@ -892,13 +1093,31 @@ class Agy(Vendor):
         g = guards.context(ident)
         effort = ctx.effort or bundle.roles[role]["effort"]
         model = ctx.model or self.role_model(bundle.roles[role]["model"])
+        role_spec = bundle.roles[role]
+        effective_allow = harness.resolve_allow_subcluster(role_spec, ctx.allow_subcluster)
+        max_per_turn = int(role_spec.get(
+            "max_subagents_per_turn", harness.DEFAULT_MAX_SUBAGENTS_PER_TURN))
+        max_per_session = int(role_spec.get(
+            "max_subagents_per_session", harness.DEFAULT_MAX_SUBAGENTS_PER_SESSION))
+        note = ""
+        if (ctx.validation_contract is not None or ctx.allow_subcluster is not None
+                or ctx.worker_allow_subcluster is not None):
+            worker_allow = (ctx.worker_allow_subcluster
+                            if ctx.worker_allow_subcluster is not None
+                            else harness.resolve_allow_subcluster(bundle.roles["worker"]))
+            note = harness.validation_contract_note(
+                role, ctx.validation_contract, effective_allow,
+                worker_allow_subcluster=worker_allow)
         spec = {"vendor": self.name, "role": role, "session_id": ctx.session_id,
                 "cluster_id": g.cluster_id, "cluster_home": ctx.cluster_home,
                 "user_home": ctx.home, "branch": ctx.branch, "cwd": g.own[0],
                 "cluster_bin": ctx.cluster_bin, "guard": guard,
                 "model": model if self.check_model(model) else DEFAULT_MODEL,
                 "effort": effort if effort in EFFORTS else "high",
-                "system_prompt": bundle.agents[role].prompt + ROLE_NOTE,
+                "allow_subcluster": effective_allow,
+                "max_subagents_per_turn": max_per_turn,
+                "max_subagents_per_session": max_per_session,
+                "system_prompt": bundle.agents[role].prompt + note + ROLE_NOTE,
                 "dir": str(session_dir(ctx.cluster_home, g.cluster_id, ctx.session_id)),
                 "transcript": str(transcript_path(ctx.cluster_home, g.cluster_id,
                                                   ctx.session_id))}
