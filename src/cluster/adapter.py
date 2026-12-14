@@ -43,7 +43,7 @@ from .orders import order_row
 ENV_FAILURES = ("usage_limit", "auth_failed", "cli_missing")
 #: Session losses that never burn a role's respawn (an environment failure, or a vendor's own
 #: gate holding the start before any session ran)
-UNCOUNTED_LOSSES = (*ENV_FAILURES, "agy_unverified", "agy_subcluster_unverified")
+UNCOUNTED_LOSSES = (*ENV_FAILURES, *reopen.PRE_SESSION_PAUSES)
 LIMIT_KEY = "supervisor/{order_id}/limit"
 BACKOFF_FIRST_S = 300.0
 BACKOFF_MAX_S = 3600.0

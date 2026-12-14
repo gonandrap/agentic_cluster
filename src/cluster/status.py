@@ -6,10 +6,23 @@ Never settings, env, prompts or transcript text.
 
 import json
 import sqlite3
+from pathlib import Path
 from typing import Any
 
-from . import CONTRACT, db, graph, leadview, machines, prices, stalls, telemetry, whyheld
+from . import (
+    CONTRACT,
+    db,
+    graph,
+    home,
+    leadview,
+    machines,
+    prices,
+    stalls,
+    telemetry,
+    whyheld,
+)
 from . import questions as qmod
+from . import queuestate as qs
 from .errors import VerbError
 
 #: `vendors.DEFAULT`, not imported: the status path loads no adapter
@@ -54,19 +67,35 @@ def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str,
             **(extra or {})}
 
 
+def _session_activity(cluster_home: Path, cluster_id: str,
+                      row: sqlite3.Row) -> dict[str, Any] | None:
+    """Non-secret live holder phase metadata for a live `agy` session, else None"""
+    if row["state"] not in qs.LIVE_SESSION or vendor_of(row) != "agy":
+        return None
+    from .vendors import agy
+
+    return agy.session_activity(cluster_home, cluster_id, row["session_id"])
+
+
 def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
              held_why: dict[str, dict[str, Any]] | None = None,
              stall_s: float | None = None, now: float | None = None,
-             lead: tuple[dict[str, Any], prices.Table] | None = None) -> dict[str, Any]:
+             lead: tuple[dict[str, Any], prices.Table] | None = None, *,
+             cluster_home: Path | None = None,
+             include_local_tests: bool = False) -> dict[str, Any]:
     oid = o["order_id"]
+    root = home.cluster_home() if cluster_home is None else cluster_home
     sessions = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
                             (oid,)).fetchall()
     client, table = lead or (leadview.client_state(), prices.load())
     tel = telemetry.order_telemetry(conn, o, table)
     by_task: dict[str | None, list[dict[str, Any]]] = {}
     for s in sessions:
-        by_task.setdefault(s["task_id"], []).append(
-            _session(s, tel["sessions"].get(s["session_id"])))
+        extra = dict(tel["sessions"].get(s["session_id"]) or {})
+        act = _session_activity(root, o["cluster_id"], s)
+        if act is not None:
+            extra["activity"] = act
+        by_task.setdefault(s["task_id"], []).append(_session(s, extra))
     tasks = [{"task_id": t["task_id"], "kind": t["kind"], "state": t["state"], "pr": t["pr"],
               "sessions": by_task.get(t["task_id"], [])}
              for t in conn.execute("SELECT * FROM tasks WHERE order_id = ? ORDER BY created_at,"
@@ -115,6 +144,11 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
         if stall is not None:
             out["stalled"] = {k: stall[k] for k in ("since", "minutes", "waiting_on",
                                                     "detail")}
+    # additive (CLI `--order` only, never UI snapshot): active or last red/timed-out local test run
+    if include_local_tests:
+        run = qs.local_test_run(conn, oid, db.now() if now is None else now, cluster_home=root)
+        if run is not None:
+            out["local_test_run"] = run
     return out
 
 
@@ -132,7 +166,9 @@ def _edges(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
 
 def _project(conn: sqlite3.Connection, project: str, order_id: str | None,
              loop: dict[str, Any],
-             lead: tuple[dict[str, Any], prices.Table] | None = None) -> dict[str, Any]:
+             lead: tuple[dict[str, Any], prices.Table] | None = None, *,
+             cluster_home: Path | None = None,
+             include_local_tests: bool = False) -> dict[str, Any]:
     marks = ", ".join("?" for _ in LIVE)
     live = conn.execute(f"SELECT COUNT(*) FROM orders WHERE project = ? AND state IN ({marks})",
                         (project, *LIVE)).fetchone()[0]
@@ -150,7 +186,9 @@ def _project(conn: sqlite3.Connection, project: str, order_id: str | None,
     why = whyheld.project_held(conn, project, loop) if held else {}
     lead = lead or (leadview.client_state(), prices.load())
     return {"live_count": live, "held": held,
-            "clusters": [_cluster(conn, o, why, stalls.threshold_s(loop), lead=lead)
+            "clusters": [_cluster(conn, o, why, stalls.threshold_s(loop), lead=lead,
+                                  cluster_home=cluster_home,
+                                  include_local_tests=include_local_tests)
                          for o in rows],
             "edges": _edges(conn, project),
             # additive: the client-side lead's usage for the project (attributed to orders,
@@ -163,11 +201,12 @@ def status(conn: sqlite3.Connection, project: str | None = None,
     """Every project (or one), its live count, held queue, non-terminal clusters and edges;
     `order_id` narrows to that one cluster, terminal or not. One read snapshot."""
     with db.read(conn):
-        return _status(conn, project, order_id)
+        return _status(conn, project, order_id, include_local_tests=(order_id is not None))
 
 
 def _status(conn: sqlite3.Connection, project: str | None,
-            order_id: str | None) -> dict[str, Any]:
+            order_id: str | None, *, cluster_home: Path | None = None,
+            include_local_tests: bool = False) -> dict[str, Any]:
     if order_id is not None:
         row = conn.execute("SELECT project FROM orders WHERE order_id = ?",
                            (order_id,)).fetchone()
@@ -186,7 +225,9 @@ def _status(conn: sqlite3.Connection, project: str | None,
     lead = (leadview.client_state(), prices.load())
     return {"ok": True, "contract": CONTRACT,
             "as_of": None if as_of is None else float(as_of[0]),
-            "projects": {p: _project(conn, p, order_id, loop, lead) for p in projects}}
+            "projects": {p: _project(conn, p, order_id, loop, lead, cluster_home=cluster_home,
+                                     include_local_tests=include_local_tests)
+                         for p in projects}}
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)

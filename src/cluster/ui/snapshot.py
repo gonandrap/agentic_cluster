@@ -9,13 +9,14 @@ contents: every added field is picked by name below, never copied wholesale from
 """
 
 import json
+import re
 import shlex
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import CONTRACT, db, harness, machines, status, vendors
+from .. import CONTRACT, db, graph, harness, machines, status, vendors
 from . import graph_read
 
 #: Spec 3.5 targets, used when a session's bundle cannot be read
@@ -30,6 +31,37 @@ TEXT_MAX = 200
 TITLE_MAX = 120
 #: Event payload fields the UI never forwards (a path into the user's transcripts)
 EVENT_HIDDEN = frozenset({"transcript_path"})
+#: Safe live session activity enums and bare tool-name pattern (no paths, args, or raw text)
+_SAFE_PHASES = frozenset({"idle", "waiting_model", "running_tool", "cancelling"})
+_SAFE_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _safe_activity(raw: Any) -> dict[str, Any] | None:
+    """Pick only safe non-secret live phase fields (zero paths, args, or log text)"""
+    if not isinstance(raw, Mapping):
+        return None
+    phase = raw.get("phase")
+    if not isinstance(phase, str) or phase not in _SAFE_PHASES:
+        return None
+    raw_tool = raw.get("active_tool")
+    tool = (raw_tool if phase == "running_tool" and isinstance(raw_tool, str)
+            and _SAFE_TOOL_NAME.fullmatch(raw_tool) else None)
+    raw_since = raw.get("active_tool_since")
+    tool_since = (float(raw_since) if tool is not None and isinstance(raw_since, int | float)
+                  and not isinstance(raw_since, bool) else None)
+    raw_prog = raw.get("last_progress_at")
+    last_progress = (float(raw_prog) if isinstance(raw_prog, int | float)
+                     and not isinstance(raw_prog, bool) else None)
+    raw_rec = raw.get("silent_recoveries")
+    recoveries = (int(raw_rec) if isinstance(raw_rec, int) and not isinstance(raw_rec, bool)
+                  and raw_rec >= 0 else 0)
+    return {
+        "phase": phase,
+        "active_tool": tool,
+        "active_tool_since": tool_since,
+        "last_progress_at": last_progress,
+        "silent_recoveries": recoveries,
+    }
 
 TargetFor = Callable[[str | None, str], int | None]
 
@@ -148,8 +180,68 @@ def _pr_extra(row: sqlite3.Row) -> dict[str, Any]:
             "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
 
+def _order_wait(conn: sqlite3.Connection, o: sqlite3.Row, now: float) -> dict[str, Any] | None:
+    """`graph.order_wait` with sanitized PR URLs and clipped titles for UI display"""
+    wait = graph.order_wait(conn, o, now=now)
+    if wait is None:
+        return None
+    on: list[dict[str, Any]] = []
+    for entry in wait["on"]:
+        raw_url = entry.get("url")
+        url = safe_url(raw_url)
+        if url is None and raw_url is None and entry.get("main_pr") is not None:
+            url = _main_pr_url(conn, entry["order_id"], entry["main_pr"], {})
+        on.append({**entry, "title": _clip(entry.get("title"), TITLE_MAX), "url": url})
+    return {**wait, "on": on}
+
+
+def _blocked_by_orders(conn: sqlite3.Connection, oid: str) -> list[dict[str, Any]]:
+    """Active order-level blocking edges for `oid`, aggregated by target order"""
+    edges = graph.order_blocking_edges(conn, oid)
+    if not edges:
+        return []
+    grouped: dict[str, dict[str, Any]] = {}
+    for e in edges:
+        target = e.to_order or e.to_id
+        bucket = grouped.get(target)
+        if bucket is None:
+            bucket = {"kinds": set(), "paths": set(), "edge_count": 0}
+            grouped[target] = bucket
+        bucket["kinds"].add(e.kind)
+        bucket["paths"].update(e.paths)
+        bucket["edge_count"] += 1
+    out: list[dict[str, Any]] = []
+    for target, bucket in grouped.items():
+        row = conn.execute(
+            "SELECT order_id, title, state, main_pr FROM orders WHERE order_id = ?",
+            (target,),
+        ).fetchone()
+        pr = row["main_pr"] if row is not None else None
+        url: str | None = None
+        if pr is not None:
+            got = conn.execute(
+                "SELECT url FROM prs WHERE order_id = ? AND number = ?",
+                (target, pr),
+            ).fetchone()
+            if got is not None:
+                url = safe_url(got["url"])
+            else:
+                url = _main_pr_url(conn, target, pr, {})
+        out.append({
+            "order_id": target,
+            "title": _clip(row["title"], TITLE_MAX) if row is not None else None,
+            "state": row["state"] if row is not None else None,
+            "main_pr": pr,
+            "url": url,
+            "kinds": sorted(bucket["kinds"]),
+            "paths": sorted(bucket["paths"]),
+            "edge_count": bucket["edge_count"],
+        })
+    return out
+
+
 def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
-                    target_for: TargetFor) -> None:
+                    target_for: TargetFor, now: float) -> None:
     """Add the UI's fields to one `status` cluster object, in place; nothing of status's own
     values changes"""
     oid = c["order_id"]
@@ -180,8 +272,17 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
         "paused_at": o["paused_at"], "updated_at": o["updated_at"],
         "lead_respawns": o["lead_respawns"], "main_pr_state": main_state,
         "main_pr_url": _main_pr_url(conn, oid, main_pr, prs),
+        "order_wait": _order_wait(conn, o, now),
+        "blocked_by_orders": _blocked_by_orders(conn, oid),
     })
+    c.pop("local_test_run", None)
     for s in c["sessions"]:
+        if "activity" in s:
+            act = _safe_activity(s["activity"])
+            if act is not None:
+                s["activity"] = act
+            else:
+                s.pop("activity", None)
         s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
                                 resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     for t in c["tasks"]:
@@ -198,6 +299,12 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
                   "test_state": pr["test_state"] if pr else None,
                   "review_state": pr["review_state"] if pr else None})
         for s in t["sessions"]:
+            if "activity" in s:
+                act = _safe_activity(s["activity"])
+                if act is not None:
+                    s["activity"] = act
+                else:
+                    s.pop("activity", None)
             s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
                                     resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     questions = {q["question_id"]: q for q in conn.execute(
@@ -264,8 +371,11 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
             every = c["sessions"] + [s for t in c["tasks"] for s in t["sessions"]]
             for s in every:
                 if s["stalled_at"] is not None and s["state"] not in ("ended", "lost"):
-                    found.append((3, {**base, "kind": "stalled", "session_id": s["session_id"],
-                                      "role": s["role"], "since": s["stalled_at"]}))
+                    item = {**base, "kind": "stalled", "session_id": s["session_id"],
+                            "role": s["role"], "since": s["stalled_at"]}
+                    if s.get("activity") is not None:
+                        item["activity"] = s["activity"]
+                    found.append((3, item))
             if c["state"] == "paused":
                 found.append((4, {**base, "kind": "paused", "since": c["paused_at"]}))
         for f in p["finished"]:
@@ -285,10 +395,11 @@ def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) ->
                 "projects": {}, "needs_you": [], "events": []}
     target_for = target_reader(cluster_home)
     with db.read(conn):
-        out = status._status(conn, None, None)  # noqa: SLF001 - inside our own snapshot
+        out = status._status(conn, None, None, cluster_home=cluster_home,  # noqa: SLF001
+                             include_local_tests=False)
         for name, p in out["projects"].items():
             for c in p["clusters"]:
-                _enrich_cluster(conn, c, target_for)
+                _enrich_cluster(conn, c, target_for, now)
             p["cap"] = None  # the cap lives in the client's config, not in the store
             p["held_orders"] = _held(conn, name)
             p["finished"] = _finished(conn, name, now)

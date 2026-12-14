@@ -24,7 +24,8 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `lost`: a lost worker respawned with what was done, up to a cap; a lost lead replaced with
   a handover from the records (`git log`, `claude --bg`).
 - `questions`: `questions.tick`.
-- `answers`: a parked worker's answer by resume, then delivered (`claude --resume`).
+- `answers`: an idle or parked asker's answer by resume (unless a fresh `cluster wait` will
+  deliver it), then delivered (`claude --resume`).
 - `reopen`: a lead's reopen of a merged task: its resting worker's branch refreshed onto the
   integration head, the request mailed with what moved, the same session resumed (`git`,
   `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`). A
@@ -634,9 +635,11 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
-                if exc.code in (UNVERIFIED, SUBCLUSTER_UNVERIFIED):
-                    # the holder's own check failed (the verdict changed since the above):
-                    # it paused the order, no start is spent
+                if (exc.code in (UNVERIFIED, SUBCLUSTER_UNVERIFIED)
+                        or capply.is_paused(conn, order_row(conn, oid))):
+                    # the holder's own check failed and paused the order: no start is spent
+                    return {"paused": exc.code}
+                if self.stage_pauses(conn, now) and capply.is_paused(conn, order_row(conn, oid)):
                     return {"paused": exc.code}
                 held = note_start_failure(conn, oid, exc.code, exc.detail, now)
                 if held is not None:
@@ -1016,16 +1019,19 @@ class Supervisor:
         return questions.tick(conn, now)
 
     def stage_answers(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        """A parked worker gets its answer by resume, then the answer is marked delivered
-        (a lead reads its answers in `cluster wait`)"""
+        """Any idle or parked asker (lead included) gets its answer by resume, then the answer
+        is marked delivered, unless a fresh `cluster wait` heartbeat is active (which delivers
+        it via `waitverb.collect`)"""
         out: dict[str, Any] = {}
         for q in questions.undelivered_answers(conn):
             s = sessions.session_row(conn, q["asker_session_id"])
             o = order_row(conn, q["order_id"])
-            if (s["role"] == "lead" or s["state"] not in ("idle", "parked")
+            waiting = (s["waiting_since"] is not None
+                       and now - float(s["waiting_since"]) < waitverb.STALE_WAIT_S)
+            if (waiting or s["state"] not in ("idle", "parked") or not s["claude_session_id"]
                     or o["state"] not in ACTIVE or self._over(o["order_id"])
                     or limited(conn, o["order_id"], now)):
-                continue  # a working asker gets it once its turn ends
+                continue  # a working asker gets it once its turn ends; a live wait delivers it
             with self._timed(o["order_id"]):
                 # who decided, named plainly: a client answer never reads as the lead's
                 text = (f"Answer to your question {q['question_id']} from "
@@ -1033,7 +1039,7 @@ class Supervisor:
                 try:
                     sessions.resume(conn, s["session_id"], text, cluster_bin=self.rt.cluster_bin,
                                     env=self.rt.env,
-                                    config=self.rt.claude_config, home=self.rt.home)
+                                    config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, o["order_id"], exc, now)
                     out[q["question_id"]] = {"error": exc.code}
@@ -1118,7 +1124,8 @@ class Supervisor:
                     with self._timed(oid):
                         got = sessions.send(conn, s["session_id"], cluster_bin=self.rt.cluster_bin,
                                             env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
@@ -1126,7 +1133,8 @@ class Supervisor:
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
                             self._woken(conn, o, s)
                             got = ["items"]
                 except sessions.SessionError as exc:
@@ -1182,7 +1190,7 @@ class Supervisor:
                     with self._timed(oid):
                         sessions.resume(conn, s["session_id"], UNPAUSED,
                                         cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                        config=self.rt.claude_config, home=self.rt.home)
+                                        config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
                     out[s["session_id"]] = {"error": exc.code}
@@ -1261,7 +1269,7 @@ class Supervisor:
                     mark = {"at": s["stalled_at"]}
                 if not mark.get("nudged"):
                     minutes = max(1, int(orderwait.unpaused(
-                        conn, s["order_id"], float(s["last_hook_at"] or s["created_at"]), now)
+                        conn, s["order_id"], sessions.last_activity(conn, s), now)
                                          // 60))
                     qs.tell(conn, s["order_id"], NUDGE.format(minutes=minutes), now, to=sid)
                     mark["nudged"] = now

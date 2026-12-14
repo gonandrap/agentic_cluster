@@ -404,7 +404,9 @@ def _write_launch(d: Path, spec: Mapping[str, Any], conversation: str | None) ->
     state = _read(d / "state.json")
     if conversation:
         state["conversation_id"] = conversation
-    for k in ("failure", "later_failures", "pause_pending", "pause_done"):
+    for k in ("failure", "later_failures", "pause_pending", "pause_done",
+              "phase", "active_tool", "active_tool_since", "last_progress_at",
+              "silent_recoveries"):
         state.pop(k, None)
     _write(d / "launch.json", dict(spec))
     _write(d / "state.json", state)
@@ -1260,6 +1262,60 @@ def _home(env: Mapping[str, str]) -> str | None:
     process's own (`home.cluster_home`)"""
     h = env.get("CLUSTER_HOME", "")
     return h if h.startswith("/") else None
+
+
+#: Valid live turn phases persisted by the holder in `state.json`
+PHASES = frozenset({"idle", "waiting_model", "running_tool", "cancelling"})
+#: Only bare tool names (no paths, spaces or command arguments) ever leave the holder
+_SAFE_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def safe_tool_name(name: Any) -> str | None:
+    """A bare tool identifier safe for status/UI, never paths, whitespace or args"""
+    if isinstance(name, str) and _SAFE_TOOL_NAME.fullmatch(name):
+        return name
+    return None
+
+
+def sanitize_activity(raw: Any) -> dict[str, Any] | None:
+    """Extract only the five safe live-activity fields from a mapping, else None"""
+    if not isinstance(raw, Mapping):
+        return None
+    phase = raw.get("phase")
+    if not isinstance(phase, str) or phase not in PHASES:
+        return None
+    tool = safe_tool_name(raw.get("active_tool")) if phase == "running_tool" else None
+    raw_since = raw.get("active_tool_since")
+    tool_since = (float(raw_since)
+                  if tool is not None and isinstance(raw_since, int | float)
+                  and not isinstance(raw_since, bool) else None)
+    raw_prog = raw.get("last_progress_at")
+    last_progress = (float(raw_prog)
+                     if isinstance(raw_prog, int | float)
+                     and not isinstance(raw_prog, bool) else None)
+    raw_rec = raw.get("silent_recoveries")
+    recoveries = (int(raw_rec)
+                  if isinstance(raw_rec, int) and not isinstance(raw_rec, bool)
+                  and raw_rec >= 0 else 0)
+    return {
+        "phase": phase,
+        "active_tool": tool,
+        "active_tool_since": tool_since,
+        "last_progress_at": last_progress,
+        "silent_recoveries": recoveries,
+    }
+
+
+def session_activity(cluster_home: str | Path, cluster_id: str,
+                     session_id: str) -> dict[str, Any] | None:
+    """Non-secret live turn-phase metadata from a live holder's `state.json`, or None when no
+    holder runs or no valid phase is recorded. Never exposes paths, args, or outputs"""
+    if not cluster_id or not session_id:
+        return None
+    d = session_dir(cluster_home, cluster_id, session_id)
+    if not alive(d):
+        return None
+    return sanitize_activity(_read(d / "state.json"))
 
 
 def holder_row(d: Path) -> roster.Row | None:

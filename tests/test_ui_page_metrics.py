@@ -690,9 +690,9 @@ def test_renders_real_snapshot_end_to_end(conn: sqlite3.Connection, cluster_home
     assert "cw" not in ag["session miss / hit / hit% / out"]["title"]
     assert ag["resumes"]["text"] == "2"
 
-    # codex null usage from real snapshot
+    # codex null usage from real snapshot (per-turn vendor, same context display as agy)
     em = by_sid["s-empty"]
     assert em["vendor"]["text"] == "codex"
-    assert em["context"]["text"] == "– / 20.0K"
+    assert em["context"]["text"] == "–"
     assert em["wake"]["text"] == "–"
     assert em["session miss / hit / hit% / out"]["text"] == "–"

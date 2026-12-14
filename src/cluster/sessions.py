@@ -749,7 +749,7 @@ def check_agent(conn: sqlite3.Connection, session_id: str, agent_type: str | Non
 def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
            cluster_bin: str = "cluster", env: Mapping[str, str] | None = None,
            config: Path | None = None, home: Path | None = None,
-           stop_wait: float = STOP_WAIT_S) -> sqlite3.Row:
+           stop_wait: float = STOP_WAIT_S, now: float | None = None) -> sqlite3.Row:
     """Hand a recorded idle, parked or stopped session `message` by a guarded resume (design
     3.4). On success the session is `working` and not marked stopped. `SessionBusy`: it is
     `working` with a live process (left as it is). `ResumeRefused` and `ResumeForked` leave it
@@ -768,7 +768,8 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
     entry = roster.by_id(v.roster(base), cid)
     # 1. not in the roster: once, with the full flag set; the roster must show the same id
     if entry is None:
-        return _resume_full(conn, row, order, message, cluster_bin, base, home, stop_wait)
+        return _resume_full(conn, row, order, message, cluster_bin, base, home, stop_wait,
+                            now=now)
     if row["state"] in ("working", "spawning") and entry.alive:
         raise SessionBusy(f"{row['state']} with a live process: not resumed",
                           session_id=session_id)
@@ -812,12 +813,12 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         raise
     if got != entry.short_id:
         _drop_copy(conn, session_id, got, "forked", base, stop_wait, said, home)
-    return _resumed(conn, session_id, entry.short_id)
+    return _resumed(conn, session_id, entry.short_id, now=now)
 
 
 def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, message: str,
                  cluster_bin: str, base: Mapping[str, str], home: Path | None,
-                 stop_wait: float) -> sqlite3.Row:
+                 stop_wait: float, *, now: float | None = None) -> sqlite3.Row:
     """Guard 1: the roster no longer has the session, so a bare resume would run without our
     settings file; resume with the full flag set and check the id the roster then shows"""
     sid, cid = row["session_id"], row["claude_session_id"]
@@ -830,7 +831,7 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     if entry is None or entry.session_id != cid:
         _drop_copy(conn, sid, got, "fork_on_resume", base, stop_wait, said, home)
     assert entry is not None
-    return _resumed(conn, sid, entry.short_id)
+    return _resumed(conn, sid, entry.short_id, now=now)
 
 
 def _drop_copy(conn: sqlite3.Connection, session_id: str, copy: str | None, reason: str,
@@ -844,17 +845,19 @@ def _drop_copy(conn: sqlite3.Connection, session_id: str, copy: str | None, reas
                        session_id=session_id, reason=reason, copy=copy, abandoned=not gone)
 
 
-def _resumed(conn: sqlite3.Connection, session_id: str, short: str) -> sqlite3.Row:
+def _resumed(conn: sqlite3.Connection, session_id: str, short: str, *,
+             now: float | None = None) -> sqlite3.Row:
+    ts = db.now() if now is None else now
     with db.write(conn):
-        conn.execute("UPDATE sessions SET stopped_at = NULL, short_id = ? WHERE session_id = ?",
-                     (short, session_id))
+        conn.execute("UPDATE sessions SET stopped_at = NULL, stalled_at = NULL, short_id = ?"
+                     " WHERE session_id = ?", (short, session_id))
         row = session_row(conn, session_id)
         if row["state"] in ("idle", "parked"):
             row = machines.move_session(conn, session_id, row["state"], "working",
-                                        fields={"reason": "resumed"})
+                                        fields={"reason": "resumed"}, now=ts)
         else:  # a reconcile resume of an interrupted session: no move, still a resume
             events.append_for_order(
-                conn, "session", row["order_id"], session_id=session_id, role=row["role"],
+                conn, "session", row["order_id"], ts=ts, session_id=session_id, role=row["role"],
                 task_id=row["task_id"], parent_session_id=row["parent_session_id"],
                 state=row["state"], model=row["model"],
                 transcript_path=row["transcript_path"], reason="resumed")
@@ -899,7 +902,8 @@ def _pending_mail(conn: sqlite3.Connection, row: sqlite3.Row) -> list[sqlite3.Ro
 def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
          env: Mapping[str, str] | None = None, config: Path | None = None,
          home: Path | None = None,
-         states: Sequence[str] = ("idle", "parked")) -> list[int]:
+         states: Sequence[str] = ("idle", "parked"),
+         now: float | None = None) -> list[int]:
     """Deliver an idle or parked session's pending mail by guarded resume (design 3.4
     "Mailbox"; a working session gets it from PostToolUse). Returns the message ids marked
     delivered (`via = 'resume'`); none when there is no mail or the session is not in
@@ -913,7 +917,8 @@ def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "clust
         return []
     body = MAILBOX_HEADER + "\n\n" + "\n\n".join(f"[from {m['sender']}] {m['body']}"
                                                   for m in mail)
-    resume(conn, session_id, body, cluster_bin=cluster_bin, env=env, config=config, home=home)
+    resume(conn, session_id, body, cluster_bin=cluster_bin, env=env, config=config, home=home,
+           now=now)
     ids_ = [m["id"] for m in mail]
     with db.write(conn):
         marks = ",".join("?" * len(ids_))
@@ -1124,7 +1129,7 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     pidless.pop(sid, None)
     try:
         resumed = resume(conn, sid, INTERRUPTED, cluster_bin=cluster_bin, env=env,
-                         config=config, home=home)
+                         config=config, home=home, now=ts)
     except (ResumeRefused, ResumeForked, VendorMissing) as e:
         return Decision(sid, "lost", _state_of(conn, sid), e.fields.get("reason") or e.error,
                         copies)
@@ -1172,6 +1177,38 @@ def lead_waits_on_others(conn: sqlite3.Connection, row: sqlite3.Row, now: float)
                         (row["order_id"], *_LIVE_TASK)).fetchone() is not None
 
 
+def last_resumed_at(conn: sqlite3.Connection, row: sqlite3.Row) -> float | None:
+    """When the session was last resumed (`session` event with `reason: resumed`) during its
+    current wake, or None. Stops at a non-usage `idle`/`parked` transition so an earlier
+    wake's resume never bleeds into a later one. Opens no transaction."""
+    if not row["order_id"]:
+        return None
+    sid = row["session_id"]
+    for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND"
+                          " type = 'session' ORDER BY id DESC", (row["order_id"],)):
+        try:
+            p = json.loads(r["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(p, dict) or p.get("session_id") != sid:
+            continue
+        if p.get("reason") == "resumed":
+            return float(r["ts"])
+        if p.get("state") in ("idle", "parked") and "usage" not in p:
+            return None
+    return None
+
+
+def last_activity(conn: sqlite3.Connection, row: sqlite3.Row) -> float:
+    """When the session's silence clock starts: the latest of `last_hook_at` (or `created_at`
+    when none) and its latest resume in the current wake (`last_resumed_at`), so a session
+    resumed from `idle`/`parked` or across a pause is measured from the resume rather than its
+    prior idle duration. Opens no transaction."""
+    base = float(row["last_hook_at"] or row["created_at"])
+    resumed = last_resumed_at(conn, row)
+    return max(base, resumed) if resumed is not None else base
+
+
 def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: float,
            blocked: MutableMapping[str, float], stall_after: float, blocked_window: float,
            copies: list[str], marks: MutableMapping[str, float] | None = None) -> Decision:
@@ -1193,7 +1230,8 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
                 conn.execute("UPDATE sessions SET stalled_at = NULL WHERE session_id = ?"
                              " AND stalled_at = ?", (sid, row["stalled_at"]))
         return Decision(sid, "keep", row["state"], copies=copies)
-    activity = row["last_hook_at"] or row["created_at"]
+    hook_at = float(row["last_hook_at"] or row["created_at"])
+    activity = last_activity(conn, row)
     reason, minutes = None, 0
     if entry.state == "blocked":
         hit = turn_usage_limit(row["transcript_path"])
@@ -1224,7 +1262,7 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     if reason is None and row["state"] == "working" and not waiting \
             and ts - activity >= stall_after:
         # paused time is no one's silence: only the order's unpaused time counts
-        quiet = (orderwait.unpaused(conn, row["order_id"], float(activity), ts)
+        quiet = (orderwait.unpaused(conn, row["order_id"], activity, ts)
                  if row["order_id"] else ts - activity)
         if quiet >= stall_after:
             reason, minutes = "stalled", int(quiet // 60)
@@ -1233,8 +1271,9 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
         marks[sid + _SSEEN] = ts  # its record: still seen silent now
     if not flagged and marks is not None and sid + _STALL in marks:
         # hook activity after a `stalled` flag: that episode ended at the activity
+        end_at = hook_at if hook_at >= marks[sid + _STALL] else activity
         _end_stall(conn, row, marks, ts, "activity",
-                   until=max(float(activity), marks[sid + _STALL]))
+                   until=max(end_at, marks[sid + _STALL]))
     if reason is None:
         if row["stalled_at"] is not None and not flagged:
             with db.write(conn):
@@ -1461,7 +1500,7 @@ def _resume_episodes(conn: sqlite3.Connection, row: sqlite3.Row, rows: Sequence[
     cid = row["claude_session_id"]
     entry = roster.by_id(rows, cid) if cid else None
     alive = entry is not None and entry.alive and row["state"] not in TERMINAL
-    activity = float(row["last_hook_at"] or row["created_at"])
+    activity = last_activity(conn, row)
     if flag["reason"] == "blocked":
         if alive and entry is not None and entry.state == "blocked":
             blocked[sid + _FLAG], blocked[sid + _SEEN] = flag["ts"], ts

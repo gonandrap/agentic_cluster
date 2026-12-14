@@ -62,17 +62,21 @@ def test_vendor_reporting_capabilities_for_claude_agy_and_unknown():
         "per_call_usage": False,
         "explicit_cache_write": False,
     }
-    assert vendors.reporting_capabilities(None) == vendors.reporting_capabilities("claude")
-    assert vendors.reporting_capabilities("") == vendors.reporting_capabilities("claude")
-    assert vendors.reporting_capabilities("agy") == {
+    assert vendors.get("codex").reporting_capabilities() == {
         "per_call_usage": False,
         "explicit_cache_write": False,
     }
-    for future in ("codex", "future-cli"):
-        assert vendors.reporting_capabilities(future) == {
-            "per_call_usage": True,
+    assert vendors.reporting_capabilities(None) == vendors.reporting_capabilities("claude")
+    assert vendors.reporting_capabilities("") == vendors.reporting_capabilities("claude")
+    for per_turn in ("agy", "codex"):
+        assert vendors.reporting_capabilities(per_turn) == {
+            "per_call_usage": False,
             "explicit_cache_write": False,
         }
+    assert vendors.reporting_capabilities("future-cli") == {
+        "per_call_usage": True,
+        "explicit_cache_write": False,
+    }
 
 
 # -- direct normalize_usage unit tests
@@ -219,33 +223,62 @@ def test_normalize_codex_and_unknown_vendor_fallback():
         "api_calls": 3,
         "context_now": 10_200,
     }
-    for vendor in ("codex", "unknown-future"):
-        m = vendors.normalize_usage(
-            vendor, raw,
-            start_context=10_000, start_context_target=20_000,
-            last_wake_calls=1, last_wake_reads=10_000,
-            resumes=1, respawns=0,
-        )
-        assert m["has_usage"] is True
-        assert m["uncached_input"] == 400
-        assert m["cached_input"] == 9600
-        assert m["cache_hit_rate"] == 0.96
-        assert m["cache_write_breakdown"] is None
-        assert m["context"] == {
-            "available": True,
-            "start": 10_000,
-            "target": 20_000,
-            "current": 10_200,
-            "over_target": False,
-        }
-        assert m["wake"] == {
-            "mode": "per_call",
-            "calls": 1,
-            "reads": 10_000,
-            "total_calls": 3,
-            "turns": None,
-            "last_turn_tokens": None,
-        }
+    # codex: registered per-turn implicit-cache vendor — multi-call turn sums must never be
+    # treated as single-call start_context or trigger over_target
+    mc = vendors.normalize_usage(
+        "codex", raw,
+        start_context=24_000, start_context_target=20_000,
+        last_wake_calls=1, last_wake_reads=24_000,
+        resumes=1, respawns=0,
+    )
+    assert mc["has_usage"] is True
+    assert mc["uncached_input"] == 400
+    assert mc["cached_input"] == 9600
+    assert mc["cache_hit_rate"] == 0.96
+    assert mc["cache_write_breakdown"] is None
+    assert mc["context"] == {
+        "available": False,
+        "start": None,
+        "target": 20_000,
+        "current": None,
+        "over_target": False,
+    }
+    assert mc["wake"] == {
+        "mode": "per_turn",
+        "calls": None,
+        "reads": None,
+        "total_calls": None,
+        "turns": 3,
+        "last_turn_tokens": 10_200,
+    }
+
+    # unregistered / unknown vendor falls back cleanly without raising
+    m = vendors.normalize_usage(
+        "unknown-future", raw,
+        start_context=10_000, start_context_target=20_000,
+        last_wake_calls=1, last_wake_reads=10_000,
+        resumes=1, respawns=0,
+    )
+    assert m["has_usage"] is True
+    assert m["uncached_input"] == 400
+    assert m["cached_input"] == 9600
+    assert m["cache_hit_rate"] == 0.96
+    assert m["cache_write_breakdown"] is None
+    assert m["context"] == {
+        "available": True,
+        "start": 10_000,
+        "target": 20_000,
+        "current": 10_200,
+        "over_target": False,
+    }
+    assert m["wake"] == {
+        "mode": "per_call",
+        "calls": 1,
+        "reads": 10_000,
+        "total_calls": 3,
+        "turns": None,
+        "last_turn_tokens": None,
+    }
 
 
 @pytest.mark.parametrize("raw", [None, {}, {"counted_path": "/x.jsonl"}, {"input": None}])
@@ -339,8 +372,15 @@ def test_snapshot_emits_normalized_metrics_for_claude_agy_and_codex(conn, cluste
     codex_usage = {"input": 500, "cache_read": 4_500, "cache_write": 0, "output": 100,
                    "api_calls": 2, "context_now": 5_100}
     _session(conn, "s-x-lead", "o-codex", "lead", vendor="codex",
-             start_context=5_000, last_wake_calls=1, last_wake_reads=5_000,
+             start_context=24_000, last_wake_calls=1, last_wake_reads=24_000,
              usage=json.dumps(codex_usage))
+
+    _order(conn, "o-future", vendor="future-cli")
+    future_usage = {"input": 500, "cache_read": 4_500, "cache_write": 0, "output": 100,
+                    "api_calls": 2, "context_now": 5_100}
+    _session(conn, "s-f-lead", "o-future", "lead", vendor="future-cli",
+             start_context=5_000, last_wake_calls=1, last_wake_reads=5_000,
+             usage=json.dumps(future_usage))
 
     with db.write(conn):
         for i in range(3):
@@ -422,19 +462,36 @@ def test_snapshot_emits_normalized_metrics_for_claude_agy_and_codex(conn, cluste
         "turns": None, "last_turn_tokens": None,
     }
 
-    # codex lead: unregistered vendor falls back cleanly without raising
+    # codex lead: registered per-turn implicit-cache vendor (one transcript entry per turn)
     x_lead = clusters["o-codex"]["sessions"][0]
     assert x_lead["vendor"] == "codex"
-    assert x_lead["capabilities"] == {"per_call_usage": True, "explicit_cache_write": False}
+    assert x_lead["capabilities"] == {"per_call_usage": False, "explicit_cache_write": False}
     assert x_lead["metrics"]["uncached_input"] == 500
     assert x_lead["metrics"]["cached_input"] == 4_500
     assert x_lead["metrics"]["cache_hit_rate"] == 0.9
     assert x_lead["metrics"]["cache_write_breakdown"] is None
     assert x_lead["metrics"]["context"] == {
+        "available": False, "start": None, "target": 18_000,
+        "current": None, "over_target": False,
+    }
+    assert x_lead["metrics"]["wake"] == {
+        "mode": "per_turn", "calls": None, "reads": None, "total_calls": None,
+        "turns": 2, "last_turn_tokens": 5_100,
+    }
+
+    # future-cli lead: unregistered vendor falls back cleanly without raising
+    f_lead = clusters["o-future"]["sessions"][0]
+    assert f_lead["vendor"] == "future-cli"
+    assert f_lead["capabilities"] == {"per_call_usage": True, "explicit_cache_write": False}
+    assert f_lead["metrics"]["uncached_input"] == 500
+    assert f_lead["metrics"]["cached_input"] == 4_500
+    assert f_lead["metrics"]["cache_hit_rate"] == 0.9
+    assert f_lead["metrics"]["cache_write_breakdown"] is None
+    assert f_lead["metrics"]["context"] == {
         "available": True, "start": 5_000, "target": 18_000,
         "current": 5_100, "over_target": False,
     }
-    assert x_lead["metrics"]["wake"]["mode"] == "per_call"
+    assert f_lead["metrics"]["wake"]["mode"] == "per_call"
 
     # snapshot remains a strict superset of `cluster status --json`
     st = status.status(conn)

@@ -70,7 +70,7 @@ vendor's CLI is looked up on `PATH` (found, path); only an available vendor's `-
 run, with the scrubbed environment and a 3 s timeout. `cluster upgrade`'s polls pass
 `--no-vendors` (falling back without it for a commit from before the flag).
 
-**V13. The registry is a name-to-adapter table; `codex` and `agy` are known but not registered.**
+**V13. The registry is a name-to-adapter table; every known name is registered.**
 `vendors.KNOWN` names every vendor the design knows; `vendors.REGISTERED` the ones this install can
 run. A known name without an adapter is refused as `unknown_vendor` with "not available yet", so a
 client learns it is a phase not landed rather than a typo.
@@ -220,26 +220,27 @@ its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux,
 the same split as on macOS.
 
 The shell variables that move guarded places (`CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`,
-`XDG_CONFIG_HOME` and agy's `ZDOTDIR`; `harness.SHELL_VARS`, V31, vendors.md 4.5) are expanded
-where the guard has the session shell's value (`Context.shell_vars`) and left unexpanded only
-where the vendor's adapter proves its shell runs without one (`VendorFacts.shell_scrub`:
-`CLAUDE_CONFIG_DIR` on agy). Any other `SHELL_VARS` name (`Context.shell_unknown`) is refused
-wherever it expands (`path_unreadable`), a default expansion such as
-`${XDG_CONFIG_HOME:-$HOME/.config}` and `echo "${XDG_CONFIG_HOME:-$HOME/.config}"` included, and
-so is any indirect expansion (`${!x}`, `${!prefix*}`). No exact rule can treat an unset
-`XDG_CONFIG_HOME` as unset in the tool shell, nor scrub it: `git` and `gh` inside sessions use
-`XDG_CONFIG_HOME` for the user's global config and login (`$XDG_CONFIG_HOME/git/**`,
-`$XDG_CONFIG_HOME/gh/**`), and when the guard has no value for it (unset in the supervisor at
-composition, or non-absolute), the tool shell can still have one: on Claude, Bash calls run in
-`zsh` without an empty `ZDOTDIR` (reading `/etc/zshenv` and `~/.zshenv`, which `/bin/sh` hooks do
-not read), an already-running `--bg` daemon keeps the environment of the client that started it
+`XDG_CONFIG_HOME`, `ZDOTDIR` on agy and Codex, and `CODEX_HOME`; `harness.SHELL_VARS`, V31,
+vendors.md 4.5) are expanded where the guard has the session shell's value (`Context.shell_vars`)
+and left unexpanded only where the vendor's adapter proves its shell runs without one
+(`VendorFacts.shell_scrub`: `CLAUDE_CONFIG_DIR` on agy, `CODEX_HOME` on Codex). Any other
+`SHELL_VARS` name (`Context.shell_unknown`) is refused wherever it expands (`path_unreadable`), a
+default expansion such as `${XDG_CONFIG_HOME:-$HOME/.config}` and
+`echo "${XDG_CONFIG_HOME:-$HOME/.config}"` included, and so is any indirect expansion (`${!x}`,
+`${!prefix*}`). No exact rule can treat an unset `XDG_CONFIG_HOME` as unset in the tool shell,
+nor scrub it: `git` and `gh` inside sessions use `XDG_CONFIG_HOME` for the user's global config
+and login (`$XDG_CONFIG_HOME/git/**`, `$XDG_CONFIG_HOME/gh/**`), so neither Claude, agy, nor
+Codex scrubs `XDG_CONFIG_HOME` (and any unknown vendor name without `VendorFacts` still fails
+closed); when the guard has no value for it (unset in the supervisor at composition, or
+non-absolute), the tool shell can still have one: on Claude, Bash calls run in `zsh` without an
+empty `ZDOTDIR` (reading `/etc/zshenv` and `~/.zshenv`, which `/bin/sh` hooks do not read), an
+already-running `--bg` daemon keeps the environment of the client that started it
 (`harness.SCRUB_ENV`, `CLAUDE_ENV_FILE` and `BASH_ENV` included, cannot scrub a running daemon),
 and tracked `.claude/settings.json` may carry `env.XDG_CONFIG_HOME`; on agy, both gates build
 `agy.identity_env` from `launch.json` (written at composition) while a holder started on a bare
-`resume` builds `agy.session_env` from the caller's current `os.environ`; `codex`
-(`vendors.KNOWN`, V13) has no `VendorFacts` yet and fails closed; and in every vendor's shell the
-command itself can set `XDG_CONFIG_HOME` in a form the lexer leaves untracked (`export`, `read`, a
-loop, two assignments, or a sourced file). Assuming `XDG_CONFIG_HOME` is unset would judge
+`resume` builds `agy.session_env` from the caller's current `os.environ`; and in every vendor's
+shell (Claude, agy, and Codex) the command itself can set `XDG_CONFIG_HOME` in a form the lexer
+leaves untracked (`export`, `read`, a loop, two assignments, or a sourced file). Assuming `XDG_CONFIG_HOME` is unset would judge
 `${XDG_CONFIG_HOME:-/tmp/ok}/git/config` as `/tmp/ok/git/config` (allowed, in `/tmp`) while a
 shell with `XDG_CONFIG_HOME=/custom/dir` writes `/custom/dir/git/config` (`git_global_config`),
 and `cat "${XDG_CONFIG_HOME:-/tmp/ok}/gh/hosts.yml"` as `/tmp/ok/gh/hosts.yml` while the shell
@@ -308,7 +309,7 @@ parse.
 compared folded. The session's own tree and its write area are compared exactly: folding there
 would let `~/.PROBECH/clusters/<id>/wt/<task>/x` or `.../wt/<TASK>/x` count as the session's own.
 
-**V23. `claude` and `agy` are the guarded child CLIs, and only where they run.** It is refused as a program,
+**V23. `claude`, `agy` and `codex` are the guarded child CLIs, and only where they run.** It is refused as a program,
 behind a wrapper or a runner (`env`, `timeout`, `xargs`, `uv run`, `npx`), by its looked-up path
 (`$(which claude)`), and as a word anywhere in text the guard cannot parse (interpreter code, an
 unparsed line). A data program's argument is a word, as on main: `grep -r claude src`, `rg
@@ -320,7 +321,9 @@ path-qualified `agy` argument, are refused whether or not agy is installed, what
 does to PATH. A bare `agy` argument of an unknown program is a word only where
 `VendorFacts.text_args` says (`pytest -k agy`, `make agy`), installed or not; behind a runner
 it is run (`uv run pytest -k agy` is refused, V34). Unparsed code is the one rule that depends
-on agy being installed. `codex` is not a guarded name in this phase.
+on agy being installed. `codex` is a guarded child program too (`codex_child`, C13), refused
+wherever it is a program, installed or not. A bare `codex` argument of an unknown program is
+a word only where codex's own `text_args` say (`pytest -k codex`, `make codex`), as for agy.
 
 **V34. agy's tree rules apply only where agy can run; dirs and logins always.** `agy_child` in
 unparsed code and `vendor_config` need agy installed (`harness.cli_installed`), or an agy
@@ -520,3 +523,155 @@ A tool call not ended gets the hour, not the 10 minutes: agy runs a call past 10
 background and the model waits on it in silence (142 s for a 150 s `sleep`, probe), so a long
 build or test run is never taken for a hang; the cost is that a hang during such a call, or a
 call announced and never run, is caught at the hour.
+
+## Codex
+
+**C1. Codex sessions run on `codex app-server` over stdio, one per session, under a thin holder;
+not on Codex's daemon.** On codex-cli 0.174.0, the daemon installs a managed copy of Codex per
+CODEX_HOME (411 MB), runs its own updater that outlives `daemon stop`, has analytics on by
+default, and runs one instance per CODEX_HOME, so one per session for the cluster. Its one gain,
+a turn that survives the client's disconnect, is not needed: the holder is the client, and a
+holder that dies ends its app-server. The transport is one class (`codex_holder.Rpc`); a daemon
+socket would replace that class only.
+
+**C2. Each session has its own CODEX_HOME in the cluster home.** Codex's trust, hooks,
+permission profile and catalog are configuration; the session's own CODEX_HOME holds exactly
+the cluster's, and no session can reach it (the cluster home is refused to every session, and
+the profile denies it at OS level too, by both literal and resolved spellings). The user's own
+Codex home (their `CODEX_HOME` as the supervisor had it, else `~/.codex`; `codex.user_codex`) is
+never written: the login is a symlink to it, the catalog a copy of its `models_cache.json` (no
+catalog: `codex_catalog_missing`), and the profile denies it.
+The catalog is rewritten with every model in the `direct` tool mode, so every tool call is
+one hooked, asked call rather than one JS tool.
+
+**C3. Two gates; the approval request is the one that holds.** The hook fails open (exit 1, a
+timeout, garbage) and is skipped when untrusted; the approval policy `untrusted` asks every
+shell command and every patch, with the hook dead too. The holder answers with the guard
+in-process, from the call's full arguments in the rollout, accepting only an explicit allow.
+Each call that ran must have had the holder's accept and a hook allow; the only exemption is
+positive evidence a gate stopped it (the holder declined it and Codex reports it declined).
+A check that fails ends the tools already running (each runs in its own process group,
+which the holder records), kills the app-server's group and pauses the order; the first
+failure recorded is the one kept. Every message's shape is checked once, at the reader
+(`codex_malformed_request`), and an error no handler caught after start pauses too
+(`codex_holder_error`). Limit: with the hook dead, gate 2 still judges each call, but a call it
+allows runs before its missing hook entry is seen (`codex_hook_missing`) at completion.
+
+**C4. An approval request is answered only in its narrowest form.** Accepting a request
+grants what the request asks, which can be more than the call the guard judged (a write root
+for the session, extra permissions, network, an amendment). So a request is declined unless
+every key is one the cluster reads for that method in 0.174.0's schema, no escalation field is
+set, `accept` is offered, and it names an item Codex started in the open turn with the same
+command; the one decision sent is `accept`. The keys belong to the verified version: a new
+one runs only once the self-test passes (C10). Codex proposes an exec-policy amendment on every
+command: tolerated as a proposal, never taken (rejecting it would decline every command).
+
+**C5. A call is judged where Codex runs it, or refused.** The hook's and the request's `cwd` are
+absolute; with a `workdir`, the directory the tree and the workdir make must be that same
+directory (real paths), else the call is refused. Patch paths must be absolute as Codex
+reports them. One helper (`codex.where`) answers for both gates and returns the real path so
+lexical normalization cannot pull a symlinked path back into the tree.
+
+**C6. Both gates guard the same set, as a Claude session's hook does.** The guard inputs are
+the ones every vendor's hook takes (`harness.GUARD_FLAGS`, `CODEX_HOME` included), read once
+by the supervisor when it composes the session (`guard` in launch.json), given to the hook as
+flags and to gate 2 directly, with `CLUSTER_VENDOR=codex`. The variables the guard expands are
+the tool shell's: the shell's environment is pinned (`shell_environment_policy`), its
+excludes built from `VendorFacts.shell_scrub`, and checked with `codex sandbox`. A shell
+`apply_patch` is a patch Codex applies itself: gate 1 reads it in the canonical form only and
+judges each file as a write (`VendorFacts.shell_patch`; anything else is `patch_unreadable`).
+Gate 2 has the hook's 8 s deadline. Both follow the allow-exit protocol: an allow stands only
+by the explicit allow code (`CLUSTER_HOOK_ALLOW_EXIT`) and with every loaded module complete
+(both gates); a hook that exits 0 without deciding is refused.
+
+**C7. The shell sources none of the user's startup files.** The session's config asks for no
+login shell and no shell snapshot, points zsh at an empty `ZDOTDIR`, keeps `BASH_ENV` and `ENV`
+from commands, and the app-server's environment is scrubbed as a Claude session's is. Gate 2
+declines a login bash or sh, which would read `~/.bash_profile`.
+
+**C8. AGENTS.md on Codex: not injected.** Codex does not load an untrusted project's AGENTS.md,
+and the cluster runs every tree untrusted. Injecting it would give text sessions write (a
+worker's commit reaches the reviewer's and lead's trees) developer authority, higher than Codex
+gives a project file and higher than Claude (CLAUDE.md is project memory) or agy (AGENTS.md as
+its rules) give theirs; and reading it in the holder would be a read no guard sees (a symlink
+to a secret). The role note tells the model to read AGENTS.md itself through the guarded
+shell.
+
+**C9. Everything on another thread is a failure.** The holder owns the whole app-server; a
+thread it did not start is one no gate is known to cover. Any notification naming another
+thread but usage and rate limits, and any request for one (declined), fails the session. Agents
+(sub-agents, collab tools) are off by config; with them off, the probe saw no tool that starts
+a thread.
+
+**C10. A version and guard the self-test has not passed blocks turns (`codex_unverified`, which
+pauses).** Two model turns per CLI version and guard (`guard_hash` over `GUARD_SOURCES`, the
+modules that judge a Codex call, cached in `<CLUSTER_HOME>/codex/selftest/<version>-<hash>.json`
+where no session writes; a missing user catalog raises `codex_catalog_missing` instead of
+caching a failure): the version `initialize` reports (whole-token match), the hook trusted by
+hash, an allowed and a denied call, gate 2 alone with the hook disabled (a shell command, an
+`apply_patch` and a `tty` command, each asked and declined, each request tied to its own call
+through the rollout, the terminal one carrying `tty: true`, and no other item of that turn
+unasked), and a resume (checking `initialize` version, `approvalPolicy` and
+`activePermissionProfile`). A line the reader cannot read fails it.
+
+**C11. No model named: Codex's own default, and no dollar figure.** A role whose bundle names a
+Claude model sends no model; the transcript records the model Codex reports. The price table
+has no Codex model, so tokens are shown and the estimate is unknown (null).
+
+**C12. A lead on Codex ends its turns and is woken (`background_wait` false), as on agy;
+a message mid-turn steers the running turn (`turn/steer`, `live_resume` true).** Background
+terminals are cleaned at every turn's end: nothing runs between turns.
+
+**C13. `codex` is a guarded child CLI, and `.codex` a vendor root, for every session.** As for
+`claude` and `agy` (V23): refused in command position, behind wrappers and runners, and named
+in code the guard cannot read; a plain argument of a parsed command is allowed. An unknown
+program's bare `codex` is a word only where codex's `text_args` say, which are agy's (`pytest
+-k codex`, `make codex`): the same allowance, judged by the same code (`guards._text_arg`).
+
+**C14. A pusher's own git dir is writable in the profile; the layout names it, never the
+tree.** `:workspace` keeps the git dir of the directory Codex runs in read-only, so a worker
+cannot commit without a write entry for it. The grant is the layout's
+`clone/.git/worktrees/<task>`: walked from the cluster home's real path with `lstat`, no link
+on it, named exactly by the tree's gitfile, which is read as data, and naming this tree back
+(its `gitdir`, read the same way: git's suffix on a reused name makes `t-1` and `t-12` look
+alike). No git runs in the tree: its config could plant a program. Anything else is
+`codex_tree_tampered`, which pauses. The holder checks the grant again before every input
+and accept, after every call that completed, and at every turn's end.
+That is detection only: the OS grant is fixed for the app-server's life. The guard's refusal
+to replace any component (`git_dir`, `cluster_home`, `write_outside`) is the prevention.
+Rejected: deriving the git dir with `git rev-parse` in the tree. The tree would choose the
+grant, and the holder would run git there with config the tree can plant.
+
+**C15. The hook judges a call where Codex runs it.** On 0.174.0, every call carries an
+absolute `workdir`, and the hook's `cwd` follows it. The hook reads the call's `workdir` from
+the rollout and applies gate 2's `where`. With no call found, only the tree itself is allowed.
+Rejected: requiring the tree itself, which would refuse legitimate `workdir` calls.
+
+**C16. The profile writes only the session's own places; the store stays writable.** The
+cluster home is read-only to Codex's tools, and both cluster-home read entries and vendor-dir
+deny entries name literal and resolved spellings (`_spellings`) so symlinked roots never slip
+past a rule. Writable: the store's files; for every session (all roles), its own temp dir, its
+`TMPDIR` (scrubbed if absent); for a pusher, its own git dir (with `config.worktree`, `gitdir`,
+`commondir`, `hooks` and `info` read-only), in the clone's common git dir `objects`, the
+remote-tracking refs and `FETCH_HEAD`, and the session's own branch ref and reflog as files
+(`<branch>`, `<branch>.lock`, with pruned parent directories recreated safely by `write_home`),
+never the cluster's `work/<id>/` directory. The branch granted is the tree's task's, confirmed
+by the layout and the worktree's `HEAD`, never the store's word alone.
+- Why files, not the directory: with `refs/heads/work/<id>/` writable, t-1 could point t-2's
+  branch at its own commit, and t-2's session would push it. Nothing else stops that: the
+  guard refuses a ref other than the session's own only in the commands it reads, and the
+  pre-push hook checks the pushed ref's name against the worktree, not who advanced it.
+  Claude and agy sessions have no OS profile, so there it is the guard alone; the OS profile
+  closes it for Codex.
+- Rejected: a holder check after every call that no other ref under `work/<id>/` moved
+  (detection after the write), when the OS can refuse the write.
+- `/tmp` stays writable (`:workspace`; a read entry does not narrow it) and is shared; the
+  session's `TMPDIR` is its own.
+- The store stays writable because a session's `cluster` verbs write it with sqlite.
+  So a tool that opens `cluster.db` itself can change any row: another task's or order's
+  state, mail, a pause, and its own session's role, task, branch or cwd, which the
+  supervisor composes the next start from (shared across all vendors). The guard refuses the
+  commands whose text names its path; the OS profile cannot tell a verb from another program.
+  No Codex grant rests on a store field alone (vendors.md 5.1's table). Closing it requires
+  moving the store's writes behind the supervisor, or composing from a record no session can
+  write.
