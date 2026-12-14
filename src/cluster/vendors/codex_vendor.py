@@ -150,6 +150,17 @@ class Codex(Vendor):
         g = guards.context(ident)
         effort = ctx.effort or bundle.roles[role]["effort"]
         model = ctx.model or self.role_model(bundle.roles[role]["model"])
+        role_spec = bundle.roles[role]
+        note = ""
+        if (ctx.validation_contract is not None or ctx.allow_subcluster is not None
+                or ctx.worker_allow_subcluster is not None):
+            effective_allow = harness.resolve_allow_subcluster(role_spec, ctx.allow_subcluster)
+            worker_allow = (ctx.worker_allow_subcluster
+                            if ctx.worker_allow_subcluster is not None
+                            else harness.resolve_allow_subcluster(bundle.roles["worker"]))
+            note = harness.validation_contract_note(
+                role, ctx.validation_contract, effective_allow,
+                worker_allow_subcluster=worker_allow)
         spec = {"vendor": self.name, "role": role, "session_id": ctx.session_id,
                 "cluster_id": g.cluster_id, "cluster_home": ctx.cluster_home,
                 "user_home": ctx.home, "branch": ctx.branch, "cwd": g.own[0],
@@ -159,7 +170,7 @@ class Codex(Vendor):
                 "guard": harness.guard_inputs(os.environ),
                 "model": model if self.check_model(model) else DEFAULT_MODEL,
                 "effort": effort if effort in EFFORTS else "high",
-                "system_prompt": bundle.agents[role].prompt + ROLE_NOTE,
+                "system_prompt": bundle.agents[role].prompt + note + ROLE_NOTE,
                 "dir": str(codex.session_dir(ctx.cluster_home, g.cluster_id, ctx.session_id)),
                 "transcript": str(codex.transcript_path(ctx.cluster_home, g.cluster_id,
                                                         ctx.session_id))}
