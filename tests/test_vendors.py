@@ -29,22 +29,33 @@ def rejected(conn):
 # -- the registry and the Claude adapter
 
 
-def test_registry_runs_claude_and_agy_and_knows_codex():
-    from cluster.vendors import agy
+@pytest.fixture
+def unavailable(monkeypatch):
+    """Codex known but not registered: an install whose code has no adapter for a vendor the
+    store names (every known vendor is registered now)"""
+    monkeypatch.setattr(vendors, "REGISTERED", {k: v for k, v in vendors.REGISTERED.items()
+                                                if k != "codex"})
+
+
+def test_registry_runs_every_known_vendor():
+    from cluster.vendors import agy, codex_vendor
 
     assert vendors.KNOWN == ("claude", "codex", "agy")
-    assert vendors.names() == ("claude", "agy")
+    assert vendors.names() == ("claude", "codex", "agy")
     assert vendors.get(None) is vendors.get("") is vendors.get("claude") is claude.VENDOR
-    assert vendors.get("agy") is agy.VENDOR
+    assert vendors.get("agy") is agy.VENDOR and vendors.get("codex") is codex_vendor.VENDOR
+    with pytest.raises(vendors.UnknownVendor) as e:
+        vendors.get("aider")
+    assert e.value.fields["detail"] == "vendor must be one of claude, codex, agy"
+
+
+def test_a_known_vendor_without_an_adapter_is_not_available(unavailable):
     for name in ("codex",):
         with pytest.raises(vendors.UnknownVendor) as e:
             vendors.get(name)
         assert e.value.error == "unknown_vendor" and "not available yet" in e.value.fields[
             "detail"]
         assert vendors.for_teardown({"vendor": name}) is None
-    with pytest.raises(vendors.UnknownVendor) as e:
-        vendors.get("aider")
-    assert e.value.fields["detail"] == "vendor must be one of claude, agy"
 
 
 def test_the_interface_holds_only_what_the_core_calls():
@@ -112,7 +123,7 @@ def test_push_records_the_vendor_default_claude(cli, conn):
     assert got == {"o-1": "claude", "o-2": "claude"}
 
 
-def test_push_refuses_an_unknown_or_unavailable_vendor(cli, conn):
+def test_push_refuses_an_unknown_or_unavailable_vendor(cli, conn, unavailable):
     for name in ("aider", "codex"):
         code, out = push(cli, f"o-{name}", "--vendor", name)
         assert (code, out["error"]) == (1, "unknown_vendor"), out
@@ -155,7 +166,8 @@ def test_one_effort_rule_and_message_for_push_task_new_and_spawn(cli, conn):
     assert status.DEFAULT_VENDOR == vendors.DEFAULT
 
 
-def test_a_blank_or_unknown_vendor_is_refused_alike_by_client_and_cli(cli, conn, tmp_path):
+def test_a_blank_or_unknown_vendor_is_refused_alike_by_client_and_cli(cli, conn, tmp_path,
+                                                                     unavailable):
     """Review of #64: the same detail from the order file and from the CLI; an unknown
     vendor's refusal names it, as `UnknownVendor` does"""
     with pytest.raises(orderfile.OrderFileError) as client:
@@ -227,7 +239,7 @@ def test_a_version_1_store_migrates_in_place(cluster_home, tmp_path):
     assert schema.migrate(migrated) == schema.SCHEMA_VERSION  # again: nothing to do
 
 
-def test_doctor_expects_every_versions_indexes_and_lists_vendors(tmp_path):
+def test_doctor_expects_every_versions_indexes_and_lists_vendors(tmp_path, unavailable):
     assert "orders_project_state" in doctor.expected_indexes()
     assert "commands_order_verb" in doctor.expected_indexes()
     lines = doctor.vendor_lines({"PATH": str(tmp_path)})
@@ -240,7 +252,8 @@ def test_doctor_expects_every_versions_indexes_and_lists_vendors(tmp_path):
     assert vendors.CLI["claude"] == vendors.get("claude").cli
 
 
-def test_doctor_finds_every_known_cli_and_runs_only_an_available_one(tmp_path, monkeypatch):
+def test_doctor_finds_every_known_cli_and_runs_only_an_available_one(tmp_path, monkeypatch,
+                                                                     unavailable):
     """Review of #64: `cli`/`found` for every known vendor; `--version` only for one this
     install runs, scrubbed; a CLI not available yet is never executed"""
     ran = tmp_path / "ran"
@@ -270,7 +283,7 @@ def test_a_session_takes_its_orders_vendor(conn):
     assert lead["vendor"] == "claude"
 
 
-def test_a_session_of_a_vendor_not_available_is_lost_not_resumed(conn):
+def test_a_session_of_a_vendor_not_available_is_lost_not_resumed(conn, unavailable):
     rows.order(conn, "o-1", "running", cluster_id="k-0000000a")
     rows.session(conn, "s-1", "working", role="lead")
     with db.write(conn):
@@ -289,7 +302,7 @@ def _abandoned_agy(conn):
                      " short_id = 'abc', respawns = ?", (sessions.ABANDONED,))
 
 
-def test_reconcile_ends_an_abandoned_row_of_an_unavailable_vendor(conn):
+def test_reconcile_ends_an_abandoned_row_of_an_unavailable_vendor(conn, unavailable):
     """Teardown uses `vendors.for_teardown`: nothing of agy runs here, so the retry finds
     nothing to stop and the row is `lost`, instead of an error on every tick (no `claude` call
     either: the stub on PATH fails any)"""
@@ -298,7 +311,7 @@ def test_reconcile_ends_an_abandoned_row_of_an_unavailable_vendor(conn):
     assert (d.action, d.state) == ("lost", "lost")
 
 
-def test_stop_paths_never_raise_for_an_unavailable_vendor(conn):
+def test_stop_paths_never_raise_for_an_unavailable_vendor(conn, unavailable):
     _abandoned_agy(conn)
     with db.write(conn):
         conn.execute("UPDATE sessions SET respawns = 0")

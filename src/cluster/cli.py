@@ -50,6 +50,8 @@ GROUPS: dict[str, dict[str, str]] = {
         "hook": "the sessions' hook entry point",
         "agy-hook": "the agy sessions' hook entry point (docs/vendors.md 4)",
         "agy-holder": "<dir>: hold one agy session (agy acp); started by the supervisor",
+        "codex-hook": "the codex sessions' hook entry point (docs/vendors.md 5)",
+        "codex-holder": "<dir>: hold one codex session (app-server); started by the supervisor",
         "client": "the thin client: run | push | unit",
         "ui": "the local status page",
         "upgrade": "install another commit and restart the services; sessions work on",
@@ -98,6 +100,8 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "hook": ("cluster.hook:main", 7),
     "agy-hook": ("cluster.vendors.agy:hook_main", 7),
     "agy-holder": ("cluster.vendors.agy_holder:main", 7),
+    "codex-hook": ("cluster.vendors.codex:hook_main", 7),
+    "codex-holder": ("cluster.vendors.codex_holder:main", 7),
     "supervisor": ("cluster.supervisor:main", 9),
     "client": ("cluster.thin_client:main", 13),
     "ui": ("cluster.ui:main", 14),
@@ -121,7 +125,7 @@ def usage() -> str:
     lines = ["usage: cluster [--version] [--help] <verb> [args...]", ""]
     for title, verbs in GROUPS.items():
         lines.append(f"{title}:")
-        lines += [f"  {verb:<12}{text}" for verb, text in verbs.items()]
+        lines += [f"  {verb:<13}{text}" for verb, text in verbs.items()]
         lines.append("")
     lines.append("Every verb takes --json. Specification: docs/design.md.")
     return "\n".join(lines)

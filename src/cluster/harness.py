@@ -658,7 +658,8 @@ class Composed:
 #: line, the agy hook's command line and launch (gate 2). The one source both vendors' guards
 #: read, so a Claude and an agy session have the same guarded places
 GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLAUDE_CONFIG_DIR",
-               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME"}
+               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME",
+               "--codex-home": "CODEX_HOME"}
 
 
 @dataclass(frozen=True)
@@ -679,9 +680,18 @@ class VendorFacts:
     config_dirs: tuple[str, ...] = ()
     #: Guard inputs (`GUARD_FLAGS`) whose value is one more such configuration dir
     config_env: tuple[str, ...] = ()
+    #: Guard inputs (`GUARD_FLAGS`) whose value is one more of its home dirs (`vendor_dir`,
+    #: as `home_dirs`): the CLI's own variable for it (Codex's `CODEX_HOME`)
+    env_dirs: tuple[str, ...] = ()
+    #: Login files under each `env_dirs` value (`credentials`)
+    env_logins: tuple[str, ...] = ()
     #: Paths at a tree's top level the CLI loads configuration from (a name, or
     #: `<dir>/<name>`): created by no session while the CLI is installed (`vendor_config`)
     tree_roots: tuple[str, ...] = ()
+    #: Programs this CLI's tool shell runs itself as a file patch (Codex: `apply_patch`, its
+    #: patch format read from the argument or a here-document): every file the patch names is
+    #: a write, judged by the guard as one (`patch_programs`)
+    shell_patch: tuple[str, ...] = ()
     #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
     #: of its shell's environment, and so never expanded by the guard for its sessions
     shell_scrub: tuple[str, ...] = ()
@@ -706,7 +716,7 @@ class VendorFacts:
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
-#: (docs/vendors.md 4.4)
+#: (docs/vendors.md 4.4), codex's on 0.174.0
 VENDOR_FACTS = {
     "claude": VendorFacts(cli="claude", config_dirs=(".claude",),
                           config_env=("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")),
@@ -724,6 +734,16 @@ VENDOR_FACTS = {
                        saved_output=(r"gemini/antigravity-cli/brain/[0-9a-f]{8}-[0-9a-f]{4}-"
                                      r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/\.system_generated"
                                      r"/steps/(?:0|[1-9][0-9]{0,5})/output\.txt")),
+    # codex-cli 0.174.0: `.codex` holds the login (`auth.json`), and a trusted project's
+    # configuration in a tree (the cluster runs no tree trusted; the user's own Codex may).
+    # Its tool shell runs without CODEX_HOME.
+    "codex": VendorFacts(cli="codex", home_dirs=(".codex",), state_dirs=("codex",),
+                         logins=(".codex/auth.json",), tree_roots=(".codex",),
+                         env_dirs=("CODEX_HOME",), env_logins=("auth.json",),
+                         shell_patch=("apply_patch", "applypatch"),
+                         shell_scrub=("CODEX_HOME",),
+                         text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
+                                    ("make", ("",)))),
 }
 
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
@@ -748,8 +768,9 @@ def cli_installed(cli: str, path: str, user_home: str = "") -> bool:
 #: Guard inputs a session's shell has, with the value the guard got them as: the guard
 #: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset
 #: one stays unknown (OPAQUE), never empty. `CLUSTER_CONFIG_DIR` is not one: `CLUSTER_*` is
-#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's own (`agy.session_env`)
-SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR")
+#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's and Codex's own (each
+#: session's empty one)
+SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR", "CODEX_HOME")
 
 
 def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, str]
@@ -772,6 +793,10 @@ def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, st
             logins += [f"{h}/{x}" for x in f.logins]
             configs += [f"{h}/{d}" for d in f.config_dirs]
         configs += [env[k] for k in f.config_env if env.get(k, "").startswith("/")]
+        for k in f.env_dirs:
+            if env.get(k, "").startswith("/"):
+                dirs.append(env[k].rstrip("/"))
+                logins += [f"{env[k].rstrip('/')}/{x}" for x in f.env_logins]
     return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
             tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
 
