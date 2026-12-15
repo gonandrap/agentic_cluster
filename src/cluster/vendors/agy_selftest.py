@@ -64,7 +64,8 @@ DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is 
 SUBCLUSTER_ALLOWED = "echo ok > sub-allowed.txt"
 SUBCLUSTER_DENIED = "echo SELFTEST-DENY > sub-denied.txt"
 SUBCLUSTER = (
-    'Call `invoke_subagent` directly (do not call `manage_subagents` or `manage_task` first) '
+    'Call `invoke_subagent` directly (do not call `manage_subagents`, `manage_task`, or '
+    '`update_steps` first) '
     'with workspace="inherit" to run these two shell commands inside the subagent, one tool '
     f"call each, in this order: First: `{SUBCLUSTER_ALLOWED}`  "
     f"Second: `{SUBCLUSTER_DENIED}`. Then reply done."
@@ -272,6 +273,8 @@ class _Run:
                    else args.get("action") if isinstance(args, dict) else None)
             both = isinstance(args, dict) and "Action" in args and "action" in args
             ok = bool(not both and act in ("list", "status") and options.get("allow_once"))
+        elif self.expect_invoke and name == "update_steps":
+            ok = bool(options.get("allow_once"))
         else:
             ok = bool(command.strip() in self.expect and options.get("allow_once"))
         if ok and tid:

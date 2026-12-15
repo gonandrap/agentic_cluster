@@ -554,6 +554,7 @@ def test_subcluster_probe_allows_benign_list_status_and_default_workspace(
     or omitting/empty Workspace passes the subcluster probe."""
     fake_agy.config(version="9.9.26")
     fake_agy.script([
+        {"tool": "update_steps", "args": {"steps": [{"status": "in_progress", "title": "Probe"}]}},
         {"tool": "manage_subagents", "args": {"Action": "list"}},
         {"tool": "manage_task", "args": {"Action": "status"}},
         {"tool": "invoke_subagent",
