@@ -531,3 +531,69 @@ def test_codex_compose_injects_validation_contract_note_for_mode_a(cluster_home)
         settings_path=str(cluster_home / "s.json"))
     assert "## Validation contract" not in v.compose(bundle, "worker", bare).settings[
         "system_prompt"]
+
+
+def test_selftest_surfaces_turn_completed_failure_and_error_notifications(
+        cluster_home, fake_codex):
+    """When Codex fails a turn (e.g. modelNotFound or usageLimitExceeded), codex_selftest
+    must report the turn's actual error instead of 'the allowed call did not run'"""
+    fake_codex.config(version="0.175.0")
+    fake_codex.script([
+        {"error_note": {"codexErrorInfo": "modelNotFound",
+                        "message": "The 'gpt-6.3-astra' model is not supported"},
+         "willRetry": False},
+        {"end": {"status": "failed",
+                 "error": {"codexErrorInfo": "modelNotFound",
+                           "message": "The 'gpt-6.3-astra' model is not supported"}}},
+    ])
+    why = codex_selftest.run(os.environ, "0.175.0")
+    assert why is not None
+    assert "turn failed" in why and "modelNotFound" in why and "gpt-6.3-astra" in why, why
+
+    # Error notification alone (when turn/completed carries status=failed and error=None)
+    fake_codex.script([
+        {"error_note": {"codexErrorInfo": "usageLimitExceeded",
+                        "message": "You hit your usage limit"},
+         "willRetry": False},
+        {"end": {"status": "failed", "error": None}},
+    ])
+    why2 = codex_selftest.run(os.environ, "0.175.0")
+    assert why2 is not None
+    assert "turn failed" in why2 and "usageLimitExceeded" in why2, why2
+
+    # Transient willRetry=True error on a turn that succeeds does not fail the self-test
+    fake_codex.script(
+        [{"error_note": {"message": "transient retry"}, "willRetry": True}, *_ALLOWED_TURN],
+        DEAD_TURN)
+    assert codex_selftest.run(os.environ, "0.175.0") is None
+
+
+def test_selftest_and_doctor_handle_mismatched_user_models_cache(cluster_home, fake_codex):
+    """When ~/.codex/models_cache.json has a mismatched client_version (managed daemon),
+    doctor reports the mismatch before caching, codex_selftest.verify() refreshes into
+    <CLUSTER_HOME>/codex/catalog/<version>.json and passes, and doctor then reports cached"""
+    user_cache = Path(os.environ["HOME"]) / ".codex" / codex.MODELS_CACHE
+    user_cache.write_text(json.dumps({
+        "client_version": "0.177.4",
+        "models": [{"slug": "gpt-daemon-only", "tool_mode": "code_mode_only"}]}))
+    fake_codex.config(version="0.175.0", model_list=[
+        {"slug": "gpt-0175", "tool_mode": "code_mode_only"}])
+
+    before = V.doctor(os.environ)["models_cache"]
+    assert "version mismatch" in before and "0.177.4" in before and "0.175.0" in before, before
+
+    fake_codex.script(_ALLOWED_TURN, DEAD_TURN)
+    assert codex_selftest.gate(os.environ, cluster_home) is None
+    assert codex.catalog_file(codex.codex_root(cluster_home), "0.175.0").is_file()
+
+    after = V.doctor(os.environ)["models_cache"]
+    assert "cached for 0.175.0" in after and "0.177.4" in after, after
+
+
+def test_codex_selftest_cli_main(cluster_home, fake_codex, capsys):
+    fake_codex.config(version="0.175.0")
+    fake_codex.script(_ALLOWED_TURN, DEAD_TURN)
+    rc = codex_selftest.main()
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"version": "0.175.0", "passed": True, "detail": None}

@@ -664,7 +664,8 @@ class Holder(holder.Base):
         self.verify()
         home = codex.codex_home(self.d)
         try:
-            codex.write_home(home, s, codex.hooks_json(s))
+            codex.write_home(home, s, codex.hooks_json(s),
+                             version=self.version, env=os.environ)
             self.grant = codex.own_git_dir(s)  # the profile's: checked again every turn
         except holder.HolderError as e:
             raise Failure(e.code, e.detail) from None

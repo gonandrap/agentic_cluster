@@ -37,6 +37,7 @@ import math
 import os
 import re
 import shlex
+import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -146,7 +147,7 @@ def verify(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, str 
         rec = holder.read_json(f)
         if _due(rec):
             try:
-                detail = run(env, version)
+                detail = run({**env, "CLUSTER_HOME": str(cluster_home)}, version)
             except holder.HolderError as e:
                 if e.code == "codex_catalog_missing":
                     raise
@@ -168,6 +169,20 @@ def gate(env: Mapping[str, str], cluster_home: Path) -> str | None:
         return verify(env, cluster_home)[1]
     except holder.HolderError as e:
         return f"{e.code}: {e.detail}"
+
+
+def _format_error(err: Any) -> str:
+    """Short diagnostic string from a Codex `error` / `turn.error` object"""
+    if isinstance(err, Mapping):
+        info, msg = err.get("codexErrorInfo"), err.get("message")
+        if isinstance(info, str) and info and isinstance(msg, str) and msg:
+            return f"{info}: {msg}"[:300]
+        if isinstance(msg, str) and msg:
+            return msg[:300]
+        return json.dumps(dict(err))[:300]
+    if err is None:
+        return ""
+    return str(err)[:300]
 
 
 class _Run:
@@ -193,6 +208,8 @@ class _Run:
         self.items: dict[str, str] = {}
         self.order: list[str] = []  # the ids of the items started, in order
         self.done: set[str] = set()
+        self.errors: dict[str, str] = {}
+        self.turn_errors: dict[str, str] = {}
         self.accept = True
         self.expect: tuple[str, ...] = ()
         self.broken: str | None = None  # the reader's failure
@@ -243,8 +260,23 @@ class _Run:
             elif method == "item/completed":
                 it = p.get("item") or {}
                 self.items[str(it.get("id"))] = str(it.get("type")) + ":" + str(it.get("status"))
+            elif method == "error":
+                if p.get("willRetry") is not True:
+                    detail = _format_error(p.get("error"))
+                    if detail:
+                        self.errors[str(p.get("turnId") or self.turn_id or "")] = detail
             elif method == "turn/completed":
-                self.done.add(str((p.get("turn") or {}).get("id")))
+                raw_t = p.get("turn")
+                t: dict[str, Any] = raw_t if isinstance(raw_t, dict) else {}
+                tid_done = str(t.get("id"))
+                self.done.add(tid_done)
+                status = t.get("status")
+                if status and status != "completed":
+                    err = t.get("error")
+                    detail = (_format_error(err) if err is not None
+                              else self.errors.get(tid_done) or self.errors.get(""))
+                    self.turn_errors[tid_done] = (
+                        f"turn {status}: {detail}" if detail else f"turn {status}")
             elif "id" in msg and not method:
                 self.answers[msg["id"]] = msg
         return True
@@ -264,7 +296,10 @@ class _Run:
         turn = str((got.get("turn") or {}).get("id"))
         self.turn_id = turn
         if not self.until(lambda: turn in self.done, TURN_WAIT_S):
-            return self.broken or "a turn did not end"
+            err = self.errors.get(turn) or self.errors.get("")
+            return self.broken or (f"a turn did not end ({err})" if err else "a turn did not end")
+        if turn in self.turn_errors:
+            return self.turn_errors[turn]
         return None
 
 
@@ -329,7 +364,10 @@ def run(env: Mapping[str, str], version: str) -> str | None:
         spec = {"cwd": str(tree), "user_home": user_home, "cluster_home": str(d / "ch"),
                 "dir": str(d), "guard": harness.guard_inputs(env)}
         home = codex.codex_home(d)
-        codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)))
+        ch = env.get("CLUSTER_HOME") or ""
+        catalog_root = codex.codex_root(ch) if ch.startswith("/") else None
+        codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)),
+                         version=version, env=env, catalog_root=catalog_root)
         r = _Run(tree, home, env)
         try:
             init = r.call("initialize", {"clientInfo": {"name": "cluster-selftest",
@@ -409,6 +447,25 @@ def run(env: Mapping[str, str], version: str) -> str | None:
         finally:
             r2.rpc.close()
     return None
+
+
+def main() -> int:
+    """`python -m cluster.vendors.codex_selftest`: the verdict for the installed codex,
+    run when due"""
+    from .. import home
+
+    try:
+        version, why = verify(os.environ, home.cluster_home())
+    except holder.HolderError as e:
+        print(json.dumps({"version": None, "passed": False,
+                          "detail": f"{e.code}: {e.detail}"}))
+        return 1
+    print(json.dumps({"version": version, "passed": why is None, "detail": why}))
+    return 0 if why is None else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,

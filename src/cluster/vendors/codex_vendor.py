@@ -113,12 +113,13 @@ class Codex(Vendor):
         from .. import home
         from .codex_selftest import guard_hash, state
 
-        version, rec = state(env, Path(_home(env) or home.cluster_home()))
+        ch = Path(_home(env) or home.cluster_home())
+        version, rec = state(env, ch)
         verdict = ("not run" if not rec else "passed" if rec.get("passed")
                    else f"failed: {rec.get('detail')}")
         return {"verified_version": VERIFIED_VERSION, "selftest": verdict,
                 "selftest_version": version, "selftest_guard": guard_hash(),
-                "models_cache": catalog_state(env)}
+                "models_cache": catalog_state(env, version=version, cluster_home=ch)}
 
     def check_model(self, model: str) -> bool:
         return MODEL_NAME.fullmatch(model) is not None
@@ -279,14 +280,17 @@ class Codex(Vendor):
             raise self._failed(e.code, e.detail) from None
 
 
-def catalog_state(env: Mapping[str, str]) -> str:
+def catalog_state(env: Mapping[str, str], *, version: str | None = None,
+                  cluster_home: Path | None = None) -> str:
     """The user's `models_cache.json` as a session would copy it (`CODEX_HOME` when an
-    absolute path, else `~/.codex`): `<n> models`, or why not"""
+    absolute path, else `~/.codex`): `<n> models`, or why not (including version mismatch
+    against the installed CLI and cluster-cached status)"""
     user_home = env.get("HOME") or str(Path.home())
     users = codex.user_codex({"user_home": user_home, "guard": harness.guard_inputs(env)})
     path = users / codex.MODELS_CACHE
     try:
-        raw = json.loads(path.read_text())["models"]
+        cache = json.loads(path.read_text())
+        raw = cache["models"]
     except (OSError, ValueError, KeyError, TypeError) as e:
         return f"missing: {type(e).__name__} (run `codex` once so it writes its model catalog)"
     if not isinstance(raw, list):
@@ -294,6 +298,14 @@ def catalog_state(env: Mapping[str, str]) -> str:
     models = [m for m in raw if isinstance(m, dict)]
     if not models:
         return "missing: no model (run `codex` once so it writes its model catalog)"
+    cache_ver = cache.get("client_version") if isinstance(cache, Mapping) else None
+    if version and isinstance(cache_ver, str) and cache_ver and cache_ver != version:
+        root = codex.codex_root(cluster_home or _home(env))
+        cached = codex.cached_catalog(root, users, version, env)
+        if cached is not None:
+            return f"{len(cached)} models (cached for {version}; user cache is {cache_ver})"
+        return (f"{len(models)} models (version mismatch: cache is {cache_ver}, "
+                f"cli is {version}; will refresh on start)")
     return f"{len(models)} models"
 
 
