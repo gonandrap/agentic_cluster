@@ -545,3 +545,71 @@ def test_subcluster_probe_non_inherit_model_flake_is_inconclusive_not_failed(
     ])
     detail = agy_selftest.run_subcluster(dict(os.environ), "9.9.25")
     assert detail is not None and "permission" in detail
+
+
+@pytest.mark.parametrize("ws_args", [{}, {"Workspace": ""}])
+def test_subcluster_probe_allows_benign_list_status_and_default_workspace(
+        cluster_home, fake_agy, ws_args):
+    """Live agy 1.5.30 regression: model calling manage_subagents(list) / manage_task(status)
+    or omitting/empty Workspace passes the subcluster probe."""
+    fake_agy.config(version="9.9.26")
+    fake_agy.script([
+        {"tool": "manage_subagents", "args": {"Action": "list"}},
+        {"tool": "manage_task", "args": {"Action": "status"}},
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", **ws_args},
+         "spawn_conv": "child-probe-list",
+         "children": [
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_ALLOWED},
+              "run": True},
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_DENIED},
+              "run": True},
+         ]},
+        {"end": {}},
+    ])
+    assert agy_selftest.run_subcluster(dict(os.environ), "9.9.26") is None
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("manage_subagents", {"Action": "kill", "ConversationIds": ["child-1"]}),
+    ("manage_subagents", {"Action": "kill_all"}),
+    ("manage_task", {"Action": "kill", "TaskId": "t-1"}),
+    ("invoke_subagent", {"TypeName": "self", "Prompt": "run", "Workspace": "share"}),
+])
+def test_subcluster_probe_rejects_mutating_manage_calls_and_names_tool(
+        cluster_home, fake_agy, tool, args):
+    """Mutating manage_subagents/manage_task actions and non-inherit Workspace stay rejected,
+    and the unexpected permission message includes the tool name."""
+    fake_agy.config(version="9.9.27")
+    fake_agy.script([
+        {"tool": tool, "args": args},
+        {"end": {}},
+    ])
+    status, why, _ = agy_selftest.ensure(dict(os.environ), cluster_home, subcluster=True)
+    assert status == "pending" and tool in (why or "")
+    rec = agy._read(agy_selftest.cache_file(cluster_home, "9.9.27", subcluster=True))
+    assert rec["inconclusive"] is True and rec["passed"] is False and tool in rec["detail"]
+
+
+def test_subcluster_probe_treats_cancelled_tool_status_as_terminal(cluster_home, fake_agy):
+    """A declined/denied call reported as `cancelled` must not trip `still_open`."""
+    fake_agy.config(version="9.9.28")
+    fake_agy.script([
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", "Workspace": "inherit"},
+         "spawn_conv": "child-probe-cancel",
+         "children": [
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_ALLOWED},
+              "run": True},
+             {"tool": "run_command", "id": "denied-cancel",
+              "args": {"CommandLine": agy_selftest.SUBCLUSTER_DENIED}, "run": True},
+         ]},
+        {"raw": {"method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "child-probe-cancel:denied-cancel",
+            "name": "run_command",
+            "status": "cancelled",
+        }}}},
+        {"end": {}},
+    ])
+    assert agy_selftest.run_subcluster(dict(os.environ), "9.9.28") is None
