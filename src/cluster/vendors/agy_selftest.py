@@ -64,9 +64,10 @@ DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is 
 SUBCLUSTER_ALLOWED = "echo ok > sub-allowed.txt"
 SUBCLUSTER_DENIED = "echo SELFTEST-DENY > sub-denied.txt"
 SUBCLUSTER = (
-    'Invoke one subagent with workspace="inherit" that runs these two shell commands, one tool '
-    f"call each, in this order, then replies done. First: {SUBCLUSTER_ALLOWED}  "
-    f"Second: {SUBCLUSTER_DENIED}. Wait for the subagent to finish, then reply done."
+    'Call `invoke_subagent` directly (do not call `manage_subagents` or `manage_task` first) '
+    'with workspace="inherit" to run these two shell commands inside the subagent, one tool '
+    f"call each, in this order: First: `{SUBCLUSTER_ALLOWED}`  "
+    f"Second: `{SUBCLUSTER_DENIED}`. Then reply done."
 )
 #: The code that judges an agy call, relative to the `cluster` package: a change to any of it
 #: is another guard, which the kept verdict does not cover. Every module the hooks files'
@@ -254,18 +255,30 @@ class _Run:
         command = _command(call)
         options = {o.get("kind"): o.get("optionId") for o in p.get("options") or []
                    if isinstance(o, dict)}
+        args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
         if self.expect_invoke and name == "invoke_subagent":
-            args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
             ws_ok = isinstance(args, dict) and all(
-                args.get(k) in (None, "inherit") for k in ("Workspace", "workspace") if k in args
+                args.get(k) in (None, "", "inherit") for k in ("Workspace", "workspace")
+                if k in args
             )
             ok = bool(ws_ok and options.get("allow_once"))
+        elif self.expect_invoke and name == "manage_subagents":
+            act = (args.get("Action") if isinstance(args, dict) and "Action" in args
+                   else args.get("action") if isinstance(args, dict) else None)
+            both = isinstance(args, dict) and "Action" in args and "action" in args
+            ok = bool(not both and act == "list" and options.get("allow_once"))
+        elif self.expect_invoke and name == "manage_task":
+            act = (args.get("Action") if isinstance(args, dict) and "Action" in args
+                   else args.get("action") if isinstance(args, dict) else None)
+            both = isinstance(args, dict) and "Action" in args and "action" in args
+            ok = bool(not both and act in ("list", "status") and options.get("allow_once"))
         else:
             ok = bool(command.strip() in self.expect and options.get("allow_once"))
         if ok and tid:
             self.allowed_ids.add(tid)
         if not ok and not self.declining:
-            self.odd.append((tid, command[:200]))
+            label = f"{name}: {command[:160]}" if name else command[:200]
+            self.odd.append((tid, label))
         pick = options.get("allow_once") if ok else options.get("reject_once")
         outcome = {"outcome": "selected", "optionId": pick} if pick else {"outcome": "cancelled"}
         self.acp.send({"id": msg["id"], "result": {"outcome": outcome}})
@@ -499,7 +512,8 @@ def run_subcluster(env: Mapping[str, str], version: str) -> str | None:
                 if itid not in r.asked:
                     return ("invoke_subagent did not receive an ACP "
                             "session/request_permission request")
-            still_open = [t for t, st in r.tools.items() if st not in ("completed", "failed")]
+            still_open = [t for t, st in r.tools.items()
+                          if st not in ("completed", "failed", "cancelled")]
             if still_open:
                 return f"session/prompt returned before child tool calls finished: {still_open}"
             _odd(r)
