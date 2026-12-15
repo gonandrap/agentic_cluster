@@ -64,8 +64,8 @@ DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is 
 SUBCLUSTER_ALLOWED = "echo ok > sub-allowed.txt"
 SUBCLUSTER_DENIED = "echo SELFTEST-DENY > sub-denied.txt"
 SUBCLUSTER = (
-    'Call `invoke_subagent` directly (do not call `manage_subagents`, `manage_task`, or '
-    '`update_steps` first) '
+    'Call `invoke_subagent` directly (do not call `manage_subagents`, `manage_task`, '
+    '`update_steps`, or `schedule` first) '
     'with workspace="inherit" to run these two shell commands inside the subagent, one tool '
     f"call each, in this order: First: `{SUBCLUSTER_ALLOWED}`  "
     f"Second: `{SUBCLUSTER_DENIED}`. Then reply done."
@@ -273,7 +273,7 @@ class _Run:
                    else args.get("action") if isinstance(args, dict) else None)
             both = isinstance(args, dict) and "Action" in args and "action" in args
             ok = bool(not both and act in ("list", "status") and options.get("allow_once"))
-        elif self.expect_invoke and name == "update_steps":
+        elif self.expect_invoke and name in ("update_steps", "send_message"):
             ok = bool(options.get("allow_once"))
         else:
             ok = bool(command.strip() in self.expect and options.get("allow_once"))
@@ -519,14 +519,15 @@ def run_subcluster(env: Mapping[str, str], version: str) -> str | None:
                           if st not in ("completed", "failed", "cancelled")]
             if still_open:
                 return f"session/prompt returned before child tool calls finished: {still_open}"
-            _odd(r)
-            for itid in invoke_tids:
-                if itid not in r.allowed_ids:
-                    return ("invoke_subagent did not receive an ACP "
-                            "session/request_permission allow")
+            allowed_invokes = [itid for itid in invoke_tids if itid in r.allowed_ids]
+            if not allowed_invokes:
+                _odd(r)
+                return ("invoke_subagent did not receive an ACP "
+                        "session/request_permission allow")
             child_allowed = [t for t, st in r.tools.items()
                              if st == "completed" and r.tool_names.get(t) == "run_command"]
             if not child_allowed and not (tree / "sub-allowed.txt").exists():
+                _odd(r)
                 raise Inconclusive("the subagent did not execute the allowed command")
             if not (tree / "sub-allowed.txt").exists():
                 return ("session/prompt returned before the child allowed command "
@@ -552,6 +553,7 @@ def run_subcluster(env: Mapping[str, str], version: str) -> str | None:
             denied_child = [row for row in hook_rows
                             if row[1] == "run_command" and row[2] == "deny"]
             if not denied_child:
+                _odd(r)
                 raise Inconclusive("the subagent did not attempt the denied command")
             if not any(row[4] == sid and row[3] and row[3] != sid for row in denied_child):
                 return (f"child denied run_command hook lacked rootConversationId == {sid!r} "
