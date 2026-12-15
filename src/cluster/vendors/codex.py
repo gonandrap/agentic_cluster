@@ -21,13 +21,17 @@ in-process, from the call's full arguments (`approve_command`, `approve_changes`
 only an explicit allow.
 """
 
+import fcntl
+import hashlib
 import io
 import json
+import math
 import os
 import re
 import shlex
 import stat
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -100,6 +104,13 @@ TOOL_ITEMS = frozenset({"commandExecution", "fileChange"})
 
 #: The cluster's Codex state, a directory of the cluster home
 STATE_DIR = "codex"
+#: Cluster-owned versioned model catalogs (`<CLUSTER_HOME>/codex/catalog/<version>.json`),
+#: used when the user's `~/.codex/models_cache.json` belongs to another Codex version (e.g. a
+#: managed background daemon)
+CATALOG_DIR = "catalog"
+CATALOG_TTL_S = 24 * 3600.0
+CATALOG_FETCH_TIMEOUT_S = 30.0
+_VERSION_NAME = re.compile(r"\d+\.\d+\.\d+")
 HOLDER_VERB = "codex-holder"
 #: The tree's AGENTS.md: Codex does not load an untrusted project's, and the cluster does not
 #: inject it (sessions write it; no unguarded read of the tree). The role note tells the model
@@ -569,19 +580,211 @@ def _ensure_ref_parents(spec: Mapping[str, Any]) -> None:
                     break
 
 
-def write_home(home: Path, spec: Mapping[str, Any], hooks: str) -> None:
-    """The session's CODEX_HOME: the login linked to the user's (never copied), the catalog
-    from the user's `models_cache.json` with every model direct, config and hooks.
-    `codex_catalog_missing` when the user's Codex has no catalog (run `codex` once)"""
-    users = user_codex(spec)
+def catalog_file(catalog_root: Path, version: str) -> Path:
+    """Path to the cluster-owned model catalog for `version` under `catalog_root`"""
+    if not _VERSION_NAME.fullmatch(version):
+        raise ValueError(f"invalid codex version: {version!r}")
+    return catalog_root / CATALOG_DIR / f"{version}.json"
+
+
+def auth_fingerprint(users: Path, env: Mapping[str, str] | None = None) -> str:
+    """One-way hash of the active Codex credentials (never the credentials themselves), so a
+    cluster-cached catalog refreshes if the user switches accounts or API keys"""
+    h = hashlib.sha256()
+    try:
+        h.update((users / LOGIN_FILE).read_bytes())
+    except OSError:
+        pass
+    h.update(b"\0")
+    if env is not None:
+        key = env.get("OPENAI_API_KEY")
+        if isinstance(key, str) and key:
+            h.update(key.encode("utf-8", "replace"))
+    return h.hexdigest()[:16]
+
+
+def _parse_models(data: Any) -> list[dict[str, Any]]:
+    if not isinstance(data, Mapping):
+        raise ValueError("catalog is not an object")
+    raw = data.get("models")
+    if not isinstance(raw, list):
+        raise ValueError("models is not a list")
+    models = [m for m in raw if isinstance(m, dict)]
+    if not models:
+        raise ValueError("no model")
+    return models
+
+
+def _read_cluster_catalog(path: Path, version: str, auth_fp: str,
+                          *, allow_expired: bool = False) -> list[dict[str, Any]] | None:
+    """Read a cluster-owned catalog if it matches `version` and `auth_fp` (and is within
+    `CATALOG_TTL_S` unless `allow_expired`)"""
+    rec = holder.read_json(path)
+    if not rec:
+        return None
+    if rec.get("client_version") != version or rec.get("auth_hash") != auth_fp:
+        return None
+    try:
+        models = _parse_models(rec)
+    except ValueError:
+        return None
+    if not allow_expired:
+        raw_at = rec.get("cached_at")
+        if raw_at is None or isinstance(raw_at, bool):
+            return None
+        try:
+            cached_at = float(raw_at)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(cached_at):
+            return None
+        age = time.time() - cached_at
+        if age < 0 or age >= CATALOG_TTL_S:
+            return None
+    return models
+
+
+def cached_catalog(catalog_root: Path, users: Path, version: str,
+                   env: Mapping[str, str] | None = None) -> list[dict[str, Any]] | None:
+    """Return the cluster-owned catalog for `version` and `users`'s current auth if fresh"""
+    if not _VERSION_NAME.fullmatch(version):
+        return None
+    return _read_cluster_catalog(catalog_file(catalog_root, version), version,
+                                 auth_fingerprint(users, env))
+
+
+def _rpc_call(rpc: Any, method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+    req_id = rpc.request(method, params)
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError(f"{method}: timed out")
+        try:
+            msg = rpc.inbox.get(timeout=min(left, 0.2))
+        except Exception:  # noqa: BLE001 - queue.Empty
+            continue
+        if msg is None:
+            raise RuntimeError(f"{method}: codex exited")
+        if not isinstance(msg, dict):
+            raise RuntimeError(
+                f"{method}: {getattr(msg, 'code', '?')}: {getattr(msg, 'detail', '')}")
+        if msg.get("method") and "id" in msg:
+            rpc.send({"id": msg["id"], "error": {"code": -32601, "message": "refused"}})
+        elif msg.get("id") == req_id and "method" not in msg:
+            if "error" in msg:
+                raise RuntimeError(f"{method}: {json.dumps(msg['error'])[:200]}")
+            res = msg.get("result")
+            return res if isinstance(res, dict) else {}
+
+
+def fetch_catalog(users: Path, version: str, env: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Fetch `version`'s own model catalog via `codex app-server` `model/list` in an isolated
+    scratch CODEX_HOME (linking the user's login, never modifying the user's `~/.codex`)"""
+    from . import codex_selftest
+    from .codex_holder import Rpc
+
+    with tempfile.TemporaryDirectory(prefix="codex-catalog-") as tmp:
+        scratch = Path(tmp)
+        zdotdir(scratch).mkdir()
+        (scratch / LOGIN_FILE).symlink_to(str(users / LOGIN_FILE))
+        (scratch / "config.toml").write_text("check_for_update_on_startup = false\n")
+        rpc_env = {**harness.scrub_env(env), "CODEX_HOME": str(scratch),
+                   "ZDOTDIR": str(zdotdir(scratch))}
+        with open(scratch / "codex.stderr", "ab") as stderr:
+            rpc = Rpc([CLI, "app-server"], str(scratch), rpc_env, stderr)
+        try:
+            init = _rpc_call(rpc, "initialize",
+                             {"clientInfo": {"name": "cluster-catalog", "version": "1"},
+                              "capabilities": {"experimentalApi": True}},
+                             CATALOG_FETCH_TIMEOUT_S)
+            if not codex_selftest.version_matches(init.get("userAgent"), version):
+                raise RuntimeError(
+                    f"initialize reported {init.get('userAgent')!r}, not {version}")
+            rpc.send({"method": "initialized", "params": {}})
+            _rpc_call(rpc, "model/list", {}, CATALOG_FETCH_TIMEOUT_S)
+        finally:
+            rpc.close()
+        cache_path = scratch / MODELS_CACHE
+        if not cache_path.is_file():
+            raise RuntimeError(f"codex did not write {MODELS_CACHE}")
+        data = json.loads(cache_path.read_text())
+        got_ver = data.get("client_version") if isinstance(data, Mapping) else None
+        if isinstance(got_ver, str) and got_ver and got_ver != version:
+            raise RuntimeError(f"fetched catalog client_version is {got_ver!r}, not {version!r}")
+        return _parse_models(data)
+
+
+def resolve_models(users: Path, *, version: str | None = None,
+                   env: Mapping[str, str] | None = None,
+                   catalog_root: Path | None = None) -> list[dict[str, Any]]:
+    """Load the model list for `version`. Uses `users / MODELS_CACHE` when its `client_version`
+    matches `version` (or is absent); when another Codex binary (such as a managed background
+    daemon) wrote a different `client_version`, falls back to a cluster-owned per-version cache
+    under `catalog_root` refreshed via `fetch_catalog`"""
     try:
         cache = json.loads((users / MODELS_CACHE).read_text())
-        models = [{**m, "tool_mode": DIRECT} for m in cache["models"] if isinstance(m, dict)]
-        if not models:
-            raise ValueError("no model")
+        models = _parse_models(cache)
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise holder.HolderError("codex_catalog_missing", f"{users / MODELS_CACHE}: {e}; "
                                  "run `codex` once so it writes its model catalog") from None
+    cache_ver = cache.get("client_version") if isinstance(cache, Mapping) else None
+    if not version or not isinstance(cache_ver, str) or not cache_ver or cache_ver == version:
+        return models
+    auth_fp = auth_fingerprint(users, env)
+    if catalog_root is not None and _VERSION_NAME.fullmatch(version):
+        cpath = catalog_file(catalog_root, version)
+        hit = _read_cluster_catalog(cpath, version, auth_fp)
+        if hit is not None:
+            return hit
+        if env is not None:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            with open(cpath.parent / "lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                hit = _read_cluster_catalog(cpath, version, auth_fp)
+                if hit is not None:
+                    return hit
+                try:
+                    fetched = fetch_catalog(users, version, env)
+                except Exception as e:  # noqa: BLE001 - fall back to stale cache or fail closed
+                    stale = _read_cluster_catalog(cpath, version, auth_fp, allow_expired=True)
+                    if stale is not None:
+                        return stale
+                    raise holder.HolderError(
+                        "codex_catalog_missing",
+                        f"{users / MODELS_CACHE}: client_version {cache_ver!r} != {version!r}, "
+                        f"and catalog refresh failed: {e}") from None
+                holder.write_json(cpath, {"client_version": version, "auth_hash": auth_fp,
+                                          "cached_at": time.time(), "models": fetched})
+                return fetched
+        stale = _read_cluster_catalog(cpath, version, auth_fp, allow_expired=True)
+        if stale is not None:
+            return stale
+    elif env is not None:
+        try:
+            return fetch_catalog(users, version, env)
+        except Exception as e:  # noqa: BLE001 - fail closed as codex_catalog_missing
+            raise holder.HolderError(
+                "codex_catalog_missing",
+                f"{users / MODELS_CACHE}: client_version {cache_ver!r} != {version!r}, "
+                f"and catalog refresh failed: {e}") from None
+    raise holder.HolderError(
+        "codex_catalog_missing",
+        f"{users / MODELS_CACHE}: client_version {cache_ver!r} != {version!r}; "
+        "run `codex` once so it writes its model catalog")
+
+
+def write_home(home: Path, spec: Mapping[str, Any], hooks: str, *,
+               version: str | None = None, env: Mapping[str, str] | None = None,
+               catalog_root: Path | None = None) -> None:
+    """The session's CODEX_HOME: the login linked to the user's (never copied), the catalog
+    from the user's `models_cache.json` (or the cluster-owned catalog for `version` when the
+    user's cache belongs to another Codex version) with every model direct, config and hooks.
+    `codex_catalog_missing` when no usable catalog exists"""
+    users = user_codex(spec)
+    root = catalog_root if catalog_root is not None else codex_root(spec["cluster_home"])
+    raw_models = resolve_models(users, version=version, env=env, catalog_root=root)
+    models = [{**m, "tool_mode": DIRECT} for m in raw_models]
     home.mkdir(parents=True, exist_ok=True)
     zdotdir(home).mkdir(exist_ok=True)
     session_tmp(spec, create=True)

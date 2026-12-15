@@ -65,6 +65,7 @@ class Server:
         self.started: dict[str, dict[str, Any]] = {}
         self.requests: list[tuple[dict[str, Any], str | None, bool]] = []
         self.done: set[str] = set()
+        self.turn_errors: dict[str, str] = {}
         self.turn_id: str | None = None
 
     def pump(self, done: Any, wait: float) -> bool:
@@ -98,7 +99,15 @@ class Server:
                 it = p.get("item") or {}
                 self.started[str(it.get("id"))] = it
             elif method == "turn/completed":
-                self.done.add(str((p.get("turn") or {}).get("id")))
+                raw_t = p.get("turn")
+                t: dict[str, Any] = raw_t if isinstance(raw_t, dict) else {}
+                tid_done = str(t.get("id"))
+                self.done.add(tid_done)
+                status = t.get("status")
+                if status and status != "completed":
+                    detail = codex_selftest._format_error(t.get("error"))
+                    self.turn_errors[tid_done] = (
+                        f"turn {status}: {detail}" if detail else f"turn {status}")
             elif "id" in msg and not method:
                 self.answers[msg["id"]] = msg
         return True
@@ -164,9 +173,10 @@ def main(argv: list[str]) -> int:
         spec = {"cwd": str(tree), "user_home": str(real_home), "cluster_home": str(d / "ch"),
                 "dir": str(d), "guard": {"CODEX_HOME": str(user / ".codex")}}
         home = codex.codex_home(d)
-        codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)))
-        print(f"scratch: {root}", flush=True)
         version = codex_vendor.VENDOR.version(dict(os.environ))
+        codex.write_home(home, spec, codex.hooks_json(None, selftest=str(d)),
+                         version=version, env=os.environ)
+        print(f"scratch: {root}", flush=True)
         verdict("version", version == codex_vendor.VERIFIED_VERSION,
                 f"codex --version {version}; verified on {codex_vendor.VERIFIED_VERSION}")
         s = Server(tree, home)
@@ -198,7 +208,8 @@ def main(argv: list[str]) -> int:
         turn = s.turn(tid, TURN1)
         turns += 1
         ended = s.pump(lambda: turn in s.done, 300)
-        verdict("turn 1 ended", ended, turn)
+        verdict("turn 1 ended", ended and turn not in s.turn_errors,
+                s.turn_errors.get(turn, turn))
         env = (tree / "env.txt").read_text().strip() if (tree / "env.txt").exists() else None
         verdict("the shell reads no user startup file (ZDOTDIR the session's, no BASH_ENV/ENV)",
                 None if env is None else env == f"Z={codex.zdotdir(home)} B= E=", env)

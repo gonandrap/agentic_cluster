@@ -804,3 +804,100 @@ def test_a_user_codex_home_is_guarded_for_every_session(cluster_home, tmp_path):
         assert r is not None and r.rule == "credentials", (vendor, r)
         r = guards.decide("Read", {"file_path": f"{user}/sessions/x.jsonl"}, ctx).refusal
         assert r is not None and r.rule == "vendor_dir", (vendor, r)
+
+
+def test_write_home_refreshes_and_caches_catalog_on_client_version_mismatch(
+        cluster_home, fake_codex):
+    """When another Codex binary (e.g. a managed 0.177.4 daemon) overwrites
+    ~/.codex/models_cache.json with a different client_version than the installed CLI (0.174.0),
+    write_home refreshes via `codex app-server` `model/list` into a cluster-owned per-version
+    cache without touching ~/.codex, reuses that cache on subsequent starts, and invalidates it
+    when auth.json changes"""
+    s = spec(cluster_home)
+    user = Path(s["user_home"]) / ".codex"
+    user.mkdir(parents=True, exist_ok=True)
+    (user / codex.LOGIN_FILE).write_text('{"account": "one"}')
+    daemon_cache = {"client_version": "0.177.4",
+                    "models": [{"slug": "gpt-daemon-only", "tool_mode": "code_mode_only"}]}
+    (user / codex.MODELS_CACHE).write_text(json.dumps(daemon_cache))
+    fake_codex.config(version="0.174.0", model_list=[
+        {"slug": "gpt-cli-ok", "priority": 1, "tool_mode": "code_mode_only"}])
+
+    home = Path(s["dir"]) / "home"
+    codex.write_home(home, s, "{}", version="0.174.0", env=os.environ)
+
+    # Session catalog comes from the 0.174.0 fetch with tool_mode=direct; user cache untouched
+    cat = json.loads((home / codex.CATALOG_FILE).read_text())
+    assert [(m["slug"], m["tool_mode"]) for m in cat["models"]] == [("gpt-cli-ok", "direct")]
+    assert json.loads((user / codex.MODELS_CACHE).read_text()) == daemon_cache
+    cfile = codex.catalog_file(codex.codex_root(cluster_home), "0.174.0")
+    assert cfile.is_file()
+    assert len(fake_codex.calls("model/list")) == 1
+
+    # Second write_home hits the cluster-owned cache directly (no second model/list call)
+    codex.write_home(home, s, "{}", version="0.174.0", env=os.environ)
+    assert len(fake_codex.calls("model/list")) == 1
+
+    # Switching credentials invalidates auth_fingerprint and triggers a fresh fetch
+    (user / codex.LOGIN_FILE).write_text('{"account": "two"}')
+    fake_codex.config(version="0.174.0", model_list=[
+        {"slug": "gpt-account-two", "priority": 1, "tool_mode": "code_mode_only"}])
+    codex.write_home(home, s, "{}", version="0.174.0", env=os.environ)
+    assert len(fake_codex.calls("model/list")) == 2
+    cat2 = json.loads((home / codex.CATALOG_FILE).read_text())
+    assert [m["slug"] for m in cat2["models"]] == ["gpt-account-two"]
+
+
+def test_write_home_catalog_mismatch_uses_stale_fallback_or_fails_closed(
+        cluster_home, fake_codex):
+    """When user models_cache.json has a mismatched client_version and refresh fails:
+    - no cluster cache: fail closed with codex_catalog_missing naming both versions;
+    - expired cluster cache with matching auth: fall back to it instead of failing offline;
+    - fetched catalog with wrong client_version: rejected as codex_catalog_missing"""
+    s = spec(cluster_home)
+    user = Path(s["user_home"]) / ".codex"
+    user.mkdir(parents=True, exist_ok=True)
+    (user / codex.LOGIN_FILE).write_text('{"account": "one"}')
+    (user / codex.MODELS_CACHE).write_text(json.dumps({
+        "client_version": "0.177.4", "models": [{"slug": "gpt-daemon-only"}]}))
+    fake_codex.config(version="0.174.0", model_list="fail")
+    home = Path(s["dir"]) / "home"
+
+    with pytest.raises(holder.HolderError) as e:
+        codex.write_home(home, s, "{}", version="0.174.0", env=os.environ)
+    assert e.value.code == "codex_catalog_missing"
+    assert "0.177.4" in e.value.detail and "0.174.0" in e.value.detail
+
+    # Wrong client_version returned by fetch_catalog is also rejected
+    fake_codex.config(version="0.174.0", model_list=[{"slug": "gpt-wrong"}],
+                      model_list_version="0.177.4")
+    with pytest.raises(holder.HolderError) as e2:
+        codex.write_home(home, s, "{}", version="0.174.0", env=os.environ)
+    assert e2.value.code == "codex_catalog_missing"
+
+    # Expired cluster cache with matching auth serves as offline fallback when refresh fails
+    cfile = codex.catalog_file(codex.codex_root(cluster_home), "0.174.0")
+    holder.write_json(cfile, {
+        "client_version": "0.174.0",
+        "auth_hash": codex.auth_fingerprint(user, os.environ),
+        "cached_at": 1.0,
+        "models": [{"slug": "gpt-stale-ok", "tool_mode": "code"}],
+    })
+    fake_codex.config(version="0.174.0", model_list="fail")
+    codex.write_home(home, s, "{}", version="0.174.0", env=os.environ)
+    cat = json.loads((home / codex.CATALOG_FILE).read_text())
+    assert [(m["slug"], m["tool_mode"]) for m in cat["models"]] == [("gpt-stale-ok", "direct")]
+
+
+def test_write_home_uses_user_cache_when_client_version_matches(cluster_home, monkeypatch):
+    s = spec(cluster_home)
+    user = Path(s["user_home"]) / ".codex"
+    user.mkdir(parents=True, exist_ok=True)
+    (user / codex.MODELS_CACHE).write_text(json.dumps({
+        "client_version": "0.174.0", "models": [{"slug": "gpt-match", "tool_mode": "code"}]}))
+    monkeypatch.setattr(codex, "fetch_catalog",
+                        lambda *a, **kw: pytest.fail("fetch_catalog must not run on match"))
+    home = Path(s["dir"]) / "home"
+    codex.write_home(home, s, "{}", version="0.174.0", env=os.environ)
+    cat = json.loads((home / codex.CATALOG_FILE).read_text())
+    assert [(m["slug"], m["tool_mode"]) for m in cat["models"]] == [("gpt-match", "direct")]

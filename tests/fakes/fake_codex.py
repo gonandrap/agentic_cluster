@@ -211,6 +211,17 @@ class Server:
             return
         elif method == "thread/backgroundTerminals/clean":
             self.kill_procs()
+        elif method == "model/list" and _config().get("model_list") is not None:
+            models = _config().get("model_list")
+            if isinstance(models, list):
+                ver = _config().get("model_list_version") or _config().get("version", "0.174.0")
+                (self.home / "models_cache.json").write_text(json.dumps({
+                    "client_version": ver, "models": models}))
+                result = {"data": [{"id": m.get("slug")} for m in models if isinstance(m, dict)]}
+            else:
+                self.record(msg)
+                return self.send({"id": i, "error": {"code": -32603,
+                                                     "message": "model/list failed"}})
         else:
             self.record(msg)
             return self.send({"id": i, "error": {"code": -32601, "message": "unknown"}})
@@ -270,6 +281,8 @@ class Server:
     def run_turn(self) -> None:
         assert self.turn is not None
         usage = dict(USAGE)
+        end_status: str | None = None
+        end_error: Any = None
         for act in self.actions():
             result_path: str | None = act.get("_result")
             with self.cv:
@@ -335,8 +348,16 @@ class Server:
                 if result_path:
                     _report(result_path, {})
                 self.note("item/completed", {"item": item})
+            elif "error_note" in act:
+                if result_path:
+                    _report(result_path, {})
+                self.note("error", {"turnId": self.turn["id"],
+                                    "willRetry": bool(act.get("willRetry", False)),
+                                    "error": act["error_note"]})
             elif "end" in act:
                 usage.update(act["end"].get("usage") or {})
+                end_status = act["end"].get("status")
+                end_error = act["end"].get("error")
                 if result_path:
                     _report(result_path, {})
                 break
@@ -345,10 +366,10 @@ class Server:
         self.note("thread/tokenUsage/updated", {"turnId": self.turn["id"], "tokenUsage": {
             "last": usage, "total": usage}})
         with self.cv:
-            status = self.turn["status"] or "completed"
+            status = end_status or self.turn["status"] or "completed"
             tid = self.turn["id"]
             self.turn = None
-        self.note("turn/completed", {"turn": {"id": tid, "status": status, "error": None}})
+        self.note("turn/completed", {"turn": {"id": tid, "status": status, "error": end_error}})
 
     def hook(self, tool: str, tool_input: dict[str, Any], call: str,
              cwd: str | None = None) -> bool:
