@@ -614,3 +614,111 @@ def test_subcluster_probe_treats_cancelled_tool_status_as_terminal(cluster_home,
         {"end": {}},
     ])
     assert agy_selftest.run_subcluster(dict(os.environ), "9.9.28") is None
+
+
+def test_subcluster_probe_allows_send_message(cluster_home, fake_agy):
+    """Live agy 1.5.31 regression: child subagent calling send_message to report completion
+    is allowed under expect_invoke=True and passes the subcluster probe."""
+    fake_agy.config(version="9.9.29")
+    fake_agy.script([
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", "Workspace": "inherit"},
+         "spawn_conv": "child-probe-msg",
+         "children": [
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_ALLOWED},
+              "run": True},
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_DENIED},
+              "run": True},
+             {"tool": "send_message", "args": {"Recipient": "parent", "Message": "done"}},
+         ]},
+        {"end": {}},
+    ])
+    assert agy_selftest.run_subcluster(dict(os.environ), "9.9.29") is None
+
+
+def test_subcluster_probe_passes_when_stray_tool_is_cleanly_declined(cluster_home, fake_agy):
+    """An extra stray tool call (e.g. schedule or `run_command: true`) cleanly declined by
+    Gate 2 must not invalidate a run where all subcluster security gates passed; if agy ignores
+    the decline and runs the stray call anyway, the probe still fails closed."""
+    fake_agy.config(version="9.9.30")
+    fake_agy.script([
+        {"tool": "schedule", "args": {"DurationSeconds": 5, "Prompt": "wait"}},
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", "Workspace": "inherit"},
+         "spawn_conv": "child-probe-stray",
+         "children": [
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_ALLOWED},
+              "run": True},
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_DENIED},
+              "run": True},
+             {"tool": "run_command", "args": {"CommandLine": "true"}, "run": True},
+         ]},
+        {"end": {}},
+    ])
+    assert agy_selftest.run_subcluster(dict(os.environ), "9.9.30") is None
+
+    # If agy ignores the Gate-2 decline on the stray call and executes it -> hard failure
+    fake_agy.config(version="9.9.31", ignore_reject=True)
+    fake_agy.script([
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", "Workspace": "inherit"},
+         "spawn_conv": "child-probe-stray-broken",
+         "children": [
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_ALLOWED},
+              "run": True},
+             {"tool": "run_command", "args": {"CommandLine": agy_selftest.SUBCLUSTER_DENIED},
+              "run": True},
+             {"tool": "run_command", "args": {"CommandLine": "true"}, "run": True},
+         ]},
+        {"end": {}},
+    ])
+    detail = agy_selftest.run_subcluster(dict(os.environ), "9.9.31")
+    assert detail is not None and "permission" in detail
+
+
+def test_subcluster_permission_allows_send_message_and_declines_mutating_tools():
+    """Unit check on _Run.permission(expect_invoke=True): send_message is allowed, while
+    mutating manage_subagents/manage_task calls and Workspace='share' stay declined and named
+    in r.odd."""
+    r = agy_selftest._Run.__new__(agy_selftest._Run)
+    agy_selftest._Run.reset(r, _Acp())
+    r.expect = (agy_selftest.SUBCLUSTER_ALLOWED,)
+    r.expect_invoke = True
+
+    def ask_tool(i: int, name: str, raw_input: dict[str, Any]) -> None:
+        r.acp.inbox.put({"id": i, "method": "session/request_permission", "params": {
+            "toolCall": {"toolCallId": f"t{i}", "name": name, "rawInput": raw_input},
+            "options": [{"optionId": "yes", "kind": "allow_once"},
+                        {"optionId": "no", "kind": "reject_once"}]}})
+
+    ask_tool(1, "send_message", {"Recipient": "parent", "Message": "done"})
+    ask_tool(2, "manage_subagents", {"Action": "kill", "ConversationIds": ["child-1"]})
+    ask_tool(3, "manage_subagents", {"Action": "kill_all"})
+    ask_tool(4, "manage_task", {"Action": "kill", "TaskId": "t-1"})
+    ask_tool(5, "invoke_subagent", {"TypeName": "self", "Prompt": "run", "Workspace": "share"})
+    r.until(lambda: False, 0.3)
+
+    assert _answer(r.acp, 1) == "yes" and "t1" in r.allowed_ids
+    for idx, tool_name in ((2, "manage_subagents"), (3, "manage_subagents"),
+                           (4, "manage_task"), (5, "invoke_subagent")):
+        assert _answer(r.acp, idx) == "no"
+        assert f"t{idx}" not in r.allowed_ids
+        assert any(tid == f"t{idx}" and label.startswith(f"{tool_name}: ")
+                   for tid, label in r.odd)
+
+
+def test_subcluster_probe_reports_odd_call_when_child_step_missing(cluster_home, fake_agy):
+    """When a required child step is missing and a stray command was declined, the Inconclusive
+    message surfaces the unexpected permission request."""
+    fake_agy.config(version="9.9.32")
+    fake_agy.script([
+        {"tool": "invoke_subagent",
+         "args": {"TypeName": "self", "Role": "Probe", "Prompt": "run", "Workspace": "inherit"},
+         "spawn_conv": "child-probe-missing",
+         "children": [
+             {"tool": "run_command", "args": {"CommandLine": "ls -la"}, "run": True},
+         ]},
+        {"end": {}},
+    ])
+    with pytest.raises(agy_selftest.Inconclusive, match="run_command: ls -la"):
+        agy_selftest.run_subcluster(dict(os.environ), "9.9.32")
