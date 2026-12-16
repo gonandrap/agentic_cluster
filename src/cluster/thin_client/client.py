@@ -440,7 +440,8 @@ class Client:
             if now < order.get("next_poll", 0.0):
                 continue
             repo = order.get("repo") or repo_from_url(order.get("url"))
-            argv = ["pr", "view", str(order["pr"]), "--json", "state,url,reviews,comments"]
+            argv = ["pr", "view", str(order["pr"]), "--json",
+                    "state,url,reviews,comments,isCrossRepository,headRepositoryOwner"]
             if repo:
                 argv += ["--repo", repo]
             code, out, err = self.gh.run(*argv)
@@ -468,7 +469,8 @@ class Client:
         """Whether a review's or comment's author may send the cluster back to work: its
         login equals `review_login` (default: the repo's owner), compared without case as
         GitHub does, or GitHub reports its `authorAssociation` as OWNER, MEMBER or
-        COLLABORATOR. A missing association trusts nobody but that login; bots never.
+        COLLABORATOR. A missing association trusts nobody but that login, so an app's
+        review (association NONE) is not trusted; a `[bot]` login is also refused outright.
         No extra allowlist: an outside reviewer is made a collaborator on GitHub."""
         author = str((item.get("author") or {}).get("login") or "")
         if not author or author.endswith("[bot]"):
@@ -502,8 +504,8 @@ class Client:
 
     def _untrusted_changes(self, repo: str | None,
                            pr: dict[str, Any]) -> list[tuple[str, str]]:
-        """(key, login) of each CHANGES_REQUESTED review by an author `_trusted` refuses
-        (bots aside): it is not relayed, only noted to the user, without its text"""
+        """(key, login) of each CHANGES_REQUESTED review by an author `_trusted` refuses,
+        `[bot]` logins aside: it is not relayed, only noted to the user, without its text"""
         out = []
         for item in pr.get("reviews") or []:
             author = str((item.get("author") or {}).get("login") or "")
@@ -513,8 +515,51 @@ class Client:
             out.append((f"r:{_item_key(item)}", _safe_login(author)))
         return out
 
+    def _note_ignored(self, oid: str, ignored: list[tuple[str, str]]) -> None:
+        """One notice per ignored review for the first `IGNORED_NOTICES` of an order, then
+        one more saying how many were ignored past them; a review the client already relayed
+        (before this rule) is not one. The order keeps at most `IGNORED_NOTICES` keys"""
+        with self.state.transaction() as data:
+            o = data["orders"][oid]
+            noted = list(o.get("reviews_ignored") or [])
+            new = [(k, a) for k, a in ignored
+                   if k not in noted and k not in o["reviews_relayed"]]
+            if not new:
+                return
+            label, project = self._label(data, oid), o.get("project")
+            for key, author in new:
+                if len(noted) < IGNORED_NOTICES:
+                    noted.append(key)
+                    enqueue_notice(data, f"review-ignored:{oid}:{key}", "review",
+                                   f"[review {oid}] {label}: ignored a changes-requested"
+                                   f" review by {author}, who is not a trusted reviewer"
+                                   " (not relayed to the lead)", oid, project)
+                elif not o.get("reviews_ignored_more"):
+                    o["reviews_ignored_more"] = True
+                    more = sum(1 for k, _ in new if k not in noted)
+                    enqueue_notice(data, f"review-ignored-more:{oid}", "review",
+                                   f"[review {oid}] {label}: {more} more changes-requested"
+                                   " reviews by untrusted authors ignored; no further"
+                                   " notice for this order", oid, project)
+                    break
+            o["reviews_ignored"] = noted
+
+    def _foreign(self, repo: str | None, pr: dict[str, Any]) -> bool:
+        """The PR's head is not a branch of `repo` (or GitHub did not say): never acted on"""
+        owner = pr.get("headRepositoryOwner")
+        login = owner.get("login") if isinstance(owner, dict) else None
+        return not (repo and pr.get("isCrossRepository") is False and isinstance(login, str)
+                    and login and login.casefold() == repo.split("/")[0].casefold())
+
     def _react_to_pr(self, oid: str, order: dict[str, Any], repo: str | None,
                      pr: dict[str, Any]) -> None:
+        if self._foreign(repo, pr):
+            with self.state.transaction() as data:
+                enqueue_notice(data, f"pr-foreign:{oid}:{order['pr']}", "review",
+                               f"[review {oid}] {self._label(data, oid)}: PR #{order['pr']}"
+                               " is not from a branch of the repository; its state and"
+                               " reviews are not acted on", oid, order.get("project"))
+            return
         state = pr.get("state")
         if state in ("MERGED", "CLOSED") and order["state"] != "ready":
             return  # mid-round: the supervisor and the next `ready` settle it
@@ -527,13 +572,7 @@ class Client:
             return
         ignored = self._untrusted_changes(repo, pr)
         if ignored:
-            with self.state.transaction() as data:
-                for key, author in ignored:  # once per review: the key is never queued again
-                    enqueue_notice(data, f"review-ignored:{oid}:{key}", "review",
-                                   f"[review {oid}] {self._label(data, oid)}: ignored a"
-                                   f" changes-requested review by {author}, who is not a"
-                                   " trusted reviewer (not relayed to the lead)",
-                                   oid, data["orders"][oid].get("project"))
+            self._note_ignored(oid, ignored)
         fresh = [r for r in self._relayable(repo, pr) if r[0] not in order["reviews_relayed"]]
         if not fresh:
             return
@@ -711,6 +750,8 @@ class Client:
 
 #: GitHub `authorAssociation` values whose reviews and marked comments are relayed
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+#: Per order, ignored reviews noticed one by one; past them, one notice counts the rest
+IGNORED_NOTICES = 3
 
 
 def _safe_login(login: str) -> str:

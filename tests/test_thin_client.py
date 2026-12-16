@@ -1263,6 +1263,76 @@ def test_an_untrusted_changes_request_is_noted_once_and_never_relayed(h, sup, tm
     assert len([line for line in h.lines() if "stranger" in line]) == 1
 
 
+def _ready_client(h, sup, tmp_path, fake_gh, remote):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    number, url = open_main_pr(fake_gh, remote, "cluster/k-o-1")
+    sup.ready("o-1", number, url)
+    c.tick()
+    return c, number
+
+
+def test_ignored_review_notices_are_capped_per_order(h, sup, tmp_path, fake_gh, remote, clock):
+    c, number = _ready_client(h, sup, tmp_path, fake_gh, remote)
+    reviews = [_changes(f"stranger{i}", "NONE", f"r{i}") for i in range(10)]
+    set_pr(fake_gh, number, reviews=reviews[:2])
+    clock.t += 31
+    c.tick()
+    set_pr(fake_gh, number, reviews=reviews)
+    for _ in range(3):
+        clock.t += 31
+        c.tick()
+    set_pr(fake_gh, number, reviews=[*reviews, _changes("stranger99", "NONE", "r99")])
+    clock.t += 31
+    c.tick()
+    lines = [line for line in h.lines() if "ignored" in line]
+    assert len(lines) == 4, lines
+    assert "7 more" in lines[-1]
+    o = h.state.read()["orders"]["o-1"]
+    assert len(o["reviews_ignored"]) == 3
+    assert sum(1 for k in h.state.read()["done"] if k.startswith("review-ignored")) == 4
+    assert sup.apply_commands() == []
+
+
+def test_a_review_relayed_before_the_trust_rule_is_not_noticed_as_ignored(h, sup, tmp_path,
+                                                                          fake_gh, remote,
+                                                                          clock):
+    c, number = _ready_client(h, sup, tmp_path, fake_gh, remote)
+    with h.state.transaction() as data:  # what the earlier client relayed and recorded
+        data["orders"]["o-1"]["reviews_relayed"] = ["r:r1"]
+    set_pr(fake_gh, number, reviews=[_changes("stranger", "NONE", "r1"),
+                                     _changes("stranger", "NONE", "r2")])
+    for _ in range(3):
+        clock.t += 31
+        c.tick()
+    [line] = [line for line in h.lines() if "ignored" in line]  # r2 only
+    assert h.state.read()["orders"]["o-1"]["reviews_ignored"] == ["r:r2"]
+    assert sup.apply_commands() == []
+
+
+@pytest.mark.parametrize("origin", [
+    {"isCrossRepository": True, "headRepositoryOwner": {"login": "someone"}},
+    {"isCrossRepository": None, "headRepositoryOwner": None}])
+@pytest.mark.parametrize("pr_state", ["CLOSED", "MERGED"])
+def test_a_pr_whose_head_is_not_in_the_repository_is_not_acted_on(h, sup, tmp_path, fake_gh,
+                                                                   remote, clock, origin,
+                                                                   pr_state):
+    c, number = _ready_client(h, sup, tmp_path, fake_gh, remote)
+    set_pr(fake_gh, number, state=pr_state, reviews=[_changes("acme", "OWNER")], **origin)
+    for _ in range(3):
+        clock.t += 31
+        c.tick()
+    assert sup.apply_commands() == []
+    assert sup.state("o-1") == "ready_for_main"
+    assert h.state.read()["orders"]["o-1"]["state"] == "ready"
+    assert len([line for line in h.lines() if "not from a branch" in line]) == 1
+    views = [x["argv"] for x in fake_gh.calls() if x["argv"][:2] == ["pr", "view"]]
+    assert all("isCrossRepository,headRepositoryOwner" in a[a.index("--json") + 1]
+               for a in views)
+
+
 # -- backoff
 
 
