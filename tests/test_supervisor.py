@@ -662,6 +662,19 @@ def test_tracked_settings_fail_the_order_and_leave_nothing_on_the_remote(w, tmp_
     assert w.sessions_of("lead") == []
 
 
+def test_bad_base_sha_fails_the_order_and_leaves_nothing_on_the_remote(w):
+    w.push()
+    with db.write(w.conn):
+        w.conn.execute("UPDATE orders SET base_sha = ? WHERE order_id = ?", ("0" * 40, ORDER))
+    w.tick()
+    o = w.order()
+    assert o["state"] == "failed" and o["reason"] == "bad_base_sha"
+    refs = subprocess.run(["git", "--git-dir", str(w.bare), "for-each-ref",
+                           "--format=%(refname)"], capture_output=True, text=True).stdout
+    assert refs.split() == ["refs/heads/trunk"]
+    assert w.sessions_of("lead") == []
+
+
 # -- the lock, the loop
 
 

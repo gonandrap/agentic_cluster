@@ -23,6 +23,7 @@ import sqlite3
 
 from . import db, events, gitcmd, ids, layout, machines
 from . import queuestate as qs
+from .orders import base_sha_of
 from .queuestate import Ctx
 
 #: Orders whose integration branch may take the default branch in when asked
@@ -94,7 +95,8 @@ def sync_main(ctx: Ctx, *, force: bool) -> str:
         return "pending_task"
     order = ctx.order()
     asked = qs.get(ctx.conn, qs.key(ctx.order_id, "sync"))
-    if not (force or asked or order["synced_main_sha"] is None):
+    initial_sync_due = order["synced_main_sha"] is None and base_sha_of(order) is None
+    if not (force or asked or initial_sync_due):
         return "not_due"
     with db.write(ctx.conn):
         qs.put(ctx.conn, qs.key(ctx.order_id, "intent"),
