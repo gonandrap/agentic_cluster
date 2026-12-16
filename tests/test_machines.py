@@ -46,6 +46,17 @@ SPEC = {
     "command": {"pending": {"applied", "failed"}, "applied": set(), "failed": set()},
     "edge": {"active": {"dropped"}, "dropped": set()},
     "pr": {"open": {"merged", "closed"}, "closed": {"open"}, "merged": set()},
+    "experiment": {
+        "held": {"running", "cancelled"},
+        "running": {"judging", "decided", "cancelled"},
+        "judging": {"running", "decided", "cancelled"},
+        "decided": set(), "cancelled": set(),
+    },
+    "judgement": {
+        "pending": {"running", "failed"},
+        "running": {"completed", "failed"},
+        "completed": set(), "failed": set(),
+    },
 }
 
 Insert = Callable[[sqlite3.Connection, str, str, str], None]
@@ -65,8 +76,11 @@ def _event_for(m: Machine, to: str) -> str | None:
                 "withdrawn": "question_withdrawn"}[to]
     if m is machines.COMMAND:
         return "command_failed" if to == "failed" else None
+    if m is machines.JUDGEMENT:
+        return None
     return {"cluster": "cluster_state", "task": "task_state", "session": "session",
-            "edge": "edge_dropped", "pr": "pr_state"}[m.name]
+            "edge": "edge_dropped", "pr": "pr_state",
+            "experiment": "experiment_state"}[m.name]
 
 
 HARNESS: dict[str, tuple[Insert, Move]] = {
@@ -85,6 +99,10 @@ HARNESS: dict[str, tuple[Insert, Move]] = {
              lambda c, k, f, t: machines.move_edge(c, k, f, t, reason="target_dead")),
     "pr": (lambda c, k, s, t: rows.pr(c, 7, s),
            lambda c, k, f, t: machines.move_pr(c, "o-1", 7, f, t)),
+    "experiment": (lambda c, k, s, t: rows.experiment(c, k, s),
+                   lambda c, k, f, t: machines.move_experiment(c, k, f, t, reason="test")),
+    "judgement": (lambda c, k, s, t: rows.judgement(c, k, s),
+                  lambda c, k, f, t: machines.move_judgement(c, k, f, t)),
 }
 CASES = [(m, frm, to) for m in machines.MACHINES
          for frm, to in itertools.product(sorted(m.states), repeat=2)]
@@ -229,3 +247,48 @@ def test_cluster_state_event_envelope(conn):
     assert (e["type"], e["project"], e["order_id"], e["cluster_id"], e["ts"]) == (
         "cluster_state", "proj", "o-1", "k-12345678", 42.0)
     assert '"from": "held"' in e["payload"] and '"to": "starting"' in e["payload"]
+
+
+def test_move_experiment_event_set_cols_and_emit_flag(conn):
+    rows.experiment(conn, "exp-1", "held", project="proj")
+    with db.write(conn):
+        row = machines.move_experiment(
+            conn, "exp-1", "held", "running", reason="release",
+            set_cols={"released_at": 100.0}, ts=100.0)
+    assert (row["state"], row["released_at"], row["updated_at"]) == ("running", 100.0, 100.0)
+    e = conn.execute("SELECT * FROM events").fetchone()
+    assert (e["type"], e["project"], e["ts"]) == ("experiment_state", "proj", 100.0)
+    assert json.loads(e["payload"]) == {
+        "exp_id": "exp-1", "from": "held", "to": "running", "reason": "release"}
+
+    with db.write(conn):
+        row2 = machines.move_experiment(
+            conn, "exp-1", "running", "decided", reason="winner",
+            set_cols={"decided_at": 200.0, "winner_arm": "arm-a"}, ts=200.0,
+            project="override-proj", emit_event=False)
+    assert (row2["state"], row2["decided_at"], row2["winner_arm"]) == ("decided", 200.0, "arm-a")
+    assert _count(conn, "experiment_state") == 1
+
+    with pytest.raises(StateChanged) as err, db.write(conn):
+        machines.move_experiment(conn, "exp-1", "running", "cancelled")
+    assert err.value.state == "decided"
+
+
+def test_move_judgement_set_cols_and_cas(conn):
+    rows.judgement(conn, "j-1", "pending", exp_id="exp-1")
+    with db.write(conn):
+        r1 = machines.move_judgement(
+            conn, "j-1", "pending", "running", set_cols={"session_id": "s-judge"}, ts=50.0)
+    assert (r1["state"], r1["session_id"]) == ("running", "s-judge")
+    assert _count(conn, None) == 0
+
+    with db.write(conn):
+        r2 = machines.move_judgement(
+            conn, "j-1", "running", "completed",
+            set_cols={"winner_arm": "arm-b", "completed_at": 75.0}, ts=75.0)
+    assert (r2["state"], r2["winner_arm"], r2["completed_at"]) == ("completed", "arm-b", 75.0)
+    assert _count(conn, None) == 0
+
+    with pytest.raises(StateChanged) as err, db.write(conn):
+        machines.move_judgement(conn, "j-1", "running", "failed")
+    assert err.value.state == "completed"

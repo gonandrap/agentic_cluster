@@ -59,6 +59,23 @@ def validation_contract_of(row: sqlite3.Row) -> str:
     return row["validation_contract"] or DEFAULT_VALIDATION_CONTRACT
 
 
+def experiment_id_of(row: sqlite3.Row) -> str | None:
+    """The order's experiment id; None when omitted or before schema 5"""
+    return row["experiment_id"] if "experiment_id" in row.keys() else None
+
+
+def base_sha_of(row: sqlite3.Row) -> str | None:
+    """The order's pinned base SHA; None when omitted or before schema 5"""
+    return row["base_sha"] if "base_sha" in row.keys() else None
+
+
+def has_table(conn: sqlite3.Connection, table: str) -> bool:
+    """True when `table` exists in this store (allows read-only fallback on pre-v5 stores)"""
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
 def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": row["session_id"], "role": row["role"], "state": row["state"],
             "vendor": vendor_of(row),
@@ -123,6 +140,13 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
            "validation_contract": validation_contract_of(o),
            "sessions": by_task.get(None, []), "tasks": tasks, "questions": questions,
            "prs": prs, "rounds": tel["rounds"], "totals": tel["totals"], "answers": answered}
+    # additive: only on orders belonging to an experiment or pinned to a base SHA (schema 5+)
+    exp_id = experiment_id_of(o)
+    if exp_id is not None:
+        out["experiment_id"] = exp_id
+    base_sha = base_sha_of(o)
+    if base_sha is not None:
+        out["base_sha"] = base_sha
     # additive: the client-side project lead's usage for this order (null: not measured) and
     # the order total including it (`usage_total` keeps its meaning)
     block = leadview.order_block(client, oid, table)
