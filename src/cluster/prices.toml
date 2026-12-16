@@ -1,27 +1,66 @@
 # List prices per model, USD per million tokens, for the cluster's `estimated_usd` fields.
 #
-# These are Anthropic's first-party API LIST prices, so every `estimated_usd` is an ESTIMATE of
-# what the same tokens would cost at those prices. Usage under a Claude plan (Pro, Max, Team,
-# Enterprise seats) is not billed this way: there the number is a yardstick for comparing orders,
-# not a bill. Batch, fast mode, Priority Tier and partner platforms (Bedrock, Vertex) are priced
-# differently and are not modelled.
+# These are multi-vendor first-party API LIST prices (Anthropic Claude, Google Gemini, OpenAI),
+# so every `estimated_usd` is an ESTIMATE of what the same tokens would cost at those prices.
+# Usage under a seat/subscription plan (Claude Pro/Max/Team/Enterprise, Google AI / Workspace,
+# ChatGPT Plus/Pro/Team/Enterprise) is not billed this way: there the number is a yardstick for
+# comparing orders, not a bill. Batch, fast mode, Priority/Flex tiers and partner platforms
+# (Bedrock, Vertex, Azure) are priced differently and are not modelled.
 #
-# as of 2026-11-03. Source: https://platform.claude.com/docs/en/about-claude/pricing (input and
-# output per model; cache reads per model where they differ from 0.1x input: 0.05x on Claude Opus
-# 5.5 and Claude Sonnet 5.5, 0.025x on Claude Fable 5.1 and 5.2, $1 on Claude Fable 5; cache
-# writes 1.25x input for the 5-minute lifetime and 2x for the 1-hour one).
+# Sources (first-party Standard API list prices):
+# - Anthropic Claude (as of 2026-11-03):
+#   https://platform.claude.com/docs/en/about-claude/pricing
+#   (input and output per model; cache reads per model where they differ from 0.1x input: 0.05x
+#   on Claude Opus 5.5 and Claude Sonnet 5.5, 0.025x on Claude Fable 5.1 and 5.2, $1 on Claude
+#   Fable 5; cache writes 1.25x input for the 5-minute lifetime and 2x for the 1-hour one).
+# - Google Gemini (as of 2026-12-15):
+#   https://ai.google.dev/gemini-api/docs/pricing
+#   (Gemini 2.5 Pro <=200K prompt tier; Gemini 2.5 Flash text/code tier with 0.1x context cache
+#   read; no separate per-token cache-write fee, so `cache_write_5m`/`cache_write_1h` are omitted
+#   and default to 0.0).
+# - OpenAI (as of 2026-12-15):
+#   https://developers.openai.com/api/docs/pricing
+#   (Standard tier list prices for GPT-5 / Codex and reasoning models; cached input is 0.1x input
+#   on GPT-5 family and 0.25x input on o3/o4-mini; no separate per-token cache-write fee, so
+#   `cache_write_5m`/`cache_write_1h` are omitted and default to 0.0).
 #
 # A model that is not listed here gets `estimated_usd: null`, never a guess. Left out on purpose:
-# Claude Haiku 5.5 (its price depends on the prompt's size, 100K tokens or fewer vs more, which
-# the transcript's counts do not settle per call), and every model older than those below.
+# - Claude Haiku 5.5 (its price depends on the prompt's size, 100K tokens or fewer vs more, which
+#   the transcript's counts do not settle per call), and Claude models older than those below.
+# - Preview / internal models without published first-party API list prices (e.g. `gemini-4-neon`,
+#   `gemini-4-carbon`).
 #
-# Override: put a file of the same shape at $CLUSTER_HOME/prices.toml; it replaces this table
-# as a whole (docs/design.md 2.5 "Estimated dollars").
+# Override / overlay (`$CLUSTER_HOME/prices.toml`, docs/design.md 2.5 "Estimated dollars"):
+# - Default: putting a `prices.toml` at `$CLUSTER_HOME/prices.toml` replaces this table as a whole.
+# - Overlay: set `[meta] merge = true` in `$CLUSTER_HOME/prices.toml` to keep all shipped models
+#   and override or add individual `[models.*]` entries on top. For example, to apply the GA
+#   Gemini 2.5 Pro list price as a local yardstick for preview models without published pricing:
+#
+#     [meta]
+#     merge = true
+#     note = "list prices + Gemini 2.5 Pro yardstick for preview models"
+#
+#     [models.gemini-4-neon]
+#     input = 1.25
+#     output = 10.0
+#     cache_read = 0.3125
+#
+#     [models.gemini-4-carbon]
+#     input = 1.25
+#     output = 10.0
+#     cache_read = 0.3125
 
 [meta]
 as_of = "2026-11-03"
 source = "https://platform.claude.com/docs/en/about-claude/pricing"
 note = "list prices; an estimate (plan usage is not billed this way)"
+
+[meta.sources]
+anthropic = { as_of = "2026-11-03", url = "https://platform.claude.com/docs/en/about-claude/pricing" }
+google = { as_of = "2026-12-15", url = "https://ai.google.dev/gemini-api/docs/pricing" }
+openai = { as_of = "2026-12-15", url = "https://developers.openai.com/api/docs/pricing" }
+
+# -- Anthropic Claude (as of 2026-11-03)
 
 [models.claude-fable-5-2]
 input = 8.0
@@ -106,3 +145,47 @@ output = 5.0
 cache_read = 0.10
 cache_write_5m = 1.25
 cache_write_1h = 2.0
+
+# -- Google Gemini (as of 2026-12-15; https://ai.google.dev/gemini-api/docs/pricing)
+
+[models."gemini-2.5-pro"]
+input = 1.25
+output = 10.0
+cache_read = 0.3125
+
+[models."gemini-2.5-flash"]
+input = 0.30
+output = 2.50
+cache_read = 0.03
+
+# -- OpenAI (as of 2026-12-15; https://developers.openai.com/api/docs/pricing)
+
+[models."gpt-5.4"]
+input = 2.50
+output = 15.0
+cache_read = 0.25
+
+[models."gpt-5.3-codex"]
+input = 1.75
+output = 14.0
+cache_read = 0.175
+
+[models."gpt-5.2-codex"]
+input = 1.75
+output = 14.0
+cache_read = 0.175
+
+[models.gpt-5-codex]
+input = 1.25
+output = 10.0
+cache_read = 0.125
+
+[models.o3]
+input = 2.0
+output = 8.0
+cache_read = 0.50
+
+[models.o4-mini]
+input = 1.10
+output = 4.40
+cache_read = 0.275
