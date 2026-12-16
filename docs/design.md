@@ -1380,7 +1380,12 @@ push); then back to `in_queue`.
 **To `main`** (`finishing`): every task terminal, predecessors merged; in `wt/_sync` merge
 `origin/main` into the cluster branch (a real merge commit), push fast-forward; on conflict, a
 `main_sync` task. Then `gh pr create --base main --head cluster/<id>` (once; an existing one is
-adopted, its title and body set from the lead's summary), and CI green on its head, which is the
+adopted, its title and body set from the lead's summary; only a PR whose head is a branch of
+the repository itself: `isCrossRepository` false and the head owner the repo's owner, a fork's
+same-named branch never counts, a read lacking the fields neither. A recorded PR that a read
+shows is not such a PR is forgotten, settles nothing, and from `ready_for_main` the order goes
+back to `finishing` (reason `foreign_pr`) to open its own. A task's PR is held to the same rule
+at `delivered` and at merge), and CI green on its head, which is the
 cluster branch (project CI runs on `pull_request`), else `running` with the lead told; then
 `ready_for_main`. The move back to `running` with reason `ci_red` writes the red watch (meta
 `queue/<order_id>/ci_red_watch`: `pr, since, polled_at, told`), which a pause and its resume

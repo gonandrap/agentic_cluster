@@ -567,6 +567,8 @@ def _belongs(ctx: Ctx, task: sqlite3.Row, view: dict[str, Any], row: sqlite3.Row
         problems.append(f"its base is {base!r}, not {ctx.branch}")
     if head != _task_branch(ctx, task):
         problems.append(f"its head is {head!r}, not the task's branch {_task_branch(ctx, task)}")
+    if not ghcmd.same_repo(ctx.repo, view):
+        problems.append(f"its head is not a branch of {ctx.repo}")
     if row is not None and row["task_id"] not in (None, task["task_id"]):
         problems.append(f"it is recorded for task {row['task_id']}")
     other = ctx.conn.execute("SELECT task_id FROM tasks WHERE order_id = ? AND pr = ? AND"
@@ -1641,6 +1643,8 @@ def _finish(ctx: Ctx) -> None:
     # one read of the PR per tick at most, and while its CI is pending one per
     # `finish_poll_s` (`_final_due`); the read before the sync is reused after it
     view = None if known is None else _final_view(ctx, "finishing", int(known))
+    if known is not None and ctx.order()["main_pr"] is None:
+        return  # not the cluster's PR (`_drop_foreign_main_pr`): its own is opened next tick
     if view is not None and _main_pr_settled(ctx, view):
         return
     if view is None and _read_owed(ctx):
@@ -1782,7 +1786,8 @@ def _red_watch(ctx: Ctx) -> None:
         return  # completed or ended since it was read: the watch is gone, stays gone
     view = _counted_view(ctx, "running", "interval", number, ghcmd.PR_FIELDS)
     head = view.get("headRefOid")
-    if view.get("state") != "OPEN" or not head or head != local:
+    if (view.get("state") != "OPEN" or not head or head != local
+            or not ghcmd.same_repo(ctx.repo, view)):
         return
     rollup = view.get("statusCheckRollup")
     states = ghcmd.check_states(rollup)
@@ -2011,6 +2016,9 @@ def _final_view(ctx: Ctx, state: str, number: int, *, fields: str = ghcmd.PR_FIE
             raise
         raise ghcmd.GhError(["pr", "view", str(number)], 1, "",
                             f"reading the PR failed: {type(exc).__name__}: {exc}") from exc
+    if not ghcmd.same_repo(ctx.repo, view):
+        _drop_foreign_main_pr(ctx, state, number)
+        return None
     rec = qs.get(ctx.conn, k) or {}
     entered = _entered_at(ctx, state)
     same = (rec.get("state") == state and rec.get("pr") == number
@@ -2067,11 +2075,32 @@ def _final_pending(ctx: Ctx, detail: str) -> None:
         qs.store(ctx.conn, k, {**rec, "pending": True, "detail": detail})
 
 
+def _drop_foreign_main_pr(ctx: Ctx, state: str, number: int) -> None:
+    """The recorded PR to the default branch has its head outside the repository (a fork's
+    same-named branch, adopted before `ghcmd.list_prs` left those out): forget it, never act
+    on its state, and from `ready_for_main` go back to `finishing`, which opens the cluster's
+    own PR"""
+    with db.write(ctx.conn):
+        order = ctx.order()
+        if order["main_pr"] is None or int(order["main_pr"]) != number:
+            return
+        ctx.conn.execute("UPDATE orders SET main_pr = NULL, updated_at = ? WHERE order_id = ?",
+                         (ctx.now, ctx.order_id))
+        qs.put(ctx.conn, _final_key(ctx), None)
+        if state == "ready_for_main" and order["state"] == "ready_for_main":
+            machines.move_order(ctx.conn, ctx.order_id, "ready_for_main", "finishing",
+                                reason="foreign_pr", now=ctx.now)
+    ctx.did(f"PR #{number}: its head is not a branch of {ctx.repo}; not the cluster's PR")
+
+
 def _main_pr_settled(ctx: Ctx, view: dict[str, Any] | None = None) -> bool:
-    """The user merged or closed the PR to the default branch: record it; True if so"""
+    """The user merged or closed the PR to the default branch: record it; True if so. A PR
+    whose head is not a branch of the repository settles nothing"""
     order = ctx.order()
     number = int(order["main_pr"])
     view = view or ghcmd.view(ctx.repo, number, "number,state,url,mergeCommit,headRefOid")
+    if not ghcmd.same_repo(ctx.repo, view):
+        return False
     state = view.get("state")
     if state not in ("MERGED", "CLOSED"):
         return False
@@ -2102,6 +2131,8 @@ def _ready_step(ctx: Ctx) -> None:
     the interval elapsed); the default branch's own watch (fetch, merge-tree) runs every tick"""
     view = _final_view(ctx, "ready_for_main", int(ctx.order()["main_pr"]),
                        fields=SETTLE_FIELDS)
+    if ctx.order()["state"] != "ready_for_main":
+        return  # not the cluster's PR (`_drop_foreign_main_pr`): back to `finishing`
     if view is not None and _main_pr_settled(ctx, view):
         return
     if view is None and _read_owed(ctx):
