@@ -323,15 +323,29 @@ def test_priced_per_call_false_with_unpriced_lead_shows_na_for_unpriced_lead_par
 
 def test_report_is_safe_on_v4_store_without_experiment_id(tmp_path: Path):
     db_path = tmp_path / "v4.db"
-    conn = sqlite3.connect(db_path)
+    raw = sqlite3.connect(db_path)
+    for stmt in (*schema.V1, *schema.V2, *schema.V3, *schema.V4):
+        raw.execute(stmt)
+    raw.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '4')")
+    raw.execute(
+        "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+        " brief, ci_timeout_min, default_branch, state, vendor, created_at, updated_at)"
+        " VALUES ('o-v4', 'k-v4', 'h', 'p', 'o/r', 'work', 'v4 order', 'b', 45, 'main',"
+        " 'merged', 'agy', ?, ?)",
+        (f.T0, f.T0 + 10),
+    )
+    raw.commit()
+    raw.close()
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
-    schema.migrate(conn)
-    assert schema.version(conn) == 4
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
-    assert "experiment_id" not in cols
-    f.order(conn, "o-v4", state="merged", vendor="agy")
-    r = report.report(conn, "o-v4")
-    assert r["order_id"] == "o-v4"
-    assert r["vendor"] == "agy"
-    assert "order o-v4" in report.render(r)
-    conn.close()
+    try:
+        assert schema.version(conn) == 4
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+        assert "experiment_id" not in cols
+        r = report.report(conn, "o-v4")
+        assert r["order_id"] == "o-v4"
+        assert r["vendor"] == "agy"
+        assert "order o-v4" in report.render(r)
+    finally:
+        conn.close()
