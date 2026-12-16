@@ -238,6 +238,7 @@ class Candidate:
     integrated: bool = False
     delivered: bool = False
     order_delivered: bool = False
+    experiment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -280,7 +281,11 @@ def pairs(candidates: Sequence[Candidate], paths: Mapping[str, Iterable[str]]) -
 
     def eligible(x: str, y: str) -> bool:
         a, b = by_id[x], by_id[y]
-        return not (a.order_id == b.order_id and (a.integrated or b.integrated))
+        if a.order_id == b.order_id:
+            return not (a.integrated or b.integrated)
+        if a.experiment_id is not None and a.experiment_id == b.experiment_id:
+            return False
+        return True
 
     holders: dict[str, list[str]] = {}
     everything: list[str] = []

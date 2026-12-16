@@ -358,3 +358,57 @@ def test_a_repair_worktree_starts_on_the_prs_own_head_branch(conn, tmp_path):
     again = worktrees.add_task_worktree(conn, "o-1", "t-0000000b", config=cfg)
     assert git("rev-parse", "HEAD", cwd=again).stdout.strip() == pushed
     assert (again / "w.txt").exists() and not (again / "later.txt").exists()
+
+
+# -- pinned base_sha (Decision E3)
+
+
+def test_setup_clone_cuts_cluster_branch_at_pinned_base_sha_after_main_moves(conn, tmp_path):
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    pinned = sha(bare, "refs/heads/trunk")
+    assert pinned is not None
+    later = commit_to(bare, "trunk", "moved.txt", "after pin\n")
+    assert later != pinned
+    order(conn, default="trunk", base_sha=pinned)
+    made = clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                              install_roles=lambda _t: None)
+    assert sha(bare, f"refs/heads/cluster/{CID}") == pinned == made.head
+    assert sha(bare, "refs/heads/trunk") == later
+    assert not (made.path / "moved.txt").exists()
+
+
+def test_setup_clone_fetches_unreferenced_base_sha_when_allowed(conn, tmp_path):
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    git("--git-dir", str(bare), "config", "uploadpack.allowAnySHA1InWant", "true")
+    git("--git-dir", str(bare), "branch", "side", "trunk")
+    side_sha = commit_to(bare, "side", "side.txt", "side commit\n")
+    git("--git-dir", str(bare), "branch", "-D", "side")  # commit only reachable by SHA now
+    order(conn, default="trunk", base_sha=side_sha)
+    made = clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                              install_roles=lambda _t: None)
+    assert sha(bare, f"refs/heads/cluster/{CID}") == side_sha == made.head
+    assert (made.path / "side.txt").read_text() == "side commit\n"
+
+
+@pytest.mark.parametrize("bad_sha", ["not-a-sha", "abc1234", "-x", "A" * 40, "0" * 40])
+def test_setup_clone_rejects_invalid_or_missing_base_sha(conn, tmp_path, bad_sha):
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    order(conn, default="trunk", base_sha=bad_sha)
+    with pytest.raises(VerbError) as e:
+        clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                           install_roles=lambda _t: None)
+    assert e.value.error == "bad_base_sha"
+    assert sha(bare, f"refs/heads/cluster/{CID}") is None
+
+
+def test_setup_clone_checks_tracked_settings_at_base_sha(conn, tmp_path):
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    bad_pin = commit_to(bare, "trunk", ".claude/settings.json", '{"disableAllHooks": true}')
+    # Later trunk fixes the bad settings, but the pinned base_sha still has them
+    commit_to(bare, "trunk", ".claude/settings.json", '{"model": "x"}')
+    order(conn, default="trunk", base_sha=bad_pin)
+    with pytest.raises(VerbError) as e:
+        clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                           install_roles=lambda _t: None)
+    assert e.value.error == "bad_tracked_settings"
+    assert sha(bare, f"refs/heads/cluster/{CID}") is None
