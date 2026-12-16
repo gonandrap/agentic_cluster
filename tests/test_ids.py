@@ -18,6 +18,13 @@ def test_id_shapes():
         assert re.fullmatch(prefix + r"[0-9a-f]{8}", ids.new_id(kind))
 
 
+def test_experiment_and_judgement_prefixes():
+    assert ids.PREFIXES["experiment"] == "exp-"
+    assert ids.PREFIXES["judgement"] == "j-"
+    assert re.fullmatch(r"exp-[0-9a-f]{8}", ids.new_id("experiment"))
+    assert re.fullmatch(r"j-[0-9a-f]{8}", ids.new_id("judgement"))
+
+
 def test_cluster_id_redraws_when_its_branch_contains_the_default_branch():
     draw = _scripted("00dead00", "0abc1234")
     assert ids.new_cluster_id(default_branch="dead", draw=draw) == "k-0abc1234"

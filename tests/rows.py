@@ -65,3 +65,23 @@ def pr(conn: sqlite3.Connection, number: int, state: str, order_id: str = "o-1")
         conn.execute(
             "INSERT INTO prs (order_id, number, task_id, base, state, created_at, updated_at)"
             " VALUES (?, ?, 't-1', 'cluster/k-1', ?, 1, 1)", (order_id, number, state))
+
+
+def experiment(conn: sqlite3.Connection, exp_id: str = "exp-1", state: str = "held",
+               project: str = "p") -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO experiments (exp_id, project, repo, default_branch, title, brief,"
+            " base_sha, state, spec_hash, created_at, updated_at)"
+            " VALUES (?, ?, 'o/r', 'main', 't', 'b', ?, ?, 'sh', 1, 1)",
+            (exp_id, project, "a" * 40, state))
+
+
+def judgement(conn: sqlite3.Connection, judgement_id: str = "j-1", state: str = "pending",
+              exp_id: str = "exp-1") -> None:
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO experiment_judgements (judgement_id, exp_id, judge_vendor, seed,"
+            " label_map_json, state, created_at)"
+            " VALUES (?, ?, 'claude', 42, '{}', ?, 1)",
+            (judgement_id, exp_id, state))
