@@ -109,8 +109,8 @@ def report(conn: sqlite3.Connection, order_id: str) -> dict[str, Any]:
         table = prices.load()
         now = db.now()
         tel = telemetry.order_telemetry(conn, o, table, now)
-        srows = conn.execute("SELECT session_id, role, task_id, state, vendor, usage FROM sessions"
-                             " WHERE order_id = ? ORDER BY created_at", (order_id,)).fetchall()
+        srows = conn.execute("SELECT * FROM sessions WHERE order_id = ? ORDER BY created_at",
+                             (order_id,)).fetchall()
         rows = conn.execute("SELECT number, task_id, base, state, ci_state, review_state FROM"
                             " prs WHERE order_id = ? ORDER BY number", (order_id,)).fetchall()
         waiting = graph.order_wait(conn, o, now)
@@ -269,13 +269,17 @@ USAGE_HEAD = ["calls", "input", "cache read", "cache write", "write 5m", "write 
               "hit"]
 
 
+def _usage_head(per_call: bool = True) -> list[str]:
+    """Column headers for usage tables: `calls` for per-call vendors, `turns` for per-turn"""
+    return ["calls" if per_call else "turns", *USAGE_HEAD[1:]]
+
+
 def _usage_cells(u: dict[str, Any] | None, per_call: bool = True) -> list[str]:
     """One usage, its counts kept apart: uncached input, cache hits, cache writes (and their
-    lifetime split), output, calls, hit rate. `per_call` False (agy: a sum per prompt): the
-    calls are unknown, `n/a`"""
+    lifetime split), output, calls (or turns when `per_call` is False), hit rate"""
     if u is None:
         return ["-"] * len(USAGE_HEAD)
-    return [shown_calls(u["api_calls"]) if per_call else "n/a", _k(u["input"]),
+    return [shown_calls(u["api_calls"]), _k(u["input"]),
             _k(u["cache_read"]), _k(u["cache_write"]),
             _k(u["cache_write_5m"]), _k(u["cache_write_1h"]), _k(u["output"]),
             _pct(u["cache_hit_rate"])]
@@ -345,7 +349,8 @@ def _by_role(d: dict[str, Any], fmt: Any = str) -> str:
 
 def render(r: dict[str, Any]) -> str:
     out = [f"order {r['order_id']} ({r['state']}): {r['title']}", ""]
-    per_call = vendors.per_call_usage(r.get("vendor"))  # agy: calls and cost `n/a`
+    per_call = vendors.per_call_usage(r.get("vendor"))
+    usage_head = _usage_head(per_call)
     pr_rows = []
     for p in r["prs"]:
         reviews = p["reviews"]
@@ -358,7 +363,7 @@ def render(r: dict[str, Any]) -> str:
     out += ["PRs (verdicts: verdict(findings), oldest first; review start: the first review's"
             " reviewer spawn; usage: its reviewers')"]
     out += _table(["pr", "task", "state", "opened", "reviews", "verdicts", "ci_red",
-                   "review start", "1st verdict", "merged", *DUR_HEAD, *USAGE_HEAD], pr_rows)
+                   "review start", "1st verdict", "merged", *DUR_HEAD, *usage_head], pr_rows)
     out.append(DUR_NOTE)
     round_rows = [[str(x["round"]), x["kind"], _t(x["started_at"]), _t(x["ready_at"]),
                    _by_role(x["sessions"]), str(len(x["prs"])), str(x["review_rounds"]),
@@ -379,7 +384,7 @@ def render(r: dict[str, Any]) -> str:
     usage_rows.append(["order", "all", *_usage_cells(t["usage_total"], per_call)])
     out += ["", "Usage by round and role (input: uncached; hit: cache read / (read + write +"
             " input))"]
-    out += _table(["round", "role", *USAGE_HEAD], usage_rows)
+    out += _table(["round", "role", *usage_head], usage_rows)
     out += ["", f"Totals: {t['rounds']} rounds, {t['prs']} PRs, {t['review_rounds']} reviews,"
             f" first pass {_rate(t['first_pass_rate'], t['first_pass_prs'], t['reviewed_prs'])},"
             f" {t['ci_red_repairs']} CI-red repairs of task PRs"
@@ -417,10 +422,13 @@ def render(r: dict[str, Any]) -> str:
              "-" if s["resume_cache_writes"] is None
              else " ".join(_k(n) for n in s["resume_cache_writes"]) or "none",
              *_usage_cells(s["usage"], vendors.per_call_usage(s["vendor"]))] for s in r["sessions"]]
-    out += ["", "Sessions (resume writes: cache write of the first call after each resume)"]
-    out += _table(["session", "role", "resumes", "resume writes", *USAGE_HEAD], sess)
+    out += ["", "Sessions (resume writes: cache write of the first "
+            + ("call" if per_call else "turn") + " after each resume)"]
+    out += _table(["session", "role", "resumes", "resume writes", *usage_head], sess)
     if r.get("cost") is not None:
-        out += ["", *_cost_lines(r["cost"], per_call)]
+        cost = (r["cost"] if not r.get("subagents_folded") or r["cost"].get("subagents_folded")
+                else {**r["cost"], "subagents_folded": True})
+        out += ["", *_cost_lines(cost, per_call)]
     return "\n".join(out)
 
 
@@ -438,27 +446,30 @@ def _role_cell(v: dict[str, Any] | None) -> str:
 
 
 def _cost_lines(c: dict[str, Any], per_call: bool = True) -> list[str]:
-    """`per_call` False (agy: no per-call usage, no price): an unknown total is `n/a`"""
+    """Cost breakdown. `per_call` False (agy, codex): counts are labeled `turns`; non-null USD
+    is always shown, while an unpriced total is `n/a`"""
     cov = c["coverage"]
     ls = c["lead_spend"]
+    unit = "calls" if per_call else "turns"
     total = ("n/a" if not per_call and c["usd_total"] is None
              else f"~{_usd(c['usd_total'])}")
 
     def spend(part: dict[str, Any]) -> str:
-        if not per_call:
-            return "n/a"
-        return f"{shown_calls(part['api_calls'])} calls ~{_usd(part['usd'])}"
+        if not per_call and (
+                c["usd_total"] is None or part.get("usd") is None
+                or (part.get("usd_complete") is False and not part.get("usd"))):
+            return f"{shown_calls(part['api_calls'])} {unit} (n/a)"
+        return f"{shown_calls(part['api_calls'])} {unit} ~{_usd(part['usd'])}"
 
-    unplaced = "n/a" if not per_call else f"{shown_calls(ls['unplaced']['api_calls'])} calls"
-    priced = ("n/a" if not per_call
-              else f"{shown_calls(cov['calls_priced'])}/{shown_calls(cov['calls_read'])}")
+    unplaced = f"{shown_calls(ls['unplaced']['api_calls'])} {unit}"
+    priced = f"{shown_calls(cov['calls_priced'])}/{shown_calls(cov['calls_read'])}"
     return [
         f"Cost (list prices as of {c['prices_as_of']}; an estimate"
         + ("; includes estimated shares" if c["estimated"] else "") + ")",
         f"  total {total}"
         + ("" if c["usd_complete"] else " (INCOMPLETE: a gap below may hide dollars)")
         + "; " + ", ".join(f"{k} {_role_cell(c['usd_by_role'].get(k))}" for k in ROLE_COLS),
-        f"  coverage: sessions {cov['sessions_with_usage']}/{cov['sessions']}, calls priced"
+        f"  coverage: sessions {cov['sessions_with_usage']}/{cov['sessions']}, {unit} priced"
         f" {priced}"
         + ("; subagents folded into parent" if c.get("subagents_folded") else ""),
         "  gaps: " + (", ".join(c["known_gaps"]) or "none"),
