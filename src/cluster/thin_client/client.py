@@ -464,27 +464,53 @@ class Client:
                 continue
             self._react_to_pr(oid, order, repo, pr)
 
-    def _relayable(self, repo: str | None, pr: dict[str, Any]) -> list[tuple[str, str, str]]:
-        """(key, author, text) of feedback that sends the cluster back to work: a
-        CHANGES_REQUESTED review, or a COMMENTED review or PR comment by the repo owner's
-        login that starts with `review_marker`. Bots and plain comments are ignored."""
+    def _trusted(self, repo: str | None, item: dict[str, Any]) -> bool:
+        """Whether a review's or comment's author may send the cluster back to work: its
+        login equals `review_login` (default: the repo's owner), compared without case as
+        GitHub does, or GitHub reports its `authorAssociation` as OWNER, MEMBER or
+        COLLABORATOR. A missing association trusts nobody but that login; bots never.
+        No extra allowlist: an outside reviewer is made a collaborator on GitHub."""
+        author = str((item.get("author") or {}).get("login") or "")
+        if not author or author.endswith("[bot]"):
+            return False
         login = self.cfg.review_login or (repo.split("/")[0] if repo else None)
+        if login and author.casefold() == login.casefold():
+            return True
+        return str(item.get("authorAssociation") or "").upper() in TRUSTED_ASSOCIATIONS
+
+    def _relayable(self, repo: str | None, pr: dict[str, Any]) -> list[tuple[str, str, str]]:
+        """(key, author, text) of feedback that sends the cluster back to work, from a
+        trusted author only (`_trusted`): a CHANGES_REQUESTED review, or a COMMENTED review
+        or PR comment that starts with `review_marker`. Approvals and plain comments are
+        ignored."""
         marker = self.cfg.review_marker
         out = []
         for kind, items in (("r", pr.get("reviews") or []), ("c", pr.get("comments") or [])):
             for item in items:
+                if not self._trusted(repo, item):
+                    continue
                 author = str((item.get("author") or {}).get("login") or "")
                 body = str(item.get("body") or "").strip()
-                if author.endswith("[bot]"):
-                    continue
                 key = f"{kind}:{_item_key(item)}"
                 if kind == "r" and item.get("state") == "CHANGES_REQUESTED":
                     out.append((key, author, body or "(changes requested)"))
-                elif ((kind == "c" or item.get("state") == "COMMENTED")
-                      and login and author == login and body.startswith(marker)):
+                elif (kind == "c" or item.get("state") == "COMMENTED") and body.startswith(marker):
                     text = body[len(marker):].strip()
                     if text:
                         out.append((key, author, text))
+        return out
+
+    def _untrusted_changes(self, repo: str | None,
+                           pr: dict[str, Any]) -> list[tuple[str, str]]:
+        """(key, login) of each CHANGES_REQUESTED review by an author `_trusted` refuses
+        (bots aside): it is not relayed, only noted to the user, without its text"""
+        out = []
+        for item in pr.get("reviews") or []:
+            author = str((item.get("author") or {}).get("login") or "")
+            if (item.get("state") != "CHANGES_REQUESTED" or author.endswith("[bot]")
+                    or self._trusted(repo, item)):
+                continue
+            out.append((f"r:{_item_key(item)}", _safe_login(author)))
         return out
 
     def _react_to_pr(self, oid: str, order: dict[str, Any], repo: str | None,
@@ -499,6 +525,15 @@ class Client:
                 with self.state.transaction() as data:
                     data["orders"][oid]["state"] = REPORTED[kind]
             return
+        ignored = self._untrusted_changes(repo, pr)
+        if ignored:
+            with self.state.transaction() as data:
+                for key, author in ignored:  # once per review: the key is never queued again
+                    enqueue_notice(data, f"review-ignored:{oid}:{key}", "review",
+                                   f"[review {oid}] {self._label(data, oid)}: ignored a"
+                                   f" changes-requested review by {author}, who is not a"
+                                   " trusted reviewer (not relayed to the lead)",
+                                   oid, data["orders"][oid].get("project"))
         fresh = [r for r in self._relayable(repo, pr) if r[0] not in order["reviews_relayed"]]
         if not fresh:
             return
@@ -672,6 +707,16 @@ class Client:
                 sleep(step)
                 waited += step
         return None
+
+
+#: GitHub `authorAssociation` values whose reviews and marked comments are relayed
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+def _safe_login(login: str) -> str:
+    """A login as a notice shows it: GitHub's login characters only, at most 39"""
+    kept = "".join(ch for ch in login if ch.isascii() and (ch.isalnum() or ch == "-"))
+    return kept[:39] or "(unknown)"
 
 
 def _item_key(item: dict[str, Any]) -> str:
