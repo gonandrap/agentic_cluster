@@ -6,14 +6,16 @@ from cluster import db, machines, overlap
 
 
 def order(conn: sqlite3.Connection, order_id: str, state: str = "running", project: str = "p",
-          bundle: str | None = None, created_at: float = 1.0) -> None:
+          bundle: str | None = None, created_at: float = 1.0,
+          experiment_id: str | None = None) -> None:
     with db.write(conn):
         conn.execute(
             "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
-            " brief, ci_timeout_min, default_branch, state, bundle, created_at, updated_at)"
-            " VALUES (?, ?, 'h', ?, 'o/r', 'work', ?, 'b', 45, 'main', ?, ?, ?, ?)",
+            " brief, ci_timeout_min, default_branch, state, bundle, experiment_id, created_at,"
+            " updated_at) VALUES (?, ?, 'h', ?, 'o/r', 'work', ?, 'b', 45, 'main', ?, ?, ?, ?,"
+            " ?)",
             (order_id, f"k-{order_id}", project, f"order {order_id}", state, bundle,
-             created_at, created_at))
+             experiment_id, created_at, created_at))
 
 
 def task(conn: sqlite3.Connection, task_id: str, order_id: str, state: str = "running",

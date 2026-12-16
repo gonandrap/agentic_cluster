@@ -16,6 +16,7 @@ DEFAULT_CI_TIMEOUT_MIN = 45
 KINDS = ("work", "review")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
 DEAD = ("cancelled", "failed")
 
 
@@ -46,6 +47,8 @@ class PushArgs:
     role_efforts: dict[str, str] = field(default_factory=dict)
     role_subclusters: dict[str, bool] = field(default_factory=dict)
     validation_contract: str = harness.DEFAULT_VALIDATION_CONTRACT
+    experiment_id: str | None = None
+    base_sha: str | None = None
 
     def hashed(self) -> dict[str, Any]:
         """The arguments the hash covers"""
@@ -57,6 +60,9 @@ class PushArgs:
                 del args[key]
         if args["validation_contract"] == harness.DEFAULT_VALIDATION_CONTRACT:
             del args["validation_contract"]
+        for key in ("experiment_id", "base_sha"):
+            if args[key] is None:
+                del args[key]
         return args
 
     def digest(self) -> str:
@@ -97,7 +103,9 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
               vendor: str | None = None, role_models: dict[str, str] | None = None,
               role_efforts: dict[str, str] | None = None,
               role_subclusters: dict[str, bool] | None = None,
-              validation_contract: str | None = None) -> PushArgs:
+              validation_contract: str | None = None,
+              experiment_id: str | None = None,
+              base_sha: str | None = None) -> PushArgs:
     """Normalised push arguments; the brief is already resolved to its content. No vendor:
     the default; an empty or blank one is kept, and refused (`bad_args`). `role_models`,
     `role_efforts` and `role_subclusters` map a role to its overrides (checked by `_invalid`)"""
@@ -114,7 +122,9 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
                     role_subclusters=dict(role_subclusters or {}),
                     validation_contract=(harness.DEFAULT_VALIDATION_CONTRACT
                                          if validation_contract is None
-                                         else validation_contract.strip()))
+                                         else validation_contract.strip()),
+                    experiment_id=None if experiment_id is None else experiment_id.strip(),
+                    base_sha=None if base_sha is None else base_sha.strip())
 
 
 def _invalid(a: PushArgs) -> tuple[str, str] | None:
@@ -143,6 +153,10 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
     vc_why = harness.validation_contract_error(a.validation_contract)
     if vc_why:
         return "bad_args", vc_why
+    if a.experiment_id is not None and not a.experiment_id:
+        return "bad_args", "experiment_id must be a non-empty string"
+    if a.base_sha is not None and not _SHA.match(a.base_sha):
+        return "bad_args", "base_sha must be a 40-char lowercase hex SHA"
     if not a.vendor:
         return "bad_args", "vendor must be a non-empty string"  # as the order file says
     if not vendors.enabled(a.vendor):
@@ -236,6 +250,20 @@ def validation_contract_of(order: sqlite3.Row) -> str:
     if "validation_contract" not in order.keys():
         return harness.DEFAULT_VALIDATION_CONTRACT
     return order["validation_contract"] or harness.DEFAULT_VALIDATION_CONTRACT
+
+
+def experiment_id_of(order: sqlite3.Row) -> str | None:
+    """The order's experiment id (None when NULL or before schema 5)"""
+    if "experiment_id" not in order.keys():
+        return None
+    return order["experiment_id"] or None
+
+
+def base_sha_of(order: sqlite3.Row) -> str | None:
+    """The order's pinned base commit SHA (None when NULL or before schema 5)"""
+    if "base_sha" not in order.keys():
+        return None
+    return order["base_sha"] or None
 
 
 def _would_cycle(conn: sqlite3.Connection, order_id: str, depends_on: list[str]) -> bool:
@@ -350,8 +378,9 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
         "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, pr, title,"
         " brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle,"
         " default_branch, state, created_at, updated_at, vendor, role_models, role_efforts,"
-        " role_subclusters, validation_contract)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?, ?)",
+        " role_subclusters, validation_contract, experiment_id, base_sha)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?)",
         (a.order_id, cluster_id, digest, a.project, a.repo, a.kind, a.pr, a.title, a.brief,
          json.dumps(a.depends_on), json.dumps(a.ci_checks), a.test_cmd, a.ci_timeout_min,
          a.model, a.effort, a.bundle, a.default_branch, ts, ts, a.vendor,
@@ -359,7 +388,7 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
          json.dumps(a.role_efforts, sort_keys=True) if a.role_efforts else None,
          json.dumps(a.role_subclusters, sort_keys=True) if a.role_subclusters else None,
          None if a.validation_contract == harness.DEFAULT_VALIDATION_CONTRACT
-         else a.validation_contract))
+         else a.validation_contract, a.experiment_id, a.base_sha))
     envelope = {"project": a.project, "order_id": a.order_id, "cluster_id": cluster_id, "ts": ts}
     events.append(conn, "accepted", state="held", **envelope)
     for dep in a.depends_on:

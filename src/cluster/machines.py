@@ -107,7 +107,22 @@ PR = Machine("pr", "prs", ("order_id", "number"), _table(
     merged=(),
 ), stamps_updated_at=True)
 
-MACHINES = (CLUSTER, TASK, QUESTION, SESSION, COMMAND, EDGE, PR)
+#: N-arm experiment lifecycle (docs/decisions/experiments.md, Decision E5)
+EXPERIMENT = Machine("experiment", "experiments", ("exp_id",), _table(
+    held=("running", "cancelled"),
+    running=("judging", "decided", "cancelled"),
+    judging=("running", "decided", "cancelled"),
+    decided=(), cancelled=(),
+), stamps_updated_at=True)
+
+#: Blind final-PR judgement run (docs/decisions/experiments.md, Decision E5)
+JUDGEMENT = Machine("judgement", "experiment_judgements", ("judgement_id",), _table(
+    pending=("running", "failed"),
+    running=("completed", "failed"),
+    completed=(), failed=(),
+))
+
+MACHINES = (CLUSTER, TASK, QUESTION, SESSION, COMMAND, EDGE, PR, EXPERIMENT, JUDGEMENT)
 
 #: `meta` key of a pause that holds an order in place (`commands_apply.hold`); removed when
 #: the order ends (`move_order` to a terminal state) and at its cleanup
@@ -303,6 +318,27 @@ def move_pr(conn: sqlite3.Connection, order_id: str, number: int, frm: str, to: 
     events.append_for_order(conn, "pr_state", order_id, ts=ts, task_id=row["task_id"],
                             pr=number, **{"from": frm, "to": to})
     return row
+
+
+def move_experiment(conn: sqlite3.Connection, exp_id: str, frm: str, to: str, *,
+                    reason: str | None = None, guards: Sequence[Guard] = (),
+                    sets: Mapping[str, Any] | None = None,
+                    fields: Mapping[str, Any] | None = None,
+                    now: float | None = None) -> sqlite3.Row:
+    """The experiment machine's transition; emits `experiment_state`"""
+    ts = db.now() if now is None else now
+    row = _cas(conn, EXPERIMENT, exp_id, frm, to, guards, sets or {}, ts)
+    events.append(conn, "experiment_state", project=row["project"], ts=ts,
+                  **{**(fields or {}), "exp_id": exp_id, "from": frm, "to": to, "reason": reason})
+    return row
+
+
+def move_judgement(conn: sqlite3.Connection, judgement_id: str, frm: str, to: str, *,
+                   guards: Sequence[Guard] = (), sets: Mapping[str, Any] | None = None,
+                   now: float | None = None) -> sqlite3.Row:
+    """The judgement machine's transition (callers emit `experiment_judged` on completion)"""
+    ts = db.now() if now is None else now
+    return _cas(conn, JUDGEMENT, judgement_id, frm, to, guards, sets or {}, ts)
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)
