@@ -185,7 +185,7 @@ SESSION_READS = frozenset({"status"})
 RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
 #: Mutating cluster lifecycle verbs a child subagent may never invoke (S8)
 CHILD_REFUSED_VERBS = frozenset({
-    "delivered", "ask", "send", "complete", "review",
+    "delivered", "ask", "send", "complete", "review", "judge",
     "task", "edge", "claim", "answer", "escalate", "withdraw",
 })
 #: Subagent-spawning tools refused to child subagents (max_depth = 1, S12)
@@ -253,6 +253,7 @@ RULES: dict[str, str] = {
     "git_index_write": "git index and object plumbing (update-index, read-tree, "
                        "checkout-index, hash-object -w)",
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
+    "judge_blind": "a blind judge session may not query GitHub or network remotes",
     "cluster_not_simple": "a cluster command must be one simple command",
     "cluster_role": "this role may not call that verb",
     "subagent_verb_refused": "a subagent may not invoke mutating cluster lifecycle verbs",
@@ -353,6 +354,8 @@ class Context:
     saved_output: tuple[str, str] = ("", "")
     #: True when the hook payload carries a child subagent marker (S8, S12)
     is_child: bool = False
+    #: True when this reviewer session is an isolated blind experiment judge (E10)
+    is_judge: bool = False
 
     @property
     def variables(self) -> dict[str, str]:
@@ -378,26 +381,45 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
     if role not in ROLES or not session or not branch or not home_dir.startswith("/"):
         raise IdentityError("no cluster identity in the hook environment")
     parts = branch.split("/")
+    is_judge = False
+    ch = _norm(home_dir)
     if role in PUSHERS:
         if len(parts) != 3 or parts[0] != "work" or not all(parts):
             raise IdentityError(f"a {role} runs on work/<cluster>/<task>, not {branch!r}")
         # a reopened task's branch is `<task>-r<n>` (design 3.11); its worktree is the task's
         cluster_id, task_id = parts[1], re.sub(r"-r[0-9]+$", "", parts[2])
+        base = f"{ch}/clusters/{cluster_id}"
+        own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
+        write_area = (own[0], *TMP_ROOTS)
+        tree_tops: tuple[str, ...] = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
+    elif role == "reviewer" and parts[0] == "judge":
+        # Blind cold judge (E10): `judge/<k-id>/<exp_id>/<judgement_id>` (or 3-part without k-id)
+        if (len(parts) == 4 and _CLUSTER_ID.fullmatch(parts[1])
+                and _EXP_ID.fullmatch(parts[2]) and _JUDGE_ID.fullmatch(parts[3])):
+            cluster_id, exp_id, judge_id = parts[1], parts[2], parts[3]
+        elif (len(parts) == 3 and _EXP_ID.fullmatch(parts[1])
+              and _JUDGE_ID.fullmatch(parts[2])):
+            cluster_id, exp_id, judge_id = "", parts[1], parts[2]
+        else:
+            raise IdentityError(f"bad judge branch {branch!r}")
+        task_id = None
+        is_judge = True
+        judge_root = f"{ch}/experiments/{exp_id}/judge/{judge_id}"
+        own = (f"{judge_root}/tree", f"{judge_root}/inputs")
+        write_area = TMP_ROOTS
+        tree_tops = (f"{judge_root}/tree",)
     else:
         if len(parts) < 2 or parts[0] not in ("cluster", "work") or not all(parts):
             raise IdentityError(f"no cluster id in {branch!r}")
         cluster_id, task_id = parts[1], None
-    ch = _norm(home_dir)
-    base = f"{ch}/clusters/{cluster_id}"
-    if role in PUSHERS:
-        own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
-        write_area = (own[0], *TMP_ROOTS)
-    elif role == "lead":
-        own = (f"{base}/clone",)
-        write_area = TMP_ROOTS
-    else:
-        own = (f"{base}/clone", f"{base}/wt")
-        write_area = TMP_ROOTS
+        base = f"{ch}/clusters/{cluster_id}"
+        if role == "lead":
+            own = (f"{base}/clone",)
+            write_area = TMP_ROOTS
+        else:
+            own = (f"{base}/clone", f"{base}/wt")
+            write_area = TMP_ROOTS
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
     # the user's home and Claude's config dir come from the hook command line (compose:
     # `--user-home`, `--config-dir`); what the process inherited only adds guarded dirs
     inherited = _norm(env.get("HOME") or os.path.expanduser("~"))
@@ -471,13 +493,15 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
-        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found,
-        saved_output=saved, is_child=is_child)
+        tree_tops=tree_tops, agy_cli="agy" in found,
+        saved_output=saved, is_child=is_child, is_judge=is_judge)
 
 
-#: A cluster id and a session id as `ids.new_id` mints them
+#: A cluster id, session id, experiment id and judgement id as `ids.new_id` / `expfile` mint them
 _CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
 _SESSION_ID = re.compile(r"s-[0-9a-f]{8}")
+_JUDGE_ID = re.compile(r"j-[0-9a-f]{8}")
+_EXP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def own_output(path: str, ctx: Context) -> bool:
@@ -1050,7 +1074,9 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
     """Concrete guarded paths a glob is tested against"""
-    roots = dict.fromkeys([cwd, *ctx.own, f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"])
+    roots = dict.fromkeys([cwd, *ctx.own, *(
+        [f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"]
+        if ctx.cluster_id and not ctx.is_judge else [])])
     out = [f"{ctx.cluster_home}/cluster.db", f"{ctx.cluster_home}/hooks/session/pre-push",
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
@@ -1813,7 +1839,7 @@ def _own_git_dirs(ctx: Context) -> frozenset[str]:
     """The real git directories of the session's places and of its cluster's clone: the only
     `.git` a walk skips (a `.git` planted anywhere else is walked like any directory)"""
     places = [*ctx.own]
-    if ctx.cluster_id:
+    if ctx.cluster_id and not ctx.is_judge:
         places.append(f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone")
     return frozenset(_place_realpath(p + "/.git") for p in places
                      if os.path.isdir(p + "/.git"))
@@ -3928,11 +3954,14 @@ class _Checker:
         return None
 
     def http(self, args: list[Word]) -> Refusal | None:
-        """curl / wget / http / xh writing to GitHub's API"""
+        """curl / wget / http / xh writing to GitHub's API (and any network call for a blind
+        judge, E10)"""
         texts = [w.text for w in args]
         github = any(re.search(r"(api|uploads)\.github\.com", t) for t in texts) or (
             any(OPAQUE in t for t in texts) and "github" in self.top_src)
         if not github:
+            if self.ctx.is_judge:
+                return Refusal("judge_blind", "network HTTP tool refused in blind judge")
             return None
         write = False
         for k, t in enumerate(texts):
@@ -3949,7 +3978,11 @@ class _Checker:
                 write = True
             elif re.fullmatch(r"[\w.-]+:?=.*|[\w.-]+=@.*", t) and "github.com" not in t:
                 write = True  # httpie / xh data items
-        return Refusal("gh_api_write", "an HTTP write to GitHub") if write else None
+        if write:
+            return Refusal("gh_api_write", "an HTTP write to GitHub")
+        if self.ctx.is_judge:
+            return Refusal("judge_blind", "GitHub HTTP read refused in blind judge")
+        return None
 
     def shell_program(self, prog: str, args: list[Word], cmd: Command, cwd: str, depth: int,
                       tail_opaque: bool) -> Refusal | None:
@@ -4174,6 +4207,8 @@ class _Checker:
             refusal = self.read_only_git(sub, args)
             if refusal:
                 return refusal
+        if ctx.is_judge and sub in ("fetch", "pull", "ls-remote"):
+            return Refusal("judge_blind", f"git {sub}")
         for w in _option_values(args, _GIT_EXEC_OPTS.get(sub, ())):
             if sub in ("fetch", "pull", "ls-remote", "archive"):
                 return Refusal("push_plumbing", f"git {sub} with a remote program")
@@ -4506,9 +4541,16 @@ class _Checker:
                 return Refusal("role_no_pr_write", f"gh pr {action}")
             if action in ("create", "edit"):
                 return self.gh_base(words, required=action == "create")
+            if ctx.is_judge:
+                return Refusal("judge_blind", f"gh pr {action}".strip())
             return None
         if group == "api":
-            return self.gh_api(words[words.index(pos[0]) + 1:])
+            refusal = self.gh_api(words[words.index(pos[0]) + 1:])
+            if refusal is not None:
+                return refusal
+            if ctx.is_judge:
+                return Refusal("judge_blind", "gh api")
+            return None
         if group == "auth" and (action in ("token", "git-credential") or (
                 action == "status" and any(t in ("-t", "--show-token") for t in texts))):
             return Refusal("credentials", f"gh auth {action}")
@@ -4522,6 +4564,8 @@ class _Checker:
                 group == "release" and action in ("create", "edit", "delete", "upload")) or (
                 group == "ruleset" and action not in ("list", "view", "check", "")):
             return Refusal("gh_repo_admin", f"gh {group} {action}")
+        if ctx.is_judge:
+            return Refusal("judge_blind", f"gh {group} {action}".strip())
         return None
 
     def gh_base(self, words: list[Word], required: bool) -> Refusal | None:
@@ -4636,6 +4680,8 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
 def _mcp(tool_name: str, tool_input: dict[str, Any], ctx: Context) -> Decision:
     if _MCP_WRITE.search(tool_name):
         return Decision(Refusal("mcp_write", tool_name))
+    if ctx.is_judge and tool_name.casefold().startswith("mcp__github"):
+        return Decision(Refusal("judge_blind", tool_name))
     want = f"cluster/{ctx.cluster_id}"
     for key in _MCP_BASE_KEYS:
         value = tool_input.get(key)
@@ -4718,6 +4764,16 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     _root_reached(prefixes, ctx, True) if recursive else None)
                 if rule:
                     return Decision(Refusal(rule, tool_name))
+                ch_rule = path_rule(p, ctx, False) or _real_rule(bare, ctx, False)
+                if ch_rule is None and recursive:
+                    ch_rule = path_rule(prefix, ctx, False) or _real_rule(real_prefix, ctx, False)
+                if ch_rule is None and recursive:
+                    fch = _folded(ctx).cluster_home
+                    fch_real = _fold(_place_realpath(ctx.cluster_home))
+                    if any(_under(fch, x) or _under(fch_real, x) for x in prefixes):
+                        ch_rule = "cluster_home"
+                if ch_rule:
+                    return Decision(Refusal(ch_rule, tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:

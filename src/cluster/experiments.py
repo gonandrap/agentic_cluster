@@ -813,7 +813,8 @@ def _usage() -> str:
         "  release <exp_id> --command-id <id> [--json]",
         "  status [<exp_id>] [--project <p>] [--json]",
         "  report <exp_id> [--baseline <arm>] [--json | --markdown]",
-        "  judge <exp_id> [args...]",
+        "  judge <exp_id> [--vendor <v>] [--model <m>] [--effort <e>] [--seed <n>]"
+        " [--timeout <sec>] [--json]",
         "  pick <exp_id> --arm <name> --command-id <id> [--force] [--json]",
         "  cancel <exp_id> --command-id <id> [--json]",
     ])

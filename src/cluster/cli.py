@@ -44,6 +44,7 @@ GROUPS: dict[str, dict[str, str]] = {
     "Worker and reviewer verbs (2.3)": {
         "delivered": "report a PR into the cluster branch",
         "review": "pass or fail a PR",
+        "judge": "submit a blind experiment judgement",
     },
     "Host (3.2, 3.5, 3.6, 4, 5)": {
         "supervisor": "run | tick | unit | stop-all",
@@ -94,6 +95,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "learning": ("cluster.session_verbs:run", 10),
     "delivered": ("cluster.session_verbs:run", 10),
     "review": ("cluster.session_verbs:run", 10),
+    "judge": ("cluster.session_verbs:run", 15),
     # `edge drop` is a lead verb: step 10 resolves the caller from its verb record, then
     # calls `graph.drop_edge` (step 11) inside its write
     "edge": ("cluster.session_verbs:run", 10),
