@@ -185,7 +185,7 @@ SESSION_READS = frozenset({"status"})
 RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
 #: Mutating cluster lifecycle verbs a child subagent may never invoke (S8)
 CHILD_REFUSED_VERBS = frozenset({
-    "delivered", "ask", "send", "complete", "review",
+    "delivered", "ask", "send", "complete", "review", "judge",
     "task", "edge", "claim", "answer", "escalate", "withdraw",
 })
 #: Subagent-spawning tools refused to child subagents (max_depth = 1, S12)
@@ -368,7 +368,8 @@ def _norm(path: str) -> str:
     return "/" + p.lstrip("/") if p.startswith("//") else p
 
 
-def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) -> Context:
+def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False,
+            extra_own: Iterable[str] = ()) -> Context:
     """The session's identity from the hook's environment (CLUSTER_* come from the settings
     file, 3.6); IdentityError when it does not name a cluster session"""
     role = env.get("CLUSTER_ROLE", "")
@@ -378,26 +379,44 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
     if role not in ROLES or not session or not branch or not home_dir.startswith("/"):
         raise IdentityError("no cluster identity in the hook environment")
     parts = branch.split("/")
+    judge_dir: str | None = None
+    ch = _norm(home_dir)
     if role in PUSHERS:
         if len(parts) != 3 or parts[0] != "work" or not all(parts):
             raise IdentityError(f"a {role} runs on work/<cluster>/<task>, not {branch!r}")
         # a reopened task's branch is `<task>-r<n>` (design 3.11); its worktree is the task's
         cluster_id, task_id = parts[1], re.sub(r"-r[0-9]+$", "", parts[2])
+    elif role == "reviewer" and len(parts) == 4 and parts[0] == "judge" and all(parts):
+        if (not _CLUSTER_ID.fullmatch(parts[1])
+                or not _JUDGE_EXP_ID.fullmatch(parts[2]) or ".." in parts[2]
+                or not _JUDGEMENT_ID.fullmatch(parts[3])):
+            raise IdentityError(f"bad judge branch {branch!r}")
+        cluster_id, task_id = parts[1], None
+        judge_dir = f"{ch}/experiments/{parts[2]}/judge/{parts[3]}"
     else:
         if len(parts) < 2 or parts[0] not in ("cluster", "work") or not all(parts):
             raise IdentityError(f"no cluster id in {branch!r}")
         cluster_id, task_id = parts[1], None
-    ch = _norm(home_dir)
     base = f"{ch}/clusters/{cluster_id}"
-    if role in PUSHERS:
-        own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
+    if judge_dir is not None:
+        own: tuple[str, ...] = (f"{judge_dir}/tree", f"{judge_dir}/inputs")
+        write_area: tuple[str, ...] = TMP_ROOTS
+        tree_tops: tuple[str, ...] = (f"{judge_dir}/tree",)
+    elif role in PUSHERS:
+        own = (f"{base}/wt/{task_id}",)
         write_area = (own[0], *TMP_ROOTS)
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
     elif role == "lead":
         own = (f"{base}/clone",)
         write_area = TMP_ROOTS
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
     else:
         own = (f"{base}/clone", f"{base}/wt")
         write_area = TMP_ROOTS
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
+    if extra_own:
+        extras = tuple(_norm(p) for p in extra_own if isinstance(p, str) and p.startswith("/"))
+        own = tuple(dict.fromkeys([*own, *extras]))
     # the user's home and Claude's config dir come from the hook command line (compose:
     # `--user-home`, `--config-dir`); what the process inherited only adds guarded dirs
     inherited = _norm(env.get("HOME") or os.path.expanduser("~"))
@@ -471,13 +490,15 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
-        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found,
+        tree_tops=tree_tops, agy_cli="agy" in found,
         saved_output=saved, is_child=is_child)
 
 
-#: A cluster id and a session id as `ids.new_id` mints them
+#: A cluster id, session id, judgement id, and experiment id as `ids` / `expfile` mint them
 _CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
 _SESSION_ID = re.compile(r"s-[0-9a-f]{8}")
+_JUDGEMENT_ID = re.compile(r"j-[0-9a-f]{8}")
+_JUDGE_EXP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def own_output(path: str, ctx: Context) -> bool:
@@ -1050,7 +1071,11 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
     """Concrete guarded paths a glob is tested against"""
-    roots = dict.fromkeys([cwd, *ctx.own, f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"])
+    roots = dict.fromkeys([
+        cwd, *ctx.own,
+        *([] if ctx.branch.startswith("judge/")
+          else [f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"]),
+    ])
     out = [f"{ctx.cluster_home}/cluster.db", f"{ctx.cluster_home}/hooks/session/pre-push",
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
@@ -1813,7 +1838,7 @@ def _own_git_dirs(ctx: Context) -> frozenset[str]:
     """The real git directories of the session's places and of its cluster's clone: the only
     `.git` a walk skips (a `.git` planted anywhere else is walked like any directory)"""
     places = [*ctx.own]
-    if ctx.cluster_id:
+    if ctx.cluster_id and not ctx.branch.startswith("judge/"):
         places.append(f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone")
     return frozenset(_place_realpath(p + "/.git") for p in places
                      if os.path.isdir(p + "/.git"))
@@ -4475,6 +4500,8 @@ class _Checker:
 
     def gh(self, words: list[Word]) -> Refusal | None:
         ctx = self.ctx
+        if ctx.branch.startswith("judge/"):
+            return Refusal("role_no_pr_write", "gh is disabled in blind judge sessions")
         if not self.guessing and any(_brace_expansion(w.raw) for w in words):
             return Refusal("gh_unreadable", "a brace expansion in gh's words")
         pos: list[Word] = []
@@ -4718,6 +4745,19 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     _root_reached(prefixes, ctx, True) if recursive else None)
                 if rule:
                     return Decision(Refusal(rule, tool_name))
+                if ctx.branch.startswith("judge/"):
+                    fch = _fold(ctx.cluster_home)
+                    for x in forms:
+                        crule = path_rule(x, ctx, write=False)
+                        if crule:
+                            return Decision(Refusal(crule, tool_name))
+                    if recursive:
+                        for px in prefixes:
+                            if _under(fch, px) or (
+                                _under(px, fch)
+                                and not any(_under(px, _fold(o)) for o in ctx.own)
+                            ):
+                                return Decision(Refusal("cluster_home", tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
@@ -4752,6 +4792,8 @@ def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
     if not verb or verb in ("--version", "--help", "-h"):
         return Decision()
     if verb in SESSION_READS:
+        if ctx.branch.startswith("judge/"):
+            return Decision(Refusal("cluster_role", f"blind judge may not call {verb}"))
         return Decision()
     if ctx.is_child and verb in CHILD_REFUSED_VERBS:
         return Decision(Refusal("subagent_verb_refused", f"subagent may not call {verb}"))
