@@ -1,17 +1,20 @@
 # cluster hook protocol 1
 """Estimated dollars from token counts per model (design 2.5 "Estimated dollars")
 
-The table is `prices.toml` next to this module (list prices, dated, with its source), replaced
-as a whole by `$CLUSTER_HOME/prices.toml` when that file exists. A price is USD per million
-tokens per token class: `input` (uncached), `output`, `cache_read`, `cache_write_5m`,
-`cache_write_1h`.
+The table is `prices.toml` next to this module (multi-vendor first-party API list prices, dated,
+with sources). When `$CLUSTER_HOME/prices.toml` exists, it replaces the shipped table as a whole
+by default, or overlays individual `[models.*]` entries on top of the shipped table when
+`[meta] merge = true`. A price is USD per million tokens per token class: `input` (uncached),
+`output`, `cache_read`, and optional `cache_write_5m`, `cache_write_1h` (defaulting to `0.0` when
+omitted for vendors without separate cache-write fees).
 
 `estimate(by_model)` is null, never a guess, when a model is not in the table, or when cache
 writes were counted without their 5m/1h split (their price is not known). A model id is looked
 up as written, then without a trailing date (`-20251001`) or bracketed suffix (`[1m]`).
-Everything here is an estimate at list prices: usage under a Claude plan is not billed this way.
+Everything here is an estimate at list prices: usage under a plan is not billed this way.
 """
 
+import math
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -23,6 +26,7 @@ from . import home
 FILE = "prices.toml"
 SHIPPED = Path(__file__).with_name(FILE)
 CLASSES = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
+REQUIRED_CLASSES = ("input", "output", "cache_read")
 _SUFFIX = re.compile(r"(\[[^\]]*\])$|(-\d{8})$")
 
 
@@ -47,33 +51,73 @@ class Table:
 
     def describe(self) -> dict[str, Any]:
         """What a reader of an estimate needs: the table's date, source and note"""
-        return {"as_of": self.meta.get("as_of"), "source": self.meta.get("source"),
-                "note": self.meta.get("note"), "file": self.source}
+        out: dict[str, Any] = {"as_of": self.meta.get("as_of"), "source": self.meta.get("source"),
+                               "note": self.meta.get("note"), "file": self.source}
+        if isinstance(self.meta.get("sources"), dict):
+            out["sources"] = self.meta["sources"]
+        return out
+
+
+def _valid_price(v: Any) -> bool:
+    return (isinstance(v, int | float) and not isinstance(v, bool)
+            and math.isfinite(v) and v >= 0)
 
 
 def parse(raw: dict[str, Any], source: str = "") -> Table:
     models: dict[str, dict[str, float]] = {}
-    for name, row in (raw.get("models") or {}).items():
+    raw_models = raw.get("models")
+    for name, row in (raw_models.items() if isinstance(raw_models, dict) else ()):
         if not isinstance(row, dict):
             continue
-        vals = {k: row.get(k) for k in CLASSES}
-        if all(isinstance(v, int | float) and not isinstance(v, bool) and v >= 0
-               for v in vals.values()):
-            models[str(name)] = {k: float(v) for k, v in vals.items()}  # type: ignore[arg-type]
+        parsed: dict[str, float] = {}
+        ok = True
+        for k in CLASSES:
+            if k in row and row[k] is not None:
+                v = row[k]
+                if not _valid_price(v):
+                    ok = False
+                    break
+                parsed[k] = float(v)
+            elif k in REQUIRED_CLASSES:
+                ok = False
+                break
+            else:
+                parsed[k] = 0.0
+        if ok:
+            models[str(name)] = parsed
     meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
     return Table(models, dict(meta or {}), source)
 
 
-def load(base: Path | None = None) -> Table:
-    """The price table: `$CLUSTER_HOME/prices.toml` if present, else the shipped one. A file
-    that cannot be read gives an empty table (every estimate null), never an error"""
-    override = (base or home.cluster_home()) / FILE
-    path = override if override.exists() else SHIPPED
+def _read(path: Path) -> tuple[dict[str, Any] | None, str]:
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8")), str(path)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        return Table({}, {}, f"{path}: unreadable ({exc})")
-    return parse(raw, str(path))
+        return None, f"{path}: unreadable ({exc})"
+
+
+def load(base: Path | None = None) -> Table:
+    """The price table: `$CLUSTER_HOME/prices.toml` if present (replacing the shipped table by
+    default, or overlaying individual `[models.*]` entries on top of it when `[meta] merge = true`),
+    else the shipped one. A file that cannot be read gives an empty table (every estimate null),
+    never an error"""
+    override = (base or home.cluster_home()) / FILE
+    if not override.exists():
+        raw, source = _read(SHIPPED)
+        return Table({}, {}, source) if raw is None else parse(raw, source)
+    raw, source = _read(override)
+    if raw is None:
+        return Table({}, {}, source)
+    user = parse(raw, source)
+    if user.meta.get("merge") is not True:
+        return user
+    shipped_raw, shipped_source = _read(SHIPPED)
+    if shipped_raw is None:
+        return Table({}, {}, shipped_source)
+    shipped = parse(shipped_raw, shipped_source)
+    models = {**shipped.models, **user.models}
+    meta = {**shipped.meta, **user.meta}
+    return Table(models, meta, f"{override} (merged over {SHIPPED})")
 
 
 def model_cost(counts: dict[str, Any], price: dict[str, float]) -> float | None:
