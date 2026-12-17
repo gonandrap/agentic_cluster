@@ -433,12 +433,12 @@ def test_manifest_size_guard_keeps_full_patch_on_disk_and_omits_inline(
     assert "line_00000 = 'x' * 40" in disk_patch
     assert "line_05999 = 'x' * 40" in disk_patch
 
-    # Prompt stays lean and points judge to Read inputs/arm_<L>.patch
+    # Prompt stays lean and points judge to Read ../inputs/arm_<L>.patch (relative to tree/ cwd)
     prompt = exp_judge.build_judge_prompt(
         jid, jbundle.inputs_dir, jbundle.manifest, jbundle.labels
     )
     assert "line_05999" not in prompt
-    assert f"inputs/arm_{big_label}.patch" in prompt
+    assert f"../inputs/arm_{big_label}.patch" in prompt
     assert "Read" in prompt or "read_file" in prompt
 
 
@@ -489,6 +489,21 @@ def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_p
     assert guards.decide(
         "Read", {"file_path": f"{ch}/experiments/{exp_id}/judge/j-00000000/inputs/brief.md"}, ctx
     ).refusal == guards.Refusal("cluster_home", "Read")
+
+    # Glob with relative `..` patterns escaping tree/ into CLUSTER_HOME is refused
+    for bad_glob in (
+        {"pattern": "../../../../clusters/*"},
+        {"pattern": "../settings/*"},
+        {"pattern": "../*"},
+        {"pattern": "*/../../settings/*"},
+        {"path": inputs, "pattern": "../settings/*"},
+    ):
+        assert guards.decide("Glob", bad_glob, ctx).refusal == guards.Refusal(
+            "cluster_home", "Glob"
+        ), bad_glob
+    # Glob inside tree/ or ../inputs/ stays allowed
+    assert guards.decide("Glob", {"pattern": "**/*.py"}, ctx).refusal is None
+    assert guards.decide("Glob", {"pattern": "../inputs/*.patch"}, ctx).refusal is None
 
     # gh and cluster status are refused to blind judge
     assert guards.check_command("gh pr list", ctx).refusal is not None
@@ -742,6 +757,18 @@ def test_submit_judgement_supports_tie_and_n3(conn, cluster_home):
                 **p["arms"]["A"],
                 "external_bugs": [
                     {"severity": "major", "file": "a.py", "line": True, "description": "x"}
+                ],
+            },
+        },
+    },
+    lambda p: {
+        **p,
+        "arms": {
+            **p["arms"],
+            "A": {
+                **p["arms"]["A"],
+                "external_bugs": [
+                    {"severity": "major", "file": "a.py", "description": "missing line key"}
                 ],
             },
         },
@@ -1041,3 +1068,97 @@ def test_run_judge_timeout_marks_failed_cleans_tree_and_restores_running(
     assert conn.execute(
         "SELECT state FROM experiments WHERE exp_id = 'exp-sync-to'"
     ).fetchone()[0] == "running"
+
+
+def test_run_judge_exits_promptly_when_session_becomes_idle_without_submitting(
+    conn, cluster_home, tmp_path
+):
+    bare, work, base_sha = _git_init_repo(tmp_path)
+    pushed = _create_experiment(
+        conn,
+        cluster_home,
+        exp_id="exp-sync-idle",
+        base_sha=base_sha,
+        bare_origin=bare,
+        arms_spec={"arm-a": {"model": "sonnet"}, "arm-b": {"model": "opus"}},
+    )
+    with db.write(conn):
+        for idx, arm in enumerate(pushed["arms"]):
+            head = _push_arm_branch(
+                work,
+                arm["cluster_id"],
+                base_sha,
+                {"app.py": f"def greet() -> str:\n    return 'i{idx}'\n"},
+                commit_msg=f"arm {idx}",
+            )
+            conn.execute(
+                "UPDATE orders SET state = 'ready_for_main', main_pr_head = ? WHERE order_id = ?",
+                (head, arm["order_id"]),
+            )
+
+    sleeps: list[float] = []
+
+    def fake_spawn(conn_arg, **kw):
+        # Simulate Stop hook moving the single-turn judge to idle without submitting
+        sid = kw["session_row"]["session_id"]
+        with db.write(conn_arg):
+            conn_arg.execute("UPDATE sessions SET state = 'idle' WHERE session_id = ?", (sid,))
+        return sessions.session_row(conn_arg, sid)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn,
+            "exp-sync-idle",
+            seed=3,
+            timeout=1800.0,
+            poll=2.0,
+            cluster_home=cluster_home,
+            git_source=str(bare),
+            spawn_fn=fake_spawn,
+            stop_fn=lambda conn_arg, **kw: None,
+            sleep=sleeps.append,
+        )
+    assert exc.value.error == "judge_failed"
+    assert "finished its turn without submitting" in exc.value.fields["detail"]
+    assert sleeps == []  # exited immediately without waiting for timeout
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-sync-idle'"
+    ).fetchone()[0] == "running"
+
+
+def test_failing_concurrent_run_judge_does_not_clobber_active_judging_state(
+    conn, cluster_home, tmp_path, monkeypatch
+):
+    bare, work, base_sha = _git_init_repo(tmp_path)
+    _create_experiment(
+        conn,
+        cluster_home,
+        exp_id="exp-race",
+        base_sha=base_sha,
+        bare_origin=bare,
+        arms_spec={"arm-a": {"model": "sonnet"}, "arm-b": {"model": "opus"}},
+    )
+
+    def racing_build(conn_arg, exp_id, jid, lmap, **kw):
+        # Simulate an active first judge moving the experiment running -> judging before
+        # this second run_judge finishes building inputs (or fails mid-build)
+        with db.write(conn_arg):
+            conn_arg.execute(
+                "UPDATE experiments SET state = 'judging' WHERE exp_id = ?", (exp_id,)
+            )
+        raise VerbError("git_error", detail="simulated build failure")
+
+    monkeypatch.setattr(exp_judge, "build_judge_inputs", racing_build)
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn,
+            "exp-race",
+            seed=1,
+            cluster_home=cluster_home,
+            git_source=str(bare),
+        )
+    assert exc.value.error == "git_error"
+    # Active first judge's `judging` state must NOT be clobbered back to `running`!
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-race'"
+    ).fetchone()[0] == "judging"

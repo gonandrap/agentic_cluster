@@ -479,12 +479,12 @@ def build_judge_prompt(
         "## Shared Brief",
         brief,
         "",
-        "## Automated Verification Proof (`inputs/test_proof.json`)",
+        "## Automated Verification Proof (`../inputs/test_proof.json`)",
         "```json",
         test_proof_text,
         "```",
         "",
-        "## Diff Summary (`inputs/manifest.json`)",
+        "## Diff Summary (`../inputs/manifest.json`)",
     ]
 
     for lbl in ordered:
@@ -505,7 +505,7 @@ def build_judge_prompt(
         if not inline:
             lines.append(
                 f"Full patch file (untruncated): `{inp / patch_file}` "
-                f"(relative: `inputs/{patch_file}`)"
+                f"(relative to cwd: `../inputs/{patch_file}`)"
             )
 
     lines.append("")
@@ -516,7 +516,7 @@ def build_judge_prompt(
             patch_file = str(meta.get("patch_file") or f"arm_{lbl}.patch")
             patch_text = (inp / patch_file).read_text(encoding="utf-8")
             lines.extend([
-                f"### Arm {lbl} (`inputs/{patch_file}`)",
+                f"### Arm {lbl} (`../inputs/{patch_file}`)",
                 "```diff",
                 patch_text.rstrip("\n"),
                 "```",
@@ -532,7 +532,7 @@ def build_judge_prompt(
         for lbl in ordered:
             meta = arms_meta.get(lbl, {})
             patch_file = str(meta.get("patch_file") or f"arm_{lbl}.patch")
-            lines.append(f"- Arm {lbl}: `{inp / patch_file}` (`inputs/{patch_file}`)")
+            lines.append(f"- Arm {lbl}: `{inp / patch_file}` (`../inputs/{patch_file}`)")
         lines.append("")
 
     example_arm = {
@@ -689,7 +689,13 @@ def validate_judgement_payload(payload: Any, expected_labels: AbstractSet[str]) 
                     "bad_args",
                     detail=f"arms.{label}.external_bugs[{idx}].file must be a non-empty string",
                 )
-            line = bug.get("line")
+            if "line" not in bug:
+                raise VerbError(
+                    "bad_args",
+                    detail=f"arms.{label}.external_bugs[{idx}].line is required "
+                    "(positive integer or null)",
+                )
+            line = bug["line"]
             if line is not None and (not _is_strict_int(line) or line <= 0):
                 raise VerbError(
                     "bad_args",
@@ -773,7 +779,7 @@ def submit_judgement(
                 {
                     "severity": b["severity"],
                     "file": b["file"].strip(),
-                    "line": b["line"],
+                    "line": b.get("line"),
                     "description": b["description"].strip(),
                 }
                 for b in entry["external_bugs"]
@@ -936,6 +942,8 @@ def _default_wait(
             return jstate
         if srow is not None and srow["state"] in sessions.TERMINAL:
             return "session_ended"
+        if srow is not None and srow["state"] in ("idle", "parked"):
+            return "session_idle"
         remaining = deadline - clock()
         if remaining <= 0:
             return "timeout"
@@ -1177,6 +1185,13 @@ def run_judge(
             _fail_judgement_if_open(
                 conn, judgement_id, "judge session ended without submitting judgement", end_ts
             )
+        elif outcome == "session_idle":
+            _fail_judgement_if_open(
+                conn,
+                judgement_id,
+                "judge session finished its turn without submitting judgement",
+                end_ts,
+            )
         elif outcome != "completed":
             _fail_judgement_if_open(
                 conn, judgement_id, f"judge exited with outcome {outcome!r}", end_ts
@@ -1213,9 +1228,9 @@ def run_judge(
                 v.untrust(conn, exp_id, [tree_dir], home=ch)
             except Exception:  # noqa: BLE001 - best effort untrust
                 pass
+            _restore_experiment_running(conn, exp_id, cleanup_ts)
         if tree_dir.exists():
             shutil.rmtree(tree_dir, ignore_errors=True)
-        _restore_experiment_running(conn, exp_id, cleanup_ts)
 
     with db.read(conn):
         final = conn.execute(
