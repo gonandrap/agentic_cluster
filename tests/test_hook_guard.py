@@ -80,7 +80,7 @@ REFUSED: list[tuple[str, str]] = [
     ("export CLUSTER_BRANCH=main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
     ("for CLUSTER_BRANCH in main; do git push origin HEAD:$CLUSTER_BRANCH; done",
      "push_unreadable"),
-    ("read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH", "path_unreadable"),
+    ("read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
     ("declare CLUSTER_BRANCH=main; git push origin HEAD:${CLUSTER_BRANCH}", "push_unreadable"),
     (f"git push origin {OWN} --recurse-submodules=on-demand", "push_all"),
     (f"git push origin :{OWN}", "push_delete"),
@@ -123,8 +123,7 @@ REFUSED: list[tuple[str, str]] = [
     ("git push origin 'refs/heads/*:refs/heads/*'", "push_unreadable"),
     ("git push origin $BRANCH", "push_unreadable"),
     ("git push origin ${BRANCH}", "push_unreadable"),
-    # a positional parameter is unseen (V19): refused before the push rule reads it
-    ("git push origin $1", "path_unreadable"),
+    ("git push origin $1", "push_unreadable"),
     ("git push origin \"$(git branch --show-current)\"", "push_unreadable"),
     ("git -C /tmp push origin main", "push_other_branch"),
     ("git -C/tmp push origin main", "push_other_branch"),
