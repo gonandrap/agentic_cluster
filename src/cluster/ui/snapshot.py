@@ -26,6 +26,7 @@ RECONCILE_STALE_S = 120
 #: Terminal clusters still listed: every unpurged `failed`, and others this recent
 FINISHED_WINDOW_S = 24 * 3600
 FINISHED_MAX = 20
+EXPERIMENTS_MAX = 50
 EVENTS_TAIL = 40
 TEXT_MAX = 200
 TITLE_MAX = 120
@@ -509,7 +510,9 @@ def _experiments(conn: sqlite3.Connection, cluster_home: Path, now: float) -> li
         return []
     if conn.execute("SELECT 1 FROM experiments LIMIT 1").fetchone() is None:
         return []
-    scorecards = exp_report.list_scorecards(conn, home_dir=cluster_home, now=now)
+    scorecards = exp_report.list_scorecards(
+        conn, home_dir=cluster_home, now=now, limit=EXPERIMENTS_MAX, skip_errors=True,
+    )
     return [_experiment_view(conn, sc) for sc in scorecards]
 
 

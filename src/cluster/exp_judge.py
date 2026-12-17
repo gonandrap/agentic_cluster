@@ -61,6 +61,7 @@ BUG_SEVERITIES = ("blocker", "major", "minor")
 DEFAULT_TIMEOUT_S = 900.0
 POLL_INTERVAL_S = 0.5
 IDLE_GRACE_S = 5.0
+TRANSCRIPT_GRACE_S = 5.0
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _STRIP_HEADER_LINE = re.compile(
@@ -881,6 +882,47 @@ def _judge_usage_and_cost(
     return cost_usd, usage
 
 
+def _backfill_claude_transcript_path(
+    conn: sqlite3.Connection,
+    session_id: str,
+    env: Mapping[str, str] | None,
+) -> None:
+    """Best-effort fallback when a Claude judge session is torn down before PostToolUse/Stop
+    recorded `transcript_path`: locate `<claude config>/projects/<cwd-key>/<claude_id>.jsonl`."""
+    with db.read(conn):
+        row = conn.execute(
+            "SELECT vendor, claude_session_id, cwd, transcript_path FROM sessions"
+            " WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    if (
+        row is None
+        or row["transcript_path"]
+        or (row["vendor"] or vendors.DEFAULT) != "claude"
+        or not row["claude_session_id"]
+        or not row["cwd"]
+    ):
+        return
+    base = os.environ if env is None else env
+    cfg_raw = base.get("CLAUDE_CONFIG_DIR")
+    cfg_dir = Path(cfg_raw).expanduser() if cfg_raw else Path.home() / ".claude"
+    cwd_key = re.sub(r"[^A-Za-z0-9]", "-", str(row["cwd"]))
+    candidate = cfg_dir / "projects" / cwd_key / f"{row['claude_session_id']}.jsonl"
+    if not candidate.is_file():
+        projects_dir = cfg_dir / "projects"
+        matches = sorted(projects_dir.glob(f"*/{row['claude_session_id']}.jsonl")) \
+            if projects_dir.is_dir() else []
+        if not matches:
+            return
+        candidate = matches[0]
+    with db.write(conn):
+        conn.execute(
+            "UPDATE sessions SET transcript_path = ? WHERE session_id = ?"
+            " AND transcript_path IS NULL",
+            (str(candidate), session_id),
+        )
+
+
 def _fail_judgement(conn: sqlite3.Connection, judgement_id: str, error: str, now: float) -> None:
     """Move a non-terminal judgement to `failed` with `error` (best-effort idempotent)"""
     with db.write(conn):
@@ -963,7 +1005,14 @@ def run_judge(
     bundle = harness.load(harness.bundle_dir(ch, ref))
     reviewer_spec = bundle.roles["reviewer"]
     judge_model = model or v.role_model(reviewer_spec["model"])
-    judge_effort = effort or reviewer_spec["effort"]
+    if effort is not None:
+        judge_effort: str | None = effort
+    else:
+        raw_effort = reviewer_spec.get("effort")
+        if v.efforts:
+            judge_effort = raw_effort if raw_effort in v.efforts else v.efforts[-1]
+        else:
+            judge_effort = None
 
     base_env = harness.scrub_env(os.environ if env is None else env)
     if not v.available(base_env):
@@ -1050,22 +1099,30 @@ def run_judge(
         )
         composed = v.compose(bundle, "reviewer", ctx)
         composed.write()
+        # Record deterministic vendor transcript paths (agy, codex) upfront so first-tool-call
+        # submissions never lose usage accounting before PostToolUse/Stop fires.
+        composed_transcript = composed.settings.get("transcript")
+        initial_transcript = (
+            composed_transcript
+            if isinstance(composed_transcript, str) and composed_transcript.startswith("/")
+            else None
+        )
 
         ts_spawn = clock()
         with db.write(conn):
             conn.execute(
                 "INSERT INTO sessions (session_id, name, order_id, task_id, role,"
-                " parent_session_id, cwd, settings_path, state, bundle, model, effort,"
-                " vendor, created_at)"
-                " VALUES (?, ?, ?, NULL, 'reviewer', NULL, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
-                (session_id, sess_name, exp_id, str(tree), str(settings_file), bundle.ref,
-                 judge_model, judge_effort, vendor_name, ts_spawn),
+                " parent_session_id, cwd, settings_path, transcript_path, state, bundle, model,"
+                " effort, vendor, created_at)"
+                " VALUES (?, ?, ?, NULL, 'reviewer', NULL, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
+                (session_id, sess_name, exp_id, str(tree), str(settings_file), initial_transcript,
+                 bundle.ref, judge_model, judge_effort, vendor_name, ts_spawn),
             )
             session_inserted = True
             events.append(
                 conn, "session", project=exp["project"], order_id=exp_id, ts=ts_spawn,
                 session_id=session_id, role="reviewer", task_id=None, parent_session_id=None,
-                state="spawning", model=judge_model, transcript_path=None,
+                state="spawning", model=judge_model, transcript_path=initial_transcript,
             )
             machines.move_judgement(conn, judgement_id, "pending", "running", now=ts_spawn)
 
@@ -1091,14 +1148,35 @@ def run_judge(
 
         # Synchronous wait loop until judgement completes, fails, session dies, or timeout
         deadline = clock() + float(timeout)
+        grace_deadline: float | None = None
         while True:
             j_row = conn.execute(
                 "SELECT state, error FROM experiment_judgements WHERE judgement_id = ?",
                 (judgement_id,),
             ).fetchone()
-            if j_row is None or j_row["state"] in machines.JUDGEMENT.terminal:
+            if j_row is None or j_row["state"] == "failed":
                 break
             now = clock()
+            if j_row["state"] == "completed":
+                # If the judge submitted on its very first tool call, PostToolUse/Stop may not
+                # have recorded `transcript_path` yet: wait briefly so cost is never dropped.
+                s_done = conn.execute(
+                    "SELECT state, transcript_path FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if (
+                    s_done is None
+                    or s_done["transcript_path"]
+                    or s_done["state"] in (*machines.SESSION.terminal, "idle", "parked")
+                ):
+                    break
+                if grace_deadline is None:
+                    grace_deadline = min(deadline, now + TRANSCRIPT_GRACE_S)
+                grace_rem = grace_deadline - now
+                if grace_rem <= 0:
+                    break
+                sleeper(min(poll_interval, 0.25, grace_rem))
+                continue
             if now >= deadline:
                 _fail_judgement(
                     conn, judgement_id,
@@ -1184,6 +1262,7 @@ def run_judge(
             except Exception:  # noqa: BLE001
                 pass
         if session_inserted:
+            _backfill_claude_transcript_path(conn, session_id, base_env)
             sessions.count_final_usage(conn, session_id, home=ch)
         if trusted:
             try:

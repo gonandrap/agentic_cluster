@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -529,11 +530,27 @@ def test_judge_guard_confinement_allows_own_tree_and_inputs_and_blocks_everythin
         ({"path": ".", "pattern": "../../../../../cluster.db"}, "cluster_home"),
         ({"path": "../inputs", "pattern": "../../j-99999999/inputs/*"}, "cluster_home"),
         ({"pattern": "**/../settings/*"}, "cluster_home"),
+        ({"pattern": "**/{..,a}/settings/*"}, "cluster_home"),
+        ({"pattern": "{../settings/*,src/*.py}"}, "cluster_home"),
         ({"pattern": "../../../../../agy/**"}, "vendor_dir"),
     ]:
         r_glob = guards.decide("Glob", glob_input, ctx)
         assert r_glob.refusal is not None and r_glob.refusal.rule == want_rule, (
             glob_input, r_glob.refusal
+        )
+
+    # Bash globs cannot escape own tree/ or inputs/ into settings/ or sibling clusters/
+    assert guards.check_command("ls ../inputs/*.patch", ctx).refusal is None
+    for bash_glob in (
+        "cat ../settings/*.json",
+        f"ls {cluster_home}/clusters/*",
+        f"cat {cluster_home}/clusters/*/clone/*",
+        f"ls {cluster_home}/experiments/*/judge/*/settings/*",
+        "ls -R ..",
+    ):
+        r_bg = guards.check_command(bash_glob, ctx)
+        assert r_bg.refusal is not None and r_bg.refusal.rule == "cluster_home", (
+            bash_glob, r_bg.refusal
         )
 
     # Symlink inside tree/ pointing to cluster.db is refused
@@ -1366,3 +1383,98 @@ def test_run_judge_fails_promptly_on_live_idle_session_without_verdict(
         "SELECT state FROM experiments WHERE exp_id = ?",
         (f"exp-idle-{roster_status or 'empty'}",),
     ).fetchone()["state"] == "running"
+
+
+def test_run_judge_upfront_transcript_and_claude_backfill_and_effort_clamp(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: deterministic holder transcripts are stored upfront before PostToolUse/Stop,
+    Claude transcript paths are backfilled on teardown if missing, and default judge_effort
+    clamps against `v.efforts`."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-a": {"harness_label": "ha"}, "arm-b": {"harness_label": "hb"}},
+        {"arm-a": {"app.py": "x = 1\n"}, "arm-b": {"app.py": "x = 2\n"}},
+        exp_id="exp-trans-race",
+    )
+    upfront_t = cf.transcript(
+        tmp_path, "upfront-judge",
+        cf.prompt("judge", 10) + cf.call("uj-1", 20, model="claude-opus-4-6",
+                                         inp=50_000, out=5_000, read=0, w5=0),
+    )
+
+    class _UpfrontVendor(_FakeJudgeVendor):
+        efforts = ("low", "medium")  # force clamp of bundle reviewer effort="high" -> "medium"
+
+        def compose(self, bundle, role, ctx):
+            composed = super().compose(bundle, role, ctx)
+            composed.settings["transcript"] = str(upfront_t)
+            return composed
+
+        def start(self, name, composed, prompt, *, cwd, env):
+            idx = len(self.started) + 1
+            short = f"up00{idx}"
+            conv = f"conv-up-{idx}"
+            sid = composed.env["CLUSTER_SESSION"]
+            self.started.append({
+                "name": name, "composed": composed, "prompt": prompt, "cwd": cwd,
+                "short": short, "conv": conv, "sid": sid,
+            })
+            self._roster.append(roster.Row(
+                short_id=short, session_id=conv, name=name, cwd=cwd, pid=99999,
+                status="running", state="", kind="background", raw={},
+            ))
+            # Do NOT update sessions.transcript_path here — verify upfront persistence works!
+            tree = Path(cwd)
+            manifest = json.loads((tree.parent / "inputs" / "manifest.json").read_text())
+            j_id = tree.parent.name
+            payload = _valid_payload(manifest["labels"])
+            argv = ["judge", j_id, "--scores-json", json.dumps(payload), "--json"]
+            _record_verb(self.conn, sid, conv, argv, tool_use_id=f"tu-up-{idx}")
+            from cluster import session_verbs
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tree)
+                session_verbs.execute("judge", argv[1:],
+                                      {"CLUSTER_SESSION": sid, "CLUSTER_ROLE": "reviewer"})
+            finally:
+                os.chdir(old_cwd)
+            return short
+
+    fake = _UpfrontVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(layout, "home_dir", lambda home=None: Path(home or cluster_home).resolve())
+
+    res = exp_judge.run_judge(
+        conn, "exp-trans-race", vendor="claude", seed=5, repo_source=str(bare),
+        cluster_bin="/bin/true", home=cluster_home, poll_interval=0.01,
+    )
+    assert res["state"] == "completed"
+    assert res["judge_effort"] == "medium"  # clamped to v.efforts[-1]
+    assert isinstance(res["cost_usd"], float) and res["cost_usd"] > 0
+    assert res["usage"]["input"] == 50_000 and res["usage"]["output"] == 5_000
+
+    # Verify _backfill_claude_transcript_path discovers <CLAUDE_CONFIG_DIR>/projects/.../<id>.jsonl
+    cfg_dir = tmp_path / "fake-claude-cfg"
+    cwd = tmp_path / "fake-judge-tree"
+    cwd.mkdir()
+    cwd_key = re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    tfile = cfg_dir / "projects" / cwd_key / "cid-backfill.jsonl"
+    tfile.parent.mkdir(parents=True)
+    tfile.write_text("{}\n", encoding="utf-8")
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO sessions (session_id, name, order_id, task_id, role, cwd, state,"
+            " claude_session_id, vendor, created_at)"
+            " VALUES ('s-bf000001', 'bf-1', 'exp-trans-race', NULL, 'reviewer', ?, 'ended',"
+            " 'cid-backfill', 'claude', 1.0)",
+            (str(cwd),),
+        )
+    exp_judge._backfill_claude_transcript_path(
+        conn, "s-bf000001", {"CLAUDE_CONFIG_DIR": str(cfg_dir)}
+    )
+    got_path = conn.execute(
+        "SELECT transcript_path FROM sessions WHERE session_id = 's-bf000001'"
+    ).fetchone()["transcript_path"]
+    assert got_path == str(tfile)

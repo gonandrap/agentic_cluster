@@ -609,7 +609,8 @@ def build_scorecard(conn: sqlite3.Connection, exp_id: str, *, baseline: str | No
 
 def list_scorecards(conn: sqlite3.Connection, *, project: str | None = None,
                     home_dir: Path | None = None, table: prices.Table | None = None,
-                    now: float | None = None) -> list[dict[str, Any]]:
+                    now: float | None = None, limit: int | None = None,
+                    skip_errors: bool = False) -> list[dict[str, Any]]:
     """Build scorecards for all matching experiments (returns `[]` safely on v4 stores)"""
     price_table = prices.load(home_dir) if table is None else table
     client = _client_state(home_dir)
@@ -625,13 +626,22 @@ def list_scorecards(conn: sqlite3.Connection, *, project: str | None = None,
         if project is not None:
             sql += " WHERE project = ?"
             params.append(project)
-        rows = conn.execute(sql + " ORDER BY created_at DESC, exp_id", params).fetchall()
-        return [
-            _build_in_read(
-                conn, str(r["exp_id"]), baseline=None, table=price_table, client=client, now=ts,
-            )
-            for r in rows
-        ]
+        sql += " ORDER BY created_at DESC, exp_id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                out.append(_build_in_read(
+                    conn, str(r["exp_id"]), baseline=None, table=price_table,
+                    client=client, now=ts,
+                ))
+            except VerbError:
+                if not skip_errors:
+                    raise
+        return out
 
     if conn.in_transaction:
         return _run()

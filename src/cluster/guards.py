@@ -989,6 +989,53 @@ def _in_write_area(p: str, ctx: Context) -> bool:
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
 READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_dir"})
+#: Rules that refuse a read for a blind judge session (confined strictly to `ctx.own`)
+_JUDGE_READ_GUARDED = READ_GUARDED | frozenset({"cluster_home", "pinned_hooks"})
+
+
+def _read_guarded(ctx: Context) -> frozenset[str]:
+    return _JUDGE_READ_GUARDED if ctx.is_judge else READ_GUARDED
+
+
+def _judge_outside_own(folded_path: str, ctx: Context) -> bool:
+    """True when `folded_path` is at/above `cluster_home` or inside `cluster_home` outside
+    `ctx.own` (confines blind judge globs and recursive reads strictly to `ctx.own`)"""
+    fchs = {_fold(ctx.cluster_home), _fold(_place_realpath(ctx.cluster_home))}
+    fowns = tuple({_fold(o) for o in ctx.own} | {_fold(_place_realpath(o)) for o in ctx.own})
+    return any(
+        _under(fch, folded_path)
+        or (_under(folded_path, fch) and not any(_under(folded_path, fo) for fo in fowns))
+        for fch in fchs
+    )
+
+
+def _judge_glob_braces_unsafe(value: str) -> bool:
+    """True when a judge `Glob` pattern starts with `{`, has unbalanced/nested braces, or
+    places `/`, `~`, or `..` inside a brace group (or `..` alongside braces)."""
+    if value.startswith("{"):
+        return True
+    if "{" not in value and "}" not in value:
+        return False
+    if ".." in value:
+        return True
+    depth = 0
+    in_group: list[str] = []
+    for ch in value:
+        if ch == "{":
+            if depth > 0:
+                return True
+            depth = 1
+            in_group = []
+        elif ch == "}":
+            if depth != 1:
+                return True
+            body = "".join(in_group)
+            if "/" in body or "~" in body or ".." in body:
+                return True
+            depth = 0
+        elif depth == 1:
+            in_group.append(ch)
+    return depth != 0
 
 
 def _credentials(p: str, ctx: Context) -> bool:
@@ -1110,6 +1157,12 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
            *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
            *(d + "/x" for d in ctx.vendor_dirs), *ctx.vendor_dirs]
+    if ctx.is_judge:
+        out += [
+            f"{ctx.cluster_home}/clusters/k-00000000/clone/x",
+            f"{ctx.cluster_home}/clusters/k-00000000/settings/x",
+            f"{ctx.cluster_home}/experiments/x/judge/j-00000000/settings/x",
+        ]
     for r in roots:
         out += [x for v in ctx.vendor_roots for x in (f"{r}/{v}", f"{r}/{v}/x")]
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
@@ -1238,6 +1291,7 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         return None
     # the shell's own expansion: each match by its real path (a link among the matches or
     # in a matched directory leads elsewhere); one real path per directory and per link
+    read_guarded = _read_guarded(ctx)
     parents: dict[str, str] = {}
     for match in _glob_walk(p, create=write):
         if write:
@@ -1253,11 +1307,14 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         for candidate in dict.fromkeys((match, real, _mapped(real, ctx.real_roots),
                                         _mapped(real, ctx.guarded_real))):
             rule = path_rule(candidate, ctx, write=False)
-            if rule in READ_GUARDED:
+            if rule in read_guarded:
                 return rule
             if ancestors:
+                fc = _fold(candidate)
+                if ctx.is_judge and _judge_outside_own(fc, ctx):
+                    return "cluster_home"
                 for root, rule in _read_roots(fctx):
-                    if _under(root, _fold(candidate)):
+                    if _under(root, fc):
                         return rule
     return None
 
@@ -1301,6 +1358,30 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
                     rule = _write_target_rule(_norm(prefix), prefix, ctx)
                     if rule:
                         return rule
+            elif ctx.is_judge:
+                # Blind judge: a read glob must never escape `ctx.own` into `cluster_home`
+                # even when it matches zero files on disk or uses `..` after a wildcard
+                if not any(ch in p for ch in "*?["):
+                    rule = path_rule(p, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                for pat in pats:
+                    seg_parts = pat.split("/")
+                    if ".." in seg_parts:
+                        last_dd = len(seg_parts) - 1 - seg_parts[::-1].index("..")
+                        if any(any(c in seg for c in "*?[") for seg in seg_parts[:last_dd]):
+                            return "cluster_home"
+                    cut = min(pat.find(c) for c in "*?[" if c in pat)
+                    prefix = pat[:cut].rsplit("/", 1)[0] or "/"
+                    norm_prefix = _norm(prefix)
+                    rule = path_rule(norm_prefix, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                    phys = _read_physical_rule(prefix, ctx)
+                    if phys in _JUDGE_READ_GUARDED:
+                        return phys
+                    if "**" in pat and _judge_outside_own(_fold(norm_prefix), ctx):
+                        return "cluster_home"
             continue
         if write:
             rule = _write_target_rule(p, raw, ctx)
@@ -1309,7 +1390,7 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
         if (rule is None and OPAQUE not in p and OPAQUE not in raw and not write
                 and not variant.startswith("-")):
             rule = _read_physical_rule(raw, ctx)
-            if rule not in READ_GUARDED:
+            if rule not in _read_guarded(ctx):
                 rule = None  # a read through a link: only where reads are guarded
         if rule:
             return rule
@@ -1884,10 +1965,16 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
     roots += [(_fold(_place_realpath(r)), rule) for r, rule in _read_roots(ctx)]
     own_git = _own_git_dirs(ctx)
     # a root that is itself a link is read where it leads
+    read_guarded = _read_guarded(ctx)
     if os.path.islink(root):
         rule = _physical_rule(root, ctx, write=False)
-        if rule in READ_GUARDED:
+        if rule in read_guarded:
             return rule
+        if ctx.is_judge and (
+            _judge_outside_own(_fold(_physical(root, ctx)), ctx)
+            or _judge_outside_own(_fold(_realpath(root)), ctx)
+        ):
+            return "cluster_home"
     todo, seen = [root], {root}
     while todo:
         d = todo.pop()
@@ -1914,11 +2001,16 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
                     continue
                 real = _physical(e.path, ctx)
                 rule = _physical_rule(e.path, ctx, write=False)
-                if rule in READ_GUARDED:
+                if rule in read_guarded:
                     return rule
                 bare = _fold(_realpath(e.path))
+                freal = _fold(real)
+                if ctx.is_judge and (
+                    _judge_outside_own(freal, ctx) or _judge_outside_own(bare, ctx)
+                ):
+                    return "cluster_home"
                 for r, rule in roots:
-                    if _under(r, _fold(real)) or _under(r, bare):
+                    if _under(r, freal) or _under(r, bare):
                         return rule
                 if real not in seen and not _under(real, root) and os.path.isdir(real):
                     seen.add(real)
@@ -3947,6 +4039,10 @@ class _Checker:
             if OPAQUE in p:
                 if re.search(r"\.claude|\.gemini|\.codex|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
+                if self.ctx.is_judge and re.search(
+                    r"CLUSTER_HOME|clusters|experiments|judge|settings|cluster\.db", self.top_src
+                ):
+                    return Refusal("cluster_home", f"{prog} on an unreadable path")
                 continue
             # as written and where it really is, in the guarded places' names too (a config
             # dir given through a link), compared folded: a deny check
@@ -3959,6 +4055,18 @@ class _Checker:
             rule = _root_reached(forms, self.ctx, True)
             if rule:
                 return Refusal(rule, f"{prog} reads {p}, at or above a guarded place")
+            if self.ctx.is_judge:
+                if any(_judge_outside_own(x, self.ctx) for x in forms):
+                    return Refusal("cluster_home", f"{prog} reads {p} outside judge workspace")
+                if w.glob and any(ch in p for ch in "*?["):
+                    cut = min(p.find(c) for c in "*?[" if c in p)
+                    gprefix = _norm(p[:cut].rsplit("/", 1)[0] or "/")
+                    greal = _realpath(gprefix)
+                    gforms = {_fold(x) for x in (gprefix, greal,
+                                                 _mapped(greal, self.ctx.real_roots),
+                                                 _mapped(greal, self.ctx.guarded_real))}
+                    if any(_judge_outside_own(x, self.ctx) for x in gforms):
+                        return Refusal("cluster_home", f"{prog} reads {w.raw} outside judge area")
             if w.glob:
                 rule = _glob_rule(p, self.ctx, cwd, ancestors=True)
                 if rule:
@@ -4771,19 +4879,26 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                         own_output(value, ctx) or own_prompt(value, ctx)):
                     continue
                 candidates = [value]
-                if tool_name == "Glob" and key == "pattern" and not value.startswith(("/", "~")):
-                    # `**` or `*` before `..` can match 0 levels (`**/../settings/*` ->
-                    # `../settings/*`); check the zero-depth variant too so normpath never
-                    # cancels `..` against a preceding wildcard component.
-                    comps = value.split("/")
-                    if ".." in comps:
-                        last_up = max(i for i, c in enumerate(comps) if c == "..")
-                        stripped = "/".join(
-                            c for i, c in enumerate(comps)
-                            if not (i < last_up and any(ch in c for ch in "*?["))
-                        )
-                        if stripped and stripped != value:
-                            candidates.append(stripped)
+                if tool_name == "Glob" and key == "pattern":
+                    if ctx.is_judge and _judge_glob_braces_unsafe(value):
+                        return Decision(Refusal("cluster_home", tool_name))
+                    if not value.startswith(("/", "~")):
+                        # `**` or `*` before `..` can match 0 levels (`**/../settings/*` ->
+                        # `../settings/*`); check the zero-depth variant too so normpath never
+                        # cancels `..` against a preceding wildcard component.
+                        comps = value.split("/")
+                        if ".." in comps:
+                            last_up = max(i for i, c in enumerate(comps) if c == "..")
+                            if ctx.is_judge and any(
+                                any(ch in seg for ch in "*?[{}") for seg in comps[:last_up]
+                            ):
+                                return Decision(Refusal("cluster_home", tool_name))
+                            stripped = "/".join(
+                                c for i, c in enumerate(comps)
+                                if not (i < last_up and any(ch in c for ch in "*?["))
+                            )
+                            if stripped and stripped != value:
+                                candidates.append(stripped)
                 base_dir = glob_base if (tool_name == "Glob" and key == "pattern") else ctx.cwd
                 for cand in candidates:
                     cval = ctx.home + cand[1:] if cand.startswith("~") else cand

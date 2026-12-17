@@ -715,7 +715,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
       var isJudgeWinner = Boolean(j && j.winner_arm && j.winner_arm === a.arm_name);
       var profileText = [a.vendor || "–", a.model || "–", a.effort || "–"].join(" / ");
       var workTip = phasesTitle(a.phases_net);
-      return el("tr", {cls: isPicked || isJudgeWinner ? "winner" : null},
+      return el("tr", {cls: isPicked || (!exp.winner_arm && isJudgeWinner) ? "winner" : null},
         td([el("strong", {text: a.arm_name}), " ", el("code", {cls: "muted", text: a.order_id})]),
         td(armRankCell(a, isPicked, isJudgeWinner)),
         td(badge(a.state)),
