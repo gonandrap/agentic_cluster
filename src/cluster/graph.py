@@ -520,10 +520,12 @@ def _candidates(conn: sqlite3.Connection, project: str
     cap = overlap.max_paths()
     live = ", ".join("?" for _ in LIVE_TASK)
     terminal = ", ".join("?" for _ in TERMINAL_ORDER)
+    has_exp = any(r[1] == "experiment_id" for r in conn.execute("PRAGMA table_info(orders)"))
+    exp_col = ", o.experiment_id" if has_exp else ""
     rows = conn.execute(
         f"SELECT t.task_id, t.order_id, t.state, t.created_at, t.rowid AS trow,"
         f" o.created_at AS ocreated, o.rowid AS orow, o.bundle, o.cluster_id,"
-        f" o.state AS ostate"
+        f" o.state AS ostate{exp_col}"
         f" FROM tasks t JOIN orders o ON o.order_id = t.order_id"
         f" WHERE o.project = ? AND o.state NOT IN ({terminal})"
         f" AND (t.state IN ({live}) OR t.state = 'integrated')",
@@ -535,7 +537,8 @@ def _candidates(conn: sqlite3.Connection, project: str
             task_id=r["task_id"], order_id=r["order_id"], rank=(r["created_at"], r["trow"]),
             order_rank=(r["ocreated"], r["orow"]), integrated=r["state"] == "integrated",
             delivered=r["state"] in DELIVERED_TASK,
-            order_delivered=r["ostate"] in DELIVERED_ORDER))
+            order_delivered=r["ostate"] in DELIVERED_ORDER,
+            experiment_id=r["experiment_id"] if "experiment_id" in r.keys() else None))
         globs = overlap.ignore_for(r["bundle"])
         root = overlap.worktree_root(r["cluster_id"], r["task_id"])
         mine = paths.setdefault(r["task_id"], set())

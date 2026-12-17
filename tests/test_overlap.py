@@ -140,6 +140,56 @@ def test_no_shared_path_no_pair():
                          {"t-a": {"api.py"}, "t-b": {"caller.py"}}) == []
 
 
+def _ce(tid, oid, rank, order_rank, *, integrated=False, experiment_id=None):
+    return Candidate(tid, oid, (1.0, rank), (1.0, order_rank), integrated,
+                     experiment_id=experiment_id)
+
+
+def test_same_experiment_arms_never_pair_for_2_and_3_arms_or_everything():
+    # 2-arm experiment touching identical files
+    a = _ce("t-a", "exp1--a", 1, 1, experiment_id="exp-1")
+    b = _ce("t-b", "exp1--b", 2, 2, experiment_id="exp-1")
+    assert overlap.pairs([a, b], {"t-a": {"src/app.py"}, "t-b": {"src/app.py"}}) == []
+
+    # 3-arm experiment touching identical files and EVERYTHING
+    c = _ce("t-c", "exp1--c", 3, 3, experiment_id="exp-1")
+    assert overlap.pairs([a, b, c], {
+        "t-a": {overlap.EVERYTHING},
+        "t-b": {"src/app.py"},
+        "t-c": {"src/app.py"},
+    }) == []
+
+
+def test_same_experiment_preserves_intra_arm_and_unrelated_order_overlap():
+    a1 = _ce("t-a1", "exp1--a", 1, 1, experiment_id="exp-1")
+    a2 = _ce("t-a2", "exp1--a", 2, 1, experiment_id="exp-1")
+    b1 = _ce("t-b1", "exp1--b", 3, 2, experiment_id="exp-1")
+    plain = _ce("t-plain", "o-plain", 4, 3, experiment_id=None)
+    other_exp = _ce("t-other", "exp2--a", 5, 4, experiment_id="exp-2")
+
+    # Shared file: intra-arm pairs; cross-arm in exp-1 excluded; unrelated orders still pair
+    found = overlap.pairs(
+        [a1, a2, b1, plain, other_exp],
+        {t: {"shared.py"} for t in ("t-a1", "t-a2", "t-b1", "t-plain", "t-other")},
+    )
+    pairs = {(o.dependent, o.target) for o in found}
+    assert ("t-a2", "t-a1") in pairs  # intra-arm preserved
+    assert ("t-b1", "t-a1") not in pairs and ("t-b1", "t-a2") not in pairs
+    assert ("t-plain", "t-a1") in pairs and ("t-plain", "t-b1") in pairs
+    assert ("t-other", "t-a1") in pairs and ("t-other", "t-b1") in pairs
+    assert ("t-other", "t-plain") in pairs
+
+    # EVERYTHING still pairs intra-arm and with unrelated orders, never with sibling arm
+    big = overlap.pairs(
+        [a1, a2, b1, plain, other_exp],
+        {"t-a1": {overlap.EVERYTHING}, "t-a2": set(), "t-b1": {"x.py"},
+         "t-plain": set(), "t-other": set()},
+    )
+    assert {(o.dependent, o.target) for o in big} == {
+        ("t-a2", "t-a1"), ("t-plain", "t-a1"), ("t-other", "t-a1")}
+    assert all(o.everything for o in big)
+
+
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t",
                            "-c", "commit.gpgsign=false", *args],

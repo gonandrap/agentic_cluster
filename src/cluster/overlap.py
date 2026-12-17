@@ -229,7 +229,8 @@ class Candidate:
     """A task that may overlap. `rank` orders tasks within an order, `order_rank` orders
     across orders (both: created_at, then insertion order). `delivered`: its PR is in the
     queue or merged (`in_queue`, `repair`, `integrated`); `order_delivered`: its cluster is
-    at the PR to main (`finishing`, `ready_for_main`)."""
+    at the PR to main (`finishing`, `ready_for_main`). `experiment_id`: non-null when the
+    order belongs to an experiment; sibling arms of the same experiment never pair."""
 
     task_id: str
     order_id: str
@@ -238,6 +239,7 @@ class Candidate:
     integrated: bool = False
     delivered: bool = False
     order_delivered: bool = False
+    experiment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -273,14 +275,19 @@ def direction(a: Candidate, b: Candidate) -> tuple[Candidate, Candidate]:
 def pairs(candidates: Sequence[Candidate], paths: Mapping[str, Iterable[str]]) -> list[Overlap]:
     """Every pair of candidates sharing a path, directed. Within one order only tasks not yet
     integrated pair (an integrated one is already in the base the other merges onto); across
-    orders an integrated task still pairs while its order has not merged to main. A task
-    whose paths hold `EVERYTHING` pairs with every other candidate.
+    orders an integrated task still pairs while its order has not merged to main, except
+    sibling arms sharing a non-null `experiment_id` never pair. A task whose paths hold
+    `EVERYTHING` pairs with every eligible candidate.
     Cost: one pass over the paths plus the pairs that actually share one."""
     by_id = {c.task_id: c for c in candidates}
 
     def eligible(x: str, y: str) -> bool:
         a, b = by_id[x], by_id[y]
-        return not (a.order_id == b.order_id and (a.integrated or b.integrated))
+        if a.order_id == b.order_id:
+            return not (a.integrated or b.integrated)
+        if a.experiment_id is not None and a.experiment_id == b.experiment_id:
+            return False
+        return True
 
     holders: dict[str, list[str]] = {}
     everything: list[str] = []
