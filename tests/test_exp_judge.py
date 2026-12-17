@@ -490,13 +490,17 @@ def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_p
         "Read", {"file_path": f"{ch}/experiments/{exp_id}/judge/j-00000000/inputs/brief.md"}, ctx
     ).refusal == guards.Refusal("cluster_home", "Read")
 
-    # Glob with relative `..` patterns escaping tree/ into CLUSTER_HOME is refused
+    # Glob with relative, absolute, ~, or brace `..` patterns escaping into CLUSTER_HOME is refused
     for bad_glob in (
         {"pattern": "../../../../clusters/*"},
         {"pattern": "../settings/*"},
         {"pattern": "../*"},
         {"pattern": "*/../../settings/*"},
         {"path": inputs, "pattern": "../settings/*"},
+        {"pattern": f"{tree}/**/../settings/*"},
+        {"pattern": f"{tree}/**/**/**/**/**/../../../../../clusters/*"},
+        {"pattern": "{a/b,c}/../../*"},
+        {"pattern": f"{tree}/{{../settings,src}}/*"},
     ):
         assert guards.decide("Glob", bad_glob, ctx).refusal == guards.Refusal(
             "cluster_home", "Glob"
@@ -504,6 +508,8 @@ def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_p
     # Glob inside tree/ or ../inputs/ stays allowed
     assert guards.decide("Glob", {"pattern": "**/*.py"}, ctx).refusal is None
     assert guards.decide("Glob", {"pattern": "../inputs/*.patch"}, ctx).refusal is None
+    assert guards.decide("Glob", {"pattern": f"{tree}/**/*.py"}, ctx).refusal is None
+    assert guards.decide("Glob", {"pattern": f"{tree}/src/{{a,b}}.py"}, ctx).refusal is None
 
     # gh and cluster status are refused to blind judge
     assert guards.check_command("gh pr list", ctx).refusal is not None
@@ -1162,3 +1168,69 @@ def test_failing_concurrent_run_judge_does_not_clobber_active_judging_state(
     assert conn.execute(
         "SELECT state FROM experiments WHERE exp_id = 'exp-race'"
     ).fetchone()[0] == "judging"
+
+
+def test_test_proof_ignores_internal_task_prs_when_main_pr_absent(
+    conn, cluster_home, tmp_path
+):
+    bare, work, base_sha = _git_init_repo(tmp_path)
+    pushed = _create_experiment(
+        conn,
+        cluster_home,
+        exp_id="exp-proof",
+        base_sha=base_sha,
+        bare_origin=bare,
+        arms_spec={"incomplete": {"model": "sonnet"}, "ready": {"model": "opus"}},
+    )
+    with db.write(conn):
+        for arm in pushed["arms"]:
+            head = _push_arm_branch(
+                work,
+                arm["cluster_id"],
+                base_sha,
+                {"app.py": f"def greet() -> str:\n    return '{arm['arm_name']}'\n"},
+                commit_msg=f"work for {arm['arm_name']}",
+            )
+            if arm["arm_name"] == "incomplete":
+                # Arm has NO final PR (main_pr IS NULL, state='failed') but HAS a green
+                # internal task PR (task_id IS NOT NULL): must NOT report checks_passed=True!
+                conn.execute(
+                    "UPDATE orders SET state = 'failed', main_pr = NULL, main_pr_head = ?"
+                    " WHERE order_id = ?",
+                    (head, arm["order_id"]),
+                )
+                conn.execute(
+                    "INSERT INTO prs (order_id, number, task_id, base, head_sha, ci_state,"
+                    " test_state, state, url, created_at, updated_at)"
+                    " VALUES (?, 10, 't-00000001', 'cluster/k', ?, 'green', 'green', 'merged',"
+                    " 'https://github.com/acme/demo-repo/pull/10', 1, 1)",
+                    (arm["order_id"], head),
+                )
+            else:
+                conn.execute(
+                    "UPDATE orders SET state = 'ready_for_main', main_pr = 20, main_pr_head = ?"
+                    " WHERE order_id = ?",
+                    (head, arm["order_id"]),
+                )
+                conn.execute(
+                    "INSERT INTO prs (order_id, number, task_id, base, head_sha, ci_state,"
+                    " test_state, state, url, created_at, updated_at)"
+                    " VALUES (?, 20, NULL, 'main', ?, 'green', 'green', 'open',"
+                    " 'https://github.com/acme/demo-repo/pull/20', 1, 1)",
+                    (arm["order_id"], head),
+                )
+
+    _, label_map = exp_judge.build_label_map(["incomplete", "ready"], seed=4)
+    inc_label = next(k for k, v in label_map.items() if v == "incomplete")
+    ready_label = next(k for k, v in label_map.items() if v == "ready")
+
+    jbundle = exp_judge.build_judge_inputs(
+        conn, "exp-proof", "j-77889900", label_map, cluster_home=cluster_home, git_source=str(bare)
+    )
+    proof = json.loads((jbundle.inputs_dir / "test_proof.json").read_text(encoding="utf-8"))
+    assert proof[inc_label]["ci_state"] is None
+    assert proof[inc_label]["test_state"] is None
+    assert proof[inc_label]["checks_passed"] is False
+    assert proof[ready_label]["ci_state"] == "green"
+    assert proof[ready_label]["test_state"] == "green"
+    assert proof[ready_label]["checks_passed"] is True

@@ -228,7 +228,7 @@ def _test_proof_for_arm(
         ).fetchone()
     if pr_row is None:
         pr_row = conn.execute(
-            "SELECT ci_state, test_state FROM prs WHERE order_id = ?"
+            "SELECT ci_state, test_state FROM prs WHERE order_id = ? AND task_id IS NULL"
             " ORDER BY updated_at DESC, number DESC LIMIT 1",
             (oid,),
         ).fetchone()

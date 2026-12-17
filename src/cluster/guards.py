@@ -4713,29 +4713,37 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
         for key in ("file_path", "path", "notebook_path", "pattern"):
             value = tool_input.get(key)
             if isinstance(value, str) and value:
-                judge_rel_glob = (
+                judge_glob = (
                     key == "pattern"
-                    and not value.startswith(("/", "~"))
                     and ctx.branch.startswith("judge/")
                     and tool_name == "Glob"
                 )
-                if key == "pattern" and not value.startswith(("/", "~")) and not judge_rel_glob:
+                if key == "pattern" and not value.startswith(("/", "~")) and not judge_glob:
                     continue
                 if tool_name == "Read" and key == "file_path" and own_output(value, ctx):
                     continue
-                if judge_rel_glob:
-                    parts = value.split("/")
+                if judge_glob:
+                    if ".." in value and ("{" in value or "}" in value):
+                        return Decision(Refusal("cluster_home", tool_name))
+                    if value.startswith("~"):
+                        raw = ctx.home + value[1:]
+                    elif value.startswith("/"):
+                        raw = value
+                    else:
+                        base = tool_input.get("path")
+                        if isinstance(base, str) and base:
+                            base_val = ctx.home + base[1:] if base.startswith("~") else base
+                            base_dir = (
+                                base_val if base_val.startswith("/") else f"{ctx.cwd}/{base_val}"
+                            )
+                        else:
+                            base_dir = ctx.cwd
+                        raw = f"{base_dir}/{value}"
+                    parts = raw.split("/")
                     if ".." in parts:
                         last_dotdot = len(parts) - 1 - parts[::-1].index("..")
-                        if any(any(c in seg for c in "*?[") for seg in parts[:last_dotdot]):
+                        if any(any(c in seg for c in "*?[{}") for seg in parts[:last_dotdot]):
                             return Decision(Refusal("cluster_home", tool_name))
-                    base = tool_input.get("path")
-                    if isinstance(base, str) and base:
-                        base_val = ctx.home + base[1:] if base.startswith("~") else base
-                        base_dir = base_val if base_val.startswith("/") else f"{ctx.cwd}/{base_val}"
-                    else:
-                        base_dir = ctx.cwd
-                    raw = f"{base_dir}/{value}"
                 else:
                     value = ctx.home + value[1:] if value.startswith("~") else value
                     raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
@@ -4749,7 +4757,8 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 # a glob reaches whatever lies under its literal prefix (and that prefix's
                 # real path); Grep and Glob recurse, so a directory above the transcripts
                 # reaches them too. Compared folded: a deny check
-                cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
+                meta_chars = "*?[{" if judge_glob else "*?["
+                cut = min([p.find(c) for c in meta_chars if c in p] or [len(p)])
                 prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
                 real_prefix = _realpath(prefix)
                 prefixes = {_fold(x) for x in (prefix, real_prefix,
