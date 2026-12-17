@@ -505,16 +505,33 @@ def test_an_unseen_name_in_arithmetic_or_a_name_stays_refused_as_before(w, comma
     "chdir ~; cat $PWD/.ssh/id_ed25519", "cd ~; cat $(pwd)/.ssh/id_ed25519",
     "cd ~; cat `pwd`/.ssh/id_ed25519", "cd ~; cat $(pwd -P)/.ssh/id_ed25519",
     "cd ~; x=$(pwd); cat $x/.ssh/id_ed25519", "cd $x; cat $PWD/.ssh/id_ed25519",
-    # a replace-string joined to more of a path, from input the guard cannot pair with it
+    # a replace-string joined to any other text: a path made from a fed word, never emulated
+    "xargs -I{} cat {}/.ssh/id_ed25519 <<< ~",
     "echo ~ | xargs -I{} cat {}/.gemini/oauth_creds.json",
     "cd ~ && pwd | xargs -I{} cat {}/.ssh/id_ed25519",
+    "xargs -I{} cat {}/.ssh/id_ed25519 <<EOF\nsrc\nEOF",
     "echo ~ | xargs -J % cat %/.ssh/id_ed25519", "echo ~ | xargs -i cat {}/.ssh/id_ed25519",
     "echo ~ | xargs --replace cat {}/.ssh/id_ed25519",
     "echo ~ | xargs --replace=Q cat Q/.ssh/id_ed25519", "xargs -I{} cat {}/x < list",
+    "ls | xargs -I % cat %/x", "ls | xargs -I% cat x%", "ls | xargs -0I{} cat {}/x",
+    "ls | xargs -I {} grep --file={} x", "ls | xargs -I{} cp {} dir/{}",
+    "ls | xargs -I{} git show {}:f", "ls | xargs $opt -I{} cat {}",
     "parallel cat {}/.ssh/id_ed25519 ::: ~", "echo ~ | parallel cat {}/.ssh/id_ed25519",
-    "parallel -I ,, cat ,, ::: x", "find . -maxdepth 0 -exec cat {}/.ssh/id_ed25519 \\;",
+    "parallel -I ,, cat ,, ::: x", "parallel cat {.} ::: a", "parallel mv {} {.}.txt ::: a",
+    "find . -maxdepth 0 -exec cat {}/.ssh/id_ed25519 \\;",
     "find . -name .ssh -exec cat ~/{}/id_ed25519 \\;",
-    "echo ~ | while read p; do cat $p/.ssh/id_ed25519; done"])
+    "find . -name '*.py' -exec mv {} {}.bak \\;",
+    "echo ~ | while read p; do cat $p/.ssh/id_ed25519; done",
+    # a body's positional parameters are unseen (`shift`, `set --` change them): accepted cost
+    "sh -c 'echo $0' foo", "sh -c 'cat ~/.$0/id_ed25519' ssh",
+    # a prefix value is not a line value: unseen in the body (accepted cost)
+    "X=1 bash -c 'echo $X'", "FOO=bar sh -c 'test -n \"$FOO\" && make'",
+    # the body's own tracking wins over a seeded value
+    "X=1 sh -c 'unset X; cat $X/.ssh/id_ed25519'", "X=1 sh -c 'read X; cat $X/.ssh/x'",
+    "export X=1; sh -c 'unset X; cat $X/.ssh/id_ed25519'",
+    "export X=1; sh -c 'read X; cat $X/.ssh/id_ed25519'",
+    "X=~ bash -c 'cat $X/.ssh/id_ed25519'", "X=$(cat f) bash -c 'cat $X'",
+    "sh -c 'cat $0/.ssh/id_ed25519' ~", "sh -c 'cat $0' \"$y\""])
 def test_a_previous_word_a_moved_directory_or_a_template_is_unseen(w, vendor, command):
     if vendor:
         w.env["CLUSTER_VENDOR"] = vendor
@@ -522,17 +539,10 @@ def test_a_previous_word_a_moved_directory_or_a_template_is_unseen(w, vendor, co
 
 
 @pytest.mark.parametrize(("command", "rule"), [
-    # fed lines the guard reads: the template is judged once per line
-    ("xargs -I{} cat {}/.ssh/id_ed25519 <<< ~", "credentials"),
-    # an exact plain value a body sees is still judged
-    ("X=ssh bash -c 'cat ~/.$X/id_ed25519'", "credentials"),
+    # a line's exact plain value a body sees is still judged, and its own `X=~` too
     ("export X=ssh; sh -c 'cat ~/.$X/id_ed25519'", "credentials"),
-    ("sh -c 'cat ~/.$0/id_ed25519' ssh", "credentials"),
-    # a value that is no plain word stays unseen in the body
-    ("X=~ bash -c 'cat $X/.ssh/id_ed25519'", "path_unreadable"),
-    ("X=$(cat f) bash -c 'cat $X'", "path_unreadable"),
-    ("sh -c 'cat $0/.ssh/id_ed25519' ~", "path_unreadable"),
-    ("sh -c 'cat $0' \"$y\"", "path_unreadable"),
+    ("X=1 sh -c 'X=~; cat $X/.ssh/id_ed25519'", "credentials"),
+    ("export X=1; sh -c 'X=~; cat $X/.ssh/id_ed25519'", "credentials"),
     # known attach tools (a list of names, not a proof) and debugger modules in code
     ("scanmem 123", "process_attach"), ("gstack 123", "process_attach"),
     ("pstack 123", "process_attach"), ("eu-stack -p 123", "process_attach"),
@@ -545,25 +555,23 @@ def test_the_fourth_review_s_rows_get_their_rule(w, command, rule):
     assert w.bash(command) == rule, command
 
 
-def test_each_line_a_here_document_feeds_an_xargs_template_is_judged(w):
-    """A here-document's `~` is literal; the home's path on a line of it is judged"""
-    assert w.bash(f"xargs -I{{}} cat {{}}/.ssh/id_ed25519 <<EOF\nsrc\n{w.home}\nEOF") == (
-        "credentials")
-    assert w.bash("xargs -I{} cat {}/x.py <<EOF\nsrc\ntests\nEOF") is None
+def test_a_whole_word_replace_string_is_the_fed_word_as_plain_xargs(w):
+    """With the token as the whole word, the path is the fed word: the same verdict as plain
+    `xargs` (on main too)"""
+    assert w.bash("pwd | xargs -I{} cat {}") == w.bash("pwd | xargs cat") is None
+    assert w.bash("ls | xargs -I% cat %") == w.bash("ls | xargs cat") is None
 
 
 @pytest.mark.parametrize("command", [
     # no directory change on the line: `$PWD` keeps the session's directory
     "cat $PWD/x", "ls $PWD", "echo $_", "echo $?",
-    # a replace-string that is the whole word is the fed word itself, as plain `xargs` is
-    "ls | xargs -I{} cat {}", "xargs -I{} wc -l {} < files.txt",
+    # a replace-string as the whole word is the fed word itself
+    "ls | xargs -I{} cat {}", "xargs -I{} git show {}", "xargs -I{} wc -l {} < files.txt",
     "printf '%s\\n' a.py b.py | xargs -I{} cat {}", "git ls-files | xargs -I{} wc -l {}",
-    "find . -name '*.py' -exec mv {} {}.bak \\;", "xargs -I{} cat src/{} <<< a.py",
-    "parallel gzip {} ::: a b", "parallel mv {} {.}.txt ::: a b",
-    # a body sees an exact plain value (main and f41a347 allow these)
-    "X=1 bash -c 'echo $X'", "FOO=bar sh -c 'test -n \"$FOO\" && make'",
-    "export PORT=8080; sh -c 'curl localhost:$PORT'", "sh -c 'echo $0' foo",
-    "for v in a b; do sh -c \"echo $v\"; done", "X=a; X=b; sh -c 'echo $X'",
-    "xctrace record --launch ./a.out"])
+    "ls | xargs -0I{} cat {}", "ls | xargs --replace=Q cat Q", "ls | xargs -IX rm X",
+    "parallel gzip {} ::: a b", "find . -name '*.pyc' -exec rm {} \\;",
+    # a body sees a line's exact plain value (main and f41a347 allow these)
+    "export PORT=8080; sh -c 'curl localhost:$PORT'", "for v in a b; do sh -c \"echo $v\"; done",
+    "X=a; X=b; sh -c 'echo $X'", "xctrace record --launch ./a.out"])
 def test_the_fourth_review_s_allowed_rows_stay_allowed(w, command):
     assert w.bash(command) is None, command

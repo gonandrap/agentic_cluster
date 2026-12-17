@@ -252,9 +252,9 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
     line (`MAX_CHOICES`, `MAX_COMBINATIONS`).
   - Otherwise (a value that is not plain or not known, or past either cap) it is unknown as a
     whole word and unseen at a part of a word (`$x/.ssh`).
-- Positional parameters (`$0`...`$9`, `${10}`, `$@`, `$*`) are unseen: `set --`, `shift`, a
-  function call and `getopts` set them, and the guard follows none. The one exception is a
-  `-c` body: there `$0`, `$1`... are the plain words after the body (`sh -c 'echo $0' foo`).
+- Positional parameters (`$0`...`$9`, `${10}`, `$@`, `$*`) are always unseen, in a `-c` body
+  too: `set --`, `shift`, a function call and `getopts` set them, and the guard follows none.
+  `sh -c 'echo $0' foo` is refused (an accepted over-refusal).
 - Names a command or the shell sets without `NAME=` are always unseen: `BASH_REMATCH`, `MATCH`,
   `match`, `mbegin`/`mend`, `REPLY`/`reply`, `OPTARG`, `argv`. The shell's own names that can
   hold a previous word or a path are unseen too: `$_` (the previous command's last argument, in
@@ -278,12 +278,13 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
   printed code) is judged twice. The first pass is as on main: a name the line sets but does not
   export is the session's own value in a child shell. The second pass uses every name the
   enclosing lines set, export or prefix-assign:
-  - a name whose every value is a known plain word (`X=1 bash -c ...`,
-    `export PORT=8080; sh -c ...`, `for v in a b`, `X=a; X=b`) is substituted exactly, once per
-    combination of values, within the same caps;
+  - a name whose every value on the line is a known plain word (`export PORT=8080; sh -c ...`,
+    `for v in a b`, `X=a; X=b`) is a seed, once per combination of values, within the same
+    caps. The body's own tracking wins: its `X=~`, `unset X` or `read X` is followed as on any
+    line;
   - any other such name is unseen, unless the body sets it itself (`x=~ sh -c 'cat $x/.ssh/k'`
-    and `X=$(cat f) bash -c 'cat $X'` are refused). `X=ssh bash -c 'cat ~/.$X/id_ed25519'` is
-    refused as credentials.
+    and `X=$(cat f) bash -c 'cat $X'` are refused). A prefix value (`X=1 bash -c 'echo $X'`) is
+    no line value: unseen in the body, an accepted over-refusal.
 
 These words are refused in the arguments of any program but a printer that cannot assign, and in
 any redirection target, on every command form (a group, a subshell, a loop, `if`, `case`, a
@@ -294,17 +295,18 @@ no pipe, no `exec`, and no output redirection or fd duplication on any command o
 `2>&1`, not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`), and on no line that defines
 a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-document's given to
 `xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`).
-A replace-string joined to more of a path builds a path from a fed word. The joins that count are
-a prefix (`~/{}`, `src/{}`) or a suffix with a `/` (`{}/.ssh/k`); a bare `{}` or `{}.bak` names
-the fed word itself, as plain `xargs` does. Such a join is judged exactly or refused
-(`path_unreadable`):
-- `xargs -I`/`-J`/`-i`/`--replace`: the command is judged once per fed line when every line is
-  known (a here-string or a here-document, and nothing piped in), and refused otherwise
-  (`echo ~ | xargs -I{} cat {}/.ssh/k`, `pwd | xargs ...`, `< list`). At most 24 lines.
-- `parallel`: a joined `{...}` is refused, and so is an option that sets its own replace-string
-  (`-I`, `--rpl`, `--replace`, `-i`, `-E`, `--plus`).
-- `find -exec`/`-execdir`/`-ok`/`-okdir`: a joined `{}` is refused. Through a found link it
-  reaches anywhere. `test`,
+A replace-string joined to any other text makes a path from a fed word, and the guard does not
+emulate how (`path_unreadable`). Only the token as a whole word is allowed: then the path is
+the fed word itself, judged as for plain `xargs` (`pwd | xargs -I{} cat {}` gets the verdict of
+`pwd | xargs cat`, on main and here):
+- `xargs -I`/`-J`/`-i`/`--replace` (bundled and `=` forms): a template word holding the token
+  and more (`{}/.ssh/k`, `x{}`, `--file={}`, `dir/{}`, `{}:f`) is refused, and so is an option
+  word the guard cannot read (before the command, or as the command word: `xargs $opt ...`).
+- `parallel`: any replacement string other than a whole-word `{}` (`{}/x`, `{.}`, `{/}`) is
+  refused, and so is an option that sets its own (`-I`, `--rpl`, `--replace`, `-i`, `-E`,
+  `--plus`).
+- `find -exec`/`-execdir`/`-ok`/`-okdir`: a `{}` joined to any text (`{}/x`, `~/{}`, `{}.bak`)
+  is refused. Through a found link it reaches anywhere. `test`,
 `[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
 - `test` and `[`: an unseen value may itself be an operator or change the argument count, so
   only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==` or `!=`, optionally after

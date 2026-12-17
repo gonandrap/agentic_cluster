@@ -593,8 +593,7 @@ class _Lexer:
                 # sets): `set --`, `shift`, a function call or `getopts` sets it, never
                 # followed; `$#`, `$?`, `$$`, `$!`, `$-` are no path the session chooses
                 positional = nxt in "@*" or nxt in "0123456789"
-                self.add(self.vars[nxt] if nxt in self.vars else
-                         HIDDEN if positional else OPAQUE, quoted=in_dq)
+                self.add(HIDDEN if positional else OPAQUE, quoted=in_dq)
                 self.i = i + 2
             else:
                 self.add("$", quoted=in_dq)
