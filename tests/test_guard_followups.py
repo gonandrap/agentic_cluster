@@ -40,11 +40,13 @@ def test_every_word_a_redirection_brace_makes_is_judged(w, op):
     assert w.bash(f"echo x {op} {{~/.claude/settings.json,x}}") is not None, op
 
 
-@pytest.mark.parametrize("command", [
-    "echo x > a > ~/.ssh/authorized_keys", "echo x > ~/.ssh/authorized_keys > a",
-    "echo x >> a 2> ~/.claude/settings.json", "echo x > {a,b}"])
-def test_several_redirection_targets_are_each_judged(w, command):
-    assert w.bash(command) is not None, command
+@pytest.mark.parametrize(("command", "rule"), [
+    ("echo x > a > ~/.ssh/authorized_keys", "credentials"),
+    ("echo x > ~/.ssh/authorized_keys > a", "credentials"),
+    ("echo x >> a 2> ~/.claude/settings.json", "claude_settings"),
+    ("echo x > {a,b}", "path_unreadable")])
+def test_several_redirection_targets_are_each_judged(w, command, rule):
+    assert w.bash(command) == rule, command
 
 
 # -- 3. expansions that reach `$HOME` unseen
@@ -219,8 +221,9 @@ def test_the_directory_tildes_are_always_unseen(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "cd $x && cat .ssh/id_ed25519", "cd $x; cat $PWD/.ssh/id_ed25519",
-    "pushd $x && cat .ssh/id_ed25519", "cd - && cat .ssh/id_ed25519"])
+    # `cd $x; cat $PWD/...` is refused since the fourth review: `$PWD` is unseen after `cd`
+    "cd $x && cat .ssh/id_ed25519", "pushd $x && cat .ssh/id_ed25519",
+    "cd - && cat .ssh/id_ed25519"])
 def test_reads_after_an_unreadable_directory_change_are_as_unseen_as_cat_x(w, command):
     assert w.bash(command) == w.bash("cat $x")
 
@@ -423,7 +426,7 @@ def test_a_string_test_on_an_unseen_word_stays_allowed(w, command):
     "for f in ssh x; do cd ~; cat .$f/id_ed25519; done"])
 def test_a_plain_valued_name_is_judged_with_each_value(w, command):
     """Each value the line gives the name is substituted and judged; none may pass"""
-    assert w.bash(command) is not None, command
+    assert w.bash(command) == "credentials", command
 
 
 @pytest.mark.parametrize("command", [
@@ -482,3 +485,85 @@ def test_an_unseen_name_in_arithmetic_or_a_name_stays_refused_as_before(w, comma
     """Without the arithmetic rule (on `guard-arith-wip`), this PR is no looser than f41a347:
     an unseen word in a test, `let` or an indirection is refused by the unknown-name rules"""
     assert w.bash(command) == "path_unreadable", command
+
+
+# -- the fourth review of #73 (dc4d5b0): bypasses main allows too, and over-refusals
+
+
+@pytest.mark.parametrize("vendor", [None, "agy", "codex"])
+@pytest.mark.parametrize("command", [
+    # `$_` is the previous command's last argument, `$OLDPWD` the directory before a `cd`
+    ": ~; cat $_/.ssh/id_ed25519", "echo ~ >/dev/null; cat $_/.ssh/id_ed25519",
+    'echo ${HOME%/} >/dev/null; cat "$_/.ssh/id_ed25519"', ": ~; cat $_/.codex/auth.json",
+    "cat ${_}/.ssh/id_ed25519", "cd ~; cat $OLDPWD/.ssh/id_ed25519",
+    "cd /tmp; cd ~; cd /tmp; cat $OLDPWD/.ssh/id_ed25519", "cat $DIRSTACK/x",
+    "cat ${BASH_SOURCE}/x",
+    # `$PWD` and `$(pwd)` after anything that can change the directory
+    "cd ~; cat $PWD/.ssh/id_ed25519", 'cd ~ && cat "$PWD/.ssh/id_ed25519"',
+    "pushd ~; cat $PWD/.ssh/id_ed25519", "f() { cd ~; }; f; cat $PWD/.ssh/id_ed25519",
+    "builtin cd ~; cat $PWD/.ssh/id_ed25519", "command cd ~; cat $PWD/.ssh/id_ed25519",
+    "chdir ~; cat $PWD/.ssh/id_ed25519", "cd ~; cat $(pwd)/.ssh/id_ed25519",
+    "cd ~; cat `pwd`/.ssh/id_ed25519", "cd ~; cat $(pwd -P)/.ssh/id_ed25519",
+    "cd ~; x=$(pwd); cat $x/.ssh/id_ed25519", "cd $x; cat $PWD/.ssh/id_ed25519",
+    # a replace-string joined to more of a path, from input the guard cannot pair with it
+    "echo ~ | xargs -I{} cat {}/.gemini/oauth_creds.json",
+    "cd ~ && pwd | xargs -I{} cat {}/.ssh/id_ed25519",
+    "echo ~ | xargs -J % cat %/.ssh/id_ed25519", "echo ~ | xargs -i cat {}/.ssh/id_ed25519",
+    "echo ~ | xargs --replace cat {}/.ssh/id_ed25519",
+    "echo ~ | xargs --replace=Q cat Q/.ssh/id_ed25519", "xargs -I{} cat {}/x < list",
+    "parallel cat {}/.ssh/id_ed25519 ::: ~", "echo ~ | parallel cat {}/.ssh/id_ed25519",
+    "parallel -I ,, cat ,, ::: x", "find . -maxdepth 0 -exec cat {}/.ssh/id_ed25519 \\;",
+    "find . -name .ssh -exec cat ~/{}/id_ed25519 \\;",
+    "echo ~ | while read p; do cat $p/.ssh/id_ed25519; done"])
+def test_a_previous_word_a_moved_directory_or_a_template_is_unseen(w, vendor, command):
+    if vendor:
+        w.env["CLUSTER_VENDOR"] = vendor
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    # fed lines the guard reads: the template is judged once per line
+    ("xargs -I{} cat {}/.ssh/id_ed25519 <<< ~", "credentials"),
+    # an exact plain value a body sees is still judged
+    ("X=ssh bash -c 'cat ~/.$X/id_ed25519'", "credentials"),
+    ("export X=ssh; sh -c 'cat ~/.$X/id_ed25519'", "credentials"),
+    ("sh -c 'cat ~/.$0/id_ed25519' ssh", "credentials"),
+    # a value that is no plain word stays unseen in the body
+    ("X=~ bash -c 'cat $X/.ssh/id_ed25519'", "path_unreadable"),
+    ("X=$(cat f) bash -c 'cat $X'", "path_unreadable"),
+    ("sh -c 'cat $0/.ssh/id_ed25519' ~", "path_unreadable"),
+    ("sh -c 'cat $0' \"$y\"", "path_unreadable"),
+    # known attach tools (a list of names, not a proof) and debugger modules in code
+    ("scanmem 123", "process_attach"), ("gstack 123", "process_attach"),
+    ("pstack 123", "process_attach"), ("eu-stack -p 123", "process_attach"),
+    ("criu dump -t 123", "process_attach"), ("rbspy record --pid 123", "process_attach"),
+    ("asprof 123", "process_attach"), ("xctrace record --attach 123", "process_attach"),
+    ("python3 - <<'EOF'\nimport debugpy\nEOF", "process_attach"),
+    ("python3 - <<'EOF'\nimport pydevd\nEOF", "process_attach"),
+    ("python3 - <<'EOF'\nimport bdb\nEOF", "process_attach")])
+def test_the_fourth_review_s_rows_get_their_rule(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+def test_each_line_a_here_document_feeds_an_xargs_template_is_judged(w):
+    """A here-document's `~` is literal; the home's path on a line of it is judged"""
+    assert w.bash(f"xargs -I{{}} cat {{}}/.ssh/id_ed25519 <<EOF\nsrc\n{w.home}\nEOF") == (
+        "credentials")
+    assert w.bash("xargs -I{} cat {}/x.py <<EOF\nsrc\ntests\nEOF") is None
+
+
+@pytest.mark.parametrize("command", [
+    # no directory change on the line: `$PWD` keeps the session's directory
+    "cat $PWD/x", "ls $PWD", "echo $_", "echo $?",
+    # a replace-string that is the whole word is the fed word itself, as plain `xargs` is
+    "ls | xargs -I{} cat {}", "xargs -I{} wc -l {} < files.txt",
+    "printf '%s\\n' a.py b.py | xargs -I{} cat {}", "git ls-files | xargs -I{} wc -l {}",
+    "find . -name '*.py' -exec mv {} {}.bak \\;", "xargs -I{} cat src/{} <<< a.py",
+    "parallel gzip {} ::: a b", "parallel mv {} {.}.txt ::: a b",
+    # a body sees an exact plain value (main and f41a347 allow these)
+    "X=1 bash -c 'echo $X'", "FOO=bar sh -c 'test -n \"$FOO\" && make'",
+    "export PORT=8080; sh -c 'curl localhost:$PORT'", "sh -c 'echo $0' foo",
+    "for v in a b; do sh -c \"echo $v\"; done", "X=a; X=b; sh -c 'echo $X'",
+    "xctrace record --launch ./a.out"])
+def test_the_fourth_review_s_allowed_rows_stay_allowed(w, command):
+    assert w.bash(command) is None, command

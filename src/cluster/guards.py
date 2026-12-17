@@ -144,6 +144,7 @@ import fnmatch
 import functools
 import inspect
 import itertools
+import math
 import os
 import posixpath
 import re
@@ -159,7 +160,10 @@ from . import harness, roleverbs
 from .ghcmd import CI_SKIP
 from .hook_shell import (
     _IMPLICIT,
+    _PLAIN,
     HIDDEN_MARK,
+    MAX_CHOICES,
+    MAX_COMBINATIONS,
     OPAQUE,
     WRITE_REDIRECTS,
     Command,
@@ -1492,7 +1496,10 @@ _ATTACH_ALWAYS = frozenset({
     "lldb-server", "lldb-dap", "lldb-vscode", "debugserver", "rr", "dlv", "r2", "radare2",
     "frida", "frida-trace", "frida-kill", "frida-discover", "frida-server", "frida-inject",
     "jdb", "jcmd", "jstack", "jmap", "jinfo", "jhsdb", "pyrasite", "memray", "reptyr", "gcore",
-    "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump", "gdbtui", "ggdb"})
+    "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump", "gdbtui", "ggdb",
+    "scanmem", "gstack", "pstack", "eu-stack", "criu", "rbspy", "asprof"})
+#: Python debugger modules in code the guard cannot parse (`import debugpy`), as `pdb` is
+_ATTACH_MODULES = ("debugpy", "pydevd", "bdb")
 #: Names in code the guard cannot parse that attach by themselves: Python 3.14's
 #: `sys.remote_exec`, node's `process._debugProcess`, and `ptrace`
 _ATTACH_CALLS = ("remote_exec", "_debugProcess", "ptrace")
@@ -1533,7 +1540,8 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # attribute: `random.sample`); and the calls that attach by themselves, also as attributes
     ("process_attach", re.compile(
         r"(?<![\w-])(?:" + "|".join(re.escape(n) for n in sorted(
-            (_ATTACH_ALWAYS - _ATTACH_GENERIC) | set(_ATTACH_CALLS), key=len, reverse=True))
+            (_ATTACH_ALWAYS - _ATTACH_GENERIC) | set(_ATTACH_CALLS) | set(_ATTACH_MODULES),
+            key=len, reverse=True))
         + "|" + _ATTACH_FAMILY + r")(?![\w-])"
         # a generic name only inside a quoted string (a string prefix allowed: `f"rr replay"`),
         # at its start, after a path (`"/usr/bin/sample 1"`) or after a space or separator
@@ -2716,6 +2724,24 @@ def _xargs_placeholders(opts: list[Word]) -> list[str]:
     return out
 
 
+def _joined(text: str, token: str) -> bool:
+    """`token` (a replace-string: xargs' `{}`, find's `{}`, a parallel `{...}`) is joined to
+    text that can move the path it makes: a prefix (`~/{}`, `src/{}`), or a suffix with a `/`
+    (`{}/.ssh/id_ed25519`). A suffix with none (`{}.bak`) names a sibling of the word itself"""
+    i = text.find(token)
+    while i >= 0:
+        if i > 0 or "/" in text[i + len(token):]:
+            return True
+        i = text.find(token, i + 1)
+    return False
+
+
+#: GNU parallel's replacement strings: `{}`, `{.}`, `{/}`, `{//}`, `{/.}`, `{#}`, `{%}`, `{1}`
+_PARALLEL_TOKEN = re.compile(r"\{[^{}\s]*\}")
+#: parallel options that set a replacement string of their own: not read, so refused
+_PARALLEL_CUSTOM = re.compile(r"-I\S*|-i|--rpl(=.*)?|--replace(=.*)?|-E\S*|--plus")
+
+
 def _text_arg(prog: str, args: list[Word], j: int) -> bool:
     """`args[j]` is the bare word naming a vendor CLI (`agy`, `codex`) where the unknown
     program `prog` reads it as text, by that vendor's `harness.VendorFacts.text_args`
@@ -3395,6 +3421,12 @@ class _Checker:
         # every name the lines being checked set: unseen in a body another shell or `eval`
         # runs, unless the body sets it itself
         self.line_sets: frozenset[str] = frozenset()
+        # of those, the names whose every value is a known plain word: such a body is judged
+        # once per value instead (`export PORT=8080; sh -c 'curl localhost:$PORT'`)
+        self.line_values: dict[str, tuple[str, ...]] = {}
+        # what the command being judged gives a body it runs exactly: its plain `NAME=value`
+        # prefixes (`X=1 bash -c ...`) and the plain words after a `-c` body (`$0`, `$1`...)
+        self.cmd_given: dict[str, str] = {}
         self.line_src: str = top_src  # the shell source of the line being checked
         self.in_pipe: bool = False  # inside a line holding `|` or `|&` (zsh MULTIOS)
         self.has_stdin_redir: bool = False  # ancestor/line redirects stdin (`<`/`<&`/`<>`/`>&`)
@@ -3407,12 +3439,13 @@ class _Checker:
     # entry
 
     def shell(self, src: str, cwd: str, depth: int, enclosing: Parsed | None = None,
-              unseen: frozenset[str] = frozenset(), *,
-              must_parse: bool = True) -> Refusal | None:
+              unseen: frozenset[str] = frozenset(), *, must_parse: bool = True,
+              given: Mapping[str, str] | None = None) -> Refusal | None:
         if depth > MAX_DEPTH:
             return Refusal("too_deep")
         # a substitution starts from the names its line holds: exactly, or unseen
-        seeds = {**self.ctx.variables, **(enclosing.names if enclosing else {}), "PWD": cwd}
+        seeds = {**self.ctx.variables, **(enclosing.names if enclosing else {}),
+                 **(given or {}), "PWD": cwd}
         hidden = (enclosing.hidden if enclosing else frozenset()) | unseen
         if OPAQUE in cwd:
             seeds.pop("PWD")
@@ -3480,11 +3513,13 @@ class _Checker:
                           and not any(w.text in _RESERVED for c in parsed.commands
                                       for w in c.words[:1]))
             outer = (self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe,
-                     self.uncertain_cwds, self.line_piped, self.line_sets)
+                     self.uncertain_cwds, self.line_piped, self.line_sets, self.line_values)
             self.line, self.line_seps, self.line_nested, self.line_src = (
                 parsed.commands, parsed.separators, parsed.nested, src)
             self.line_piped = any(sep.startswith("|") for sep in parsed.separators)
             self.line_sets = self.line_sets | parsed.sets
+            self.line_values = {**{k: v for k, v in self.line_values.items()
+                                   if k not in parsed.sets}, **parsed.values}
             self.in_pipe = self.in_pipe or any(s in ("|", "|&") for s in parsed.separators)
             # sticky across nested `eval`/`self.shell` so `eval "exec < /tmp/p"; "$A$B"`,
             # `( : "$( "$A$B" )" ) < /tmp/p`, and `( "$A$B" ) <<EOF` stay marked
@@ -3518,6 +3553,7 @@ class _Checker:
                                     return refusal
                     prev_here = here
                     refusal, here = self.command(cmd, here, depth)
+                    self.cmd_given = {}
                     if refusal:
                         return refusal
                     if (here != prev_here and not strict_and
@@ -3525,9 +3561,34 @@ class _Checker:
                         self.uncertain_cwds = (*self.uncertain_cwds, prev_here)
             finally:
                 (self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe,
-                 self.uncertain_cwds, self.line_piped, self.line_sets) = outer
+                 self.uncertain_cwds, self.line_piped, self.line_sets, self.line_values) = outer
         finally:
             self.saw_dollar_quote = outer_dq
+        return None
+
+    def xargs_template(self, tokens: list[str], sub_args: list[Word], cmd: Command, cwd: str,
+                       depth: int) -> Refusal | None:
+        """`xargs -I{} <template>` with a replace-string joined to more of a path: the
+        command once per fed line, when the lines are known (a here-string or a
+        here-document, and no pipe); refused otherwise (`path_unreadable`)"""
+        feeds = [r.target.text for r in cmd.redirects if r.op == "<<<"] + list(cmd.heredocs)
+        other_input = any(r.op in ("<", "<&", "<>") for r in cmd.redirects)
+        if self.line_piped or other_input or not feeds or any(
+                OPAQUE in f for f in feeds):
+            return Refusal("path_unreadable", "xargs: a replace-string joined to more of a "
+                           "path, with input the guard cannot read")
+        lines = [ln.strip() for f in feeds for ln in f.split("\n") if ln.strip()]
+        for line in lines[:MAX_CHOICES]:
+            made = list(sub_args)
+            for tok in tokens:
+                made = [Word(w.text.replace(tok, line), w.raw) if tok in w.text else w
+                        for w in made]
+            # judged as the command line it makes, path rules included
+            refusal, _ = self.command(Command(made), cwd, depth)
+            if refusal:
+                return refusal
+        if len(lines) > MAX_CHOICES:
+            return Refusal("path_unreadable", "xargs: too many fed lines to judge")
         return None
 
     def text(self, text: str, cwd: str, depth: int, raw: str = "", *,
@@ -3551,13 +3612,28 @@ class _Checker:
         return self.body(text, cwd, depth, must_parse=exec_shell)
 
     def body(self, text: str, cwd: str, depth: int, *, must_parse: bool = True) -> Refusal | None:
-        """Code another shell or `eval` runs (`sh -c`, `eval`, `x=~ sh -c`): judged as on main,
-        and again with every name the enclosing lines set unseen, unless the body sets it"""
-        refusal = self.shell(text, cwd, depth + 1, must_parse=must_parse)
-        if refusal is None and self.line_sets:
-            refusal = self.shell(text, cwd, depth + 1, unseen=self.line_sets,
-                                 must_parse=must_parse)
-        return refusal
+        """Code another shell or `eval` runs (`sh -c`, `eval`, `x=~ sh -c`): judged as on main
+        (a name the lines set read as an unknown one: not exported, the body sees the
+        session's own), and again with every name the enclosing lines set: once per
+        combination of their values when each is a known plain word (`X=1`, `for v in a b`,
+        the command's own `X=1` prefix, the plain words after a `-c` body as `$0`, `$1`...),
+        unseen otherwise"""
+        given = dict(self.cmd_given)
+        positional = {k: v for k, v in given.items() if k.isdigit()}
+        refusal = self.shell(text, cwd, depth + 1, must_parse=must_parse, given=positional)
+        if refusal is not None or not (self.line_sets or given):
+            return refusal
+        known = {n: vs for n, vs in self.line_values.items() if n in self.line_sets}
+        known.update({n: (v,) for n, v in given.items()})
+        if math.prod(len(vs) for vs in known.values()) > MAX_COMBINATIONS:
+            known = {n: (v,) for n, v in positional.items()}
+        unseen = frozenset(self.line_sets - known.keys())
+        for combo in itertools.product(*known.values()):
+            refusal = self.shell(text, cwd, depth + 1, unseen=unseen, must_parse=must_parse,
+                                 given=dict(zip(known, combo, strict=True)))
+            if refusal:
+                return refusal
+        return None
 
     def generated(self, raw: str, cwd: str, depth: int, *,
                   exec_shell: bool = False) -> Refusal | None:
@@ -3822,6 +3898,10 @@ class _Checker:
     def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
         ctx = self.ctx
         words = cmd.words
+        # the plain `NAME=value` prefixes a body this command runs sees exactly
+        prefixes = [a for a in itertools.takewhile(bool, (assignment(w.text) for w in words))
+                    if a is not None]
+        self.cmd_given = {n: v for n, v in prefixes if _PLAIN.fullmatch(v)}
         # `[[ ... ]]` and a `for`/`select` list hold words, no program
         listing = False
         # reserved words before the command they introduce: `{ git push; }`, `if`, `do`...
@@ -4201,8 +4281,16 @@ class _Checker:
             if j >= len(args):
                 return None, cwd
             sub_args = args[j:]
+            template: Refusal | None = None
             if prog == "xargs":
-                for tok in _xargs_placeholders(args[:j]):
+                tokens = _xargs_placeholders(args[:j])
+                if any(_joined(w.text, tok) for tok in tokens for w in sub_args):
+                    # a template builds a path from a fed word (`-I{} cat {}/.ssh/k`): judged
+                    # once per fed line when every one is known (a here-string or
+                    # here-document, nothing piped in), else refused; after main's own
+                    # judgement below, so a rule main names keeps its name
+                    template = self.xargs_template(tokens, sub_args, cmd, sub_cwd, depth)
+                for tok in tokens:
                     sub_args = [Word(w.text.replace(tok, OPAQUE), w.raw) if tok in w.text else w
                                 for w in sub_args]
             sub_cmd = Command(sub_args) if prog == "xargs" else cmd
@@ -4211,6 +4299,7 @@ class _Checker:
             try:
                 refusal, new_cwd = self.program(sub_args, sub_cmd, sub_cwd, depth, True,
                                                 tail_opaque or prog == "xargs")
+                refusal = refusal or template
                 if prog in ("builtin", "time", "noglob", "nocorrect", "-") and "/" not in head.text:
                     return refusal, new_cwd
                 if prog == "command" and "/" not in head.text and new_cwd != cwd:
@@ -4233,11 +4322,24 @@ class _Checker:
             refusal = self.text(" ".join(w.text for w in args), cwd, depth,
                                 " ".join(w.raw for w in args), exec_shell=True)
             return refusal, OPAQUE
+        if prog == "parallel" and (
+                any(_PARALLEL_CUSTOM.fullmatch(w.text) for w in args)
+                or any(_joined(w.text, m.group(0)) for w in args
+                       for m in _PARALLEL_TOKEN.finditer(w.text))):
+            # an input joined to a template (`parallel cat {}/.ssh/k ::: ~`): the path is
+            # made from an input the guard does not pair with it
+            return Refusal("path_unreadable", "parallel: a replacement string joined to "
+                           "more of a path"), cwd
         if prog == "find":
             for j, w in enumerate(args):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
                     end = next((k for k in range(j + 1, len(args))
                                 if args[k].text in (";", "+")), len(args))
+                    if any(_joined(x.text, "{}") for x in args[j + 1:end]):
+                        # a found path joined to more (`-exec cat {}/.ssh/k`, `~/{}`): through
+                        # a found link it reaches anywhere
+                        return Refusal("path_unreadable", f"find {w.text}: `{{}}` joined to "
+                                       "more of a path"), cwd
                     sub = [Word(OPAQUE, x.raw) if "{}" in x.text else x
                            for x in args[j + 1:end]]
                     if sub:
@@ -4266,6 +4368,8 @@ class _Checker:
             return Refusal("signal_sender", f"{prog} sends bus messages (a unit's stop)"), cwd
         if _attach_program(prog):
             return Refusal("process_attach", prog), cwd
+        if prog == "xctrace" and any(w.opaque or w.text.startswith("--attach") for w in args):
+            return Refusal("process_attach", "xctrace --attach"), cwd
         if prog == "kill":
             return _kill_rule(args, tail_opaque), cwd
         if prog == "fuser" and any(w.opaque or (w.text.startswith("-") and "k" in w.text)
@@ -4888,6 +4992,10 @@ class _Checker:
             j += 1
         if from_c:
             if j < len(args):
+                # `sh -c 'body' a b`: `$0`, `$1`... are the plain words after the body
+                self.cmd_given = {**self.cmd_given, **{
+                    str(k): w.text for k, w in enumerate(args[j + 1:j + 11])
+                    if not w.opaque and _PLAIN.fullmatch(w.text)}}
                 return self.text(args[j].text, cwd, depth, args[j].raw, exec_shell=True)
             return Refusal("too_deep", "shell -c without a command")
         if saw_opaque_opt:

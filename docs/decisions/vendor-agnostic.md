@@ -252,10 +252,22 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
     line (`MAX_CHOICES`, `MAX_COMBINATIONS`).
   - Otherwise (a value that is not plain or not known, or past either cap) it is unknown as a
     whole word and unseen at a part of a word (`$x/.ssh`).
-- Positional parameters (`$0`...`$9`, `${10}`, `$@`, `$*`) are always unseen: `set --`,
-  `shift`, a function call, `getopts` and `sh -c 'body' x` set them, and the guard follows none.
-- Names a command sets without `NAME=` are always unseen: `BASH_REMATCH`, `MATCH`, `match`,
-  `mbegin`/`mend`, `REPLY`/`reply`, `OPTARG`, `argv`.
+- Positional parameters (`$0`...`$9`, `${10}`, `$@`, `$*`) are unseen: `set --`, `shift`, a
+  function call and `getopts` set them, and the guard follows none. The one exception is a
+  `-c` body: there `$0`, `$1`... are the plain words after the body (`sh -c 'echo $0' foo`).
+- Names a command or the shell sets without `NAME=` are always unseen: `BASH_REMATCH`, `MATCH`,
+  `match`, `mbegin`/`mend`, `REPLY`/`reply`, `OPTARG`, `argv`. The shell's own names that can
+  hold a previous word or a path are unseen too: `$_` (the previous command's last argument, in
+  bash and zsh: `: ~; cat $_/.ssh/k`), `OLDPWD`, the directory stack (`DIRSTACK`, zsh's
+  `dirstack`), and the names of the file or command being run (`BASH_SOURCE`, `BASH_COMMAND`,
+  `BASH_ARGV0`, `ZSH_SCRIPT`, `ZSH_ARGZERO`, `funcfiletrace`, `funcsourcetrace`). `$?`, `$#`,
+  `$$`, `$!` and `$-` are numbers or flags. History expansion (`!$`, `!!`) is off in a
+  non-interactive bash or zsh, and the tool shells are not interactive.
+- `$PWD` holds the directory the line starts in. On a line that can change directory, it is
+  unseen everywhere on the line, and so is `$(pwd)` (`` `pwd` ``, `pwd -P`). A line can change
+  directory when it holds `cd`, `pushd`, `popd` or zsh's `chdir` as a word anywhere, including
+  `builtin cd`, `command cd`, a function body, or a mention in a string. The cost is an
+  over-refusal: `cd src; ls $PWD` is refused. zsh's `autocd` acts in interactive shells only.
 - After `source`, `.`, `eval`, `trap`, `fc`, `bind`, `complete`, `compctl`, `shopt`, `setopt`,
   `unsetopt`, `emulate`, `enable`, `builtin`, `command`, `alias`, a nameref (`declare -n`, `typeset -n`, `local -n`), an `IFS` change or a
   program word the guard cannot read, every name on the line is unseen.
@@ -263,9 +275,15 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
   refused as credentials), or unseen. It is judged a second time this way only when the line
   holds a name main's seeds do not: with none, the second pass would equal the first.
 - A body another shell or `eval` runs (`sh -c`, `bash -c`, `zsh -c`, `eval`, `find -exec sh -c`,
-  printed code) is judged as on main, and again with every name the enclosing lines set, export
-  or prefix-assign unseen, unless the body sets it itself (`x=~ sh -c 'cat $x/.ssh/k'` is
-  refused).
+  printed code) is judged twice. The first pass is as on main: a name the line sets but does not
+  export is the session's own value in a child shell. The second pass uses every name the
+  enclosing lines set, export or prefix-assign:
+  - a name whose every value is a known plain word (`X=1 bash -c ...`,
+    `export PORT=8080; sh -c ...`, `for v in a b`, `X=a; X=b`) is substituted exactly, once per
+    combination of values, within the same caps;
+  - any other such name is unseen, unless the body sets it itself (`x=~ sh -c 'cat $x/.ssh/k'`
+    and `X=$(cat f) bash -c 'cat $X'` are refused). `X=ssh bash -c 'cat ~/.$X/id_ed25519'` is
+    refused as credentials.
 
 These words are refused in the arguments of any program but a printer that cannot assign, and in
 any redirection target, on every command form (a group, a subshell, a loop, `if`, `case`, a
@@ -275,7 +293,18 @@ no pipe, no `exec`, and no output redirection or fd duplication on any command o
 (groups, subshells and loops included) other than to `/dev/null`, a standard stream, `>&2` or
 `2>&1`, not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`), and on no line that defines
 a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-document's given to
-`xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`). `test`,
+`xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`).
+A replace-string joined to more of a path builds a path from a fed word. The joins that count are
+a prefix (`~/{}`, `src/{}`) or a suffix with a `/` (`{}/.ssh/k`); a bare `{}` or `{}.bak` names
+the fed word itself, as plain `xargs` does. Such a join is judged exactly or refused
+(`path_unreadable`):
+- `xargs -I`/`-J`/`-i`/`--replace`: the command is judged once per fed line when every line is
+  known (a here-string or a here-document, and nothing piped in), and refused otherwise
+  (`echo ~ | xargs -I{} cat {}/.ssh/k`, `pwd | xargs ...`, `< list`). At most 24 lines.
+- `parallel`: a joined `{...}` is refused, and so is an option that sets its own replace-string
+  (`-I`, `--rpl`, `--replace`, `-i`, `-E`, `--plus`).
+- `find -exec`/`-execdir`/`-ok`/`-okdir`: a joined `{}` is refused. Through a found link it
+  reaches anywhere. `test`,
 `[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
 - `test` and `[`: an unseen value may itself be an operator or change the argument count, so
   only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==` or `!=`, optionally after
@@ -522,7 +551,10 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   runs: a session it starts outlives the tool call and can type into another pane. The cost is
   small: 4 of 24,104 real commands run `tmux` or `screen`, and 1 of them is newly refused.
 - Debuggers, injectors, attach tools and kernel tracers are refused outright
-  (`process_attach`), by any path or wrapper, from one list (`_ATTACH_ALWAYS`) and the
+  (`process_attach`), by any path or wrapper. The list names known tools; it is a deny list
+  and proves nothing about a tool it does not name. It is one list (`_ATTACH_ALWAYS`: with
+  `scanmem`, `gstack`, `pstack`, `eu-stack`, `criu`, `rbspy` and `asprof`; `xctrace` only with
+  `--attach`) and the
   debugger families (`_ATTACH_FAMILY`: any `*-gdb`, `gdb-*`, `*-lldb`, `lldb-*`, `pdb3`,
   `pdb3.12`, `ipdb3`, `pudb3`, so `rust-gdb`, `rust-lldb`, `arm-none-eabi-gdb`, `gdb-15`,
   `lldb-18`, plus `gdbtui` and `ggdb`), and a Python debugger module's file run as the script
@@ -568,7 +600,11 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   `dtrace` runs commands with `-c` and `system()`, `bpftrace` with `system()`, and `perf script`
   runs scripts. In code the guard cannot parse, every name of the list and of the families is
   refused as a whole word (`x.gdb(1)` too: an over-refusal, harmless), and so are `remote_exec`
-  (Python 3.14's `sys.remote_exec`), `_debugProcess` (node) and `ptrace`. The generic names
+  (Python 3.14's `sys.remote_exec`), `_debugProcess` (node), `ptrace`, and the Python debugger
+  modules `debugpy`, `pydevd` and `bdb` (`pdb`, `ipdb` and `pudb` through the families). A Python
+  program is judged by its `-m` module and its script word only. Code in `-c` or in a file is
+  not parsed: `runpy.run_module(...)` or an import of the cluster's own modules there is not
+  covered. The generic names
   `sample`, `perf`, `rr` and `gef` count only inside a quoted string (a string prefix allowed:
   `f"rr replay"`), at its start, after a path (`"/usr/bin/sample 1"`) or after a space or
   separator (`"x; sample 1"`). So `random.sample(...)` and `console.log(perf)` stay allowed.

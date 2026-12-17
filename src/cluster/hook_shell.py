@@ -152,6 +152,10 @@ class Parsed:
     # every name the line sets, in any way: a body another shell or `eval` runs does not see
     # their values exactly
     sets: frozenset[str] = frozenset()
+    # of `sets`, the names whose every value on the line is a known plain word (`X=1`,
+    # `export PORT=8080`, `for v in a b`): a body another shell or `eval` runs is judged
+    # with each of them
+    values: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def simple(self) -> bool:
@@ -243,6 +247,8 @@ class _Lexer:
         # names whose value is unseen: assigned a word the lexer cannot read, or set in a way
         # it cannot follow (`unseen_names`); a use of one is HIDDEN
         self.hidden: set[str] = set(hidden) | _IMPLICIT
+        # the line can change the directory: `$(pwd)` is unseen, as `$PWD` is (`parse`)
+        self.moved = bool(_CHDIR.search(src))
         self.ever_hidden: set[str] = set(hidden)
         self.candidates = candidates
         self.unseen: frozenset[str] = frozenset()
@@ -546,7 +552,8 @@ class _Lexer:
                 self.arithmetic(body[1:-1])  # $(( arithmetic )): may still hold a $(...)
             else:
                 self.nest(body)
-            self.add(OPAQUE, quoted=in_dq)
+            self.add(HIDDEN if self.moved and _PWD_BODY.fullmatch(body) else OPAQUE,
+                     quoted=in_dq)
             self.i = end + 1
         elif nxt == "{":
             end = s.find("}", i + 2)
@@ -586,7 +593,8 @@ class _Lexer:
                 # sets): `set --`, `shift`, a function call or `getopts` sets it, never
                 # followed; `$#`, `$?`, `$$`, `$!`, `$-` are no path the session chooses
                 positional = nxt in "@*" or nxt in "0123456789"
-                self.add(HIDDEN if positional else OPAQUE, quoted=in_dq)
+                self.add(self.vars[nxt] if nxt in self.vars else
+                         HIDDEN if positional else OPAQUE, quoted=in_dq)
                 self.i = i + 2
             else:
                 self.add("$", quoted=in_dq)
@@ -634,7 +642,7 @@ class _Lexer:
         if j >= n:
             raise ParseError("unclosed backtick")
         self.nest("".join(body))
-        self.add(OPAQUE)
+        self.add(HIDDEN if self.moved and _PWD_BODY.fullmatch("".join(body)) else OPAQUE)
         self.live.append(s[self.i:j + 1])  # it expands, unquoted or in double quotes
         self.i = j + 1
 
@@ -905,8 +913,13 @@ def parse(src: str, variables: dict[str, str] | None = None,
         lexer.steering |= set(choices)
         choices = {}
     candidates = ((candidates & frozenset(lexer.steering)) | outer_candidates) - frozenset(fixed)
+    first_values, first_steering = lexer.values, frozenset(lexer.steering)
     if any(_resets_names(c.words) for c in parsed.commands):
         unseen |= frozenset(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", src))
+    if lexer.moved:
+        # the line can change the directory: `$PWD` no longer holds the one it started in
+        unseen |= frozenset({"PWD"})
+        untracked = untracked | {"PWD"}
     unseen -= frozenset(fixed)
     sets = parsed.sets | unseen
     if lexer.ever_hidden or unseen or hidden or candidates:
@@ -916,6 +929,10 @@ def parse(src: str, variables: dict[str, str] | None = None,
         parsed = lexer.run()
     parsed.choices = choices
     parsed.sets = parsed.sets | sets
+    parsed.values = {
+        name: tuple(dict.fromkeys(vs)) for name, vs in first_values.items()
+        if name in parsed.sets and name not in unseen | parsed.hidden | first_steering
+        and vs and len(set(vs)) <= MAX_CHOICES and all(_PLAIN.fullmatch(v) for v in vs)}
     return parsed
 
 
@@ -935,9 +952,25 @@ def _kept_prefixes(words: list[Word]) -> list[tuple[str, str]]:
 #: A value that cannot steer a path at a part of a word: no `/`, `~`, expansion or glob, and no
 #: leading `.` (`a`, `test_agy`, `x.py`, `74`)
 _PLAIN = re.compile(r"[A-Za-z0-9_,:+=@%-][A-Za-z0-9_,:+=@%.-]*")
-#: Names a command sets without `NAME=`, never followed: their value is unseen at every use
+#: Names a command sets without `NAME=`, never followed: their value is unseen at every use.
+#: The shell sets some of them to a previous word or a path: `_` (bash and zsh: the last
+#: argument of the previous command, `: ~; cat $_/x`), `OLDPWD` (the directory before a `cd`,
+#: or the one the session inherited), the directory stack (`DIRSTACK`, zsh `dirstack`), and
+#: the files and commands being run (`BASH_SOURCE`, `BASH_COMMAND`, `BASH_ARGV0`,
+#: `ZSH_SCRIPT`, `ZSH_ARGZERO`, `funcfiletrace`, `funcsourcetrace`). History expansion
+#: (`!$`, `!!`) is off in a non-interactive bash or zsh, which the tool shells are
 _IMPLICIT = frozenset({"BASH_REMATCH", "MATCH", "match", "MBEGIN", "MEND", "mbegin", "mend",
-                       "REPLY", "reply", "OPTARG", "BASH_ARGV", "BASH_ARGC", "argv"})
+                       "REPLY", "reply", "OPTARG", "BASH_ARGV", "BASH_ARGC", "argv", "_",
+                       "OLDPWD", "DIRSTACK", "dirstack", "BASH_SOURCE", "BASH_COMMAND",
+                       "BASH_ARGV0", "ZSH_SCRIPT", "ZSH_ARGZERO", "funcfiletrace",
+                       "funcsourcetrace"})
+#: A word that can change the directory on the line: `cd`, `pushd`, `popd`, zsh's `chdir`,
+#: by any spelling a parser could miss (`builtin cd`, `command cd`, a function body). zsh's
+#: `autocd` is an interactive option only. Matched in the line's source, a mention in a
+#: string included: an over-refusal of `$PWD` only, never a miss
+_CHDIR = re.compile(r"(?<![\w./-])(?:cd|pushd|popd|chdir)(?![\w.-])")
+#: A substitution that prints the directory (`$(pwd)`, `` `pwd -P` ``)
+_PWD_BODY = re.compile(r"\s*(?:builtin\s+|command\s+)?pwd(?:\s+-[LP]+)*\s*")
 #: Commands after which any name may hold anything: they run a string or a file in this
 #: shell (`source`, `.`, `eval`, `trap`, `fc`, `bind -x`, `complete -C`), define what a word
 #: runs (`alias`, `enable`, `builtin`, `command`), or change how every expansion splits or

@@ -724,6 +724,16 @@ def test_a_guessed_program_gets_main_s_verdict(w, command):
 
 
 @pytest.mark.parametrize("command", [
+    # main allows these; #73 refuses them: `~+` and `~-` are directories the line does not
+    # name, `$PY`/`$OUT` and an array's value at its use are unseen (V19)
+    "ls ~+", "cd ~-", "$PY x.py --out=$OUT", 'files=(a.py b.py); pytest "${files[@]}"',
+    'args=(--flag x); cmd "${args[@]}"', 'for f in "${files[@]}"; do cat "$f"; done',
+    'a=(src/*.py); wc -l "${a[@]}"'])
+def test_main_s_allowed_rows_this_pr_refuses(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
     "$G push origin HEAD:main", "[[ -n $(git push origin HEAD:main) ]]",
     "[[ x ]] && git push origin HEAD:main", "$X pr merge 1"])
 def test_a_guessed_program_still_gets_its_own_refusal(w, command):
