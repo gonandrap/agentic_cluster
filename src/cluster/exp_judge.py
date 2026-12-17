@@ -292,24 +292,30 @@ def _resolve_arm_diff(exp: sqlite3.Row, order: sqlite3.Row, *,
     placing any arm commits into the judge tree."""
     base_sha = str(exp["base_sha"])
     synced = order["synced_main_sha"]
-    base_ref = str(synced) if isinstance(synced, str) and _SHA.match(synced) else base_sha
+    want_synced = str(synced) if isinstance(synced, str) and _SHA.match(synced) else None
+    want_base = want_synced or base_sha
     cid = str(order["cluster_id"])
-    recorded_head = order["main_pr_head"] if isinstance(order["main_pr_head"], str) else None
+    raw_head = order["main_pr_head"]
+    want_head = str(raw_head) if isinstance(raw_head, str) and _SHA.match(raw_head) else None
 
-    # 1. Try the arm's own local clone first (fast, read-only, zero network calls)
+    # 1. Try the arm's own local clone first (fast, read-only, zero network calls) ONLY when
+    #    it already has the exact recorded head & base commits; never silently fall back to
+    #    stale local refs when recorded commits are missing locally.
     arm_clone = layout.clone_dir(cid, home)
     if (arm_clone / ".git").is_dir():
-        head_sha = (
-            _resolve_commit(arm_clone, recorded_head) if recorded_head else None
-        ) or _resolve_commit(arm_clone, f"refs/remotes/origin/cluster/{cid}") \
-            or _resolve_commit(arm_clone, f"refs/heads/cluster/{cid}") \
-            or _resolve_commit(arm_clone, "HEAD")
-        if head_sha and (_has_commit(arm_clone, base_ref) or _has_commit(arm_clone, base_sha)):
-            eff_base = base_ref if _has_commit(arm_clone, base_ref) else base_sha
-            patch, stat_text, counts = _diff_in_repo(arm_clone, eff_base, head_sha, base_sha)
-            return patch, stat_text, counts, head_sha
+        if want_head is not None:
+            local_head = _resolve_commit(arm_clone, want_head)
+        else:
+            local_head = (
+                _resolve_commit(arm_clone, f"refs/remotes/origin/cluster/{cid}")
+                or _resolve_commit(arm_clone, f"refs/heads/cluster/{cid}")
+                or _resolve_commit(arm_clone, "HEAD")
+            )
+        if local_head is not None and _has_commit(arm_clone, want_base):
+            patch, stat_text, counts = _diff_in_repo(arm_clone, want_base, local_head, base_sha)
+            return patch, stat_text, counts, local_head
 
-    # 2. Fall back to a throwaway temporary repo fetching from repo_source
+    # 2. Fall back to a throwaway temporary repo fetching the exact commits from repo_source
     source = experiments._repo_source(str(exp["repo"]), repo_source)
     default_branch = str(exp["default_branch"])
     with tempfile.TemporaryDirectory(prefix="cluster-judge-diff-") as tmp:
@@ -323,27 +329,27 @@ def _resolve_arm_diff(exp: sqlite3.Row, order: sqlite3.Row, *,
         gitcmd.run("fetch", "-q", "--no-tags", "origin",
                    f"refs/heads/{default_branch}:refs/heads/{default_branch}",
                    cwd=stage, check=False)
-        for sha in dict.fromkeys(s for s in (base_sha, base_ref, recorded_head) if s):
+        for sha in dict.fromkeys(s for s in (base_sha, want_base, want_head) if s):
             if not _has_commit(stage, sha):
                 gitcmd.run("fetch", "-q", "--no-tags", "origin", sha, cwd=stage, check=False)
-        head_sha = (
-            _resolve_commit(stage, recorded_head) if recorded_head else None
-        ) or _resolve_commit(stage, f"refs/heads/cluster/{cid}")
+        if want_head is not None:
+            head_sha = _resolve_commit(stage, want_head)
+        else:
+            head_sha = _resolve_commit(stage, f"refs/heads/cluster/{cid}")
         if head_sha is None:
             raise VerbError(
                 "diff_unavailable",
                 order_id=order["order_id"],
                 detail=f"could not resolve head commit for order {order['order_id']}",
             )
-        eff_base = base_ref if _has_commit(stage, base_ref) else base_sha
-        if not _has_commit(stage, eff_base):
+        if not _has_commit(stage, want_base):
             raise VerbError(
                 "diff_unavailable",
                 order_id=order["order_id"],
-                detail=f"could not resolve base commit {eff_base[:12]} for order"
+                detail=f"could not resolve base commit {want_base[:12]} for order"
                        f" {order['order_id']}",
             )
-        patch, stat_text, counts = _diff_in_repo(stage, eff_base, head_sha, base_sha)
+        patch, stat_text, counts = _diff_in_repo(stage, want_base, head_sha, base_sha)
         return patch, stat_text, counts, head_sha
 
 
@@ -1006,6 +1012,7 @@ def run_judge(
 
     root = judge_dir(exp_id, judgement_id, ch)
     tree = root / "tree"
+    sess_name = f"{judge_cid}-reviewer-{judgement_id}-1"
     session_inserted = False
     trusted = False
     started_short: str | None = None
@@ -1029,7 +1036,6 @@ def run_judge(
 
         settings_file = root / "settings" / f"{session_id}.json"
         branch = judge_branch(judge_cid, exp_id, judgement_id)
-        sess_name = f"{judge_cid}-reviewer-{judgement_id}-1"
         ctx = harness.SessionContext(
             role="reviewer",
             session_id=session_id,
@@ -1067,6 +1073,13 @@ def run_judge(
         trusted = True
 
         started_short = v.start(sess_name, composed, prompt_arg, cwd=str(tree), env=base_env)
+        # Persist short_id immediately so teardown always stops/removes it even if _wait_appear
+        # fails or returns None.
+        with db.write(conn):
+            conn.execute(
+                "UPDATE sessions SET short_id = ? WHERE session_id = ? AND short_id IS NULL",
+                (started_short, session_id),
+            )
         entry = sessions._wait_appear(v, started_short, base_env, sessions.APPEAR_WAIT_S)
         if entry is None:
             raise sessions.StartFailed(f"judge session {started_short} never appeared in roster")
@@ -1113,11 +1126,21 @@ def run_judge(
             if (s_row is not None and s_row["state"] == "idle"
                     and s_row["last_turn_at"] is not None
                     and now - float(s_row["last_turn_at"]) >= IDLE_GRACE_S):
+                # Re-check judgement before failing to avoid racing with `cluster judge`
+                j_again = conn.execute(
+                    "SELECT state FROM experiment_judgements WHERE judgement_id = ?",
+                    (judgement_id,),
+                ).fetchone()
+                if j_again is None or j_again["state"] in machines.JUDGEMENT.terminal:
+                    break
                 try:
                     live_row = roster.by_short(v.roster(base_env), str(s_row["short_id"] or ""))
                 except roster.RosterError:
                     live_row = None
-                if live_row is None or not live_row.alive:
+                # After Stop moved the session to `idle` (+ grace), both dead processes and
+                # live idle processes/holders (claude --bg / agy / codex with status != 'busy')
+                # have finished their turn without submitting a judgement.
+                if live_row is None or not live_row.alive or live_row.status != "busy":
                     _fail_judgement(
                         conn, judgement_id,
                         "judge session finished its turn without calling cluster judge",
@@ -1126,28 +1149,42 @@ def run_judge(
                     break
             sleeper(min(poll_interval, max(0.0, deadline - now)))
     except BaseException as exc:
-        _fail_judgement(conn, judgement_id, f"{type(exc).__name__}: {exc}", clock())
+        msg = (str(exc.fields.get("detail") or exc) if isinstance(exc, VerbError) else str(exc))
+        _fail_judgement(conn, judgement_id, f"{type(exc).__name__}: {msg}", clock())
         if not isinstance(exc, VerbError):
             raise
     finally:
-        # Stop/remove judge session & count transcript usage
+        # Stop/remove judge session (including unrecorded starts) & count transcript usage
+        stopped_shorts: set[str] = set()
         if session_inserted:
+            cur_row = conn.execute(
+                "SELECT short_id FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            rec_short = str(cur_row["short_id"]) if cur_row and cur_row["short_id"] else None
             try:
                 sessions.stop(conn, session_id, end=True, remove=True, env=base_env, home=ch)
+                if rec_short:
+                    stopped_shorts.add(rec_short)
             except Exception:  # noqa: BLE001 - best-effort teardown
-                if started_short:
-                    try:
-                        v.stop(started_short, base_env, sessions.STOP_WAIT_S)
-                        v.remove(started_short, base_env)
-                    except Exception:  # noqa: BLE001
-                        pass
                 sessions.count_final_usage(conn, session_id, home=ch)
-        elif started_short:
+        to_stop: list[str] = []
+        if started_short and started_short not in stopped_shorts:
+            to_stop.append(started_short)
+        try:
+            for r_entry in roster.by_name(v.roster(base_env), sess_name):
+                if (r_entry.short_id and r_entry.short_id not in stopped_shorts
+                        and r_entry.short_id not in to_stop):
+                    to_stop.append(r_entry.short_id)
+        except Exception:  # noqa: BLE001
+            pass
+        for sh in to_stop:
             try:
-                v.stop(started_short, base_env, sessions.STOP_WAIT_S)
-                v.remove(started_short, base_env)
+                v.stop(sh, base_env, sessions.STOP_WAIT_S)
+                v.remove(sh, base_env)
             except Exception:  # noqa: BLE001
                 pass
+        if session_inserted:
+            sessions.count_final_usage(conn, session_id, home=ch)
         if trusted:
             try:
                 v.untrust(conn, exp_id, [tree], trust_store=config, home=ch)

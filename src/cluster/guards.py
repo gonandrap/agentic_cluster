@@ -4207,7 +4207,7 @@ class _Checker:
             refusal = self.read_only_git(sub, args)
             if refusal:
                 return refusal
-        if ctx.is_judge and sub in ("fetch", "pull", "ls-remote"):
+        if ctx.is_judge and sub in ("fetch", "pull", "ls-remote", "remote"):
             return Refusal("judge_blind", f"git {sub}")
         for w in _option_values(args, _GIT_EXEC_OPTS.get(sub, ())):
             if sub in ("fetch", "pull", "ls-remote", "archive"):
@@ -4808,6 +4808,8 @@ def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
     if not verb or verb in ("--version", "--help", "-h"):
         return Decision()
     if verb in SESSION_READS:
+        if ctx.is_judge:
+            return Decision(Refusal("judge_blind", f"cluster {verb}"))
         return Decision()
     if ctx.is_child and verb in CHILD_REFUSED_VERBS:
         return Decision(Refusal("subagent_verb_refused", f"subagent may not call {verb}"))

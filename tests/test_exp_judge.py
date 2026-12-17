@@ -548,9 +548,25 @@ def test_judge_guard_confinement_allows_own_tree_and_inputs_and_blocks_everythin
         "wget https://github.com/owner/demo",
         "git ls-remote https://github.com/owner/demo.git",
         "git fetch https://github.com/owner/demo.git",
+        "git remote show https://github.com/owner/demo.git",
+        "git remote -v",
+        "cluster status",
+        "cluster status --json",
+        "cluster status --order exp-g--arm-a",
     ):
         r = guards.check_command(cmd, ctx)
         assert r.refusal is not None and r.refusal.rule == "judge_blind", (cmd, r.refusal)
+    r_rem_upd = guards.check_command("git remote update", ctx).refusal
+    assert r_rem_upd is not None and r_rem_upd.rule in ("role_no_edit", "judge_blind")
+    # Normal (non-judge) reviewer still keeps `cluster status`
+    normal_rev = guards.context({
+        "CLUSTER_ROLE": "reviewer",
+        "CLUSTER_SESSION": "s-12345678",
+        "CLUSTER_HOME": str(cluster_home),
+        "CLUSTER_BRANCH": "cluster/k-0000000a",
+        "HOME": str(tmp_path / "userhome"),
+    }, str(sibling_cluster))
+    assert guards.check_command("cluster status --json", normal_rev).refusal is None
     r_mcp = guards.decide("mcp__github__list_pull_requests", {"repo": "owner/demo"}, ctx)
     assert r_mcp.refusal is not None and r_mcp.refusal.rule == "judge_blind"
 
@@ -1108,3 +1124,177 @@ def test_cluster_exp_judge_cli_dispatches_cleanly(conn, tmp_path, cluster_home, 
     assert out["state"] == "completed"
     assert set(out["ranking"]) == {"a1", "a2"}
     assert "winner" in exp_judge.render_judge(out)
+
+
+def test_run_judge_stops_and_removes_process_when_wait_appear_returns_none(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: if _wait_appear returns None after v.start(), teardown must still stop and
+    remove the started judge process (no orphaned process)."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id="exp-orphan-appear",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=False)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(sessions, "_wait_appear", lambda v, short, env, wait: None)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn, "exp-orphan-appear", seed=1, timeout=10.0, repo_source=str(bare),
+            cluster_bin="/bin/true", home=cluster_home, poll_interval=0.05,
+        )
+    assert exc.value.error == "judge_failed"
+    assert "never appeared" in exc.value.fields["detail"]
+    assert fake.stopped == ["sh001"]
+    assert fake.removed == ["sh001"]
+    assert fake.roster({}) == []
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-orphan-appear'"
+                        ).fetchone()["state"] == "running"
+
+
+def test_run_judge_reaps_by_name_when_start_raises_after_spawning(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: if v.start() raises after spawning a roster entry (before returning short_id),
+    teardown still reaps it by exact session name."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id="exp-orphan-start",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=False)
+
+    def crashing_start(name, composed, prompt, *, cwd, env):
+        fake._roster.append(roster.Row(
+            short_id="sh-ghost", session_id="conv-ghost", name=name, cwd=cwd, pid=88888,
+            status="busy", state="", kind="background", raw={},
+        ))
+        raise sessions.StartFailed("start failed mid-flight")
+
+    fake.start = crashing_start  # type: ignore[method-assign]
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn, "exp-orphan-start", seed=1, timeout=10.0, repo_source=str(bare),
+            cluster_bin="/bin/true", home=cluster_home, poll_interval=0.05,
+        )
+    assert exc.value.error == "judge_failed"
+    assert fake.stopped == ["sh-ghost"]
+    assert fake.removed == ["sh-ghost"]
+    assert fake.roster({}) == []
+
+
+def test_resolve_arm_diff_fetches_from_origin_when_local_clone_is_stale(
+    conn, tmp_path, cluster_home
+):
+    """Regression: when an arm's local clone exists but lacks the recorded `main_pr_head` or
+    `synced_main_sha`, `_resolve_arm_diff` must fall through to `repo_source` instead of
+    silently diffing stale local refs or `base_sha`."""
+    bare, base_sha, moved_sha, arm_meta = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-a": {"harness_label": "ha"}, "arm-b": {"harness_label": "hb"}},
+        {
+            "arm-a": {"app.py": "def greet():\n    return 'fresh-a'\n"},
+            "arm-b": {"app.py": "def greet():\n    return 'fresh-b'\n"},
+        },
+        exp_id="exp-stale-clone",
+        move_main={"main_only.txt": "mid-experiment main file\n"},
+    )
+    assert moved_sha is not None
+
+    # Create a STALE local arm clone for arm-a that only has base_sha + an outdated commit
+    # (lacks BOTH the recorded main_pr_head and the recorded synced_main_sha).
+    cid_a = arm_meta["arm-a"]["cluster_id"]
+    stale_clone = layout.clone_dir(cid_a, cluster_home)
+    stale_clone.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(stale_clone)], check=True)
+    _git(stale_clone, "config", "user.email", "t@example.com")
+    _git(stale_clone, "config", "user.name", "T")
+    _git(stale_clone, "remote", "add", "origin", str(bare))
+    _git(stale_clone, "fetch", "-q", "--no-tags", "--depth=1", "origin", base_sha)
+    _git(stale_clone, "checkout", "-q", "-B", f"cluster/{cid_a}", base_sha)
+    (stale_clone / "app.py").write_text("def greet():\n    return 'STALE_LOCAL'\n")
+    _git(stale_clone, "add", "app.py")
+    _git(stale_clone, "commit", "-m", "stale local commit")
+
+    exp = conn.execute("SELECT * FROM experiments WHERE exp_id = 'exp-stale-clone'").fetchone()
+    order_a = conn.execute(
+        "SELECT * FROM orders WHERE order_id = ?", (arm_meta["arm-a"]["order_id"],)
+    ).fetchone()
+
+    patch, _stat, _counts, resolved_head = exp_judge._resolve_arm_diff(
+        exp, order_a, repo_source=str(bare), home=cluster_home
+    )
+    assert resolved_head == arm_meta["arm-a"]["head_sha"]
+    assert "fresh-a" in patch
+    assert "STALE_LOCAL" not in patch
+    assert "main_only.txt" not in patch
+
+
+@pytest.mark.parametrize("roster_status", ["idle", ""])
+def test_run_judge_fails_promptly_on_live_idle_session_without_verdict(
+    conn, tmp_path, cluster_home, monkeypatch, roster_status
+):
+    """Regression: live idle holders (agy/codex with live_resume=True, status='idle') and
+    live idle claude --bg sessions must fail promptly after IDLE_GRACE_S instead of hanging
+    until the full 900s timeout."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id=f"exp-idle-{roster_status or 'empty'}",
+    )
+
+    t = [2000.0]
+
+    def clock() -> float:
+        return t[0]
+
+    def advance(dt: float) -> None:
+        t[0] += max(dt, 1.0)
+
+    def mark_idle(sid: str, conv: str, cwd: str, composed: harness.Composed) -> None:
+        # Process remains ALIVE in roster (pid=99999) with status='idle' (or '')
+        fake._roster[-1] = roster.Row(
+            short_id=fake._roster[-1].short_id,
+            session_id=conv,
+            name=fake._roster[-1].name,
+            cwd=cwd,
+            pid=99999,
+            status=roster_status,
+            state="",
+            kind="background",
+            raw={},
+        )
+        with db.write(conn):
+            conn.execute(
+                "UPDATE sessions SET state = 'idle', last_turn_at = ? WHERE session_id = ?",
+                (t[0], sid),
+            )
+
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=False, on_start=mark_idle)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn, f"exp-idle-{roster_status or 'empty'}", seed=1, timeout=900.0,
+            repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home,
+            poll_interval=0.5, now_fn=clock, sleep_fn=advance,
+        )
+    assert exc.value.error == "judge_failed"
+    assert "without calling cluster judge" in exc.value.fields["detail"]
+    # Failed well before the 900s timeout!
+    assert t[0] - 2000.0 < 30.0
+    assert len(fake.stopped) == 1 and len(fake.removed) == 1
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = ?",
+        (f"exp-idle-{roster_status or 'empty'}",),
+    ).fetchone()["state"] == "running"
