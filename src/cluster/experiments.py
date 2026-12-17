@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -159,7 +160,14 @@ def resolve_base_sha(
         if not _SHA40.match(sha):
             raise VerbError("bad_args", detail="base_sha must be a 40-character lowercase hex SHA")
         return sha
-    source = git_source if git_source is not None else f"https://github.com/{repo}.git"
+    if git_source is not None:
+        source = git_source
+    else:
+        template = os.environ.get("CLUSTER_REPO_SOURCE") or "https://github.com/{repo}.git"
+        try:
+            source = template.format(repo=repo)
+        except (KeyError, ValueError, IndexError) as exc:
+            raise VerbError("bad_args", detail=f"invalid CLUSTER_REPO_SOURCE: {exc}") from exc
     if not source or source.startswith("-"):
         raise VerbError("bad_args", detail="bad git source")
     ref = f"refs/heads/{default_branch}"
@@ -871,7 +879,7 @@ def _exp_usage() -> str:
     return (
         "usage: cluster exp <subcommand> [args...]\n\n"
         "Subcommands:\n"
-        "  push <spec_path> [--base-sha <sha>] [--release] [--json]\n"
+        "  push <spec_path> [--base-sha <sha>] [--git-source <url|path>] [--release] [--json]\n"
         "  release <exp_id> --command-id <id> [--json]\n"
         "  status [<exp_id>] [--project <p>] [--json]\n"
         "  report <exp_id> [args...]\n"
@@ -891,6 +899,8 @@ def _push_parser() -> client_verbs.Parser:
     p = _subparser("push", "parse an experiment spec, pin base_sha and push all N arms")
     p.add_argument("spec_path", help="path to TOML or JSON experiment spec")
     p.add_argument("--base-sha", dest="base_sha", help="explicit 40-char hex base commit SHA")
+    p.add_argument("--git-source", dest="git_source",
+                   help="override repository URL or local path for base_sha resolution")
     p.add_argument("--release", action="store_true", help="immediately release all N arms")
     return p
 
@@ -987,6 +997,7 @@ def exp_verb(_verb: str, argv: list[str]) -> int:
                 cluster_home=home.cluster_home(),
                 base_sha=ns.base_sha,
                 release=ns.release,
+                git_source=ns.git_source,
             ),
         ),
         "release": (

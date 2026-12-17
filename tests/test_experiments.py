@@ -234,10 +234,18 @@ def test_rejects_fewer_than_two_arms(arms):
     assert "at least 2 arms" in exc.value.fields["detail"]
 
 
-@pytest.mark.parametrize("bad_name", ["", "Upper", "-dash", "_under", "a b", "a/b", "a" * 33])
+@pytest.mark.parametrize(
+    "bad_name", ["", "Upper", "-dash", "_under", "a b", "a/b", "a\n", "a" * 33]
+)
 def test_rejects_invalid_arm_names(bad_name):
     with pytest.raises(VerbError) as exc:
         expfile.parse_spec(_raw_spec(arms={bad_name: {}, "valid": {}}))
+    assert exc.value.error == "bad_args"
+
+
+def test_rejects_trailing_newline_colliding_arm_names():
+    with pytest.raises(VerbError) as exc:
+        expfile.parse_spec(_raw_spec(arms={"a": {}, "a\n": {}}))
     assert exc.value.error == "bad_args"
 
 
@@ -393,6 +401,52 @@ def test_push_pins_base_sha_via_git_ls_remote(conn, cluster_home, tmp_path):
     assert len(rows) == 2
     assert all(r["experiment_id"] == "exp-pin" and r["base_sha"] == head_sha for r in rows)
     assert all(r["state"] == "held" for r in rows)
+
+
+def test_push_resolves_base_sha_from_cluster_repo_source_and_cli_git_source(
+    conn, cluster_home, tmp_path, cli, monkeypatch
+):
+    bare, head_sha = _make_bare_repo(tmp_path, branch="main")
+    mirror = tmp_path / "mirrors" / "owner" / "proj.git"
+    mirror.parent.mkdir(parents=True)
+    shutil.copytree(bare, mirror)
+    monkeypatch.setenv("CLUSTER_REPO_SOURCE", str(tmp_path / "mirrors" / "{repo}.git"))
+
+    spec = expfile.parse_spec(_raw_spec(exp_id="exp-env-src"))
+    out = experiments.push_experiment(conn, spec, cluster_home=cluster_home)
+    assert out["ok"] is True
+    assert out["base_sha"] == head_sha
+
+    # CLI `exp push` also honors CLUSTER_REPO_SOURCE and accepts --git-source override
+    spec_file = tmp_path / "env_src.toml"
+    spec_file.write_text(
+        """
+exp_id = "exp-cli-env-src"
+kind = "work"
+project = "proj"
+repo = "owner/proj"
+default_branch = "main"
+title = "Env Source"
+brief = "Resolve via CLUSTER_REPO_SOURCE."
+test_cmd = "uv run pytest"
+
+[arms.a]
+[arms.b]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    code, pushed = cli("exp", "push", str(spec_file))
+    assert code == 0 and pushed["base_sha"] == head_sha
+
+    monkeypatch.delenv("CLUSTER_REPO_SOURCE")
+    spec_file2 = tmp_path / "cli_src.toml"
+    spec_file2.write_text(
+        spec_file.read_text().replace("exp-cli-env-src", "exp-cli-flag-src"),
+        encoding="utf-8",
+    )
+    code, pushed2 = cli("exp", "push", str(spec_file2), "--git-source", str(bare))
+    assert code == 0 and pushed2["base_sha"] == head_sha
 
 
 @pytest.mark.parametrize("bad_sha", ["abc", "A" * 40, "g" * 40, "a" * 39])

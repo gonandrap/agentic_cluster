@@ -38,10 +38,10 @@ ARM_KEYS = frozenset({
     "subclusters", "validation_contract", "description", "avenv",
 })
 
-ARM_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
-EXP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+ARM_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,31}\Z")
+EXP_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_REPO_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_BRANCH_RE = re.compile(r"\A[A-Za-z0-9._/-]+\Z")
 
 AVENV_UNAVAILABLE_DETAIL = "avenv input is not available yet; use bundle = <name>@<version>"
 MAX_BRIEF_BYTES = orders.MAX_BRIEF_BYTES
@@ -299,9 +299,9 @@ def parse_spec(
     title = _str(raw, "title", required=True)
     assert project and repo and default_branch and title
 
-    if not _REPO_RE.match(repo):
+    if not _REPO_RE.fullmatch(repo):
         raise _bad("repo must be <owner/name>")
-    if not _BRANCH_RE.match(default_branch) or default_branch in "cluster/k-":
+    if not _BRANCH_RE.fullmatch(default_branch) or default_branch in "cluster/k-":
         raise _bad("default_branch is not a usable branch name")
 
     brief = _read_brief(raw, base_dir)
@@ -314,7 +314,7 @@ def parse_spec(
 
     seed = content if content is not None else idempotency.canonical(raw).encode("utf-8")
     exp_id = _str(raw, "exp_id") or f"exp-{_slug(title)}-{hashlib.sha256(seed).hexdigest()[:8]}"
-    if not EXP_ID_RE.match(exp_id):
+    if not EXP_ID_RE.fullmatch(exp_id):
         raise _bad("exp_id: letters, digits, '.', '_', '-' only, starting with alphanumeric,"
                    " at most 128 characters")
 
@@ -340,7 +340,7 @@ def parse_spec(
 
     arms: list[ArmSpec] = []
     for arm_order, (arm_name, arm_val) in enumerate(arms_raw.items()):
-        if not isinstance(arm_name, str) or not ARM_NAME_RE.match(arm_name):
+        if not isinstance(arm_name, str) or not ARM_NAME_RE.fullmatch(arm_name):
             raise _bad(f"invalid arm name {arm_name!r}: must match {ARM_NAME_RE.pattern}")
         if not isinstance(arm_val, dict):
             raise _bad(f"arms.{arm_name} must be a table/object")
