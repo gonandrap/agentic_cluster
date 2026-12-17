@@ -587,7 +587,7 @@ def test_both_gates_name_the_session_codex_to_the_guard(cluster_home, monkeypatc
     assert holder.spec_env(s)["CLUSTER_VENDOR"] == "codex"
     seen = []
 
-    def context(env, *a):
+    def context(env, *a, **kw):
         seen.append(env)
         raise RuntimeError("stop")
 
