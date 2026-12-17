@@ -73,10 +73,11 @@ def new_cluster(conn: sqlite3.Connection, tmp_path: Path, default: str = "trunk"
 
 
 def order(conn: sqlite3.Connection, order_id: str = "o-1", cluster_id: str = "k-0000000a",
-          state: str = "starting", repo: str = "acme/app", default: str = "trunk") -> None:
+          state: str = "starting", repo: str = "acme/app", default: str = "trunk",
+          experiment_id: str | None = None, base_sha: str | None = None) -> None:
     with db.write(conn):
         conn.execute(
             "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
-            " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
-            " VALUES (?, ?, 'h', 'p', ?, 'work', 't', 'b', 45, ?, ?, 1, 1)",
-            (order_id, cluster_id, repo, default, state))
+            " brief, ci_timeout_min, default_branch, state, experiment_id, base_sha, created_at,"
+            " updated_at) VALUES (?, ?, 'h', 'p', ?, 'work', 't', 'b', 45, ?, ?, ?, ?, 1, 1)",
+            (order_id, cluster_id, repo, default, state, experiment_id, base_sha))

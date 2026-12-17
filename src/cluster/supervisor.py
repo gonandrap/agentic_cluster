@@ -175,7 +175,7 @@ UNVERIFIED, SUBCLUSTER_UNVERIFIED, VERIFYING = (
 CLIENT_STOP = "client_stop"
 #: VerbError codes of `setup_clone` that no retry fixes: the order fails with the code
 SETUP_FATAL = ("bad_tracked_settings", "default_branch_mismatch", "clone_mismatch",
-               "no_default_branch", "bad_args")
+               "no_default_branch", "bad_base_sha", "bad_args")
 UNPAUSED = "The cluster was paused and is running again; continue where you were."
 NUDGE = ("The supervisor has seen no activity from you for {minutes} minutes. If you are "
          "stuck, ask (`cluster ask`); if you are done, deliver or end your turn.")

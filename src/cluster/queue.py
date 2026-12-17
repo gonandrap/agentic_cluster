@@ -93,7 +93,7 @@ from . import (
 )
 from . import queuestate as qs
 from .errors import StateChanged, VerbError
-from .orders import order_row
+from .orders import base_sha_of, experiment_id_of, order_row
 from .queuestate import Ctx, Sessions, TickResult
 
 METHODS = ("auto", "squash", "merge", "local")
@@ -1556,6 +1556,95 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def _experiment_header(ctx: Ctx, order: sqlite3.Row) -> str:
+    """Metadata banner prepended to an experiment arm's draft final PR body"""
+    exp_id = experiment_id_of(order)
+    if exp_id is None:
+        return ""
+    arm_name = (ctx.order_id.removeprefix(f"{exp_id}--")
+                if ctx.order_id.startswith(f"{exp_id}--") else "-")
+    harness_label = order["bundle"] or "default"
+    if _has_table(ctx.conn, "experiment_arms"):
+        arm = ctx.conn.execute(
+            "SELECT arm_name, harness_spec_json FROM experiment_arms WHERE order_id = ?",
+            (ctx.order_id,),
+        ).fetchone()
+        if arm is not None:
+            if arm["arm_name"]:
+                arm_name = str(arm["arm_name"])
+            if arm["harness_spec_json"]:
+                try:
+                    spec = json.loads(arm["harness_spec_json"])
+                except ValueError:
+                    spec = None
+                if isinstance(spec, dict) and spec.get("label"):
+                    harness_label = str(spec["label"])
+    short_sha = qs.short(base_sha_of(order)) or "-"
+    return (f"Experiment: {exp_id} | Arm: {arm_name} | Harness: {harness_label} |"
+            f" Base SHA: {short_sha}\n\n")
+
+
+def _cache_experiment_diff_stat(ctx: Ctx, head_sha: str | None = None) -> None:
+    """Cache `{files_changed, insertions, deletions, head_sha}` on `experiment_arms` when the
+    clone and arm row exist (best-effort; never blocks final PR open/update)"""
+    order = ctx.order()
+    if experiment_id_of(order) is None or not _has_table(ctx.conn, "experiment_arms"):
+        return
+    arm = ctx.conn.execute(
+        "SELECT diff_stat_json FROM experiment_arms WHERE order_id = ?",
+        (ctx.order_id,),
+    ).fetchone()
+    if arm is None or not (ctx.clone / ".git").exists():
+        return
+    head = head_sha or qs.rev(ctx, qs.cluster_ref(ctx))
+    if not head:
+        return
+    base: str | None = None
+    for candidate in (order["synced_main_sha"], base_sha_of(order),
+                      f"refs/remotes/origin/{ctx.default_branch}"):
+        if candidate and gitcmd.run(
+            "rev-parse", "-q", "--verify", f"{candidate}^{{commit}}",
+            cwd=ctx.clone, check=False,
+        ).returncode == 0:
+            base = str(candidate)
+            break
+    if base is None:
+        return
+    try:
+        out = gitcmd.out("diff", "--numstat", f"{base}...{head}", cwd=ctx.clone)
+    except gitcmd.GitError:
+        return
+    files_changed = insertions = deletions = 0
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        files_changed += 1
+        if parts[0].isdigit():
+            insertions += int(parts[0])
+        if parts[1].isdigit():
+            deletions += int(parts[1])
+    payload = json.dumps({
+        "files_changed": files_changed,
+        "insertions": insertions,
+        "deletions": deletions,
+        "head_sha": head,
+    }, sort_keys=True)
+    if arm["diff_stat_json"] == payload:
+        return
+    with db.write(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE experiment_arms SET diff_stat_json = ? WHERE order_id = ?",
+            (payload, ctx.order_id),
+        )
+
+
 def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
     """Title (one line) and body, within GitHub's limits"""
     order = ctx.order()
@@ -1573,7 +1662,8 @@ def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
     if handled:
         footer = ("\n\n**Client feedback handled:**\n" + "\n".join(
             _clip(h, 2000) for h in handled)) + footer
-    body = _clip(_summary(ctx), BODY_MAX - len(footer)) + footer
+    header = _experiment_header(ctx, order)
+    body = header + _clip(_summary(ctx), max(0, BODY_MAX - len(header) - len(footer))) + footer
     return _clip(title, TITLE_MAX), body
 
 
@@ -1595,8 +1685,11 @@ def _main_pr(ctx: Ctx) -> int | None:
         qs.store(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"),
                  {"action": "create", "at": ctx.now})
         qs.checkpoint("final.create")
-        ghcmd.run(["pr", "create", f"--base={ctx.default_branch}", f"--head={ctx.branch}",
-                   f"--title={title}", f"--body-file={_body_file(ctx, body)}"], repo=ctx.repo)
+        create_args = ["pr", "create", f"--base={ctx.default_branch}", f"--head={ctx.branch}",
+                       f"--title={title}", f"--body-file={_body_file(ctx, body)}"]
+        if experiment_id_of(order) is not None:
+            create_args.append("--draft")
+        ghcmd.run(create_args, repo=ctx.repo)
         qs.checkpoint("final.created")
         found = ghcmd.list_prs(ctx.repo, head=ctx.branch, base=ctx.default_branch)
         if not found:
@@ -1608,6 +1701,7 @@ def _main_pr(ctx: Ctx) -> int | None:
         ctx.conn.execute("UPDATE orders SET main_pr = ?, updated_at = ? WHERE order_id = ?",
                          (number, ctx.now, ctx.order_id))
         qs.put(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"), None)
+    _cache_experiment_diff_stat(ctx)
     return number
 
 
@@ -1670,6 +1764,7 @@ def _finish(ctx: Ctx) -> None:
         ctx.did(f"PR #{number}: title and body updated")
     row = _ensure_pr_row(ctx, number, None, view, None)
     cluster_sha = qs.rev(ctx, qs.cluster_ref(ctx))
+    _cache_experiment_diff_stat(ctx, cluster_sha)
     if view.get("headRefOid") != cluster_sha:
         ctx.wait(ctx.order_id, "the PR to the default branch has not caught up with the branch")
         return

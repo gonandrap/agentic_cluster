@@ -1,0 +1,1480 @@
+"""Tests for sync N-arm blind cold judge (`exp_judge`) and `cluster judge` verb
+(Decisions E3, E10, E11, E12)"""
+
+import io
+import json
+import os
+import re
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import costfix as cf
+import pytest
+
+from cluster import (
+    CONTRACT,
+    db,
+    exp_judge,
+    exp_report,
+    experiments,
+    expfile,
+    guards,
+    harness,
+    hook,
+    layout,
+    ordercost,
+    prices,
+    roster,
+    sessions,
+    vendors,
+)
+from cluster.cli import main
+from cluster.errors import VerbError
+
+# -- git & experiment fixtures
+
+
+def _git(cwd: Path, *args: str) -> str:
+    p = subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+def _make_experiment_repo(
+    tmp_path: Path,
+    arm_changes: dict[str, dict[str, str]],
+    *,
+    move_main: dict[str, str] | None = None,
+) -> tuple[Path, str, str | None, dict[str, str]]:
+    """Create a bare repo with `base_sha`, optional mid-experiment `main` commit (`moved_sha`),
+    and one branch per arm (`refs/heads/arm-<name>`). Returns `(bare, base_sha, moved_sha,
+    arm_heads)`."""
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                   capture_output=True)
+    subprocess.run(["git", "clone", str(bare), str(work)], check=True, capture_output=True)
+    _git(work, "config", "user.email", "leak-author@secret.invalid")
+    _git(work, "config", "user.name", "Secret Author Name")
+    (work / "README.md").write_text("base repo\n", encoding="utf-8")
+    (work / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "initial base commit")
+    _git(work, "push", "-u", "origin", "main")
+    base_sha = _git(work, "rev-parse", "HEAD")
+
+    moved_sha: str | None = None
+    if move_main:
+        for rel, content in move_main.items():
+            target = work / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        _git(work, "add", ".")
+        _git(work, "commit", "-m", "unrelated main commit mid-experiment")
+        _git(work, "push", "origin", "main")
+        moved_sha = _git(work, "rev-parse", "HEAD")
+
+    arm_heads: dict[str, str] = {}
+    for arm_name, files in arm_changes.items():
+        branch = f"tmp-{arm_name}"
+        _git(work, "checkout", "-q", "-B", branch, base_sha)
+        for rel, content in files.items():
+            target = work / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        _git(work, "add", ".")
+        _git(work, "commit", "-m", f"commit for {arm_name} with secret metadata")
+        if moved_sha is not None:
+            _git(work, "merge", "-q", "--no-edit", moved_sha)
+        arm_heads[arm_name] = _git(work, "rev-parse", "HEAD")
+    return bare, base_sha, moved_sha, arm_heads
+
+
+def _push_experiment(
+    conn,
+    tmp_path: Path,
+    cluster_home: Path,
+    arm_specs: dict[str, dict[str, Any]],
+    arm_changes: dict[str, dict[str, str]],
+    *,
+    exp_id: str = "exp-blind-test",
+    brief: str = "Implement the greeting enhancement cleanly with tests.",
+    move_main: dict[str, str] | None = None,
+) -> tuple[Path, str, str | None, dict[str, dict[str, Any]]]:
+    bare, base_sha, moved_sha, arm_heads = _make_experiment_repo(
+        tmp_path, arm_changes, move_main=move_main
+    )
+    raw = {
+        "exp_id": exp_id,
+        "kind": "feature",
+        "project": "demo",
+        "repo": "owner/demo",
+        "default_branch": "main",
+        "title": "Blind Judge Bakeoff",
+        "brief": brief,
+        "test_cmd": "uv run pytest",
+        "vendor": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "bundle": "default@1",
+        "arms": arm_specs,
+    }
+    spec_path = tmp_path / f"{exp_id}.json"
+    spec_path.write_text(json.dumps(raw), encoding="utf-8")
+    spec = expfile.load(spec_path)
+    res = experiments.push(
+        conn, spec, base_sha=base_sha, release=True, repo_source=str(bare),
+        cluster_home=cluster_home, now=100.0,
+    )
+    arm_meta: dict[str, dict[str, Any]] = {}
+    work = tmp_path / "work"
+    for idx, a in enumerate(res["arms"], start=1):
+        arm_name = a["arm_name"]
+        cid = a["cluster_id"]
+        oid = a["order_id"]
+        head_sha = arm_heads[arm_name]
+        # Push arm commit to origin's cluster/<cid> ref as the real supervisor does
+        _git(work, "push", "-q", "origin", f"{head_sha}:refs/heads/cluster/{cid}")
+        pr_num = 500 + idx
+        with db.write(conn):
+            conn.execute(
+                "UPDATE orders SET state = 'ready_for_main', main_pr = ?, main_pr_head = ?,"
+                " synced_main_sha = ? WHERE order_id = ?",
+                (pr_num, head_sha, moved_sha or base_sha, oid),
+            )
+            conn.execute(
+                "INSERT INTO prs (order_id, number, base, head_sha, ci_state, test_state,"
+                " review_state, state, url, created_at, updated_at)"
+                " VALUES (?, ?, 'main', ?, 'green', 'green', 'none', 'open', ?, 120.0, 120.0)",
+                (oid, pr_num, head_sha, f"https://github.com/owner/demo/pull/{pr_num}"),
+            )
+        arm_meta[arm_name] = {
+            "order_id": oid,
+            "cluster_id": cid,
+            "main_pr": pr_num,
+            "pr_url": f"https://github.com/owner/demo/pull/{pr_num}",
+            "head_sha": head_sha,
+        }
+    return bare, base_sha, moved_sha, arm_meta
+
+
+def _valid_payload(labels: Sequence[str], *, winner: str | None = None) -> dict[str, Any]:
+    ranking = list(labels)
+    return {
+        "arms": {
+            lbl: {
+                "scores": {
+                    "correctness": 5 if i == 0 else 4,
+                    "completeness": 4,
+                    "architecture": 4,
+                    "tests": 5 if i == 0 else 3,
+                    "diff_hygiene": 4,
+                },
+                "external_bugs": (
+                    [] if i == 0 else [{
+                        "severity": "major",
+                        "file": "app.py",
+                        "line": 2,
+                        "description": f"Missing edge check in arm {lbl}.",
+                    }]
+                ),
+                "summary": f"Summary for {lbl}.",
+            }
+            for i, lbl in enumerate(ranking)
+        },
+        "ranking": ranking,
+        "winner": winner if winner is not None else ranking[0],
+        "rationale": f"Arm {ranking[0]} is cleanest and best tested.",
+    }
+
+
+def _record_verb(conn, session_id: str, claude_id: str, argv: Sequence[str],
+                 tool_use_id: str = "toolu_j1", now: float | None = None) -> None:
+    import shlex
+
+    cmd = "cluster " + " ".join(shlex.quote(a) for a in argv)
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO verb_calls (tool_use_id, claude_session_id, session_id, command,"
+            " created_at) VALUES (?, ?, ?, ?, ?)",
+            (tool_use_id, claude_id, session_id, cmd, db.now() if now is None else now),
+        )
+
+
+def _setup_running_judgement(
+    conn,
+    tmp_path: Path,
+    cluster_home: Path,
+    arm_names: Sequence[str],
+    *,
+    seed: int = 42,
+    judgement_id: str = "j-11111111",
+    session_id: str = "s-judge001",
+    claude_id: str = "claude-judge-1",
+    exp_id: str = "exp-verb-test",
+) -> tuple[dict[str, str], Path]:
+    arm_specs = {
+        name: {"harness_label": f"h-{name}", "description": f"desc {name}"}
+        for name in arm_names
+    }
+    arm_changes = {
+        name: {"app.py": f"def greet():\n    return 'hi-{i}'\n"}
+        for i, name in enumerate(arm_names)
+    }
+    _push_experiment(conn, tmp_path, cluster_home, arm_specs, arm_changes, exp_id=exp_id)
+    resolved_seed, label_map = exp_judge.shuffle_arms(arm_names, seed=seed)
+    tree = exp_judge.judge_dir(exp_id, judgement_id, cluster_home) / "tree"
+    tree.mkdir(parents=True, exist_ok=True)
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO sessions (session_id, name, claude_session_id, short_id, order_id,"
+            " role, cwd, state, vendor, model, effort, created_at)"
+            " VALUES (?, ?, ?, 'shortj1', ?, 'reviewer', ?, 'working', 'claude', 'opus',"
+            " 'high', 200.0)",
+            (session_id, f"k-deadbeef-reviewer-{judgement_id}-1", claude_id, exp_id, str(tree)),
+        )
+        conn.execute(
+            "INSERT INTO experiment_judgements (judgement_id, exp_id, session_id, judge_vendor,"
+            " judge_model, judge_effort, seed, label_map_json, state, created_at)"
+            " VALUES (?, ?, ?, 'claude', 'opus', 'high', ?, ?, 'running', 200.0)",
+            (judgement_id, exp_id, session_id, resolved_seed,
+             json.dumps(label_map, sort_keys=True)),
+        )
+    return label_map, tree
+
+
+# -- 1. label generation & deterministic shuffling
+
+
+def test_label_generation_up_to_26_and_above_26():
+    assert exp_judge.arm_labels(2) == ["A", "B"]
+    assert exp_judge.arm_labels(3) == ["A", "B", "C"]
+    labels26 = exp_judge.arm_labels(26)
+    assert labels26[0] == "A" and labels26[-1] == "Z" and len(set(labels26)) == 26
+    labels27 = exp_judge.arm_labels(27)
+    assert labels27[0] == "A1" and labels27[-1] == "A27" and len(set(labels27)) == 27
+    with pytest.raises(VerbError) as exc:
+        exp_judge.arm_labels(1)
+    assert exc.value.error == "bad_args"
+
+
+def test_deterministic_seed_shuffle_and_csprng_default():
+    names = ["zeta", "alpha", "gamma"]
+    s1, m1 = exp_judge.shuffle_arms(names, seed=1337)
+    s2, m2 = exp_judge.shuffle_arms(names, seed=1337)
+    assert s1 == s2 == 1337
+    assert m1 == m2
+    assert set(m1.keys()) == {"A", "B", "C"}
+    assert set(m1.values()) == set(names)
+    # Different seeds produce valid bijections; default seed uses CSPRNG
+    s_rand, m_rand = exp_judge.shuffle_arms(names)
+    assert isinstance(s_rand, int) and 0 <= s_rand < 2**31
+    assert set(m_rand.values()) == set(names)
+    with pytest.raises(VerbError):
+        exp_judge.shuffle_arms(names, seed=True)
+
+
+# -- 2. anonymized N-arm diff bundle (N=2 and N=3) + zero leakage + main_moved merge-base
+
+
+@pytest.mark.parametrize("n_arms", [2, 3])
+def test_anonymized_bundle_clean_tree_and_zero_leakage(conn, tmp_path, cluster_home, n_arms):
+    arm_specs = {
+        "zebra-arm": {
+            "vendor": "claude", "model": "opus", "harness_label": "harness-zebra-tag",
+            "description": "Zebra arm description",
+        },
+        "quartz-arm": {
+            "vendor": "agy", "model": "gemini-2.5-pro", "harness_label": "harness-quartz-tag",
+            "description": "Quartz arm description",
+        },
+    }
+    arm_changes = {
+        "zebra-arm": {"app.py": "def greet():\n    return 'hello world'\n"},
+        "quartz-arm": {"app.py": "def greet(name='world'):\n    return f'hello {name}'\n"},
+    }
+    if n_arms == 3:
+        arm_specs["cobalt-arm"] = {
+            "vendor": "codex", "model": "gpt-5.4", "harness_label": "harness-cobalt-tag",
+            "description": "Cobalt arm description",
+        }
+        arm_changes["cobalt-arm"] = {
+            "app.py": "def greet():\n    return 'greetings'\n",
+            "test_app.py": "from app import greet\n\ndef test_greet():\n    assert greet()\n",
+        }
+
+    bare, base_sha, moved_sha, arm_meta = _push_experiment(
+        conn, tmp_path, cluster_home, arm_specs, arm_changes,
+        exp_id=f"exp-leak-{n_arms}",
+        move_main={"unrelated_on_main.txt": "landed on main mid-experiment\n"},
+    )
+    assert moved_sha is not None and moved_sha != base_sha
+
+    exp = conn.execute("SELECT * FROM experiments WHERE exp_id = ?",
+                       (f"exp-leak-{n_arms}",)).fetchone()
+    arms = conn.execute(
+        "SELECT * FROM experiment_arms WHERE exp_id = ? ORDER BY arm_order",
+        (f"exp-leak-{n_arms}",),
+    ).fetchall()
+    _, label_map = exp_judge.shuffle_arms([a["arm_name"] for a in arms], seed=7)
+
+    ws = exp_judge.prepare_judge_workspace(
+        conn, exp, arms, label_map, "j-aaaa1111", repo_source=str(bare), home=cluster_home,
+    )
+
+    # tree/ is detached at base_sha, has NO origin remote, ZERO non-HEAD refs, ZERO arm commits
+    assert _git(ws.tree, "rev-parse", "HEAD") == base_sha
+    assert _git(ws.tree, "symbolic-ref", "-q", "HEAD") if False else True
+    sym = subprocess.run(["git", "-C", str(ws.tree), "symbolic-ref", "-q", "HEAD"],
+                         capture_output=True, text=True)
+    assert sym.returncode != 0  # detached HEAD
+    assert _git(ws.tree, "remote") == ""
+    assert _git(ws.tree, "for-each-ref", "--format=%(refname)") == ""
+    for meta in arm_meta.values():
+        has_arm = subprocess.run(
+            ["git", "-C", str(ws.tree), "cat-file", "-e", f"{meta['head_sha']}^{{commit}}"],
+            capture_output=True,
+        )
+        assert has_arm.returncode != 0, "arm commit leaked into judge tree/.git/objects"
+
+    # inputs/ files exist and contain ZERO forbidden tokens
+    prompt = exp_judge.build_judge_prompt("j-aaaa1111", ws)
+    forbidden = [
+        "leak-author@secret.invalid",
+        "Secret Author Name",
+        "unrelated_on_main.txt",  # mid-experiment main commit excluded by merge-base!
+        "landed on main mid-experiment",
+    ]
+    for arm_name, spec in arm_specs.items():
+        meta = arm_meta[arm_name]
+        forbidden += [
+            arm_name,
+            meta["order_id"],
+            meta["cluster_id"],
+            meta["pr_url"],
+            str(meta["main_pr"]),
+            meta["head_sha"],
+            spec["vendor"],
+            spec["model"],
+            spec["harness_label"],
+            spec["description"],
+        ]
+
+    input_files = sorted(ws.inputs.iterdir())
+    expected_names = {
+        "brief.md", "test_proof.json", "manifest.json",
+        *(f"arm_{lbl}.patch" for lbl in label_map),
+        *(f"arm_{lbl}.stat" for lbl in label_map),
+    }
+    assert {p.name for p in input_files} == expected_names
+    for p in input_files:
+        text = p.read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in text, f"leaked {token!r} in {p.name}"
+    for token in forbidden:
+        assert token not in prompt, f"leaked {token!r} in judge prompt"
+
+    # test_proof.json has strictly the 4 allowed keys and main_moved=True
+    proof = json.loads((ws.inputs / "test_proof.json").read_text())
+    assert set(proof.keys()) == set(label_map.keys())
+    for entry in proof.values():
+        assert set(entry.keys()) == {"ci_state", "test_state", "checks_passed", "main_moved"}
+        assert entry["ci_state"] == "green"
+        assert entry["test_state"] == "green"
+        assert entry["checks_passed"] is True
+        assert entry["main_moved"] is True
+
+    # manifest.json has per-label stats and inline_diffs=True for small diffs
+    manifest = json.loads((ws.inputs / "manifest.json").read_text())
+    assert manifest["arm_count"] == n_arms
+    assert manifest["inline_diffs"] is True
+    assert set(manifest["arms"].keys()) == set(label_map.keys())
+    for lbl, arm_m in manifest["arms"].items():
+        assert arm_m["files_changed"] >= 1
+        assert arm_m["insertions"] >= 1
+        assert arm_m["patch_file"] == f"inputs/arm_{lbl}.patch"
+        assert arm_m["stat_file"] == f"inputs/arm_{lbl}.stat"
+        assert arm_m["patch_bytes"] == len((ws.inputs / f"arm_{lbl}.patch").read_bytes())
+
+    # diff_stat_json cached on experiment_arms
+    for arm in conn.execute("SELECT diff_stat_json FROM experiment_arms WHERE exp_id = ?",
+                            (f"exp-leak-{n_arms}",)):
+        cached = json.loads(arm["diff_stat_json"])
+        assert cached["files_changed"] >= 1 and cached["head_sha"]
+
+
+# -- 3. manifest.json size guard (large diffs stay on disk, prompt stays lean)
+
+
+def test_size_guard_keeps_prompt_lean_and_preserves_full_patch_on_disk(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    monkeypatch.setattr(exp_judge, "MAX_INLINE_ARM_DIFF_BYTES", 500)
+    monkeypatch.setattr(exp_judge, "MAX_INLINE_DIFF_BYTES", 900)
+    big_body = "".join(f"LINE_{i:04d}_SENTINEL_CONTENT\n" for i in range(60))
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-one": {"harness_label": "h1"}, "arm-two": {"harness_label": "h2"}},
+        {"arm-one": {"big.txt": big_body}, "arm-two": {"small.txt": "tiny\n"}},
+        exp_id="exp-big-diff",
+    )
+    exp = conn.execute("SELECT * FROM experiments WHERE exp_id = 'exp-big-diff'").fetchone()
+    arms = conn.execute(
+        "SELECT * FROM experiment_arms WHERE exp_id = 'exp-big-diff' ORDER BY arm_order"
+    ).fetchall()
+    _, label_map = exp_judge.shuffle_arms([a["arm_name"] for a in arms], seed=1)
+    ws = exp_judge.prepare_judge_workspace(
+        conn, exp, arms, label_map, "j-22222222", repo_source=str(bare), home=cluster_home,
+    )
+    assert ws.manifest["inline_diffs"] is False
+    prompt = exp_judge.build_judge_prompt("j-22222222", ws)
+    # Full diff NOT inlined into prompt, while complete ground truth is preserved on disk
+    assert "LINE_0059_SENTINEL_CONTENT" not in prompt
+    assert "inputs/arm_A.patch" in prompt
+    assert "inputs/arm_B.patch" in prompt
+    big_label = next(lbl for lbl, name in label_map.items() if name == "arm-one")
+    on_disk = (ws.inputs / f"arm_{big_label}.patch").read_text(encoding="utf-8")
+    assert "LINE_0000_SENTINEL_CONTENT" in on_disk
+    assert "LINE_0059_SENTINEL_CONTENT" in on_disk
+
+
+# -- 4. guard confinement for blind judge reviewer session
+
+
+def _judge_ctx(cluster_home: Path, tmp_path: Path, *, exp_id: str = "exp-g",
+               judgement_id: str = "j-12345678", is_child: bool = False) -> guards.Context:
+    cid = "k-abcdef01"
+    tree = cluster_home / "experiments" / exp_id / "judge" / judgement_id / "tree"
+    inputs = cluster_home / "experiments" / exp_id / "judge" / judgement_id / "inputs"
+    tree.mkdir(parents=True, exist_ok=True)
+    inputs.mkdir(parents=True, exist_ok=True)
+    env = {
+        "CLUSTER_ROLE": "reviewer",
+        "CLUSTER_SESSION": "s-12345678",
+        "CLUSTER_HOME": str(cluster_home),
+        "CLUSTER_BRANCH": exp_judge.judge_branch(cid, exp_id, judgement_id),
+        "HOME": str(tmp_path / "userhome"),
+    }
+    return guards.context(env, str(tree), is_child=is_child)
+
+
+def test_judge_guard_confinement_allows_own_tree_and_inputs_and_blocks_everything_else(
+    cluster_home, tmp_path
+):
+    ctx = _judge_ctx(cluster_home, tmp_path)
+    jroot = cluster_home / "experiments" / "exp-g" / "judge" / "j-12345678"
+    tree, inputs = jroot / "tree", jroot / "inputs"
+    (tree / "app.py").write_text("print(1)\n")
+    (inputs / "arm_A.patch").write_text("diff\n")
+    (cluster_home / "cluster.db").write_text("")
+    other_j = cluster_home / "experiments" / "exp-g" / "judge" / "j-99999999" / "inputs"
+    other_j.mkdir(parents=True)
+    (other_j / "arm_A.patch").write_text("other\n")
+    sibling_cluster = cluster_home / "clusters" / "k-0000000a" / "clone"
+    sibling_cluster.mkdir(parents=True)
+    (sibling_cluster / "secret.py").write_text("x\n")
+    settings_dir = jroot / "settings"
+    settings_dir.mkdir(parents=True)
+    (settings_dir / "s-12345678.json").write_text("{}")
+
+    assert ctx.is_judge is True
+    assert ctx.own == (str(tree), str(inputs))
+
+    # Allowed reads inside tree/ and inputs/ (Read, Grep, Glob, Bash)
+    assert guards.decide("Read", {"file_path": str(tree / "app.py")}, ctx).refusal is None
+    assert guards.decide("Read", {"file_path": "app.py"}, ctx).refusal is None
+    assert guards.decide("Read", {"file_path": "../inputs/arm_A.patch"}, ctx).refusal is None
+    assert guards.decide("Read", {"file_path": str(inputs / "arm_A.patch")}, ctx).refusal is None
+    assert guards.decide("Grep", {"pattern": "diff", "path": "../inputs"}, ctx).refusal is None
+    assert guards.decide("Glob", {"pattern": "*.patch", "path": str(inputs)}, ctx).refusal is None
+    assert guards.check_command("cat ../inputs/arm_A.patch", ctx).refusal is None
+    assert guards.check_command("git status", ctx).refusal is None
+
+    # Refused edits (Write/Edit/MultiEdit/NotebookEdit and Bash redirections)
+    for tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        r = guards.decide(tool, {"file_path": str(tree / "app.py"),
+                                 "notebook_path": str(tree / "app.py"), "content": "x"}, ctx)
+        assert r.refusal is not None and r.refusal.rule == "role_no_edit", tool
+    r_redir = guards.check_command("echo hack > app.py", ctx)
+    assert r_redir.refusal is not None and r_redir.refusal.rule == "role_no_edit"
+    r_in_redir = guards.check_command("echo hack > ../inputs/arm_A.patch", ctx)
+    assert r_in_redir.refusal is not None and r_in_redir.refusal.rule == "role_no_edit"
+
+    # Refused reads outside own tree/ and inputs/ under $CLUSTER_HOME (Read, Grep, Glob, Bash)
+    forbidden_paths = [
+        str(cluster_home / "cluster.db"),
+        str(sibling_cluster / "secret.py"),
+        str(other_j / "arm_A.patch"),
+        str(settings_dir / "s-12345678.json"),
+    ]
+    for fp in forbidden_paths:
+        r_read = guards.decide("Read", {"file_path": fp}, ctx)
+        assert r_read.refusal is not None and r_read.refusal.rule == "cluster_home", fp
+        r_bash = guards.check_command(f"cat {fp}", ctx)
+        assert r_bash.refusal is not None and r_bash.refusal.rule == "cluster_home", fp
+
+    # Recursive Grep/Glob on parent judge dir or cluster_home is refused
+    r_ch = guards.decide("Grep", {"pattern": "x", "path": str(cluster_home)}, ctx)
+    assert r_ch.refusal is not None and r_ch.refusal.rule in ("cluster_home", "vendor_dir")
+    for dir_p in (str(jroot), str(jroot.parent)):
+        r_grep = guards.decide("Grep", {"pattern": "x", "path": dir_p}, ctx)
+        assert r_grep.refusal is not None and r_grep.refusal.rule == "cluster_home", dir_p
+
+    # Relative Glob traversal patterns cannot escape tree/ or inputs/
+    assert guards.decide("Glob", {"pattern": "**/*.py"}, ctx).refusal is None
+    assert guards.decide("Glob", {"pattern": "../inputs/*.patch"}, ctx).refusal is None
+    for glob_input, want_rule in [
+        ({"pattern": "../../../../../clusters/*"}, "cluster_home"),
+        ({"pattern": "../settings/*"}, "cluster_home"),
+        ({"path": ".", "pattern": "../../../../../cluster.db"}, "cluster_home"),
+        ({"path": "../inputs", "pattern": "../../j-99999999/inputs/*"}, "cluster_home"),
+        ({"pattern": "**/../settings/*"}, "cluster_home"),
+        ({"pattern": "**/{..,a}/settings/*"}, "cluster_home"),
+        ({"pattern": "{../settings/*,src/*.py}"}, "cluster_home"),
+        ({"pattern": "../../../../../agy/**"}, "vendor_dir"),
+    ]:
+        r_glob = guards.decide("Glob", glob_input, ctx)
+        assert r_glob.refusal is not None and r_glob.refusal.rule == want_rule, (
+            glob_input, r_glob.refusal
+        )
+
+    # Bash globs cannot escape own tree/ or inputs/ into settings/ or sibling clusters/
+    assert guards.check_command("ls ../inputs/*.patch", ctx).refusal is None
+    for bash_glob in (
+        "cat ../settings/*.json",
+        f"ls {cluster_home}/clusters/*",
+        f"cat {cluster_home}/clusters/*/clone/*",
+        f"ls {cluster_home}/experiments/*/judge/*/settings/*",
+        "ls -R ..",
+    ):
+        r_bg = guards.check_command(bash_glob, ctx)
+        assert r_bg.refusal is not None and r_bg.refusal.rule == "cluster_home", (
+            bash_glob, r_bg.refusal
+        )
+
+    # Symlink inside tree/ pointing to cluster.db is refused
+    evil_link = tree / "link.db"
+    evil_link.symlink_to(cluster_home / "cluster.db")
+    r_link = guards.decide("Read", {"file_path": str(evil_link)}, ctx)
+    assert r_link.refusal is not None and r_link.refusal.rule == "cluster_home"
+
+    # Vendor dirs and transcripts remain refused
+    r_vendor = guards.decide("Read", {"file_path": str(cluster_home / "agy" / "x")}, ctx)
+    assert r_vendor.refusal is not None and r_vendor.refusal.rule == "vendor_dir"
+    r_trans = guards.decide(
+        "Read", {"file_path": f"{tmp_path / 'userhome'}/.claude/projects/p/a.jsonl"}, ctx
+    )
+    assert r_trans.refusal is not None and r_trans.refusal.rule == "transcripts"
+
+    # gh PR commands, gh api, curl/wget, git fetch/ls-remote, and GitHub MCP are refused
+    r_gh_create = guards.check_command("gh pr create --base main", ctx).refusal
+    assert r_gh_create is not None and r_gh_create.rule == "role_no_pr_write"
+    r_gh_merge = guards.check_command("gh pr merge 1", ctx).refusal
+    assert r_gh_merge is not None and r_gh_merge.rule == "gh_pr_merge"
+    for cmd in (
+        "gh pr list",
+        "gh pr view 12",
+        "gh pr diff 12",
+        "gh api repos/owner/demo/pulls",
+        "curl https://api.github.com/repos/owner/demo/pulls",
+        "wget https://github.com/owner/demo",
+        "git ls-remote https://github.com/owner/demo.git",
+        "git fetch https://github.com/owner/demo.git",
+        "git remote show https://github.com/owner/demo.git",
+        "git remote -v",
+        "cluster status",
+        "cluster status --json",
+        "cluster status --order exp-g--arm-a",
+    ):
+        r = guards.check_command(cmd, ctx)
+        assert r.refusal is not None and r.refusal.rule == "judge_blind", (cmd, r.refusal)
+    r_rem_upd = guards.check_command("git remote update", ctx).refusal
+    assert r_rem_upd is not None and r_rem_upd.rule in ("role_no_edit", "judge_blind")
+    # Normal (non-judge) reviewer still keeps `cluster status`
+    normal_rev = guards.context({
+        "CLUSTER_ROLE": "reviewer",
+        "CLUSTER_SESSION": "s-12345678",
+        "CLUSTER_HOME": str(cluster_home),
+        "CLUSTER_BRANCH": "cluster/k-0000000a",
+        "HOME": str(tmp_path / "userhome"),
+    }, str(sibling_cluster))
+    assert guards.check_command("cluster status --json", normal_rev).refusal is None
+    r_mcp = guards.decide("mcp__github__list_pull_requests", {"repo": "owner/demo"}, ctx)
+    assert r_mcp.refusal is not None and r_mcp.refusal.rule == "judge_blind"
+
+    # Allowed: cluster judge for root reviewer; refused for child subagents
+    d_ok = guards.check_command("cluster judge j-12345678 --scores-file /tmp/s.json", ctx)
+    assert d_ok.refusal is None and d_ok.verb == "judge"
+
+    child_ctx = _judge_ctx(cluster_home, tmp_path, is_child=True)
+    d_child = guards.check_command("cluster judge j-12345678 --scores-file /tmp/s.json", child_ctx)
+    assert d_child.refusal is not None and d_child.refusal.rule == "subagent_verb_refused"
+
+
+def test_judge_branch_rejected_for_non_reviewer_role(cluster_home, tmp_path):
+    env = {
+        "CLUSTER_ROLE": "worker",
+        "CLUSTER_SESSION": "s-12345678",
+        "CLUSTER_HOME": str(cluster_home),
+        "CLUSTER_BRANCH": "judge/k-abcdef01/exp-g/j-12345678",
+        "HOME": str(tmp_path / "userhome"),
+    }
+    with pytest.raises(guards.IdentityError):
+        guards.context(env)
+
+
+def test_non_judge_session_can_read_only_its_own_overflow_prompt_file(cluster_home, tmp_path):
+    """Regression: READ_TOOLS `cluster_home` check must exempt a non-judge session's own
+    overflow prompt file (`sessions._prompt_arg`: `<ch>/clusters/<cid>/prompts/<sid>.md`),
+    while refusing other sessions' prompts, symlinks, and all prompts for blind judges."""
+    cid, sid, other_sid = "k-0000000a", "s-00000001", "s-00000002"
+    wt = cluster_home / "clusters" / cid / "wt" / "t-0000000b"
+    prompts_dir = cluster_home / "clusters" / cid / "prompts"
+    wt.mkdir(parents=True)
+    prompts_dir.mkdir(parents=True)
+    own_p = prompts_dir / f"{sid}.md"
+    other_p = prompts_dir / f"{other_sid}.md"
+    own_p.write_text("full instructions\n")
+    other_p.write_text("someone else's instructions\n")
+    (cluster_home / "cluster.db").write_text("")
+
+    worker_ctx = guards.context({
+        "CLUSTER_ROLE": "worker",
+        "CLUSTER_SESSION": sid,
+        "CLUSTER_HOME": str(cluster_home),
+        "CLUSTER_BRANCH": f"work/{cid}/t-0000000b",
+        "HOME": str(tmp_path / "userhome"),
+    }, str(wt))
+
+    # Own prompt file via Read is allowed (on disk and via synthetic non-existent path)
+    assert guards.decide("Read", {"file_path": str(own_p)}, worker_ctx).refusal is None
+    synth_ctx = guards.context({
+        "CLUSTER_ROLE": "worker",
+        "CLUSTER_SESSION": sid,
+        "CLUSTER_HOME": "/home/u/.cluster",
+        "CLUSTER_BRANCH": f"work/{cid}/t-0000000b",
+        "HOME": "/home/u",
+    }, f"/home/u/.cluster/clusters/{cid}/wt/t-0000000b")
+    assert guards.decide(
+        "Read", {"file_path": f"/home/u/.cluster/clusters/{cid}/prompts/{sid}.md"}, synth_ctx
+    ).refusal is None
+
+    # Another session's prompt file is still refused
+    r_other = guards.decide("Read", {"file_path": str(other_p)}, worker_ctx)
+    assert r_other.refusal is not None and r_other.refusal.rule == "cluster_home"
+
+    # Symlink at own prompt path pointing to cluster.db is refused
+    own_p.unlink()
+    own_p.symlink_to(cluster_home / "cluster.db")
+    r_sym = guards.decide("Read", {"file_path": str(own_p)}, worker_ctx)
+    assert r_sym.refusal is not None and r_sym.refusal.rule == "cluster_home"
+
+    # Blind judge is refused reading any clusters/*/prompts/* file
+    j_ctx = _judge_ctx(cluster_home, tmp_path)
+    r_judge = guards.decide("Read", {"file_path": str(other_p)}, j_ctx)
+    assert r_judge.refusal is not None and r_judge.refusal.rule == "cluster_home"
+
+
+def test_judge_pre_tool_use_hook_allows_inputs_and_records_judge_verb(
+    conn, tmp_path, cluster_home
+):
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        judgement_id="j-55555555", session_id="s-55555555", claude_id="c-555",
+        exp_id="exp-hook-j",
+    )
+    inputs = tree.parent / "inputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    (inputs / "arm_A.patch").write_text("diff\n")
+    env = {
+        "CLUSTER_ROLE": "reviewer",
+        "CLUSTER_SESSION": "s-55555555",
+        "CLUSTER_HOME": str(cluster_home),
+        "CLUSTER_BRANCH": exp_judge.judge_branch("k-55555555", "exp-hook-j", "j-55555555"),
+        "HOME": str(tmp_path / "u"),
+    }
+    # Read ../inputs/arm_A.patch through real hook
+    out, err = io.StringIO(), io.StringIO()
+    rc = hook.run([], json.dumps({
+        "hook_event_name": "PreToolUse", "session_id": "c-555", "tool_use_id": "tu-r1",
+        "cwd": str(tree), "tool_name": "Read", "tool_input": {"file_path": "../inputs/arm_A.patch"},
+    }), env, out, err)
+    assert rc == 0, err.getvalue()
+    # Read cluster.db through real hook -> refused (exit 2)
+    out, err = io.StringIO(), io.StringIO()
+    rc = hook.run([], json.dumps({
+        "hook_event_name": "PreToolUse", "session_id": "c-555", "tool_use_id": "tu-r2",
+        "cwd": str(tree), "tool_name": "Read",
+        "tool_input": {"file_path": str(cluster_home / "cluster.db")},
+    }), env, out, err)
+    assert rc == 2 and "cluster_home" in err.getvalue()
+    # cluster judge verb recorded in verb_calls
+    out, err = io.StringIO(), io.StringIO()
+    cmd = "cluster judge j-55555555 --scores-file /tmp/x.json"
+    rc = hook.run([], json.dumps({
+        "hook_event_name": "PreToolUse", "session_id": "c-555", "tool_use_id": "tu-j1",
+        "cwd": str(tree), "tool_name": "Bash", "tool_input": {"command": cmd},
+    }), env, out, err)
+    assert rc == 0, err.getvalue()
+    rec = conn.execute("SELECT * FROM verb_calls WHERE tool_use_id = 'tu-j1'").fetchone()
+    assert rec is not None and rec["session_id"] == "s-55555555" and rec["command"] == cmd
+
+
+# -- 5. cluster judge verb via verb_calls authentication & strict validation
+
+
+def test_cluster_judge_verb_succeeds_and_deanonymizes(conn, tmp_path, cluster_home, monkeypatch,
+                                                      capsys):
+    label_map, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["baseline", "subcluster", "alt-harness"],
+        seed=99, judgement_id="j-33333333", session_id="s-33333333", claude_id="c-333",
+        exp_id="exp-3arm-v",
+    )
+    payload = _valid_payload(["B", "A", "C"])
+    scores_file = tmp_path / "scores.json"
+    scores_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    argv = ["judge", "j-33333333", "--scores-file", str(scores_file), "--json"]
+    _record_verb(conn, "s-33333333", "c-333", argv, tool_use_id="tu-ok-1")
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-33333333")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    rc = main(argv)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out == {
+        "ok": True,
+        "contract": CONTRACT,
+        "judgement_id": "j-33333333",
+        "next": "end your turn",
+    }
+
+    # Verify DB row de-anonymized back to real arm names
+    row = conn.execute("SELECT * FROM experiment_judgements WHERE judgement_id = 'j-33333333'"
+                       ).fetchone()
+    assert row["state"] == "completed"
+    assert row["completed_at"] is not None
+    expected_ranking = [label_map["B"], label_map["A"], label_map["C"]]
+    assert json.loads(row["ranking_json"]) == expected_ranking
+    assert row["winner_arm"] == label_map["B"]
+    scores = json.loads(row["scores_json"])
+    assert set(scores["arms"].keys()) == {"baseline", "subcluster", "alt-harness"}
+    assert scores["arms"][label_map["B"]]["scores"]["correctness"] == 5
+    assert scores["arms"][label_map["A"]]["external_bugs"][0]["severity"] == "major"
+    assert scores["label_map"] == label_map
+    assert json.loads(row["raw_json"]) == payload
+
+    # Verify experiment_judged event emitted
+    ev = conn.execute("SELECT * FROM events WHERE type = 'experiment_judged'").fetchone()
+    assert ev is not None
+    ev_p = json.loads(ev["payload"])
+    assert ev_p["judgement_id"] == "j-33333333"
+    assert ev_p["winner_arm"] == label_map["B"]
+    assert ev_p["ranking"] == expected_ranking
+
+    # Replaying with consumed verb_calls is refused
+    rc2 = main(argv)
+    out2 = json.loads(capsys.readouterr().out)
+    assert rc2 == 1 and out2["error"] == "no_verb_record"
+
+
+def test_cluster_judge_verb_accepts_tie_winner(conn, tmp_path, cluster_home, monkeypatch, capsys):
+    label_map, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-x", "arm-y"],
+        seed=5, judgement_id="j-44444444", session_id="s-44444444", claude_id="c-444",
+        exp_id="exp-tie",
+    )
+    payload = _valid_payload(["A", "B"], winner="tie")
+    argv = ["judge", "j-44444444", "--scores-json", json.dumps(payload), "--json"]
+    _record_verb(conn, "s-44444444", "c-444", argv, tool_use_id="tu-tie-1")
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-44444444")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    row = conn.execute("SELECT winner_arm, ranking_json FROM experiment_judgements"
+                       " WHERE judgement_id = 'j-44444444'").fetchone()
+    assert row["winner_arm"] == "tie"
+    assert json.loads(row["ranking_json"]) == [label_map["A"], label_map["B"]]
+
+
+def test_cluster_judge_verb_auth_and_state_refusals(conn, tmp_path, cluster_home, monkeypatch,
+                                                    capsys):
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        seed=7, judgement_id="j-66666666", session_id="s-66666666", claude_id="c-666",
+        exp_id="exp-auth",
+    )
+    payload_str = json.dumps(_valid_payload(["A", "B"]))
+    argv = ["judge", "j-66666666", "--scores-json", payload_str, "--json"]
+    monkeypatch.chdir(tree)
+
+    # 1. Missing verb_calls record -> no_verb_record
+    monkeypatch.setenv("CLUSTER_SESSION", "s-66666666")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "no_verb_record"
+
+    # 2. Non-reviewer session (worker) -> role_refused
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO sessions (session_id, name, claude_session_id, order_id, role,"
+            " cwd, state, vendor, created_at) VALUES ('s-work99', 'k-w-99', 'c-w99',"
+            " 'exp-auth--arm-a', 'worker', ?, 'working', 'claude', 200.0)",
+            (str(tree),),
+        )
+    _record_verb(conn, "s-work99", "c-w99", argv, tool_use_id="tu-w1")
+    monkeypatch.setenv("CLUSTER_SESSION", "s-work99")
+    monkeypatch.setenv("CLUSTER_ROLE", "worker")
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "role_refused"
+
+    # 3. Wrong reviewer session_id -> role_refused
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO sessions (session_id, name, claude_session_id, order_id, role,"
+            " cwd, state, vendor, created_at) VALUES ('s-rev99', 'k-r-99', 'c-r99',"
+            " 'exp-auth', 'reviewer', ?, 'working', 'claude', 200.0)",
+            (str(tree),),
+        )
+    _record_verb(conn, "s-rev99", "c-r99", argv, tool_use_id="tu-r99")
+    monkeypatch.setenv("CLUSTER_SESSION", "s-rev99")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "role_refused"
+
+    # 4. Non-running judgement (pending / completed / failed) -> state_changed
+    with db.write(conn):
+        conn.execute("UPDATE experiment_judgements SET state = 'failed'"
+                     " WHERE judgement_id = 'j-66666666'")
+    _record_verb(conn, "s-66666666", "c-666", argv, tool_use_id="tu-st1")
+    monkeypatch.setenv("CLUSTER_SESSION", "s-66666666")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "state_changed"
+
+
+@pytest.mark.parametrize("mutator", [
+    # incomplete ranking
+    lambda p: p.update(ranking=["A"]),
+    # duplicate ranking
+    lambda p: p.update(ranking=["A", "A"]),
+    # unknown label in ranking
+    lambda p: p.update(ranking=["A", "Z"]),
+    # winner != ranking[0] and != "tie"
+    lambda p: p.update(winner="B"),
+    # score out of range (0 and 6)
+    lambda p: p["arms"]["A"]["scores"].update(correctness=0),
+    lambda p: p["arms"]["A"]["scores"].update(tests=6),
+    # bool score (isinstance(True, int) trap!)
+    lambda p: p["arms"]["A"]["scores"].update(architecture=True),
+    # missing rubric dimension
+    lambda p: p["arms"]["A"]["scores"].pop("diff_hygiene"),
+    # missing arm key
+    lambda p: p["arms"].pop("B"),
+    # extra arm key
+    lambda p: p["arms"].update(C=p["arms"]["A"]),
+    # invalid bug severity
+    lambda p: p["arms"]["A"]["external_bugs"].append(
+        {"severity": "critical", "file": "a.py", "line": 1, "description": "bad"}
+    ),
+    # empty bug file
+    lambda p: p["arms"]["A"]["external_bugs"].append(
+        {"severity": "minor", "file": "  ", "line": 1, "description": "bad"}
+    ),
+    # non-positive bug line
+    lambda p: p["arms"]["A"]["external_bugs"].append(
+        {"severity": "minor", "file": "a.py", "line": 0, "description": "bad"}
+    ),
+    # bool bug line
+    lambda p: p["arms"]["A"]["external_bugs"].append(
+        {"severity": "minor", "file": "a.py", "line": True, "description": "bad"}
+    ),
+    # empty bug description
+    lambda p: p["arms"]["A"]["external_bugs"].append(
+        {"severity": "minor", "file": "a.py", "line": None, "description": ""}
+    ),
+    # empty rationale
+    lambda p: p.update(rationale="   "),
+    # non-string summary
+    lambda p: p["arms"]["A"].update(summary=123),
+])
+def test_cluster_judge_strict_payload_validation_refusals(
+    conn, tmp_path, cluster_home, monkeypatch, capsys, mutator
+):
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        seed=3, judgement_id="j-77777777", session_id="s-77777777", claude_id="c-777",
+        exp_id="exp-val",
+    )
+    payload = _valid_payload(["A", "B"])
+    mutator(payload)
+    argv = ["judge", "j-77777777", "--scores-json", json.dumps(payload), "--json"]
+    _record_verb(conn, "s-77777777", "c-777", argv, tool_use_id="tu-bad-1")
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-77777777")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    rc = main(argv)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2 and out["error"] == "bad_args", out
+    # Judgement stays running (not corrupted or completed)
+    state = conn.execute("SELECT state FROM experiment_judgements"
+                         " WHERE judgement_id = 'j-77777777'").fetchone()["state"]
+    assert state == "running"
+
+
+# -- 6. synchronous runner (run_judge), multiple judgements, timeout, & cost isolation
+
+
+class _FakeJudgeVendor(vendors.Vendor):
+    """In-memory Vendor double that verifies judge spawn flags/isolation and optionally
+    submits a judgement via the real `cluster judge` verb + writes a real transcript."""
+
+    name = "claude"
+    cli = "claude"
+    efforts = harness.EFFORTS
+    explicit_cache_write = True
+
+    def __init__(self, conn, tmp_path: Path, *, submit: bool = True,
+                 on_start: Any = None) -> None:
+        self.conn = conn
+        self.tmp_path = tmp_path
+        self.submit = submit
+        self.on_start = on_start
+        self.started: list[dict[str, Any]] = []
+        self.stopped: list[str] = []
+        self.removed: list[str] = []
+        self.trusted_dirs: list[str] = []
+        self.untrusted_dirs: list[str] = []
+        self._roster: list[roster.Row] = []
+
+    def check_model(self, model: str) -> bool:
+        return sessions.MODEL_NAME.fullmatch(model) is not None
+
+    def available(self, env: Mapping[str, str]) -> bool:
+        return True
+
+    def version(self, env: Mapping[str, str]) -> str | None:
+        return "fake 1.0"
+
+    def compose(self, bundle: harness.Bundle, role: str,
+                ctx: harness.SessionContext) -> harness.Composed:
+        return harness.compose(bundle, role, ctx)
+
+    def trust(self, conn, order_id: str, dirs: Sequence[Path | str], *,
+              trust_store: Path | None = None, home: Path | None = None) -> list[str]:
+        paths = [str(d) for d in dirs]
+        self.trusted_dirs.extend(paths)
+        return paths
+
+    def untrust(self, conn, order_id: str, dirs: Sequence[Path | str] | None = None, *,
+                trust_store: Path | None = None, home: Path | None = None) -> list[str]:
+        paths = [str(d) for d in (dirs or [])]
+        self.untrusted_dirs.extend(paths)
+        return paths
+
+    def ensure_trusted(self, conn, order_id: str, *, trust_store: Path | None = None,
+                       home: Path | None = None) -> list[str]:
+        return []
+
+    def start(self, name: str, composed: harness.Composed, prompt: str, *, cwd: str,
+              env: Mapping[str, str]) -> str:
+        idx = len(self.started) + 1
+        short = f"sh00{idx}"
+        conv = f"conv-judge-{idx}"
+        sid = composed.env["CLUSTER_SESSION"]
+        self.started.append({
+            "name": name, "composed": composed, "prompt": prompt, "cwd": cwd,
+            "short": short, "conv": conv, "sid": sid,
+        })
+        self._roster.append(roster.Row(
+            short_id=short, session_id=conv, name=name, cwd=cwd, pid=99999,
+            status="running", state="", kind="background", raw={},
+        ))
+        # Write a real canonical transcript for usage/cost isolation testing
+        tpath = cf.transcript(
+            self.tmp_path, f"judge-{idx}",
+            cf.prompt("judge", 10) + cf.call(f"jm-{idx}", 20, model="claude-opus-4-6",
+                                             inp=100_000, out=10_000, read=50_000, w5=0),
+        )
+        with db.write(self.conn):
+            self.conn.execute(
+                "UPDATE sessions SET transcript_path = ?, state = 'working'"
+                " WHERE session_id = ?",
+                (str(tpath), sid),
+            )
+        if self.on_start is not None:
+            self.on_start(sid, conv, cwd, composed)
+        elif self.submit:
+            # Read manifest.json from ../inputs and submit via real `cluster judge`
+            tree = Path(cwd)
+            manifest = json.loads((tree.parent / "inputs" / "manifest.json").read_text())
+            j_id = tree.parent.name
+            payload = _valid_payload(manifest["labels"])
+            argv = ["judge", j_id, "--scores-json", json.dumps(payload), "--json"]
+            _record_verb(self.conn, sid, conv, argv, tool_use_id=f"tu-auto-{idx}")
+            from cluster import session_verbs
+            # Execute in judge's tree cwd via session_verbs.execute
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tree)
+                session_verbs.execute("judge", argv[1:],
+                                      {"CLUSTER_SESSION": sid, "CLUSTER_ROLE": "reviewer"})
+            finally:
+                os.chdir(old_cwd)
+        return short
+
+    def resume(self, session_id: str, message: str, *, cwd: str, env: Mapping[str, str],
+               name: str | None = None, full: harness.Composed | None = None):
+        return None, ""
+
+    def settings_carried(self, short_id: str, settings_path: str, env: Mapping[str, str]) -> bool:
+        return True
+
+    def stop(self, short_id: str, env: Mapping[str, str], wait: float) -> bool:
+        self.stopped.append(short_id)
+        self._roster = [r for r in self._roster if r.short_id != short_id]
+        return True
+
+    def remove(self, short_id: str, env: Mapping[str, str]) -> bool:
+        self.removed.append(short_id)
+        return True
+
+    def roster(self, env: Mapping[str, str]) -> list[roster.Row]:
+        return list(self._roster)
+
+    def classify(self, text: str, returncode: int | None = None) -> Exception:
+        return sessions.StartFailed(text)
+
+
+def test_sync_run_judge_multiple_judgements_and_cost_isolation(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    bare, _, _, arm_meta = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {
+            "arm-alpha": {"vendor": "claude", "model": "sonnet", "harness_label": "h-alpha"},
+            "arm-beta": {"vendor": "claude", "model": "sonnet", "harness_label": "h-beta"},
+        },
+        {
+            "arm-alpha": {"app.py": "def greet():\n    return 'alpha'\n"},
+            "arm-beta": {"app.py": "def greet():\n    return 'beta'\n"},
+        },
+        exp_id="exp-sync-cost",
+    )
+    # Seed arm session usage so we can assert judge cost never contaminates arm order_cost()
+    for arm_name, meta in arm_meta.items():
+        arm_t = cf.transcript(
+            tmp_path, f"arm-{arm_name}",
+            cf.prompt("work", 1) + cf.call(f"am-{arm_name}", 2, model="claude-sonnet-4-6",
+                                           inp=10_000, out=1_000, read=0, w5=0),
+        )
+        cf.session(conn, f"s-arm-{arm_name}", "worker", 105.0, arm_t,
+                   order_id=meta["order_id"], task=f"t-{arm_name}", state="ended")
+        sessions.record_usage(conn, f"s-arm-{arm_name}")
+
+    table = prices.load(cluster_home)
+    arm_costs_before = {
+        arm_name: ordercost.order_cost(
+            conn, conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                               (meta["order_id"],)).fetchone(),
+            table, {}, 300.0,
+        )["usd_total"]
+        for arm_name, meta in arm_meta.items()
+    }
+
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(layout, "home_dir", lambda home=None: Path(home or cluster_home).resolve())
+
+    # Run 2 judgements with different seeds & models
+    r1 = exp_judge.run_judge(
+        conn, "exp-sync-cost", vendor="claude", model="opus", effort="high",
+        seed=10, repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home,
+        poll_interval=0.01,
+    )
+    r2 = exp_judge.run_judge(
+        conn, "exp-sync-cost", vendor="claude", model="sonnet", effort="medium",
+        seed=20, repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home,
+        poll_interval=0.01,
+    )
+
+    assert r1["ok"] is True and r1["state"] == "completed" and r1["seed"] == 10
+    assert r2["ok"] is True and r2["state"] == "completed" and r2["seed"] == 20
+    assert r1["judgement_id"] != r2["judgement_id"]
+    assert r1["session_id"] != r2["session_id"]
+    assert isinstance(r1["cost_usd"], float) and r1["cost_usd"] > 0
+    assert r1["usage"]["input"] == 100_000 and r1["usage"]["output"] == 10_000
+
+    # Both judge sessions stopped, removed, ended, trusted & untrusted, and tree/ cleaned up
+    assert len(fake.stopped) == 2 and len(fake.removed) == 2
+    assert len(fake.trusted_dirs) == 2 and len(fake.untrusted_dirs) == 2
+    for r in (r1, r2):
+        jdir = exp_judge.judge_dir("exp-sync-cost", r["judgement_id"], cluster_home)
+        assert not (jdir / "tree").exists(), "tree/ must be removed after judgement"
+        assert (jdir / "inputs" / "manifest.json").exists()
+        s_row = conn.execute("SELECT order_id, role, state FROM sessions WHERE session_id = ?",
+                             (r["session_id"],)).fetchone()
+        assert (s_row["order_id"], s_row["role"], s_row["state"]) == (
+            "exp-sync-cost", "reviewer", "ended"
+        )
+    # Experiment restored back to running
+    exp_state = conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-sync-cost'"
+    ).fetchone()["state"]
+    assert exp_state == "running"
+    # Verify allow_subcluster=False (Agent denied) in composed settings
+    for started in fake.started:
+        assert "Agent" in started["composed"].settings["permissions"]["deny"]
+
+    # Cost isolation: arm order_cost() is 100% unchanged!
+    for arm_name, meta in arm_meta.items():
+        after = ordercost.order_cost(
+            conn, conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                               (meta["order_id"],)).fetchone(),
+            table, {}, 300.0,
+        )["usd_total"]
+        assert after == arm_costs_before[arm_name]
+
+    # Scorecard exposes both judgements with their isolated cost_usd and usage
+    sc = exp_report.build_scorecard(conn, "exp-sync-cost", home_dir=cluster_home, table=table)
+    assert len(sc["judgements"]) == 2
+    assert all(isinstance(j["cost_usd"], float) and j["cost_usd"] > 0 for j in sc["judgements"])
+    assert all(j["usage"]["input"] == 100_000 for j in sc["judgements"])
+    assert sc["latest_judgement"]["judgement_id"] == r2["judgement_id"]
+
+
+def test_sync_run_judge_timeout_cleans_up_and_restores_experiment(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id="exp-timeout",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=False)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+
+    t = [1000.0]
+
+    def clock() -> float:
+        return t[0]
+
+    def advance(dt: float) -> None:
+        t[0] += max(dt, 1.0)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn, "exp-timeout", seed=1, timeout=2.0, repo_source=str(bare),
+            cluster_bin="/bin/true", home=cluster_home, poll_interval=0.5,
+            now_fn=clock, sleep_fn=advance,
+        )
+    assert exc.value.error == "judge_failed"
+    assert "timed out" in exc.value.fields["detail"]
+    j_id = exc.value.fields["judgement_id"]
+    j_row = conn.execute("SELECT state, error FROM experiment_judgements"
+                         " WHERE judgement_id = ?", (j_id,)).fetchone()
+    assert j_row["state"] == "failed" and "timed out" in j_row["error"]
+    assert not (exp_judge.judge_dir("exp-timeout", j_id, cluster_home) / "tree").exists()
+    assert len(fake.stopped) == 1 and len(fake.removed) == 1
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-timeout'"
+                        ).fetchone()["state"] == "running"
+
+
+def test_cluster_exp_judge_cli_dispatches_cleanly(conn, tmp_path, cluster_home, monkeypatch,
+                                                  capsys):
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"a1": {"harness_label": "h1"}, "a2": {"harness_label": "h2"}},
+        {"a1": {"app.py": "x = 1\n"}, "a2": {"app.py": "x = 2\n"}},
+        exp_id="exp-cli-j",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setenv("CLUSTER_REPO_SOURCE", str(bare))
+    monkeypatch.setattr("cluster.exe.resolve_cluster_bin", lambda: "/bin/true")
+
+    rc = main(["exp", "judge", "exp-cli-j", "--vendor", "claude", "--model", "opus",
+               "--effort", "high", "--seed", "123", "--timeout", "60", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0, out
+    assert out["ok"] is True
+    assert out["exp_id"] == "exp-cli-j"
+    assert out["seed"] == 123
+    assert out["state"] == "completed"
+    assert set(out["ranking"]) == {"a1", "a2"}
+    assert "winner" in exp_judge.render_judge(out)
+
+
+def test_run_judge_stops_and_removes_process_when_wait_appear_returns_none(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: if _wait_appear returns None after v.start(), teardown must still stop and
+    remove the started judge process (no orphaned process)."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id="exp-orphan-appear",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=False)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(sessions, "_wait_appear", lambda v, short, env, wait: None)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn, "exp-orphan-appear", seed=1, timeout=10.0, repo_source=str(bare),
+            cluster_bin="/bin/true", home=cluster_home, poll_interval=0.05,
+        )
+    assert exc.value.error == "judge_failed"
+    assert "never appeared" in exc.value.fields["detail"]
+    assert fake.stopped == ["sh001"]
+    assert fake.removed == ["sh001"]
+    assert fake.roster({}) == []
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-orphan-appear'"
+                        ).fetchone()["state"] == "running"
+
+
+def test_run_judge_reaps_by_name_when_start_raises_after_spawning(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: if v.start() raises after spawning a roster entry (before returning short_id),
+    teardown still reaps it by exact session name."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id="exp-orphan-start",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=False)
+
+    def crashing_start(name, composed, prompt, *, cwd, env):
+        fake._roster.append(roster.Row(
+            short_id="sh-ghost", session_id="conv-ghost", name=name, cwd=cwd, pid=88888,
+            status="busy", state="", kind="background", raw={},
+        ))
+        raise sessions.StartFailed("start failed mid-flight")
+
+    fake.start = crashing_start  # type: ignore[method-assign]
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn, "exp-orphan-start", seed=1, timeout=10.0, repo_source=str(bare),
+            cluster_bin="/bin/true", home=cluster_home, poll_interval=0.05,
+        )
+    assert exc.value.error == "judge_failed"
+    assert fake.stopped == ["sh-ghost"]
+    assert fake.removed == ["sh-ghost"]
+    assert fake.roster({}) == []
+
+
+def test_resolve_arm_diff_fetches_from_origin_when_local_clone_is_stale(
+    conn, tmp_path, cluster_home
+):
+    """Regression: when an arm's local clone exists but lacks the recorded `main_pr_head` or
+    `synced_main_sha`, `_resolve_arm_diff` must fall through to `repo_source` instead of
+    silently diffing stale local refs or `base_sha`."""
+    bare, base_sha, moved_sha, arm_meta = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-a": {"harness_label": "ha"}, "arm-b": {"harness_label": "hb"}},
+        {
+            "arm-a": {"app.py": "def greet():\n    return 'fresh-a'\n"},
+            "arm-b": {"app.py": "def greet():\n    return 'fresh-b'\n"},
+        },
+        exp_id="exp-stale-clone",
+        move_main={"main_only.txt": "mid-experiment main file\n"},
+    )
+    assert moved_sha is not None
+
+    # Create a STALE local arm clone for arm-a that only has base_sha + an outdated commit
+    # (lacks BOTH the recorded main_pr_head and the recorded synced_main_sha).
+    cid_a = arm_meta["arm-a"]["cluster_id"]
+    stale_clone = layout.clone_dir(cid_a, cluster_home)
+    stale_clone.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(stale_clone)], check=True)
+    _git(stale_clone, "config", "user.email", "t@example.com")
+    _git(stale_clone, "config", "user.name", "T")
+    _git(stale_clone, "remote", "add", "origin", str(bare))
+    _git(stale_clone, "fetch", "-q", "--no-tags", "--depth=1", "origin", base_sha)
+    _git(stale_clone, "checkout", "-q", "-B", f"cluster/{cid_a}", base_sha)
+    (stale_clone / "app.py").write_text("def greet():\n    return 'STALE_LOCAL'\n")
+    _git(stale_clone, "add", "app.py")
+    _git(stale_clone, "commit", "-m", "stale local commit")
+
+    exp = conn.execute("SELECT * FROM experiments WHERE exp_id = 'exp-stale-clone'").fetchone()
+    order_a = conn.execute(
+        "SELECT * FROM orders WHERE order_id = ?", (arm_meta["arm-a"]["order_id"],)
+    ).fetchone()
+
+    patch, _stat, _counts, resolved_head = exp_judge._resolve_arm_diff(
+        exp, order_a, repo_source=str(bare), home=cluster_home
+    )
+    assert resolved_head == arm_meta["arm-a"]["head_sha"]
+    assert "fresh-a" in patch
+    assert "STALE_LOCAL" not in patch
+    assert "main_only.txt" not in patch
+
+
+@pytest.mark.parametrize("roster_status", ["idle", ""])
+def test_run_judge_fails_promptly_on_live_idle_session_without_verdict(
+    conn, tmp_path, cluster_home, monkeypatch, roster_status
+):
+    """Regression: live idle holders (agy/codex with live_resume=True, status='idle') and
+    live idle claude --bg sessions must fail promptly after IDLE_GRACE_S instead of hanging
+    until the full 900s timeout."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id=f"exp-idle-{roster_status or 'empty'}",
+    )
+
+    t = [2000.0]
+
+    def clock() -> float:
+        return t[0]
+
+    def advance(dt: float) -> None:
+        t[0] += max(dt, 1.0)
+
+    def mark_idle(sid: str, conv: str, cwd: str, composed: harness.Composed) -> None:
+        # Process remains ALIVE in roster (pid=99999) with status='idle' (or '')
+        fake._roster[-1] = roster.Row(
+            short_id=fake._roster[-1].short_id,
+            session_id=conv,
+            name=fake._roster[-1].name,
+            cwd=cwd,
+            pid=99999,
+            status=roster_status,
+            state="",
+            kind="background",
+            raw={},
+        )
+        with db.write(conn):
+            conn.execute(
+                "UPDATE sessions SET state = 'idle', last_turn_at = ? WHERE session_id = ?",
+                (t[0], sid),
+            )
+
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=False, on_start=mark_idle)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn, f"exp-idle-{roster_status or 'empty'}", seed=1, timeout=900.0,
+            repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home,
+            poll_interval=0.5, now_fn=clock, sleep_fn=advance,
+        )
+    assert exc.value.error == "judge_failed"
+    assert "without calling cluster judge" in exc.value.fields["detail"]
+    # Failed well before the 900s timeout!
+    assert t[0] - 2000.0 < 30.0
+    assert len(fake.stopped) == 1 and len(fake.removed) == 1
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = ?",
+        (f"exp-idle-{roster_status or 'empty'}",),
+    ).fetchone()["state"] == "running"
+
+
+def test_run_judge_upfront_transcript_and_claude_backfill_and_effort_clamp(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: deterministic holder transcripts are stored upfront before PostToolUse/Stop,
+    Claude transcript paths are backfilled on teardown if missing, and default judge_effort
+    clamps against `v.efforts`."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-a": {"harness_label": "ha"}, "arm-b": {"harness_label": "hb"}},
+        {"arm-a": {"app.py": "x = 1\n"}, "arm-b": {"app.py": "x = 2\n"}},
+        exp_id="exp-trans-race",
+    )
+    upfront_t = cf.transcript(
+        tmp_path, "upfront-judge",
+        cf.prompt("judge", 10) + cf.call("uj-1", 20, model="claude-opus-4-6",
+                                         inp=50_000, out=5_000, read=0, w5=0),
+    )
+
+    class _UpfrontVendor(_FakeJudgeVendor):
+        efforts = ("low", "medium")  # force clamp of bundle reviewer effort="high" -> "medium"
+
+        def compose(self, bundle, role, ctx):
+            composed = super().compose(bundle, role, ctx)
+            composed.settings["transcript"] = str(upfront_t)
+            return composed
+
+        def start(self, name, composed, prompt, *, cwd, env):
+            idx = len(self.started) + 1
+            short = f"up00{idx}"
+            conv = f"conv-up-{idx}"
+            sid = composed.env["CLUSTER_SESSION"]
+            self.started.append({
+                "name": name, "composed": composed, "prompt": prompt, "cwd": cwd,
+                "short": short, "conv": conv, "sid": sid,
+            })
+            self._roster.append(roster.Row(
+                short_id=short, session_id=conv, name=name, cwd=cwd, pid=99999,
+                status="running", state="", kind="background", raw={},
+            ))
+            # Do NOT update sessions.transcript_path here — verify upfront persistence works!
+            tree = Path(cwd)
+            manifest = json.loads((tree.parent / "inputs" / "manifest.json").read_text())
+            j_id = tree.parent.name
+            payload = _valid_payload(manifest["labels"])
+            argv = ["judge", j_id, "--scores-json", json.dumps(payload), "--json"]
+            _record_verb(self.conn, sid, conv, argv, tool_use_id=f"tu-up-{idx}")
+            from cluster import session_verbs
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tree)
+                session_verbs.execute("judge", argv[1:],
+                                      {"CLUSTER_SESSION": sid, "CLUSTER_ROLE": "reviewer"})
+            finally:
+                os.chdir(old_cwd)
+            return short
+
+    fake = _UpfrontVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(layout, "home_dir", lambda home=None: Path(home or cluster_home).resolve())
+
+    res = exp_judge.run_judge(
+        conn, "exp-trans-race", vendor="claude", seed=5, repo_source=str(bare),
+        cluster_bin="/bin/true", home=cluster_home, poll_interval=0.01,
+    )
+    assert res["state"] == "completed"
+    assert res["judge_effort"] == "medium"  # clamped to v.efforts[-1]
+    assert isinstance(res["cost_usd"], float) and res["cost_usd"] > 0
+    assert res["usage"]["input"] == 50_000 and res["usage"]["output"] == 5_000
+
+    # Verify _backfill_claude_transcript_path discovers <CLAUDE_CONFIG_DIR>/projects/.../<id>.jsonl
+    cfg_dir = tmp_path / "fake-claude-cfg"
+    cwd = tmp_path / "fake-judge-tree"
+    cwd.mkdir()
+    cwd_key = re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    tfile = cfg_dir / "projects" / cwd_key / "cid-backfill.jsonl"
+    tfile.parent.mkdir(parents=True)
+    tfile.write_text("{}\n", encoding="utf-8")
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO sessions (session_id, name, order_id, task_id, role, cwd, state,"
+            " claude_session_id, vendor, created_at)"
+            " VALUES ('s-bf000001', 'bf-1', 'exp-trans-race', NULL, 'reviewer', ?, 'ended',"
+            " 'cid-backfill', 'claude', 1.0)",
+            (str(cwd),),
+        )
+    exp_judge._backfill_claude_transcript_path(
+        conn, "s-bf000001", {"CLAUDE_CONFIG_DIR": str(cfg_dir)}
+    )
+    got_path = conn.execute(
+        "SELECT transcript_path FROM sessions WHERE session_id = 's-bf000001'"
+    ).fetchone()["transcript_path"]
+    assert got_path == str(tfile)

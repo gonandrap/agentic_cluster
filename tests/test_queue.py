@@ -649,6 +649,31 @@ def test_start_records_the_synced_default_branch(w):
     assert len(w.events("synced")) == 1
 
 
+def test_pinned_base_sha_is_not_auto_synced_on_first_running_tick(w):
+    """Decision E3: an order cut at pinned `base_sha` stays on `base_sha` while `running`
+    even if `origin/<default>` moved ahead before its first tick; `finishing` still syncs"""
+    pinned = w.head(BRANCH)
+    assert pinned is not None
+    with db.write(w.conn):
+        w.conn.execute("UPDATE orders SET base_sha = ? WHERE order_id = ?", (pinned, OID))
+    moved = w.commit(DEFAULT, {"moved.txt": "later on default\n"})
+    assert moved != pinned
+    assert w.order()["synced_main_sha"] is None
+
+    w.tick()
+    assert w.head(BRANCH) == pinned
+    assert w.order()["synced_main_sha"] is None
+    assert not (w.clone / "moved.txt").exists()
+
+    # In `finishing`, `sync_main(force=True)` merges the moved default branch for mergeability
+    w.work("t-00000001", {"work.txt": "arm work\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w)
+    w.tick()
+    assert contains(w.bare, moved, w.head(BRANCH))
+    assert w.order()["synced_main_sha"] == moved
+
+
 def test_default_branch_sync_by_merge_commit(w):
     w.tick()
     w.commit(BRANCH, {"mine.txt": "x\n"})

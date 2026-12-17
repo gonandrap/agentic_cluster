@@ -2,6 +2,7 @@
 they count, the local test command detached and credential-stripped, CI timeouts paused,
 errors contained, the final PR text, the bounded re-sync and cancelled tasks' PRs"""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -515,3 +516,88 @@ def test_review_brief_includes_test_cmd_when_no_automated_signal_ran(conn, tmp_p
     assert "Tests:" not in queue._review_brief(ctx, 7, head, verified=True)
     assert queue._review_brief(ctx, 7, head, verified=False) == (
         f"Review PR #7 into {BRANCH} at {head}. Tests: `uv run pytest`.")
+
+
+# -- 10. experiment draft final PRs, metadata header & diff_stat caching (Decision E7)
+
+
+def test_experiment_final_pr_is_draft_with_header_and_cached_diff_stat(w):
+    base_sha = w.head(DEFAULT)
+    assert base_sha is not None
+    with db.write(w.conn):
+        w.conn.execute(
+            "UPDATE orders SET experiment_id = ?, base_sha = ? WHERE order_id = ?",
+            ("exp-12345678", base_sha, OID))
+        w.conn.execute(
+            "INSERT INTO experiments (exp_id, project, repo, default_branch, title, brief,"
+            " base_sha, state, spec_hash, created_at, updated_at)"
+            " VALUES ('exp-12345678', 'p', ?, ?, 'Exp', 'brief', ?, 'running', 'sh', 1, 1)",
+            (REPO, DEFAULT, base_sha))
+        w.conn.execute(
+            "INSERT INTO experiment_arms (exp_id, arm_name, arm_order, order_id, profile_json,"
+            " harness_spec_json, created_at) VALUES ('exp-12345678', 'subcluster', 1, ?, '{}',"
+            " ?, 1)",
+            (OID, json.dumps({"kind": "bundle", "label": "default@1+subcluster"})))
+    w.work("t-00000001", {"one.txt": "line1\nline2\n", "two.txt": "x\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w, summary="Implemented feature cleanly")
+    w.tick()
+
+    main = w.order()["main_pr"]
+    assert main is not None
+    pr = w.pr(main)
+    assert pr["isDraft"] is True
+    expected_header = (
+        f"Experiment: exp-12345678 | Arm: subcluster | Harness: default@1+subcluster |"
+        f" Base SHA: {base_sha[:12]}"
+    )
+    assert pr["body"].startswith(expected_header + "\n\nImplemented feature cleanly")
+    [create] = [c["argv"] for c in w.gh.calls() if c["argv"][:2] == ["pr", "create"]
+                and f"--base={DEFAULT}" in c["argv"]]
+    assert "--draft" in create
+    assert not any(a == "--label" or a.startswith("--label=") for a in create)
+
+    arm_row = w.conn.execute(
+        "SELECT diff_stat_json FROM experiment_arms WHERE order_id = ?", (OID,)
+    ).fetchone()
+    assert arm_row["diff_stat_json"] is not None
+    stat = json.loads(arm_row["diff_stat_json"])
+    assert stat == {
+        "files_changed": 2,
+        "insertions": 3,
+        "deletions": 0,
+        "head_sha": w.head(BRANCH),
+    }
+
+
+def test_experiment_final_pr_header_falls_back_without_arm_row(w):
+    base_sha = w.head(DEFAULT)
+    assert base_sha is not None
+    with db.write(w.conn):
+        w.conn.execute(
+            "UPDATE orders SET experiment_id = ?, base_sha = ?, bundle = 'custom@2'"
+            " WHERE order_id = ?",
+            ("exp-99999999", base_sha, OID))
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w, summary="Fallback check")
+    w.tick()
+    pr = w.pr(w.order()["main_pr"])
+    assert pr["isDraft"] is True
+    assert pr["body"].startswith(
+        f"Experiment: exp-99999999 | Arm: - | Harness: custom@2 | Base SHA: {base_sha[:12]}\n\n"
+    )
+
+
+def test_non_experiment_final_pr_stays_non_draft_without_banner(w):
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w, summary="Normal order summary")
+    w.tick()
+    pr = w.pr(w.order()["main_pr"])
+    assert pr["isDraft"] is False
+    assert pr["body"].startswith("Normal order summary")
+    assert "Experiment:" not in pr["body"]
+    [create] = [c["argv"] for c in w.gh.calls() if c["argv"][:2] == ["pr", "create"]
+                and f"--base={DEFAULT}" in c["argv"]]
+    assert "--draft" not in create

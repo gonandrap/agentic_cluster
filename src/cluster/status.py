@@ -59,6 +59,27 @@ def validation_contract_of(row: sqlite3.Row) -> str:
     return row["validation_contract"] or DEFAULT_VALIDATION_CONTRACT
 
 
+def has_table(conn: sqlite3.Connection, name: str) -> bool:
+    """Whether `name` exists in `sqlite_master` (read-only fallback on older schemas)"""
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def experiment_id_of(row: sqlite3.Row) -> str | None:
+    """The order's experiment id; None when NULL or before schema 5"""
+    if "experiment_id" not in row.keys():
+        return None
+    return row["experiment_id"] or None
+
+
+def base_sha_of(row: sqlite3.Row) -> str | None:
+    """The order's pinned base commit SHA; None when NULL or before schema 5"""
+    if "base_sha" not in row.keys():
+        return None
+    return row["base_sha"] or None
+
+
 def _session(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": row["session_id"], "role": row["role"], "state": row["state"],
             "vendor": vendor_of(row),
@@ -128,6 +149,13 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
     block = leadview.order_block(client, oid, table)
     out["client_lead"] = block
     leadview.extend_totals(out["totals"], block)
+    # additive: experiment membership and pinned base SHA when set (v4-safe)
+    exp_id = experiment_id_of(o)
+    if exp_id is not None:
+        out["experiment_id"] = exp_id
+    base_sha = base_sha_of(o)
+    if base_sha is not None:
+        out["base_sha"] = base_sha
     # additive: only on a paused order (held in place or `paused`) and on a held one
     paused = whyheld.pause(conn, o)
     if paused is not None:

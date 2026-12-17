@@ -27,6 +27,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "report": "review telemetry of one order: per PR, per round",
         "doctor": "read-only: schema, indexes, version, loop ticks",
         "inbox": "client-owned questions, ready, failed, held and paused orders",
+        "exp": "push | release | status | report | judge | pick | cancel (N-arm experiments)",
     },
     "Lead verbs (2.2)": {
         "task": "new | send | cancel | reopen",
@@ -43,6 +44,7 @@ GROUPS: dict[str, dict[str, str]] = {
     "Worker and reviewer verbs (2.3)": {
         "delivered": "report a PR into the cluster branch",
         "review": "pass or fail a PR",
+        "judge": "submit a blind experiment judgement",
     },
     "Host (3.2, 3.5, 3.6, 4, 5)": {
         "supervisor": "run | tick | unit | stop-all",
@@ -93,6 +95,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "learning": ("cluster.session_verbs:run", 10),
     "delivered": ("cluster.session_verbs:run", 10),
     "review": ("cluster.session_verbs:run", 10),
+    "judge": ("cluster.session_verbs:run", 15),
     # `edge drop` is a lead verb: step 10 resolves the caller from its verb record, then
     # calls `graph.drop_edge` (step 11) inside its write
     "edge": ("cluster.session_verbs:run", 10),
@@ -107,6 +110,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "ui": ("cluster.ui:main", 14),
     "doctor": ("cluster.doctor:main", 9),
     "upgrade": ("cluster.upgrade:main", 9),
+    "exp": ("cluster.experiments:exp_verb", 15),
 }
 
 Handler = Callable[[str, list[str]], int]
