@@ -693,3 +693,51 @@ def test_reopen_refreshes_agy_branch_and_finishing_hold_verifies(
     w.until(lambda: capply.hold(w.conn, "o-1") is None
             and w.sessions_of("integrator") != [], green=False)
     assert w.order()["state"] == "finishing"
+
+
+def test_failed_subcluster_verdict_pauses_only_subcluster_agy_orders(w, cluster_home):
+    """S10 isolation invariant (AC 5): A failed subcluster self-test verdict pauses an
+    `allow_subcluster=True` agy order with `agy_subcluster_unverified` before any start, while
+    a single-session (`allow_subcluster=False`) agy order still starts and runs unaffected."""
+    from cluster.vendors import agy_selftest
+
+    sub_cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION, subcluster=True)
+    agy._write(sub_cache, {"version": agy.VERIFIED_VERSION, "passed": False,
+                           "detail": "invoke_subagent missed gate 2", "at": time.time()})
+
+    w.push("o-sub", "--vendor", "agy", "--role-subcluster", "worker=true")
+    w.push("o-single", "--vendor", "agy")
+
+    w.until(lambda: capply.pause_reason(w.conn, w.order("o-sub")) == "agy_subcluster_unverified"
+            and w.order("o-single")["state"] == "running"
+            and w.sessions_of("lead", oid="o-single") != [])
+
+    assert w.order("o-sub")["state"] == "starting"
+    assert w.sessions_of("lead", oid="o-sub") == []
+    ev = [e for e in w.events("guard_refused", "o-sub")
+          if e.get("rule") == "agy_subcluster_unverified"]
+    assert len(ev) == 1 and "invoke_subagent missed gate 2" in ev[0]["detail"]
+    assert w.order("o-single")["state"] == "running"
+    assert capply.pause_reason(w.conn, w.order("o-single")) is None
+
+
+def test_subcluster_agy_order_waits_for_background_subcluster_probe_and_starts(
+        w, cluster_home, monkeypatch):
+    """An `allow_subcluster=True` agy order whose base verdict passed and subcluster verdict is
+    missing launches `--subcluster` in the background, waits, and starts once it passes."""
+    from cluster.vendors import agy_selftest
+
+    launched = _intercept_selftest(monkeypatch)
+    sub_cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION, subcluster=True)
+    sub_cache.unlink()
+
+    w.push("o-sub", "--vendor", "agy", "--role-subcluster", "worker=true")
+    for _ in range(3):
+        w.tick()
+    assert w.order("o-sub")["state"] == "starting"
+    assert w.sessions_of("lead", oid="o-sub") == []
+    assert len(launched) == 1 and "--subcluster" in launched[0]
+
+    agy._write(sub_cache, {"version": agy.VERIFIED_VERSION, "passed": True, "at": time.time()})
+    w.until(lambda: w.order("o-sub")["state"] == "running"
+            and w.sessions_of("lead", oid="o-sub") != [])

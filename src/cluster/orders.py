@@ -16,6 +16,7 @@ DEFAULT_CI_TIMEOUT_MIN = 45
 KINDS = ("work", "review")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
 DEAD = ("cancelled", "failed")
 
 
@@ -44,14 +45,23 @@ class PushArgs:
     vendor: str = vendors.DEFAULT
     role_models: dict[str, str] = field(default_factory=dict)
     role_efforts: dict[str, str] = field(default_factory=dict)
+    role_subclusters: dict[str, bool] = field(default_factory=dict)
+    validation_contract: str = harness.DEFAULT_VALIDATION_CONTRACT
+    experiment_id: str | None = None
+    base_sha: str | None = None
 
     def hashed(self) -> dict[str, Any]:
         """The arguments the hash covers"""
         args = asdict(self)
         if args["vendor"] == vendors.DEFAULT:
             del args["vendor"]
-        for key in ("role_models", "role_efforts"):
+        for key in ("role_models", "role_efforts", "role_subclusters"):
             if not args[key]:
+                del args[key]
+        if args["validation_contract"] == harness.DEFAULT_VALIDATION_CONTRACT:
+            del args["validation_contract"]
+        for key in ("experiment_id", "base_sha"):
+            if args[key] is None:
                 del args[key]
         return args
 
@@ -91,10 +101,14 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
               ci_checks: list[str] | None = None, test_cmd: str | None = None,
               ci_timeout_min: int | None = None, bundle: str | None = None,
               vendor: str | None = None, role_models: dict[str, str] | None = None,
-              role_efforts: dict[str, str] | None = None) -> PushArgs:
+              role_efforts: dict[str, str] | None = None,
+              role_subclusters: dict[str, bool] | None = None,
+              validation_contract: str | None = None,
+              experiment_id: str | None = None,
+              base_sha: str | None = None) -> PushArgs:
     """Normalised push arguments; the brief is already resolved to its content. No vendor:
-    the default; an empty or blank one is kept, and refused (`bad_args`). `role_models` and
-    `role_efforts` map a role to its model and effort (checked by `_invalid`)"""
+    the default; an empty or blank one is kept, and refused (`bad_args`). `role_models`,
+    `role_efforts` and `role_subclusters` map a role to its overrides (checked by `_invalid`)"""
     return PushArgs(order_id=order_id.strip(), project=project.strip(), repo=repo.strip(),
                     default_branch=default_branch.strip(),
                     title=title.strip(), brief=brief, kind=kind, pr=pr,
@@ -104,7 +118,13 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
                     else ci_timeout_min, bundle=bundle,
                     vendor=vendors.DEFAULT if vendor is None else vendor.strip(),
                     role_models=dict(role_models or {}),
-                    role_efforts=dict(role_efforts or {}))
+                    role_efforts=dict(role_efforts or {}),
+                    role_subclusters=dict(role_subclusters or {}),
+                    validation_contract=(harness.DEFAULT_VALIDATION_CONTRACT
+                                         if validation_contract is None
+                                         else validation_contract.strip()),
+                    experiment_id=None if experiment_id is None else experiment_id.strip(),
+                    base_sha=None if base_sha is None else base_sha.strip())
 
 
 def _invalid(a: PushArgs) -> tuple[str, str] | None:
@@ -130,6 +150,13 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
         return "no_ci", "neither --ci-check nor --test-cmd"
     if a.order_id in a.depends_on:
         return "cycle", "an order cannot depend on itself"
+    vc_why = harness.validation_contract_error(a.validation_contract)
+    if vc_why:
+        return "bad_args", vc_why
+    if a.experiment_id is not None and not a.experiment_id:
+        return "bad_args", "experiment_id must be a non-empty string"
+    if a.base_sha is not None and not _SHA.match(a.base_sha):
+        return "bad_args", "base_sha must be a 40-char lowercase hex SHA"
     if not a.vendor:
         return "bad_args", "vendor must be a non-empty string"  # as the order file says
     if not vendors.enabled(a.vendor):
@@ -142,13 +169,19 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
 
 
 def _invalid_per_role(a: PushArgs, v: vendors.Vendor) -> tuple[str, str] | None:
-    """`--role-model` / `--role-effort`: a role the bundles know, a model name and an effort
-    the order's vendor takes (the same checks as a session's start, here at push)"""
-    for flag, values in (("--role-model", a.role_models), ("--role-effort", a.role_efforts)):
+    """`--role-model` / `--role-effort` / `--role-subcluster`: a role the bundles know, a model
+    name and an effort the order's vendor takes, and subcluster support for the vendor"""
+    for flag, values in (("--role-model", a.role_models), ("--role-effort", a.role_efforts),
+                         ("--role-subcluster", a.role_subclusters)):
         for role in values:
             if role not in harness.ROLES:
                 return "bad_args", (f"{flag}: unknown role {role!r}; the roles are"
                                     f" {', '.join(harness.ROLES)}")
+    for role, enabled in a.role_subclusters.items():
+        if not isinstance(enabled, bool):
+            return "bad_args", f"--role-subcluster {role}: must be true or false"
+    if not v.supports_subcluster and any(a.role_subclusters.values()):
+        return "bad_args", f"vendor {v.name!r} does not support subclusters"
     for role, model in a.role_models.items():
         if not v.check_model(model):
             return "bad_args", f"--role-model {role}: {model!r} is not a model name {v.name} takes"
@@ -159,11 +192,78 @@ def _invalid_per_role(a: PushArgs, v: vendors.Vendor) -> tuple[str, str] | None:
     return None
 
 
+def _invalid_against_bundle(a: PushArgs, bundle: harness.Bundle | None
+                            ) -> tuple[str, str] | None:
+    """Reject a bundle that enables subclusters on a vendor that does not support them"""
+    if bundle is None:
+        return None
+    v = vendors.get(a.vendor)
+    if not v.supports_subcluster:
+        for role in harness.ROLES:
+            if harness.resolve_allow_subcluster(bundle.roles[role],
+                                                a.role_subclusters.get(role)):
+                return "bad_args", (f"vendor {v.name!r} does not support subclusters"
+                                    f" (enabled for role {role!r})")
+    return None
+
+
 def role_value(order: sqlite3.Row, column: str, role: str) -> str | None:
     """The order's per-role model (`role_models`) or effort (`role_efforts`) for `role`; None
     when the order names none for it"""
     raw = order[column]
     return json.loads(raw).get(role) if raw else None
+
+
+def role_subclusters_of(order: sqlite3.Row) -> dict[str, bool]:
+    """The order's per-role subcluster overrides (`{}` when NULL or before schema 4)"""
+    if "role_subclusters" not in order.keys():
+        return {}
+    raw = order["role_subclusters"]
+    return json.loads(raw) if raw else {}
+
+
+def role_subcluster(order: sqlite3.Row, role: str) -> bool | None:
+    """The order's per-role subcluster override for `role`, or None when omitted"""
+    return role_subclusters_of(order).get(role)
+
+
+def order_uses_subcluster(order: sqlite3.Row, cluster_home: Path | None = None) -> bool:
+    """Whether any role of `order` resolves to `allow_subcluster = True` (checking order
+    `role_subclusters` overrides on top of the order's bundle defaults)"""
+    overrides = role_subclusters_of(order)
+    if any(overrides.values()):
+        return True
+    ch = home.cluster_home() if cluster_home is None else cluster_home
+    try:
+        bundle = harness.load(
+            harness.bundle_dir(ch, order["bundle"] or harness.DEFAULT_REF))
+    except (harness.BundleError, OSError):
+        return False
+    return any(
+        harness.resolve_allow_subcluster(bundle.roles[role], overrides.get(role))
+        for role in harness.ROLES
+    )
+
+
+def validation_contract_of(order: sqlite3.Row) -> str:
+    """The order's validation contract (`outer_owns_review` when NULL or before schema 4)"""
+    if "validation_contract" not in order.keys():
+        return harness.DEFAULT_VALIDATION_CONTRACT
+    return order["validation_contract"] or harness.DEFAULT_VALIDATION_CONTRACT
+
+
+def experiment_id_of(order: sqlite3.Row) -> str | None:
+    """The order's experiment id (None when NULL or before schema 5)"""
+    if "experiment_id" not in order.keys():
+        return None
+    return order["experiment_id"] or None
+
+
+def base_sha_of(order: sqlite3.Row) -> str | None:
+    """The order's pinned base commit SHA (None when NULL or before schema 5)"""
+    if "base_sha" not in order.keys():
+        return None
+    return order["base_sha"] or None
 
 
 def _would_cycle(conn: sqlite3.Connection, order_id: str, depends_on: list[str]) -> bool:
@@ -215,6 +315,13 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
     ts = db.now() if now is None else now
     digest = a.digest()
     bundle_problems = harness.ref_errors(home.cluster_home(), a.bundle)  # files, not the store
+    bundle: harness.Bundle | None = None
+    if not bundle_problems:
+        try:
+            bundle = harness.load(
+                harness.bundle_dir(home.cluster_home(), a.bundle or harness.DEFAULT_REF))
+        except harness.BundleError as exc:
+            bundle_problems = exc.errors
     refusal: VerbError | None = None
     cluster_id = ""
     with db.write(conn):
@@ -235,6 +342,7 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
             conn.execute("DELETE FROM commands WHERE command_id = ?", (key,))
         problem = (_invalid(a)
                    or (("bad_bundle", "; ".join(bundle_problems)) if bundle_problems else None)
+                   or _invalid_against_bundle(a, bundle)
                    or _against_store(conn, a))
         if problem is not None:
             refusal = _store_rejection(conn, a, digest, *problem, ts=ts)
@@ -269,13 +377,18 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
     conn.execute(
         "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, pr, title,"
         " brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle,"
-        " default_branch, state, created_at, updated_at, vendor, role_models, role_efforts)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?, ?, ?)",
+        " default_branch, state, created_at, updated_at, vendor, role_models, role_efforts,"
+        " role_subclusters, validation_contract, experiment_id, base_sha)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?, ?,"
+        " ?, ?)",
         (a.order_id, cluster_id, digest, a.project, a.repo, a.kind, a.pr, a.title, a.brief,
          json.dumps(a.depends_on), json.dumps(a.ci_checks), a.test_cmd, a.ci_timeout_min,
          a.model, a.effort, a.bundle, a.default_branch, ts, ts, a.vendor,
          json.dumps(a.role_models, sort_keys=True) if a.role_models else None,
-         json.dumps(a.role_efforts, sort_keys=True) if a.role_efforts else None))
+         json.dumps(a.role_efforts, sort_keys=True) if a.role_efforts else None,
+         json.dumps(a.role_subclusters, sort_keys=True) if a.role_subclusters else None,
+         None if a.validation_contract == harness.DEFAULT_VALIDATION_CONTRACT
+         else a.validation_contract, a.experiment_id, a.base_sha))
     envelope = {"project": a.project, "order_id": a.order_id, "cluster_id": cluster_id, "ts": ts}
     events.append(conn, "accepted", state="held", **envelope)
     for dep in a.depends_on:

@@ -79,7 +79,8 @@ def test_transient_failures_are_retried_with_backoff(monkeypatch):
     monkeypatch.setattr(ghcmd, "SLEEP", slept.append)
     assert ghcmd.view(REPO, 3, "number") == {"number": 3}
     assert slept == [2.0, 4.0]
-    assert seen[0] == ["gh", "pr", "view", "--repo", REPO, "3", "--json", "number"]
+    assert seen[0] == ["gh", "pr", "view", "--repo", REPO, "3", "--json",
+                       "number,isCrossRepository,headRepositoryOwner"]
 
 
 def test_a_merge_is_never_retried_blindly(monkeypatch):

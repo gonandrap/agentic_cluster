@@ -385,6 +385,20 @@ def test_agy_login_in_an_expansion_form_is_refused(w, command):
     assert w.bash("cat ~/.gemini/oauth_creds.json") == "credentials"
 
 
+@pytest.mark.parametrize("vendor", [None, "agy", "codex"])
+@pytest.mark.parametrize("command", [
+    "cat ${HOME%/}/.codex/auth.json", "cat ${HOME:+$HOME}/.codex/auth.json",
+    'cat "${HOME:-x}/.codex/auth.json"', "cat ~+/x/.codex/auth.json",
+    "cat ~-/.codex/auth.json", "x=$(cat f); cat $x/.codex/auth.json"])
+def test_codex_login_in_an_expansion_form_is_refused_in_every_vendor(w, vendor, command):
+    """Codex's login (main #119) as agy's: refused in every expansion form, in each vendor's
+    session"""
+    if vendor:
+        w.env["CLUSTER_VENDOR"] = vendor
+    assert w.bash(command) == "path_unreadable", command
+    assert w.bash("cat ~/.codex/auth.json") == "credentials"
+
+
 def test_a_quoted_guard_input_alone_stays_allowed(w):
     assert w.bash("grep '$ZDOTDIR' src") is None
 

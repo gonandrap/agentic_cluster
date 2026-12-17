@@ -24,7 +24,8 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `lost`: a lost worker respawned with what was done, up to a cap; a lost lead replaced with
   a handover from the records (`git log`, `claude --bg`).
 - `questions`: `questions.tick`.
-- `answers`: a parked worker's answer by resume, then delivered (`claude --resume`).
+- `answers`: an idle or parked asker's answer by resume (unless a fresh `cluster wait` will
+  deliver it), then delivered (`claude --resume`).
 - `reopen`: a lead's reopen of a merged task: its resting worker's branch refreshed onto the
   integration head, the request mailed with what moved, the same session resumed (`git`,
   `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`). A
@@ -143,7 +144,7 @@ from .adapter import (
 )
 from .errors import Busy, VerbError
 from .lead_verbs import task_overrides
-from .orders import order_row
+from .orders import order_row, order_uses_subcluster
 
 STAGES = ("commands", "limits", "selftest", "verification", "fuse", "hold", "starting",
           "guards", "pauses", "reconcile",
@@ -167,12 +168,14 @@ GUARD_UNAVAILABLE = "guard_unavailable"
 #: A vendor's session start found no verdict of its check (agy's self-test: a guard change, an
 #: agy update) and paused the order for good (`agy_unverified`); while that verdict is to come
 #: the pause is this one, which the supervisor lifts on a pass (`stage_verification`)
-UNVERIFIED, VERIFYING = "agy_unverified", "agy_verifying"
+UNVERIFIED, SUBCLUSTER_UNVERIFIED, VERIFYING = (
+    "agy_unverified", "agy_subcluster_unverified", "agy_verifying",
+)
 #: The pause `supervisor stop-all` records: only the client's `resume` lifts it
 CLIENT_STOP = "client_stop"
 #: VerbError codes of `setup_clone` that no retry fixes: the order fails with the code
 SETUP_FATAL = ("bad_tracked_settings", "default_branch_mismatch", "clone_mismatch",
-               "no_default_branch", "bad_args")
+               "no_default_branch", "bad_base_sha", "bad_args")
 UNPAUSED = "The cluster was paused and is running again; continue where you were."
 NUDGE = ("The supervisor has seen no activity from you for {minutes} minutes. If you are "
          "stuck, ask (`cluster ask`); if you are done, deliver or end your turn.")
@@ -511,26 +514,39 @@ class Supervisor:
 
     # -- a vendor's own check (agy: its self-test) for an order that waits on it
 
+    def _verify_order(self, v: vendors.Vendor, o: sqlite3.Row, env: Mapping[str, str], *,
+                      start: bool) -> tuple[str, str | None, str]:
+        """Run base verification and, when `o` resolves any role to `allow_subcluster = True`,
+        subcluster verification too. Returns `(status, why, fail_rule)`."""
+        status, why = v.verification(env, start=start)
+        if status != "passed":
+            return status, why, f"{v.name}_unverified"
+        if order_uses_subcluster(o, self.rt.home):
+            sub_status, sub_why = v.verification(env, start=start, subcluster=True)
+            if sub_status != "passed":
+                return sub_status, sub_why, f"{v.name}_subcluster_unverified"
+        return "passed", None, f"{v.name}_unverified"
+
     def stage_verification(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """A session start that finds no verdict of its vendor's check (agy's self-test: a
         guard change, an agy update, of a running order) pauses the order for good
-        (`agy_unverified`), and only `_start` starts the check, for `starting` orders. So
-        each such pause is looked at once (its `since`): when the verdict is still to come
-        (`pending`), the pause becomes `agy_verifying`. That one waits for the check, started
-        here in the background (`verification(start=True)`: one at a time, never twice, a
-        retry only when due): a pass lifts it (`agy_verified`), a failure pauses the order for
-        good (`agy_unverified`, one `guard_refused` event naming why). A pause for a failure
-        known when it was made is left to `cluster resume`; nothing starts while either
-        lasts"""
+        (`agy_unverified` / `agy_subcluster_unverified`), and only `_start` starts the check,
+        for `starting` orders. So each such pause is looked at once (its `since`): when the
+        verdict is still to come (`pending`), the pause becomes `agy_verifying`. That one waits
+        for the check, started here in the background (`verification(start=True)`: one at a
+        time, never twice, a retry only when due): a pass lifts it (`agy_verified`), a failure
+        pauses the order for good (`agy_unverified` / `agy_subcluster_unverified`, one
+        `guard_refused` event naming why). A pause for a failure known when it was made is left
+        to `cluster resume`; nothing starts while either lasts"""
         env = os.environ if self.rt.env is None else self.rt.env
         out: dict[str, Any] = {}
         for o in _orders(conn, NON_TERMINAL_ORDER):
             oid, reason = o["order_id"], capply.pause_reason(conn, o)
             v = vendors.for_teardown(o)
-            if v is None or reason not in (UNVERIFIED, VERIFYING):
+            if v is None or reason not in (UNVERIFIED, SUBCLUSTER_UNVERIFIED, VERIFYING):
                 continue
             seen = capply.verification_key(oid)
-            if reason == UNVERIFIED:
+            if reason in (UNVERIFIED, SUBCLUSTER_UNVERIFIED):
                 h = capply.hold(conn, oid)
                 since = h.get("at") if h is not None else o["paused_at"]
                 if since is not None and qs.get(conn, seen) == since:
@@ -539,16 +555,16 @@ class Supervisor:
                     with db.write(conn):
                         qs.put(conn, seen, since)
                     continue
-                status, why = v.verification(env, start=self._guard_ok)
+                status, why, rule = self._verify_order(v, o, env, start=self._guard_ok)
                 with db.write(conn):
                     qs.put(conn, seen, since)
                     capply.set_pause_reason(conn, order_row(conn, oid), VERIFYING, now)
             else:
-                status, why = v.verification(env, start=self._guard_ok)
+                status, why, rule = self._verify_order(v, o, env, start=self._guard_ok)
             if status == "pending":
                 out[oid] = "waiting_verification"
             elif status != "passed":
-                out[oid] = self._unverified(conn, oid, UNVERIFIED, why or status, now)
+                out[oid] = self._unverified(conn, oid, rule, why or status, now)
             elif self._guard_ok:  # a failing hook self-test keeps every order paused
                 with db.write(conn):
                     capply.resume_order(conn, order_row(conn, oid), "agy_verified", now)
@@ -582,12 +598,12 @@ class Supervisor:
         if v is not None:
             # the vendor's own check (agy: its self-test), never run inside a session's start:
             # started in the background, the order waits; a failure pauses it
-            status, why = v.verification(os.environ if self.rt.env is None else self.rt.env,
-                                         start=True)
+            status, why, rule = self._verify_order(
+                v, o, os.environ if self.rt.env is None else self.rt.env, start=True)
             if status == "pending":
                 return "waiting_verification"
             if status != "passed":
-                return self._unverified(conn, oid, f"{v.name}_unverified", why or status, now)
+                return self._unverified(conn, oid, rule, why or status, now)
         attempts_key = _key(oid, "setup")
         try:
             clones.setup_clone(conn, oid, self.config.source(o), config=self.rt.claude_config,
@@ -619,9 +635,11 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
-                if exc.code == "agy_unverified":
-                    # the holder's own check failed (the verdict changed since the above):
-                    # it paused the order, no start is spent
+                if (exc.code in (UNVERIFIED, SUBCLUSTER_UNVERIFIED)
+                        or capply.is_paused(conn, order_row(conn, oid))):
+                    # the holder's own check failed and paused the order: no start is spent
+                    return {"paused": exc.code}
+                if self.stage_pauses(conn, now) and capply.is_paused(conn, order_row(conn, oid)):
                     return {"paused": exc.code}
                 held = note_start_failure(conn, oid, exc.code, exc.detail, now)
                 if held is not None:
@@ -1001,16 +1019,19 @@ class Supervisor:
         return questions.tick(conn, now)
 
     def stage_answers(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        """A parked worker gets its answer by resume, then the answer is marked delivered
-        (a lead reads its answers in `cluster wait`)"""
+        """Any idle or parked asker (lead included) gets its answer by resume, then the answer
+        is marked delivered, unless a fresh `cluster wait` heartbeat is active (which delivers
+        it via `waitverb.collect`)"""
         out: dict[str, Any] = {}
         for q in questions.undelivered_answers(conn):
             s = sessions.session_row(conn, q["asker_session_id"])
             o = order_row(conn, q["order_id"])
-            if (s["role"] == "lead" or s["state"] not in ("idle", "parked")
+            waiting = (s["waiting_since"] is not None
+                       and now - float(s["waiting_since"]) < waitverb.STALE_WAIT_S)
+            if (waiting or s["state"] not in ("idle", "parked") or not s["claude_session_id"]
                     or o["state"] not in ACTIVE or self._over(o["order_id"])
                     or limited(conn, o["order_id"], now)):
-                continue  # a working asker gets it once its turn ends
+                continue  # a working asker gets it once its turn ends; a live wait delivers it
             with self._timed(o["order_id"]):
                 # who decided, named plainly: a client answer never reads as the lead's
                 text = (f"Answer to your question {q['question_id']} from "
@@ -1018,7 +1039,7 @@ class Supervisor:
                 try:
                     sessions.resume(conn, s["session_id"], text, cluster_bin=self.rt.cluster_bin,
                                     env=self.rt.env,
-                                    config=self.rt.claude_config, home=self.rt.home)
+                                    config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, o["order_id"], exc, now)
                     out[q["question_id"]] = {"error": exc.code}
@@ -1103,7 +1124,8 @@ class Supervisor:
                     with self._timed(oid):
                         got = sessions.send(conn, s["session_id"], cluster_bin=self.rt.cluster_bin,
                                             env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
@@ -1111,7 +1133,8 @@ class Supervisor:
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
                             self._woken(conn, o, s)
                             got = ["items"]
                 except sessions.SessionError as exc:
@@ -1167,7 +1190,7 @@ class Supervisor:
                     with self._timed(oid):
                         sessions.resume(conn, s["session_id"], UNPAUSED,
                                         cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                        config=self.rt.claude_config, home=self.rt.home)
+                                        config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
                     out[s["session_id"]] = {"error": exc.code}
@@ -1246,7 +1269,7 @@ class Supervisor:
                     mark = {"at": s["stalled_at"]}
                 if not mark.get("nudged"):
                     minutes = max(1, int(orderwait.unpaused(
-                        conn, s["order_id"], float(s["last_hook_at"] or s["created_at"]), now)
+                        conn, s["order_id"], sessions.last_activity(conn, s), now)
                                          // 60))
                     qs.tell(conn, s["order_id"], NUDGE.format(minutes=minutes), now, to=sid)
                     mark["nudged"] = now

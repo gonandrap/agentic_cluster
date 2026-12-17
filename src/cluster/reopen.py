@@ -467,7 +467,7 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
     except (sessions.UsageLimit, sessions.AuthFailed, sessions.CliMissing):
         raise
     except (VerbError, OSError) as exc:  # busy, a stop that failed, a CLI error: try again
-        if getattr(exc, "error", None) == "agy_unverified":
+        if getattr(exc, "error", None) in PRE_SESSION_PAUSES:
             raise  # the holder's check paused the order: no reopen attempt spent
         return _count(conn, task_id, rec, f"resume failed: {getattr(exc, 'error', exc)}", now)
     with db.write(conn):
@@ -480,6 +480,10 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
     return {"resumed": sid, "reopens": rec.get("n")}
 
 
+#: Pre-session vendor gate pauses that halt a start or resume before any turn runs: never burn
+#: a role's respawn (`adapter.UNCOUNTED_LOSSES`) or a reopen attempt (`deliver`)
+PRE_SESSION_PAUSES = ("agy_unverified", "agy_subcluster_unverified", "codex_unverified",
+                      "codex_catalog_missing", "codex_still_running", "codex_tree_tampered")
 #: The reason on the `stalled` event of a reopen whose worker went idle with nothing new
 IDLE_REASON = "reopen_idle"
 #: Seconds a resumed reopen's worker may sit idle with no new commit before the lead is told

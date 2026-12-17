@@ -93,7 +93,7 @@ from . import (
 )
 from . import queuestate as qs
 from .errors import StateChanged, VerbError
-from .orders import order_row
+from .orders import base_sha_of, experiment_id_of, order_row
 from .queuestate import Ctx, Sessions, TickResult
 
 METHODS = ("auto", "squash", "merge", "local")
@@ -567,6 +567,8 @@ def _belongs(ctx: Ctx, task: sqlite3.Row, view: dict[str, Any], row: sqlite3.Row
         problems.append(f"its base is {base!r}, not {ctx.branch}")
     if head != _task_branch(ctx, task):
         problems.append(f"its head is {head!r}, not the task's branch {_task_branch(ctx, task)}")
+    if not ghcmd.same_repo(ctx.repo, view):
+        problems.append(f"its head is not a branch of {ctx.repo}")
     if row is not None and row["task_id"] not in (None, task["task_id"]):
         problems.append(f"it is recorded for task {row['task_id']}")
     other = ctx.conn.execute("SELECT task_id FROM tasks WHERE order_id = ? AND pr = ? AND"
@@ -1100,11 +1102,28 @@ def _ci(ctx: Ctx, task: sqlite3.Row, cur: dict[str, Any], view: dict[str, Any],
     return True
 
 
-def _review_brief(ctx: Ctx, number: int, head: str) -> str:
-    order = ctx.order()
-    test_cmd = order["test_cmd"]
-    return (f"Review PR #{number} into {ctx.branch} at {head}."
-            + (f" Tests: `{test_cmd}`." if test_cmd else ""))
+def _head_verified(ctx: Ctx, number: int, head: str) -> bool:
+    """True when hosted `ci_checks` and/or local `test_cmd` already passed on `head`."""
+    row = _pr_row(ctx, number)
+    if row is None or row["verified_sha"] != head:
+        return False
+    if row["ci_state"] in ("red", "timeout") or row["test_state"] in ("red", "timeout"):
+        return False
+    required = json.loads(ctx.order()["ci_checks"] or "[]")
+    hosted_ok = bool(required) and row["ci_state"] == "green"
+    local_ok = row["test_state"] == "green"
+    return hosted_ok or local_ok
+
+
+def _review_brief(ctx: Ctx, number: int, head: str, *, verified: bool | None = None) -> str:
+    if verified is None:
+        verified = _head_verified(ctx, number, head)
+    base = f"Review PR #{number} into {ctx.branch} at {head}."
+    if verified:
+        return (f"{base}\nCI/tests already passed on {head}; inspect diff and code only, "
+                "do not re-run the test suite.")
+    test_cmd = ctx.order()["test_cmd"]
+    return base + (f" Tests: `{test_cmd}`." if test_cmd else "")
 
 
 def _review(ctx: Ctx, task: sqlite3.Row, number: int, head: str) -> bool:
@@ -1537,6 +1556,95 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def _experiment_header(ctx: Ctx, order: sqlite3.Row) -> str:
+    """Metadata banner prepended to an experiment arm's draft final PR body"""
+    exp_id = experiment_id_of(order)
+    if exp_id is None:
+        return ""
+    arm_name = (ctx.order_id.removeprefix(f"{exp_id}--")
+                if ctx.order_id.startswith(f"{exp_id}--") else "-")
+    harness_label = order["bundle"] or "default"
+    if _has_table(ctx.conn, "experiment_arms"):
+        arm = ctx.conn.execute(
+            "SELECT arm_name, harness_spec_json FROM experiment_arms WHERE order_id = ?",
+            (ctx.order_id,),
+        ).fetchone()
+        if arm is not None:
+            if arm["arm_name"]:
+                arm_name = str(arm["arm_name"])
+            if arm["harness_spec_json"]:
+                try:
+                    spec = json.loads(arm["harness_spec_json"])
+                except ValueError:
+                    spec = None
+                if isinstance(spec, dict) and spec.get("label"):
+                    harness_label = str(spec["label"])
+    short_sha = qs.short(base_sha_of(order)) or "-"
+    return (f"Experiment: {exp_id} | Arm: {arm_name} | Harness: {harness_label} |"
+            f" Base SHA: {short_sha}\n\n")
+
+
+def _cache_experiment_diff_stat(ctx: Ctx, head_sha: str | None = None) -> None:
+    """Cache `{files_changed, insertions, deletions, head_sha}` on `experiment_arms` when the
+    clone and arm row exist (best-effort; never blocks final PR open/update)"""
+    order = ctx.order()
+    if experiment_id_of(order) is None or not _has_table(ctx.conn, "experiment_arms"):
+        return
+    arm = ctx.conn.execute(
+        "SELECT diff_stat_json FROM experiment_arms WHERE order_id = ?",
+        (ctx.order_id,),
+    ).fetchone()
+    if arm is None or not (ctx.clone / ".git").exists():
+        return
+    head = head_sha or qs.rev(ctx, qs.cluster_ref(ctx))
+    if not head:
+        return
+    base: str | None = None
+    for candidate in (order["synced_main_sha"], base_sha_of(order),
+                      f"refs/remotes/origin/{ctx.default_branch}"):
+        if candidate and gitcmd.run(
+            "rev-parse", "-q", "--verify", f"{candidate}^{{commit}}",
+            cwd=ctx.clone, check=False,
+        ).returncode == 0:
+            base = str(candidate)
+            break
+    if base is None:
+        return
+    try:
+        out = gitcmd.out("diff", "--numstat", f"{base}...{head}", cwd=ctx.clone)
+    except gitcmd.GitError:
+        return
+    files_changed = insertions = deletions = 0
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        files_changed += 1
+        if parts[0].isdigit():
+            insertions += int(parts[0])
+        if parts[1].isdigit():
+            deletions += int(parts[1])
+    payload = json.dumps({
+        "files_changed": files_changed,
+        "insertions": insertions,
+        "deletions": deletions,
+        "head_sha": head,
+    }, sort_keys=True)
+    if arm["diff_stat_json"] == payload:
+        return
+    with db.write(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE experiment_arms SET diff_stat_json = ? WHERE order_id = ?",
+            (payload, ctx.order_id),
+        )
+
+
 def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
     """Title (one line) and body, within GitHub's limits"""
     order = ctx.order()
@@ -1554,7 +1662,8 @@ def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
     if handled:
         footer = ("\n\n**Client feedback handled:**\n" + "\n".join(
             _clip(h, 2000) for h in handled)) + footer
-    body = _clip(_summary(ctx), BODY_MAX - len(footer)) + footer
+    header = _experiment_header(ctx, order)
+    body = header + _clip(_summary(ctx), max(0, BODY_MAX - len(header) - len(footer))) + footer
     return _clip(title, TITLE_MAX), body
 
 
@@ -1576,8 +1685,11 @@ def _main_pr(ctx: Ctx) -> int | None:
         qs.store(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"),
                  {"action": "create", "at": ctx.now})
         qs.checkpoint("final.create")
-        ghcmd.run(["pr", "create", f"--base={ctx.default_branch}", f"--head={ctx.branch}",
-                   f"--title={title}", f"--body-file={_body_file(ctx, body)}"], repo=ctx.repo)
+        create_args = ["pr", "create", f"--base={ctx.default_branch}", f"--head={ctx.branch}",
+                       f"--title={title}", f"--body-file={_body_file(ctx, body)}"]
+        if experiment_id_of(order) is not None:
+            create_args.append("--draft")
+        ghcmd.run(create_args, repo=ctx.repo)
         qs.checkpoint("final.created")
         found = ghcmd.list_prs(ctx.repo, head=ctx.branch, base=ctx.default_branch)
         if not found:
@@ -1589,6 +1701,7 @@ def _main_pr(ctx: Ctx) -> int | None:
         ctx.conn.execute("UPDATE orders SET main_pr = ?, updated_at = ? WHERE order_id = ?",
                          (number, ctx.now, ctx.order_id))
         qs.put(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"), None)
+    _cache_experiment_diff_stat(ctx)
     return number
 
 
@@ -1624,6 +1737,8 @@ def _finish(ctx: Ctx) -> None:
     # one read of the PR per tick at most, and while its CI is pending one per
     # `finish_poll_s` (`_final_due`); the read before the sync is reused after it
     view = None if known is None else _final_view(ctx, "finishing", int(known))
+    if known is not None and ctx.order()["main_pr"] is None:
+        return  # not the cluster's PR (`_drop_foreign_main_pr`): its own is opened next tick
     if view is not None and _main_pr_settled(ctx, view):
         return
     if view is None and _read_owed(ctx):
@@ -1649,6 +1764,7 @@ def _finish(ctx: Ctx) -> None:
         ctx.did(f"PR #{number}: title and body updated")
     row = _ensure_pr_row(ctx, number, None, view, None)
     cluster_sha = qs.rev(ctx, qs.cluster_ref(ctx))
+    _cache_experiment_diff_stat(ctx, cluster_sha)
     if view.get("headRefOid") != cluster_sha:
         ctx.wait(ctx.order_id, "the PR to the default branch has not caught up with the branch")
         return
@@ -1765,7 +1881,8 @@ def _red_watch(ctx: Ctx) -> None:
         return  # completed or ended since it was read: the watch is gone, stays gone
     view = _counted_view(ctx, "running", "interval", number, ghcmd.PR_FIELDS)
     head = view.get("headRefOid")
-    if view.get("state") != "OPEN" or not head or head != local:
+    if (view.get("state") != "OPEN" or not head or head != local
+            or not ghcmd.same_repo(ctx.repo, view)):
         return
     rollup = view.get("statusCheckRollup")
     states = ghcmd.check_states(rollup)
@@ -1994,6 +2111,9 @@ def _final_view(ctx: Ctx, state: str, number: int, *, fields: str = ghcmd.PR_FIE
             raise
         raise ghcmd.GhError(["pr", "view", str(number)], 1, "",
                             f"reading the PR failed: {type(exc).__name__}: {exc}") from exc
+    if not ghcmd.same_repo(ctx.repo, view):
+        _drop_foreign_main_pr(ctx, state, number)
+        return None
     rec = qs.get(ctx.conn, k) or {}
     entered = _entered_at(ctx, state)
     same = (rec.get("state") == state and rec.get("pr") == number
@@ -2050,11 +2170,32 @@ def _final_pending(ctx: Ctx, detail: str) -> None:
         qs.store(ctx.conn, k, {**rec, "pending": True, "detail": detail})
 
 
+def _drop_foreign_main_pr(ctx: Ctx, state: str, number: int) -> None:
+    """The recorded PR to the default branch has its head outside the repository (a fork's
+    same-named branch, adopted before `ghcmd.list_prs` left those out): forget it, never act
+    on its state, and from `ready_for_main` go back to `finishing`, which opens the cluster's
+    own PR"""
+    with db.write(ctx.conn):
+        order = ctx.order()
+        if order["main_pr"] is None or int(order["main_pr"]) != number:
+            return
+        ctx.conn.execute("UPDATE orders SET main_pr = NULL, updated_at = ? WHERE order_id = ?",
+                         (ctx.now, ctx.order_id))
+        qs.put(ctx.conn, _final_key(ctx), None)
+        if state == "ready_for_main" and order["state"] == "ready_for_main":
+            machines.move_order(ctx.conn, ctx.order_id, "ready_for_main", "finishing",
+                                reason="foreign_pr", now=ctx.now)
+    ctx.did(f"PR #{number}: its head is not a branch of {ctx.repo}; not the cluster's PR")
+
+
 def _main_pr_settled(ctx: Ctx, view: dict[str, Any] | None = None) -> bool:
-    """The user merged or closed the PR to the default branch: record it; True if so"""
+    """The user merged or closed the PR to the default branch: record it; True if so. A PR
+    whose head is not a branch of the repository settles nothing"""
     order = ctx.order()
     number = int(order["main_pr"])
     view = view or ghcmd.view(ctx.repo, number, "number,state,url,mergeCommit,headRefOid")
+    if not ghcmd.same_repo(ctx.repo, view):
+        return False
     state = view.get("state")
     if state not in ("MERGED", "CLOSED"):
         return False
@@ -2085,6 +2226,8 @@ def _ready_step(ctx: Ctx) -> None:
     the interval elapsed); the default branch's own watch (fetch, merge-tree) runs every tick"""
     view = _final_view(ctx, "ready_for_main", int(ctx.order()["main_pr"]),
                        fields=SETTLE_FIELDS)
+    if ctx.order()["state"] != "ready_for_main":
+        return  # not the cluster's PR (`_drop_foreign_main_pr`): back to `finishing`
     if view is not None and _main_pr_settled(ctx, view):
         return
     if view is None and _read_owed(ctx):

@@ -68,10 +68,11 @@ def _real(path: Path | str) -> str:
 
 
 def _under_clusters(path: str, home: Path | None) -> str:
-    root = _real(layout.clusters_dir(home))
-    if os.path.commonpath([root, path]) != root or path == root:
-        raise VerbError("bad_args", detail=f"not a cluster directory: {path}")
-    return path
+    roots = (_real(layout.clusters_dir(home)), _real(layout.home_dir(home) / "experiments"))
+    for root in roots:
+        if os.path.commonpath([root, path]) == root and path != root:
+            return path
+    raise VerbError("bad_args", detail=f"not a cluster directory: {path}")
 
 
 @contextlib.contextmanager

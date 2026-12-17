@@ -26,6 +26,9 @@ class Claude(Vendor):
     name = "claude"
     cli = "claude"
     efforts = harness.EFFORTS
+    explicit_cache_write = True
+    supports_subcluster = True
+    subagent_cost_mode = "separate_jsonl"
 
     def check_model(self, model: str) -> bool:
         from .. import sessions

@@ -91,6 +91,7 @@ from . import (
     units,
     whyheld,
 )
+from . import queuestate as qs
 from .build import DIST, installed  # noqa: F401 - re-exported
 
 _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
@@ -147,11 +148,13 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
     out["owner_waits"] = None
     out["gh_reads"] = None
     out["final_read_failing"] = None
+    out["local_tests"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _waits(out, path, loop, ts)
-        problems += _stalls(out, path, loop, ts)
+        problems += _stalls(out, path, root, loop, ts)
         problems += _gh_reads(out, path, ts)
         problems += _read_failing(out, path)
+        problems += _local_tests(out, path, root, ts)
     out["problems"] = problems
     return out
 
@@ -331,7 +334,86 @@ def _waits(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> l
     return [w["detail"] for w in waits]
 
 
-def _stalls(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> list[str]:
+def _format_activity(act: Mapping[str, Any], now: float) -> str:
+    """Concise non-secret phase summary for stall diagnostic lines"""
+    phase = str(act.get("phase") or "")
+    if not phase:
+        return ""
+    parts: list[str] = []
+    tool = act.get("active_tool")
+    tool_since = act.get("active_tool_since")
+    if phase == "running_tool" and isinstance(tool, str) and tool:
+        if isinstance(tool_since, int | float) and not isinstance(tool_since, bool):
+            tool_m = int(max(0.0, now - float(tool_since)) // 60)
+            parts.append(f"phase running_tool: {tool} {tool_m}m")
+        else:
+            parts.append(f"phase running_tool: {tool}")
+    else:
+        parts.append(f"phase {phase}")
+    last_prog = act.get("last_progress_at")
+    if isinstance(last_prog, int | float) and not isinstance(last_prog, bool):
+        silent_m = int(max(0.0, now - float(last_prog)) // 60)
+        if phase != "running_tool" or tool_since is None:
+            parts.append(f"silent {silent_m}m")
+    recoveries = act.get("silent_recoveries")
+    if isinstance(recoveries, int) and not isinstance(recoveries, bool) and recoveries > 0:
+        parts.append(f"recoveries {recoveries}")
+    return ", ".join(parts)
+
+
+def _enrich_stall_activity(conn: sqlite3.Connection, root: Path,
+                           found: list[dict[str, Any]], ts: float) -> None:
+    """Attach safe live holder phase metadata to stalled orders' sessions and diagnostic lines"""
+    if not found:
+        return
+    marks = ", ".join("?" for _ in qs.LIVE_SESSION)
+    for s in found:
+        oid = s["order_id"]
+        order = conn.execute("SELECT cluster_id FROM orders WHERE order_id = ?", (oid,)).fetchone()
+        if order is None:
+            continue
+        cid = order["cluster_id"]
+        rows = conn.execute(
+            f"SELECT * FROM sessions WHERE order_id = ? AND state IN ({marks})"
+            " ORDER BY created_at", (oid, *qs.LIVE_SESSION)).fetchall()
+        by_sid: dict[str, tuple[sqlite3.Row, dict[str, Any] | None]] = {}
+        for row in rows:
+            vendor = row["vendor"] if "vendor" in row.keys() else "claude"
+            act = None
+            if vendor == "agy":
+                from .vendors import agy
+
+                act = agy.session_activity(root, cid, row["session_id"])
+            by_sid[row["session_id"]] = (row, act)
+        wait_sids: set[str] = set()
+        for w in s.get("waiting_on") or []:
+            sid = w.get("session_id")
+            if isinstance(sid, str):
+                wait_sids.add(sid)
+                if sid in by_sid and by_sid[sid][1] is not None:
+                    w["activity"] = by_sid[sid][1]
+        diag_sessions: list[dict[str, Any]] = []
+        diag_parts: list[str] = []
+        for sid, (row, act) in by_sid.items():
+            if act is None:
+                continue
+            if row["state"] != "working" and act["phase"] == "idle" and sid not in wait_sids:
+                continue
+            since = row["last_hook_at"] or row["last_turn_at"] or row["created_at"]
+            age_m = int(max(0.0, ts - float(since)) // 60) if since is not None else 0
+            phase_text = _format_activity(act, ts)
+            diag_sessions.append({
+                "session_id": sid, "role": row["role"], "state": row["state"],
+                "minutes": age_m, "activity": act,
+            })
+            diag_parts.append(f"{sid} ({row['state']} {age_m}m, {phase_text})")
+        if diag_sessions:
+            s["sessions"] = diag_sessions
+            s["detail"] = f"{s['detail']}; sessions: {', '.join(diag_parts)}"
+
+
+def _stalls(out: dict[str, Any], path: Any, root: Path, loop: dict[str, Any],
+            ts: float) -> list[str]:
     """`stalls`: live orders, not paused, with no progress for `stall_minutes` of unpaused
     time, each with what it waits on (`stalls.stalls`, read-only), one problem line each;
     never raised"""
@@ -342,6 +424,7 @@ def _stalls(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> 
     conn.row_factory = sqlite3.Row
     try:
         found = stalls.stalls(conn, stalls.threshold_s(loop), now=ts)
+        _enrich_stall_activity(conn, root, found, ts)
         owners = stalls.owner_waits(conn, ts)
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         return [f"stalls unreadable: {type(exc).__name__}: {exc}"]
@@ -404,6 +487,55 @@ def _read_failing(out: dict[str, Any], path: Any) -> list[str]:
     return problems
 
 
+def _local_tests(out: dict[str, Any], path: Any, root: Path, ts: float) -> list[str]:
+    """`local_tests`: active or `ci_timeout`-paused local test runs on live orders with
+    `local_tests` enabled (bounded log tail, CLI doctor only, read-only); never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"local tests unreadable: {type(exc).__name__}: {exc}"]
+    conn.row_factory = sqlite3.Row
+    found: list[dict[str, Any]] = []
+    problems: list[str] = []
+    try:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key LIKE 'queue/%/local_tests'"
+                            " ORDER BY key").fetchall()
+        for k, raw in rows:
+            try:
+                enabled = bool(json.loads(raw))
+            except (TypeError, ValueError):
+                continue
+            if not enabled:
+                continue
+            oid = k.split("/")[1]
+            order = conn.execute("SELECT state FROM orders WHERE order_id = ?", (oid,)).fetchone()
+            if order is None or order["state"] not in ("starting", "running", "paused",
+                                                       "finishing"):
+                continue
+            active = qs.get(conn, qs.key(oid, "tests"))
+            paused = qs.ci_timeout_prs(conn, oid)
+            if not active and not paused:
+                continue
+            run = qs.local_test_run(conn, oid, now=ts, cluster_home=root)
+            if run is None:
+                continue
+            found.append({"order_id": oid, **run})
+            if paused or run["state"] in ("timeout", "red"):
+                elapsed = (f" ({int(run['elapsed_s'])}s)"
+                           if run.get("elapsed_s") is not None else "")
+                last_line = next((ln.strip() for ln in reversed(run["tail"].splitlines())
+                                  if ln.strip()), "")
+                suffix = f": {last_line[:160]}" if last_line else ""
+                problems.append(
+                    f"order {oid}: PR #{run['pr']} local tests {run['state']}{elapsed}{suffix}")
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        return [f"local tests unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    out["local_tests"] = found
+    return problems
+
+
 def _when(age: float | None) -> str:
     return "never" if age is None else f"{age:.0f} s ago"
 
@@ -433,6 +565,12 @@ def render(r: dict[str, Any]) -> str:
         else f"{v['cli']} not on PATH" if v["available"]
         else "not available yet" + (f" ({v['cli']} at {v['path']})" if v["found"] else ""))
         for v in r.get("vendors") or []]
+    for t in r.get("local_tests") or []:
+        elapsed = f" {int(t['elapsed_s'])}s" if t.get("elapsed_s") is not None else ""
+        lines.append(f"local tests {t['order_id']} PR #{t['pr']} {qs.short(t.get('sha'))}"
+                     f" {t['state']}{elapsed}")
+        for tl in (t.get("tail") or "").splitlines():
+            lines.append(f"            {tl}")
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)
 

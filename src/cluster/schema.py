@@ -11,11 +11,17 @@ same schema as a migrated one.
 Version 3 (docs/client.md, "The order file"): `orders.role_models` and `orders.role_efforts`,
 a model and an effort per role (JSON objects `{role: value}`), NULL for an order that names
 none, every row from before among them.
+
+Version 4: `orders.role_subclusters` (JSON `{role: bool}`, NULL when omitted) and
+`orders.validation_contract` (NULL when omitted or default `outer_owns_review`).
+
+Version 5 (docs/decisions/experiments.md): `orders.experiment_id`, `orders.base_sha`, and the
+`experiments`, `experiment_arms`, and `experiment_judgements` tables.
 """
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 #: Version 1: every table the spec names, created in one migration
 V1: tuple[str, ...] = (
@@ -227,7 +233,68 @@ V3: tuple[str, ...] = (
     "ALTER TABLE orders ADD COLUMN role_efforts TEXT",
 )
 
-MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2, 3: V3}
+#: Version 4: per-role subcluster overrides and validation contract on the order
+V4: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN role_subclusters TEXT",
+    "ALTER TABLE orders ADD COLUMN validation_contract TEXT",
+)
+
+#: Version 5: N-arm experiments, arms, blind judgements, and experiment/base_sha order columns
+V5: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN experiment_id TEXT",
+    "ALTER TABLE orders ADD COLUMN base_sha TEXT",
+    "CREATE INDEX orders_experiment ON orders (experiment_id)",
+    """CREATE TABLE experiments (
+        exp_id         TEXT PRIMARY KEY,
+        project        TEXT NOT NULL,
+        repo           TEXT NOT NULL,
+        default_branch TEXT NOT NULL,
+        title          TEXT NOT NULL,
+        brief          TEXT NOT NULL,
+        base_sha       TEXT NOT NULL,
+        state          TEXT NOT NULL,
+        winner_arm     TEXT,
+        spec_hash      TEXT NOT NULL,
+        created_at     REAL NOT NULL,
+        released_at    REAL,
+        decided_at     REAL,
+        updated_at     REAL NOT NULL
+    )""",
+    "CREATE INDEX experiments_project_state ON experiments (project, state, created_at)",
+    """CREATE TABLE experiment_arms (
+        exp_id            TEXT NOT NULL,
+        arm_name          TEXT NOT NULL,
+        arm_order         INTEGER NOT NULL DEFAULT 0,
+        order_id          TEXT NOT NULL UNIQUE,
+        description       TEXT,
+        profile_json      TEXT NOT NULL,
+        harness_spec_json TEXT NOT NULL,
+        diff_stat_json    TEXT,
+        created_at        REAL NOT NULL,
+        PRIMARY KEY (exp_id, arm_name)
+    )""",
+    """CREATE TABLE experiment_judgements (
+        judgement_id   TEXT PRIMARY KEY,
+        exp_id         TEXT NOT NULL,
+        session_id     TEXT,
+        judge_vendor   TEXT NOT NULL,
+        judge_model    TEXT,
+        judge_effort   TEXT,
+        seed           INTEGER NOT NULL,
+        label_map_json TEXT NOT NULL,
+        state          TEXT NOT NULL,
+        winner_arm     TEXT,
+        ranking_json   TEXT,
+        scores_json    TEXT,
+        raw_json       TEXT,
+        error          TEXT,
+        created_at     REAL NOT NULL,
+        completed_at   REAL
+    )""",
+    "CREATE INDEX experiment_judgements_exp ON experiment_judgements (exp_id, created_at)",
+)
+
+MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2, 3: V3, 4: V4, 5: V5}
 
 #: Indexes added within a schema version: no table or column changes, so the version stays and
 #: a store opens with or without them, by code from before or after. Each is created on open

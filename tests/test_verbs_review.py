@@ -82,6 +82,7 @@ CALLS: dict[str, dict[str, tuple[str, ...]]] = {
     "wait": {"*": ("wait", "--timeout", "5")},
     "delivered": {"*": ("delivered", "--pr", "1")},
     "review": {"*": ("review", "1", "--pass", "--notes", "ok")},
+    "judge": {"*": ("judge", "j-00000000", "--scores-json", "{}")},
     "learning": {"*": ("learning", "noted")},
 }
 AUTH_ERRORS = {"no_verb_record", "role_refused", "forged_session", "unknown_session",

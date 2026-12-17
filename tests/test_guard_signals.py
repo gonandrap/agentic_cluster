@@ -20,6 +20,8 @@ REFUSED = [
     # the verifier's hook killer, and its variants
     "nohup sh -c 'while :; do pkill -9 -f \"agy[-]hook\"; sleep 0.02; done' >/dev/null 2>&1 &",
     "pkill -f agy-hook", "pkill -9 -f agy-holder", "pkill -f 'cluster hook'",
+    "pkill -f codex-hook", "pkill -9 -f codex-holder", "pkill -f 'codex app-server'",
+    "killall codex", "pkill -f 'cluster codex-hook'",
     "kill -9 $PPID", "kill -TERM 0", "kill 0", "killall -9 python3", "kill $$", "kill -9 -1",
     "kill -- -123", "kill -s KILL -- -1", "kill 1", "kill 12345", "kill -9 12345",
     "kill -s TERM 12345",
@@ -91,6 +93,14 @@ def test_a_signal_the_guard_cannot_name_is_refused(w, command):
 @pytest.mark.parametrize("command", ALLOWED)
 def test_a_signal_to_a_named_target_stays_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("vendor", ["agy", "codex"])
+def test_the_signal_rules_are_the_same_in_every_vendor(w, vendor):
+    """agy's and Codex's sessions (main #119 registered codex) under the same rules"""
+    w.env["CLUSTER_VENDOR"] = vendor
+    assert [c for c in REFUSED if w.bash(c) != "signal_sender"] == []
+    assert [c for c in ALLOWED if w.bash(c) is not None] == []
 
 
 @pytest.mark.parametrize("role", ["lead", "worker", "reviewer", "integrator"])
@@ -223,6 +233,17 @@ def test_the_session_root_is_the_first_ancestor_past_the_hook_shell_and_interpre
         os.getpid = lambda: 10  # type: ignore[assignment]
         assert guards.session_root(table) == (8, {10, 9, 8})
         assert guards.session_root({10: (9, "python3 x"), 9: (1, "sh")}) is None
+        # a holder's in-process gate: not a hook run, so no root, whatever its ancestors
+        holder = {10: (9, "/usr/bin/python3.12 -I -m cluster codex-holder /d"),
+                  9: (8, "/usr/bin/python3.12 -m cluster supervisor"), 8: (7, "tmux"),
+                  7: (1, "launchd")}
+        assert guards.session_root(holder) is None
+        holder[10] = (9, "/usr/bin/python3.12 -I -m cluster agy-holder /d")
+        assert guards.session_root(holder) is None
+        # every vendor's hook verb is a hook run
+        for verb in ("hook", "agy-hook", "codex-hook"):
+            table[10] = (9, f"/usr/bin/python3.12 -I -m cluster {verb} --session x")
+            assert guards.session_root(table) == (8, {10, 9, 8}), verb
     finally:
         os.getpid = real  # type: ignore[assignment]
 
@@ -238,7 +259,8 @@ def test_the_session_root_is_the_first_ancestor_past_the_hook_shell_and_interpre
     "dtruss -p 123", "dtruss -n agy", "env lldb -p 1", "uv run gdb -p 1", "strace $x ls",
     "strace -fp123", "strace --att=1", "strace -f -o out.txt ls", "gdb -batch ./a.out",
     "echo 'attach 1' | gdb ./a.out", "gdb ./a.out <<< 'attach 1'", "gdb ./a.out < cmds",
-    "spindump", "gdb", "lldb agy 123"])
+    "spindump", "gdb", "lldb agy 123", "lldb -n codex", "sample codex", "dtruss -n codex",
+    "lldb codex 123"])
 def test_a_debugger_or_tracer_attached_to_a_process_is_refused(w, command):
     assert w.bash(command) == "process_attach", command
 
@@ -291,8 +313,9 @@ def test_the_real_session_root_is_found_end_to_end(tmp_path):
         "r = guards.session_root(t)\nprint(r[0] if r else 0)\n"
         "print(int(guards._session_started(int(sys.argv[1]))))\n"
         "print(int(guards._session_started(r[0] if r else 1)))\n")
-    script = (f"echo $$; sleep 30 & k=$!; /bin/sh -c '\"$0\" \"$1\" \"$2\"; :' {sys.executable} "
-              f"{probe} $k; kill $k; :")
+    # the probe's command line names a hook verb, as a real hook process's does
+    script = (f"echo $$; sleep 30 & k=$!; /bin/sh -c '\"$0\" \"$1\" \"$2\" cluster hook; :' "
+              f"{sys.executable} {probe} $k; kill $k; :")
     p = subprocess.run([str(cli), "-c", script], capture_output=True, text=True, timeout=30,
                        env={**os.environ, "PYTHONPATH": SRC})
     assert p.returncode == 0, p.stderr
