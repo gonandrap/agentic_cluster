@@ -111,9 +111,29 @@ def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict
     return {}
 
 
+def _record_in_tx(conn: sqlite3.Connection, verb: str, command_id: str, args: dict[str, Any],
+                  now: float) -> dict[str, Any]:
+    """Validate and record a mode-A command inside the caller's active `db.write(conn)`"""
+    db.require_write(conn)
+    digest = idempotency.command_hash(verb, args)
+    row = conn.execute("SELECT * FROM commands WHERE command_id = ?", (command_id,)).fetchone()
+    if row is not None:
+        if row["args_hash"] != digest:
+            raise VerbError("command_id_reused", command_id=command_id)
+        return idempotency._replay(row)
+    _validate(conn, verb, args)
+    row = idempotency.record_command(conn, command_id=command_id, verb=verb, mode="A",
+                                     args=args, digest=digest, order_id=args.get("order_id"),
+                                     now=now)
+    return {"ok": True, "contract": CONTRACT, **idempotency.command_view(row)}
+
+
 def record(conn: sqlite3.Connection, verb: str, command_id: str, args: dict[str, Any],
            now: float | None = None) -> dict[str, Any]:
-    """Validate an A verb against the store, then record it `pending` (idempotent)"""
+    """Validate an A verb against the store, then record it `pending` (idempotent).
+    When called inside an active `db.write(conn)` transaction, shares that transaction"""
+    if conn.in_transaction:
+        return _record_in_tx(conn, verb, command_id, args, db.now() if now is None else now)
     return idempotency.run(conn, command_id=command_id, verb=verb, mode="A", args=args,
                            order_id=args.get("order_id"),
                            apply=lambda: _validate(conn, verb, args), now=now)
