@@ -520,6 +520,22 @@ def test_judge_guard_confinement_allows_own_tree_and_inputs_and_blocks_everythin
         r_grep = guards.decide("Grep", {"pattern": "x", "path": dir_p}, ctx)
         assert r_grep.refusal is not None and r_grep.refusal.rule == "cluster_home", dir_p
 
+    # Relative Glob traversal patterns cannot escape tree/ or inputs/
+    assert guards.decide("Glob", {"pattern": "**/*.py"}, ctx).refusal is None
+    assert guards.decide("Glob", {"pattern": "../inputs/*.patch"}, ctx).refusal is None
+    for glob_input, want_rule in [
+        ({"pattern": "../../../../../clusters/*"}, "cluster_home"),
+        ({"pattern": "../settings/*"}, "cluster_home"),
+        ({"path": ".", "pattern": "../../../../../cluster.db"}, "cluster_home"),
+        ({"path": "../inputs", "pattern": "../../j-99999999/inputs/*"}, "cluster_home"),
+        ({"pattern": "**/../settings/*"}, "cluster_home"),
+        ({"pattern": "../../../../../agy/**"}, "vendor_dir"),
+    ]:
+        r_glob = guards.decide("Glob", glob_input, ctx)
+        assert r_glob.refusal is not None and r_glob.refusal.rule == want_rule, (
+            glob_input, r_glob.refusal
+        )
+
     # Symlink inside tree/ pointing to cluster.db is refused
     evil_link = tree / "link.db"
     evil_link.symlink_to(cluster_home / "cluster.db")
@@ -589,6 +605,58 @@ def test_judge_branch_rejected_for_non_reviewer_role(cluster_home, tmp_path):
     }
     with pytest.raises(guards.IdentityError):
         guards.context(env)
+
+
+def test_non_judge_session_can_read_only_its_own_overflow_prompt_file(cluster_home, tmp_path):
+    """Regression: READ_TOOLS `cluster_home` check must exempt a non-judge session's own
+    overflow prompt file (`sessions._prompt_arg`: `<ch>/clusters/<cid>/prompts/<sid>.md`),
+    while refusing other sessions' prompts, symlinks, and all prompts for blind judges."""
+    cid, sid, other_sid = "k-0000000a", "s-00000001", "s-00000002"
+    wt = cluster_home / "clusters" / cid / "wt" / "t-0000000b"
+    prompts_dir = cluster_home / "clusters" / cid / "prompts"
+    wt.mkdir(parents=True)
+    prompts_dir.mkdir(parents=True)
+    own_p = prompts_dir / f"{sid}.md"
+    other_p = prompts_dir / f"{other_sid}.md"
+    own_p.write_text("full instructions\n")
+    other_p.write_text("someone else's instructions\n")
+    (cluster_home / "cluster.db").write_text("")
+
+    worker_ctx = guards.context({
+        "CLUSTER_ROLE": "worker",
+        "CLUSTER_SESSION": sid,
+        "CLUSTER_HOME": str(cluster_home),
+        "CLUSTER_BRANCH": f"work/{cid}/t-0000000b",
+        "HOME": str(tmp_path / "userhome"),
+    }, str(wt))
+
+    # Own prompt file via Read is allowed (on disk and via synthetic non-existent path)
+    assert guards.decide("Read", {"file_path": str(own_p)}, worker_ctx).refusal is None
+    synth_ctx = guards.context({
+        "CLUSTER_ROLE": "worker",
+        "CLUSTER_SESSION": sid,
+        "CLUSTER_HOME": "/home/u/.cluster",
+        "CLUSTER_BRANCH": f"work/{cid}/t-0000000b",
+        "HOME": "/home/u",
+    }, f"/home/u/.cluster/clusters/{cid}/wt/t-0000000b")
+    assert guards.decide(
+        "Read", {"file_path": f"/home/u/.cluster/clusters/{cid}/prompts/{sid}.md"}, synth_ctx
+    ).refusal is None
+
+    # Another session's prompt file is still refused
+    r_other = guards.decide("Read", {"file_path": str(other_p)}, worker_ctx)
+    assert r_other.refusal is not None and r_other.refusal.rule == "cluster_home"
+
+    # Symlink at own prompt path pointing to cluster.db is refused
+    own_p.unlink()
+    own_p.symlink_to(cluster_home / "cluster.db")
+    r_sym = guards.decide("Read", {"file_path": str(own_p)}, worker_ctx)
+    assert r_sym.refusal is not None and r_sym.refusal.rule == "cluster_home"
+
+    # Blind judge is refused reading any clusters/*/prompts/* file
+    j_ctx = _judge_ctx(cluster_home, tmp_path)
+    r_judge = guards.decide("Read", {"file_path": str(other_p)}, j_ctx)
+    assert r_judge.refusal is not None and r_judge.refusal.rule == "cluster_home"
 
 
 def test_judge_pre_tool_use_hook_allows_inputs_and_records_judge_verb(

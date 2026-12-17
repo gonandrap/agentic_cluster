@@ -533,6 +533,33 @@ def own_output(path: str, ctx: Context) -> bool:
     return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
 
 
+def own_prompt(path: str, ctx: Context) -> bool:
+    """`path`, as a Read gives it, is a non-judge session's own overflow prompt file
+    (`sessions.prompt_path`: `<cluster_home>/clusters/<cluster_id>/prompts/<session_id>.md`).
+    Exact canonical absolute path only (no `..`, `.`, `//`, `~`, case variant); when present on
+    disk it must not traverse a symlink below the cluster home and must be a single-link regular
+    file owned by the user."""
+    if ctx.is_judge or not ctx.cluster_id or not ctx.session or _norm(path) != path:
+        return False
+    if not (_CLUSTER_ID.fullmatch(ctx.cluster_id) and _SESSION_ID.fullmatch(ctx.session)):
+        return False
+    rel = f"clusters/{ctx.cluster_id}/prompts/{ctx.session}.md"
+    ch = ctx.cluster_home
+    real_ch = _place_realpath(ch)
+    for home in dict.fromkeys((ch, real_ch)):
+        if path == f"{home}/{rel}":
+            if _realpath(path) != f"{real_ch}/{rel}":
+                return False
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
+    return False
+
+
 #: The patch format's markers, exactly (Codex 0.174.0's `apply_patch` grammar, the one its
 #: tool description gives the model). Codex's own parser is more lenient (it trims a line
 #: before matching a marker): every form other than this one is refused, never read
@@ -4729,51 +4756,76 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
         rule = _tool_path_rule(path, ctx, write=True)
         return Decision(Refusal(rule, tool_name) if rule else None)
     if tool_name in READ_TOOLS:
+        glob_base = ctx.cwd
+        if tool_name == "Glob":
+            bp_raw = tool_input.get("path")
+            if isinstance(bp_raw, str) and bp_raw:
+                bp = ctx.home + bp_raw[1:] if bp_raw.startswith("~") else bp_raw
+                glob_base = _norm(bp if bp.startswith("/") else f"{ctx.cwd}/{bp}")
         for key in ("file_path", "path", "notebook_path", "pattern"):
             value = tool_input.get(key)
             if isinstance(value, str) and value:
-                if key == "pattern" and not value.startswith(("/", "~")):
+                if key == "pattern" and tool_name != "Glob" and not value.startswith(("/", "~")):
                     continue
-                if tool_name == "Read" and key == "file_path" and own_output(value, ctx):
+                if tool_name == "Read" and key == "file_path" and (
+                        own_output(value, ctx) or own_prompt(value, ctx)):
                     continue
-                value = ctx.home + value[1:] if value.startswith("~") else value
-                raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
-                p = _norm(raw)
-                bare = _realpath(raw if not any(c in raw for c in "*?[") else p)
-                # as written, where it really is, and that real path in the rules' names and
-                # in the guarded places' names (a config dir given through a link)
-                forms = (p, _mapped(bare, ctx.real_roots), bare, _mapped(bare, ctx.guarded_real))
-                if any(_credentials(x, ctx) for x in forms):
-                    return Decision(Refusal("credentials", tool_name))
-                # a glob reaches whatever lies under its literal prefix (and that prefix's
-                # real path); Grep and Glob recurse, so a directory above the transcripts
-                # reaches them too. Compared folded: a deny check
-                cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
-                prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
-                real_prefix = _realpath(prefix)
-                prefixes = {_fold(x) for x in (prefix, real_prefix,
-                                               _mapped(real_prefix, ctx.real_roots),
-                                               _mapped(real_prefix, ctx.guarded_real))}
-                folded = {_fold(x) for x in forms}
-                recursive = tool_name in ("Grep", "Glob") or cut < len(p)
-                for t in _transcripts_folded(ctx):
-                    if (any(_under(x, t) for x in folded)
-                            or (recursive and any(_under(t, x) for x in prefixes))):
-                        return Decision(Refusal("transcripts", tool_name))
-                rule = _root_reached(forms, ctx, False) or (
-                    _root_reached(prefixes, ctx, True) if recursive else None)
-                if rule:
-                    return Decision(Refusal(rule, tool_name))
-                ch_rule = path_rule(p, ctx, False) or _real_rule(bare, ctx, False)
-                if ch_rule is None and recursive:
-                    ch_rule = path_rule(prefix, ctx, False) or _real_rule(real_prefix, ctx, False)
-                if ch_rule is None and recursive:
-                    fch = _folded(ctx).cluster_home
-                    fch_real = _fold(_place_realpath(ctx.cluster_home))
-                    if any(_under(fch, x) or _under(fch_real, x) for x in prefixes):
-                        ch_rule = "cluster_home"
-                if ch_rule:
-                    return Decision(Refusal(ch_rule, tool_name))
+                candidates = [value]
+                if tool_name == "Glob" and key == "pattern" and not value.startswith(("/", "~")):
+                    # `**` or `*` before `..` can match 0 levels (`**/../settings/*` ->
+                    # `../settings/*`); check the zero-depth variant too so normpath never
+                    # cancels `..` against a preceding wildcard component.
+                    comps = value.split("/")
+                    if ".." in comps:
+                        last_up = max(i for i, c in enumerate(comps) if c == "..")
+                        stripped = "/".join(
+                            c for i, c in enumerate(comps)
+                            if not (i < last_up and any(ch in c for ch in "*?["))
+                        )
+                        if stripped and stripped != value:
+                            candidates.append(stripped)
+                base_dir = glob_base if (tool_name == "Glob" and key == "pattern") else ctx.cwd
+                for cand in candidates:
+                    cval = ctx.home + cand[1:] if cand.startswith("~") else cand
+                    raw = cval if cval.startswith("/") else f"{base_dir}/{cval}"
+                    p = _norm(raw)
+                    bare = _realpath(raw if not any(c in raw for c in "*?[") else p)
+                    # as written, where it really is, and that real path in the rules' names
+                    # and in the guarded places' names (a config dir given through a link)
+                    forms = (p, _mapped(bare, ctx.real_roots), bare,
+                             _mapped(bare, ctx.guarded_real))
+                    if any(_credentials(x, ctx) for x in forms):
+                        return Decision(Refusal("credentials", tool_name))
+                    # a glob reaches whatever lies under its literal prefix (and that prefix's
+                    # real path); Grep and Glob recurse, so a directory above the transcripts
+                    # reaches them too. Compared folded: a deny check
+                    cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
+                    prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
+                    real_prefix = _realpath(prefix)
+                    prefixes = {_fold(x) for x in (prefix, real_prefix,
+                                                   _mapped(real_prefix, ctx.real_roots),
+                                                   _mapped(real_prefix, ctx.guarded_real))}
+                    folded = {_fold(x) for x in forms}
+                    recursive = tool_name in ("Grep", "Glob") or cut < len(p)
+                    for t in _transcripts_folded(ctx):
+                        if (any(_under(x, t) for x in folded)
+                                or (recursive and any(_under(t, x) for x in prefixes))):
+                            return Decision(Refusal("transcripts", tool_name))
+                    rule = _root_reached(forms, ctx, False) or (
+                        _root_reached(prefixes, ctx, True) if recursive else None)
+                    if rule:
+                        return Decision(Refusal(rule, tool_name))
+                    ch_rule = path_rule(p, ctx, False) or _real_rule(bare, ctx, False)
+                    if ch_rule is None and recursive:
+                        ch_rule = path_rule(prefix, ctx, False) or _real_rule(real_prefix, ctx,
+                                                                              False)
+                    if ch_rule is None and recursive:
+                        fch = _folded(ctx).cluster_home
+                        fch_real = _fold(_place_realpath(ctx.cluster_home))
+                        if any(_under(fch, x) or _under(fch_real, x) for x in prefixes):
+                            ch_rule = "cluster_home"
+                    if ch_rule:
+                        return Decision(Refusal(ch_rule, tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
