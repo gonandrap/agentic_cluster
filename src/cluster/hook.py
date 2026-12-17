@@ -597,6 +597,8 @@ def touched_paths(tool: Any, tool_input: Any, ctx: guards.Context) -> list[str]:
 def clone_hooks_path(ctx: guards.Context) -> str | None:
     """`core.hooksPath` as the cluster clone's own config file sets it (read as a file, no git
     process); None when there is no clone"""
+    if ctx.is_judge or not ctx.cluster_id:
+        return None
     path = f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone/.git/config"
     try:
         with open(path) as f:

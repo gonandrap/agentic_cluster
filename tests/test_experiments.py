@@ -534,7 +534,20 @@ model = "haiku"
     assert code == 0 and replay["duplicate"] is True
 
 
-def test_exp_judge_hook_not_implemented(capsys, cli):
+def test_exp_judge_hook_dispatches_and_handles_missing_module(capsys, cli, monkeypatch):
+    # Real dispatch into cluster.exp_judge: unknown experiment refused cleanly
+    monkeypatch.setattr("cluster.exe.resolve_cluster_bin", lambda: "/bin/true")
+    code, res = cli("exp", "judge", "exp-nonexistent")
+    assert code == 1
+    assert res["ok"] is False
+    assert res["error"] in ("unknown_experiment", "cli_missing")
+
+    # Fallback when cluster.exp_judge is absent
+    real_find_spec = experiments.importlib.util.find_spec
+    monkeypatch.setattr(
+        experiments.importlib.util, "find_spec",
+        lambda name: None if name == "cluster.exp_judge" else real_find_spec(name),
+    )
     capsys.readouterr()
     code = main(["exp", "judge", "exp-1"])
     assert code == 1
