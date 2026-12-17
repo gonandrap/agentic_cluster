@@ -265,7 +265,10 @@ def _finishing_pending(w: World) -> tuple[int, str]:
 
 def test_finishing_makes_one_view_per_read_and_at_most_one_per_30_s(w):
     number, _head = _finishing_pending(w)
-    times = _steady(w, number, 300, 2)
+    # a 10 s tick (a third of `finish_poll_s`): a read on every tick would be 30 views. Every
+    # simulated tick runs the queue's real git (fetches included), so 150 ticks of 2 s took
+    # minutes and pushed CI's shard over its time limit
+    times = _steady(w, number, 300, 10)
     assert 9 <= len(times) <= 11, times
     assert all(b - a >= 30 for a, b in pairwise(times)), times
     assert len(times) == len(set(times))  # one view per read: never two in one tick
@@ -485,14 +488,17 @@ def test_a_default_branch_moving_every_20_s_for_an_hour_stays_within_the_bound(w
     number = _ready(w)
     queue.set_resync_interval(w.conn, OID, 10**6)
     qs.store(w.conn, qs.key(OID, "resync_at"), w.now)
-    _steady(w, number, 70, 2)
+    _steady(w, number, 70, 10)
     trunk, before, start = _Trunk(w), _views(w, number), w.now
     times: list[float] = []
+    # a 10 s tick (every tick fetches): each move is fetched on the tick after it, and a
+    # burst read can fall between two moves; 360 ticks, where 2 s ticks (1800) took the CI
+    # shard over its time limit
     while w.now - start < 3600:
         if int(w.now - start) % 20 == 0:
             trunk.move()
         b = _views(w, number)
-        w.tick(advance=2)
+        w.tick(advance=10)
         times += [w.now] * (_views(w, number) - b)
     assert w.order()["state"] == "ready_for_main"
     reads = _views(w, number) - before
@@ -504,7 +510,9 @@ def test_a_default_branch_moving_every_20_s_for_an_hour_stays_within_the_bound(w
     spent = by[("ready_for_main", "default-branch-moved")]["reads"] + by.get(
         ("ready_for_main", "burst"), {"reads": 0})["reads"]
     assert spent <= queue.BURST_BUDGET
-    assert by[("ready_for_main", "default-branch-moved")]["skipped"] >= 60
+    moved = by[("ready_for_main", "default-branch-moved")]
+    assert moved["skipped"] >= 60
+    assert moved["reads"] + moved["skipped"] == trunk.n == 180  # every move seen
 
 
 def _spend_budget(w: World) -> None:
