@@ -77,6 +77,10 @@ a { color: var(--info); }
 code.cmd { display: inline-block; user-select: all; background: var(--panel);
   border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; white-space: normal;
   word-break: break-all; }
+tr.winner { background: var(--ok-bg); }
+.judge-summary { margin: 8px 0 4px; padding: 6px 10px; border-radius: 4px;
+  border-left: 3px solid var(--info); background: var(--bg); font-size: 12px; }
+.judge-rationale { margin-top: 3px; white-space: normal; }
 @media (max-width: 640px) {
   main { padding: 8px 10px 40px; }
   /* phone: each row stacks as labelled cells, so state, activity and checks never scroll */
@@ -109,8 +113,8 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
   var BAD = ["failed", "lost", "red", "timeout", "fail", "cancelled", "closed", "stalled"];
   var WARN = ["paused", "asking", "repair", "pending", "held", "parked", "starting",
               "spawning", "finishing", "claimed", "assigned", "open"];
-  var OK = ["integrated", "green", "pass", "merged", "ready_for_main", "ended"];
-  var INFO = ["running", "working", "in_queue", "idle"];
+  var OK = ["integrated", "green", "pass", "merged", "ready_for_main", "ended", "decided", "completed"];
+  var INFO = ["running", "working", "in_queue", "idle", "judging"];
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -608,6 +612,164 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
       })));
   }
 
+  function usd(v, complete) {
+    if (v === null || v === undefined) return "–";
+    return "$" + Number(v).toFixed(2) + (complete === false ? "*" : "");
+  }
+  function rankCell(rank, isDecidedWinner, isJudgeWinner) {
+    var parts = [];
+    if (rank !== null && rank !== undefined) {
+      parts.push(el("span", {cls: "badge " + (rank === 1 ? "ok" : "info"), text: "#" + rank}));
+    }
+    if (isDecidedWinner) {
+      if (parts.length) parts.push(" ");
+      parts.push(el("span", {cls: "badge ok", text: "winner"}));
+    } else if (isJudgeWinner) {
+      if (parts.length) parts.push(" ");
+      parts.push(el("span", {cls: "badge ok", text: "judge winner"}));
+    }
+    return parts.length ? parts : el("span", {cls: "muted", text: "–"});
+  }
+  function phasesTitle(phases) {
+    if (!phases || typeof phases !== "object") return null;
+    var parts = [];
+    Object.keys(phases).forEach(function (k) {
+      var v = phases[k];
+      if (v !== null && v !== undefined && v > 0) parts.push(k + ": " + dur(v));
+    });
+    return parts.length ? "phases: " + parts.join(", ") : null;
+  }
+  function profileCell(a) {
+    var head = (a.vendor || "–") + (a.model ? " / " + a.model : "") + (a.effort ? " (" + a.effort + ")" : "");
+    var sub = a.role_subclusters || {};
+    var subKeys = Object.keys(sub).sort();
+    var subText = subKeys.length
+      ? "sub: " + subKeys.map(function (k) { return k + "=" + (sub[k] ? "on" : "off"); }).join(", ")
+      : null;
+    var contract = a.validation_contract && a.validation_contract !== "outer_owns_review"
+      ? a.validation_contract : null;
+    var meta = [subText, contract].filter(Boolean).join(" · ");
+    return meta ? [head, el("div", {cls: "muted", text: meta})] : head;
+  }
+  function harnessCell(a) {
+    var label = a.harness_label || a.bundle_ref;
+    if (!label && !a.bundle_hash_short) return el("span", {cls: "muted", text: "–"});
+    var tip = a.bundle_ref && a.bundle_ref !== label ? "bundle: " + a.bundle_ref : null;
+    var parts = [];
+    if (label) parts.push(el("span", {title: tip, text: label}));
+    if (a.bundle_hash_short) {
+      if (parts.length) parts.push(" ");
+      parts.push(el("code", {text: a.bundle_hash_short}));
+    }
+    return parts;
+  }
+  function internalQualityCell(a) {
+    var summary = a.internal_prs + " PRs, " + a.review_rounds + " rev";
+    if (a.first_pass_rate !== null && a.first_pass_rate !== undefined) {
+      summary += " (" + pct(a.first_pass_rate) + " 1st)";
+    }
+    if (a.internal_findings) summary += ", " + a.internal_findings + " find";
+    if (a.ci_red_repairs) summary += ", " + a.ci_red_repairs + " CI";
+    var tip = "internal PRs: " + a.internal_prs + ", review rounds: " + a.review_rounds +
+      ", first-pass: " + pctDetail(a.first_pass_rate) +
+      ", findings: " + a.internal_findings + ", CI red repairs: " + a.ci_red_repairs;
+    return el("span", {title: tip, text: summary});
+  }
+  function autonomyCell(a) {
+    var summary = a.human_escalations + " esc, " + a.stalls + " stall, " + a.guard_refusals + " guard";
+    var tip = "human escalations: " + a.human_escalations + ", stalls: " + a.stalls +
+      ", guard refusals: " + a.guard_refusals;
+    return el("span", {title: tip, text: summary});
+  }
+  function judgeCell(a) {
+    var hasScore = a.judge_mean_score !== null && a.judge_mean_score !== undefined;
+    var hasBugs = a.external_bugs_total !== null && a.external_bugs_total !== undefined;
+    if (!hasScore && !hasBugs) return el("span", {cls: "muted", text: "–"});
+    var parts = [];
+    if (hasScore) parts.push(el("span", {cls: "mono", text: Number(a.judge_mean_score).toFixed(2) + "/5"}));
+    if (hasBugs) {
+      if (parts.length) parts.push(" · ");
+      parts.push(a.external_bugs_total + (a.external_bugs_total === 1 ? " bug" : " bugs"));
+      if (a.external_bugs_blocker > 0) {
+        parts.push(" ", el("span", {cls: "badge bad", text: a.external_bugs_blocker + "B"}));
+      }
+    }
+    return parts;
+  }
+  var EXP_ARM_HEAD = ["rank", "arm", "state", "profile", "harness", "PR", "USD",
+                      "working", "internal quality", "autonomy", "judge"];
+  function experimentArmRows(exp) {
+    var lj = exp.latest_judgement;
+    return (exp.arms || []).map(function (a) {
+      var isDecidedWinner = Boolean(exp.winner_arm && exp.winner_arm === a.arm_name);
+      var isJudgeWinner = Boolean(!exp.winner_arm && lj && lj.winner_arm === a.arm_name);
+      var usdTip = a.usd_total !== null && a.usd_total !== undefined
+        ? (a.usd_complete ? "complete list-price estimate" : "incomplete list-price estimate (*)")
+        : "unpriced";
+      return el("tr", {cls: (isDecidedWinner || isJudgeWinner) ? "winner" : null},
+        td(rankCell(a.judge_rank, isDecidedWinner, isJudgeWinner)),
+        td([el("strong", {text: a.arm_name}), el("div", {cls: "muted mono", text: a.order_id})]),
+        td(badge(a.state)),
+        td(profileCell(a)),
+        td(harnessCell(a)),
+        td(prLink(a.main_pr, a.main_pr_url)),
+        td(el("span", {cls: "mono", title: usdTip, text: usd(a.usd_total, a.usd_complete)})),
+        td(el("span", {title: phasesTitle(a.phases_net), text: dur(a.working_s)})),
+        td(internalQualityCell(a)),
+        td(autonomyCell(a)),
+        td(judgeCell(a)));
+    });
+  }
+  function judgementSummaryView(j) {
+    if (!j) return null;
+    var head = [
+      el("strong", {text: "Latest judgement "}),
+      el("code", {text: j.judgement_id}), " ",
+      badge(j.state),
+      " · ", (j.judge_vendor || "–") + (j.judge_model ? "/" + j.judge_model : "")
+    ];
+    if (j.winner_arm) head.push(" · winner: ", el("strong", {text: j.winner_arm}));
+    if (j.ranking && j.ranking.length) {
+      head.push(" · ranking: " + j.ranking.map(function (name, i) { return "#" + (i + 1) + " " + name; }).join(" > "));
+    }
+    if (j.created_at !== null && j.created_at !== undefined) head.push(" · ", rel(j.created_at));
+    return el("div", {cls: "judge-summary"},
+      el("div", null, head),
+      j.rationale ? el("div", {cls: "muted judge-rationale", text: j.rationale}) : null);
+  }
+  function experimentView(exp) {
+    var key = "exp/" + exp.exp_id;
+    var d = el("details", {cls: "cluster"});
+    if (openState[key] !== false) d.open = true;
+    d.addEventListener("toggle", function () { openState[key] = d.open; });
+    d.appendChild(el("summary", null,
+      el("h3", null, exp.title + " ", badge(exp.state),
+         exp.winner_arm ? [" ", badge("decided", "winner: " + exp.winner_arm)] : null),
+      el("div", {cls: "meta"},
+        el("span", null, el("code", {text: exp.exp_id})),
+        el("span", {text: exp.project}),
+        el("span", {text: exp.repo}),
+        exp.base_sha ? el("span", null, "base ", el("code", {text: exp.base_sha})) : null,
+        el("span", {text: exp.arm_count + " arms"}),
+        el("span", null, "created ", rel(exp.created_at)),
+        exp.decided_at !== null && exp.decided_at !== undefined ? el("span", null, "decided ", rel(exp.decided_at)) : null)));
+    var body = el("div", {cls: "body"});
+    var tbl = table(EXP_ARM_HEAD, experimentArmRows(exp));
+    if (tbl) add(body, tbl);
+    add(body, judgementSummaryView(exp.latest_judgement));
+    add(body, el("div", {cls: "meta"}, "report: ",
+      el("code", {cls: "cmd", text: "cluster exp report " + exp.exp_id})));
+    d.appendChild(body);
+    return d;
+  }
+  function experimentsView(experiments) {
+    if (!experiments || !experiments.length) return null;
+    var sec = el("section", {cls: "experiments"});
+    sec.appendChild(el("h2", {text: "Experiments (" + experiments.length + ")"}));
+    experiments.forEach(function (exp) { sec.appendChild(experimentView(exp)); });
+    return sec;
+  }
+
   function projectView(name, p) {
     var sec = el("section", null);
     sec.appendChild(el("h2", null, name + " ",
@@ -668,8 +830,10 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
         data.last_reconcile === null ? "The supervisor has never reconciled: states below may not be current."
           : ["The supervisor's last reconcile was ", rel(data.last_reconcile), ": is it running?"]));
       out.push(needsView(data.needs_you));
+      var exps = data.experiments || [];
+      out.push(experimentsView(exps));
       var names = Object.keys(data.projects);
-      if (!names.length) out.push(el("p", {cls: "empty", text: "No orders yet."}));
+      if (!names.length && !exps.length) out.push(el("p", {cls: "empty", text: "No orders yet."}));
       names.forEach(function (n) { out.push(projectView(n, data.projects[n])); });
       out.push(eventsView(data.events));
     }

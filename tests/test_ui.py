@@ -829,3 +829,643 @@ setImmediate(() => setImmediate(() => {
     assert "order dependencies:" in text
     assert "o-fin waits on o-target (1 edge: src/a.py, src/b.py)" in text
     assert "[o-fin]" in text and "[o-target]" in text
+
+
+# -- read-only UI Experiments view (Decision E14)
+
+_EXP_TOP_KEYS = {
+    "exp_id", "project", "repo", "title", "state", "base_sha", "winner_arm",
+    "created_at", "decided_at", "arm_count", "arms", "latest_judgement",
+}
+_EXP_ARM_KEYS = {
+    "arm_name", "order_id", "state", "vendor", "model", "effort",
+    "harness_label", "bundle_ref", "bundle_hash_short", "role_subclusters",
+    "validation_contract", "main_pr", "main_pr_url", "usd_total", "usd_complete",
+    "working_s", "phases_net", "internal_prs", "review_rounds", "first_pass_rate",
+    "internal_findings", "ci_red_repairs", "human_escalations", "stalls",
+    "guard_refusals", "judge_rank", "judge_mean_score", "external_bugs_total",
+    "external_bugs_blocker",
+}
+_EXP_JUDGEMENT_KEYS = {
+    "judgement_id", "state", "judge_vendor", "judge_model", "winner_arm",
+    "ranking", "rationale", "created_at",
+}
+
+_CANARY_BRIEF = "CANARY-BRIEF-SECRET-991"
+_CANARY_PROMPT = "CANARY-PROMPT-SECRET-992"
+_CANARY_NOTES = "CANARY-REVIEW-NOTES-993"
+_CANARY_RAW_JSON = "CANARY-RAW-JSON-994"
+_CANARY_PATH = "CANARY-HOST-PATH-995"
+
+
+def _build_n3_experiment(conn: sqlite3.Connection) -> str:
+    """Insert an N = 3 v5 experiment with a completed judgement and secret canaries planted in
+    briefs, descriptions, review notes, raw_json, transcripts, and host filesystem paths."""
+    from cluster import events
+
+    exp_id = "exp-bakeoff-01"
+    base_sha = "0123456789abcdef0123456789abcdef01234567"
+    long_title = "N-arm bakeoff " + ("T" * 160)
+    long_rationale = "Arm alpha delivered zero blockers with clean tests. " + ("R" * 340)
+
+    set_as_of(conn, NOW - 5)
+    insert(
+        conn,
+        "experiments",
+        exp_id=exp_id,
+        project="p",
+        repo="o/r",
+        default_branch="main",
+        title=long_title,
+        brief=f"{_CANARY_BRIEF} shared experiment brief",
+        base_sha=base_sha,
+        state="decided",
+        winner_arm="alpha",
+        spec_hash="deadbeef",
+        created_at=NOW - 4000,
+        released_at=NOW - 3900,
+        decided_at=NOW - 100,
+        updated_at=NOW - 100,
+    )
+
+    arm_specs: list[dict[str, Any]] = [
+        {
+            "arm_name": "zeta",
+            "arm_order": 0,
+            "order_id": f"{exp_id}--zeta",
+            "state": "ready_for_main",
+            "vendor": "agy",
+            "model": "gemini-2.5-pro",
+            "effort": "high",
+            "harness_label": "default@1",
+            "bundle_ref": "default@1",
+            "bundle_hash": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+            "subclusters": {"worker": False},
+            "main_pr": 101,
+            "pr_url": "https://github.com/o/r/pull/101",
+            "usage_model": "gemini-2.5-pro",
+            "input_tok": 100_000,
+            "output_tok": 10_000,
+        },
+        {
+            "arm_name": "alpha",
+            "arm_order": 1,
+            "order_id": f"{exp_id}--alpha",
+            "state": "ready_for_main",
+            "vendor": "claude",
+            "model": "claude-opus-4-6",
+            "effort": "high",
+            "harness_label": "strict-tdd@2",
+            "bundle_ref": "strict-tdd@2",
+            "bundle_hash": "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
+            "subclusters": {"worker": True, "integrator": True},
+            "main_pr": 102,
+            "pr_url": "javascript:alert(1)",
+            "usage_model": "claude-opus-4-6",
+            "input_tok": 200_000,
+            "output_tok": 20_000,
+        },
+        {
+            "arm_name": "mid",
+            "arm_order": 2,
+            "order_id": f"{exp_id}--mid",
+            "state": "ready_for_main",
+            "vendor": "codex",
+            "model": "gpt-5.4",
+            "effort": "medium",
+            "harness_label": "default@1+codex",
+            "bundle_ref": "default@1",
+            "bundle_hash": "cccc3333dddd4444eeee5555ffff666600001111222233334444555566667777",
+            "subclusters": {},
+            "main_pr": 103,
+            "pr_url": None,  # falls back to ready_for_main event URL
+            "usage_model": "gpt-5.4",
+            "input_tok": 150_000,
+            "output_tok": 15_000,
+        },
+    ]
+
+    for spec in arm_specs:
+        oid = spec["order_id"]
+        cid = f"k-{spec['arm_name']}"
+        insert(
+            conn,
+            "orders",
+            order_id=oid,
+            cluster_id=cid,
+            args_hash=f"h-{spec['arm_name']}",
+            project="p",
+            repo="o/r",
+            kind="feature",
+            title=f"{long_title} [{spec['arm_name']}]",
+            brief=f"{_CANARY_BRIEF} order brief for {oid}",
+            ci_timeout_min=45,
+            default_branch="main",
+            state=spec["state"],
+            vendor=spec["vendor"],
+            model=spec["model"],
+            effort=spec["effort"],
+            bundle=spec["bundle_ref"],
+            role_subclusters=json.dumps(spec["subclusters"]),
+            validation_contract="outer_owns_review",
+            experiment_id=exp_id,
+            base_sha=base_sha,
+            main_pr=spec["main_pr"],
+            created_at=NOW - 4000,
+            released_at=NOW - 3900,
+            updated_at=NOW - 200,
+        )
+        profile = {
+            "vendor": spec["vendor"],
+            "model": spec["model"],
+            "effort": spec["effort"],
+            "bundle": spec["bundle_ref"],
+            "harness_label": spec["harness_label"],
+            "role_subclusters": spec["subclusters"],
+            "validation_contract": "outer_owns_review",
+        }
+        hspec = {
+            "kind": "bundle",
+            "label": spec["harness_label"],
+            "bundle_ref": spec["bundle_ref"],
+            "bundle_name": spec["bundle_ref"].split("@")[0],
+            "bundle_version": spec["bundle_ref"].split("@")[1],
+            "bundle_hash": spec["bundle_hash"],
+            "source": {
+                "provider": "bundle",
+                "host_path": f"/Users/alice/{_CANARY_PATH}/bundles/{spec['bundle_ref']}",
+            },
+        }
+        insert(
+            conn,
+            "experiment_arms",
+            exp_id=exp_id,
+            arm_name=spec["arm_name"],
+            arm_order=spec["arm_order"],
+            order_id=oid,
+            description=f"{_CANARY_PROMPT} description for {spec['arm_name']}",
+            profile_json=json.dumps(profile),
+            harness_spec_json=json.dumps(hspec),
+            diff_stat_json=json.dumps({"files_changed": 4, "insertions": 120, "deletions": 10}),
+            created_at=NOW - 4000,
+        )
+        usage_payload = {
+            "input": spec["input_tok"],
+            "output": spec["output_tok"],
+            "cache_read": 0,
+            "cache_write": 0,
+            "api_calls": 4,
+            "by_model": {
+                spec["usage_model"]: {
+                    "input": spec["input_tok"],
+                    "output": spec["output_tok"],
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "cache_write_5m": 0,
+                    "cache_write_1h": 0,
+                    "api_calls": 4,
+                }
+            },
+        }
+        insert(
+            conn,
+            "sessions",
+            session_id=f"s-{spec['arm_name']}",
+            name=f"{cid}-worker-1",
+            order_id=oid,
+            role="worker",
+            state="ended",
+            vendor=spec["vendor"],
+            model=spec["model"],
+            cwd=f"/var/private/{_CANARY_PATH}/wt/{spec['arm_name']}",
+            settings_path=f"/var/private/{_CANARY_PATH}/settings-{spec['arm_name']}.json",
+            transcript_path=f"/var/private/{_CANARY_PATH}/tx-{spec['arm_name']}.jsonl",
+            usage=json.dumps(usage_payload),
+            created_at=NOW - 3800,
+            last_turn_at=NOW - 500,
+            stopped_at=NOW - 400,
+        )
+        if spec["pr_url"] is not None:
+            insert(
+                conn,
+                "prs",
+                order_id=oid,
+                number=spec["main_pr"],
+                base="main",
+                head_sha="abc123",
+                state="open",
+                url=spec["pr_url"],
+                review_notes=f"{_CANARY_NOTES} main pr review notes",
+                created_at=NOW - 300,
+                updated_at=NOW - 200,
+            )
+        # Internal task & PR for arm zeta to exercise internal quality & autonomy metrics
+        if spec["arm_name"] == "zeta":
+            insert(
+                conn,
+                "tasks",
+                task_id="t-zeta-1",
+                order_id=oid,
+                kind="work",
+                title="zeta task",
+                brief=f"{_CANARY_BRIEF} zeta task brief",
+                state="integrated",
+                branch=f"work/{cid}/t-zeta-1",
+                pr=11,
+                delivered_at=NOW - 2000,
+                created_at=NOW - 3500,
+                updated_at=NOW - 1000,
+            )
+            insert(
+                conn,
+                "prs",
+                order_id=oid,
+                number=11,
+                task_id="t-zeta-1",
+                base=f"cluster/{cid}",
+                head_sha="def456",
+                ci_state="green",
+                review_state="pass",
+                state="merged",
+                url="https://github.com/o/r/pull/11",
+                review_notes=f"{_CANARY_NOTES} internal task pr notes",
+                created_at=NOW - 2000,
+                updated_at=NOW - 1000,
+            )
+            insert(
+                conn,
+                "commands",
+                command_id="cmd-rev-zeta-1",
+                verb="review",
+                issuer="s-rev",
+                order_id=oid,
+                mode="S",
+                args=json.dumps({"pr": 11, "verdict": "fail", "findings": 2}),
+                args_hash="ah1",
+                state="applied",
+                created_at=NOW - 1800,
+                applied_at=NOW - 1800,
+            )
+            insert(
+                conn,
+                "commands",
+                command_id="cmd-rev-zeta-2",
+                verb="review",
+                issuer="s-rev",
+                order_id=oid,
+                mode="S",
+                args=json.dumps({"pr": 11, "verdict": "pass", "findings": 0}),
+                args_hash="ah2",
+                state="applied",
+                created_at=NOW - 1200,
+                applied_at=NOW - 1200,
+            )
+            insert(
+                conn,
+                "questions",
+                question_id="q-zeta-esc",
+                order_id=oid,
+                asker_session_id="s-zeta",
+                owner="client",
+                level=2,
+                text="Clarify zeta?",
+                state="answered",
+                answer=f"{_CANARY_NOTES} secret human answer",
+                answered_by="client",
+                answered_at=NOW - 2500,
+                created_at=NOW - 2800,
+            )
+            insert(
+                conn,
+                "messages",
+                order_id=oid,
+                sender="client",
+                body=f"{_CANARY_PROMPT} secret message body",
+                created_at=NOW - 2400,
+            )
+        with db.write(conn):
+            events.append(
+                conn, "cluster_state", project="p", order_id=oid, cluster_id=cid,
+                ts=NOW - 3900, **{"from": "held", "to": "running"},
+            )
+            events.append(
+                conn, "cluster_state", project="p", order_id=oid, cluster_id=cid,
+                ts=NOW - 200, **{"from": "running", "to": "ready_for_main"},
+            )
+            if spec["arm_name"] == "zeta":
+                events.append(
+                    conn, "stalled", project="p", order_id=oid, cluster_id=cid,
+                    ts=NOW - 1500, session_id="s-zeta",
+                )
+                events.append(
+                    conn, "guard_refused", project="p", order_id=oid, cluster_id=cid,
+                    ts=NOW - 1400, rule="role_no_edit",
+                )
+            if spec["arm_name"] == "mid":
+                events.append(
+                    conn, "ready_for_main", project="p", order_id=oid, cluster_id=cid,
+                    ts=NOW - 200, pr=103, head_sha="midsha",
+                    url="https://github.com/o/r/pull/103",
+                )
+
+    scores_obj = {
+        "arms": {
+            "alpha": {
+                "scores": {
+                    "correctness": 5, "completeness": 5, "architecture": 5,
+                    "tests": 5, "diff_hygiene": 4,
+                },
+                "external_bugs": [],
+                "summary": f"{_CANARY_PROMPT} alpha summary should not leak",
+            },
+            "zeta": {
+                "scores": {
+                    "correctness": 4, "completeness": 4, "architecture": 4,
+                    "tests": 4, "diff_hygiene": 4,
+                },
+                "external_bugs": [
+                    {
+                        "severity": "minor",
+                        "file": f"/Users/alice/{_CANARY_PATH}/zeta.py",
+                        "line": 12,
+                        "description": f"{_CANARY_NOTES} minor issue description",
+                    }
+                ],
+                "summary": f"{_CANARY_PROMPT} zeta summary should not leak",
+            },
+            "mid": {
+                "scores": {
+                    "correctness": 3, "completeness": 3, "architecture": 3,
+                    "tests": 3, "diff_hygiene": 3,
+                },
+                "external_bugs": [
+                    {
+                        "severity": "blocker",
+                        "file": f"/Users/alice/{_CANARY_PATH}/mid.py",
+                        "line": 42,
+                        "description": f"{_CANARY_NOTES} blocker issue description",
+                    },
+                    {
+                        "severity": "major",
+                        "file": f"/Users/alice/{_CANARY_PATH}/mid2.py",
+                        "line": 88,
+                        "description": f"{_CANARY_NOTES} major issue description",
+                    },
+                ],
+                "summary": f"{_CANARY_PROMPT} mid summary should not leak",
+            },
+        },
+        "ranking": ["alpha", "zeta", "mid"],
+        "winner": "alpha",
+        "rationale": long_rationale,
+    }
+    raw_obj = {
+        "canary": _CANARY_RAW_JSON,
+        "arms": {"A": {"summary": _CANARY_RAW_JSON}},
+        "ranking": ["A", "B", "C"],
+        "winner": "A",
+        "rationale": long_rationale,
+    }
+    insert(
+        conn,
+        "experiment_judgements",
+        judgement_id="j-01",
+        exp_id=exp_id,
+        session_id="s-judge-1",
+        judge_vendor="claude",
+        judge_model="claude-opus-4-6",
+        judge_effort="high",
+        seed=42,
+        label_map_json=json.dumps({"A": "alpha", "B": "zeta", "C": "mid"}),
+        state="completed",
+        winner_arm="alpha",
+        ranking_json=json.dumps(["alpha", "zeta", "mid"]),
+        scores_json=json.dumps(scores_obj),
+        raw_json=json.dumps(raw_obj),
+        created_at=NOW - 150,
+        completed_at=NOW - 120,
+    )
+    return exp_id
+
+
+def test_api_status_v4_store_returns_empty_experiments(cluster_home):
+    from cluster import schema
+
+    # Missing store also includes additive experiments: []
+    missing = snap(cluster_home)
+    assert missing["experiments"] == []
+
+    # Build an unmigrated v4 store (no experiments tables, no orders.experiment_id / base_sha)
+    db_path = cluster_home / "cluster.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(db_path)
+    for stmt in (*schema.V1, *schema.V2, *schema.V3, *schema.V4):
+        raw.execute(stmt)
+    raw.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '4')")
+    raw.execute(
+        "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+        " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+        " VALUES ('o-v4', 'k-v4', 'h', 'p', 'o/r', 'work', 'v4 order', 'b', 45, 'main',"
+        " 'running', ?, ?)",
+        (NOW - 100, NOW - 50),
+    )
+    raw.commit()
+    raw.close()
+
+    code, out = server.read_status(db_path, cluster_home)
+    assert code == 200 and out["ok"] is True and out["contract"] == 1
+    assert out["experiments"] == []
+    assert [c["order_id"] for c in out["projects"]["p"]["clusters"]] == ["o-v4"]
+
+
+def test_api_status_v5_n3_experiment_allowlist_and_zero_canary_leaks(conn, running):
+    from cluster import exp_report
+
+    exp_id = _build_n3_experiment(conn)
+    expected_card = exp_report.build_scorecard(conn, exp_id, cluster_home=running[1], now=NOW)
+    conn.close()
+
+    port, home_dir = running
+    code, headers, body = request(port, path="/api/status")
+    assert code == 200 and headers["content-type"].startswith("application/json")
+    out = json.loads(body)
+    assert out["ok"] is True and out["contract"] == 1
+
+    # Top-level experiment entry allowlist
+    assert len(out["experiments"]) == 1
+    exp = out["experiments"][0]
+    assert set(exp) == _EXP_TOP_KEYS
+    assert exp["exp_id"] == exp_id
+    assert exp["project"] == "p" and exp["repo"] == "o/r"
+    assert len(exp["title"]) <= snapshot.TITLE_MAX and exp["title"].endswith("…")
+    assert exp["state"] == "decided"
+    assert exp["base_sha"] == "0123456789ab" and len(exp["base_sha"]) == 12
+    assert exp["winner_arm"] == "alpha"
+    assert exp["created_at"] == NOW - 4000 and exp["decided_at"] == NOW - 100
+    assert exp["arm_count"] == 3
+
+    # Arms ordered strictly by arm_order (zeta=0, alpha=1, mid=2) with exact 29 allowlisted keys
+    arms = exp["arms"]
+    assert [a["arm_name"] for a in arms] == ["zeta", "alpha", "mid"]
+    for a in arms:
+        assert set(a) == _EXP_ARM_KEYS
+
+    zeta, alpha, mid = arms
+    assert zeta["main_pr"] == 101 and zeta["main_pr_url"] == "https://github.com/o/r/pull/101"
+    assert alpha["main_pr"] == 102 and alpha["main_pr_url"] is None  # javascript: sanitized
+    assert mid["main_pr"] == 103 and mid["main_pr_url"] == "https://github.com/o/r/pull/103"
+
+    assert zeta["harness_label"] == "default@1" and zeta["bundle_hash_short"] == "111122223333"
+    assert alpha["harness_label"] == "strict-tdd@2" and alpha["bundle_hash_short"] == "aaaa1111bbbb"
+    assert mid["harness_label"] == "default@1+codex" and mid["bundle_hash_short"] == "cccc3333dddd"
+    assert alpha["role_subclusters"] == {"worker": True, "integrator": True}
+    assert zeta["validation_contract"] == "outer_owns_review"
+
+    # Consistency with exp_report.build_scorecard() across all 3 arms
+    by_name = {a["arm_name"]: a for a in expected_card["arms"]}
+    for a in arms:
+        ref = by_name[a["arm_name"]]
+        assert a["usd_total"] == ref["cost"]["usd_total"] and a["usd_total"] is not None
+        assert a["usd_complete"] == ref["cost"]["usd_complete"]
+        assert a["internal_prs"] == ref["internal_quality"]["internal_prs"]
+        assert a["review_rounds"] == ref["internal_quality"]["review_rounds"]
+        assert a["first_pass_rate"] == ref["internal_quality"]["first_pass_rate"]
+        assert a["internal_findings"] == ref["internal_quality"]["internal_findings"]
+        assert a["ci_red_repairs"] == ref["internal_quality"]["ci_red_repairs"]
+        assert a["human_escalations"] == ref["autonomy"]["human_escalations"]
+        assert a["stalls"] == ref["autonomy"]["stalls"]["count"]
+        assert a["guard_refusals"] == ref["autonomy"]["guard_refusals"]["total"]
+        assert set(a["phases_net"]) == set(ref["velocity"]["phases"])
+
+    # Specific operational & external judge assertions
+    assert zeta["internal_prs"] == 1 and zeta["review_rounds"] == 2
+    assert zeta["internal_findings"] == 2
+    assert zeta["human_escalations"] == 1 and zeta["stalls"] == 1 and zeta["guard_refusals"] == 1
+    assert [(a["arm_name"], a["judge_rank"], a["judge_mean_score"],
+             a["external_bugs_total"], a["external_bugs_blocker"]) for a in arms] == [
+        ("zeta", 2, 4.0, 1, 0),
+        ("alpha", 1, 4.8, 0, 0),
+        ("mid", 3, 3.0, 2, 1),
+    ]
+
+    # Latest judgement allowlist & rationale clipping (<= 300 chars)
+    lj = exp["latest_judgement"]
+    assert lj is not None and set(lj) == _EXP_JUDGEMENT_KEYS
+    assert lj["judgement_id"] == "j-01" and lj["state"] == "completed"
+    assert lj["judge_vendor"] == "claude" and lj["judge_model"] == "claude-opus-4-6"
+    assert lj["winner_arm"] == "alpha" and lj["ranking"] == ["alpha", "zeta", "mid"]
+    assert isinstance(lj["rationale"], str)
+    assert len(lj["rationale"]) <= 300 and lj["rationale"].endswith("…")
+    assert lj["created_at"] == NOW - 150
+
+    # Zero canary leaks and zero host filesystem paths anywhere in the serialized /api/status JSON
+    raw_text = body.decode("utf-8")
+    for canary in (_CANARY_BRIEF, _CANARY_PROMPT, _CANARY_NOTES, _CANARY_RAW_JSON,
+                   _CANARY_PATH, SECRET, "/Users/", "/var/private/", str(home_dir)):
+        assert canary not in raw_text, f"canary leaked into /api/status: {canary!r}"
+
+    exp_text = json.dumps(out["experiments"])
+    for forbidden_key in ("brief", "review_notes", "raw_json", "label_map", "transcript_path",
+                          "settings_path", "cwd", "description", "source", "answer", "summary"):
+        assert f'"{forbidden_key}"' not in exp_text, (
+            f"forbidden key {forbidden_key!r} in experiments"
+        )
+
+
+def test_page_renders_experiments_section_and_preserves_csp(conn, cluster_home):
+    html = server.page_html().decode()
+    test_page_has_no_external_urls()
+    test_page_never_writes_markup_from_strings()
+    test_the_page_uses_snapshot_metrics_without_vendor_branching()
+    # Strictly CSP-clean: zero inline on*= event handlers in HTML markup
+    markup_only = re.sub(r"<script>.*?</script>", "", html, flags=re.S)
+    assert not re.search(r"\bon[a-z]+\s*=", markup_only, re.I)
+
+    node = shutil.which("node")
+    if node is None:
+        return
+    m = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
+    assert m is not None
+    script = m.group(1)
+
+    _build_n3_experiment(conn)
+    data = snap(cluster_home)
+    harness = r"""
+const scriptSrc = process.argv[1];
+const snap = JSON.parse(process.argv[2]);
+function makeNode(tag, text) {
+  return {
+    tag: tag || "#text", textContent: text !== undefined ? String(text) : "",
+    className: "", attrs: {}, childNodes: [], open: false,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    appendChild(c) { this.childNodes.push(c); return c; },
+    addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+  };
+}
+const byId = {root: makeNode("div"), asof: makeNode("span"),
+              reconcile: makeNode("span"), conn: makeNode("span")};
+global.document = {
+  getElementById(id) { return byId[id] || null; },
+  createElement(tag) { return makeNode(tag); },
+  createTextNode(text) { return makeNode("#text", text); },
+};
+global.fetch = () => Promise.resolve({status: 200, json: () => Promise.resolve(snap)});
+global.setTimeout = () => 0;
+function textOf(n) {
+  if (n.tag === "#text") return n.textContent;
+  return (n.textContent || "") + n.childNodes.map(textOf).join("");
+}
+function findAll(n, pred, out = []) {
+  if (pred(n)) out.push(n);
+  for (const c of n.childNodes) findAll(c, pred, out);
+  return out;
+}
+require("vm").runInThisContext(scriptSrc);
+setImmediate(() => setImmediate(() => {
+  const sec = findAll(byId.root, (n) => n.tag === "section" && n.className === "experiments")[0];
+  const rows = sec ? findAll(sec, (n) => n.tag === "tr") : [];
+  const winners = rows.filter((r) => r.className === "winner").map(textOf);
+  const links = sec ? findAll(sec, (n) => n.tag === "a").map(
+    (a) => ({href: a.attrs.href, text: textOf(a)})
+  ) : [];
+  const cmds = sec ? findAll(
+    sec, (n) => n.tag === "code" && n.className === "cmd"
+  ).map(textOf) : [];
+  process.stdout.write(JSON.stringify({
+    conn: textOf(byId.conn),
+    hasSec: Boolean(sec),
+    text: sec ? textOf(sec) : "",
+    rowCount: rows.length,
+    winners,
+    links,
+    cmds,
+  }));
+}));
+"""
+    proc = subprocess.run([node, "-e", harness, script, json.dumps(data)],
+                          capture_output=True, text=True, check=False, timeout=15)
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    rendered = json.loads(proc.stdout)
+    assert rendered["conn"] == ""
+    assert rendered["hasSec"] is True
+    assert rendered["rowCount"] == 4  # 1 header row + 3 arm rows
+    assert len(rendered["winners"]) == 1 and "alpha" in rendered["winners"][0]
+    assert rendered["links"] == [
+        {"href": "https://github.com/o/r/pull/101", "text": "#101"},
+        {"href": "https://github.com/o/r/pull/103", "text": "#103"},
+    ]
+    assert rendered["cmds"] == ["cluster exp report exp-bakeoff-01"]
+    text = rendered["text"]
+    for expected in (
+        "Experiments (1)", "exp-bakeoff-01", "0123456789ab", "3 arms",
+        "#1", "#2", "#3", "winner: alpha",
+        "default@1", "111122223333", "strict-tdd@2", "aaaa1111bbbb",
+        "default@1+codex", "cccc3333dddd",
+        "4.80/5", "4.00/5", "3.00/5", "1B",
+        "Latest judgement", "j-01", "ranking: #1 alpha > #2 zeta > #3 mid",
+        "Arm alpha delivered zero blockers",
+    ):
+        assert expected in text, expected
+    for canary in (_CANARY_BRIEF, _CANARY_PROMPT, _CANARY_NOTES, _CANARY_RAW_JSON, _CANARY_PATH):
+        assert canary not in text, canary

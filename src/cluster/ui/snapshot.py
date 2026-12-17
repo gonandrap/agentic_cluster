@@ -16,7 +16,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import CONTRACT, db, graph, harness, machines, status, vendors
+from .. import CONTRACT, db, exp_report, graph, harness, machines, status, vendors
+from ..errors import VerbError
 from . import graph_read
 
 #: Spec 3.5 targets, used when a session's bundle cannot be read
@@ -26,9 +27,11 @@ RECONCILE_STALE_S = 120
 #: Terminal clusters still listed: every unpurged `failed`, and others this recent
 FINISHED_WINDOW_S = 24 * 3600
 FINISHED_MAX = 20
+EXPERIMENTS_MAX = 50
 EVENTS_TAIL = 40
 TEXT_MAX = 200
 TITLE_MAX = 120
+RATIONALE_MAX = 300
 #: Event payload fields the UI never forwards (a path into the user's transcripts)
 EVENT_HIDDEN = frozenset({"transcript_path"})
 #: Safe live session activity enums and bare tool-name pattern (no paths, args, or raw text)
@@ -387,12 +390,195 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
     return [item for _, item in found]
 
 
+def _allowlisted_judgement(card: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Strict UI allowlist for the latest judgement summary (zero raw_json/scores/label_map)."""
+    judgements = card.get("judgements")
+    if not isinstance(judgements, list) or not judgements:
+        return None
+    latest_id = card.get("latest_judgement_id")
+    latest: Mapping[str, Any] | None = None
+    if latest_id is not None:
+        latest = next(
+            (
+                j for j in judgements
+                if isinstance(j, Mapping) and j.get("judgement_id") == latest_id
+            ),
+            None,
+        )
+    if latest is None:
+        cand = judgements[-1]
+        latest = cand if isinstance(cand, Mapping) else None
+    if latest is None:
+        return None
+    raw_ranking = latest.get("ranking")
+    ranking = (
+        [x for x in raw_ranking if isinstance(x, str)]
+        if isinstance(raw_ranking, list)
+        else None
+    )
+    raw_rationale = latest.get("rationale")
+    rationale = (
+        _clip(raw_rationale, RATIONALE_MAX)
+        if isinstance(raw_rationale, str)
+        else None
+    )
+    return {
+        "judgement_id": latest.get("judgement_id"),
+        "state": latest.get("state"),
+        "judge_vendor": latest.get("judge_vendor"),
+        "judge_model": latest.get("judge_model"),
+        "winner_arm": latest.get("winner_arm"),
+        "ranking": ranking,
+        "rationale": rationale,
+        "created_at": latest.get("created_at"),
+    }
+
+
+def _allowlisted_arm(conn: sqlite3.Connection, arm: Mapping[str, Any]) -> dict[str, Any]:
+    """Strict UI allowlist for one experiment arm (zero briefs, paths, descriptions, or notes)."""
+    oid = str(arm["order_id"])
+    prof = arm["profile"]
+    cost = arm["cost"]
+    vel = arm["velocity"]
+    iq = arm["internal_quality"]
+    aut = arm["autonomy"]
+    ej = arm.get("external_judge")
+
+    raw_pr = prof.get("main_pr")
+    main_pr = raw_pr if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) else None
+    prs_map: dict[int, sqlite3.Row] = {}
+    if main_pr is not None:
+        pr_row = conn.execute(
+            "SELECT number, url FROM prs WHERE order_id = ? AND number = ?",
+            (oid, main_pr),
+        ).fetchone()
+        if pr_row is not None:
+            prs_map[main_pr] = pr_row
+    main_pr_url = _main_pr_url(conn, oid, main_pr, prs_map)
+
+    raw_sub = prof.get("role_subclusters")
+    role_subclusters = (
+        {str(k): bool(v) for k, v in raw_sub.items() if isinstance(v, bool)}
+        if isinstance(raw_sub, Mapping)
+        else {}
+    )
+    raw_phases = vel.get("phases")
+    phases_net: dict[str, float | None] = (
+        {
+            str(k): (
+                float(v)
+                if isinstance(v, int | float) and not isinstance(v, bool)
+                else None
+            )
+            for k, v in raw_phases.items()
+        }
+        if isinstance(raw_phases, Mapping)
+        else {}
+    )
+
+    judge_rank = ej.get("rank") if isinstance(ej, Mapping) else None
+    judge_mean_score = (
+        ej["scores"].get("mean")
+        if isinstance(ej, Mapping) and isinstance(ej.get("scores"), Mapping)
+        else None
+    )
+    external_bugs_total = (
+        ej["external_bugs"].get("total")
+        if isinstance(ej, Mapping) and isinstance(ej.get("external_bugs"), Mapping)
+        else None
+    )
+    external_bugs_blocker = (
+        ej["external_bugs"].get("blocker")
+        if isinstance(ej, Mapping) and isinstance(ej.get("external_bugs"), Mapping)
+        else None
+    )
+
+    return {
+        "arm_name": str(arm["arm_name"]),
+        "order_id": oid,
+        "state": prof.get("state"),
+        "vendor": prof.get("vendor"),
+        "model": prof.get("model"),
+        "effort": prof.get("effort"),
+        "harness_label": _clip(prof.get("harness_label"), TITLE_MAX),
+        "bundle_ref": prof.get("bundle_ref"),
+        "bundle_hash_short": prof.get("bundle_hash_short"),
+        "role_subclusters": role_subclusters,
+        "validation_contract": prof.get("validation_contract"),
+        "main_pr": main_pr,
+        "main_pr_url": main_pr_url,
+        "usd_total": cost.get("usd_total"),
+        "usd_complete": bool(cost.get("usd_complete")),
+        "working_s": vel.get("working_s"),
+        "phases_net": phases_net,
+        "internal_prs": int(iq.get("internal_prs") or 0),
+        "review_rounds": int(iq.get("review_rounds") or 0),
+        "first_pass_rate": iq.get("first_pass_rate"),
+        "internal_findings": int(iq.get("internal_findings") or 0),
+        "ci_red_repairs": int(iq.get("ci_red_repairs") or 0),
+        "human_escalations": int(aut.get("human_escalations") or 0),
+        "stalls": int((aut.get("stalls") or {}).get("count") or 0),
+        "guard_refusals": int((aut.get("guard_refusals") or {}).get("total") or 0),
+        "judge_rank": judge_rank,
+        "judge_mean_score": judge_mean_score,
+        "external_bugs_total": external_bugs_total,
+        "external_bugs_blocker": external_bugs_blocker,
+    }
+
+
+def _allowlisted_experiment(conn: sqlite3.Connection, card: Mapping[str, Any]) -> dict[str, Any]:
+    """Strict UI allowlist for one experiment scorecard (Decision E14)."""
+    raw_sha = card.get("base_sha_short")
+    if isinstance(raw_sha, str) and raw_sha:
+        base_sha: str | None = raw_sha[:12]
+    else:
+        full_sha = card.get("base_sha")
+        base_sha = full_sha[:12] if isinstance(full_sha, str) and full_sha else None
+    arms = [_allowlisted_arm(conn, a) for a in card["arms"]]
+    return {
+        "exp_id": card["exp_id"],
+        "project": card["project"],
+        "repo": card["repo"],
+        "title": _clip(card["title"], TITLE_MAX),
+        "state": card["state"],
+        "base_sha": base_sha,
+        "winner_arm": card.get("winner_arm"),
+        "created_at": card.get("created_at"),
+        "decided_at": card.get("decided_at"),
+        "arm_count": len(arms),
+        "arms": arms,
+        "latest_judgement": _allowlisted_judgement(card),
+    }
+
+
+def _experiments(conn: sqlite3.Connection, cluster_home: Path,
+                 now: float) -> list[dict[str, Any]]:
+    """Allowlisted N-arm experiments read inside an active `db.read()` snapshot; safe on v4."""
+    if not status.has_table(conn, "experiments") or not status.has_table(conn, "experiment_arms"):
+        return []
+    rows = conn.execute(
+        "SELECT exp_id FROM experiments ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        (EXPERIMENTS_MAX,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        exp_id = str(row["exp_id"])
+        try:
+            card = exp_report._build_scorecard_in_read(  # noqa: SLF001
+                conn, exp_id, cluster_home=cluster_home, now=now
+            )
+        except VerbError:
+            continue
+        out.append(_allowlisted_experiment(conn, card))
+    return out
+
+
 def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) -> dict[str, Any]:
     """The UI's one object, read in one snapshot; `conn` None means no store yet"""
     if conn is None:
         return {"ok": True, "contract": CONTRACT, "store": "missing", "snapshot_at": now,
                 "as_of": None, "last_reconcile": None, "reconcile_stale": True,
-                "projects": {}, "needs_you": [], "events": []}
+                "projects": {}, "needs_you": [], "events": [], "experiments": []}
     target_for = target_reader(cluster_home)
     with db.read(conn):
         out = status._status(conn, None, None, cluster_home=cluster_home,  # noqa: SLF001
@@ -404,13 +590,15 @@ def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) ->
             p["held_orders"] = _held(conn, name)
             p["finished"] = _finished(conn, name, now)
             p["graph"] = graph_read.read_graph(conn, name)
+        exps = _experiments(conn, cluster_home, now)
         tail = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?",
                             (EVENTS_TAIL,)).fetchall()
     as_of = out["as_of"]
     out.update({"store": "ok", "snapshot_at": now, "last_reconcile": as_of,
                 "reconcile_stale": as_of is None or now - as_of > RECONCILE_STALE_S,
                 "needs_you": _needs_you(out["projects"], now),
-                "events": [_event(r) for r in tail]})
+                "events": [_event(r) for r in tail],
+                "experiments": exps})
     return out
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
