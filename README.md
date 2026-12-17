@@ -97,15 +97,35 @@ Each order has `usd_total`, `coverage`, `known_gaps`, `usd_complete` and `estima
 
 ## Running the supervisor
 
-```
+Linux (`systemd --user`):
+
+```bash
 cluster supervisor run                 # the loop, in the foreground (one per CLUSTER_HOME)
 cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
 cluster client unit > ~/.config/systemd/user/cluster-client.service
-cluster ui unit > ~/.config/systemd/user/cluster-ui.service          # optional
+cluster ui unit > ~/.config/systemd/user/cluster-ui.service          # optional (add --port N for a non-default port)
 systemctl --user daemon-reload
 systemctl --user enable --now cluster-supervisor cluster-client   # your own step
 cluster supervisor stop-all [--order <id>]
 ```
+
+macOS (`launchd` / LaunchAgents):
+
+```bash
+mkdir -p "${CLUSTER_HOME:-$HOME/.cluster}/logs" ~/Library/LaunchAgents
+cluster supervisor unit --launchd > ~/Library/LaunchAgents/com.cluster.supervisor.plist
+cluster client unit --launchd > ~/Library/LaunchAgents/com.cluster.client.plist
+cluster ui unit --launchd --port 8791 > ~/Library/LaunchAgents/com.cluster.ui.plist   # optional
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.supervisor.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.client.plist
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.supervisor.plist     # stop / unload
+```
+
+`--launchd` is rendering-only (it creates no directories or files and never calls `launchctl`).
+Each plist carries a deterministic `Label` (`com.cluster.<home-hash>.{supervisor,client,ui}`),
+`CLUSTER_HOME`, `PATH`, and log paths under `$CLUSTER_HOME/logs/`, so a second cluster home on
+the same machine does not collide (give its plist files distinct names and pass `--port N` to
+`cluster ui unit`). `cluster upgrade` is systemd-only.
 
 **A stop is graceful.** The units set `KillMode=mixed`: `systemctl --user stop` sends SIGTERM
 to the main process only. The supervisor finishes the stage in flight (its `git`, `gh` and
