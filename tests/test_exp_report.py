@@ -1194,7 +1194,65 @@ def test_multiple_judgements_latest_completed_and_open_client_wait(conn):
     assert by_name["agy-arm"]["autonomy"]["human_wait_s"] == pytest.approx(100.0)
 
 
-# -- 6. v4 store safety (experiments table absent)
+# -- 6. Abandoned session respawns clamping & duration rounding edge cases
+
+
+def test_abandoned_session_respawns_clamped_and_fmt_dur_rounding(conn):
+    now = _populate_rich_3arm(conn)
+    exp_id = "exp-3arm"
+    oid_a = f"{exp_id}--agy-arm"
+    oid_c = f"{exp_id}--claude-arm"
+
+    with db.write(conn):
+        # sessions.ABANDONED == -1 on agy-arm (0 real respawns) and claude-arm (3 real respawns)
+        _insert_session(
+            conn,
+            session_id="s-a-abandoned",
+            order_id=oid_a,
+            role="worker",
+            vendor="agy",
+            model="gemini-2.5-pro",
+            usage=None,
+            created_at=1200.0,
+            state="lost",
+            respawns=-1,
+        )
+        _insert_session(
+            conn,
+            session_id="s-c-abandoned",
+            order_id=oid_c,
+            role="worker",
+            vendor="claude",
+            model="claude-opus-5",
+            usage=None,
+            created_at=1200.0,
+            state="lost",
+            respawns=-1,
+        )
+
+    card = exp_report.build_scorecard(conn, exp_id, now=now)
+    by_name = {a["arm_name"]: a for a in card["arms"]}
+    assert by_name["agy-arm"]["velocity"]["respawns"] == 0
+    assert by_name["claude-arm"]["velocity"]["respawns"] == 3
+    assert by_name["agy-arm"]["deltas_vs_baseline"]["respawns"] == -3
+
+    # Duration rounding edge cases
+    assert exp_report._fmt_dur(None) == "-"
+    assert exp_report._fmt_dur(0.0) == "0s"
+    assert exp_report._fmt_dur(-0.1) == "0s"
+    assert exp_report._fmt_dur(0.1) == "0s"
+    assert exp_report._fmt_dur(59.6) == "1m"
+    assert exp_report._fmt_dur(119.6) == "2m"
+    assert exp_report._fmt_dur(3599.6) == "1h00"
+    assert exp_report._fmt_dur(-119.6) == "-2m"
+    assert exp_report._fmt_dur(65.0) == "1m05s"
+    assert exp_report._fmt_delta(-0.1, "dur") == "0s"
+    assert exp_report._fmt_delta(0.1, "dur") == "0s"
+    assert exp_report._fmt_delta(59.6, "dur") == "+1m"
+    assert exp_report._fmt_delta(-119.6, "dur") == "-2m"
+
+
+# -- 7. v4 store safety (experiments table absent)
 
 
 def test_build_scorecard_safe_on_v4_store(tmp_path):

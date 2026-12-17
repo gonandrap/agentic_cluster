@@ -436,8 +436,8 @@ def _build_velocity(
     for s in session_rows:
         role = str(s["role"])
         sessions_by_role[role] = sessions_by_role.get(role, 0) + 1
-        session_respawns += int(s["respawns"] or 0)
-    respawns = session_respawns + int(order["lead_respawns"] or 0)
+        session_respawns += max(0, int(s["respawns"] or 0))
+    respawns = session_respawns + max(0, int(order["lead_respawns"] or 0))
 
     resumes = sum(int(info.get("resumes") or 0) for info in tel["sessions"].values())
 
@@ -965,17 +965,17 @@ def _fmt_role_usd(v: dict[str, Any] | None) -> str:
 def _fmt_dur(seconds: float | None) -> str:
     if seconds is None:
         return "-"
-    neg = seconds < 0
-    s = abs(seconds)
-    m = int(s // 60)
+    total = round(abs(seconds))
+    if total == 0:
+        return "0s"
+    m, rem = divmod(total, 60)
     if m == 0:
-        body = f"{int(round(s))}s"
+        body = f"{rem}s"
     elif m >= 60:
         body = f"{m // 60}h{m % 60:02d}"
     else:
-        rem = int(round(s - m * 60))
         body = f"{m}m{rem:02d}s" if rem else f"{m}m"
-    return f"-{body}" if neg else body
+    return f"-{body}" if seconds < 0 else body
 
 
 def _fmt_pct(r: float | None) -> str:
@@ -1114,7 +1114,10 @@ def _fmt_delta(val: Any, kind: str) -> str:
         f = float(val)
         return f"-${abs(f):,.2f}" if f < 0 else f"{sign}${f:,.2f}"
     if kind == "dur":
-        return f"{sign}{_fmt_dur(float(val))}" if float(val) >= 0 else _fmt_dur(float(val))
+        formatted = _fmt_dur(float(val))
+        if formatted == "0s" or formatted.startswith("-"):
+            return formatted
+        return f"+{formatted}"
     if kind == "pct":
         return f"{sign}{float(val) * 100:.1f}pp"
     if kind == "score":
