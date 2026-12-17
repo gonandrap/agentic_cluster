@@ -1182,3 +1182,58 @@ def test_experiment_diff_stat_excludes_mainsync_commits_and_updates_after_repair
         "head_sha": w.head(BRANCH),
     }
     assert second_stat["head_sha"] != first_stat["head_sha"]
+
+
+def test_pinned_base_sha_order_does_not_auto_sync_main_on_first_running_tick(w):
+    base_sha = _setup_experiment_order(w)
+    assert w.order()["synced_main_sha"] is None
+    assert w.head(BRANCH) == base_sha
+    # Default branch advances past base_sha before the order's first running tick
+    moved = w.commit(DEFAULT, {"README.md": "diverged default\n", "ahead.txt": "later\n"})
+    assert moved != base_sha
+
+    for _ in range(3):
+        w.tick()
+
+    # Running ticks must preserve base_sha pinning: no merge, no main_sync task
+    assert w.head(BRANCH) == base_sha
+    assert w.order()["synced_main_sha"] is None
+    assert w.conn.execute("SELECT * FROM tasks WHERE kind = 'main_sync'").fetchall() == []
+
+    # Entering finishing still syncs current default branch cleanly before opening the draft PR
+    complete(w, summary="Done at pinned base")
+    w.tick()
+    assert contains(w.bare, moved, w.head(BRANCH))
+    assert w.order()["synced_main_sha"] == moved
+    assert w.order()["main_pr"] is not None
+    assert w.pr(w.order()["main_pr"])["isDraft"] is True
+
+
+def test_clip_and_main_pr_text_respect_body_max_when_budget_is_zero_or_negative(w, monkeypatch):
+    assert queue._clip("hello world", 0) == ""
+    assert queue._clip("hello world", -5) == ""
+    assert queue._clip("hello world", 1) == "…"
+    assert queue._clip("a", 1) == "a"
+
+    _setup_experiment_order(w)
+    ctx = qs.Ctx(
+        conn=w.conn, order_id=OID, cluster_id=CID, project="p", repo=REPO,
+        default_branch=DEFAULT, branch=BRANCH, clone=w.clone, sessions=w.sessions,
+        home=None, now=w.now, owner="test", result=queue.TickResult(OID),
+    )
+    prefix = queue._experiment_header(ctx, ctx.order())
+    _, full_body = queue._main_pr_text(ctx)
+    footer_len = len(full_body) - len(prefix) - len("Do the thing")
+
+    # Exact zero summary budget (len(prefix) + len(footer) == BODY_MAX)
+    exact = len(prefix) + footer_len
+    monkeypatch.setattr(queue, "BODY_MAX", exact)
+    _, body_zero = queue._main_pr_text(ctx)
+    assert len(body_zero) <= exact
+    assert "Do the thing" not in body_zero
+
+    # Negative summary budget (len(prefix) + len(footer) > BODY_MAX)
+    tight = exact - 10
+    monkeypatch.setattr(queue, "BODY_MAX", tight)
+    _, body_neg = queue._main_pr_text(ctx)
+    assert len(body_neg) <= tight

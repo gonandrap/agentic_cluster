@@ -1551,6 +1551,8 @@ def _summary(ctx: Ctx) -> str:
 
 
 def _clip(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
@@ -1674,7 +1676,11 @@ def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
         footer = ("\n\n**Client feedback handled:**\n" + "\n".join(
             _clip(h, 2000) for h in handled)) + footer
     prefix = _experiment_header(ctx, order)
-    body = prefix + _clip(_summary(ctx), max(0, BODY_MAX - len(prefix) - len(footer))) + footer
+    budget = BODY_MAX - len(prefix) - len(footer)
+    if budget >= 0:
+        body = prefix + _clip(_summary(ctx), budget) + footer
+    else:
+        body = _clip(prefix + footer, BODY_MAX)
     return _clip(title, TITLE_MAX), body
 
 
