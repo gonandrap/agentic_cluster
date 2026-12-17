@@ -446,7 +446,9 @@ def test_manifest_size_guard_keeps_full_patch_on_disk_and_omits_inline(
 
 
 def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_path):
-    ch = str(tmp_path / "ch")
+    # Put CLUSTER_HOME under its own subdir so Path(ch).parent is an ancestor of CLUSTER_HOME
+    # only (not of home_dir / transcripts), isolating cluster_home confinement assertions.
+    ch = str(tmp_path / "store" / "ch")
     home_dir = str(tmp_path / "home")
     cid = "k-12345678"
     exp_id = "exp-confine"
@@ -547,6 +549,26 @@ def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_p
         d = guards.check_command(ok_bash, ctx)
         assert d.refusal is None, (ok_bash, d)
 
+    # Link-following recursive reads (`grep -R`, `find -L`) targeting a directory outside
+    # CLUSTER_HOME whose symlinks lead into CLUSTER_HOME or an ancestor of CLUSTER_HOME are refused
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    (Path(ch) / "cluster.db").write_text("", encoding="utf-8")
+    for idx, target in enumerate((Path(ch) / "cluster.db", arm_clone, Path(ch).parent)):
+        sub = ext_dir / f"case{idx}"
+        sub.mkdir()
+        (sub / "lnk").symlink_to(target)
+        for cmd in (f"grep -R secret {sub}", f"find -L {sub}"):
+            d = guards.check_command(cmd, ctx)
+            assert d.refusal is not None and d.refusal.rule == "cluster_home", (cmd, target, d)
+    root_lnk = ext_dir / "root-ancestor-lnk"
+    root_lnk.symlink_to(Path(ch).parent)
+    d_root = guards.check_command(f"find -L {root_lnk}", ctx)
+    assert d_root.refusal is not None and d_root.refusal.rule in ("cluster_home", "vendor_dir"), (
+        d_root
+    )
+    assert guards._followed_rule(str(root_lnk), ctx) == "cluster_home"
+
     # gh and cluster status are refused to blind judge
     assert guards.check_command("gh pr list", ctx).refusal is not None
     assert guards.check_command("gh api repos/acme/demo/pulls", ctx).refusal is not None
@@ -569,9 +591,18 @@ def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_p
     d_child = guards.check_command(f"cluster judge {jid} --scores-json '{{}}'", child_ctx)
     assert d_child.refusal is not None and d_child.refusal.rule == "subagent_verb_refused"
 
+    # Valid exp_id containing consecutive dots (accepted by expfile.EXP_ID_RE) works in guards
+    dot_exp = "exp-v1..v2"
+    dot_ctx = guards.context({**env, "CLUSTER_BRANCH": exp_judge.judge_branch(cid, dot_exp, jid)})
+    assert dot_ctx.own == (
+        f"{ch}/experiments/{dot_exp}/judge/{jid}/tree",
+        f"{ch}/experiments/{dot_exp}/judge/{jid}/inputs",
+    )
+
     # Non-reviewer or malformed judge branch is rejected with IdentityError
     for bad_env in (
         {**env, "CLUSTER_ROLE": "worker"},
+        {**env, "CLUSTER_BRANCH": f"judge/{cid}/../{jid}"},
         {**env, "CLUSTER_BRANCH": f"judge/{cid}/../escape/{jid}"},
         {**env, "CLUSTER_BRANCH": f"judge/badcid/{exp_id}/{jid}"},
         {**env, "CLUSTER_BRANCH": f"judge/{cid}/{exp_id}/badjid"},

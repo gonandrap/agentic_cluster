@@ -388,7 +388,7 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False,
         cluster_id, task_id = parts[1], re.sub(r"-r[0-9]+$", "", parts[2])
     elif role == "reviewer" and len(parts) == 4 and parts[0] == "judge" and all(parts):
         if (not _CLUSTER_ID.fullmatch(parts[1])
-                or not _JUDGE_EXP_ID.fullmatch(parts[2]) or ".." in parts[2]
+                or not _JUDGE_EXP_ID.fullmatch(parts[2])
                 or not _JUDGEMENT_ID.fullmatch(parts[3])):
             raise IdentityError(f"bad judge branch {branch!r}")
         cluster_id, task_id = parts[1], None
@@ -970,9 +970,12 @@ def _read_guarded(ctx: Context) -> frozenset[str]:
 def _judge_outside_own(folded_path: str, ctx: Context) -> bool:
     """True when `folded_path` is at/above `cluster_home` or inside `cluster_home` outside
     `ctx.own` (used to confine blind judge globs and recursive reads strictly to `ctx.own`)"""
-    fch = _fold(ctx.cluster_home)
-    return _under(fch, folded_path) or (
-        _under(folded_path, fch) and not any(_under(folded_path, _fold(o)) for o in ctx.own)
+    fchs = {_fold(ctx.cluster_home), _fold(_place_realpath(ctx.cluster_home))}
+    fowns = tuple({_fold(o) for o in ctx.own} | {_fold(_place_realpath(o)) for o in ctx.own})
+    return any(
+        _under(fch, folded_path)
+        or (_under(folded_path, fch) and not any(_under(folded_path, fo) for fo in fowns))
+        for fch in fchs
     )
 
 
@@ -1126,6 +1129,12 @@ def _probes(ctx: Context, cwd: str) -> list[str]:
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
            *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
            *(d + "/x" for d in ctx.vendor_dirs), *ctx.vendor_dirs]
+    if ctx.branch.startswith("judge/"):
+        out += [
+            f"{ctx.cluster_home}/clusters/k-00000000/clone/x",
+            f"{ctx.cluster_home}/clusters/k-00000000/settings/x",
+            f"{ctx.cluster_home}/experiments/x/judge/j-00000000/settings/x",
+        ]
     for r in roots:
         out += [x for v in ctx.vendor_roots for x in (f"{r}/{v}", f"{r}/{v}/x")]
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
@@ -1930,10 +1939,16 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
     own_git = _own_git_dirs(ctx)
     # a root that is itself a link is read where it leads
     read_guarded = _read_guarded(ctx)
+    is_judge = ctx.branch.startswith("judge/")
     if os.path.islink(root):
         rule = _physical_rule(root, ctx, write=False)
         if rule in read_guarded:
             return rule
+        if is_judge and (
+            _judge_outside_own(_fold(_physical(root, ctx)), ctx)
+            or _judge_outside_own(_fold(_realpath(root)), ctx)
+        ):
+            return "cluster_home"
     todo, seen = [root], {root}
     while todo:
         d = todo.pop()
@@ -1960,11 +1975,14 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
                     continue
                 real = _physical(e.path, ctx)
                 rule = _physical_rule(e.path, ctx, write=False)
-                if rule in READ_GUARDED:
+                if rule in read_guarded:
                     return rule
                 bare = _fold(_realpath(e.path))
+                freal = _fold(real)
+                if is_judge and (_judge_outside_own(freal, ctx) or _judge_outside_own(bare, ctx)):
+                    return "cluster_home"
                 for r, rule in roots:
-                    if _under(r, _fold(real)) or _under(r, bare):
+                    if _under(r, freal) or _under(r, bare):
                         return rule
                 if real not in seen and not _under(real, root) and os.path.isdir(real):
                     seen.add(real)
@@ -4865,18 +4883,12 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 if rule:
                     return Decision(Refusal(rule, tool_name))
                 if ctx.branch.startswith("judge/"):
-                    fch = _fold(ctx.cluster_home)
                     for x in forms:
                         crule = path_rule(x, ctx, write=False)
                         if crule:
                             return Decision(Refusal(crule, tool_name))
-                    if recursive:
-                        for px in prefixes:
-                            if _under(fch, px) or (
-                                _under(px, fch)
-                                and not any(_under(px, _fold(o)) for o in ctx.own)
-                            ):
-                                return Decision(Refusal("cluster_home", tool_name))
+                    if recursive and any(_judge_outside_own(px, ctx) for px in prefixes):
+                        return Decision(Refusal("cluster_home", tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
