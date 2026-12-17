@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -31,6 +32,7 @@ from . import (
     client_verbs,
     db,
     events,
+    exe,
     gitcmd,
     harness,
     home,
@@ -867,6 +869,7 @@ def _default_spawn(
         sessions._lose(conn, sid, sessions.CliMissing.code, home=cluster_home)
         raise sessions.CliMissing(f"{vendor.cli} is not on PATH", session_id=sid)
 
+    resolved_bin = exe.resolve_cluster_bin(cluster_bin, path=base.get("PATH"))
     ctx = harness.SessionContext(
         role="reviewer",
         session_id=sid,
@@ -874,7 +877,7 @@ def _default_spawn(
         home=str(Path.home()),
         branch=branch,
         settings_path=str(session_row["settings_path"]),
-        cluster_bin=cluster_bin,
+        cluster_bin=resolved_bin,
         model=session_row["model"],
         effort=session_row["effort"],
         allow_subcluster=False,
@@ -1082,7 +1085,7 @@ def run_judge(
     timeout: float = DEFAULT_JUDGE_TIMEOUT_S,
     poll: float = DEFAULT_POLL_S,
     bundle: str | None = None,
-    cluster_bin: str = "cluster",
+    cluster_bin: str | None = None,
     cluster_home: Path | None = None,
     git_source: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -1137,6 +1140,17 @@ def run_judge(
         ).fetchall()
     arm_names = [str(r["arm_name"]) for r in arm_rows]
     used_seed, label_map = build_label_map(arm_names, seed=seed)
+
+    search_path = (env if env is not None else os.environ).get("PATH")
+    if spawn_fn is None:
+        resolved_cluster_bin = exe.resolve_cluster_bin(cluster_bin, path=search_path)
+    elif cluster_bin is not None:
+        resolved_cluster_bin = cluster_bin
+    else:
+        try:
+            resolved_cluster_bin = exe.resolve_cluster_bin(None, path=search_path)
+        except VerbError:
+            resolved_cluster_bin = "cluster"
 
     judgement_id = ids.new_id("judgement")
     judge_cid = ids.new_id("cluster")
@@ -1228,7 +1242,7 @@ def run_judge(
             prompt_text=prompt_text,
             tree_dir=tree_dir,
             exp_id=exp_id,
-            cluster_bin=cluster_bin,
+            cluster_bin=resolved_cluster_bin,
             cluster_home=ch,
             env=env,
         )
@@ -1270,16 +1284,19 @@ def run_judge(
         raise
     finally:
         cleanup_ts = db.now() if now is None else now
+        cleanup_err: BaseException | None = None
         if session_inserted:
             stopper = _default_stop if stop_fn is None else stop_fn
             try:
                 stopper(conn, session_id=sid, env=env, cluster_home=ch)
-            finally:
-                try:
-                    _backfill_claude_transcript_path(conn, sid, env)
-                    sessions.record_usage(conn, sid, home=ch)
-                except Exception:  # noqa: BLE001 - best effort usage count on teardown
-                    pass
+            except BaseException as exc:  # noqa: BLE001 - ensure remaining teardown still runs
+                cleanup_err = exc
+            try:
+                _backfill_claude_transcript_path(conn, sid, env)
+                sessions.record_usage(conn, sid, home=ch)
+            except Exception:  # noqa: BLE001 - best effort usage count on teardown
+                pass
+            try:
                 with db.write(conn):
                     cur_s = conn.execute(
                         "SELECT state FROM sessions WHERE session_id = ?", (sid,)
@@ -1293,13 +1310,22 @@ def run_judge(
                             fields={"reason": "judge_cleanup"},
                             now=cleanup_ts,
                         )
+            except Exception as exc:  # noqa: BLE001 - keep running untrust/restore/rmtree
+                if cleanup_err is None:
+                    cleanup_err = exc
             try:
                 v.untrust(conn, exp_id, [tree_dir], home=ch)
             except Exception:  # noqa: BLE001 - best effort untrust
                 pass
-            _restore_experiment_running(conn, exp_id, cleanup_ts)
+            try:
+                _restore_experiment_running(conn, exp_id, cleanup_ts)
+            except Exception as exc:  # noqa: BLE001 - still remove tree_dir below
+                if cleanup_err is None:
+                    cleanup_err = exc
         if tree_dir.exists():
             shutil.rmtree(tree_dir, ignore_errors=True)
+        if cleanup_err is not None and sys.exc_info()[0] is None:
+            raise cleanup_err
 
     with db.read(conn):
         final = conn.execute(

@@ -1340,3 +1340,165 @@ def test_default_wait_waits_for_transcript_path_and_backfills_claude_transcript(
         conn.execute("SELECT usage FROM sessions WHERE session_id = ?", (sid,)).fetchone()[0]
     )
     assert usage["input"] == 1000 and usage["output"] == 500
+
+
+def test_run_judge_resolves_absolute_cluster_bin_via_exe(
+    conn, cluster_home, tmp_path, monkeypatch
+):
+    bare, work, base_sha = _git_init_repo(tmp_path)
+    pushed = _create_experiment(
+        conn,
+        cluster_home,
+        exp_id="exp-bin",
+        base_sha=base_sha,
+        bare_origin=bare,
+        arms_spec={"arm-a": {"model": "sonnet"}, "arm-b": {"model": "opus"}},
+    )
+    with db.write(conn):
+        for idx, arm in enumerate(pushed["arms"]):
+            head = _push_arm_branch(
+                work,
+                arm["cluster_id"],
+                base_sha,
+                {"app.py": f"def greet() -> str:\n    return 'b{idx}'\n"},
+                commit_msg=f"arm {idx}",
+            )
+            conn.execute(
+                "UPDATE orders SET state = 'ready_for_main', main_pr_head = ? WHERE order_id = ?",
+                (head, arm["order_id"]),
+            )
+
+    # 1. With spawn_fn=None and no executable `cluster` on PATH, fails fast before DB/tree writes
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setattr("sys.argv", ["pytest"])
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge(
+            conn,
+            "exp-bin",
+            seed=1,
+            cluster_home=cluster_home,
+            git_source=str(bare),
+            env={"PATH": str(empty_bin)},
+        )
+    assert exc.value.error == "cluster_bin_missing"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM experiment_judgements WHERE exp_id = 'exp-bin'"
+    ).fetchone()[0] == 0
+
+    # 2. With an executable `cluster` in a venv bin dir on PATH, resolves to its absolute path
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_cluster = venv_bin / "cluster"
+    fake_cluster.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cluster.chmod(0o755)
+    seen_bin: list[str] = []
+
+    def fake_spawn(conn_arg, **kw):
+        seen_bin.append(kw["cluster_bin"])
+        return kw["session_row"]
+
+    def fake_wait(conn_arg, **kw):
+        with db.write(conn_arg):
+            exp_judge.submit_judgement(
+                conn_arg,
+                Caller("reviewer", kw["session_id"], "exp-bin", None, None, "u-bin"),
+                kw["judgement_id"],
+                _valid_payload(["A", "B"]),
+                now=10.0,
+            )
+        return "completed"
+
+    res = exp_judge.run_judge(
+        conn,
+        "exp-bin",
+        seed=1,
+        cluster_home=cluster_home,
+        git_source=str(bare),
+        env={"PATH": str(venv_bin)},
+        spawn_fn=fake_spawn,
+        wait_fn=fake_wait,
+        stop_fn=lambda conn_arg, **kw: None,
+    )
+    assert res["ok"] is True
+    assert seen_bin == [str(fake_cluster)]
+
+
+def test_run_judge_finally_untrusts_restores_and_removes_tree_when_stopper_raises(
+    conn, cluster_home, tmp_path, monkeypatch
+):
+    bare, work, base_sha = _git_init_repo(tmp_path)
+    pushed = _create_experiment(
+        conn,
+        cluster_home,
+        exp_id="exp-stop-err",
+        base_sha=base_sha,
+        bare_origin=bare,
+        arms_spec={"arm-a": {"model": "sonnet"}, "arm-b": {"model": "opus"}},
+    )
+    with db.write(conn):
+        for idx, arm in enumerate(pushed["arms"]):
+            head = _push_arm_branch(
+                work,
+                arm["cluster_id"],
+                base_sha,
+                {"app.py": f"def greet() -> str:\n    return 's{idx}'\n"},
+                commit_msg=f"arm {idx}",
+            )
+            conn.execute(
+                "UPDATE orders SET state = 'ready_for_main', main_pr_head = ? WHERE order_id = ?",
+                (head, arm["order_id"]),
+            )
+
+    seen_tree: list[Path] = []
+    untrusted: list[list[Path]] = []
+
+    from cluster.vendors import claude as claude_vendor
+
+    monkeypatch.setattr(
+        claude_vendor.VENDOR,
+        "untrust",
+        lambda conn_arg, oid, dirs=None, **kw: untrusted.append(list(dirs or [])) or [],
+    )
+
+    def fake_spawn(conn_arg, **kw):
+        seen_tree.append(Path(kw["tree_dir"]))
+        return kw["session_row"]
+
+    def fake_wait(conn_arg, **kw):
+        with db.write(conn_arg):
+            exp_judge.submit_judgement(
+                conn_arg,
+                Caller("reviewer", kw["session_id"], "exp-stop-err", None, None, "u-stop"),
+                kw["judgement_id"],
+                _valid_payload(["A", "B"]),
+                now=10.0,
+            )
+        return "completed"
+
+    def broken_stop(conn_arg, **kw):
+        raise OSError("stop process crashed")
+
+    with pytest.raises(OSError, match="stop process crashed"):
+        exp_judge.run_judge(
+            conn,
+            "exp-stop-err",
+            seed=2,
+            cluster_home=cluster_home,
+            git_source=str(bare),
+            spawn_fn=fake_spawn,
+            wait_fn=fake_wait,
+            stop_fn=broken_stop,
+        )
+
+    assert len(seen_tree) == 1 and not seen_tree[0].exists()
+    assert untrusted == [[seen_tree[0]]]
+    jrow = conn.execute(
+        "SELECT session_id FROM experiment_judgements WHERE exp_id = 'exp-stop-err'"
+    ).fetchone()
+    assert conn.execute(
+        "SELECT state FROM sessions WHERE session_id = ?", (jrow["session_id"],)
+    ).fetchone()[0] == "ended"
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-stop-err'"
+    ).fetchone()[0] == "running"
