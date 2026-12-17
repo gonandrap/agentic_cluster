@@ -842,11 +842,11 @@ model = "opus"
     assert cli("exp")[0] == 2
     assert cli("exp", "bogus")[0] == 2
 
-    # `exp report` is implemented; unimplemented lazy subcommands return 1 cleanly
+    # Both `exp report` and `exp judge` are implemented and delegate cleanly
     code, rep = cli("exp", "report", "exp-cli")
     assert code == 0 and rep["ok"] is True and rep["exp_id"] == "exp-cli"
     code, jdg = cli("exp", "judge", "exp-cli")
-    assert code == 1 and jdg["error"] == "not_implemented"
+    assert code == 1 and jdg["error"] == "invalid_state"
 
     # When module is present, lazy dispatch delegates to report_verb / judge_verb
     fake_report = types.ModuleType("cluster.exp_report")

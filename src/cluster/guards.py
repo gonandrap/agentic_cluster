@@ -185,7 +185,7 @@ SESSION_READS = frozenset({"status"})
 RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
 #: Mutating cluster lifecycle verbs a child subagent may never invoke (S8)
 CHILD_REFUSED_VERBS = frozenset({
-    "delivered", "ask", "send", "complete", "review",
+    "delivered", "ask", "send", "complete", "review", "judge",
     "task", "edge", "claim", "answer", "escalate", "withdraw",
 })
 #: Subagent-spawning tools refused to child subagents (max_depth = 1, S12)
@@ -368,7 +368,8 @@ def _norm(path: str) -> str:
     return "/" + p.lstrip("/") if p.startswith("//") else p
 
 
-def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) -> Context:
+def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False,
+            extra_own: Iterable[str] = ()) -> Context:
     """The session's identity from the hook's environment (CLUSTER_* come from the settings
     file, 3.6); IdentityError when it does not name a cluster session"""
     role = env.get("CLUSTER_ROLE", "")
@@ -378,26 +379,44 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
     if role not in ROLES or not session or not branch or not home_dir.startswith("/"):
         raise IdentityError("no cluster identity in the hook environment")
     parts = branch.split("/")
+    judge_dir: str | None = None
+    ch = _norm(home_dir)
     if role in PUSHERS:
         if len(parts) != 3 or parts[0] != "work" or not all(parts):
             raise IdentityError(f"a {role} runs on work/<cluster>/<task>, not {branch!r}")
         # a reopened task's branch is `<task>-r<n>` (design 3.11); its worktree is the task's
         cluster_id, task_id = parts[1], re.sub(r"-r[0-9]+$", "", parts[2])
+    elif role == "reviewer" and len(parts) == 4 and parts[0] == "judge" and all(parts):
+        if (not _CLUSTER_ID.fullmatch(parts[1])
+                or not _JUDGE_EXP_ID.fullmatch(parts[2])
+                or not _JUDGEMENT_ID.fullmatch(parts[3])):
+            raise IdentityError(f"bad judge branch {branch!r}")
+        cluster_id, task_id = parts[1], None
+        judge_dir = f"{ch}/experiments/{parts[2]}/judge/{parts[3]}"
     else:
         if len(parts) < 2 or parts[0] not in ("cluster", "work") or not all(parts):
             raise IdentityError(f"no cluster id in {branch!r}")
         cluster_id, task_id = parts[1], None
-    ch = _norm(home_dir)
     base = f"{ch}/clusters/{cluster_id}"
-    if role in PUSHERS:
-        own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
+    if judge_dir is not None:
+        own: tuple[str, ...] = (f"{judge_dir}/tree", f"{judge_dir}/inputs")
+        write_area: tuple[str, ...] = TMP_ROOTS
+        tree_tops: tuple[str, ...] = (f"{judge_dir}/tree",)
+    elif role in PUSHERS:
+        own = (f"{base}/wt/{task_id}",)
         write_area = (own[0], *TMP_ROOTS)
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
     elif role == "lead":
         own = (f"{base}/clone",)
         write_area = TMP_ROOTS
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
     else:
         own = (f"{base}/clone", f"{base}/wt")
         write_area = TMP_ROOTS
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
+    if extra_own:
+        extras = tuple(_norm(p) for p in extra_own if isinstance(p, str) and p.startswith("/"))
+        own = tuple(dict.fromkeys([*own, *extras]))
     # the user's home and Claude's config dir come from the hook command line (compose:
     # `--user-home`, `--config-dir`); what the process inherited only adds guarded dirs
     inherited = _norm(env.get("HOME") or os.path.expanduser("~"))
@@ -471,13 +490,15 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
-        tree_tops=(f"{base}/clone", f"{base}/wt/{OPAQUE}"), agy_cli="agy" in found,
+        tree_tops=tree_tops, agy_cli="agy" in found,
         saved_output=saved, is_child=is_child)
 
 
-#: A cluster id and a session id as `ids.new_id` mints them
+#: A cluster id, session id, judgement id, and experiment id as `ids` / `expfile` mint them
 _CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
 _SESSION_ID = re.compile(r"s-[0-9a-f]{8}")
+_JUDGEMENT_ID = re.compile(r"j-[0-9a-f]{8}")
+_JUDGE_EXP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def own_output(path: str, ctx: Context) -> bool:
@@ -938,6 +959,53 @@ def _in_write_area(p: str, ctx: Context) -> bool:
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
 READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_dir"})
+#: Rules that refuse a read for a blind judge session (confined strictly to `ctx.own`)
+_JUDGE_READ_GUARDED = READ_GUARDED | frozenset({"cluster_home", "pinned_hooks"})
+
+
+def _read_guarded(ctx: Context) -> frozenset[str]:
+    return _JUDGE_READ_GUARDED if ctx.branch.startswith("judge/") else READ_GUARDED
+
+
+def _judge_outside_own(folded_path: str, ctx: Context) -> bool:
+    """True when `folded_path` is at/above `cluster_home` or inside `cluster_home` outside
+    `ctx.own` (used to confine blind judge globs and recursive reads strictly to `ctx.own`)"""
+    fchs = {_fold(ctx.cluster_home), _fold(_place_realpath(ctx.cluster_home))}
+    fowns = tuple({_fold(o) for o in ctx.own} | {_fold(_place_realpath(o)) for o in ctx.own})
+    return any(
+        _under(fch, folded_path)
+        or (_under(folded_path, fch) and not any(_under(folded_path, fo) for fo in fowns))
+        for fch in fchs
+    )
+
+
+def _judge_glob_braces_unsafe(value: str) -> bool:
+    """True when a judge `Glob` pattern starts with `{`, has unbalanced/nested braces, or
+    places `/`, `~`, or `..` inside a brace group (or `..` alongside braces)."""
+    if value.startswith("{"):
+        return True
+    if "{" not in value and "}" not in value:
+        return False
+    if ".." in value:
+        return True
+    depth = 0
+    in_group: list[str] = []
+    for ch in value:
+        if ch == "{":
+            if depth > 0:
+                return True  # nested braces: fail closed
+            depth = 1
+            in_group = []
+        elif ch == "}":
+            if depth != 1:
+                return True  # unmatched closing brace
+            body = "".join(in_group)
+            if "/" in body or "~" in body or ".." in body:
+                return True
+            depth = 0
+        elif depth == 1:
+            in_group.append(ch)
+    return depth != 0
 
 
 def _credentials(p: str, ctx: Context) -> bool:
@@ -1050,13 +1118,23 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
     """Concrete guarded paths a glob is tested against"""
-    roots = dict.fromkeys([cwd, *ctx.own, f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"])
+    roots = dict.fromkeys([
+        cwd, *ctx.own,
+        *([] if ctx.branch.startswith("judge/")
+          else [f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"]),
+    ])
     out = [f"{ctx.cluster_home}/cluster.db", f"{ctx.cluster_home}/hooks/session/pre-push",
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
            *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
            *(d + "/x" for d in ctx.vendor_dirs), *ctx.vendor_dirs]
+    if ctx.branch.startswith("judge/"):
+        out += [
+            f"{ctx.cluster_home}/clusters/k-00000000/clone/x",
+            f"{ctx.cluster_home}/clusters/k-00000000/settings/x",
+            f"{ctx.cluster_home}/experiments/x/judge/j-00000000/settings/x",
+        ]
     for r in roots:
         out += [x for v in ctx.vendor_roots for x in (f"{r}/{v}", f"{r}/{v}/x")]
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
@@ -1185,6 +1263,8 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         return None
     # the shell's own expansion: each match by its real path (a link among the matches or
     # in a matched directory leads elsewhere); one real path per directory and per link
+    read_guarded = _read_guarded(ctx)
+    is_judge = ctx.branch.startswith("judge/")
     parents: dict[str, str] = {}
     for match in _glob_walk(p, create=write):
         if write:
@@ -1200,11 +1280,14 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         for candidate in dict.fromkeys((match, real, _mapped(real, ctx.real_roots),
                                         _mapped(real, ctx.guarded_real))):
             rule = path_rule(candidate, ctx, write=False)
-            if rule in READ_GUARDED:
+            if rule in read_guarded:
                 return rule
             if ancestors:
+                fc = _fold(candidate)
+                if is_judge and _judge_outside_own(fc, ctx):
+                    return "cluster_home"
                 for root, rule in _read_roots(fctx):
-                    if _under(root, _fold(candidate)):
+                    if _under(root, fc):
                         return rule
     return None
 
@@ -1248,6 +1331,30 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
                     rule = _write_target_rule(_norm(prefix), prefix, ctx)
                     if rule:
                         return rule
+            elif ctx.branch.startswith("judge/"):
+                # Blind judge: a read glob must never escape `ctx.own` into `cluster_home`
+                # even when it matches zero files on disk or uses `..` after a wildcard
+                if not any(ch in p for ch in "*?["):
+                    rule = path_rule(p, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                for pat in pats:
+                    seg_parts = pat.split("/")
+                    if ".." in seg_parts:
+                        last_dd = len(seg_parts) - 1 - seg_parts[::-1].index("..")
+                        if any(any(c in seg for c in "*?[") for seg in seg_parts[:last_dd]):
+                            return "cluster_home"
+                    cut = min(pat.find(c) for c in "*?[" if c in pat)
+                    prefix = pat[:cut].rsplit("/", 1)[0] or "/"
+                    norm_prefix = _norm(prefix)
+                    rule = path_rule(norm_prefix, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                    phys = _read_physical_rule(prefix, ctx)
+                    if phys in _JUDGE_READ_GUARDED:
+                        return phys
+                    if "**" in pat and _judge_outside_own(_fold(norm_prefix), ctx):
+                        return "cluster_home"
             continue
         if write:
             rule = _write_target_rule(p, raw, ctx)
@@ -1256,7 +1363,7 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
         if (rule is None and OPAQUE not in p and OPAQUE not in raw and not write
                 and not variant.startswith("-")):
             rule = _read_physical_rule(raw, ctx)
-            if rule not in READ_GUARDED:
+            if rule not in _read_guarded(ctx):
                 rule = None  # a read through a link: only where reads are guarded
         if rule:
             return rule
@@ -1813,7 +1920,7 @@ def _own_git_dirs(ctx: Context) -> frozenset[str]:
     """The real git directories of the session's places and of its cluster's clone: the only
     `.git` a walk skips (a `.git` planted anywhere else is walked like any directory)"""
     places = [*ctx.own]
-    if ctx.cluster_id:
+    if ctx.cluster_id and not ctx.branch.startswith("judge/"):
         places.append(f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone")
     return frozenset(_place_realpath(p + "/.git") for p in places
                      if os.path.isdir(p + "/.git"))
@@ -1831,10 +1938,17 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
     roots += [(_fold(_place_realpath(r)), rule) for r, rule in _read_roots(ctx)]
     own_git = _own_git_dirs(ctx)
     # a root that is itself a link is read where it leads
+    read_guarded = _read_guarded(ctx)
+    is_judge = ctx.branch.startswith("judge/")
     if os.path.islink(root):
         rule = _physical_rule(root, ctx, write=False)
-        if rule in READ_GUARDED:
+        if rule in read_guarded:
             return rule
+        if is_judge and (
+            _judge_outside_own(_fold(_physical(root, ctx)), ctx)
+            or _judge_outside_own(_fold(_realpath(root)), ctx)
+        ):
+            return "cluster_home"
     todo, seen = [root], {root}
     while todo:
         d = todo.pop()
@@ -1861,11 +1975,14 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
                     continue
                 real = _physical(e.path, ctx)
                 rule = _physical_rule(e.path, ctx, write=False)
-                if rule in READ_GUARDED:
+                if rule in read_guarded:
                     return rule
                 bare = _fold(_realpath(e.path))
+                freal = _fold(real)
+                if is_judge and (_judge_outside_own(freal, ctx) or _judge_outside_own(bare, ctx)):
+                    return "cluster_home"
                 for r, rule in roots:
-                    if _under(r, _fold(real)) or _under(r, bare):
+                    if _under(r, freal) or _under(r, bare):
                         return rule
                 if real not in seen and not _under(real, root) and os.path.isdir(real):
                     seen.add(real)
@@ -3894,6 +4011,10 @@ class _Checker:
             if OPAQUE in p:
                 if re.search(r"\.claude|\.gemini|\.codex|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
+                if self.ctx.branch.startswith("judge/") and re.search(
+                    r"CLUSTER_HOME|clusters|experiments|judge|settings|cluster\.db", self.top_src
+                ):
+                    return Refusal("cluster_home", f"{prog} on an unreadable path")
                 continue
             # as written and where it really is, in the guarded places' names too (a config
             # dir given through a link), compared folded: a deny check
@@ -3906,6 +4027,18 @@ class _Checker:
             rule = _root_reached(forms, self.ctx, True)
             if rule:
                 return Refusal(rule, f"{prog} reads {p}, at or above a guarded place")
+            if self.ctx.branch.startswith("judge/"):
+                if any(_judge_outside_own(x, self.ctx) for x in forms):
+                    return Refusal("cluster_home", f"{prog} reads {p} outside judge workspace")
+                if w.glob and any(ch in p for ch in "*?["):
+                    cut = min(p.find(c) for c in "*?[" if c in p)
+                    gprefix = _norm(p[:cut].rsplit("/", 1)[0] or "/")
+                    greal = _realpath(gprefix)
+                    gforms = {_fold(x) for x in (gprefix, greal,
+                                                 _mapped(greal, self.ctx.real_roots),
+                                                 _mapped(greal, self.ctx.guarded_real))}
+                    if any(_judge_outside_own(x, self.ctx) for x in gforms):
+                        return Refusal("cluster_home", f"{prog} reads {w.raw} outside judge area")
             if w.glob:
                 rule = _glob_rule(p, self.ctx, cwd, ancestors=True)
                 if rule:
@@ -4475,6 +4608,8 @@ class _Checker:
 
     def gh(self, words: list[Word]) -> Refusal | None:
         ctx = self.ctx
+        if ctx.branch.startswith("judge/"):
+            return Refusal("role_no_pr_write", "gh is disabled in blind judge sessions")
         if not self.guessing and any(_brace_expansion(w.raw) for w in words):
             return Refusal("gh_unreadable", "a brace expansion in gh's words")
         pos: list[Word] = []
@@ -4686,12 +4821,40 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
         for key in ("file_path", "path", "notebook_path", "pattern"):
             value = tool_input.get(key)
             if isinstance(value, str) and value:
-                if key == "pattern" and not value.startswith(("/", "~")):
+                judge_glob = (
+                    key == "pattern"
+                    and ctx.branch.startswith("judge/")
+                    and tool_name == "Glob"
+                )
+                if key == "pattern" and not value.startswith(("/", "~")) and not judge_glob:
                     continue
                 if tool_name == "Read" and key == "file_path" and own_output(value, ctx):
                     continue
-                value = ctx.home + value[1:] if value.startswith("~") else value
-                raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
+                if judge_glob:
+                    if _judge_glob_braces_unsafe(value):
+                        return Decision(Refusal("cluster_home", tool_name))
+                    if value.startswith("~"):
+                        raw = ctx.home + value[1:]
+                    elif value.startswith("/"):
+                        raw = value
+                    else:
+                        base = tool_input.get("path")
+                        if isinstance(base, str) and base:
+                            base_val = ctx.home + base[1:] if base.startswith("~") else base
+                            base_dir = (
+                                base_val if base_val.startswith("/") else f"{ctx.cwd}/{base_val}"
+                            )
+                        else:
+                            base_dir = ctx.cwd
+                        raw = f"{base_dir}/{value}"
+                    parts = raw.split("/")
+                    if ".." in parts:
+                        last_dotdot = len(parts) - 1 - parts[::-1].index("..")
+                        if any(any(c in seg for c in "*?[{}") for seg in parts[:last_dotdot]):
+                            return Decision(Refusal("cluster_home", tool_name))
+                else:
+                    value = ctx.home + value[1:] if value.startswith("~") else value
+                    raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
                 p = _norm(raw)
                 bare = _realpath(raw if not any(c in raw for c in "*?[") else p)
                 # as written, where it really is, and that real path in the rules' names and
@@ -4702,7 +4865,8 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 # a glob reaches whatever lies under its literal prefix (and that prefix's
                 # real path); Grep and Glob recurse, so a directory above the transcripts
                 # reaches them too. Compared folded: a deny check
-                cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
+                meta_chars = "*?[{" if judge_glob else "*?["
+                cut = min([p.find(c) for c in meta_chars if c in p] or [len(p)])
                 prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
                 real_prefix = _realpath(prefix)
                 prefixes = {_fold(x) for x in (prefix, real_prefix,
@@ -4718,6 +4882,13 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                     _root_reached(prefixes, ctx, True) if recursive else None)
                 if rule:
                     return Decision(Refusal(rule, tool_name))
+                if ctx.branch.startswith("judge/"):
+                    for x in forms:
+                        crule = path_rule(x, ctx, write=False)
+                        if crule:
+                            return Decision(Refusal(crule, tool_name))
+                    if recursive and any(_judge_outside_own(px, ctx) for px in prefixes):
+                        return Decision(Refusal("cluster_home", tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
@@ -4752,6 +4923,8 @@ def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
     if not verb or verb in ("--version", "--help", "-h"):
         return Decision()
     if verb in SESSION_READS:
+        if ctx.branch.startswith("judge/"):
+            return Decision(Refusal("cluster_role", f"blind judge may not call {verb}"))
         return Decision()
     if ctx.is_child and verb in CHILD_REFUSED_VERBS:
         return Decision(Refusal("subagent_verb_refused", f"subagent may not call {verb}"))

@@ -21,6 +21,7 @@ VERB_ROLES: dict[str, tuple[str, ...]] = {
     "wait": SESSION_ROLES,
     "delivered": ("worker", "integrator"),
     "review": ("reviewer",),
+    "judge": ("reviewer",),
     "learning": ALL_ROLES,
 }
 
