@@ -168,24 +168,46 @@ def json_call(argv: Sequence[str], *, repo: str, ok_codes: Sequence[int] = (0,))
         raise GhError(list(argv), 0, out, f"not JSON: {exc}") from exc
 
 
+#: Where a PR's head lives: every read of a PR carries them (`view`, `list_prs`)
+ORIGIN_FIELDS = "isCrossRepository,headRepositoryOwner"
+
 PR_FIELDS = ("number,state,url,title,body,baseRefName,headRefName,headRefOid,mergeCommit,"
-             "statusCheckRollup")
+             "statusCheckRollup," + ORIGIN_FIELDS)
+
+
+def same_repo(repo: str, pr: dict[str, Any]) -> bool:
+    """True only when GitHub says the PR's head is a branch of `repo` itself: not cross-
+    repository and its head owner is `repo`'s owner (without case, as GitHub compares).
+    A missing or malformed field is False: such a PR is never the cluster's"""
+    owner = pr.get("headRepositoryOwner")
+    login = owner.get("login") if isinstance(owner, dict) else None
+    return (pr.get("isCrossRepository") is False and isinstance(login, str) and bool(login)
+            and login.casefold() == repo.split("/")[0].casefold())
+
+
+def _with_origin(fields: str) -> str:
+    have = fields.split(",")
+    return ",".join([*have, *(f for f in ORIGIN_FIELDS.split(",") if f not in have)])
 
 
 def view(repo: str, number: int, fields: str = PR_FIELDS) -> dict[str, Any]:
     """The PR now; `headRefOid` and `statusCheckRollup` come from one read, so the checks are
-    the checks of that exact head"""
-    data = json_call(["pr", "view", str(int(number)), "--json", fields], repo=repo)
+    the checks of that exact head. `ORIGIN_FIELDS` are always read (`same_repo`)"""
+    data = json_call(["pr", "view", str(int(number)), "--json", _with_origin(fields)],
+                     repo=repo)
     if not isinstance(data, dict):
         raise GhError(["pr", "view"], 0, str(data), "unexpected output")
     return data
 
 
 def list_prs(repo: str, *, head: str, base: str, state: str = "open") -> list[dict[str, Any]]:
+    """The PRs from branch `head` of `repo` itself into `base`: `--head` matches a branch
+    name in any fork too, so a PR whose head is elsewhere (`same_repo`) is left out"""
     data = json_call(["pr", "list", "--head", head, "--base", base, "--state", state,
-                      "--json", "number,state,url,headRefName,baseRefName"], repo=repo)
+                      "--json", "number,state,url,headRefName,baseRefName," + ORIGIN_FIELDS],
+                     repo=repo)
     return [p for p in data or [] if p.get("headRefName") == head and
-            p.get("baseRefName") == base]
+            p.get("baseRefName") == base and same_repo(repo, p)]
 
 
 def merge_methods(repo: str) -> dict[str, bool]:

@@ -138,8 +138,11 @@ def _required_unmet(data: dict, repo: str, checks: dict[str, str]) -> list[str]:
 
 
 def view(data: dict, repo: str, pr: dict) -> dict:
-    """The PR as `pr view --json` sees it now"""
+    """The PR as `pr view --json` sees it now; a PR from a fork sets `isCrossRepository` and
+    `headRepositoryOwner` itself (its head branch is resolved in `repo`, as a same-named one)"""
     out = dict(pr)
+    out.setdefault("isCrossRepository", False)
+    out.setdefault("headRepositoryOwner", {"login": repo.split("/")[0]})
     if pr["state"] != "OPEN":
         out.update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
         out["statusCheckRollup"] = _rollup(data["checks"].get(pr.get("headRefOid"), {}))
@@ -189,7 +192,7 @@ def _pick(obj: dict, fields: str, known: set[str]) -> dict:
 PR_FIELDS = {"number", "title", "body", "state", "url", "isDraft", "baseRefName",
              "headRefName", "headRefOid", "baseRefOid", "mergeable", "mergeStateStatus",
              "mergeCommit", "statusCheckRollup", "reviews",
-             "comments"}
+             "comments", "isCrossRepository", "headRepositoryOwner"}
 
 
 # -- the CLI
@@ -270,7 +273,8 @@ def pr_create(data: dict, args: list[str]) -> str:
             raise GhError(f"could not find branch {branch!r} on the remote")
     prs = data["prs"].setdefault(repo, [])
     for pr in prs:
-        if pr["headRefName"] == head and pr["baseRefName"] == base and pr["state"] == "OPEN":
+        if (pr["headRefName"] == head and pr["baseRefName"] == base and pr["state"] == "OPEN"
+                and not pr.get("isCrossRepository")):  # a fork's head is another ref
             raise GhError(f'a pull request for branch "{head}" into branch "{base}" already '
                           f"exists:\n{pr['url']}")
     number = max((p["number"] for p in prs), default=0) + 1

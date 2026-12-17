@@ -504,6 +504,9 @@ def _feedback(conn: sqlite3.Connection, order: sqlite3.Row, args: dict[str, Any]
     if view is None or view.get("state") != "MERGED":
         raise VerbError("not_merged", order_id=oid, pr=number,
                         github_state=(view or {}).get("state"))
+    if not ghcmd.same_repo(order["repo"], view):
+        raise VerbError("not_merged", order_id=oid, pr=number, github_state="MERGED",
+                        detail=f"its head is not a branch of {order['repo']}")
     merge_sha = (view.get("mergeCommit") or {}).get("oid")
     pr = conn.execute("SELECT state FROM prs WHERE order_id = ? AND number = ?",
                       (oid, number)).fetchone()
