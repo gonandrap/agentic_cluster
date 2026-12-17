@@ -58,9 +58,10 @@ SEVERITIES: tuple[str, ...] = ("blocker", "major", "minor")
 #: without truncation instead of being inlined into the initial prompt (Decision E10)
 MAX_INLINE_DIFF_BYTES = 256 * 1024
 MAX_ARM_INLINE_DIFF_BYTES = 128 * 1024
-#: Default synchronous judge timeout and polling interval
+#: Default synchronous judge timeout, polling interval, and transcript-path grace window
 DEFAULT_JUDGE_TIMEOUT_S = 1800.0
 DEFAULT_POLL_S = 2.0
+TRANSCRIPT_GRACE_S = 5.0
 #: Maximum size accepted for a `--scores-file` JSON payload (1 MiB)
 MAX_SCORES_BYTES = 1024 * 1024
 
@@ -880,6 +881,16 @@ def _default_spawn(
     )
     composed = vendor.compose(bundle, "reviewer", ctx)
     composed.write()
+    # Record deterministic vendor transcript paths (agy, codex) upfront so first-tool-call
+    # submissions never lose usage accounting before PostToolUse/Stop fires.
+    composed_transcript = composed.settings.get("transcript")
+    if isinstance(composed_transcript, str) and composed_transcript.startswith("/"):
+        with db.write(conn):
+            conn.execute(
+                "UPDATE sessions SET transcript_path = ? WHERE session_id = ?"
+                " AND transcript_path IS NULL",
+                (composed_transcript, sid),
+            )
     vendor.trust(conn, exp_id, [tree_dir], home=cluster_home)
 
     if len(prompt_text.encode("utf-8")) <= sessions.PROMPT_ARGV_LIMIT:
@@ -927,6 +938,7 @@ def _default_wait(
     clock: Callable[[], float],
 ) -> str:
     deadline = clock() + timeout
+    grace_deadline: float | None = None
     while True:
         with db.read(conn):
             jrow = conn.execute(
@@ -934,12 +946,29 @@ def _default_wait(
                 (judgement_id,),
             ).fetchone()
             srow = conn.execute(
-                "SELECT state FROM sessions WHERE session_id = ?",
+                "SELECT state, transcript_path FROM sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
         jstate = str(jrow["state"]) if jrow is not None else "failed"
-        if jstate in ("completed", "failed"):
-            return jstate
+        if jstate == "failed":
+            return "failed"
+        if jstate == "completed":
+            # If the judge submitted on its very first tool call, PostToolUse/Stop may not have
+            # populated `transcript_path` yet: wait briefly so usage is never dropped on teardown.
+            if (
+                srow is None
+                or srow["transcript_path"]
+                or srow["state"] in (*sessions.TERMINAL, "idle", "parked")
+            ):
+                return "completed"
+            now_mono = clock()
+            if grace_deadline is None:
+                grace_deadline = min(deadline, now_mono + TRANSCRIPT_GRACE_S)
+            grace_rem = grace_deadline - now_mono
+            if grace_rem <= 0:
+                return "completed"
+            sleep(min(poll, 0.25, grace_rem))
+            continue
         if srow is not None and srow["state"] in sessions.TERMINAL:
             return "session_ended"
         if srow is not None and srow["state"] in ("idle", "parked"):
@@ -948,6 +977,45 @@ def _default_wait(
         if remaining <= 0:
             return "timeout"
         sleep(min(poll, remaining))
+
+
+def _backfill_claude_transcript_path(
+    conn: sqlite3.Connection,
+    session_id: str,
+    env: Mapping[str, str] | None,
+) -> None:
+    """Best-effort fallback when a Claude judge session is torn down before PostToolUse/Stop
+    recorded `transcript_path`: locate `<claude config>/projects/<cwd-key>/<claude_id>.jsonl`."""
+    with db.read(conn):
+        row = conn.execute(
+            "SELECT vendor, claude_session_id, cwd, transcript_path FROM sessions"
+            " WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    if (
+        row is None
+        or row["transcript_path"]
+        or (row["vendor"] or vendors.DEFAULT) != "claude"
+        or not row["claude_session_id"]
+        or not row["cwd"]
+    ):
+        return
+    base = os.environ if env is None else env
+    cfg_raw = base.get("CLAUDE_CONFIG_DIR")
+    cfg_dir = Path(cfg_raw).expanduser() if cfg_raw else Path.home() / ".claude"
+    cwd_key = re.sub(r"[^A-Za-z0-9]", "-", str(row["cwd"]))
+    candidate = cfg_dir / "projects" / cwd_key / f"{row['claude_session_id']}.jsonl"
+    if not candidate.is_file():
+        matches = sorted((cfg_dir / "projects").glob(f"*/{row['claude_session_id']}.jsonl"))
+        if not matches:
+            return
+        candidate = matches[0]
+    with db.write(conn):
+        conn.execute(
+            "UPDATE sessions SET transcript_path = ? WHERE session_id = ?"
+            " AND transcript_path IS NULL",
+            (str(candidate), session_id),
+        )
 
 
 def _default_stop(
@@ -1208,6 +1276,7 @@ def run_judge(
                 stopper(conn, session_id=sid, env=env, cluster_home=ch)
             finally:
                 try:
+                    _backfill_claude_transcript_path(conn, sid, env)
                     sessions.record_usage(conn, sid, home=ch)
                 except Exception:  # noqa: BLE001 - best effort usage count on teardown
                     pass

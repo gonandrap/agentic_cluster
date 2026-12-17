@@ -959,6 +959,50 @@ def _in_write_area(p: str, ctx: Context) -> bool:
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
 READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_dir"})
+#: Rules that refuse a read for a blind judge session (confined strictly to `ctx.own`)
+_JUDGE_READ_GUARDED = READ_GUARDED | frozenset({"cluster_home", "pinned_hooks"})
+
+
+def _read_guarded(ctx: Context) -> frozenset[str]:
+    return _JUDGE_READ_GUARDED if ctx.branch.startswith("judge/") else READ_GUARDED
+
+
+def _judge_outside_own(folded_path: str, ctx: Context) -> bool:
+    """True when `folded_path` is at/above `cluster_home` or inside `cluster_home` outside
+    `ctx.own` (used to confine blind judge globs and recursive reads strictly to `ctx.own`)"""
+    fch = _fold(ctx.cluster_home)
+    return _under(fch, folded_path) or (
+        _under(folded_path, fch) and not any(_under(folded_path, _fold(o)) for o in ctx.own)
+    )
+
+
+def _judge_glob_braces_unsafe(value: str) -> bool:
+    """True when a judge `Glob` pattern starts with `{`, has unbalanced/nested braces, or
+    places `/`, `~`, or `..` inside a brace group (or `..` alongside braces)."""
+    if value.startswith("{"):
+        return True
+    if "{" not in value and "}" not in value:
+        return False
+    if ".." in value:
+        return True
+    depth = 0
+    in_group: list[str] = []
+    for ch in value:
+        if ch == "{":
+            if depth > 0:
+                return True  # nested braces: fail closed
+            depth = 1
+            in_group = []
+        elif ch == "}":
+            if depth != 1:
+                return True  # unmatched closing brace
+            body = "".join(in_group)
+            if "/" in body or "~" in body or ".." in body:
+                return True
+            depth = 0
+        elif depth == 1:
+            in_group.append(ch)
+    return depth != 0
 
 
 def _credentials(p: str, ctx: Context) -> bool:
@@ -1210,6 +1254,8 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         return None
     # the shell's own expansion: each match by its real path (a link among the matches or
     # in a matched directory leads elsewhere); one real path per directory and per link
+    read_guarded = _read_guarded(ctx)
+    is_judge = ctx.branch.startswith("judge/")
     parents: dict[str, str] = {}
     for match in _glob_walk(p, create=write):
         if write:
@@ -1225,11 +1271,14 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         for candidate in dict.fromkeys((match, real, _mapped(real, ctx.real_roots),
                                         _mapped(real, ctx.guarded_real))):
             rule = path_rule(candidate, ctx, write=False)
-            if rule in READ_GUARDED:
+            if rule in read_guarded:
                 return rule
             if ancestors:
+                fc = _fold(candidate)
+                if is_judge and _judge_outside_own(fc, ctx):
+                    return "cluster_home"
                 for root, rule in _read_roots(fctx):
-                    if _under(root, _fold(candidate)):
+                    if _under(root, fc):
                         return rule
     return None
 
@@ -1273,6 +1322,30 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
                     rule = _write_target_rule(_norm(prefix), prefix, ctx)
                     if rule:
                         return rule
+            elif ctx.branch.startswith("judge/"):
+                # Blind judge: a read glob must never escape `ctx.own` into `cluster_home`
+                # even when it matches zero files on disk or uses `..` after a wildcard
+                if not any(ch in p for ch in "*?["):
+                    rule = path_rule(p, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                for pat in pats:
+                    seg_parts = pat.split("/")
+                    if ".." in seg_parts:
+                        last_dd = len(seg_parts) - 1 - seg_parts[::-1].index("..")
+                        if any(any(c in seg for c in "*?[") for seg in seg_parts[:last_dd]):
+                            return "cluster_home"
+                    cut = min(pat.find(c) for c in "*?[" if c in pat)
+                    prefix = pat[:cut].rsplit("/", 1)[0] or "/"
+                    norm_prefix = _norm(prefix)
+                    rule = path_rule(norm_prefix, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                    phys = _read_physical_rule(prefix, ctx)
+                    if phys in _JUDGE_READ_GUARDED:
+                        return phys
+                    if "**" in pat and _judge_outside_own(_fold(norm_prefix), ctx):
+                        return "cluster_home"
             continue
         if write:
             rule = _write_target_rule(p, raw, ctx)
@@ -1281,7 +1354,7 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
         if (rule is None and OPAQUE not in p and OPAQUE not in raw and not write
                 and not variant.startswith("-")):
             rule = _read_physical_rule(raw, ctx)
-            if rule not in READ_GUARDED:
+            if rule not in _read_guarded(ctx):
                 rule = None  # a read through a link: only where reads are guarded
         if rule:
             return rule
@@ -1856,9 +1929,10 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
     roots += [(_fold(_place_realpath(r)), rule) for r, rule in _read_roots(ctx)]
     own_git = _own_git_dirs(ctx)
     # a root that is itself a link is read where it leads
+    read_guarded = _read_guarded(ctx)
     if os.path.islink(root):
         rule = _physical_rule(root, ctx, write=False)
-        if rule in READ_GUARDED:
+        if rule in read_guarded:
             return rule
     todo, seen = [root], {root}
     while todo:
@@ -3919,6 +3993,10 @@ class _Checker:
             if OPAQUE in p:
                 if re.search(r"\.claude|\.gemini|\.codex|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
+                if self.ctx.branch.startswith("judge/") and re.search(
+                    r"CLUSTER_HOME|clusters|experiments|judge|settings|cluster\.db", self.top_src
+                ):
+                    return Refusal("cluster_home", f"{prog} on an unreadable path")
                 continue
             # as written and where it really is, in the guarded places' names too (a config
             # dir given through a link), compared folded: a deny check
@@ -3931,6 +4009,18 @@ class _Checker:
             rule = _root_reached(forms, self.ctx, True)
             if rule:
                 return Refusal(rule, f"{prog} reads {p}, at or above a guarded place")
+            if self.ctx.branch.startswith("judge/"):
+                if any(_judge_outside_own(x, self.ctx) for x in forms):
+                    return Refusal("cluster_home", f"{prog} reads {p} outside judge workspace")
+                if w.glob and any(ch in p for ch in "*?["):
+                    cut = min(p.find(c) for c in "*?[" if c in p)
+                    gprefix = _norm(p[:cut].rsplit("/", 1)[0] or "/")
+                    greal = _realpath(gprefix)
+                    gforms = {_fold(x) for x in (gprefix, greal,
+                                                 _mapped(greal, self.ctx.real_roots),
+                                                 _mapped(greal, self.ctx.guarded_real))}
+                    if any(_judge_outside_own(x, self.ctx) for x in gforms):
+                        return Refusal("cluster_home", f"{prog} reads {w.raw} outside judge area")
             if w.glob:
                 rule = _glob_rule(p, self.ctx, cwd, ancestors=True)
                 if rule:
@@ -4723,7 +4813,7 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
                 if tool_name == "Read" and key == "file_path" and own_output(value, ctx):
                     continue
                 if judge_glob:
-                    if ".." in value and ("{" in value or "}" in value):
+                    if _judge_glob_braces_unsafe(value):
                         return Decision(Refusal("cluster_home", tool_name))
                     if value.startswith("~"):
                         raw = ctx.home + value[1:]

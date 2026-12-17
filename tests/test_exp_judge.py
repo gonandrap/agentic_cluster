@@ -490,7 +490,7 @@ def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_p
         "Read", {"file_path": f"{ch}/experiments/{exp_id}/judge/j-00000000/inputs/brief.md"}, ctx
     ).refusal == guards.Refusal("cluster_home", "Read")
 
-    # Glob with relative, absolute, ~, or brace `..` patterns escaping into CLUSTER_HOME is refused
+    # Glob with relative, absolute, ~, or brace `..` / leading-brace patterns is refused
     for bad_glob in (
         {"pattern": "../../../../clusters/*"},
         {"pattern": "../settings/*"},
@@ -501,15 +501,51 @@ def test_judge_guard_confinement_allows_tree_and_inputs_and_refuses_escape(tmp_p
         {"pattern": f"{tree}/**/**/**/**/**/../../../../../clusters/*"},
         {"pattern": "{a/b,c}/../../*"},
         {"pattern": f"{tree}/{{../settings,src}}/*"},
+        {"pattern": f"{{{ch}/clusters/*,a}}"},
+        {"pattern": "{~/.cluster/clusters/*,a}"},
+        {"pattern": f"{tree}/src/{{a/{{b,c}}}}"},
+        {"pattern": f"{tree}/src/{{a,b.py"},
     ):
         assert guards.decide("Glob", bad_glob, ctx).refusal == guards.Refusal(
             "cluster_home", "Glob"
         ), bad_glob
     # Glob inside tree/ or ../inputs/ stays allowed
     assert guards.decide("Glob", {"pattern": "**/*.py"}, ctx).refusal is None
+    assert guards.decide("Glob", {"pattern": "**/*.{py,toml}"}, ctx).refusal is None
     assert guards.decide("Glob", {"pattern": "../inputs/*.patch"}, ctx).refusal is None
     assert guards.decide("Glob", {"pattern": f"{tree}/**/*.py"}, ctx).refusal is None
     assert guards.decide("Glob", {"pattern": f"{tree}/src/{{a,b}}.py"}, ctx).refusal is None
+
+    # Bash globs and recursive reads escaping tree/ into CLUSTER_HOME are refused (even with real
+    # files present on disk under ../settings and clusters/)
+    settings_dir = Path(ch) / "experiments" / exp_id / "judge" / jid / "settings"
+    settings_dir.mkdir(parents=True)
+    (settings_dir / "s-11111111.json").write_text("{}", encoding="utf-8")
+    arm_clone = Path(ch) / "clusters" / "k-99999999" / "clone"
+    arm_clone.mkdir(parents=True)
+    (arm_clone / "app.py").write_text("# arm code\n", encoding="utf-8")
+    (Path(inputs) / "arm_A.patch").write_text("diff\n", encoding="utf-8")
+    for bad_bash in (
+        "cat ../settings/*",
+        "ls ../*",
+        "ls ../../../../clusters/*",
+        "cat ../../../../clusters/*/settings/*",
+        "cat ../../../../clusters/*/clone/app.py",
+        "find ../../../../clusters/*",
+        "grep -r arm ../../../../clusters",
+        "cat */../../settings/*",
+    ):
+        d = guards.check_command(bad_bash, ctx)
+        assert d.refusal is not None and d.refusal.rule == "cluster_home", (bad_bash, d)
+    # Legitimate Bash reads/globs inside tree/ and ../inputs/ stay allowed
+    for ok_bash in (
+        "ls ../inputs/*.patch",
+        "cat ../inputs/arm_*.patch",
+        "ls *.py",
+        "find . -name '*.py'",
+    ):
+        d = guards.check_command(ok_bash, ctx)
+        assert d.refusal is None, (ok_bash, d)
 
     # gh and cluster status are refused to blind judge
     assert guards.check_command("gh pr list", ctx).refusal is not None
@@ -1234,3 +1270,73 @@ def test_test_proof_ignores_internal_task_prs_when_main_pr_absent(
     assert proof[ready_label]["ci_state"] == "green"
     assert proof[ready_label]["test_state"] == "green"
     assert proof[ready_label]["checks_passed"] is True
+
+
+def test_default_wait_waits_for_transcript_path_and_backfills_claude_transcript(
+    conn, cluster_home, tmp_path
+):
+    jid = "j-99887766"
+    sid = "s-judge099"
+    tree = cluster_home / "experiments" / "exp-tr" / "judge" / jid / "tree"
+    tree.mkdir(parents=True)
+    _setup_running_judgement(
+        conn, cluster_home, exp_id="exp-tr", jid=jid, sid=sid, jstate="completed"
+    )
+    with db.write(conn):
+        conn.execute(
+            "UPDATE sessions SET cwd = ?, claude_session_id = 'cl-tr-1', transcript_path = NULL,"
+            " state = 'working' WHERE session_id = ?",
+            (str(tree), sid),
+        )
+
+    # 1. `_default_wait` waits briefly when completed & transcript_path is NULL, then exits as
+    # soon as PostToolUse populates `transcript_path`
+    tpath = _transcript_jsonl(tmp_path / "late-hook.jsonl")
+    ticks = [0.0]
+
+    def clock() -> float:
+        return ticks[0]
+
+    def sleep(dt: float) -> None:
+        ticks[0] += dt
+        if ticks[0] >= 0.25:
+            with db.write(conn):
+                conn.execute(
+                    "UPDATE sessions SET transcript_path = ? WHERE session_id = ?",
+                    (str(tpath), sid),
+                )
+
+    outcome = exp_judge._default_wait(
+        conn,
+        judgement_id=jid,
+        session_id=sid,
+        timeout=60.0,
+        poll=2.0,
+        sleep=sleep,
+        clock=clock,
+    )
+    assert outcome == "completed"
+    assert 0 < ticks[0] < exp_judge.TRANSCRIPT_GRACE_S
+    assert conn.execute(
+        "SELECT transcript_path FROM sessions WHERE session_id = ?", (sid,)
+    ).fetchone()[0] == str(tpath)
+
+    # 2. Fallback `_backfill_claude_transcript_path` finds Claude's transcript under
+    # CLAUDE_CONFIG_DIR/projects/<cwd-key>/<claude_session_id>.jsonl when hook never fired
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET transcript_path = NULL WHERE session_id = ?", (sid,))
+    cfg_dir = tmp_path / "claude-cfg"
+    import re as _re
+
+    cwd_key = _re.sub(r"[^A-Za-z0-9]", "-", str(tree))
+    expected = _transcript_jsonl(cfg_dir / "projects" / cwd_key / "cl-tr-1.jsonl")
+    exp_judge._backfill_claude_transcript_path(conn, sid, {"CLAUDE_CONFIG_DIR": str(cfg_dir)})
+    assert conn.execute(
+        "SELECT transcript_path FROM sessions WHERE session_id = ?", (sid,)
+    ).fetchone()[0] == str(expected)
+    recorded = sessions.record_usage(conn, sid, home=cluster_home)
+    assert recorded is not None
+    usage = json.loads(
+        conn.execute("SELECT usage FROM sessions WHERE session_id = ?", (sid,)).fetchone()[0]
+    )
+    assert usage["input"] == 1000 and usage["output"] == 500
