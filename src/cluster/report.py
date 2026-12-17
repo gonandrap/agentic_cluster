@@ -1,3 +1,4 @@
+# cluster hook protocol 1
 """`cluster report --order <id>`: one order's review-efficiency telemetry (`telemetry`)
 
 `--json` prints `{ok, contract, order_id, title, state, main_pr, prs, rounds, totals,
@@ -271,8 +272,8 @@ USAGE_HEAD = ["calls", "input", "cache read", "cache write", "write 5m", "write 
 
 def _usage_cells(u: dict[str, Any] | None, per_call: bool = True) -> list[str]:
     """One usage, its counts kept apart: uncached input, cache hits, cache writes (and their
-    lifetime split), output, calls, hit rate. `per_call` False (agy: a sum per prompt): the
-    calls are unknown, `n/a`"""
+    lifetime split), output, calls, hit rate. `per_call` False (agy/codex: a sum per turn):
+    the calls are unknown, `n/a`"""
     if u is None:
         return ["-"] * len(USAGE_HEAD)
     return [shown_calls(u["api_calls"]) if per_call else "n/a", _k(u["input"]),
@@ -345,7 +346,7 @@ def _by_role(d: dict[str, Any], fmt: Any = str) -> str:
 
 def render(r: dict[str, Any]) -> str:
     out = [f"order {r['order_id']} ({r['state']}): {r['title']}", ""]
-    per_call = vendors.per_call_usage(r.get("vendor"))  # agy: calls and cost `n/a`
+    per_call = vendors.per_call_usage(r.get("vendor"))  # agy/codex: calls `n/a`; USD when priced
     pr_rows = []
     for p in r["prs"]:
         reviews = p["reviews"]
@@ -438,18 +439,30 @@ def _role_cell(v: dict[str, Any] | None) -> str:
 
 
 def _cost_lines(c: dict[str, Any], per_call: bool = True) -> list[str]:
-    """`per_call` False (agy: no per-call usage, no price): an unknown total is `n/a`"""
+    """`per_call` False (agy/codex: no per-call counts): shows real USD when priced, `n/a`
+    when unpriced; per-call-only counts stay `n/a`"""
     cov = c["coverage"]
     ls = c["lead_spend"]
-    total = ("n/a" if not per_call and c["usd_total"] is None
+    priced_order = c["usd_total"] is not None
+    total = ("n/a" if not per_call and not priced_order
              else f"~{_usd(c['usd_total'])}")
 
     def spend(part: dict[str, Any]) -> str:
         if not per_call:
-            return "n/a"
+            if not priced_order:
+                return "n/a"
+            u = part.get("usd")
+            if u is None or (part.get("usd_complete") is False and not u):
+                return "n/a"
+            return f"~{_usd(u)}"
         return f"{shown_calls(part['api_calls'])} calls ~{_usd(part['usd'])}"
 
-    unplaced = "n/a" if not per_call else f"{shown_calls(ls['unplaced']['api_calls'])} calls"
+    if per_call:
+        unplaced = f"{shown_calls(ls['unplaced']['api_calls'])} calls"
+    elif priced_order and ls["unplaced"].get("usd") is not None:
+        unplaced = f"~{_usd(ls['unplaced']['usd'])}"
+    else:
+        unplaced = "n/a"
     priced = ("n/a" if not per_call
               else f"{shown_calls(cov['calls_priced'])}/{shown_calls(cov['calls_read'])}")
     return [
@@ -650,3 +663,6 @@ def _aggregate_lines(ag: dict[str, Any] | None) -> list[str]:
     return ["", "Phases over the orders (NET of paused time; an order with a null figure is"
             " excluded from it and counted)",
             *_table(["scope", "phase", "orders", "median", "mean", "total", "excluded"], rows)]
+
+
+END_OF_MODULE = True
