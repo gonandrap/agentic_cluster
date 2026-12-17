@@ -30,6 +30,7 @@ listed in the clone's `info/exclude` so no commit carries them. `install_roles` 
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 from collections.abc import Callable
@@ -50,6 +51,7 @@ EXCLUDES = ("/.claude/agents/cluster-*.md",)
 
 #: Tracked settings files a tree may carry (project scope; `local` when committed)
 SETTINGS_FILES = (".claude/settings.json", ".claude/settings.local.json")
+_SHA40 = re.compile(r"^[0-9a-f]{40}$")
 
 
 @dataclass(frozen=True)
@@ -139,13 +141,31 @@ def _remote_has(clone: Path, ref: str) -> bool:
     return bool(gitcmd.out("ls-remote", "origin", ref, cwd=clone))
 
 
-def _ensure_cluster_branch(clone: Path, branch: str, default_branch: str,
-                           home: Path | None) -> None:
-    if not _remote_has(clone, f"refs/heads/{branch}"):
-        base = f"refs/remotes/origin/{default_branch}"
-        if gitcmd.run("rev-parse", "-q", "--verify", f"{base}^{{commit}}", cwd=clone,
+def _resolve_base_sha(clone: Path, base_sha: str) -> str:
+    """Verify `base_sha` resolves to a commit in `clone`, fetching it from `origin` if absent"""
+    if not _SHA40.match(base_sha):
+        raise VerbError("bad_args", base_sha=base_sha,
+                        detail="base_sha must be a 40-character lowercase hex SHA")
+    if gitcmd.run("rev-parse", "-q", "--verify", f"{base_sha}^{{commit}}", cwd=clone,
+                  check=False).returncode != 0:
+        gitcmd.run("fetch", "-q", "origin", base_sha, cwd=clone, check=False)
+        if gitcmd.run("rev-parse", "-q", "--verify", f"{base_sha}^{{commit}}", cwd=clone,
                       check=False).returncode != 0:
-            raise VerbError("no_default_branch", branch=default_branch)
+            raise VerbError("bad_args", base_sha=base_sha,
+                            detail=f"base_sha {base_sha} is not a commit in origin")
+    return base_sha
+
+
+def _ensure_cluster_branch(clone: Path, branch: str, default_branch: str,
+                           home: Path | None, *, base_sha: str | None = None) -> None:
+    if not _remote_has(clone, f"refs/heads/{branch}"):
+        if base_sha is not None:
+            base = _resolve_base_sha(clone, base_sha)
+        else:
+            base = f"refs/remotes/origin/{default_branch}"
+            if gitcmd.run("rev-parse", "-q", "--verify", f"{base}^{{commit}}", cwd=clone,
+                          check=False).returncode != 0:
+                raise VerbError("no_default_branch", branch=default_branch)
         prepush.supervisor_push(clone, "-q", "origin", f"{base}:refs/heads/{branch}", home=home)
         gitcmd.run("fetch", "-q", "origin", cwd=clone)
 
@@ -228,8 +248,15 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
     _configure(clone, home)
     gitcmd.run("fetch", "-q", "--prune", "origin", cwd=clone)
     _check_remote_default(clone, default_branch)
-    tracked_settings(clone, f"refs/remotes/origin/{default_branch}")  # before anything is pushed
-    _ensure_cluster_branch(clone, branch, default_branch, home)
+    base_sha = order["base_sha"] if "base_sha" in order.keys() and order["base_sha"] else None
+    if base_sha is not None:
+        base_ref = _resolve_base_sha(clone, base_sha)
+        tracked_settings(clone, base_ref)  # before anything is pushed
+        _ensure_cluster_branch(clone, branch, default_branch, home, base_sha=base_ref)
+    else:
+        # before anything is pushed
+        tracked_settings(clone, f"refs/remotes/origin/{default_branch}")
+        _ensure_cluster_branch(clone, branch, default_branch, home)
     head, guard = refresh_lead_checkout(clone, cluster_id, home)
     found = tracked_settings(clone, head)
     # `git clone` made a local default branch; the clone keeps none, so no `push --all` or

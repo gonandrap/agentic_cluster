@@ -633,3 +633,100 @@ def test_status_shows_no_edges_of_an_order_that_ended(conn):
         {"edge_id": eid, "kind": "declared", "from_type": "order", "from": "o-2",
          "to_type": "order", "to": "o-1", "paths": [], "level": "order",
          "blocking": False}]  # o-1 merged: the edge holds nothing
+
+
+# -- experiment fairness isolation (E4) ------------------------------------------------------
+
+
+def test_same_experiment_arms_create_zero_observed_edges_for_2_and_3_arms(conn, monkeypatch):
+    from cluster import overlap
+
+    monkeypatch.setenv(overlap.MAX_PATHS_ENV, "4")
+    # 2-arm experiment touching identical files
+    g.order(conn, "exp1--a", experiment_id="exp-1", created_at=1.0)
+    g.order(conn, "exp1--b", experiment_id="exp-1", created_at=2.0)
+    g.task(conn, "t-a1", "exp1--a")
+    g.task(conn, "t-b1", "exp1--b")
+    g.touch(conn, "t-a1", "src/shared.py")
+    g.touch(conn, "t-b1", "src/shared.py")
+    assert not graph.tick(conn).changed
+    assert _edges(conn) == []
+    assert graph.order_ready_for_main(conn, "exp1--a")
+    assert graph.order_ready_for_main(conn, "exp1--b")
+
+    # Add a 3rd arm and push arm A past max_paths() (EVERYTHING): still zero cross-arm edges
+    g.order(conn, "exp1--c", experiment_id="exp-1", created_at=3.0)
+    g.task(conn, "t-c1", "exp1--c")
+    g.touch(conn, "t-c1", "src/shared.py")
+    g.touch(conn, "t-a1", *[f"gen/{i}.py" for i in range(6)])
+    assert not graph.tick(conn).changed
+    assert _edges(conn) == []
+    for oid in ("exp1--a", "exp1--b", "exp1--c"):
+        assert graph.order_ready_for_main(conn, oid)
+
+
+def test_experiment_preserves_intra_arm_and_unrelated_order_edges(conn):
+    g.order(conn, "exp1--a", experiment_id="exp-1", created_at=1.0)
+    g.order(conn, "exp1--b", experiment_id="exp-1", created_at=2.0)
+    g.order(conn, "o-plain", experiment_id=None, created_at=3.0)
+    g.order(conn, "exp2--a", experiment_id="exp-2", created_at=4.0)
+    g.task(conn, "t-a1", "exp1--a", created_at=1.0)
+    g.task(conn, "t-a2", "exp1--a", created_at=2.0)
+    g.task(conn, "t-b1", "exp1--b", created_at=3.0)
+    g.task(conn, "t-plain", "o-plain", created_at=4.0)
+    g.task(conn, "t-exp2", "exp2--a", created_at=5.0)
+    for t in ("t-a1", "t-a2", "t-b1", "t-plain", "t-exp2"):
+        g.touch(conn, t, "src/core.py")
+
+    graph.tick(conn)
+    pairs = {(e["from_id"], e["to_id"]) for e in _edges(conn)}
+    # Intra-arm task overlap within exp1--a preserved
+    assert ("t-a2", "t-a1") in pairs
+    # Zero cross-arm edges within exp-1
+    assert ("t-b1", "t-a1") not in pairs and ("t-b1", "t-a2") not in pairs
+    assert graph.order_ready_for_main(conn, "exp1--a")
+    assert graph.order_ready_for_main(conn, "exp1--b")
+    # Unrelated orders (non-experiment and different experiment_id) still serialize
+    assert ("t-plain", "t-a1") in pairs and ("t-plain", "t-b1") in pairs
+    assert ("t-exp2", "t-a1") in pairs and ("t-exp2", "t-b1") in pairs
+    assert ("t-exp2", "t-plain") in pairs
+    assert not graph.order_ready_for_main(conn, "o-plain")
+    assert not graph.order_ready_for_main(conn, "exp2--a")
+
+
+def test_graph_candidates_safe_on_unmigrated_v4_store(tmp_path):
+    import sqlite3
+
+    from cluster import schema
+    from cluster.ui import store
+
+    path = tmp_path / "v4.db"
+    c = sqlite3.connect(path)
+    for stmt in (*schema.V1, *schema.V2, *schema.V3, *schema.V4):
+        c.execute(stmt)
+    c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '4')")
+    c.execute(
+        "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+        " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+        " VALUES ('o-1', 'k-00000001', 'h', 'p', 'o/r', 'work', 't', 'b', 45, 'main',"
+        " 'running', 1, 1)"
+    )
+    c.execute(
+        "INSERT INTO tasks (task_id, order_id, kind, title, brief, state, created_at, updated_at)"
+        " VALUES ('t-1', 'o-1', 'work', 'task 1', 'b', 'running', 1, 1)"
+    )
+    c.execute("INSERT INTO touched_paths (task_id, path) VALUES ('t-1', 'src/a.py')")
+    c.commit()
+    c.close()
+
+    ro = store.open_readonly(path)
+    assert ro is not None
+    try:
+        assert schema.version(ro) == 4
+        cands, paths = graph._candidates(ro, "p")
+        assert len(cands) == 1
+        assert cands[0].task_id == "t-1"
+        assert cands[0].experiment_id is None
+        assert paths == {"t-1": {"src/a.py"}}
+    finally:
+        ro.close()

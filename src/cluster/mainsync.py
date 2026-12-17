@@ -94,7 +94,8 @@ def sync_main(ctx: Ctx, *, force: bool) -> str:
         return "pending_task"
     order = ctx.order()
     asked = qs.get(ctx.conn, qs.key(ctx.order_id, "sync"))
-    if not (force or asked or order["synced_main_sha"] is None):
+    pinned = bool("base_sha" in order.keys() and order["base_sha"])
+    if not (force or asked or (order["synced_main_sha"] is None and not pinned)):
         return "not_due"
     with db.write(ctx.conn):
         qs.put(ctx.conn, qs.key(ctx.order_id, "intent"),

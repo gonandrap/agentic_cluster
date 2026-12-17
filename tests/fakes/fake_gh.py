@@ -256,7 +256,7 @@ REPO = {"--repo", "-R"}
 
 def pr_create(data: dict, args: list[str]) -> str:
     opts, _ = _opts(args, REPO | {"--base", "-B", "--head", "-H", "--title", "-t", "--body",
-                                  "-b", "--body-file", "-F"})
+                                  "-b", "--body-file", "-F"}, {"--draft", "-d"})
     repo, bare = _repo(data, opts)
     base = opts.get("--base") or opts.get("-B") or "main"
     head = opts.get("--head") or opts.get("-H")
@@ -276,7 +276,8 @@ def pr_create(data: dict, args: list[str]) -> str:
     ahead = not _contains(bare, f"refs/heads/{head}", f"refs/heads/{base}")
     head_sha = sha_of(bare, head)
     pr = {"number": number, "title": title, "body": body, "baseRefName": base,
-          "headRefName": head, "state": "OPEN", "isDraft": False, "mergeCommit": None,
+          "headRefName": head, "state": "OPEN", "isDraft": "--draft" in opts or "-d" in opts,
+          "mergeCommit": None,
           "url": f"https://{HOST}/{repo}/pull/{number}", "createdAhead": ahead,
           "lastHeadOid": head_sha}
     prs.append(pr)

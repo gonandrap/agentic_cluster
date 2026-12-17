@@ -358,3 +358,87 @@ def test_a_repair_worktree_starts_on_the_prs_own_head_branch(conn, tmp_path):
     again = worktrees.add_task_worktree(conn, "o-1", "t-0000000b", config=cfg)
     assert git("rev-parse", "HEAD", cwd=again).stdout.strip() == pushed
     assert (again / "w.txt").exists() and not (again / "later.txt").exists()
+
+
+# -- pinned base_sha (E3)
+
+
+def test_setup_clone_with_base_sha_cuts_at_pinned_commit_after_default_advances(conn, tmp_path):
+    from cluster import db
+
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    pinned = sha(bare, "refs/heads/trunk")
+    assert pinned is not None
+    moved = commit_to(bare, "trunk", "later.txt", "after pin\n")
+    assert moved != pinned
+    order(conn, default="trunk")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET base_sha = ? WHERE order_id = 'o-1'", (pinned,))
+    made = clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                              install_roles=lambda _t: None)
+    assert sha(bare, f"refs/heads/cluster/{CID}") == pinned == made.head
+    assert sha(bare, "refs/heads/trunk") == moved
+    assert not (made.path / "later.txt").exists()
+    # Rerun is idempotent and never moves the existing cluster branch
+    again = clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                               install_roles=lambda _t: None)
+    assert again.head == pinned
+
+
+def test_setup_clone_fetches_unadvertised_base_sha_and_checks_its_tracked_settings(conn, tmp_path):
+    from cluster import db
+
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    git("--git-dir", str(bare), "config", "uploadpack.allowAnySHA1InWant", "true")
+    # Create a commit reachable only via a custom ref not fetched by default clone
+    git("--git-dir", str(bare), "update-ref", "refs/heads/temp-pin", "refs/heads/trunk")
+    pinned = commit_to(bare, "temp-pin", "pinned.txt", "from custom ref\n")
+    git("--git-dir", str(bare), "update-ref", "refs/pinned/base", pinned)
+    git("--git-dir", str(bare), "branch", "-D", "temp-pin")
+    # Even if trunk later gains guard-breaking settings, base_sha itself is clean
+    commit_to(bare, "trunk", ".claude/settings.json", '{"disableAllHooks": true}')
+    order(conn, default="trunk")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET base_sha = ? WHERE order_id = 'o-1'", (pinned,))
+    made = clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                              install_roles=lambda _t: None)
+    assert sha(bare, f"refs/heads/cluster/{CID}") == pinned == made.head
+    assert (made.path / "pinned.txt").read_text() == "from custom ref\n"
+
+
+def test_setup_clone_refuses_bad_tracked_settings_on_base_sha(conn, tmp_path):
+    from cluster import db
+
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    bad_base = commit_to(bare, "trunk", ".claude/settings.json", '{"disableAllHooks": true}')
+    commit_to(bare, "trunk", ".claude/settings.json", '{}')
+    order(conn, default="trunk")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET base_sha = ? WHERE order_id = 'o-1'", (bad_base,))
+    with pytest.raises(VerbError) as exc:
+        clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                           install_roles=lambda _t: None)
+    assert exc.value.error == "bad_tracked_settings"
+    assert sha(bare, f"refs/heads/cluster/{CID}") is None
+
+
+@pytest.mark.parametrize("bad_sha", [
+    "not-a-sha",
+    "-flag",
+    "deadbeef",
+    "A" * 40,
+    "0" * 40,
+])
+def test_setup_clone_rejects_invalid_or_missing_base_sha(conn, tmp_path, bad_sha):
+    from cluster import db
+
+    bare = make_remote(tmp_path / "r.git", "trunk")
+    order(conn, default="trunk")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET base_sha = ? WHERE order_id = 'o-1'", (bad_sha,))
+    with pytest.raises(VerbError) as exc:
+        clones.setup_clone(conn, "o-1", str(bare), config=tmp_path / "c.json",
+                           install_roles=lambda _t: None)
+    assert exc.value.error == "bad_args"
+    assert sha(bare, f"refs/heads/cluster/{CID}") is None
+    assert not trust.is_trusted(layout.clone_dir(CID), config=tmp_path / "c.json")
