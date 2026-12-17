@@ -1022,3 +1022,163 @@ def test_a_crash_around_the_final_pr_and_the_sync(w, monkeypatch, point):
     assert fired == [point] and w.order()["state"] == "ready_for_main"
     assert len([p for p in w.gh.prs(REPO) if p["baseRefName"] == DEFAULT]) == 1
     assert len(parents(w.bare, BRANCH)) == 2 and len(w.events("ready_for_main")) == 1
+
+
+# -- experiment draft final PRs and diff_stat_json caching (E7) ---------------------------------
+
+
+def _setup_experiment_order(w: World, exp_id: str = "exp-00000001", arm_name: str = "baseline",
+                            harness_label: str = "default@1+subcluster", *,
+                            insert_arm: bool = True) -> str:
+    import json
+
+    base_sha = w.head(DEFAULT)
+    assert base_sha is not None
+    with db.write(w.conn):
+        w.conn.execute(
+            "UPDATE orders SET experiment_id = ?, base_sha = ? WHERE order_id = ?",
+            (exp_id, base_sha, OID),
+        )
+        if insert_arm:
+            w.conn.execute(
+                "INSERT INTO experiments (exp_id, project, repo, default_branch, title, brief,"
+                " base_sha, state, spec_hash, created_at, updated_at)"
+                " VALUES (?, 'p', ?, ?, 'The order', 'Do the thing', ?, 'running', 'sh', 1, 1)",
+                (exp_id, REPO, DEFAULT, base_sha),
+            )
+            spec = {"kind": "bundle", "label": harness_label, "bundle_name": "default",
+                    "bundle_version": "1", "bundle_hash": "a" * 64, "source": {}}
+            w.conn.execute(
+                "INSERT INTO experiment_arms (exp_id, arm_name, arm_order, order_id,"
+                " profile_json, harness_spec_json, created_at)"
+                " VALUES (?, ?, 0, ?, '{}', ?, 1)",
+                (exp_id, arm_name, OID, json.dumps(spec)),
+            )
+    return base_sha
+
+
+def test_experiment_final_pr_is_draft_with_banner_no_label_and_caches_diff_stat(w):
+    import json
+    import shutil
+
+    base_sha = _setup_experiment_order(w)
+    w.work("t-00000001", {"one.txt": "line 1\nline 2\nline 3\n", "two.txt": "a\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w, summary="Implemented arm work.")
+    w.tick()
+
+    main = w.order()["main_pr"]
+    assert main is not None
+    creates = [c["argv"] for c in w.gh.calls()
+               if c["argv"][:2] == ["pr", "create"] and f"--base={DEFAULT}" in c["argv"]]
+    assert len(creates) == 1
+    assert "--draft" in creates[0]
+    assert not any(a == "--label" or a.startswith("--label=") for a in creates[0])
+
+    pr = w.pr(main)
+    assert pr["isDraft"] is True
+    expected_banner = (
+        f"Experiment: exp-00000001 | Arm: baseline | Harness: default@1+subcluster"
+        f" | Base SHA: {base_sha[:12]}"
+    )
+    assert pr["body"].startswith(expected_banner + "\n\nImplemented arm work.")
+
+    # diff_stat_json is cached when PR is opened and survives clone removal
+    row = w.conn.execute(
+        "SELECT diff_stat_json FROM experiment_arms WHERE order_id = ?", (OID,)
+    ).fetchone()
+    assert row["diff_stat_json"] is not None
+    stat = json.loads(row["diff_stat_json"])
+    assert stat == {
+        "files_changed": 2,
+        "insertions": 4,
+        "deletions": 0,
+        "head_sha": w.head(BRANCH),
+    }
+
+    # Moving to ready_for_main keeps diff_stat_json accurate
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+    shutil.rmtree(w.clone)
+    surviving = json.loads(w.conn.execute(
+        "SELECT diff_stat_json FROM experiment_arms WHERE order_id = ?", (OID,)
+    ).fetchone()["diff_stat_json"])
+    assert surviving == stat
+
+
+def test_experiment_final_pr_falls_back_gracefully_when_arm_row_missing(w):
+    base_sha = _setup_experiment_order(w, insert_arm=False)
+    _finished_cluster(w)
+    w.tick()
+
+    main = w.order()["main_pr"]
+    assert main is not None
+    pr = w.pr(main)
+    assert pr["isDraft"] is True
+    expected_banner = f"Experiment: exp-00000001 | Arm:  | Harness:  | Base SHA: {base_sha[:12]}"
+    assert pr["body"].startswith(expected_banner + "\n\nSummary of the work")
+
+
+def test_non_experiment_final_pr_is_not_draft_and_has_no_banner(w):
+    _finished_cluster(w)
+    w.tick()
+
+    main = w.order()["main_pr"]
+    assert main is not None
+    creates = [c["argv"] for c in w.gh.calls()
+               if c["argv"][:2] == ["pr", "create"] and f"--base={DEFAULT}" in c["argv"]]
+    assert len(creates) == 1
+    assert "--draft" not in creates[0]
+    assert not any(a == "--label" or a.startswith("--label=") for a in creates[0])
+    pr = w.pr(main)
+    assert pr["isDraft"] is False
+    assert not pr["body"].startswith("Experiment:")
+    assert pr["body"].startswith("Summary of the work")
+
+
+def test_experiment_diff_stat_excludes_mainsync_commits_and_updates_after_repair(w):
+    import json
+
+    _setup_experiment_order(w)
+    w.work("t-00000001", {"README.md": "updated line 1\nupdated line 2\n"})
+    w.drive(w.integrated("t-00000001"))
+    # Unrelated commit lands on default branch before finishing
+    w.commit(DEFAULT, {"unrelated.txt": "x\n" * 50})
+    complete(w, summary="First pass")
+    w.tick()
+
+    main = w.order()["main_pr"]
+    assert main is not None
+    first_stat = json.loads(w.conn.execute(
+        "SELECT diff_stat_json FROM experiment_arms WHERE order_id = ?", (OID,)
+    ).fetchone()["diff_stat_json"])
+    assert first_stat == {
+        "files_changed": 1,
+        "insertions": 2,
+        "deletions": 1,
+        "head_sha": w.head(BRANCH),
+    }
+
+    # Final PR goes ci_red, arm adds another task, completes again, goes green
+    w.gh.set_checks(w.pr(main)["headRefOid"], {"ci": "FAILURE"})
+    w.tick()
+    assert w.order()["state"] == "running"
+    w.work("t-00000002", {"fix.txt": "fixed\n"})
+    w.drive(w.integrated("t-00000002"))
+    with db.write(w.conn):
+        w.conn.execute(
+            "INSERT INTO commands (command_id, verb, issuer, order_id, mode, args, args_hash,"
+            " state, created_at, applied_at) VALUES ('c-done-2', 'complete', 's-lead', ?, 'A', ?,"
+            " 'h2', 'applied', 2, 2)", (OID, json.dumps({"summary": "Second pass"})))
+        machines.move_order(w.conn, OID, "running", "finishing", reason="complete")
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+
+    second_stat = json.loads(w.conn.execute(
+        "SELECT diff_stat_json FROM experiment_arms WHERE order_id = ?", (OID,)
+    ).fetchone()["diff_stat_json"])
+    assert second_stat == {
+        "files_changed": 2,
+        "insertions": 3,
+        "deletions": 1,
+        "head_sha": w.head(BRANCH),
+    }
+    assert second_stat["head_sha"] != first_stat["head_sha"]

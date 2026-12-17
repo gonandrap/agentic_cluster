@@ -1554,6 +1554,108 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _order_experiment_id(order: sqlite3.Row) -> str | None:
+    return order["experiment_id"] if "experiment_id" in order.keys() else None
+
+
+def _order_base_sha(order: sqlite3.Row) -> str | None:
+    return order["base_sha"] if "base_sha" in order.keys() else None
+
+
+def _has_experiment_arms(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'experiment_arms'"
+    ).fetchone() is not None
+
+
+def _experiment_header(ctx: Ctx, order: sqlite3.Row) -> str:
+    """Metadata banner prepended to an experiment arm's final PR body, or '' for normal orders"""
+    exp_id = _order_experiment_id(order)
+    if exp_id is None:
+        return ""
+    arm_name = ""
+    harness_label = ""
+    if _has_experiment_arms(ctx.conn):
+        arm = ctx.conn.execute(
+            "SELECT arm_name, harness_spec_json FROM experiment_arms WHERE order_id = ?",
+            (ctx.order_id,),
+        ).fetchone()
+        if arm is not None:
+            arm_name = str(arm["arm_name"] or "")
+            raw_spec = arm["harness_spec_json"]
+            if raw_spec:
+                try:
+                    spec = json.loads(raw_spec)
+                except (TypeError, ValueError):
+                    spec = None
+                if isinstance(spec, dict):
+                    harness_label = str(spec.get("label") or "")
+                    if (not harness_label and spec.get("bundle_name")
+                            and spec.get("bundle_version")):
+                        harness_label = f"{spec['bundle_name']}@{spec['bundle_version']}"
+    if not harness_label:
+        harness_label = str(order["bundle"] or "")
+    base_sha = _order_base_sha(order)
+    short_sha = base_sha[:12] if base_sha else ""
+    return (f"Experiment: {exp_id} | Arm: {arm_name} | Harness: {harness_label}"
+            f" | Base SHA: {short_sha}\n\n")
+
+
+def _parse_numstat(output: str) -> tuple[int, int, int]:
+    """Parse `git diff --numstat` into `(files_changed, insertions, deletions)`"""
+    files_changed = 0
+    insertions = 0
+    deletions = 0
+    for line in output.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        files_changed += 1
+        if parts[0].isdigit():
+            insertions += int(parts[0])
+        if parts[1].isdigit():
+            deletions += int(parts[1])
+    return files_changed, insertions, deletions
+
+
+def _cache_arm_diff_stat(ctx: Ctx, head_sha: str | None = None) -> None:
+    """Cache `{files_changed, insertions, deletions, head_sha}` into `experiment_arms` so
+    `final_diff_stat` survives clone cleanup; best-effort when clone or row is unavailable"""
+    order = ctx.order()
+    if _order_experiment_id(order) is None or not _has_experiment_arms(ctx.conn):
+        return
+    if ctx.conn.execute("SELECT 1 FROM experiment_arms WHERE order_id = ?",
+                        (ctx.order_id,)).fetchone() is None:
+        return
+    if not (ctx.clone / ".git").exists():
+        return
+    head = head_sha or qs.rev(ctx, qs.cluster_ref(ctx)) or qs.rev(ctx, "HEAD")
+    arm_base = (order["synced_main_sha"] or _order_base_sha(order)
+                or qs.rev(ctx, qs.default_ref(ctx)))
+    if not head or not arm_base:
+        return
+    try:
+        mb = qs.git("merge-base", arm_base, head, cwd=ctx.clone, check=False)
+        diff_base = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else arm_base
+        diff = qs.git("diff", "--numstat", diff_base, head, cwd=ctx.clone, check=False)
+    except (gitcmd.GitError, OSError) as exc:
+        if isinstance(exc, gitcmd.GitError) and exc.interrupted:
+            raise
+        return
+    if diff.returncode != 0:
+        return
+    files_changed, insertions, deletions = _parse_numstat(diff.stdout)
+    stat = {"files_changed": files_changed, "insertions": insertions,
+            "deletions": deletions, "head_sha": head}
+    with db.write(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE experiment_arms SET diff_stat_json = ? WHERE order_id = ?",
+            (json.dumps(stat, sort_keys=True), ctx.order_id),
+        )
+
+
 def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
     """Title (one line) and body, within GitHub's limits"""
     order = ctx.order()
@@ -1571,7 +1673,8 @@ def _main_pr_text(ctx: Ctx) -> tuple[str, str]:
     if handled:
         footer = ("\n\n**Client feedback handled:**\n" + "\n".join(
             _clip(h, 2000) for h in handled)) + footer
-    body = _clip(_summary(ctx), BODY_MAX - len(footer)) + footer
+    prefix = _experiment_header(ctx, order)
+    body = prefix + _clip(_summary(ctx), max(0, BODY_MAX - len(prefix) - len(footer))) + footer
     return _clip(title, TITLE_MAX), body
 
 
@@ -1593,8 +1696,11 @@ def _main_pr(ctx: Ctx) -> int | None:
         qs.store(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"),
                  {"action": "create", "at": ctx.now})
         qs.checkpoint("final.create")
-        ghcmd.run(["pr", "create", f"--base={ctx.default_branch}", f"--head={ctx.branch}",
-                   f"--title={title}", f"--body-file={_body_file(ctx, body)}"], repo=ctx.repo)
+        argv = ["pr", "create", f"--base={ctx.default_branch}", f"--head={ctx.branch}",
+                f"--title={title}", f"--body-file={_body_file(ctx, body)}"]
+        if _order_experiment_id(order) is not None:
+            argv.append("--draft")
+        ghcmd.run(argv, repo=ctx.repo)
         qs.checkpoint("final.created")
         found = ghcmd.list_prs(ctx.repo, head=ctx.branch, base=ctx.default_branch)
         if not found:
@@ -1606,6 +1712,7 @@ def _main_pr(ctx: Ctx) -> int | None:
         ctx.conn.execute("UPDATE orders SET main_pr = ?, updated_at = ? WHERE order_id = ?",
                          (number, ctx.now, ctx.order_id))
         qs.put(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"), None)
+    _cache_arm_diff_stat(ctx)
     return number
 
 
@@ -1712,6 +1819,7 @@ def _finish(ctx: Ctx) -> None:
                     "Fix it with tasks, then `cluster complete` again.", ctx.now)
         ctx.did(f"PR #{number} to {ctx.default_branch}: ci_red, back to running")
         return
+    _cache_arm_diff_stat(ctx, head_sha=view["headRefOid"])
     with db.write(conn):
         machines.move_order(conn, ctx.order_id, "finishing", "ready_for_main", reason="green",
                             sets={"main_pr_head": view["headRefOid"]}, now=ctx.now)
