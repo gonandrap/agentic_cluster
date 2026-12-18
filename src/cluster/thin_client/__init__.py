@@ -293,7 +293,10 @@ def _parser() -> Parser:
                        " orders and why, the loop's last tick")
     i.add_argument("--project", help="only this project's rows")
     i.add_argument("--order", help="only this order's rows")
-    sub.add_parser("unit", help="print a systemd user unit for the loop (`client run`)")
+    u = sub.add_parser("unit", help="print a systemd user unit (or --launchd plist) for the"
+                       " loop (`client run`)")
+    u.add_argument("--launchd", action="store_true",
+                   help="print a macOS LaunchAgent plist instead of a systemd unit")
     for s in sub.choices.values():
         s.add_argument("--json", action="store_true", help="one JSON object on one line")
     return p
@@ -301,9 +304,6 @@ def _parser() -> Parser:
 
 def main(verb: str, argv: list[str]) -> int:
     as_json = "--json" in argv
-    if argv == ["unit"]:
-        print(units.unit_text(units.CLIENT), end="")
-        return 0
     try:
         ns = _parser().parse_args(argv)
     except ArgsError as exc:
@@ -311,6 +311,11 @@ def main(verb: str, argv: list[str]) -> int:
         return boundary.BAD_ARGS
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
+    if ns.sub == "unit" and not ns.json:
+        text = (units.launchd_plist(units.CLIENT) if ns.launchd
+                else units.unit_text(units.CLIENT))
+        print(text, end="")
+        return 0
     return boundary.guarded(lambda: dispatch(ns), ns.json)
 
 
@@ -318,7 +323,9 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
     if ns.sub == "unit":
         from .. import CONTRACT
 
-        return {"ok": True, "contract": CONTRACT, "unit": units.unit_text(units.CLIENT)}
+        text = (units.launchd_plist(units.CLIENT) if getattr(ns, "launchd", False)
+                else units.unit_text(units.CLIENT))
+        return {"ok": True, "contract": CONTRACT, "unit": text}
     try:
         cfg = config_mod.load()
     except config_mod.ConfigError as exc:
