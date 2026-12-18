@@ -628,7 +628,7 @@ def test_a_typeset_family_write_to_a_zsh_special_parameter_is_refused(w, command
 @pytest.mark.parametrize("command", [
     "export PATH=$PATH:/x", "local x=1", "declare -a arr=(a b)", "read -r line < src/a",
     "printf -v out %s x", "grep -r functions src", "typeset -i n=3", "export FOO",
-    "for f in a b; do echo $f; done", "export $(grep -v '^#' .env | xargs)"])
+    "for f in a b; do echo $f; done"])
 def test_an_ordinary_typeset_family_call_stays_allowed(w, command):
     assert w.bash(command) is None, command
 
@@ -880,10 +880,12 @@ def test_a_brace_argument_is_read_as_paths_in_every_variant(w):
 @pytest.mark.parametrize("command", [
     "echo $(( 3*(1+2) ))", "x=$(( 3*(1+2) ))", "(( x = 3*(1+2) ))",
     "for ((i=0;i<3*(1+2);i++)); do echo $i; done", "for ((;;)); do break; done",
-    "while (( i < 3 )); do (( i++ )); done", "if (( (a+1)*2 > 3 )); then echo y; fi",
+    "while (( i < 3 )); do (( i++ )); done", "a=1; if (( (a+1)*2 > 3 )); then echo y; fi",
     "echo ${a[ 3*(1+2) ]}", "echo $(( 16#ff + ${#x} ))", "echo $(( $(( (1+2) )) * 2 ))",
-    "echo $((x)) $(( a[1] * 2 ))"])
+    "x=1; y=2; echo $((x)) $(( y * 2 ))"])
 def test_an_arithmetic_body_is_not_read_as_shell_source(w, command):
+    """(A name the line never sets comes from the environment: no number, refused; these
+    rows set theirs)"""
     assert w.bash(command) is None, command
 
 

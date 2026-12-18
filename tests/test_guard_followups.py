@@ -463,13 +463,32 @@ def test_a_body_that_sets_its_names_stays_allowed(w, command):
 
 
 @pytest.mark.parametrize("command", [
+    "x='a[$(id >&2)]'; [[ $x -eq 0 ]]",
+    "x='a[$(id >&2)]'; (( x ))",
+    "x='a[$(id >&2)]'; echo $(( x ))",
+    "x='a[$(id >&2)]'; let \"y=x\"",
+    "x='a[$(id >&2)]'; a=(1 2); echo ${a[x]}",
+    "x='a[$(id >&2)]'; echo ${HOME:x:1}",
+    "x='a[$(id >&2)]'; a[$x]=1",
+    "x=$(cat f); (( x ))", "x=$(cat f); let y=x", "x=$(cat f); echo $(( ${x} + 1 ))"])
+def test_arithmetic_over_a_value_that_may_be_no_number_is_refused(w, command):
+    """bash evaluates a name's value as arithmetic and runs any `$(...)` in it (`[[ -eq ]]`,
+    `(( ))`, `$(( ))`, `let`, a subscript, a `${x:off}` offset); `test` and `[` do not"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "i=0; i=$((i+1)); echo $i", "for ((i=0; i<3; i++)); do echo $((i*2)); done",
+    "n=5; (( n > 3 )) && echo y", "[[ $# -eq 0 ]]", "echo $(( 1 + 2 ))",
+    'n=$(wc -l < f); [ "$n" -gt 0 ]', "for n in 1 2; do (( n > 1 )) && echo $n; done"])
+def test_arithmetic_over_numbers_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
     "[ ${x:-} ]", '[ "${a:-}" "${b:-}" "${c:-}" ]', "[[ ${a:-} =~ x ]]", "[[ ${a:-} < b ]]",
-    "[[ -n ${a:-} && -f ${b:-} ]]", '[ -n "${x:-}" -a -e y ]', 'test -d "${OUT:-build}"',
-    'n=$(wc -l < f); [ "$n" -gt 0 ]', 'test "${n:-}" -eq 1', "[[ ${a:-} -eq 0 ]]",
-    '[ "${n:-}" -lt 3 ]'])
+    "[[ -n ${a:-} && -f ${b:-} ]]", '[ -n "${x:-}" -a -e y ]', 'test -d "${OUT:-build}"'])
 def test_a_test_outside_the_exact_string_shapes_is_refused(w, command):
-    """Only `-z`, `-n`, `=`, `==` and `!=` are on the list: a number comparison with an unseen
-    operand is refused, as before the allowance (`[[` evaluates it as arithmetic)"""
     assert w.bash(command) == "path_unreadable", command
 
 
@@ -480,12 +499,18 @@ def test_an_exact_string_shape_stays_allowed(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "y=$(cat f); let \"x=$y\"", "x=$(cat f); [[ $x -eq 0 ]]", "x=$(cat f); [ \"$x\" -eq 0 ]",
+    "y=$(cat f); let \"x=$y\"", "x=$(cat f); [[ $x -eq 0 ]]",
     "x=$(cat f); echo ${!x}", "x='a[$(id)]'; echo ${!x}", "x=$(cat f); [[ -v a[$x] ]]"])
 def test_an_unseen_name_in_arithmetic_or_a_name_stays_refused_as_before(w, command):
-    """Without the arithmetic rule (on `guard-arith-wip`), this PR is no looser than f41a347:
-    an unseen word in a test, `let` or an indirection is refused by the unknown-name rules"""
+    """An unseen word in a `[[` test, `let` or an indirection is refused by the unknown-name
+    rules, which run before the arithmetic rule and name it more precisely"""
     assert w.bash(command) == "path_unreadable", command
+
+
+def test_a_number_comparison_in_test_or_brackets_is_no_arithmetic(w):
+    """`test` and `[` compare integers without evaluating them as arithmetic (bash and zsh
+    print `integer expression expected`), so an unseen double-quoted operand is allowed"""
+    assert w.bash('x=$(cat f); [ "$x" -eq 0 ]') is None
 
 
 # -- the fourth review of #73 (dc4d5b0) and the reviews after it: bypasses main allows too
@@ -562,4 +587,74 @@ def test_the_review_allowed_rows_stay_allowed(w, command):
     # not covered: `$(...)` used directly as a read path (`$(pwd)` after a `cd` too)
     "cd ~; cat $(pwd)/.ssh/id_ed25519", "cat $(echo ~)/.ssh/id_ed25519"])
 def test_not_covered_rows_keep_main_s_verdict(w, command):
+    assert w.bash(command) is None, command
+
+
+P = "'a[$(id >&2)]'"
+
+
+@pytest.mark.parametrize("command", [
+    f"x=$((1)){P}; (( x ))", f"y={P}; x=$((1))$y; (( x ))", f"x=1; x+={P}; (( x ))",
+    "x=1; read x; (( x ))", "x=1; read x<f; (( x ))", f"x=1; printf -vx %s {P}; (( x ))",
+    "read n; echo $(( n + 1 ))", "echo $(( COLUMNS - 5 ))", "x=1; echo x; (( x ))",
+    "echo $(( $(cat f) + 1 ))", "echo $(( `cat f` + 1 ))", "sh -c 'echo $(( $1 + 1 ))' x 2",
+    "echo $(( ${x:-$(cat f)} ))", "echo $(( ${x%.*} ))", "[[ $(cat f) -eq 1 ]]",
+    "for i in a b; do echo $((i)); done"])
+def test_integer_ness_comes_from_the_lexer_s_values_only(w, command):
+    """A name is a known integer only when every value the line gives it is a literal integer
+    or exactly one `$((...))`, and nothing else on the line may set it; a name the line never
+    sets comes from the environment; a substitution or a positional is an unseen operand"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    f"x={P}; a=(1); echo ${{a[0]:x}}", f"x={P}; a=(1); echo ${{a[x]:0:1}}",
+    f"x={P}; declare -i y=x", f"x={P}; local -i y=$x", f"x={P}; declare -i y; y=$x",
+    f"x={P}; typeset -i y=x", f"x={P}; integer y=x",
+    f"x={P}; printf -v \"a[$x]\" %s 1", f"read {P} < f", f"unset {P}",
+    f"x={P}; [[ -v a[$x] ]]", f"test -v {P}", f"mapfile -t {P} < f", f"readarray {P} < f",
+    f"x={P}; echo ${{!a[x]}}", f"x={P}; echo ${{!x}}",
+    f"x={P}; for ((i=0; i<x; i++)); do :; done", f"declare {P}=1", "read \"$v\" < f",
+    "unset \"$v\"", "x=$(cat f); a[$x]=1", "x=$(cat f); declare a[$x]=1"])
+def test_every_arithmetic_context_checks_its_names(w, command):
+    """An offset after a subscript, an integer-attributed name's value, a subscripted or
+    unreadable name argument (`printf -v`, `read`, `unset`, `-v`, `mapfile`, `declare`), an
+    indirection and `for (( ))` all evaluate arithmetic or a name the guard cannot read"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "for i in {1..3}; do echo $((i*2)); done", "for i in 1 2 3; do echo $((i*2)); done",
+    "echo $(( RANDOM % 10 ))", "a=(x y); echo $(( ${#a[@]} - 1 ))", "declare -i n=5; echo $n",
+    "read -r line < f; echo \"$line\"", "unset a", "printf -v out %s x", "[[ -v HOME ]]",
+    "i=0; ((i++)); echo $i", "x=$((2*3)); echo $(( x + 1 ))",
+    "n=3; echo $(( ${n:-0} + 1 ))", "echo $(( 0x1f + 16#ff ))", "x=1; let y=x+1",
+    "n=0; sed -n p f; echo $((n+1))"])
+def test_integers_the_lexer_reads_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # an associative array is no exemption: whether `m` is one is not read from the line
+    # (`f() { declare -A m; }; m[$x]=1`, a `declare -A` in a branch never taken)
+    f"x={P}; declare -A m; m[$x]=1", f"x={P}; declare -A m; echo ${{m[$x]}}",
+    f"x={P}; f() {{ declare -A a; }}; a[$x]=1", f"x={P}; declare -A m; unset \"m[$x]\"",
+    "declare -A m; m[key]=1",
+    # a name argument to the typeset family that the lexer cannot read may hold a subscript
+    "declare \"$x\"=1", "typeset \"$x\"", "local $(cat f)=1", "readonly \"$x\"=1",
+    "export $(cat f)", "export $(grep -v '^#' .env | xargs)", f"x={P}; declare $(echo $x)=1",
+    # a nameref reads the name it holds, subscript included
+    f"declare -n r={P}; echo $r", f"x={P}; declare -n r=$x; echo $r", "local -n r=$1",
+    f"typeset -n r={P}", "declare -n r; r=x; echo $r", "declare -rn r=$(cat f)"])
+def test_the_third_review_s_arithmetic_rows_are_refused(w, command):
+    """The third security round of the arithmetic rule: the `-A` exemption is gone, an
+    unreadable typeset-family name is refused, and a nameref's target is a name argument"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "declare -n r=x; echo $r", "x=1; local -n r=x", "declare -n r='a[1]'",
+    "x=foo; declare \"$x\"=1", "export FOO=$(cat f)", "declare -x PATH=$PATH:/x",
+    "export -n FOO", "declare -A m=()", "declare -A m; m[1]=x; echo ${m[1]}"])
+def test_a_readable_typeset_name_or_nameref_stays_allowed(w, command):
     assert w.bash(command) is None, command
