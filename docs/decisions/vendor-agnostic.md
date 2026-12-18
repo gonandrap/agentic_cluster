@@ -299,12 +299,22 @@ A replace-string joined to any other text makes a path from a fed word, and the 
 emulate how (`path_unreadable`). Only the token as a whole word is allowed: then the path is
 the fed word itself, judged as for plain `xargs` (`pwd | xargs -I{} cat {}` gets the verdict of
 `pwd | xargs cat`, on main and here):
-- `xargs -I`/`-J`/`-i`/`--replace` (bundled and `=` forms): a template word holding the token
-  and more (`{}/.ssh/k`, `x{}`, `--file={}`, `dir/{}`, `{}:f`) is refused, and so is an option
-  word the guard cannot read (before the command, or as the command word: `xargs $opt ...`).
-- `parallel`: any replacement string other than a whole-word `{}` (`{}/x`, `{.}`, `{/}`) is
-  refused, and so is an option that sets its own (`-I`, `--rpl`, `--replace`, `-i`, `-E`,
-  `--plus`).
+- `xargs`: its options are read from an allow list of the GNU and BSD options, exact
+  spellings only (short ones may be bundled: `-0I{}`). An abbreviation (`--repl=X`, `--max-a`),
+  an unknown option, an unseen option word or an unseen command word (`xargs $opt ...`) is
+  refused. With `-I`/`-J`/`-i`/`--replace`, a template word holding the token and more
+  (`{}/.ssh/k`, `x{}`, `--file={}`, `dir/{}`, `{}:f`) is refused.
+- `parallel` is read past the fed-word rule only in an exact shape, and refused otherwise:
+  - every option before the command is in a short allow list, exact spellings only: `-j N`,
+    `-jN`, `--jobs N`/`=N`, `--halt X`/`=X`, `-k`, `--keep-order`, `--bar`, `--tag`,
+    `--dry-run`, `--will-cite`, `--no-notice`, `--progress`, `--eta`, `-v`, `--verbose`. None of
+    them defines a replacement string; an abbreviation, a bundle, `--`, `--profile` or any other
+    option is refused;
+  - no word after `parallel` holds `{` or `}` but a whole-word `{}` (so `{.}`, `{= perl =}`, and
+    braces split across the words parallel joins are refused; so is
+    `parallel ::: 'find ... {} \;'`, which main allows), and none is unseen;
+  - no `PARALLEL*` name is on the line (a prefix, `export`, `env`), and none is non-empty in
+    the environment the guard was given for the session (unknown counts as set).
 - `find -exec`/`-execdir`/`-ok`/`-okdir`: a `{}` joined to any text (`{}/x`, `~/{}`, `{}.bak`)
   is refused. Through a found link it reaches anywhere. `test`,
 `[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
@@ -331,6 +341,11 @@ This is open on main, not a regression of this PR. This PR (like f41a347) refuse
 a test (`[[ $x -eq 0 ]]`, `[ "$x" -eq 0 ]`, `[[ -v a[$x] ]]` with `x=$(...)`), in `let "x=$y"`, and
 an indirection `${!x}`. A rule for the rest is work in progress on the branch `guard-arith-wip` and
 is not in this PR.
+
+Not covered either: GNU parallel's own files. The guard does not read `~/.parallel/config`, a
+`--profile` file or `$PARALLEL_HOME`; `--profile` and a `PARALLEL*` name are refused, the config
+file is not. A session cannot write `~/.parallel/` through a command the guard reads: it is
+outside the write area (`write_outside`), as all of the home is.
 
 A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,

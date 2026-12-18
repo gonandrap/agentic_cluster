@@ -402,6 +402,9 @@ class Context:
     #: id>/`, from its identity) and the regex of its vendor's saved tool outputs in it
     #: (`VendorFacts.saved_output`): empty but for a session of such a vendor (`own_output`)
     saved_output: tuple[str, str] = ("", "")
+    #: A `PARALLEL*` name (GNU parallel's options, `PARALLEL_HOME`) is set in the environment
+    #: the guard was given for the session; unknown counts as set: `parallel` is refused
+    parallel_env: bool = True
     #: True when the hook payload carries a child subagent marker (S8, S12)
     is_child: bool = False
     #: True when this reviewer session is an isolated blind experiment judge (E10)
@@ -544,7 +547,8 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
         tree_tops=tree_tops, agy_cli="agy" in found,
-        saved_output=saved, is_child=is_child, is_judge=is_judge)
+        saved_output=saved, is_child=is_child, is_judge=is_judge,
+        parallel_env=any(k.startswith("PARALLEL") and v for k, v in env.items()))
 
 
 #: A cluster id, session id, experiment id and judgement id as `ids.new_id` / `expfile` mint them
@@ -2730,10 +2734,103 @@ def _joined(text: str, token: str) -> bool:
     return token in text and text != token
 
 
-#: GNU parallel's replacement strings: `{}`, `{.}`, `{/}`, `{//}`, `{/.}`, `{#}`, `{%}`, `{1}`
-_PARALLEL_TOKEN = re.compile(r"\{[^{}\s]*\}")
-#: parallel options that set a replacement string of their own, or more of them: refused
-_PARALLEL_CUSTOM = re.compile(r"-I\S*|-i|--rpl(=.*)?|--replace(=.*)?|-E\S*|--plus|--rpl.*")
+#: GNU parallel options read exactly (no abbreviation, no bundle): none defines or changes a
+#: replacement string. Flags, then the options that take the next word (or `=value`)
+_PARALLEL_FLAGS = frozenset({"-k", "--keep-order", "--bar", "--tag", "--dry-run",
+                             "--will-cite", "--no-notice", "--progress", "--eta", "-v",
+                             "--verbose"})
+_PARALLEL_VALUED = frozenset({"-j", "--jobs", "--halt"})
+_PARALLEL_JOBS = re.compile(r"-j[+-]?[0-9]+%?")
+
+
+def _parallel_exact(args: list[Word]) -> bool:
+    """`parallel`'s words are read exactly: every option before the command is in the allow
+    list, and no word but a whole-word `{}` holds `{` or `}` (`{.}`, `{= perl =}`, `{` and
+    `}` in words parallel joins), and none is unseen"""
+    if any(w.opaque or (("{" in w.text or "}" in w.text) and w.text != "{}") for w in args):
+        return False
+    i = 0
+    while i < len(args) and args[i].text.startswith("-"):
+        t = args[i].text
+        if t in _PARALLEL_FLAGS or _PARALLEL_JOBS.fullmatch(t):
+            i += 1
+        elif t in _PARALLEL_VALUED:
+            i += 2
+        elif t.split("=", 1)[0] in ("--jobs", "--halt") and "=" in t:
+            i += 1
+        else:
+            return False
+    return i <= len(args)
+
+
+#: GNU and BSD xargs options, read exactly (no abbreviation): short flags (bundled freely),
+#: short options taking a value (attached or the next word), short options whose value is
+#: only attached, long flags, long options taking a value, long options whose value is only
+#: `=`-attached
+_XARGS_SHORT_FLAGS = frozenset("0oprtx")
+_XARGS_SHORT_VALUED = frozenset("IJRSnPLsdaE")
+_XARGS_SHORT_OPTIONAL = frozenset("eil")
+_XARGS_LONG_FLAGS = frozenset({"--null", "--no-run-if-empty", "--verbose", "--exit",
+                               "--interactive", "--open-tty", "--show-limits", "--help",
+                               "--version"})
+_XARGS_LONG_VALUED = frozenset({"--arg-file", "--delimiter", "--max-args", "--max-procs",
+                                "--max-chars", "--process-slot-var"})
+_XARGS_LONG_OPTIONAL = frozenset({"--replace", "--eof", "--max-lines"})
+
+
+def _xargs_exact(args: list[Word]) -> tuple[list[str], int] | None:
+    """xargs' replace-strings and the index of its command word, read from an allow list of
+    exact options; None when a word before the command is not in it (an abbreviation such as
+    `--repl=X`, an unknown letter, an unseen word)"""
+    tokens: list[str] = []
+    i = 0
+    while i < len(args):
+        w = args[i]
+        t = w.text
+        if w.opaque:
+            return None
+        if t == "--":
+            return tokens, i + 1
+        if not t.startswith("-") or t == "-":
+            return tokens, i
+        if t.startswith("--"):
+            name, eq, val = t.partition("=")
+            if t in _XARGS_LONG_FLAGS:
+                i += 1
+            elif name in _XARGS_LONG_VALUED:
+                if not eq and (i + 1 >= len(args) or args[i + 1].opaque):
+                    return None
+                i += 1 if eq else 2
+            elif name in _XARGS_LONG_OPTIONAL:
+                if name == "--replace":
+                    tokens.append(val if eq and val else "{}")
+                i += 1
+            else:
+                return None
+            continue
+        k = 1
+        while k < len(t):
+            ch = t[k]
+            if ch in _XARGS_SHORT_FLAGS:
+                k += 1
+                continue
+            if ch in _XARGS_SHORT_OPTIONAL:
+                if ch == "i":
+                    tokens.append(t[k + 1:] or "{}")
+                break
+            if ch in _XARGS_SHORT_VALUED:
+                val = t[k + 1:]
+                if not val:
+                    if i + 1 >= len(args) or args[i + 1].opaque:
+                        return None
+                    i += 1
+                    val = args[i].text
+                if ch in "IJ":
+                    tokens.append(val)
+                break
+            return None
+        i += 1
+    return tokens, i
 
 
 def _text_arg(prog: str, args: list[Word], j: int) -> bool:
@@ -4242,13 +4339,14 @@ class _Checker:
             template: Refusal | None = None
             if prog == "xargs":
                 tokens = _xargs_placeholders(args[:j])
-                if (any(w.opaque for w in args[:j + 1])
-                        or any(_joined(w.text, tok) for tok in tokens for w in sub_args)):
+                exact = _xargs_exact(args)
+                if (exact is None or exact[1] != j or args[j].opaque
+                        or any(_joined(w.text, tok) for tok in exact[0] for w in sub_args)):
                     # a replace-string joined to more text builds a path from a fed word
-                    # (`-I{} cat {}/.ssh/k`), and an option word the guard cannot read (one
-                    # before the command, or the command word itself: `xargs $opt cat ...`)
-                    # may set one: refused, after main's own judgement below, so a rule main
-                    # names keeps its name
+                    # (`-I{} cat {}/.ssh/k`), and an option outside the exact table (an
+                    # abbreviation, an unknown letter, an unseen word, or an unseen command
+                    # word: `xargs $opt cat ...`) may set one: refused, after main's own
+                    # judgement below, so a rule main names keeps its name
                     template = Refusal("path_unreadable", "xargs: a replace-string joined to "
                                        "more text, or an option the guard cannot read")
                 for tok in tokens:
@@ -4284,12 +4382,13 @@ class _Checker:
                                 " ".join(w.raw for w in args), exec_shell=True)
             return refusal, OPAQUE
         if prog == "parallel" and (
-                any(w.opaque or _PARALLEL_CUSTOM.fullmatch(w.text) for w in args)
-                or any(w.text != "{}" for w in args if _PARALLEL_TOKEN.search(w.text))):
-            # a replacement string other than a whole-word `{}` (`{}/.ssh/k`, `{.}`, `{/}`)
-            # makes a path from an input: refused, never emulated
-            return Refusal("path_unreadable", "parallel: a replacement string other than "
-                           "a whole-word {}"), cwd
+                not _parallel_exact(args) or self.ctx.parallel_env
+                or re.search(r"\bPARALLEL", self.top_src)):
+            # read past the fed-word rule only in an exact shape: allow-listed options, no
+            # replacement string but a whole-word `{}`, no `PARALLEL*` options from the
+            # line or the session's environment; anything else is refused, never emulated
+            return Refusal("path_unreadable", "parallel: an option, a replacement string or "
+                           "a PARALLEL setting the guard does not read exactly"), cwd
         if prog == "find":
             for j, w in enumerate(args):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):

@@ -575,3 +575,41 @@ def test_a_whole_word_replace_string_is_the_fed_word_as_plain_xargs(w):
     "X=a; X=b; sh -c 'echo $X'", "xctrace record --launch ./a.out"])
 def test_the_fourth_review_s_allowed_rows_stay_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+# -- the fifth review (1c5c8d8): parallel and xargs options are read from exact allow lists
+
+
+@pytest.mark.parametrize("command", [
+    # parallel options that define a replacement string, abbreviated or not
+    "parallel --rp '{x} s/x/~/' cat {x}/.ssh/id_ed25519 ::: a",
+    "parallel --er X cat X/.ssh/id_ed25519 ::: ~", "parallel --bnr X cat X ::: a",
+    "parallel --dnr X cat X ::: a", "parallel --bner X cat X ::: a",
+    "parallel -U X cat X/.ssh/id_ed25519 ::: ~", "parallel --profile p cat ::: a",
+    "parallel -- cat ::: a", "parallel -kj4 gzip ::: a",
+    # a perl replacement string, whole or split across the words parallel joins
+    "parallel cat '{=$_=\"~\"=}/.ssh/id_ed25519' ::: a",
+    "parallel cat '{=' '$_=\"~\"' '=}/.ssh/id_ed25519' ::: a", "parallel cat '{' ::: a",
+    # PARALLEL holds options
+    "PARALLEL='--er X' parallel cat X/.ssh/id_ed25519 ::: ~",
+    "export PARALLEL='--er X'; parallel cat X/.ssh/id_ed25519 ::: ~",
+    "env PARALLEL='--er X' parallel cat X ::: a",
+    # xargs: an option outside the exact table (an abbreviation, an unknown letter)
+    "ls | xargs --repl=X cat X/.ssh/id_ed25519", "ls | xargs --rep cat {}/x",
+    "ls | xargs --max-a 2 cat", "ls | xargs -Z cat"])
+def test_a_parallel_or_xargs_option_outside_the_allow_list_is_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+def test_parallel_is_refused_when_the_session_has_parallel_options(w):
+    w.env["PARALLEL"] = "--er X"
+    assert w.bash("parallel gzip ::: a") == "path_unreadable"
+
+
+@pytest.mark.parametrize("command", [
+    "parallel gzip {} ::: a b", "parallel -j 4 gzip ::: a b", "ls | parallel gzip",
+    "parallel -j4 --keep-order --bar gzip {} ::: a",
+    "parallel --jobs=4 --halt now,fail=1 gzip ::: a", "ls | xargs --null -I{} cat {}",
+    "ls | xargs -0 -n1 cat", "ls | xargs -r -I {} git show {}", "ls | xargs -P4 -n1 cat"])
+def test_parallel_and_xargs_in_their_exact_shapes_stay_allowed(w, command):
+    assert w.bash(command) is None, command
