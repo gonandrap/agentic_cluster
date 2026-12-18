@@ -446,6 +446,61 @@ def test_fake_agy_records_a_mid_turn_prompt_only_once_it_has_joined_the_turn(
             time.sleep(0.01)
 
 
+def test_fake_agy_reports_end_and_exit_results_atomically(tmp_path, fake_agy, monkeypatch):
+    """`end` and `exit` control results must go through atomic `_report` (temp file + rename),
+    so `FakeAgy._ctl` polling `result.exists()` can never read an empty truncated `.result`."""
+    import io
+
+    from fakes import fake_agy as fa
+
+    reported: list[tuple[str, dict]] = []
+    real_report = fa._report
+
+    def spy_report(path: str, res: dict) -> None:
+        reported.append((path, res))
+        real_report(path, res)
+
+    monkeypatch.setattr(fa, "_report", spy_report)
+    monkeypatch.setattr(fa.sys, "stdout", io.StringIO())
+
+    # `end` action uses `_report`
+    server = fa.Server(tmp_path / "g1", str(tmp_path))
+    server.sid = "conv-end"
+    server.turn = {"ids": [1], "cancelled": False, "usage": dict(fa.USAGE)}
+    end_result = tmp_path / "end.result"
+    monkeypatch.setattr(server, "actions",
+                        lambda: iter([{"end": {"usage": {"outputTokens": 7}},
+                                       "_result": str(end_result)}]))
+    server.run_turn()
+    assert reported == [(str(end_result), {})]
+    assert json.loads(end_result.read_text()) == {}
+
+    # `exit` action uses `_report` before `os._exit`
+    reported.clear()
+    exited: list[int] = []
+
+    def fake_os_exit(code: int) -> None:
+        exited.append(code)
+        raise SystemExit(code)
+
+    monkeypatch.setattr(fa.os, "_exit", fake_os_exit)
+    server2 = fa.Server(tmp_path / "g2", str(tmp_path))
+    server2.sid = "conv-exit"
+    server2.turn = {"ids": [2], "cancelled": False, "usage": dict(fa.USAGE)}
+    exit_result = tmp_path / "exit.result"
+    monkeypatch.setattr(server2, "actions",
+                        lambda: iter([{"exit": 9, "_result": str(exit_result)}]))
+    with pytest.raises(SystemExit) as exc:
+        server2.run_turn()
+    assert exc.value.code == 9 and exited == [9]
+    assert reported == [(str(exit_result), {})]
+    assert json.loads(exit_result.read_text()) == {}
+
+    # `FakeAgy.calls` ignores a partial line from a concurrent append
+    (fake_agy.state / "calls.jsonl").write_text('{"method":"initialize"}\n{"method":')
+    assert fake_agy.calls("initialize") == [{"method": "initialize"}]
+
+
 #: The fake's usage for a prompt agy answered, as the assistant entry has it
 FAKE_USAGE = {"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 50,
               "cache_creation_input_tokens": 0}
