@@ -262,7 +262,7 @@ RULES: dict[str, str] = {
                      "roots other CLIs own: .claude/skills, ...; codex: .codex)",
     "foreign_root": ("a skill root another CLI owns ("
                      + ", ".join(dict.fromkeys(r for n in harness.VENDOR_FACTS
-                                               for r in harness.foreign_roots(n)))
+                                               for r in harness.hidden_roots(n)))
                      + "): hidden from this CLI's trees, so a change under it would be lost. "
                      "Change nothing there; report to your lead (`cluster send lead`) that "
                      "your task must change it, so the lead runs that change on a vendor "
@@ -390,7 +390,7 @@ class Context:
     #: (`VendorFacts.tree_roots`, as `found_roots` reads them): created by no session
     vendor_roots: tuple[str, ...] = ()
     #: Those of `vendor_roots` the session's own vendor hides from its trees and does not
-    #: own (`harness.foreign_roots`): a write under one is `foreign_root`, not
+    #: own (`harness.hidden_roots`, all of them): a write under one is `foreign_root`, not
     #: `vendor_config`, so the session reports to its lead instead of dropping the change
     foreign_roots: tuple[str, ...] = ()
     #: The tree tops such a CLI runs in: the clone and every task worktree of the cluster
@@ -519,11 +519,14 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
     path = env.get("PATH") or os.environ.get("PATH") or ""
     found = {n for n, f in harness.VENDOR_FACTS.items()
              if env.get("CLUSTER_VENDOR") == n or harness.cli_installed(f.cli, path, user_home)}
-    # a root other vendors own too (`.claude/skills`) only to the CLI's own sessions
-    vendor_roots = tuple(dict.fromkeys(r for n, f in harness.VENDOR_FACTS.items() if n in found
-                                       for r in f.tree_roots
-                                       if r not in f.session_roots
-                                       or env.get("CLUSTER_VENDOR") == n))
+    # a root other vendors own too (`.claude/skills`) only to the CLI's own sessions; and
+    # every root the session's vendor hides from its trees (`harness.hidden_roots`, the
+    # `foreign_root` backstop), whichever vendor declares it, installed or not
+    hidden = harness.hidden_roots(env.get("CLUSTER_VENDOR"))
+    vendor_roots = tuple(dict.fromkeys([*(r for n, f in harness.VENDOR_FACTS.items()
+                                          if n in found for r in f.tree_roots
+                                          if r not in f.session_roots
+                                          or env.get("CLUSTER_VENDOR") == n), *hidden]))
     # only a known vendor's own scrub list is unset in its shell: a vendor the guard has no
     # facts for has every guard input expanded (fail closed), never "all unset"
     facts = harness.VENDOR_FACTS.get(env.get("CLUSTER_VENDOR") or "claude")
@@ -550,8 +553,7 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
         # the agy state is in the cluster home: not a mark against the cluster home's own pair
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
-        foreign_roots=tuple(r for r in harness.foreign_roots(env.get("CLUSTER_VENDOR", ""))
-                            if r in vendor_roots),
+        foreign_roots=hidden,
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
         tree_tops=tree_tops, agy_cli="agy" in found,

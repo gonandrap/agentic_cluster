@@ -645,11 +645,11 @@ def test_a_skill_root_other_vendors_own_is_refused_to_agy_sessions_only(tmp_path
 def test_agys_foreign_roots_are_derived_from_its_facts():
     """#163 item 3: the session roots agy does not own (none under its `home_dirs`)"""
     f = harness.VENDOR_FACTS["agy"]
-    assert harness.foreign_roots("agy") == tuple(
+    assert harness.hidden_roots("agy") == tuple(
         r for r in f.session_roots if r.split("/")[0] not in f.home_dirs)
-    assert harness.foreign_roots("agy") == (".claude/skills", ".cursor/skills")
-    assert harness.foreign_roots("claude") == harness.foreign_roots("codex") == ()
-    assert harness.foreign_roots("nope") == ()
+    assert harness.hidden_roots("agy") == (".claude/skills", ".cursor/skills")
+    assert harness.hidden_roots("claude") == harness.hidden_roots("codex") == ()
+    assert harness.hidden_roots("nope") == ()
 
 
 @pytest.mark.parametrize("tool,make", [
@@ -684,7 +684,7 @@ def test_the_agy_lead_is_told_to_route_a_foreign_root_change_off_agy(cluster_hom
             assert agy.lead_note() not in prompt
             continue
         assert prompt.endswith(agy.lead_note())
-        for r in harness.foreign_roots("agy"):
+        for r in harness.hidden_roots("agy"):
             assert f"`{r}`" in prompt
         assert "`.gemini/skills`" not in prompt
         assert "cluster ask" in prompt and "Do not create such a task" in prompt
