@@ -3,9 +3,43 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
+
+READER = r'''
+import os, subprocess, sys, time, collections
+link, mode, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+end = time.monotonic() + secs
+n, bad = 0, collections.Counter()
+samples = []
+while time.monotonic() < end:
+    n += 1
+    if mode == "readlink":
+        try:
+            r = os.readlink(link)
+        except OSError as e:
+            r = "ERR " + type(e).__name__
+        if not r.endswith(("/v1/cluster", "/v2/cluster")):
+            bad[r] += 1
+    elif mode == "openread":
+        try:
+            fd = os.open(link, os.O_RDONLY)
+            try:
+                r = os.read(fd, 100).decode()
+            except OSError as e:
+                r = "READERR " + type(e).__name__
+            os.close(fd)
+        except OSError as e:
+            r = "OPENERR " + type(e).__name__
+        if r not in ("#!/bin/sh\necho v1\n", "#!/bin/sh\necho v2\n"):
+            bad[repr(r)] += 1
+    else:
+        argv = [link] if mode == "exec" else ["/bin/sh", link]
+        p = subprocess.run(argv, capture_output=True, text=True)
+        if not (p.returncode == 0 and p.stdout.strip() in ("v1", "v2")):
+            bad[repr((p.returncode, p.stdout, p.stderr))] += 1
+print(f"{mode}: {n} tries, {sum(bad.values())} bad: {dict(bad.most_common(5))}")
+'''
 
 
 def point(link, target):
@@ -18,60 +52,27 @@ def point(link, target):
     os.replace(tmp, link)
 
 
-def run(mode, n, base):
+def run(mode, secs, base):
     d = Path(tempfile.mkdtemp(dir=base))
     entries = []
     for v in ("v1", "v2"):
         e = d / v / "cluster"
         e.parent.mkdir()
-        body = f"#!/bin/sh\necho {v}\n"
-        if "diag" in mode:
-            body += ('echo "argv0=$0" >&2\n'
-                     'for f in /proc/$$/fd/*; do echo "$f -> $(readlink $f)" >&2; done\n')
-        e.write_text(body)
+        e.write_text(f"#!/bin/sh\necho {v}\n")
         e.chmod(0o755)
         entries.append(str(e))
     link = d / "cluster"
     link.symlink_to(entries[0])
-    stop = threading.Event()
-    seen = []
-
-    def runner():
-        k = 0
-        while not stop.is_set():
-            k += 1
-            argv = [str(link)]
-            if "strace" in mode:
-                argv = ["strace", "-f", "-tt", "-e",
-                        "trace=execve,openat,open,read,readlink,newfstatat,statx,fstat",
-                        "-o", str(d / f"st-{k}"), str(link)]
-            p = subprocess.run(argv, capture_output=True, text=True)
-            seen.append((k, p.returncode, p.stdout.strip(), p.stderr.strip()))
-            if "strace" in mode and p.returncode == 0 and p.stdout.strip() in ("v1", "v2"):
-                os.unlink(d / f"st-{k}")
-
-    t = threading.Thread(target=runner)
-    t.start()
+    flip = not mode.startswith("static")
+    rmode = mode.removeprefix("static-")
+    p = subprocess.Popen([sys.executable, "-c", READER, str(link), rmode, str(secs)],
+                         stdout=subprocess.PIPE, text=True)
     i = 0
-    while len(seen) < n:
-        if "static" in mode:
-            time.sleep(0.001)
-        else:
+    while p.poll() is None:
+        if flip:
             point(str(link), entries[(i + 1) % 2])
+        else:
+            time.sleep(0.01)
         i += 1
-    stop.set()
-    t.join()
-    bad = [s for s in seen if not (s[1] == 0 and s[2] in ("v1", "v2"))]
-    print(f"== {mode}: {len(seen)} execs, {i} flips, {len(bad)} bad", flush=True)
-    for k, rc, out, err in bad[:5]:
-        print(f"-- bad #{k}: rc={rc} out={out!r}\n{err}", flush=True)
-        st = d / f"st-{k}"
-        if st.exists():
-            print(st.read_text()[-6000:], flush=True)
-
-
-if False and __name__ == "__main__":
-    base = sys.argv[1]
-    for mode in sys.argv[2:]:
-        name, n = mode.split(":")
-        run(name, int(n), base)
+    out = p.stdout.read() if p.stdout else ""
+    print(f"== {mode} (link {len(str(entries[0]))} chars, {i} flips): {out.strip()}", flush=True)
