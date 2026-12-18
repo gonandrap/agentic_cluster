@@ -221,7 +221,8 @@ def test_the_directory_tildes_are_always_unseen(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    # `cd $x; cat $PWD/...` is refused since the fourth review: `$PWD` is always unseen
+    # `cd $x; cat $PWD/...` is refused: `$PWD` was unseen after a `cd` since the fourth review
+    # (8469f24) and is always unseen since 75b7c75
     "cd $x && cat .ssh/id_ed25519", "pushd $x && cat .ssh/id_ed25519",
     "cd - && cat .ssh/id_ed25519"])
 def test_reads_after_an_unreadable_directory_change_are_as_unseen_as_cat_x(w, command):
@@ -235,8 +236,8 @@ def test_writes_after_an_unreadable_directory_change_are_refused(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "cd ~/.ssh && cat $PWD/id_ed25519", "cd ~ && pushd .ssh && popd && cat .ssh/id_ed25519",
-    "cd ~/.ssh && cd - && cat $OLDPWD/id_ed25519"])
+    # `$PWD` and `$OLDPWD` are always unseen (their rows are in the unseen list below)
+    "cd ~ && pushd .ssh && popd && cat .ssh/id_ed25519"])
 def test_a_readable_directory_change_is_followed(w, command):
     assert w.bash(command) == "credentials", command
 

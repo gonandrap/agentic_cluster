@@ -336,7 +336,8 @@ unseen word wherever it appears, and `cd -` is a directory change the guard cann
 
 A plain `$x` or `$(...)` whose value is unknown stays as on main when nothing on the line sets
 it: allowed as a read, refused as a write target on a line naming a guarded place. The same holds
-for relative paths and `$PWD` after a directory change the guard cannot read (`cd $x`). Refusing
+for relative paths after a directory change the guard cannot read (`cd $x`); `$PWD` is always
+unseen, so `cd $x; cat $PWD/f` is refused (`path_unreadable`). Refusing
 those reads too was measured on 17,017 Bash commands from local transcripts: 876 (5.1%) read
 through such a word. That choice is open.
 
@@ -551,7 +552,9 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   and proves nothing about a tool it does not name (`leaks`, `heap` and `vmmap` are not in it).
   It is one list (`_ATTACH_ALWAYS`: with `scanmem`, `gstack`, `pstack`, `eu-stack`, `criu`,
   `rbspy`, `asprof`, `pystack`, and `xctrace` as a whole, so `xctrace record --launch` is an
-  accepted over-refusal) and the
+  accepted over-refusal; a listed name is refused wherever the guard finds it, so main allows
+  and this PR refuses `pip install pystack`, `uv pip install pystack`,
+  `python3 -c 'print("pystack")'`, `xcrun xctrace version` and `xctrace list devices`) and the
   debugger families (`_ATTACH_FAMILY`: any `*-gdb`, `gdb-*`, `*-lldb`, `lldb-*`, `pdb3`,
   `pdb3.12`, `ipdb3`, `pudb3`, so `rust-gdb`, `rust-lldb`, `arm-none-eabi-gdb`, `gdb-15`,
   `lldb-18`, plus `gdbtui` and `ggdb`), and a Python debugger module's file run as the script
