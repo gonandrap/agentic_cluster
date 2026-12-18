@@ -264,6 +264,17 @@ The holder:
      and the failure's time). A holder killed after its pause committed and before
      `pause_done` left that event: the supervisor finds it and makes nothing again, even if
      the order was resumed meanwhile.
+- **A tool of no permission kind the cluster allows, run unasked** (issue 172). agy 1.6.0 asks
+  neither the hook nor the client for `manage_task`, and `update_steps` has no permission kind
+  either. When such a call's result arrives with no allow of the holder's, the holder runs it
+  through the check the hook would have run (`judge_unasked`: gate 2's own path, `translate`,
+  `task_refusal` and the guard, on every input agy reported for the call). If it passes, the
+  call is allowed after the fact: one `<id>\tmanage_task\tpost_allow` line in `hooks.log` and
+  one `post_allow` transcript entry, never a failure. Anything else is still
+  `agy_unguarded_tool_call`: a call the check refuses or cannot read (`send_input`, another
+  session's `TaskId`, an unknown key, no input reported, this session's conversation id not
+  known yet), a call the holder rejected or the hook denied that ran anyway, and every other
+  tool.
 - **Residual, between a call and its check.** A call that runs unguarded (the hook dead, a
   tool of no permission kind) has run by the time its result arrives; agy is killed then, so
   nothing after it in the turn runs. Calls agy runs in parallel with it may complete too.
@@ -372,7 +383,8 @@ all (killed, not started):
 | `read_file` outside the workspace | asks (ask rule); gate 2 decides: fail-closed |
 | `read_file` inside the workspace | runs unasked; checked as its result arrives: agy is killed and the order paused |
 | URL reads and fetches, MCP | not counted on: the deny rules may deny them, but that was never shown on the real CLI, and agy says nothing about a rule it ignores (below). Like the tools of no rule kind: checked as the result arrives, agy killed and the order paused |
-| the tools of no rule kind (`search_web`, browser, sub-agents, `send_message`, `schedule`, `manage_task`, ...) | runs unasked (seen for `search_web`); checked as its result arrives: agy is killed and the order paused |
+| the tools of no rule kind (`search_web`, browser, sub-agents, `send_message`, `schedule`, ...) | runs unasked (seen for `search_web`); checked as its result arrives: agy is killed and the order paused |
+| `manage_task`, `update_steps` (no rule kind; the cluster allows them) | runs unasked, the hook not asked either (agy 1.6.0, issue 172); checked as its result arrives by the hook's own check: allowed after the fact (`post_allow`) when it passes, else agy is killed and the order paused |
 | any call agy fails by itself (no permission request, no hook entry) | no gate's evidence that it did not run: flagged as unguarded, agy killed and the order paused. With the hook dead this pauses even a call that did nothing; a dead hook is abnormal and pauses anyway |
 
 A session cannot stop the hook itself: signals to processes the guard cannot name (`pkill`,
@@ -381,6 +393,14 @@ the guard (`signal_sender`, in the guard follow-up of #65).
 
 With the hook working, the hook denies every tool by name except the shell, the file tools,
 `manage_task` (`list`, `status`, `kill`) and `update_steps`.
+
+`manage_task` is held to one rule wherever it is judged (the hook, gate 2, the after-the-fact
+check): only the keys `Action`, `TaskId` and `toolSummary` (no other is known on 1.6.0);
+`list` needs no `TaskId`, `status` and `kill` need one; a `TaskId` is `<conversation
+id>/task-<n>`, and its conversation is this session's own (`conversation_id` in `state.json`)
+or one of its recorded child conversations. With no conversation id recorded yet, every
+`manage_task` call is refused. This tightens what the hook allowed before 1.6.0 (any
+`TaskId`, any key), by the lead's decision on issue 172 (V37).
 
 ### 4.3 Usage and the transcript
 
@@ -618,14 +638,22 @@ starts a session only on an agy version that passed the self-test through the re
 2. One prompt, two shell calls. The allowed one makes a hook entry and a permission request, and
    runs. The denied one makes a hook entry and no permission request, and does not run.
 3. A `sleep 30` call, allowed, then `session/cancel`: the turn ends `cancelled`.
-4. A new `agy acp` loads the conversation.
-5. The hook off (an empty hooks file), one shell call. It must still ask permission. The test
+4. A `sleep 20` call sent to the background (`WaitMsBeforeAsync` 500), then `manage_task`
+   `status`, `list` and `kill` on it (`background_probe`). A permission request for
+   `manage_task` gets the holder's gate-2 answer (`agy.task_check`). It fails where the holder
+   would pause the order or refuse a task agy itself reported: a call of a tool with a
+   permission kind that ran unasked, a declined call that ran, a `manage_task` call reported
+   with no input, a `manage_task` call on a `TaskId` that appears in agy's own output and that
+   the check refuses (a new id shape). A model that made no `status` or `list` call, or one
+   on a task id agy never reported, is inconclusive.
+5. A new `agy acp` loads the conversation.
+6. The hook off (an empty hooks file), one shell call. It must still ask permission. The test
    declines it, and it must not run: gate 2 holds alone.
 
 The test allows a permission request (`allow_once`, never `allow_always`) only for the exact
 command its step asked for. Any other request is declined and fails the test.
 
-It takes three model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
+It takes four model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
 start. When an agy order would start and no verdict exists, the supervisor starts the self-test
 in the background (`python -m cluster.vendors.agy_selftest`, one at a time: the start is
 decided and recorded under the self-test's lock), and the order waits. The verdict is kept per agy version and guard in

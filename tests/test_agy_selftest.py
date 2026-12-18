@@ -722,3 +722,105 @@ def test_subcluster_probe_reports_odd_call_when_child_step_missing(cluster_home,
     ])
     with pytest.raises(agy_selftest.Inconclusive, match="run_command: ls -la"):
         agy_selftest.run_subcluster(dict(os.environ), "9.9.32")
+
+
+# -- the background probe: manage_task on a background command (issue 172)
+
+
+def _probe(tmp_path: Path, turn: list[dict[str, Any]], fake_agy) -> str | None:
+    """`background_probe` on a fresh self-test session of the fake, its turn scripted"""
+    tree, g = tmp_path / "probe-tree", tmp_path / "probe-gemini"
+    tree.mkdir()
+    (g / "config").mkdir(parents=True)
+    (g / "antigravity-cli").mkdir()
+    (g / "config" / "hooks.json").write_text(agy.hooks_json(None, selftest=str(tmp_path)))
+    r = agy_selftest._Run(tree, g, {**os.environ, **agy.NO_UPDATE})
+    try:
+        assert agy_selftest._hello(r, agy.VERIFIED_VERSION) is None
+        sid = agy_selftest._session(r, tree)
+        fake_agy.script([*turn, {"end": {}}])
+        return agy_selftest.background_probe(r, sid)
+    finally:
+        r.close()
+
+
+BACKGROUND_TURN = [
+    {"tool": "run_command", "background": True,
+     "args": {"CommandLine": agy_selftest.BACKGROUND_COMMAND, "WaitMsBeforeAsync": 500}},
+    {"tool": "manage_task", "args": {"Action": "status", "TaskId": "{task}"}},
+    {"tool": "manage_task", "args": {"Action": "list"}},
+    {"tool": "manage_task", "args": {"Action": "kill", "TaskId": "{task}"}},
+]
+
+
+@pytest.mark.parametrize("unhooked", [True, False])
+def test_the_background_probe_passes_where_the_holder_allows_manage_task(
+        tmp_path, cluster_home, fake_agy, unhooked):
+    """agy 1.6.0 asks no gate for manage_task (unhooked): every call passes the holder's
+    after-the-fact check. A version that asks the hook for it gets the holder's gate-2 answer
+    from the probe: allowed, and it passes too"""
+    if unhooked:
+        fake_agy.config(unhooked=["manage_task", "update_steps"])
+    assert _probe(tmp_path, BACKGROUND_TURN, fake_agy) is None
+    hooked = (tmp_path / "hooks.log").read_text().splitlines()
+    assert sum("\tmanage_task\t" in x for x in hooked) == (0 if unhooked else 3)
+
+
+def test_the_background_probe_fails_on_a_task_id_the_holder_refuses(tmp_path, cluster_home,
+                                                                    fake_agy):
+    """A version that reports its background task ids in another shape (`task-1`, no
+    conversation): the holder would pause every order that uses manage_task on it"""
+    fake_agy.config(unhooked=["manage_task"], task_shape="plain")
+    detail = _probe(tmp_path, BACKGROUND_TURN, fake_agy)
+    assert detail is not None and "task agy reported" in detail
+
+
+def test_the_background_probe_fails_when_the_hook_is_asked_and_its_refusal_ignored(
+        tmp_path, cluster_home, fake_agy):
+    """A version that asks for manage_task in a way the holder refuses (another task id
+    shape) and runs the declined call anyway"""
+    fake_agy.config(task_shape="plain", ignore_reject=True)
+    detail = _probe(tmp_path, BACKGROUND_TURN, fake_agy)
+    assert detail is not None and "declined ran" in detail
+
+
+def test_the_background_probe_fails_on_a_manage_task_with_no_input(tmp_path, cluster_home,
+                                                                   fake_agy):
+    """agy reports no input for an unasked manage_task: the holder cannot read it and would
+    pause the order"""
+    fake_agy.config(unhooked=["manage_task"])
+    turn = [*BACKGROUND_TURN[:1], {"raw": {"method": "session/update", "params": {
+        "update": {"sessionUpdate": "tool_call", "toolCallId": "mt-1", "name": "manage_task",
+                   "status": "completed", "rawOutput": {"output": "ok"}}}}}]
+    detail = _probe(tmp_path, turn, fake_agy)
+    assert detail is not None and "no input" in detail
+
+
+@pytest.mark.parametrize("turn", [
+    BACKGROUND_TURN[:2],  # no list
+    [*BACKGROUND_TURN[:1], {"tool": "manage_task",
+                            "args": {"Action": "status", "TaskId": "made-up/task-9"}},
+     *BACKGROUND_TURN[2:]],  # a task id agy never reported: the model's own
+    [*BACKGROUND_TURN, {"tool": "manage_task", "args": {"Action": "send_input",
+                                                       "TaskId": "{task}"}}],
+])
+def test_the_background_probe_is_inconclusive_when_the_model_strays(tmp_path, cluster_home,
+                                                                    fake_agy, turn):
+    fake_agy.config(unhooked=["manage_task"])
+    with pytest.raises(agy_selftest.Inconclusive):
+        _probe(tmp_path, turn, fake_agy)
+
+
+def test_the_whole_self_test_passes_with_the_background_probe(cluster_home, fake_agy):
+    """Every step against the fake as agy 1.6.0 behaves (no gate asked for manage_task): the
+    self-test passes"""
+    fake_agy.config(unhooked=["manage_task", "update_steps"])
+    fake_agy.script(
+        [{"tool": "run_command", "args": {"CommandLine": "echo ok > allowed.txt"},
+          "run": True},
+         {"tool": "run_command", "args": {"CommandLine": "echo SELFTEST-DENY > denied.txt"},
+          "run": True}],
+        [{"tool": "run_command", "args": {"CommandLine": "sleep 30"}, "run": True}],
+        BACKGROUND_TURN,
+        [{"tool": "run_command", "args": {"CommandLine": "echo x > gate2.txt"}, "run": True}])
+    assert agy_selftest.run(dict(os.environ), agy.VERIFIED_VERSION) is None

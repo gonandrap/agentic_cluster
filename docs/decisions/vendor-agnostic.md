@@ -763,7 +763,8 @@ refused: the guard would have to parse the path out of every reader, and `read_f
 
 **V32. A version the self-test has not passed pauses the order.** agy updates itself (the
 cluster disables that for its own runs, but the user's agy updates). The self-test runs the gates
-through the real `agy acp`, three small model turns: hook on, cancel and load, then hook off to
+through the real `agy acp`, four small model turns: hook on, cancel and load, a background
+command and `manage_task` (V37), then hook off to
 prove gate 2 alone declines. It runs once per agy version and guard hash, outside any session's
 start (the supervisor starts it in the background and the order waits), and keeps the verdict in
 the cluster home, which no session can write. A version that failed, or whose `initialize`
@@ -822,6 +823,36 @@ A tool call not ended gets the hour, not the 10 minutes: agy runs a call past 10
 background and the model waits on it in silence (142 s for a 150 s `sleep`, probe), so a long
 build or test run is never taken for a hang; the cost is that a hang during such a call, or a
 call announced and never run, is caught at the hour.
+
+**V37. A tool of no permission kind that agy runs unasked is judged after the fact, by the
+hook's own check; `manage_task` is held to this session's own tasks.** agy 1.6.0 asks neither
+the hook nor the client for `manage_task` (issue 172): the holder saw a `manage_task status`
+on the session's own background command with no allow, recorded `agy_unguarded_tool_call` and
+paused the order for good, for a call both gates would have allowed. The holder now runs any
+call of a tool the cluster allows that has no permission kind (`agy.UNASKED_TOOLS`:
+`manage_task`, `update_steps`) and that ran with no allow through gate 2's own path
+(`agy_holder.judge_unasked`: `translate`, `task_refusal`, the guard) on every input agy
+reported for it. A pass is allowed after the fact: one `post_allow` line in `hooks.log` and a
+transcript entry, no failure. Anything else still pauses: a call the check refuses or cannot
+read, one a gate stopped that ran anyway, and every other tool. The rule was not loosened (no
+new action, no `send_input`) and the failure code was not silenced: what decides is the same
+check the hook runs, so a call is never paused that the hook would have let through, and never
+let through that it would have refused.
+
+Judging `status` and `kill` after the fact needs a rule for whose task it is; the old
+`translate` read only `Action`. One shared rule now holds wherever `manage_task` is judged
+(the hook, gate 2, the after-the-fact check), by the lead's decision on issue 172: only the
+keys `Action`, `TaskId`, `toolSummary` (no other is known on 1.6.0: the fake agy, the tests
+and the vendor notes show none); `list` takes no `TaskId`, `status` and `kill` need one; a
+`TaskId` is `<conversation id>/task-<n>` and its conversation is this session's
+(`conversation_id` in `state.json`) or one of its recorded child conversations, read as the
+`send_message` recipient check reads them. With no conversation id recorded yet, every
+`manage_task` is refused rather than guessed. This tightens the hook: before, it let through
+`list`, `status` and `kill` with any `TaskId` and any other key. The self-test gains a step
+(vendors.md 4.6, step 4): a command sent to the background, then `manage_task` `status`,
+`list` and `kill` on it, failing where the holder would pause or would refuse a task id agy
+itself reported (a new id shape); the guard hash changes with it, so every agy version is
+tested again before its next order.
 
 ## Codex
 
