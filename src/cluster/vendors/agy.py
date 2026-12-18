@@ -89,7 +89,8 @@ HOOK_TIMEOUT_S = 30
 #: allows are denied, the rest ask. Probe: reads outside the workspace are then asked even
 #: when the hook fails; reads inside the workspace and the tools of no kind (`search_web`,
 #: browser, sub-agents, `send_message`, `schedule`, ...) are not: only the hook stops those, and
-#: the holder checks each call as its result arrives
+#: the holder checks each call as its result arrives. agy 1.6.0 does not ask the hook either
+#: for `manage_task`: such a call of `UNASKED_TOOLS` is judged then by the hook's own check
 SETTINGS = {"permissions": {
     "ask": ["read_file(*)", "write_file(*)", "command(*)"],
     "deny": ["read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]}}
@@ -114,10 +115,19 @@ FILE_TOOLS: dict[str, tuple[str, frozenset[str]]] = {
                                      "ArtifactMetadata", "toolSummary"})),
 }
 #: `manage_task` acts on the session's own background commands; `send_input` (stdin no hook
-#: sees) is refused
+#: sees) is refused. Its keys (agy 1.6.0, issue 172: `{"Action": "status", "TaskId":
+#: "<conversation>/task-2"}`; no other key is known): any other is refused. `status` and
+#: `kill` name a `TaskId`, `list` needs none; a `TaskId` is `<conversation id>/task-<n>`, of
+#: this session's own conversation or one of its recorded child conversations (`task_refusal`)
 TASK_TOOL = "manage_task"
 TASK_ACTIONS = ("list", "status", "kill")
+TASK_KEYS = frozenset({"Action", "TaskId", "toolSummary"})
+TASK_ID = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})/task-([0-9]{1,9})")
 HARMLESS_TOOLS = ("update_steps",)
+#: The tools the cluster allows that have no permission kind: agy 1.6.0 runs `manage_task`
+#: without asking the hook or the holder. The holder judges such a call when its result
+#: arrives, by the same check (`agy_holder.judge_unasked`), and allows it after the fact
+UNASKED_TOOLS = (TASK_TOOL, *HARMLESS_TOOLS)
 #: Subagent tools allowed ONLY when `allow_subcluster=True`, strictly schema-checked (S5, S9)
 SUBAGENT_TOOLS = frozenset({"invoke_subagent", "define_subagent", "manage_subagents",
                             "send_message"})
@@ -700,8 +710,19 @@ def translate(tool: Any, args: Any, *, allow_subcluster: bool = False
             return "Write", {"file_path": path, "content": str(data.get("Content") or "")}
         return canonical, {"file_path": path}
     if tool == TASK_TOOL:
-        if data.get("Action") not in TASK_ACTIONS:
-            raise ValueError(f"manage_task {data.get('Action')!r} is refused")
+        odd = sorted(set(data) - TASK_KEYS)
+        if odd:
+            raise ValueError(f"manage_task with arguments the cluster does not read: {odd}")
+        action = data.get("Action")
+        if action not in TASK_ACTIONS:
+            raise ValueError(f"manage_task {action!r} is refused")
+        task = data.get("TaskId")
+        if task is None and action != "list":
+            raise ValueError(f"manage_task {action} without a TaskId")
+        if task is not None and (not isinstance(task, str) or TASK_ID.fullmatch(task) is None):
+            raise ValueError(f"manage_task TaskId {task!r} is not <conversation id>/task-<n>")
+        if data.get("toolSummary") is not None and not isinstance(data["toolSummary"], str):
+            raise ValueError("manage_task toolSummary must be a string")
         return tool, {}
     if tool in HARMLESS_TOOLS:
         return tool, {}
@@ -710,6 +731,35 @@ def translate(tool: Any, args: Any, *, allow_subcluster: bool = False
             raise ValueError(f"the agy tool {tool!r} requires allow_subcluster=true")
         return _translate_subagent(tool, data)
     raise ValueError(f"the agy tool {tool!r} is not one the cluster allows")
+
+
+def task_refusal(args: Any, conversations: Any) -> str | None:
+    """`manage_task`'s ownership rule, for a call `translate` passed: the hook (gate 1), the
+    holder's permission answer (gate 2) and its after-the-fact judge all run this one. A
+    `TaskId` must name a background command of one of `conversations` (this session's agy
+    conversation and its recorded child conversations); with none known yet, every
+    `manage_task` call is refused rather than guessed. None allows; else `rule: reason`"""
+    known = ({c for c in conversations if isinstance(c, str) and c}
+             if isinstance(conversations, list | tuple | set | frozenset) else set())
+    if not known:
+        return "task_refused: this session's conversation id is not known yet"
+    task = args.get("TaskId") if isinstance(args, dict) else None
+    if task is None:
+        return None
+    m = TASK_ID.fullmatch(task) if isinstance(task, str) else None
+    if m is None or m.group(1) not in known:
+        return f"task_refused: {task!r} is not a background command of this session"
+    return None
+
+
+def task_check(args: Any, conversations: Any) -> str | None:
+    """`manage_task`'s own rules, as the hook and gate 2 run them (`translate`, then
+    `task_refusal`): the self-test's background probe judges agy's calls by it. None allows"""
+    try:
+        translate(TASK_TOOL, args)
+    except ValueError as e:
+        return f"vendor_tool: {e}"
+    return task_refusal(args, conversations)
 
 
 def permission(spec: Mapping[str, Any], tool: Any, args: Any, *, is_child: bool = False,
@@ -724,6 +774,15 @@ def permission(spec: Mapping[str, Any], tool: Any, args: Any, *, is_child: bool 
         name, tool_input = translate(tool, args, allow_subcluster=allow_subcluster)
         if is_child and name in ("send_message", "manage_subagents"):
             return f"subagent_tool_refused: child subagents may not call {name}"
+        if name == TASK_TOOL:
+            raw_known = (child_conversations if child_conversations is not None
+                         else spec.get("child_conversations"))
+            owners = [conversation_id or spec.get("conversation_id"),
+                      *(raw_known if isinstance(raw_known, list | tuple | set | frozenset)
+                        else ())]
+            refused = task_refusal(args, owners)
+            if refused is not None:
+                return refused
         if name == "send_message":
             recipient = str(tool_input["recipient"])
             parent_conv = conversation_id or spec.get("conversation_id")
@@ -945,6 +1004,17 @@ def _hook_answer(flags: Mapping[str, str], payload: Mapping[str, Any],
     if is_child and tool in ("send_message", "manage_subagents"):
         return reply("deny", f"cluster: refused (subagent_tool_refused): child subagents may not "
                      f"call {tool}")
+    if tool == TASK_TOOL:
+        if not flags.get("--dir"):
+            return reply("deny", "cluster: refused (task_refused): session state directory is "
+                         "required to verify the task's conversation")
+        state = _read(Path(flags["--dir"]) / "state.json")
+        children = state.get("child_conversations")
+        refused = task_refusal(call.get("args"), [
+            state.get("conversation_id"), *(children if isinstance(children, list) else ())])
+        if refused is not None:
+            rule, _, why = refused.partition(": ")
+            return reply("deny", f"cluster: refused ({rule}): {why}")
     if tool == "send_message":
         recipient = str(tool_input["recipient"])
         if recipient in (root_id, conv_id):

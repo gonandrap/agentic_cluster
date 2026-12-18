@@ -19,7 +19,10 @@ in the session's tree and speaks ACP to it:
   under the hook's deadline): allowed only on an explicit allow, everything else rejected
   (gate 2). An allow holds for that turn, that call id and that tool only;
 - each tool call is checked as its result arrives: one that ran without the holder's allow and
-  a hook entry ends agy at once;
+  a hook entry ends agy at once. A call of a tool of no permission kind (`manage_task`,
+  `update_steps`: agy 1.6.0 asks neither gate for them) is judged then by the check the hook
+  would have run (`judge_unasked`): passed, it is allowed after the fact (`post_allow` in
+  `hooks.log`); refused or unreadable, it ends agy like any other;
 - the update stream goes to the canonical transcript; each completed tool call runs the
   canonical PostToolUse in-process (hook activity, touched paths, mail: delivered mail is
   prompted, which agy injects into the running turn);
@@ -232,6 +235,11 @@ class Holder:
         self.cancelled_in_flight: dict[str, dict[str, Any]] = {}
         # first-seen tool name per call id (a late `tool_call_update` may omit `name`)
         self.call_names: dict[str, str] = {}
+        # every distinct `rawInput` agy reported per call id: a call of a tool of no
+        # permission kind that ran unasked is judged on each (`judge_after`)
+        self.call_inputs: dict[str, list[Any]] = {}
+        # the calls allowed after the fact (`judge_after`): (turn, id, tool name)
+        self.post_allowed: set[tuple[int, str, str]] = set()
 
     # -- state and transcript
 
@@ -850,6 +858,10 @@ class Holder:
         if kind in ("tool_call", "tool_call_update") and isinstance(tid, str) and tid:
             if isinstance(u.get("name"), str) and u.get("name"):
                 self.call_names.setdefault(tid, u["name"])
+            if u.get("rawInput") is not None:
+                inputs = self.call_inputs.setdefault(tid, [])
+                if u["rawInput"] not in inputs:
+                    inputs.append(u["rawInput"])
         late_unfinished = kind == "tool_call_update" and tid in self.unfinished
         late_cancel = (not late_unfinished and isinstance(tid, str)
                        and self._is_cancel_followup(tid, kind, status, u.get("rawOutput")))
@@ -1110,13 +1122,47 @@ class Holder:
                         and raw.startswith(agy.HOOK_DENIED + ":")):
                     continue  # the cluster's hook denied it, and agy did not run it
             if key not in self.allowed:
+                why = self.judge_after(tid, name, key, mine)
+                if why is None:
+                    continue  # a tool of no permission kind, allowed after the fact
                 return ("agy_unguarded_tool_call",
-                        f"{name} {tid} ran without the holder's allow")
+                        f"{name} {tid} ran without the holder's allow"
+                        + (f" ({why})" if name in agy.UNASKED_TOOLS else ""))
             # a deny is evidence only that a failed call did not run (above): a call that ran
             # needs the hook's force_ask
             if "force_ask" not in mine:
                 return "agy_hook_missing", (f"{name} {tid} ran with no hook entry" if not mine
                                             else f"{name} {tid} ran though the hook denied it")
+        return None
+
+    def judge_after(self, tid: Any, name: Any, key: tuple[int, str, str],
+                    mine: list[str]) -> str | None:
+        """A call that ran with no allow of the holder's: None when it is a tool of no
+        permission kind (`agy.UNASKED_TOOLS`: agy 1.6.0 asks neither the hook nor the holder
+        for `manage_task`) that passes, on every input agy reported for it, the very check the
+        hook and gate 2 run (`judge_unasked`). Then it is allowed after the fact: one
+        `post_allow` line in `hooks.log` and one transcript entry, once. A call a gate stopped
+        and that ran anyway (the holder rejected it, the hook denied it), one with no usable
+        id, or one the check refuses or cannot read, is not: the reason"""
+        if name not in agy.UNASKED_TOOLS:
+            return "not a tool of no permission kind"
+        if key in self.rejected:
+            return "the holder rejected it"
+        if "deny" in mine:
+            return "the hook denied it"
+        if not isinstance(tid, str) or not tid or set(tid) & set("\t\r\n"):
+            return "no usable call id"
+        for args in self.call_inputs.get(tid) or [None]:
+            why = judge_unasked(self.spec, name, args, tid=tid, conversation_id=self.sid,
+                                child_conversations=self.child_conversations)
+            if why is not None:
+                return why
+        if key not in self.post_allowed:
+            self.post_allowed.add(key)
+            with open(self.d / "hooks.log", "a") as log:
+                log.write(f"{tid}\t{name}\tpost_allow\n")
+            self.record({"type": "post_allow", "toolCallId": tid, "tool": name,
+                         "turn": key[0]})
         return None
 
     def hook_entries(self) -> list[tuple[str, str, str]]:
@@ -1320,12 +1366,11 @@ def _gate(spec: Mapping[str, Any], name: Any, args: Any, *, is_child: bool = Fal
     """`agy.permission` under the hook's deadline (`GATE_DEADLINE_S`): past it, rejected. The
     decision thread is left to finish on its own; its answer is never used"""
     box: list[str | None] = []
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {"conversation_id": conversation_id}
     if is_child:
         kwargs["is_child"] = True
     if spec.get("allow_subcluster") is True:
         kwargs["child_conversations"] = child_conversations
-        kwargs["conversation_id"] = conversation_id
     t = threading.Thread(
         target=lambda: box.append(agy.permission(spec, name, args, **kwargs)),
         daemon=True)
@@ -1334,6 +1379,20 @@ def _gate(spec: Mapping[str, Any], name: Any, args: Any, *, is_child: bool = Fal
     if not box:
         return f"over_budget: the guard did not decide within {GATE_DEADLINE_S:g}s"
     return box[0]
+
+
+def judge_unasked(spec: Mapping[str, Any], name: Any, args: Any, *, tid: str,
+                  conversation_id: str | None,
+                  child_conversations: set[str] | None = None) -> str | None:
+    """The check the hook and gate 2 would have run on a call of a tool of no permission kind
+    (`agy.UNASKED_TOOLS`) agy ran without asking: gate 2's own path (`_gate`: `agy.translate`,
+    `agy.task_refusal`, the guard), as the call's own conversation. None allows; else why
+    not. The holder's after-the-fact judge (`Holder.judge_after`) and the self-test's
+    background probe both use it"""
+    if name not in agy.UNASKED_TOOLS:
+        return f"{name!r} is not a tool of no permission kind"
+    return _gate(spec, name, args, is_child=_child_conv(tid, conversation_id) is not None,
+                 child_conversations=child_conversations, conversation_id=conversation_id)
 
 
 def _error_code(error: Any) -> str:
