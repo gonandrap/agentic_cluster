@@ -21,7 +21,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .. import CONTRACT, home, procs, schema, units
+from .. import CONTRACT, home, procs, registry, schema, units
 from . import snapshot, store
 
 DEFAULT_PORT = 8790
@@ -209,6 +209,7 @@ def main(verb: str, argv: list[str]) -> int:
     if threading.current_thread() is threading.main_thread():
         previous = signal.signal(signal.SIGTERM, _interrupted)
     try:
+        registry.register_service("ui", home.cluster_home())
         with procs.running("ui"):
             server.serve_forever()
     except KeyboardInterrupt:

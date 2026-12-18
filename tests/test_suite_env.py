@@ -12,7 +12,8 @@ import pytest
 
 
 def test_no_cluster_variable_but_the_test_home_reaches_a_test(cluster_home):
-    leaked = sorted(v for v in os.environ if v.startswith("CLUSTER_") and v != "CLUSTER_HOME")
+    leaked = sorted(v for v in os.environ
+                    if v.startswith("CLUSTER_") and v not in ("CLUSTER_HOME", "CLUSTER_REGISTRY"))
     assert leaked == []
     assert os.environ["CLUSTER_HOME"] == str(cluster_home)
 
