@@ -794,7 +794,8 @@ class VendorFacts:
     text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
     #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
     #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
-    #: holding one (agy: `vendor_files_in_tree`)
+    #: holding one (agy: `vendor_files_in_tree`), so its trees leave out those it does not
+    #: own (`hidden_roots`)
     session_roots: tuple[str, ...] = ()
     #: Where the CLI saves the whole output of a tool call it cut short in the conversation:
     #: a regex, matched whole, of a path relative to the session's own state dir
@@ -802,6 +803,15 @@ class VendorFacts:
     #: `vendor_dir` a session of this CLI gets: Read only, of its own such file, exactly
     #: (`guards.own_output`)
     saved_output: str = ""
+
+    @property
+    def own_roots(self) -> tuple[str, ...]:
+        """`tree_roots` the CLI loads as the project's own customizations: the ones no other
+        vendor owns too (not in `session_roots`), and the `session_roots` under one of its
+        own `home_dirs` (agy: `.agents`, `.agent`, `_agents`, `_agent`, `.gemini/skills`). A
+        repository that tracks one cannot run on the CLI (`pushtree`)"""
+        return tuple(r for r in self.tree_roots
+                     if r not in self.session_roots or r.partition("/")[0] in self.home_dirs)
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
@@ -834,6 +844,23 @@ VENDOR_FACTS = {
                          text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
                                     ("make", ("",)))),
 }
+
+def hidden_roots(vendor: str | None) -> tuple[str, ...]:
+    """The one set of roots `vendor`'s sessions run without: left out of the working tree of
+    every tree they run in (the clone and each task worktree, `sparse.apply`), refused to
+    their edits (`guards.Context.foreign_roots`, rule `foreign_root`) and named to their lead
+    (agy: `lead_note`). Every vendor's `session_roots` that are not `vendor`'s own
+    (`VendorFacts.own_roots`), so the two never overlap. Only a vendor whose sessions are
+    refused such roots hides any (agy: `.claude/skills`, `.cursor/skills`); the others, and a
+    vendor with no facts here, none (docs/vendors.md 4.4). A task that must change one runs
+    on a vendor that owns it, never on this one"""
+    f = VENDOR_FACTS.get(vendor or "")
+    if f is None or not f.session_roots:
+        return ()
+    own = set(f.own_roots)
+    return tuple(dict.fromkeys(r for g in VENDOR_FACTS.values() for r in g.session_roots
+                               if r not in own))
+
 
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
 #: bin dirs, and the user's own (under the session's user home)

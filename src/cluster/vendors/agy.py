@@ -1079,6 +1079,24 @@ run without your shell's startup files; tools other than the shell and the file 
 refused.
 """
 
+#: The lead's addition on this CLI: what the order's agy workers cannot change
+#: (`harness.hidden_roots`)
+LEAD_NOTE = """
+## Other CLIs' skill roots (agy order)
+This order's workers run on agy, and agy trees hide the skill roots other CLIs own: {roots}.
+A task whose brief or plan must create, change or delete files under one of them cannot run
+on agy: its change would be lost. Do not create such a task. Ask the user with `cluster ask`
+to run that change on an order whose vendor owns the root (for example a claude order for
+`.claude/skills`), and plan the rest without it. A worker refused for such a path reports it
+to you: handle it the same way.
+"""
+
+
+def lead_note() -> str:
+    """`LEAD_NOTE` naming the roots agy trees hide (`harness.hidden_roots`, from
+    `VendorFacts`)"""
+    return LEAD_NOTE.format(roots=", ".join(f"`{r}`" for r in harness.hidden_roots(CLI)))
+
 class Agy(Vendor):
     name = "agy"
     cli = CLI
@@ -1187,7 +1205,8 @@ class Agy(Vendor):
                 "allow_subcluster": effective_allow,
                 "max_subagents_per_turn": max_per_turn,
                 "max_subagents_per_session": max_per_session,
-                "system_prompt": bundle.agents[role].prompt + note + ROLE_NOTE,
+                "system_prompt": (bundle.agents[role].prompt + note + ROLE_NOTE
+                                  + (lead_note() if role == "lead" else "")),
                 "dir": str(session_dir(ctx.cluster_home, g.cluster_id, ctx.session_id)),
                 "transcript": str(transcript_path(ctx.cluster_home, g.cluster_id,
                                                   ctx.session_id))}

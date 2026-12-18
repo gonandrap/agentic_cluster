@@ -117,6 +117,9 @@ def cluster_home(tmp_path, monkeypatch) -> Path:
         monkeypatch.delenv(var)
     home = tmp_path / "cluster-home"
     monkeypatch.setenv("CLUSTER_HOME", str(home))
+    # a repository source no test reaches the network through (`pushtree`: an agy push
+    # fetches the tree it would start from); a missing local path fails at once
+    monkeypatch.setenv("CLUSTER_REPO_SOURCE", str(tmp_path / "no-such-source" / "{repo}"))
     # the process table `units.claude_in_units` reads: empty, unless a test fakes one (the
     # host's own `claude` processes never decide a test)
     from cluster import units
