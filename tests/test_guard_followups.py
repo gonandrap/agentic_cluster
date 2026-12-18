@@ -758,3 +758,26 @@ def test_a_substituted_number_in_arithmetic_is_a_known_cost(w, command):
     """The guard cannot see that a substitution prints a number: refused (the `[ "$(...)"
     -gt 3 ]` spelling compares integers without arithmetic and is allowed)"""
     assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    # a quoted or escaped `]]` ends no `[[`
+    '[[ "]]" == x && X -eq 1 ]]', "[[ a == \\]\\] || X -gt 1 ]]", "[[ ']]' == x && X -eq 1 ]]",
+    # a `select` over an attributed name, and builtins that may assign one
+    "declare -i y; select y in $X; do :; done", "integer y; zparseopts -A y",
+    "integer y; sysread y", "declare -i y; zstat -A y f", "integer y; strftime -s y %s 1",
+    # zsh subscript chains, and subscripts after a positional, a length or `${...}`
+    "a=(1 2); echo $a[1][X]", "a=(1 2); echo $a[1,2][X]", "echo $1[X]", "echo $#a[X]",
+    "echo $@[X]", "echo $*[X]", "a=(1); echo ${a[1]}[X]", "a=(1); echo ${a}[1][X]",
+    "a=(1); echo $a[1][b[2]]"])
+def test_the_third_automated_review_s_rows_are_refused(w, command):
+    """The automated review of 90764d8: a quoted `]]`, `select` and other assigning
+    builtins, and zsh subscript chains"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    '[[ "]]" == x ]]; x=1; [ "$x" = 1 ]', "declare -i n=1; echo $n",
+    "echo $1[0-9] ${a}[1]", "a=(1 2); echo $a[1][2]", "declare -i y=1; grep foo f"])
+def test_the_third_automated_review_s_neighbours_stay_allowed(w, command):
+    assert w.bash(command) is None, command

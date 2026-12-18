@@ -599,8 +599,11 @@ class _Lexer:
         if prog == "let":
             for w in args:
                 self.arith_text(w.raw)  # `let "y=x"`
+        # a `[[` ends only at an unquoted `]]` that is the last word of a piece (`[[ "]]" ==
+        # x && X -eq 1 ]]`: the quoted `]]` ends nothing); a quoted `[[` starting one only
+        # checks more
         in_test = self.dbracket or "[[" in texts
-        if "]]" in texts:
+        if words and words[-1].raw.rstrip(_WORD_END) == "]]":
             self.dbracket = False
         elif "[[" in texts:
             self.dbracket = True
@@ -660,8 +663,16 @@ class _Lexer:
                 m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[(.*)\]", text, re.S)
                 if m:
                     self.arith_text(m.group(2))
-        if prog == "for" and len(texts) > i + 1 and texts[i + 1] in self.attributed:
+        if prog in ("for", "select") and len(texts) > i + 1 and texts[i + 1] in self.attributed:
             names.append((texts[i + 1], words[i + 1].raw))
+        elif self.attributed and not typeset and prog not in ("let", "[[", "test", "[", "for",
+                                                             "select", "unset"):
+            # any other builtin that names an attributed name may assign it (zsh `vared`,
+            # `zparseopts -A y`, `sysread`, `zstat -A`, `strftime -s`...): refused
+            for w in args:
+                pieces = re.split(r"[=:\[,+]", w.text.lstrip("-"))
+                if any(p in self.attributed for p in pieces):
+                    self.unreadable(f"{prog} {w.raw}, which may assign the arithmetic name")
         for text, raw in names:
             self.name_argument(text, raw)
             if re.split(r"\[", text, maxsplit=1)[0] in self.attributed:
@@ -857,6 +868,7 @@ class _Lexer:
                 plain = _NAME.fullmatch(inner.removeprefix("#")) and inner not in self.hidden
                 self.add(OPAQUE if plain else HIDDEN, quoted=in_dq)
             self.i = end + 1
+            self.zsh_subscripts(self.i)  # zsh `${a}[x]`, `${a[1]}[x]`
         elif nxt == "'" and not in_dq:
             self.add("", quoted=True)
             self.i = i + 2
@@ -867,13 +879,12 @@ class _Lexer:
             self.double_quoted()
         else:
             m = _NAME.match(s, i + 1)
-            if m and s.startswith("[", m.end()):
-                # zsh `$a[x]`, `$a[1,x]`: a subscript, arithmetic (bash: a literal `[`)
-                close = s.find("]", m.end())
-                if close > 0 and "[" in s[m.end() + 1:close]:
-                    self.unreadable(s[i:close + 1])
-                elif close > 0:
-                    self.arith_text(s[m.end() + 1:close])
+            if m:
+                self.zsh_subscripts(m.end())
+            elif nxt == "#" and (length := _NAME.match(s, i + 2)):
+                self.zsh_subscripts(length.end())  # `$#a[x]`
+            elif nxt and (nxt.isdigit() or nxt in "@*"):
+                self.zsh_subscripts(i + 2)  # `$1[x]`, `$@[x]`
             if m:
                 name = m.group(0)
                 self.add(self.vars[name] if name in self.vars else
@@ -890,6 +901,21 @@ class _Lexer:
             else:
                 self.add("$", quoted=in_dq)
                 self.i = i + 1
+
+    def zsh_subscripts(self, pos: int) -> None:
+        """zsh reads every `[...]` right after a parameter (`$a[x]`, `$a[1][x]`, `$a[1,2][x]`,
+        `$1[x]`, `${a}[x]`) as a subscript, arithmetic; bash a literal `[`. Each one is
+        checked; one with a `[` inside is refused"""
+        s = self.s
+        while pos < self.n and s[pos] == "[":
+            close = s.find("]", pos)
+            if close < 0:
+                return
+            if "[" in s[pos + 1:close]:
+                self.unreadable(s[pos:close + 1])
+                return
+            self.arith_text(s[pos + 1:close])
+            pos = close + 1
 
     def ansi_c(self) -> str:
         s, n = self.s, self.n
