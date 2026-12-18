@@ -140,6 +140,8 @@ def never_the_real_home(tmp_path, cluster_home, monkeypatch):
     fake_home = tmp_path / "test-user-home"
     fake_home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setenv("CLUSTER_REGISTRY", str(fake_home / ".config" / "cluster" / "homes.json"))
     _assert_isolated(tmp_path)
     before = len(REAL_HOME_WRITES)
     yield
@@ -149,6 +151,7 @@ def never_the_real_home(tmp_path, cluster_home, monkeypatch):
 
 def _assert_isolated(tmp_path: Path) -> None:
     from cluster import home as home_mod
+    from cluster import registry
 
     root = tmp_path.resolve()
     home = os.environ.get("HOME")
@@ -156,6 +159,8 @@ def _assert_isolated(tmp_path: Path) -> None:
     # a test may unset `$CLUSTER_HOME` (the `~/.cluster` default): it then resolves in HOME
     resolved = home_mod.cluster_home().resolve()
     assert resolved.is_relative_to(root) and resolved != REAL_CLUSTER_HOME
+    reg = registry.registry_path().resolve()
+    assert reg.is_relative_to(root), f"CLUSTER_REGISTRY={reg} left the tmp dir"
     assert Path.home().resolve() != REAL_HOME
 
 

@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .. import boundary, home, procs, units
+from .. import boundary, home, procs, registry, units
 from ..client_verbs import ArgsError, Parser, read_text_arg
 from . import config as config_mod
 from . import judge as judge_mod
@@ -258,6 +258,7 @@ def run_loop(cfg: config_mod.Config, once: bool, transport: Transport | None = N
                 client.halt(str(exc))
                 return _mismatch(exc)
             return {"ok": True, "ticks": 1}
+        registry.register_service("client", base)
         stop = {"now": False}
 
         def on_signal(signum: int, frame: object) -> None:
