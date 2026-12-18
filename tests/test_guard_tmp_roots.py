@@ -196,7 +196,8 @@ def test_a_link_out_of_the_write_area_and_back_into_a_temp_root_stays_outside(la
     assert _bash(f"echo evil > {area}/lnk/../[.]new_zshrc", c) == "write_outside"
     assert _bash(f"echo evil > {area}/lnk/../${{X:-.zshrc}}", c) == "write_outside"
     assert _bash(f"echo evil > {area}/${{X:-lnk}}/../.zshrc", c) is not None
-    assert _bash(f"cat {area}/${{X:-lnk}}/../foo", c) is None
+    # main allows this read; #73 refuses a `${NAME<op>...}` form in any argument (V19)
+    assert _bash(f"cat {area}/${{X:-lnk}}/../foo", c) == "path_unreadable"
     # normal opaque writes inside the write area stay allowed even with `<area>/o -> home`
     assert _bash("echo x > $f", c) is None
     assert _bash(f"echo x > {area}/$f", c) is None

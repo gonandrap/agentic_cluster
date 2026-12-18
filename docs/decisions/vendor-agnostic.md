@@ -219,6 +219,128 @@ cluster home. A temporary root never covers the cluster home: one made under `/t
 its trees apart. The test suite keeps pytest's temp root out of `/tmp` on Linux, so the tests see
 the same split as on macOS.
 
+An expansion that can reach any place, `$HOME` included, without the guard seeing where is refused
+(`path_unreadable`). That covers:
+- `${NAME<op>...}`: `${HOME%/}`, `${HOME:+$HOME}`, `${x:-y}`, `${a[1]}`, `${!x}`;
+- `~+` and `~-`, which follow every `cd`, `pushd` and `popd` on the line;
+- an array's value;
+- any name the line sets to a value the guard cannot see.
+
+A name counts as set unseen when it is assigned a word the guard cannot read (`x=$(...)`,
+`x=$y`, `x=${HOME%/}`, `export x=...`, `for x in $(...)`). It also counts when the line can set
+it in a way the lexer does not follow. That means the name appears where a name can be set (a
+whole word, before `=`, `+=` or `[`, or in `${x:=` / `${x=`) more often than the line's plain
+assignments and `for x in` explain it. `read x`, `printf -v x`, `print -v x`, `mapfile x`,
+`getopts o x`, `eval x=...`, `: ${x:=...}`, `let x`, `((x=1))`, `wait -p x`, `coproc x` and a
+mention in a quoted string all count. Only a quoted word that a printer prints (`echo`,
+`printf` without `-v`, `print` without `-v`/`-z`/`-s`) is skipped (`n=5; echo "n jobs"; seq
+$n`): any other quoted string may be run in this shell (`trap 'x=~' EXIT`). Such a name is unseen on the whole line, before its assignment too,
+because a loop runs it again. `env X=1 cmd` sets nothing in the shell. `X=1 cmd` may (POSIX
+keeps it on a special builtin: `x=~ :`): a name given another value this way is unseen from
+there on.
+
+The lexer never holds a wrong value: what it cannot hold exactly is unseen.
+- An append (`x+=v`), an element (`a[1]=v`) and a typeset-family word with any option
+  (`declare -i`, `-u`, `-l`, zsh's `-Z`...) make the name unseen.
+- A name set more than once, or in a way whose order the lexer does not follow (a branch, a
+  subshell, a pipeline, a function body), and a `for` variable, is judged in one of two ways:
+  - When every value it can hold on the line is known and plain (no `/`, `~`, expansion, glob or
+    leading `.`), the line is judged once more for each value, substituted as an exact value:
+    `for f in ssh x; do cat ~/.$f/id_ed25519; done` is judged as `cat ~/.ssh/id_ed25519` (refused)
+    and as `cat ~/.x/id_ed25519`, and every one must pass. This is an added check: the line is
+    also judged with the name unknown, as on main. At most 24 values a name and 32 combinations a
+    line (`MAX_CHOICES`, `MAX_COMBINATIONS`).
+  - Otherwise (a value that is not plain or not known, or past either cap) it is unknown as a
+    whole word and unseen at a part of a word (`$x/.ssh`).
+- Positional parameters (`$0`...`$9`, `${10}`, `$@`, `$*`) are always unseen, in a `-c` body
+  too: `set --`, `shift`, a function call and `getopts` set them, and the guard follows none.
+  `sh -c 'echo $0' foo` is refused (an accepted over-refusal).
+- Names a command or the shell sets without `NAME=` are always unseen: `BASH_REMATCH`, `MATCH`,
+  `match`, `mbegin`/`mend`, `REPLY`/`reply`, `OPTARG`, `argv`. The shell's own names that can
+  hold a previous word or a path are unseen too: `$_` (the previous command's last argument, in
+  bash and zsh: `: ~; cat $_/.ssh/k`), `OLDPWD`, the directory stack (`DIRSTACK`, zsh's
+  `dirstack`), and the names of the file or command being run (`BASH_SOURCE`, `BASH_COMMAND`,
+  `BASH_ARGV0`, `ZSH_SCRIPT`, `ZSH_ARGZERO`, `funcfiletrace`, `funcsourcetrace`). `$?`, `$#`,
+  `$$`, `$!` and `$-` are numbers or flags. History expansion (`!$`, `!!`) is off in a
+  non-interactive bash or zsh, and the tool shells are not interactive.
+- `$PWD` is always unseen. A command before its use may change the directory by spellings no
+  reader follows (`c\d ~`, `c''d ~`, `x=d; c$x ~`, `eval "c""d ~"`, a function), so the guard
+  does not look for one. On the real commands this costs 2 more refusals than leaving `$PWD`
+  seen on a line of one simple command; `cat $PWD/x` and `ls $PWD` are refused.
+- After `source`, `.`, `eval`, `trap`, `fc`, `bind`, `complete`, `compctl`, `shopt`, `setopt`,
+  `unsetopt`, `emulate`, `enable`, `builtin`, `command`, `alias`, a nameref (`declare -n`, `typeset -n`, `local -n`), an `IFS` change or a
+  program word the guard cannot read, every name on the line is unseen.
+- A substitution starts from the names its line holds: exactly (`x=~; y=$(cat $x/.ssh/k)` is
+  refused as credentials), or unseen. It is judged a second time this way only when the line
+  holds a name main's seeds do not: with none, the second pass would equal the first.
+- A body another shell or `eval` runs (`sh -c`, `bash -c`, `zsh -c`, `eval`, `find -exec sh -c`,
+  printed code) is judged as on main, and again with every name the enclosing lines set, export
+  or prefix-assign unseen, unless the body sets it itself (`x=~ sh -c 'cat $x/.ssh/k'` is
+  refused). No name is given a value in the body: a list of the ways a line can set a name is
+  never complete (zsh's `: ${X::=ssh}`). Accepted over-refusals: `X=1 bash -c 'echo $X'`,
+  `export PORT=8080; sh -c 'curl localhost:$PORT'`, `sh -c 'echo $0' foo`.
+
+These words are refused in the arguments of any program but a printer that cannot assign, and in
+any redirection target, on every command form (a group, a subshell, a loop, `if`, `case`, a
+function body, `$(< ...)`, a command of assignments only). The printers are `echo`, `printf`,
+`print`, `:`, `true` and `false`. A printer is exempt only on a line whose output goes nowhere:
+no pipe, no `exec`, and no output redirection or fd duplication on any command of the line
+(groups, subshells and loops included) other than to `/dev/null`, a standard stream, `>&2` or
+`2>&1`, not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`), and on no line that defines
+a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-document's given to
+`xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`). `test`,
+`[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
+- `test` and `[`: an unseen value may itself be an operator or change the argument count, so
+  only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==` or `!=`, optionally after
+  `!`. Each unseen word must be one double-quoted word, and every other word seen.
+- `[[`: its operators are syntax, so an unseen word is only an operand. Allowed when every
+  operator is `-z`, `-n`, `=`, `==`, `!=`, `&&`, `||`, `!` or a parenthesis; `=~`, `<`, `>`,
+  the file operators and the arithmetic ones are refused.
+
+No other operator is on either list: a test with an unseen operand and a number comparison
+(`[ "$n" -gt 0 ]` after `n=$(...)`, `[[ ${a:-} -eq 0 ]]`) is refused, as it was before this
+allowance.
+
+So `[ -z "${CI:-}" ]` and `[[ -n ${VIRTUAL_ENV:-} ]]` are allowed, and `test ${HOME%/}/.ssh/k -nt
+x`, `[ -z ${CI:-} ]`, `[ "$a" "$b" "$c" ]` and `test -d "${OUT:-build}"` are refused
+(`${OUT:-build}` is the unseen form this PR refuses in any argument, and `-d` a file operator).
+
+Not covered: arithmetic evaluation of a value that is not a number runs any command substitution in
+it, in bash. Main, f41a347 and this PR all allow `x='a[$(cmd)]'; (( x ))`, `(( $x ))` and
+`$(( x ))` with `x=$(...)`, `[[ $x -eq 0 ]]` with a session-set `x`, `declare -i n=$x`, `a[$x]=1`,
+`${a[$x]}`, `${v:$x}`, `declare -n r=x; echo $r`, and `unset`, `read` or `printf -v` of `'a[$x]'`.
+This is open on main, not a regression of this PR. This PR (like f41a347) refuses an unseen word in
+a test (`[[ $x -eq 0 ]]`, `[ "$x" -eq 0 ]`, `[[ -v a[$x] ]]` with `x=$(...)`), in `let "x=$y"`, and
+an indirection `${!x}`. A rule for the rest is work in progress on the branch `guard-arith-wip` and
+is not in this PR.
+
+Not covered either:
+- What `xargs`, `parallel` and `find -exec` build from fed words. These programs run fed text
+  as commands, and main allows it: `echo 'cat ~/.ssh/id_ed25519' | xargs -I X sh -c X`,
+  `echo '...' | parallel`, `parallel :::: f`. GNU parallel also takes options from `+`-prefixed
+  words, `$PARALLEL`, `~/.parallel/config` and `--profile` files
+  (`parallel +er X cat X/.ssh/id_ed25519 ::: ~`). A rule on their templates on top would close
+  nothing, so there is none: `xargs -I{} cat {}/.ssh/id_ed25519 <<< ~`,
+  `echo ~ | xargs -I{} sh -c 'cat {}/.ssh/k'` and `parallel cat {}/.ssh/id_ed25519 ::: ~` are
+  allowed, as on main.
+- `$(...)` used directly as a read path: `cat $(echo ~)/.ssh/id_ed25519`, `$(/bin/pwd)`, and
+  `cd ~; cat $(pwd)/.ssh/id_ed25519` are allowed, as on main (an open item for the owner).
+
+A printer
+can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
+or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
+zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
+`printf -v x %s ${HOME%/}/.ssh/id_ed25519; cat $x` are refused. `echo ${x:-default}` and
+`: "${FOO:?missing}"` stay allowed. `cd ~-` is refused while `cd -` is allowed: `~-` is an
+unseen word wherever it appears, and `cd -` is a directory change the guard cannot read.
+
+A plain `$x` or `$(...)` whose value is unknown stays as on main when nothing on the line sets
+it: allowed as a read, refused as a write target on a line naming a guarded place. The same holds
+for relative paths after a directory change the guard cannot read (`cd $x`); `$PWD` is always
+unseen, so `cd $x; cat $PWD/f` is refused (`path_unreadable`). Refusing
+those reads too was measured on 17,017 Bash commands from local transcripts: 876 (5.1%) read
+through such a word. That choice is open.
+
 The shell variables that move guarded places (`CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`,
 `XDG_CONFIG_HOME`, `ZDOTDIR` on agy and Codex, and `CODEX_HOME`; `harness.SHELL_VARS`, V31,
 vendors.md 4.5) are expanded where the guard has the session shell's value (`Context.shell_vars`)
@@ -372,6 +494,155 @@ the worktree's real path (`git rev-parse --show-toplevel`, then `pwd -P`: `<clus
 one of that name is left. The git dir must still be one of the clone's worktrees. The task's tree
 may push only `work/<cluster>/<task>` or a reopened `<task>-r<n>`. The clone itself keeps the
 `work/<cluster>/*` rule.
+
+**V35. A session signals only processes it started, and attaches to none.** A CLI fails open
+when its hook process dies by a signal: agy lets the call run on a hook error or timeout. Claude
+Code blocks only on exit 2. The cluster's PreToolUse wrapper turns a killed hook into exit 2.
+But a kill of the wrapper shell itself (`pkill -f 'cluster hook'` matches its command line)
+leaves no exit 2, and Claude Code documents any other end as a non-blocking error. So:
+- `pkill`, `killall`, `killall5`, `xkill`, `skill`, `snice` and `fuser -k` are refused whatever
+  their arguments: a pattern or a name cannot be judged (`signal_sender`). So are `dbus-send`
+  and `gdbus`: a bus message can stop a unit.
+- `kill` is allowed only for a job (`%1`, `%+`, `%name`), `$!`, or a literal pid this session
+  started. That pid must be a descendant of the session's CLI process. The CLI is the first
+  ancestor of the hook process that is neither a shell nor the hook's interpreter. All the pids
+  of one `kill` are judged on one process snapshot, and the check stops at the first pid outside
+  the session. The snapshot comes from `ps -ww` run by an absolute path (`/bin/ps`, else
+  `/usr/bin/ps`), never from the hook's PATH: the hook runs in the session's tree, and a planted
+  `ps` could make any pid look like the session's. `-ww` keeps procps from cutting the command
+  line at `$COLUMNS`. The pid must also not be one of the hook's own ancestors, nor a hook run
+  of any vendor (`cluster hook`, `cluster agy-hook`, any `cluster <name>-hook` on its command
+  line: the vendor facts carry no hook command, so the verb's shape is matched; `cluster
+  codex-hook` is one). When the CLI process cannot be found, a literal pid is refused. It is
+  never found when the guard runs in no hook process: agy's holder answering a permission
+  request and Codex's holder answering an approval request (gate 2, the gate that holds for
+  Codex) run the guard in-process. The holder is not under the CLI (`codex app-server` is its
+  child), so its ancestors name no session: under a terminal every process of that terminal
+  would pass. There, a job and `$!` stay allowed and a literal pid is refused, so an agy or
+  Codex session signals its own processes by job or `$!` only (the cost; a holder that passes
+  its CLI's pid to the guard would lift it). Refused too: `0`, `1`, a negative pid,
+  `$PPID`, `$$`, any word the guard cannot read, and targets from stdin
+  (`pgrep x | xargs kill`).
+- `systemctl`, `launchctl`, `loginctl`, `busctl`, `tmux` and `screen` are allowed only when
+  their first argument is a subcommand that reads, from a fixed set, never a pattern:
+  - `systemctl`: `status`, `show`, `cat`, `show-environment`, `--version`, and from its man page
+    every `is-*` verb (`is-active`, `is-enabled`, `is-failed`, `is-system-running`) and every
+    `list-*` verb (`list-units`, `list-unit-files`, `list-timers`, `list-dependencies`,
+    `list-jobs`, `list-sockets`, `list-automounts`, `list-paths`, `list-machines`). Only
+    `--user`, `--system` and `--no-pager` may come before it: they take no value, so they cannot
+    shift the subcommand.
+  - `launchctl`: `list`, `print`, `print-disabled`, `blame`, `version`, `help`.
+  - `loginctl`: `list-sessions`, `session-status`, `show-session`, `list-users`, `user-status`,
+    `show-user`, `list-seats`, `seat-status`, `show-seat`, `--version`.
+  - `busctl`: `list`, `status`, `tree`, `introspect`, `get-property`, `--version`.
+  - `tmux`: `ls`, `list-sessions`, `list-windows`, `list-panes`, `list-clients`,
+    `has-session`, as the first word (no global option before it: `-f file`, `-c cmd`, `-S`/`-L`
+    another server). After it: no format (`-F`; `#(...)` runs a command, nested in `#{...}` too)
+    and no word ending in `;` (tmux's next command: `tmux ls \; kill-server`). `screen`: `-ls`,
+    `-list`, `-v`, with no other option.
+
+  After a read subcommand nothing more is judged (`status stop` asks about a unit). Any other
+  subcommand may stop, restart or signal a service (the supervisor may run as one), kill a
+  user's processes, or type into or run a command in another session's pane
+  (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`). `tmux new` is refused whatever it
+  runs: a session it starts outlives the tool call and can type into another pane. The cost is
+  small: 4 of 24,104 real commands run `tmux` or `screen`, and 1 of them is newly refused.
+- Debuggers, injectors, attach tools and kernel tracers are refused outright
+  (`process_attach`), by any path or wrapper. The list names known tools; it is a deny list
+  and proves nothing about a tool it does not name (`leaks`, `heap` and `vmmap` are not in it).
+  It is one list (`_ATTACH_ALWAYS`: with `scanmem`, `gstack`, `pstack`, `eu-stack`, `criu`,
+  `rbspy`, `asprof`, `pystack`, and `xctrace` as a whole, so `xctrace record --launch` is an
+  accepted over-refusal; a listed name is refused wherever the guard finds it, so main allows
+  and this PR refuses `pip install pystack`, `uv pip install pystack`,
+  `python3 -c 'print("pystack")'`, `xcrun xctrace version` and `xctrace list devices`) and the
+  debugger families (`_ATTACH_FAMILY`: any `*-gdb`, `gdb-*`, `*-lldb`, `lldb-*`, `pdb3`,
+  `pdb3.12`, `ipdb3`, `pudb3`, so `rust-gdb`, `rust-lldb`, `arm-none-eabi-gdb`, `gdb-15`,
+  `lldb-18`, plus `gdbtui` and `ggdb`), and a Python debugger module's file run as the script
+  (`python3 .../pdb.py`, `bdb.py`, `ipdb.py`, `pudb.py`, `debugpy`, `pydevd`, `pyrasite`,
+  `frida_tools`). The script word is found by the same exact option reader as `-m`
+  (`python3 -bW ignore .../pdb.py` is refused, an unknown option is `program_unreadable`; after
+  `--` the next word is the script; a lone `-` runs the program from stdin, which the guard
+  does not parse, by design); the
+  words after it are its own arguments, and a tree file named after another tool (`./gdb.py`)
+  is the session's own code, so `python3 x.py pdb.py` and `python3 gdb.py` are allowed:
+  `gdb` and its front ends and server (`gdbserver`, `cgdb`, `ddd`, `pwndbg`, `gef`, `udb`),
+  `lldb` and its servers (`lldb-server`, `lldb-dap`, `debugserver`), `rr`, `dlv`,
+  `radare2`/`r2`, `frida` and its tools, `jdb` and the JVM attach tools (`jcmd`, `jstack`,
+  `jmap`, `jinfo`, `jhsdb`), `pyrasite`, `memray`, `reptyr`, `gcore`, `py-spy`, `austin`,
+  `dtrace`, `bpftrace`, `perf`, `sample` and `spindump`. Also `node inspect`, and as
+  `python -m` every name of that list (`-` read as `_`: `-m py_spy`) and the debuggers that
+  are modules only (`pdb`, `bdb`, `ipdb`, `pudb`, `debugpy`, `pydevd`, `frida_tools`).
+  `-m` is read exactly as CPython 3.12 reads it (`-mpdb`, `-Im pdb`, after `-W`/`-X` values;
+  `-c`, a script, `-` or `--` ends the options), from the options its `python3 --help-all`
+  lists (a test compares). Exact or refused: an option outside that table, a letter of a short
+  group outside it, an option word the guard cannot read, and any PyPy option (no table) are
+  refused (`program_unreadable`). A module that runs another module, program or code (`runpy`,
+  `cProfile`, `profile`, `trace`, `timeit`, `coverage`, `kernprof`, `IPython`, `code`, `pipx`,
+  `uv`) has every later word judged, with no parser for each: a refused module name (`-mpdb`,
+  `--module=pdb` too), code by the unparsed-code rule, a word the guard cannot read, then a
+  guarded program name. `python -m pytest --pdb` stays allowed. It gives nothing a test file
+  does not already give: pytest runs the project's own code (tests, `conftest.py`, `-p`
+  plugins, `--pdbcls`), and the session can write that code and feed pdb its own stdin
+  (`< cmds`). Code in files the session writes and then runs is not judged by the command guard
+  (see "Not covered"). Any program's later word that is a package spec is judged as the tool it
+  names (`pnpx memray@1`, `poetry run Py_Spy`; after a launcher `--from=memray` too): the leading name, casefolded,
+  `_` and `.` read as `-`. After a launcher (`uv`, `uvx`, `pipx`, `npx`, `bunx`, `bun`, `pnpm`,
+  `npm`, `yarn`) every word is read for its leading name, and a spec with no plain name (a
+  URL, VCS, `npm:`/`github:`/`file:` form, an npm alias, a tarball) is refused. A scoped npm
+  name is read by the name after the scope (`@types/node` is `node`, `@x/gdb` is `gdb`).
+  The same reading now applies to
+  `python -m cluster` and `python -m jarvis` (`python -Im cluster`, `python -mcluster` were
+  allowed on main). `inspect` is node's first word that is not an option; with an option before
+  it, `inspect` anywhere later is refused. Each attaches to a running process or runs commands from a
+  command language the guard cannot see. `gdb` and `lldb` read commands from any stdin (an
+  enclosing redirection: `{ lldb x; } < c`, `exec < c`, a loop's `done < c`) and from init files
+  under `$HOME` or `$XDG_CONFIG_HOME`; their `shell` and `platform shell` then run anything.
+  `dtrace` runs commands with `-c` and `system()`, `bpftrace` with `system()`, and `perf script`
+  runs scripts. In code the guard cannot parse, every name of the list and of the families is
+  refused as a whole word (`x.gdb(1)` too: an over-refusal, harmless), and so are `remote_exec`
+  (Python 3.14's `sys.remote_exec`), `_debugProcess` (node), `ptrace`, and the Python debugger
+  modules `debugpy`, `pydevd` and `bdb` (`pdb`, `ipdb` and `pudb` through the families). A Python
+  program is judged by its `-m` module and its script word only. Code in `-c` or in a file is
+  not parsed: `runpy.run_module(...)` or an import of the cluster's own modules there is not
+  covered. The generic names
+  `sample`, `perf`, `rr` and `gef` count only inside a quoted string (a string prefix allowed:
+  `f"rr replay"`), at its start, after a path (`"/usr/bin/sample 1"`) or after a space or
+  separator (`"x; sample 1"`). So `random.sample(...)` and `console.log(perf)` stay allowed.
+- `strace`, `ltrace` and `dtruss` keep a plain form, `<tool> <program> [plain words]`, and the
+  program is judged as a command (`strace pkill x` is refused). None of them reads commands:
+  `strace` and `dtruss` read no init file, and `ltrace`'s config (`-F`, `~/.ltrace.conf`)
+  declares prototypes only. Each of these refuses them: an option word (`-p`, `-e inject`,
+  `-F`); an unreadable word; an all-digit word (a pid); an input redirection or here-document; a
+  pipe on the line; no argument at all.
+- In code the guard cannot parse (`python -c`, `sh -c` it cannot read, a piped heredoc), the
+  whole words `kill`, `killpg`, `pkill`, `killall`, `killall5`, `xkill`, `skill` and `snice` are
+  refused, whatever follows. A call shape is too easy to respell
+  (`subprocess.run(["kill", ...])`, `kill -- -1`). In a command the guard parses, the word as a
+  plain argument stays allowed (`grep -r kill src`, `git commit -m "kill the flaky test"`).
+- The hook itself runs `git` (the touched paths after a call) only from an absolute PATH
+  directory no session writes: not the write area, the cluster home or a temporary root.
+
+This rule hardens the obvious spellings; it is not a boundary. Not covered:
+- code in files the session writes and then runs: script files (`sh /tmp/k.sh`,
+  `python3 k.py`, a file an interpreter reads on stdin), test files, `conftest.py` and
+  plugins (`pytest`, `pytest --pdb < cmds`). The command guard does not judge it, and nothing
+  else in the guard does either. If such code kills the hook process, the result is the
+  Claude Code residual named above: a killed wrapper is a non-blocking error;
+- packages a launcher fetches and runs (`uvx`, `npx`, `pipx run`...): a package named
+  anything can attach or signal. The name check stops only the direct, named use;
+- `make` and other build tools running recipes;
+- `at`, `batch` and `crontab`;
+- `os.kill`, `signal` or `psutil` APIs in a script file, and `os.system` with a computed string;
+- `npx kill-port`;
+- `osascript` quitting an app;
+- `launchctl` through another program;
+- `node --inspect` and its kin, which open a debugger port on the session's own program;
+- `ctypes` calls of ptrace under another name, and other attach APIs reached without the
+  words above.
+
+The boundary is structural. For agy, the holder cancels the turn at the first tool call that
+lacks its hook entry, and gate 2 still asks for shell and writes with the hook dead. For Claude
+Code, a killed wrapper is the open issue named above.
 
 ## agy
 

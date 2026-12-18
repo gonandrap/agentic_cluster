@@ -743,7 +743,7 @@ def _respell(c: str, refused: bool = False) -> list[str]:
     if refused or not any(w in _GUARDED_WORDS for w in c.split()[1:]):
         out += [
            # programs the guard does not know, running the rest of their words
-           f"uv run {c}", f"strace -f -o /dev/null {c}", f"fakeroot {c}", f"unshare -r {c}",
+           f"uv run {c}", f"firejail --quiet {c}", f"fakeroot {c}", f"unshare -r {c}",
            f"systemd-run --user {c}", f"setsid {c}", f"ionice -c3 {c}", f"stdbuf -oL {c}",
            f"taskset -c 0 {c}", f"chrt -o 0 {c}", f"ssh localhost {c}", f"flock /tmp/l {c}",
            f"watch -n 1 {c}", f"time {c}", f"nice -n 5 {c}",
@@ -752,11 +752,14 @@ def _respell(c: str, refused: bool = False) -> list[str]:
            f"bash -s <<EOF\n{c}\nEOF"]
     if "'" not in c:
         out += [f"bash -c '{c}'", f"bash -lc '{c}'", f"eval '{c}'", f"sh -c 'cd . && {c}'",
-                f"tmux new -d '{c}'", f"script -qc '{c}' /dev/null", f"parallel ::: '{c}'",
+                f"script -qc '{c}' /dev/null", f"parallel ::: '{c}'",
                 f"npx -c '{c}'", f"ssh localhost '{c}'", f". /dev/stdin <<< '{c}'",
                 f"su -c '{c}' me", f"EDITOR='{c}' make"]
         if refused:
-            out += [f"bash <(echo '{c}')", f"source <(echo '{c}')", f"eval \"$(echo '{c}')\""]
+            # `tmux new` starts a session: refused whatever it runs (V35), so it is a
+            # respelling of a refusal only
+            out += [f"bash <(echo '{c}')", f"source <(echo '{c}')", f"eval \"$(echo '{c}')\"",
+                    f"tmux new -d '{c}'"]
     if not any(ch in c for ch in "\"$`\\"):
         out += [f'sh -c "{c}"', f'zsh -c "{c}"']
     if ")" not in c and "`" not in c:

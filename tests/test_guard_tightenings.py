@@ -656,7 +656,7 @@ def test_a_named_directory_is_refused(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "cat ~/x", "cd ~ && ls", "ls ~+", "cd ~-", "git diff HEAD~1", "ls ~/src",
+    "cat ~/x", "cd ~ && ls", "git diff HEAD~1", "ls ~/src",
     "PATH=$PATH:~/bin ls", "echo a~b", "echo x:~d"])
 def test_the_home_tilde_forms_stay_allowed(w, command):
     assert w.bash(command) is None, command
@@ -718,9 +718,19 @@ def test_a_reader_that_does_not_follow_stays_allowed(w, command):
 
 @pytest.mark.parametrize("command", [
     "[[ $x == *.py ]] && echo y", "if [[ $f == *.txt ]]; then echo y; fi", "$EDITOR *.txt",
-    "$PY x.py --out=$OUT", "[[ -n $x ]] || echo n", "while [[ $i -lt 3 ]]; do i=1; done"])
+    "[[ -n $x ]] || echo n", "while [[ $i -lt 3 ]]; do i=1; done"])
 def test_a_guessed_program_gets_main_s_verdict(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # main allows these; #73 refuses them: `~+` and `~-` are directories the line does not
+    # name, `$PY`/`$OUT` and an array's value at its use are unseen (V19)
+    "ls ~+", "cd ~-", "$PY x.py --out=$OUT", 'files=(a.py b.py); pytest "${files[@]}"',
+    'args=(--flag x); cmd "${args[@]}"', 'for f in "${files[@]}"; do cat "$f"; done',
+    'a=(src/*.py); wc -l "${a[@]}"'])
+def test_main_s_allowed_rows_this_pr_refuses(w, command):
+    assert w.bash(command) == "path_unreadable", command
 
 
 @pytest.mark.parametrize("command", [
@@ -1108,9 +1118,8 @@ def test_a_path_in_an_array_or_an_assigning_expansion_is_judged(w, command, rule
 
 
 @pytest.mark.parametrize("command", [
-    'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
-    'for f in "${files[@]}"; do cat "$f"; done', 'cmd=(pytest -q); "${cmd[@]}"',
-    'a=(src/*.py); wc -l "${a[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"',
+    # an array's value at its use is unseen here (test_guard_followups.py)
+    'cmd=(pytest -q); "${cmd[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"',
     ': "${PORT:=8080}"', "echo $(( ${n:=1} + 1 ))"])
 def test_an_everyday_array_stays_allowed(w, command):
     assert w.bash(command) is None, command

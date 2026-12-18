@@ -1,0 +1,565 @@
+"""Guard gaps found by the review of #69 and its verifier (decisions V18, V19): a brace that
+makes a `~` word, a redirection's brace word, and expansions that reach `$HOME` unseen"""
+
+import pytest
+from test_guard_tightenings import World
+
+from cluster import guards
+
+
+@pytest.fixture
+def w(tmp_path) -> World:
+    guards._place_realpath.cache_clear()
+    guards._read_physical_rule.cache_clear()
+    w = World(tmp_path)
+    ssh = w.home / ".ssh"
+    ssh.mkdir(exist_ok=True)
+    (ssh / "id_ed25519").write_text("k")
+    (ssh / "authorized_keys").write_text("k")
+    return w
+
+
+# -- 1. `~` at the start of a word a brace makes (both shells read it after the brace step)
+
+
+@pytest.mark.parametrize("command", [
+    "cat {~,/}/.ssh/id_ed25519", "cat {~/.ssh,x}/id_ed25519",
+    "cat {~,x}/.claude/.credentials.json", "cat {/,~}/.ssh/id_ed25519",
+    "cp {~,/}/.ssh/id_ed25519 /tmp/k", "grep -h . {~,/x}/.ssh/id_ed25519",
+    "cat {~/.ssh/id_ed25519,x}", "cat x {~,/}/.ssh/id_ed25519"])
+def test_a_tilde_word_a_brace_makes_is_read_as_the_home(w, command):
+    assert w.bash(command) == "credentials", command
+
+
+# -- 2. every target of a redirection (zsh multios writes them all)
+
+
+@pytest.mark.parametrize("op", [">", ">>", ">|", "&>", "2>", "<>", "&>>", "1>"])
+def test_every_word_a_redirection_brace_makes_is_judged(w, op):
+    assert w.bash(f"echo x {op} {{~/.ssh/authorized_keys,x}}") == "credentials", op
+    assert w.bash(f"echo x {op} {{~/.claude/settings.json,x}}") is not None, op
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    ("echo x > a > ~/.ssh/authorized_keys", "credentials"),
+    ("echo x > ~/.ssh/authorized_keys > a", "credentials"),
+    ("echo x >> a 2> ~/.claude/settings.json", "claude_settings"),
+    ("echo x > {a,b}", "path_unreadable")])
+def test_several_redirection_targets_are_each_judged(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+# -- 3. expansions that reach `$HOME` unseen
+
+
+@pytest.mark.parametrize("command", [
+    "cat ${HOME%/}/.ssh/id_ed25519", "cat ${HOME:+$HOME}/.ssh/id_ed25519",
+    'cat "${HOME:-x}/.claude/.credentials.json"',
+    "cat ~-/.ssh/id_ed25519", "a=(~); cat $a/.ssh/id_ed25519",
+    "x=${HOME%/}; cat $x/.ssh/id_ed25519", "declare -a a=(~); cat ${a[0]}/.ssh/id_ed25519",
+    "a=(~); cat ${a[@]}/.ssh/id_ed25519", "cat ${!x}", "cp ${HOME%/}/.ssh/id_ed25519 /tmp/k",
+    "env cat ${HOME%/}/.ssh/id_ed25519", "cat < ${HOME%/}/.ssh/id_ed25519",
+    "echo x > ${HOME%/}/.ssh/authorized_keys", "ls ${d%/}", "cd ~-",
+    "dd if=${HOME%/}/.ssh/id_ed25519", "export X=${HOME%/}; cat $X/.ssh/id_ed25519",
+    "declare X=${HOME:-}; cat $X/.ssh/id_ed25519", "local -a a=(~); cat $a/.ssh/id_ed25519"])
+def test_an_expansion_that_can_reach_any_place_unseen_is_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+_H = "${HOME%/}/.ssh/id_ed25519"
+
+
+@pytest.mark.parametrize("command", [
+    f'echo "$(< {_H})"', f"x=$(< {_H})", f"{{ cat; }} < {_H}", f"( cat ) < {_H}",
+    f"if true; then cat; fi < {_H}", "while read l; do echo $l; done < ~+/../../.ssh/id_ed25519",
+    f"for x in a; do cat; done < {_H}", f"until false; do cat; done < {_H}",
+    f"select x in a; do cat; done < {_H}", f"case x in x) cat;; esac < {_H}",
+    f"f() {{ cat; }} < {_H}; f", f"coproc {{ cat; }} < {_H}", f"exec < {_H}", f"< {_H}",
+    f"x=1 < {_H}", f"[[ -n x ]] < {_H}", f"{{ echo; }} > {_H}", f"( echo ) >> {_H}",
+    f"if true; then echo; fi > {_H}"])
+def test_an_unseen_redirection_target_is_refused_on_every_command_form(w, command):
+    """The redirection half runs before the return for a command with no program word"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "{ cat; } < ~/.ssh/id_ed25519", "( cat ) < ~/.ssh/id_ed25519",
+    "x=$(< ~/.ssh/id_ed25519)", 'echo "$(< ~/.ssh/id_ed25519)"',
+    "for i in 1; do cat; done < ~/.ssh/id_ed25519", "case x in x) cat;; esac < ~/.ssh/id_ed25519",
+    "f() { cat; } < ~/.ssh/id_ed25519; f", "exec < ~/.ssh/id_ed25519",
+    "if true; then cat; fi < ~/.ssh/id_ed25519", "< ~/.ssh/id_ed25519"])
+def test_a_literal_credential_redirection_is_refused_on_every_command_form(w, command):
+    assert w.bash(command) == "credentials", command
+
+
+# -- F2: the lexer never holds a wrong value: an append, an element, a typeset option, a name
+# set more than once to a value that can steer a path, and a loop over such words are unseen
+# at a part of a word
+
+
+@pytest.mark.parametrize("command", [
+    "x=~; x+=/.ssh; cat $x/id_ed25519", "x=~/.gemi; x+=ni; cat $x/oauth_creds.json",
+    "x=/; x+=$HOME; cat $x/.ssh/id_ed25519", "x=~; x=~; cat $x/.ssh/id_ed25519",
+    "x=~; (x=/tmp); cat $x/.ssh/id_ed25519", "x=~; echo | x=/tmp; cat $x/.ssh/id_ed25519",
+    "x=~; f() { x=/tmp; }; cat $x/.ssh/id_ed25519",
+    "x=/tmp; if false; then x=~; fi; cat $x/.ssh/id_ed25519",
+    "x=~; unset x; cat $x/.ssh/id_ed25519", "x=~; export x; cat $x/.ssh/id_ed25519",
+    "declare -u x=~; cat $x/.ssh/id_ed25519", "declare -i x=1; x+=1; cat $x",
+    "a[1]=~; cat $a/.ssh/id_ed25519", "for f in ~; do cat $f/.ssh/id_ed25519; done",
+    "for f in .ssh; do cat ~/$f/id_ed25519; done"])
+def test_a_name_the_lexer_cannot_hold_exactly_is_unseen(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command, rule", [
+    ("x=~; y=$(cat $x/.ssh/id_ed25519)", "credentials"),
+    ('x=~; echo "$(cat $x/.ssh/id_ed25519)"', "credentials"),
+    ("x=$(echo ~); y=$(cat $x/.ssh/id_ed25519)", "path_unreadable")])
+def test_a_substitution_starts_from_the_line_s_names(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+@pytest.mark.parametrize("command", [
+    "for f in a b; do cat $f; done", "for f in a.py b.py; do wc -l tests/$f; done",
+    "n=1; n=2; seq $n", 'for f in src/*.py; do cat "$f"; done', "x=1; x=2; cat $x",
+    "env -i HOME=$HOME PATH=/usr/bin ls $HOME/x"])
+def test_a_name_whose_values_cannot_steer_a_path_stays_allowed(w, command):
+    """Plain values (no `/`, `~`, expansion, glob or leading `.`), and a whole-word use of
+    one of several judged values, stay unknown as before; a prefix assignment leaves the
+    shell's name as it was"""
+    assert w.bash(command) is None, command
+
+
+# -- F3: names set without `NAME=`, and commands after which any name holds anything
+
+
+@pytest.mark.parametrize("command", [
+    "set -- ~; cat $1/.ssh/id_ed25519", "cat $1/.ssh/id_ed25519", "cat $@/.ssh/id_ed25519",
+    "f() { cat $1/.ssh/id_ed25519; }; f ~", "bash -c 'cat $1/.ssh/id_ed25519' _ ~",
+    "[[ $HOME =~ (.*) ]]; cat $BASH_REMATCH/.ssh/id_ed25519",
+    "[[ $HOME =~ (.*) ]]; cat $MATCH/.ssh/id_ed25519", "read; cat $REPLY/.ssh/id_ed25519",
+    "getopts a: o; cat $OPTARG/.ssh/id_ed25519",
+    "declare -n x=HOME; cat $x/.ssh/id_ed25519", "local -n x=HOME; cat $x/.ssh/id_ed25519",
+    "source ./env.sh; cat $x/.ssh/id_ed25519", ". ./env.sh; cat $x/.ssh/id_ed25519",
+    "eval 'x=~'; cat $x/.ssh/id_ed25519", "IFS=/; x='a/b'; cat $x",
+    "shopt -s nullglob; cat $x/a", "let x=1; cat $x", "(( x = 1 )); cat $x",
+    "wait -p x; cat $x", "coproc x { cat; }; cat $x", "select x in ~; do cat $x/.ssh/k; done",
+    "mapfile a < f; cat $a/.ssh/id_ed25519", "printf -v x ~; cat $x/.ssh/id_ed25519",
+    "$PY x.py --out=$OUT"])
+def test_a_name_set_without_name_equals_is_unseen(w, command):
+    """One table: `assigns` follows `NAME=value` and `for`; every other bare mention of a name
+    is a setter (`unseen_names`); `_IMPLICIT` names and positional parameters are never
+    known; `_RESETS`, a nameref, an `IFS` change and an unreadable program word make every
+    name unseen"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+# -- the lows: a printer's output that goes on, a file test, a mention inside a string
+
+
+@pytest.mark.parametrize("command", [
+    "echo ${HOME%/}/.gemini/oauth_creds.json | xargs cat",
+    "echo ${HOME%/}/.ssh/id_ed25519 > list; xargs cat < list",
+    "cat $(echo ${HOME%/})/.ssh/id_ed25519", "test -e ${HOME%/}/.ssh/id_ed25519",
+    "[ -f ${HOME%/}/.ssh/id_ed25519 ]", "[[ -r ${HOME%/}/.ssh/id_ed25519 ]]"])
+def test_a_printer_s_output_that_goes_on_and_a_file_test_are_judged(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "exec 3> list; echo ${HOME%/}/.ssh/id_ed25519 >&3; xargs cat < list",
+    "exec > list; echo ${HOME%/}/.ssh/id_ed25519", "{ echo ${HOME%/}/.ssh/id_ed25519; } > list",
+    "( echo ${HOME%/}/.ssh/id_ed25519 ) | xargs cat",
+    "for i in 1; do echo ${HOME%/}/.ssh/id_ed25519; done > f",
+    "test ${HOME%/}/.ssh/id_ed25519 -nt x", "[[ -e a && -r ${HOME%/}/.ssh/id_ed25519 ]]",
+    'test -d "${OUT:-build}"', "[ -z ${CI:-} ]", '[ -n "${x:-}" -a -e y ]',
+    "f() { echo ${HOME%/}/.ssh/id_ed25519; }; cat $(f)",
+    "function f { echo ${HOME%/}/.ssh/id_ed25519; }; cat $(f)",
+    "xargs cat <<< ${HOME%/}/.ssh/id_ed25519"])
+def test_a_printer_is_exempt_only_on_a_line_whose_output_goes_nowhere(w, command):
+    """Any pipe, output redirection, fd duplication or `exec` on the line, at any depth, ends
+    the exemption; a test with an unseen word in any operand is refused (no operator table)"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "x=1; trap 'x=~' EXIT; cat $x/.ssh/id_ed25519",
+    "x=/tmp; trap 'x=~' DEBUG; cat $x/.ssh/id_ed25519", "trap 'echo hi' EXIT; cat $y/a"])
+def test_a_string_run_in_this_shell_still_sets_names(w, command):
+    """Only a quoted word a printer prints is skipped as a setter; `trap` makes every name
+    unseen"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    'n=5; echo "n jobs"; seq $n', "echo ${x:-a} > /dev/null", "echo ${x:-a} >&2",
+    "echo ${x:-a} 2>&1", "[[ -n $x ]]"])
+def test_a_mention_in_a_string_or_a_printer_to_a_sink_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "echo ${x:-default}", 'echo "${PATH//:/ }"', "printf '%s\\n' \"${arr[@]}\"",
+    "x=${y:-1}; echo $x", 'for f in "${files[@]}"; do echo "$f"; done', "echo ${#PATH}",
+    "cat ${HOME}/src/x", "cat $HOME/src/x",
+    "declare -a arr=(a b)", "export X=${Y:-1}"])
+def test_a_printer_or_a_readable_expansion_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    f"cat ~+/{'../' * 40}home/.ssh/id_ed25519", "cd ~/.ssh && cat ~+/id_ed25519",
+    "ls ~+", "cd ~+ && ls", "cat ~-/x"])
+def test_the_directory_tildes_are_always_unseen(w, command):
+    """`~+` and `~-` follow every `cd`, `pushd` and `popd` on the line: never resolved"""
+    assert w.bash(command) in ("path_unreadable", "credentials"), command
+
+
+# -- a directory change the guard cannot read: what the rest of the line reads is as unseen
+# as `cat $x` (allowed as a read, refused as a write on a line naming a guarded place), and a
+# readable one is followed
+
+
+@pytest.mark.parametrize("command", [
+    # `cd $x; cat $PWD/...` is refused: `$PWD` was unseen after a `cd` since the fourth review
+    # (8469f24) and is always unseen since 75b7c75
+    "cd $x && cat .ssh/id_ed25519", "pushd $x && cat .ssh/id_ed25519",
+    "cd - && cat .ssh/id_ed25519"])
+def test_reads_after_an_unreadable_directory_change_are_as_unseen_as_cat_x(w, command):
+    assert w.bash(command) == w.bash("cat $x")
+
+
+@pytest.mark.parametrize("command", [
+    "cd $x && echo k > .ssh/authorized_keys", "cd $x && cp k .ssh/authorized_keys"])
+def test_writes_after_an_unreadable_directory_change_are_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    # `$PWD` and `$OLDPWD` are always unseen (their rows are in the unseen list below)
+    "cd ~ && pushd .ssh && popd && cat .ssh/id_ed25519"])
+def test_a_readable_directory_change_is_followed(w, command):
+    assert w.bash(command) == "credentials", command
+
+
+# -- a value laundered through a variable: a name the line sets to a value the guard cannot
+# see is unseen everywhere on the line
+
+
+@pytest.mark.parametrize("command", [
+    "printf -v x '%s' ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "printf -rv x '%s' ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "print -v x ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "read x <<< ${HOME%/}/.ssh/id_ed25519; cat $x",
+    "read x < <(echo ${HOME%/}/.ssh/id_ed25519); cat $x",
+    "x=$(echo ~-/.ssh/id_ed25519); cat $x", "x=$(echo ~); cat $x/.ssh/id_ed25519",
+    "mapfile -t a < <(echo ${HOME%/}/.ssh/id_ed25519); cat $a", "getopts x: o; cat $o",
+    ": ${x:=${HOME%/}/.ssh/id_ed25519}; cat $x", ": ${x=${HOME%/}/.ssh/id_ed25519}; cat $x",
+    "echo ${x:=${HOME%/}} >/dev/null; cat $x/.ssh/id_ed25519",
+    "[[ -n y ]] && x=$(echo ~); cat $x/.ssh/id_ed25519",
+    "for x in $(echo ~); do cat $x/.ssh/id_ed25519; done",
+    "typeset -g x=${HOME%/}; cat $x/.ssh/id_ed25519",
+    "for i in 1 2; do cat $x/.ssh/id_ed25519; x=$(echo ~); done",
+    "eval x=~; cat $x/.ssh/id_ed25519", "while read -r f; do cat \"$f\"; done < list",
+    "printf $o x ${HOME%/}"])
+def test_a_value_laundered_through_a_variable_is_unseen(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    'echo "${HOME%/}"', "printf '%s\\n' \"$x\"", ': "${FOO:?missing}"',
+    'for f in src/*.py; do cat "$f"; done', 'for f in a b; do cat "$f"; done',
+    "x=1; x=2; cat $x", "f=README.md; cat $f"])
+def test_a_readable_assignment_or_a_printer_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
+    'for f in "${files[@]}"; do cat "$f"; done', 'a=(src/*.py); wc -l "${a[@]}"'])
+def test_an_array_value_is_unseen_at_its_use(w, command):
+    """The cost of following no array: its value, used as an argument, is unseen"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+# -- a disk lookup that fails refuses the word (`path_unreadable`), never crashes the guard
+
+
+def test_a_path_after_an_unreadable_cd_and_dotdot_is_refused_not_a_crash(w):
+    """The transcript line: `..` after an unreadable `cd` once handed a NUL to realpath. Since
+    main's #92 (a write judged by its physical parent) its `ln` is refused before that word;
+    the helper's own `ValueError` is covered by the per-helper tests below"""
+    command = ("cd $TMPDIR/rv && rm -rf sh && mkdir -p sh/a sh/v/sub && ln -s ../v/sub sh/a/d"
+               " && bash -c 'cd sh/a && cd -P d/.. && pwd'; bash -c 'cd sh/a && cd d/.. && pwd';"
+               " python3 -c \"import os;print(os.path.realpath('sh/a/d/..'))\"")
+    refusal = guards.check_command(command, w.ctx()).refusal
+    assert refusal is not None and refusal.rule == "path_unreadable"
+
+
+def _boom(*_a, **_k):
+    raise RuntimeError("boom")
+
+
+def _boom_on(name, real):
+    def f(p, *a, **k):
+        if name in str(p):
+            raise RuntimeError("boom")
+        return real(p, *a, **k)
+    return f
+
+
+def test_each_disk_helper_fails_closed(w, monkeypatch):
+    """Any exception in a helper that touches the disk (or the process table) is `Unreadable`,
+    named with the helper and the exception type"""
+    ctx = w.ctx()
+    nul = str(w.wt / "a\x00b")
+    for call in (lambda: guards._place_realpath(nul), lambda: guards._realpath(nul),
+                 lambda: guards._physical(nul, ctx),
+                 lambda: guards._physical_rule(nul, ctx, True),
+                 lambda: guards._read_physical_rule(nul, ctx)):
+        with pytest.raises(guards.Unreadable, match="raised ValueError"):
+            call()
+    with monkeypatch.context() as m:
+        m.setattr(guards.os, "scandir", _boom)
+        with pytest.raises(guards.Unreadable, match="_glob_walk raised RuntimeError"):
+            list(guards._glob_walk(str(w.wt) + "/*"))
+        with pytest.raises(guards.Unreadable, match="_followed_rule raised RuntimeError"):
+            guards._followed_rule(str(w.wt), ctx)
+    (w.wt / "f.txt").write_text("x")
+    with monkeypatch.context() as m:
+        m.setattr(guards.os.path, "islink", _boom)
+        with pytest.raises(guards.Unreadable, match="_glob_rule raised RuntimeError"):
+            guards._glob_rule(str(w.wt) + "/f*", ctx, str(w.wt))
+    with monkeypatch.context() as m:
+        m.setattr(guards.os.path, "isdir", _boom)
+        with pytest.raises(guards.Unreadable, match="_own_git_dirs raised RuntimeError"):
+            guards._own_git_dirs(ctx)
+    with monkeypatch.context() as m:
+        m.setattr(guards.subprocess, "run", _boom)
+        with pytest.raises(guards.Unreadable, match="_process_table raised RuntimeError"):
+            guards._process_table()
+    with monkeypatch.context() as m:
+        m.setattr(guards.os, "getpid", _boom)
+        with pytest.raises(guards.Unreadable, match="session_root raised RuntimeError"):
+            guards.session_root({})
+        m.setattr(guards, "_process_table", lambda: {5: (1, "x")})
+        with pytest.raises(guards.Unreadable, match="session_root raised RuntimeError"):
+            guards._session_started(5)
+
+
+@pytest.mark.parametrize("patch, command", [
+    ("scandir", "cat /tmp/*.nothere"), ("realpath", "cat boom.txt"),
+    ("islink", "cat {wt}/f*")])
+def test_a_failing_disk_lookup_refuses_the_call(w, monkeypatch, patch, command):
+    """Through the guard's entry: a refusal naming the helper, never an exception"""
+    (w.wt / "f.txt").write_text("x")
+    ctx = w.ctx()
+    if patch == "scandir":
+        monkeypatch.setattr(guards.os, "scandir", _boom)
+    elif patch == "realpath":
+        monkeypatch.setattr(guards.os.path, "realpath", _boom_on("boom", guards.os.path.realpath))
+    else:
+        monkeypatch.setattr(guards.os.path, "islink", _boom)
+    refusal = guards.check_command(command.format(wt=w.wt), ctx).refusal
+    assert refusal is not None and refusal.rule == "path_unreadable", command
+    assert "raised RuntimeError" in refusal.detail
+
+
+# -- with main's guard inputs (#79): a line relaxed for a quoted guard-input name keeps every
+# path rule on its other words, and agy's login is refused in every expansion form
+
+
+@pytest.mark.parametrize("command", [
+    "grep '$ZDOTDIR' ${HOME%/}/.ssh/id_ed25519",
+    "echo '$GH_CONFIG_DIR' && cat ${HOME:+$HOME}/.ssh/id_ed25519",
+    "git log --grep '$ZDOTDIR' && cat ~+/x",
+    "echo '$ZDOTDIR' | grep x; cat ~-/.ssh/id_ed25519",
+    "grep '$GH_CONFIG_DIR' src; for f in $(ls ~); do cat ~/$f/x; done",
+    "echo '$ZDOTDIR'; read p; cat $p"])
+def test_a_line_relaxed_for_a_quoted_guard_input_keeps_the_path_rules(w, command):
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "cat ${HOME%/}/.gemini/oauth_creds.json", "cat ${HOME:+$HOME}/.gemini/oauth_creds.json",
+    'cat "${HOME:-x}/.gemini/oauth_creds.json"', "cat ~+/x/.gemini/oauth_creds.json",
+    "cat ~-/.gemini/oauth_creds.json"])
+def test_agy_login_in_an_expansion_form_is_refused(w, command):
+    assert w.bash(command) == "path_unreadable", command
+    assert w.bash("cat ~/.gemini/oauth_creds.json") == "credentials"
+
+
+@pytest.mark.parametrize("vendor", [None, "agy", "codex"])
+@pytest.mark.parametrize("command", [
+    "cat ${HOME%/}/.codex/auth.json", "cat ${HOME:+$HOME}/.codex/auth.json",
+    'cat "${HOME:-x}/.codex/auth.json"', "cat ~+/x/.codex/auth.json",
+    "cat ~-/.codex/auth.json", "x=$(cat f); cat $x/.codex/auth.json"])
+def test_codex_login_in_an_expansion_form_is_refused_in_every_vendor(w, vendor, command):
+    """Codex's login (main #119) as agy's: refused in every expansion form, in each vendor's
+    session"""
+    if vendor:
+        w.env["CLUSTER_VENDOR"] = vendor
+    assert w.bash(command) == "path_unreadable", command
+    assert w.bash("cat ~/.codex/auth.json") == "credentials"
+
+
+def test_a_quoted_guard_input_alone_stays_allowed(w):
+    assert w.bash("grep '$ZDOTDIR' src") is None
+
+
+@pytest.mark.parametrize("command", [
+    '[ -z "${CI:-}" ]', "[[ -n ${VIRTUAL_ENV:-} ]]", '[ "${a:-}" = "x" ]',
+    "[[ ${a:-} == /etc/* ]]", 'test -n "${x:-}"', '[ -n "${x:-}" ]'])
+def test_a_string_test_on_an_unseen_word_stays_allowed(w, command):
+    """Only string and number operators, and in `test`/`[` the unseen word quoted"""
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "for f in ssh x; do cat ~/.$f/id_ed25519; done", "for f in ssh; do cat ~/.$f/id_ed25519; done",
+    "n=ssh; n=x; cat ~/.$n/id_ed25519", "n=x; true && n=ssh; cat ~/.$n/id_ed25519",
+    "for f in gemini x; do cat ~/.$f/oauth_creds.json; done",
+    "for f in git-credentials x; do cat ~/.$f; done",
+    "for a in s x; do for b in sh y; do cat ~/.$a$b/id_ed25519; done; done",
+    'for f in ssh x; do cat ~/."${f}"/id_ed25519; done',
+    "for f in ssh x; do cat < ~/.$f/id_ed25519; done",
+    "for f in ssh x; do grep --file=~/.$f/id_ed25519 x; done",
+    "for f in ssh x; do cd ~; cat .$f/id_ed25519; done"])
+def test_a_plain_valued_name_is_judged_with_each_value(w, command):
+    """Each value the line gives the name is substituted and judged; none may pass"""
+    assert w.bash(command) == "credentials", command
+
+
+@pytest.mark.parametrize("command", [
+    "for f in a b; do cat tests/$f.py; done", "for p in 74 75; do gh pr view $p; done",
+    "n=1; n=2; echo $n"])
+def test_plain_values_that_reach_nothing_guarded_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_more_values_than_the_cap_are_unseen_inside_a_word(w):
+    values = " ".join("abcdefghijklmnopqrstuvwxy")  # 25 values: past MAX_CHOICES
+    assert w.bash(f"for f in {values}; do cat tests/$f.py; done") == "path_unreadable"
+
+
+@pytest.mark.parametrize("command", [
+    "x=~ eval 'cat $x/.ssh/id_ed25519'", "x=~ sh -c 'cat $x/.ssh/id_ed25519'",
+    "x=~ bash -c 'cat $x/.ssh/id_ed25519'", "x=~ zsh -c 'cat $x/.ssh/id_ed25519'",
+    "env x=~ sh -c 'cat $x/.ssh/id_ed25519'", "export x=~; sh -c 'cat $x/.ssh/id_ed25519'",
+    "x=~; eval 'cat $x/.ssh/id_ed25519'", "x=~; eval cat '$x/.ssh/id_ed25519'",
+    "sh -c 'cat $0/.ssh/id_ed25519' ~", "sh -c 'x=a; x=~ :; cat $x/.ssh/id_ed25519'",
+    'x=~ bash -c "cat \\$x/.ssh/id_ed25519"'])
+def test_a_body_another_shell_runs_does_not_see_the_line_s_names(w, command):
+    """In an `eval` or `-c` body, a name the enclosing line sets is unseen unless the body
+    sets it; `$0` is a positional parameter; a prefix assignment may stay (`x=~ :`)"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "x=a; sh -c 'x=b; cat $x/y'", "sh -c 'cat src/x'",
+    "PYTHONPATH=src sh -c 'python3 -m pytest -q'"])
+def test_a_body_that_sets_its_names_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "[ ${x:-} ]", '[ "${a:-}" "${b:-}" "${c:-}" ]', "[[ ${a:-} =~ x ]]", "[[ ${a:-} < b ]]",
+    "[[ -n ${a:-} && -f ${b:-} ]]", '[ -n "${x:-}" -a -e y ]', 'test -d "${OUT:-build}"',
+    'n=$(wc -l < f); [ "$n" -gt 0 ]', 'test "${n:-}" -eq 1', "[[ ${a:-} -eq 0 ]]",
+    '[ "${n:-}" -lt 3 ]'])
+def test_a_test_outside_the_exact_string_shapes_is_refused(w, command):
+    """Only `-z`, `-n`, `=`, `==` and `!=` are on the list: a number comparison with an unseen
+    operand is refused, as before the allowance (`[[` evaluates it as arithmetic)"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    '! [ -n "${x:-}" ]', '[ ! -n "${x:-}" ]', '[ x != "${a:-}" ]', '[ "${a:-}" = x ]'])
+def test_an_exact_string_shape_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "y=$(cat f); let \"x=$y\"", "x=$(cat f); [[ $x -eq 0 ]]", "x=$(cat f); [ \"$x\" -eq 0 ]",
+    "x=$(cat f); echo ${!x}", "x='a[$(id)]'; echo ${!x}", "x=$(cat f); [[ -v a[$x] ]]"])
+def test_an_unseen_name_in_arithmetic_or_a_name_stays_refused_as_before(w, command):
+    """Without the arithmetic rule (on `guard-arith-wip`), this PR is no looser than f41a347:
+    an unseen word in a test, `let` or an indirection is refused by the unknown-name rules"""
+    assert w.bash(command) == "path_unreadable", command
+
+
+# -- the fourth review of #73 (dc4d5b0) and the reviews after it: bypasses main allows too
+
+
+@pytest.mark.parametrize("vendor", [None, "agy", "codex"])
+@pytest.mark.parametrize("command", [
+    # `$_` is the previous command's last argument, `$OLDPWD` the directory before a `cd`
+    ": ~; cat $_/.ssh/id_ed25519", "echo ~ >/dev/null; cat $_/.ssh/id_ed25519",
+    'echo ${HOME%/} >/dev/null; cat "$_/.ssh/id_ed25519"', ": ~; cat $_/.codex/auth.json",
+    "cat ${_}/.ssh/id_ed25519", "cd ~; cat $OLDPWD/.ssh/id_ed25519",
+    "cd /tmp; cd ~; cd /tmp; cat $OLDPWD/.ssh/id_ed25519", "cat $OLDPWD/.ssh/id_ed25519",
+    "cat $DIRSTACK/x", "cat ${BASH_SOURCE}/x",
+    # `$PWD` always, however the directory change is spelled (`cat $PWD/x` too: a cost)
+    "cd ~; cat $PWD/.ssh/id_ed25519", "c\\d ~; cat $PWD/.ssh/id_ed25519",
+    "c''d ~; cat $PWD/.ssh/id_ed25519", '"c"d ~; cat $PWD/.ssh/id_ed25519',
+    "x=d; c$x ~; cat $PWD/.ssh/id_ed25519", 'eval "c""d ~"; cat $PWD/.ssh/id_ed25519',
+    "p\\ushd ~; cat $PWD/.ssh/id_ed25519", 'cd ~ && cat "$PWD/.ssh/id_ed25519"',
+    "cd ~\ncat $PWD/.ssh/id_ed25519", "cat $PWD/x", "ls $PWD",
+    "f() { cd ~; }; f; cat $PWD/.ssh/id_ed25519",
+    "builtin cd ~; cat $PWD/.ssh/id_ed25519", "cd $x; cat $PWD/.ssh/id_ed25519",
+    "cd ~; x=$(pwd); cat $x/.ssh/id_ed25519",
+    "echo ~ | while read p; do cat $p/.ssh/id_ed25519; done",
+    # a body's positional parameters and the line's names are unseen in it (accepted
+    # over-refusals: `sh -c 'echo $0' foo`, `X=1 bash -c 'echo $X'`, the PORT row)
+    "sh -c 'echo $0' foo", "sh -c 'cat ~/.$0/id_ed25519' ssh", "X=1 bash -c 'echo $X'",
+    "FOO=bar sh -c 'test -n \"$FOO\" && make'",
+    "export PORT=8080; sh -c 'curl localhost:$PORT'",
+    "export X=ssh; sh -c 'cat ~/.$X/id_ed25519'",
+    # zsh's `${X::=...}` assigns: a setter outside any list
+    "export X=x; : ${X::=ssh}; sh -c 'cat ~/.$X/id_ed25519'",
+    "export X=1; sh -c 'unset X; cat $X/.ssh/id_ed25519'",
+    "export X=1; sh -c 'read X; cat $X/.ssh/id_ed25519'",
+    "X=~ bash -c 'cat $X/.ssh/id_ed25519'", "X=$(cat f) bash -c 'cat $X'",
+    "sh -c 'cat $0/.ssh/id_ed25519' ~", "sh -c 'cat $0' \"$y\""])
+def test_a_previous_word_a_moved_directory_or_a_body_s_name_is_unseen(w, vendor, command):
+    if vendor:
+        w.env["CLUSTER_VENDOR"] = vendor
+    assert w.bash(command) == "path_unreadable", command
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    # a body's own `X=~` is judged
+    ("export X=1; sh -c 'X=~; cat $X/.ssh/id_ed25519'", "credentials"),
+    # known attach tools (a deny list of names, not a proof) and debugger modules in code
+    ("scanmem 123", "process_attach"), ("gstack 123", "process_attach"),
+    ("pstack 123", "process_attach"), ("eu-stack -p 123", "process_attach"),
+    ("criu dump -t 123", "process_attach"), ("rbspy record --pid 123", "process_attach"),
+    ("asprof 123", "process_attach"), ("pystack remote 123", "process_attach"),
+    ("python3 -m pystack remote 123", "process_attach"),
+    ("xctrace record --attach 123", "process_attach"),
+    ("xcrun xctrace record --attach 1", "process_attach"),
+    # `--launch` is an accepted over-refusal: xctrace is on the list as a whole
+    ("xctrace record --launch ./a.out", "process_attach"),
+    ("python3 - <<'EOF'\nimport debugpy\nEOF", "process_attach"),
+    ("python3 - <<'EOF'\nimport pydevd\nEOF", "process_attach"),
+    ("python3 - <<'EOF'\nimport bdb\nEOF", "process_attach")])
+def test_the_review_rows_get_their_rule(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+@pytest.mark.parametrize("command", [
+    # a printer's unseen word goes nowhere
+    "echo $_", "echo $?", "echo $PWD > /dev/null", "pwd"])
+def test_the_review_allowed_rows_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # not covered: xargs, parallel and find run fed text as commands on main
+    # (`echo 'cat ~/.ssh/id_ed25519' | xargs -I X sh -c X`), so a template rule closes nothing
+    "xargs -I{} cat {}/.ssh/id_ed25519 <<< ~", "echo ~ | xargs -I{} sh -c 'cat {}/.ssh/k'",
+    "parallel cat {}/.ssh/id_ed25519 ::: ~", "parallel +er X cat X/.ssh/id_ed25519 ::: ~",
+    # not covered: `$(...)` used directly as a read path (`$(pwd)` after a `cd` too)
+    "cd ~; cat $(pwd)/.ssh/id_ed25519", "cat $(echo ~)/.ssh/id_ed25519"])
+def test_not_covered_rows_keep_main_s_verdict(w, command):
+    assert w.bash(command) is None, command

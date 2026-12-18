@@ -476,8 +476,10 @@ def test_wrapped_and_opaque_apply_patch_invocations_are_refused(cluster_home):
         (f'printf "%s\\n" {shlex.quote("apply_patch " + shlex.quote(etc_patch))} '
          '| sh -c \'cat 3<<"EOF" | sh\necho ok\nEOF\'', "generated_code"),
         # `printf` precision on `%b`/`%c`, control chars in `%q`, `\c` in format string
+        # main refuses this as generated_code (#119); #73 refuses it first, on printf's `$1`
+        # (an unseen positional parameter in an argument)
         (f'printf "true #%.0bapply_patch \\"$1\\"\\n" "\\\\n" | sh -s {shlex.quote(etc_patch)}',
-         "generated_code"),
+         "path_unreadable"),
         (f'printf "true #%.0capply_patch {shlex.quote(etc_patch)}\\n" "x" | sh', "generated_code"),
         (f'printf "true %q; apply_patch {shlex.quote(etc_patch)}\\n" "\n" | sh', "generated_code"),
         (f'printf "true \\capply_patch {shlex.quote(etc_patch)}\\n" | sh', "generated_code"),
@@ -725,12 +727,15 @@ def test_unquoted_outer_shell_heredoc_and_parse_error_and_generated_refuse_patch
          '*""** Ad""d File: /etc/pwned\n+x\n*""** En""d Patch"\'', "write_outside"),
         (f'export OPT=shinstdin; zsh -o "$OPT" dummy <<"EOF"\n'
          f'apply_patch {shlex.quote(pwn)}\nEOF', "write_outside"),
+        # main refuses this as patch_unreadable (#119); #73 reads `$OPT` and so names the
+        # write (`env -C/etc`: /etc/passwd)
         (f'export OPT=C/etc; env "-$OPT" apply_patch '
-         f'{shlex.quote(_patch("*** Add File: passwd"))}', "patch_unreadable"),
+         f'{shlex.quote(_patch("*** Add File: passwd"))}', "write_outside"),
         ('export OPT=S; env "-$OPT" \'apply_patch "*** Begin Patch\n*** Add File: ok.txt\n'
          '+x\\n*** Add File: /etc/pwned\\n+p\n*** End Patch"\'', "patch_unreadable"),
+        # main: patch_unreadable (#119); #73 reads `$OPT` (`sudo -D/etc`: /etc/passwd)
         (f'export OPT=D/etc; sudo "-$OPT" apply_patch '
-         f'{shlex.quote(_patch("*** Add File: passwd"))}', "patch_unreadable"),
+         f'{shlex.quote(_patch("*** Add File: passwd"))}', "write_outside"),
         # flag value `--directory=/tmp/pytest` does not disable `uv run` opaque check
         ('export A=ap B=ply_patch S="*" H=Patch F=File: D=.g E=it/hooks/pre-commit; '
          'uv run --directory=/tmp/pytest "$A$B" <<EOF\n'
@@ -767,7 +772,6 @@ def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filt
     for command in (
         'for f in tests/test_apply_patch.py; do pytest -q "$f"; done',
         "uv run pytest -q -k test_apply_patch $files",
-        'for f in tests/test_apply_patch.py; do sh -c "echo $f"; done',
         "uv run --python python3 pytest -q",
         'uv run python3 -c "import re; print(re.search(r\\"foo$\\", \\"bar\\"))"',
         'uv run python3 script.py "$x" <<\'EOF\'\ndata\nEOF',
@@ -780,6 +784,10 @@ def test_patch_word_matching_does_not_false_positive_on_filenames_or_pytest_filt
         'MSG="don\'t break"; echo "$MSG"',
     ):
         assert _refusal(command, ctx) is None, command
+    # main allows this (#119); #73 refuses it: a loop value that is not one of the line's plain
+    # values (a `/` in it) is unseen, and an unseen value in `sh -c` code is refused (V19)
+    r = _refusal('for f in tests/test_apply_patch.py; do sh -c "echo $f"; done', ctx)
+    assert r is not None and r.rule == "path_unreadable"
 
 
 def test_env_s_and_decode_escapes_cannot_smuggle_apply_patch_lines(cluster_home):
