@@ -86,7 +86,12 @@ def test_a_codex_order_goes_from_push_to_merged_and_its_sessions_are_cleaned(w, 
 
     # the lead ends its turns, never waits in the background: items wake it at once
     w.until(lambda: w.session(lead)["state"] == "working")
-    assert len(_prompts(w, w.conv(lead))) >= 2
+    # the row turns `working` at the wake; the holder's turn/start (or steer) reaches Codex
+    # only once it has read its inbox: wait for it in real time, as `end_turn` does
+    deadline = time.monotonic() + 20
+    while len(_prompts(w, w.conv(lead))) < 2:
+        assert time.monotonic() < deadline, _prompts(w, w.conv(lead))
+        time.sleep(0.05)
 
     code, out = w.as_(lead, "complete", "--summary", "Done.")
     assert code == 0, out
