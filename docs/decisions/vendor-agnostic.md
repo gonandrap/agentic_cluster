@@ -472,7 +472,34 @@ or not: `uv run pytest -k 'agy and not slow'`, `uvx pytest -k agy`, `tox -e agy`
 No runner is named as text, since a runner runs its argument (`uv run agy`). The way around is
 `pytest -k agy` directly, or a keyword that is not the vendor's name. Installed means `harness.cli_installed` (the hook's PATH or the install dirs), one
 function. The skill roots other vendors own (`.claude/skills`, ...) are refused to agy sessions
-only; a repository that tracks one is refused by the agy holder instead.
+only.
+
+A repository that tracks one of them runs on agy with it hidden. A project must run on any
+vendor, and for a Claude project `.claude/skills` is ordinary content. Refusing the tree
+left removing the project's skills as the only remedy, and each resume lost one more lead
+(issue 163). So an agy order's clone and task worktrees are sparse checkouts without the roots
+agy would load but does not own (`harness.hidden_roots`: every vendor's `session_roots` less
+agy's own, never a literal list; today `.claude/skills`, `.cursor/skills`). The patterns are
+set before the holder's first tree check, and again at each worktree's creation and each
+lead refresh, `cluster sync` included. The files stay in git, untouched: skip-worktree
+entries are kept by `git add -A`, commits, merges and rebases, so a PR from an agy worker
+never deletes or changes them. Ruled out: `git rm` or deleting them; `.gitignore` or
+`info/exclude` alone, which hide nothing tracked; a per-tree git config, which
+`extensions.worktreeConfig` would allow and `prepush.ensure_guard` refuses. The patterns are
+the tree's own `info/sparse-checkout` instead, with `core.sparseCheckout` in the clone's
+config. The holder's checks are unchanged and pass because the roots are not on disk.
+Trees of Claude and codex orders are never sparse.
+
+agy's own roots (`.agents`, `.agent`, `_agents`, `_agent`, `.gemini/skills`) are not hidden.
+A repository that tracks one carries customization agy would run as the project's own, so
+`cluster push --vendor agy` refuses it with `vendor_files_in_tree` (exit code 1), naming the
+path, before any session exists. The holder's check stays for a root that arrives later.
+
+A task that must change another vendor's skills cannot run on agy: the files are not on disk
+in its trees and `vendor_config` refuses creating them. Every session runs on the order's
+vendor, with no per-task vendor. So the lead asks the client to run that change on an order
+whose vendor owns the root (a Claude order for `.claude/skills`). It never lets an agy worker
+drop the change silently.
 
 **V24. Checks have budgets; the hook has a hard deadline of 8 s.** One call's checks have a time
 limit (5 s) and a count of links resolved and directory entries listed (V20); the mention scan
@@ -713,7 +740,8 @@ installed (`vendor_config`, V34); where it is not, the agy holder's own check fi
 before agy loads it. The agy state lives in the cluster home so that no new guarded root is needed beside it. A
 tree that already has a customization root is refused at start, and the holder checks again
 before every prompt and at every turn's end (a checkout or merge brings files no hook sees). A
-repository that tracks one cannot run on agy; there is no allowance. AGENTS.md and GEMINI.md
+repository that tracks one of agy's own roots is refused at `cluster push`, with no allowance;
+another vendor's root it tracks is hidden from agy trees, never committed away (V34). AGENTS.md and GEMINI.md
 are instructions, as CLAUDE.md is for Claude, and are not refused. There is no tamper check:
 nothing a session can write is ever loaded as configuration.
 

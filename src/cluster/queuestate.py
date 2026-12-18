@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import clones, db, events, gitcmd, layout, prepush
+from . import clones, db, events, gitcmd, harness, layout, prepush, sparse
 
 CLAIM_LEASE_S = 900.0
 #: Timeouts of one git call: local work, and talking to the remote
@@ -360,6 +360,8 @@ def refresh_lead(ctx: Ctx) -> None:
     if sha is None:
         return
     clones.tracked_settings(ctx.clone, sha)
+    # the lead's tree keeps leaving out the roots its vendor does not load (`sparse`)
+    sparse.apply(ctx.clone, harness.hidden_roots(ctx.order()["vendor"]))
     git("checkout", "-q", "--force", "--detach", sha, cwd=ctx.clone)
 
 
@@ -380,6 +382,8 @@ def aux_worktree(ctx: Ctx, name: str, sha: str) -> Path:
     else:
         git("reset", "-q", "--hard", cwd=path)  # also ends a merge a crash left
         git("checkout", "-q", "--force", "--detach", sha, cwd=path)
+    # no session runs here: all of the tree, even where the clone hides roots (`sparse`)
+    sparse.apply(path, ())
     git("clean", "-q", "-ffdx", cwd=path)
     return path
 

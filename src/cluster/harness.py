@@ -794,8 +794,13 @@ class VendorFacts:
     text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
     #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
     #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
-    #: holding one (agy: `vendor_files_in_tree`)
+    #: holding one (agy: `vendor_files_in_tree`), so its trees leave out those it does not
+    #: own (`hidden_roots`)
     session_roots: tuple[str, ...] = ()
+    #: `session_roots` that are this CLI's own customization all the same (agy:
+    #: `.gemini/skills`): refused in its trees as its other `tree_roots` are, never hidden
+    #: from them (`hidden_roots`)
+    own_roots: tuple[str, ...] = ()
     #: Where the CLI saves the whole output of a tool call it cut short in the conversation:
     #: a regex, matched whole, of a path relative to the session's own state dir
     #: (`<cluster home>/<state_dirs[0]>/<cluster id>/<session id>/`). The one read under
@@ -818,6 +823,7 @@ VENDOR_FACTS = {
                        text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
                                   ("make", ("",))),
                        session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills"),
+                       own_roots=(".gemini/skills",),
                        # "The tool's output was truncated ... You can find the full output
                        # in a file at file://<this>" (agy 1.5.27, 1.5.28; docs/vendors.md 4.4)
                        saved_output=(r"gemini/antigravity-cli/brain/[0-9a-f]{8}-[0-9a-f]{4}-"
@@ -834,6 +840,21 @@ VENDOR_FACTS = {
                          text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
                                     ("make", ("",)))),
 }
+
+def hidden_roots(vendor: str | None) -> tuple[str, ...]:
+    """The roots left out of the working tree of every tree `vendor`'s sessions run in (the
+    clone and each task worktree, `sparse.apply`): every vendor's `session_roots` that are not
+    `vendor`'s own (`tree_roots` outside its `session_roots`, and its `own_roots`). Only a
+    vendor whose sessions are refused such roots hides any (agy: `.claude/skills`,
+    `.cursor/skills`); the others, and a vendor with no facts here, none (docs/vendors.md
+    4.4)"""
+    f = VENDOR_FACTS.get(vendor or "")
+    if f is None or not f.session_roots:
+        return ()
+    own = {r for r in f.tree_roots if r not in f.session_roots} | set(f.own_roots)
+    return tuple(dict.fromkeys(r for g in VENDOR_FACTS.values() for r in g.session_roots
+                               if r not in own))
+
 
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
 #: bin dirs, and the user's own (under the session's user home)
