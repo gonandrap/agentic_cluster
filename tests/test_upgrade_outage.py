@@ -560,23 +560,27 @@ def test_a_process_starting_during_the_switch_runs_one_whole_version(tmp_path):
         entries.append(str(e))
     link = tmp_path / "cluster"
     link.symlink_to(entries[0])
+    started = threading.Event()
     stop = threading.Event()
-    seen: list[tuple[int, str]] = []
+    seen: list[tuple[int, str, str]] = []
 
     def runner() -> None:
+        started.set()
         while not stop.is_set():
             p = subprocess.run([str(link)], capture_output=True, text=True)
-            seen.append((p.returncode, p.stdout.strip()))
+            seen.append((p.returncode, p.stdout.strip(), p.stderr.strip()))
 
     t = threading.Thread(target=runner)
     t.start()
     try:
+        assert started.wait(timeout=10.0)
         for i in range(400):
             upgrade.point(str(link), entries[(i + 1) % 2])
     finally:
         stop.set()
         t.join()
-    assert seen and all(c == 0 and out in ("v1", "v2") for c, out in seen), seen[:5]
+    bad = [(c, out, err) for c, out, err in seen if not (c == 0 and out in ("v1", "v2"))]
+    assert seen and not bad, (bad[:5], seen[:5])
     assert not list(tmp_path.glob("cluster.upgrade-*"))
 
 
