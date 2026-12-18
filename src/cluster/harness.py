@@ -803,6 +803,15 @@ class VendorFacts:
     #: (`guards.own_output`)
     saved_output: str = ""
 
+    @property
+    def own_roots(self) -> tuple[str, ...]:
+        """`tree_roots` the CLI loads as the project's own customizations: the ones no other
+        vendor owns too (not in `session_roots`), and the `session_roots` under one of its
+        own `home_dirs` (agy: `.agents`, `.agent`, `_agents`, `_agent`, `.gemini/skills`). A
+        repository that tracks one cannot run on the CLI (`pushtree`)"""
+        return tuple(r for r in self.tree_roots
+                     if r not in self.session_roots or r.partition("/")[0] in self.home_dirs)
+
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
 #: (docs/vendors.md 4.4), codex's on 0.174.0
@@ -834,6 +843,17 @@ VENDOR_FACTS = {
                          text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
                                     ("make", ("",)))),
 }
+
+def foreign_roots(vendor: str) -> tuple[str, ...]:
+    """The `session_roots` of `vendor` it does not own: those under no directory of its own
+    (`home_dirs`). agy: `.claude/skills`, `.cursor/skills` (not `.gemini/skills`). Kept from
+    its trees and refused to its sessions: a task that must change one runs on a vendor that
+    owns it, never on this one"""
+    f = VENDOR_FACTS.get(vendor)
+    if f is None:
+        return ()
+    return tuple(r for r in f.session_roots if r.split("/")[0] not in f.home_dirs)
+
 
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
 #: bin dirs, and the user's own (under the session's user home)

@@ -625,17 +625,69 @@ def test_creating_a_root_at_the_top_is_refused_when_installed(tmp_path, command)
     assert _rule(command, _rules_ctx(tmp_path, False)) is None  # no agy: nothing loads it
 
 
-@pytest.mark.parametrize("command", [
-    "touch .claude/skills/x", "touch .Gemini/Skills/x", "mkdir -p .cursor/skills",
-    "echo x > .claude/skills/s/SKILL.md", "cp -R x/.claude .",
+@pytest.mark.parametrize("command,want", [
+    ("touch .claude/skills/x", "foreign_root"), ("touch .Gemini/Skills/x", "vendor_config"),
+    ("mkdir -p .cursor/skills", "foreign_root"),
+    ("echo x > .claude/skills/s/SKILL.md", "foreign_root"), ("cp -R x/.claude .", "foreign_root"),
 ])
-def test_a_skill_root_other_vendors_own_is_refused_to_agy_sessions_only(tmp_path, command):
+def test_a_skill_root_other_vendors_own_is_refused_to_agy_sessions_only(tmp_path, command, want):
     """#69 round 4, point 5: `.claude/skills` is Claude's too; a Claude session may edit a
     repository's skills with agy installed. An agy session may not (agy would load them), and
-    the holder refuses a tree that holds one (`vendor_files_in_tree`)"""
-    assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == "vendor_config"
+    the holder refuses a tree that holds one (`vendor_files_in_tree`). #163 item 3: a root agy
+    does not own is `foreign_root` (report to the lead), its own `.gemini/skills` stays
+    `vendor_config`"""
+    assert _rule(command, _rules_ctx(tmp_path, False, vendor="agy")) == want
     assert _rule(command, _rules_ctx(tmp_path, True)) is None
     assert _rule(command, _rules_ctx(tmp_path, False)) is None
+    assert _rule(command, _rules_ctx(tmp_path, True, vendor="claude")) is None
+
+
+def test_agys_foreign_roots_are_derived_from_its_facts():
+    """#163 item 3: the session roots agy does not own (none under its `home_dirs`)"""
+    f = harness.VENDOR_FACTS["agy"]
+    assert harness.foreign_roots("agy") == tuple(
+        r for r in f.session_roots if r.split("/")[0] not in f.home_dirs)
+    assert harness.foreign_roots("agy") == (".claude/skills", ".cursor/skills")
+    assert harness.foreign_roots("claude") == harness.foreign_roots("codex") == ()
+    assert harness.foreign_roots("nope") == ()
+
+
+@pytest.mark.parametrize("tool,make", [
+    ("Write", lambda p: {"file_path": p, "content": "x"}),
+    ("Edit", lambda p: {"file_path": p, "old_string": "a", "new_string": "b"}),
+])
+def test_an_agy_worker_edit_under_a_foreign_root_tells_it_to_report_to_the_lead(
+        tmp_path, tool, make):
+    """#163 item 3: the change is never silently dropped: refused with a message naming the
+    root and the way out (report to the lead); a Claude worker edits it as before"""
+    top = f"/ch/clusters/{CID}/wt/t-1"
+    path = f"{top}/.claude/skills/x/SKILL.md"
+    r = guards.decide(tool, make(path), _rules_ctx(tmp_path, False, vendor="agy")).refusal
+    assert r is not None and r.rule == "foreign_root"
+    assert ".claude/skills" in r.reason and ".cursor/skills" in r.reason
+    assert "cluster send lead" in r.reason
+    for ctx in (_rules_ctx(tmp_path, True), _rules_ctx(tmp_path, True, vendor="claude")):
+        assert guards.decide(tool, make(path), ctx).refusal is None
+
+
+def test_the_agy_lead_is_told_to_route_a_foreign_root_change_off_agy(cluster_home):
+    """#163 item 3: an agy order's lead instructions name the roots its workers cannot
+    change (derived) and the routing rule; no other role gets it"""
+    bundle = harness.load_default()
+    for role in harness.ROLES:
+        branch = f"work/{CID}/t-1" if role in ("worker", "integrator") else f"cluster/{CID}"
+        ctx = harness.SessionContext(
+            role=role, session_id=SID, cluster_home=str(cluster_home), home=os.environ["HOME"],
+            branch=branch, settings_path=str(cluster_home / f"{role}.json"))
+        prompt = agy.VENDOR.compose(bundle, role, ctx).settings["system_prompt"]
+        if role != "lead":
+            assert agy.lead_note() not in prompt
+            continue
+        assert prompt.endswith(agy.lead_note())
+        for r in harness.foreign_roots("agy"):
+            assert f"`{r}`" in prompt
+        assert "`.gemini/skills`" not in prompt
+        assert "cluster ask" in prompt and "Do not create such a task" in prompt
 
 
 def test_the_guards_roots_are_the_holders():
@@ -647,7 +699,8 @@ def test_an_edit_below_the_top_is_allowed_and_at_the_top_refused(tmp_path):
     ctx = _rules_ctx(tmp_path, True, vendor="agy")
     top = f"/ch/clusters/{CID}/wt/t-1"
     for path, want in ((f"{top}/src/pkg/_agent/x.py", None), (f"{top}/.agents/x", "vendor_config"),
-                       (f"{top}/.claude/skills/s/SKILL.md", "vendor_config")):
+                       (f"{top}/.claude/skills/s/SKILL.md", "foreign_root"),
+                       (f"{top}/.gemini/skills/s/SKILL.md", "vendor_config")):
         r = guards.decide("Write", {"file_path": path, "content": ""}, ctx).refusal
         assert (r.rule if r else None) == want, path
 
