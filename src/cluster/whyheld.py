@@ -19,7 +19,8 @@
   `client.toml`'s, else the defaults (`config_note` says why; the cluster itself never
   releases). An unmet `depends_on` is listed too; it does not hold the release, it holds the
   order's PR to main.
-- `client_loop()`: the thin client's last tick (`client/state.json` `last_tick`): `loop` is
+- `client_loop()`: the thin client's last tick (`client/tick.json` `last_tick`, or an older
+  loop's in `client/state.json`, whichever is later): `loop` is
   `running`, `down` (older than `thin_client.state.loop_down_after(tick_seconds)`) or
   `never_run` (no tick ever recorded: a neutral fact, no warning); and `config`.
 
@@ -124,12 +125,11 @@ def client_config(state: dict[str, Any]) -> dict[str, Any]:
 def client_loop(now: float | None = None) -> dict[str, Any]:
     """The thin client loop's last tick (`thin_client.state.loop_view`) and, under `config`,
     the settings its releases follow (`client_config`). Never written here"""
-    from .thin_client.state import loop_view
+    from .thin_client.state import loop_view, read_tick, tick_view
 
     state = _client_state()
     config = client_config(state)
-    raw = state.get("last_tick")
-    last = float(raw) if isinstance(raw, int | float) and not isinstance(raw, bool) else None
+    last = tick_view(state, read_tick(home.cluster_home() / "client"))["last_tick"]
     view = loop_view(last, config["tick_seconds"], now)
     return {**view, "config": config}
 

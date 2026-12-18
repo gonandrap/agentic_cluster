@@ -68,7 +68,12 @@ def test_a_codex_order_goes_from_push_to_merged_and_its_sessions_are_cleaned(w, 
     w.until(lambda: w.order()["state"] == "running" and w.sessions_of("lead") != [])
     lead = w.lead()["session_id"]
     assert w.lead()["vendor"] == "codex"
-    assert any("Build the thing in two steps." in p for p in _prompts(w, w.conv(lead)))
+    # `start_holder` posts the first prompt to the holder's inbox and returns before the holder
+    # reads it: wait in real time for `turn/start` to reach Codex, as below for the wake prompt
+    deadline = time.monotonic() + 20
+    while not any("Build the thing in two steps." in p for p in _prompts(w, w.conv(lead))):
+        assert time.monotonic() < deadline, _prompts(w, w.conv(lead))
+        time.sleep(0.05)
     start = w.fake.calls("thread/start")[0]["params"]
     assert "Never run `cluster wait` in a loop" in start["developerInstructions"]
     assert "model" not in start  # the bundle names Claude models: Codex runs its own

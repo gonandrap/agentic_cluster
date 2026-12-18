@@ -1,9 +1,11 @@
 # cluster hook protocol 1
-"""The systemd user units of the long-running cluster processes (README "Services")
+"""The systemd user units and macOS LaunchAgent plists of the long-running cluster processes
+(README "Running the supervisor")
 
-`cluster supervisor unit`, `cluster client unit` and `cluster ui unit` print one each; the
-cluster never writes them into `~/.config/systemd/user/` nor runs `systemctl` itself (except
-`cluster upgrade`, which the operator runs, through its injectable runner).
+`cluster supervisor unit`, `cluster client unit` and `cluster ui unit` print one each (systemd
+by default, LaunchAgent plist with `--launchd`); the cluster never writes them into
+`~/.config/systemd/user/` or `~/Library/LaunchAgents/` nor runs `systemctl` or `launchctl`
+itself (except `cluster upgrade`, which the operator runs, through its injectable runner).
 
 Each unit carries the absolute `cluster` (as the supervisor resolves it), `CLUSTER_HOME`,
 the `PATH` captured when it is printed (where `claude`, `git` and `gh` are found), and — when
@@ -22,7 +24,9 @@ way a stop ends. With the default `KillMode=control-group` every `git` and `gh` 
 SIGTERM at once, and died mid-step.
 """
 
+import hashlib
 import os
+import plistlib
 import re
 import secrets
 import shutil
@@ -66,6 +70,8 @@ KINDS = {
     CLIENT: ("cluster client loop", "client run", "mixed"),
     UI: ("cluster status page", "ui", "mixed"),
 }
+
+_SHORT_NAMES = {SUPERVISOR: "supervisor", CLIENT: "client", UI: "ui"}
 
 
 #: The first stderr line of a `systemd-run` that never ran the command (as Jarvis OS
@@ -273,10 +279,32 @@ def unit_env(home: Path | None = None, path: str | None = None,
     return {"CLUSTER_HOME": str(resolved), "PATH": search, **identity_env(source)}
 
 
+def _validate_port(name: str, port: int | None) -> None:
+    if port is None:
+        return
+    if name != UI:
+        raise ValueError(f"port is only supported for {UI}, not {name}")
+    if isinstance(port, bool) or not 0 <= port <= 65535:
+        raise ValueError(f"invalid port: {port!r}")
+
+
+def launchd_label(name: str, home: Path | None = None) -> str:
+    """Deterministic LaunchAgent label for unit `name` and this cluster home:
+    `com.cluster.<home-hash>.{supervisor,client,ui}`"""
+    short = _SHORT_NAMES[name]
+    resolved = layout.home_dir(home)
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:8]
+    return f"com.cluster.{digest}.{short}"
+
+
 def unit_text(name: str, home: Path | None = None, exe: str | None = None,
-              path: str | None = None, env: Mapping[str, str] | None = None) -> str:
-    """The user unit `name` (`SUPERVISOR`, `CLIENT` or `UI`) for this cluster home"""
+              path: str | None = None, env: Mapping[str, str] | None = None,
+              port: int | None = None) -> str:
+    """The systemd user unit `name` (`SUPERVISOR`, `CLIENT` or `UI`) for this cluster home"""
     description, command, kill_mode = KINDS[name]
+    _validate_port(name, port)
+    if port is not None:
+        command = f"{command} --port {port}"
     resolved = layout.home_dir(home)
     env_vars = unit_env(resolved, path, env)
     env_lines = "\n".join(f'Environment="{k}={v}"' for k, v in env_vars.items())
@@ -287,6 +315,34 @@ def unit_text(name: str, home: Path | None = None, exe: str | None = None,
     return head + "\n" + _COMMON.format(
         env_lines=env_lines, exe=exe or resolve_cluster_bin(None), command=command,
         kill_mode=kill_mode, timeout=TIMEOUT_STOP_S[name])
+
+
+def launchd_plist(name: str, home: Path | None = None, exe: str | None = None,
+                  path: str | None = None, env: Mapping[str, str] | None = None,
+                  port: int | None = None) -> str:
+    """The macOS LaunchAgent XML plist for unit `name` (`SUPERVISOR`, `CLIENT` or `UI`) and
+    this cluster home (rendering only: creates no directories or files, calls no `launchctl`)"""
+    _, command, _ = KINDS[name]
+    _validate_port(name, port)
+    resolved = layout.home_dir(home)
+    program_args = [exe or resolve_cluster_bin(None), *command.split()]
+    if port is not None:
+        program_args += ["--port", str(port)]
+    short = _SHORT_NAMES[name]
+    logs_dir = resolved / "logs"
+    keep_alive: bool | dict[str, bool] = {"SuccessfulExit": False} if name == UI else True
+    payload: dict[str, object] = {
+        "Label": launchd_label(name, resolved),
+        "ProgramArguments": program_args,
+        "EnvironmentVariables": unit_env(resolved, path, env),
+        "RunAtLoad": True,
+        "KeepAlive": keep_alive,
+        "ThrottleInterval": 5,
+        "ExitTimeOut": TIMEOUT_STOP_S[name],
+        "StandardOutPath": str(logs_dir / f"{short}.out.log"),
+        "StandardErrorPath": str(logs_dir / f"{short}.err.log"),
+    }
+    return plistlib.dumps(payload).decode("utf-8")
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)
