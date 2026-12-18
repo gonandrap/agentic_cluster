@@ -336,12 +336,35 @@ def test_a_hook_that_fails_open_or_closed_refuses_the_supervisor(tmp_path, clust
 
 
 def test_the_unit_carries_the_absolute_cluster_and_path_and_nothing_else(cluster_home):
-    text = sv.unit_text(path="/opt/x/bin:/usr/bin")
+    text = sv.unit_text(path="/opt/x/bin:/usr/bin", env={})
     env_lines = [line for line in text.splitlines() if line.startswith("Environment=")]
     assert env_lines == [f'Environment="CLUSTER_HOME={cluster_home}"',
                          'Environment="PATH=/opt/x/bin:/usr/bin"']
     exec_line = next(line for line in text.splitlines() if line.startswith("ExecStart="))
     assert exec_line.split("=", 1)[1].startswith("/")
+
+    with_id = sv.unit_text(
+        path="/opt/x/bin:/usr/bin",
+        env={
+            "GH_CONFIG_DIR": "/home/u/.config/gh-alt",
+            "CLAUDE_CONFIG_DIR": "/home/u/.claude-alt",
+            "GH_HOST": "ghe.example",
+            "GH_TOKEN": "ghp_secret",
+            "GITHUB_TOKEN": "gho_secret",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+        },
+    )
+    id_lines = [line for line in with_id.splitlines() if line.startswith("Environment=")]
+    assert id_lines == [
+        f'Environment="CLUSTER_HOME={cluster_home}"',
+        'Environment="PATH=/opt/x/bin:/usr/bin"',
+        'Environment="GH_CONFIG_DIR=/home/u/.config/gh-alt"',
+        'Environment="CLAUDE_CONFIG_DIR=/home/u/.claude-alt"',
+        'Environment="GH_HOST=ghe.example"',
+    ]
+    for secret in ("GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "ghp_secret", "gho_secret",
+                   "sk-ant-secret"):
+        assert secret not in with_id
 
 
 # -- 5. stop-all

@@ -2,94 +2,60 @@
 """`cluster upgrade [--to <sha|branch>] [--wait-quiet MIN] [--allow-kill-sessions]
 [--allow-schema-change] [--dry-run] [--json]`
 
-Installs another commit of the cluster over a running one, the hand procedure of the README
-made one verb. Run it from a shell (never from a session: it stops the supervisor). One at a
-time per cluster home (`flock` on `$CLUSTER_HOME/upgrade.lock`: a second one is refused with
-`upgrade_running` and the holder's pid; a lock left by a dead upgrade is free, as the kernel
-drops a dead process's `flock`). It does not wait for a quiet moment: sessions are `claude`
-processes of the Claude Code daemon, not of the supervisor's or client's unit, and work on
-through the outage (design 3.2 "Upgrading while sessions work"). Steps:
+Installs another commit of the cluster over a running one, upgrading every cluster home on the
+machine that runs from the installed `cluster` binary across both systemd (Linux) and launchd
+(macOS), including wrapper-owned services (e.g. `com.jarvis.cluster-node-supervisor`). Run it
+from a shell (never from a session: it stops every supervisor). One at a time across all
+discovered homes (`flock` on each `$CLUSTER_HOME/upgrade.lock`, acquired in sorted path order to
+prevent deadlocks; a dead holder's `flock` is dropped by the kernel).
 
-1. Record `cluster doctor --json` and every order's state (and pause reason).
-2. Resolve `--to` (default `main`) to a commit (`git ls-remote`, unless it is a SHA); the
-   repository is the one the installed package came from (`direct_url.json`), or `--repo`.
-   A package with no recorded commit (not a `uv tool install git+...`) is refused: there
-   would be nothing to roll back to. When that commit is installed already, the services
-   whose process doctor reports on an older commit are restarted (steps 4, 6, 7 without
-   the stage and the install); none: nothing to do.
-   A `claude` process (the Claude Code daemon, a session) inside a unit about to stop
-   (`units.claude_in_units`: its `/proc/<pid>/cgroup`) refuses the upgrade
-   (`sessions_in_unit`, each named), `--dry-run` included, unless `--allow-kill-sessions`.
-3. Stage: `uv tool install --force git+<repo>@<commit>` into a tool directory of its own,
-   `$CLUSTER_HOME/versions/<commit>`, with everything still running; a short commit is
-   resolved to the full one its `direct_url.json` records. A failed stage stops nothing.
-   A commit whose schema version (asked of the staged interpreter) is above the store's is
-   refused (`schema`) unless `--wait-quiet` or `--allow-schema-change`.
-   Only with `--wait-quiet MIN`: wait at most that long for no session `spawning` or
-   `working` (a lead inside a fresh `cluster wait` excepted), and after the stop re-check
-   (busy again: start both again and keep waiting). Without it there is no wait.
-4. Record the sessions `working` or `spawning` at that moment (`working_at_stop`, also on its
-   step), then stop the client loop, then the supervisor, gracefully: SIGTERM to each unit's
-   main process only (`systemctl --user kill --kill-whom=main`), whatever `KillMode` the
-   installed unit has, then wait for it to exit (`Options.stop_timeout_s`): the supervisor
-   finishes the step in flight (a spawn's `claude --bg` and its id record included) first.
-   One still running then is stopped by `systemctl --user stop` (systemd's own
-   `TimeoutStopSec`, then SIGKILL) and waited for again. **From the SIGTERM on, the upgrade
-   owns that unit**: every way out of it (done, failed, interrupted) waits for the unit's
-   exit and starts it again; one it cannot start is named in `down` with the exact command,
-   and the verb fails.
-5. Make the staged build live: when `cluster_bin` is a symlink (as `uv tool install` makes
-   it), point it at the staged entry point with one rename (`point`): a process starting
-   `cluster` runs the old tree or the new one, each complete. Otherwise, with
-   `$CLUSTER_HOME/upgrade.swap` present (each session hook waits, bounded, while it is:
-   `harness.swap_wait`), `uv tool install --force git+<repo>@<full commit>` in place (not
-   atomic; noted). Then `cluster doctor --json` must report that commit.
-6. Start the supervisor, then the client loop; restart `cluster-ui` when it ran as a unit.
-   `outage_s`: seconds from the first unit's SIGTERM to the supervisor's first verified tick
-   (`outage`: each unit's SIGTERM to its start).
-7. Verify: doctor's schema and indexes as this code expects them, the supervisor ticked after
-   its start (within `SETTLE_S`), the started units active, none of the processes this
-   upgrade started (each unit's `MainPID`) on an old commit (any other process doctor flags,
-   such as a `cluster ui` run by hand, is reported, never a failure), and no order newly
-   `failed`, paused or held (other state changes, such as a merge landing, are reported).
-   Verified: every staged version but the live one and the previous one is removed.
-8. On a failure from step 5 on, or an install interrupted or unverified: stop what this
-   upgrade started, go back to the previous commit (one rename back to the previous tree
-   after a switch: no network; else a reinstall), check it, start the units. A rollback
-   install that fails leaves the units stopped (never started on a broken install) and says
-   so with the commands to run.
+It does not wait for a quiet moment by default: Claude sessions work on through the outage, and
+vendor holders (`agy-holder`, `codex-holder`) are stopped gracefully before the binary switch so
+the restarted supervisors resume their sessions as interrupted without spending respawns. Steps:
 
-Before step 6 (the install) the store is copied with SQLite's backup API to
-`$CLUSTER_HOME/store-before-upgrade-<from commit>.db` (`backup` in the report). The new code
-migrates the store on its first open; the previous code refuses a store newer than it
-(`schema_too_new`). A commit that raises the schema, or one whose schema (or the store's)
-cannot be read, runs only with `--wait-quiet` or `--allow-schema-change`; then, when the
-store's schema version (read before the install: from then on any `cluster` verb runs the new
-code) went up and the verify fails, the rollback switches back to the previous code and then
-restores the copy (`restored` step, `rollback.restored`; what the new code wrote since its
-start is lost, and the report says so). Without a copy or without either flag, a rollback is
-refused (`rollback.refused = "schema_moved"`, `rolled_back` false): the new code stays
-installed and its units running, and the report says so with the commands that go back by
-hand (stop the units, restore the copy, reinstall, start).
-
-A failed upgrade removes its staged build (unless it is live, or a process runs from it);
-a verified one removes every version but the live and the previous one, keeping (and
-naming) any a process still runs from. `hook_protocol` says whether the install left live
-speaks the explicit-allow hook protocol; a note says what it means when it does not.
-Unreadable processes of this user count as possible `claude` processes in a unit.
-
-SIGINT, SIGTERM and SIGHUP (Ctrl-C, `kill`, a dropped terminal) and any unexpected error
-inside the stopped window end the same way: the recovery above runs, with those signals
-ignored until it is done, and the report names the signal (`interrupted`).
-
-`--dry-run` runs only the read-only steps (doctor, states, the commit, which units are active,
-the sessions working now, as information) and lists the commands it would run. It builds
-nothing, so it does not check the target's schema (it says so: `schema_checked` false).
+1. Discover every cluster home running from `cluster_bin` (`services.discover_homes`: per-user
+   registry, live process scan, and primary home). Acquire every home's `upgrade.lock`.
+2. Preflight every home before stopping a single service: reject any unupgradeable home (missing
+   service manager/label, missing or unreadable LaunchAgent plist, failing `cluster doctor`,
+   locked home, or `claude` processes inside a systemd unit unless `--allow-kill-sessions`).
+   Record `cluster doctor --json --no-vendors`, every order's state/pause, and initial `stalls`.
+3. Resolve `--to` (default `main`) to a commit (`git ls-remote`, unless it is a SHA). Stage the
+   target commit once into `$CLUSTER_HOME/versions/<commit>` while everything still runs, and
+   check `target_schema()` against every home's store schema: if any home would raise its schema
+   (or cannot be read) without `--wait-quiet` or `--allow-schema-change`, refuse before stopping
+   anything.
+4. Optional `--wait-quiet MIN`: wait until every home has no busy sessions (re-checking after
+   stopping).
+5. Stop every home's client loop and supervisor via `SystemdManager` or `LaunchdManager` (wrapper
+   services use their own unit/label and existing plist; unit/plist files are never modified).
+   Then gracefully stop every live vendor holder (`agy-holder`, `codex-holder`) across every home
+   via `holders.stop_home_holders`.
+6. Record `schema_before` and take a SQLite `backup_store` copy of every home's store.
+7. Make the staged build live (one atomic symlink rename when `cluster_bin` is a symlink, else
+   `uv tool install --force` with `upgrade.swap` present in every home) and verify the new commit.
+8. While supervisors are still stopped, inspect installed vendor CLIs (`agy`, `codex`) on the new
+   install for every home; whenever a passing self-test verdict for `(cli_version, guard_hash)`
+   is missing, run the new install's self-test (`python -I -m cluster.vendors.agy_selftest`, plus
+   `--subcluster` if subcluster verdicts exist, and `python -I -m cluster.vendors.codex_selftest`)
+   with `CLUSTER_HOME` set to that home. Any failed or inconclusive self-test rolls back the
+   entire upgrade across all homes.
+9. Start every home's supervisor, client loop, and service-managed UI. Verify every home:
+   supervisor ticked on the new commit within `settle_s`, schema matches `schema_expected`, no
+   missing indexes, started services active on the new commit, no managed process or holder on an
+   old commit (hand-started UIs are reported in notes), no `schema_too_new`, and no order newly
+   `failed`, paused, held, or stalled.
+10. On any failure or signal from step 7 on (or failed start/verify/selftest): stop services and
+    holders started on the new code across all homes, switch the binary back, restore backups for
+    every home whose schema moved (when permitted, else refuse cleanly with per-home manual
+    commands), and restart every home's services on the old commit.
 
 Every command runs through a `Runner` (`SystemRunner` here; tests pass a fake), so nothing in
-the suite ever runs `systemctl`, `uv` or `git ls-remote` for real. Everything this module needs
-is imported before the install replaces the package's files under the running process.
+the suite ever runs `systemctl`, `launchctl`, `uv`, or `git ls-remote` for real. Everything this
+module needs is imported before the install replaces the package's files under the running
+process.
 """
+
+from __future__ import annotations
 
 import argparse
 import fcntl
@@ -100,16 +66,28 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import traceback
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, NoReturn, Protocol
 
-from . import CONTRACT, boundary, harness, home, schema, units
+from . import (
+    CONTRACT,
+    boundary,
+    harness,
+    holders,
+    home,
+    layout,
+    procs,
+    schema,
+    services,
+    units,
+)
 from . import commands_apply as capply
 from .build import installed, source_url
 from .errors import VerbError
@@ -135,7 +113,9 @@ AFTER_ESCALATE_S = 30.0
 #: Seconds the supervisor gets to tick after it starts
 SETTLE_S = 90.0
 INSTALL_TIMEOUT_S = 900.0
+SELFTEST_TIMEOUT_S = 600.0
 CALL_TIMEOUT_S = 120.0
+HOLDER_STOP_WAIT_S = 15.0
 LOCK_NAME = "upgrade.lock"
 #: Present while `uv tool install` replaces the package: the session hooks wait (bounded)
 SWAP_NAME = harness.SWAP_MARKER
@@ -144,6 +124,10 @@ _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _RUNNING = ("active", "activating", "deactivating", "reloading")
 _KIND_UNIT = {"supervisor": "supervisor_unit", "client": "client_unit", "ui": "ui_unit"}
+
+
+StopHoldersFn = Callable[[Path, float], dict[str, Any]]
+ListHoldersFn = Callable[[Path], list[dict[str, Any]]]
 
 
 class Runner(Protocol):
@@ -161,9 +145,13 @@ class Runner(Protocol):
 class SystemRunner:
     """The real commands (`cluster upgrade` from a shell)"""
 
-    def run(self, argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
+    def run(self, argv: Sequence[str], timeout: float | None = None,
+            env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
         try:
-            p = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(
+                list(argv), capture_output=True, text=True, timeout=timeout,
+                env=dict(env) if env is not None else None,
+            )
         except subprocess.TimeoutExpired:
             return 124, "", f"timed out after {int(timeout or 0)} s"
         except OSError as exc:
@@ -175,6 +163,9 @@ class SystemRunner:
 
     def now(self) -> float:
         return time.time()
+
+
+_SYSTEM_RUNNER_TYPE = SystemRunner
 
 
 @dataclass
@@ -194,6 +185,8 @@ class Options:
     allow_kill_sessions: bool = False
     #: Install a commit that raises the store's schema version without `--wait-quiet`
     allow_schema_change: bool = False
+    #: Seconds to wait for graceful vendor holder shutdown before SIGTERM/SIGKILL
+    holder_wait_s: float = HOLDER_STOP_WAIT_S
 
 
 class Failed(Exception):
@@ -229,14 +222,32 @@ def acquire_lock(root: Path) -> IO[str]:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         f.seek(0)
-        holder = f.read().strip()
+        holder_pid = f.read().strip()
         f.close()
-        raise Locked(path, holder) from exc
+        raise Locked(path, holder_pid) from exc
     f.seek(0)
     f.truncate()
     f.write(f"{os.getpid()}\n")
     f.flush()
     return f
+
+
+def acquire_locks(roots: Sequence[Path]) -> list[IO[str]]:
+    """Acquire `upgrade.lock` across every home in sorted path order to avoid deadlocks.
+    If any lock fails, every already-acquired lock is released before re-raising `Locked`."""
+    unique: dict[str, Path] = {}
+    for r in roots:
+        norm = layout.home_dir(r)
+        unique[str(norm)] = norm
+    locks: list[IO[str]] = []
+    try:
+        for key in sorted(unique):
+            locks.append(acquire_lock(unique[key]))
+    except BaseException:
+        for lk in reversed(locks):
+            lk.close()
+        raise
+    return locks
 
 
 # -- the store, read-only
@@ -328,6 +339,167 @@ def compare(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]
     return changed, worse
 
 
+def _stall_ids(doc: Mapping[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for item in doc.get("stalls") or []:
+        if isinstance(item, Mapping):
+            oid = item.get("order_id")
+            if isinstance(oid, str) and oid:
+                out.add(oid)
+    return out
+
+
+def _has_subcluster_verdicts(root: Path) -> bool:
+    d = root / "agy" / "selftest"
+    try:
+        return d.is_dir() and any(d.glob("*-subcluster.json"))
+    except OSError:
+        return False
+
+
+def _parse_last_json(text: str) -> dict[str, Any] | None:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    try:
+        parsed = json.loads(lines[-1])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+# -- per-home state
+
+
+@dataclass
+class HomeState:
+    """State tracked for one cluster home participating in an upgrade."""
+
+    home: Path
+    primary: bool
+    registered: bool
+    manager_name: str  # "systemd" | "launchd" | "none"
+    installer: str = "cluster"
+    specs: dict[str, services.ServiceSpec] = field(default_factory=dict)
+    live_procs: list[services.LiveProcess] = field(default_factory=list)
+    blockers: list[str] = field(default_factory=list)
+    before_doctor: dict[str, Any] = field(default_factory=dict)
+    before_orders: dict[str, dict[str, Any]] = field(default_factory=dict)
+    before_stalls: set[str] = field(default_factory=set)
+    before_holders: list[dict[str, Any]] = field(default_factory=list)
+    has_stale_holders: bool = False
+    was_active: dict[str, bool] = field(default_factory=dict)
+    stopping: list[services.ServiceSpec] = field(default_factory=list)
+    starting: list[services.ServiceSpec] = field(default_factory=list)
+    kickstart_only: list[services.ServiceSpec] = field(default_factory=list)
+    ui_spec: services.ServiceSpec | None = None
+    restart_ui: bool = False
+    #: Service names sent stop/SIGTERM and not started again yet: owed a start
+    owed: list[str] = field(default_factory=list)
+    #: Service names this upgrade started/restarted on the new code
+    started: list[str] = field(default_factory=list)
+    working_at_stop: list[dict[str, Any]] = field(default_factory=list)
+    holders_stopped: list[dict[str, Any]] = field(default_factory=list)
+    down_since: dict[str, float] = field(default_factory=dict)
+    outage: dict[str, float] = field(default_factory=dict)
+    outage_s: float | None = None
+    schema_before: int | None = None
+    backup: Path | None = None
+    restored: Path | None = None
+    selftests: list[dict[str, Any]] = field(default_factory=list)
+    hand_uis: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    after_orders: dict[str, dict[str, Any]] = field(default_factory=dict)
+    changed_orders: list[dict[str, Any]] = field(default_factory=list)
+    verified: bool = False
+
+    def spec_by_name(self, name: str) -> services.ServiceSpec | None:
+        for s in self.specs.values():
+            if s.name == name:
+                return s
+        return None
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "home": str(self.home),
+            "primary": self.primary,
+            "registered": self.registered,
+            "manager": self.manager_name,
+            "installer": self.installer,
+            "services": {
+                kind: {
+                    "name": spec.name,
+                    "manager": spec.manager,
+                    "plist": spec.plist,
+                    "owned": spec.owned,
+                    "installer": spec.installer,
+                    "active_before": self.was_active.get(spec.name, False),
+                }
+                for kind, spec in self.specs.items()
+            },
+            "backup": str(self.backup) if self.backup is not None else None,
+            "restored": str(self.restored) if self.restored is not None else None,
+            "working_at_stop": list(self.working_at_stop),
+            "holders_stopped": list(self.holders_stopped),
+            "selftests": list(self.selftests),
+            "hand_uis": list(self.hand_uis),
+            "outage": dict(self.outage),
+            "outage_s": self.outage_s,
+            "verified": self.verified,
+            "before": {
+                "problems": list(self.before_doctor.get("problems") or []),
+                "orders": dict(self.before_orders),
+                "stalls": sorted(self.before_stalls),
+            },
+            "after": (
+                {"orders": dict(self.after_orders), "changed": list(self.changed_orders)}
+                if self.verified else None
+            ),
+            "notes": list(self.notes),
+        }
+
+
+def _default_stop_holders(root: Path, wait: float) -> dict[str, Any]:
+    return holders.stop_home_holders(root, wait=wait)
+
+
+def _default_list_holders(root: Path) -> list[dict[str, Any]]:
+    return holders.list_live_holders(root)
+
+
+def _build_home_states(
+    discovered: Sequence[services.DiscoveredHome],
+    opts: Options,
+    runner: Runner,
+) -> list[HomeState]:
+    states: list[HomeState] = []
+    for d in discovered:
+        specs = dict(d.services)
+        mgr_name = d.manager
+        # Backwards-compatible default for single/primary systemd homes (and fake-host tests):
+        # if no service metadata was registered or discovered in /proc, fall back to the
+        # standard systemd unit names unless running via SystemRunner on macOS.
+        if (d.primary and mgr_name == "none" and not specs
+                and not (sys.platform == "darwin" and isinstance(runner, _SYSTEM_RUNNER_TYPE))):
+            mgr_name = "systemd"
+            specs = {
+                "supervisor": services.ServiceSpec("supervisor", opts.supervisor_unit, "systemd"),
+                "client": services.ServiceSpec("client", opts.client_unit, "systemd"),
+                "ui": services.ServiceSpec("ui", opts.ui_unit, "systemd"),
+            }
+        states.append(HomeState(
+            home=d.home,
+            primary=d.primary,
+            registered=d.registered,
+            manager_name=mgr_name,
+            installer=d.installer,
+            specs=specs,
+            live_procs=list(d.processes),
+            blockers=list(d.blockers),
+        ))
+    return states
+
+
 # -- the upgrade
 
 
@@ -340,26 +512,19 @@ class Upgrade:
     version: str
     commit: str | None
     url: str | None
+    homes: list[HomeState] = field(default_factory=list)
+    uid: int | None = None
+    launch_agents_dir: Path | str | None = None
+    stop_holders_fn: StopHoldersFn = _default_stop_holders
+    list_holders_fn: ListHoldersFn = _default_list_holders
     steps: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    #: Units sent SIGTERM and not started again since: the upgrade owes each a start
-    owed: list[str] = field(default_factory=list)
-    #: Units this upgrade started on the new code (rolled back, they are stopped first)
-    started: list[str] = field(default_factory=list)
     #: `none`, `in_flight` (uv running or cut short), `done` (uv exited 0), `verified`
     install: str = "none"
-    #: What every way out must leave running, in start order
-    starting: list[str] = field(default_factory=list)
-    restart_ui: bool = False
-    #: Sessions `working` or `spawning` when the first unit was sent SIGTERM
-    working_at_stop: list[dict[str, Any]] = field(default_factory=list)
-    #: unit -> when it was sent SIGTERM; unit -> seconds it was down (SIGTERM to its start)
-    down_since: dict[str, float] = field(default_factory=dict)
-    outage: dict[str, float] = field(default_factory=dict)
-    #: The store's schema version before the new code started, and the copy made then
+    #: The primary store's schema version before the new code started, and its backup copy
     schema_before: int | None = None
     backup: Path | None = None
-    #: The first unit's SIGTERM; the upgrade's outage ends at the verified supervisor tick
+    #: The first unit's stop time; the upgrade's outage ends at the verified supervisor tick
     first_down: float | None = None
     outage_s: float | None = None
     #: The staged build (`$CLUSTER_HOME/versions/<commit>`) and its entry point
@@ -370,6 +535,46 @@ class Upgrade:
     #: This user's processes the cgroup check could not read
     unreadable: list[int] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if not self.homes:
+            self.homes = [HomeState(
+                home=self.root,
+                primary=True,
+                registered=False,
+                manager_name="systemd",
+                specs={
+                    "supervisor": services.ServiceSpec(
+                        "supervisor", self.opts.supervisor_unit, "systemd"),
+                    "client": services.ServiceSpec(
+                        "client", self.opts.client_unit, "systemd"),
+                    "ui": services.ServiceSpec(
+                        "ui", self.opts.ui_unit, "systemd"),
+                },
+            )]
+        self._systemd = services.SystemdManager(self.runner, poll_s=UNIT_POLL_S)
+        self._launchd = services.LaunchdManager(
+            self.runner, uid=self.uid, launch_agents_dir=self.launch_agents_dir,
+            poll_s=UNIT_POLL_S,
+        )
+
+    @property
+    def primary(self) -> HomeState:
+        for h in self.homes:
+            if h.primary:
+                return h
+        return self.homes[0]
+
+    @property
+    def multi(self) -> bool:
+        return len(self.homes) > 1
+
+    def _mgr(self, manager: str) -> services.SystemdManager | services.LaunchdManager:
+        if manager == "systemd":
+            return self._systemd
+        if manager == "launchd":
+            return self._launchd
+        raise Failed("preflight", f"unsupported service manager {manager!r}")
+
     def step(self, name: str, **fields: Any) -> None:
         self.steps.append({"step": name, **fields})
 
@@ -377,21 +582,37 @@ class Upgrade:
              ) -> tuple[int, str, str]:
         return self.runner.run(list(argv), timeout=timeout)
 
+    def call_in_home(self, home_path: Path, argv: Sequence[str],
+                     timeout: float = CALL_TIMEOUT_S, *,
+                     force_env: bool = False) -> tuple[int, str, str]:
+        if isinstance(self.runner, _SYSTEM_RUNNER_TYPE):
+            env = dict(os.environ)
+            env["CLUSTER_HOME"] = str(home_path)
+            return self.runner.run(list(argv), timeout=timeout, env=env)
+        if not force_env and not self.multi and home_path == self.primary.home:
+            return self.runner.run(list(argv), timeout=timeout)
+        return self.runner.run(["env", f"CLUSTER_HOME={home_path}", *argv], timeout=timeout)
+
     # -- reads
 
-    def doctor(self) -> dict[str, Any]:
+    def doctor_for(self, h: HomeState, *, with_vendors: bool = False) -> dict[str, Any]:
         # `--no-vendors`: a poll forks no vendor CLI; an installed commit from before the
         # flag refuses it (`bad_args`, exit 2) and is asked again without it
-        code, out, err = self.call([self.cluster_bin, "doctor", "--json", "--no-vendors"])
-        if code == 2 and "bad_args" in out:
-            code, out, err = self.call([self.cluster_bin, "doctor", "--json"])
-        try:
-            found = json.loads(out.strip().splitlines()[-1]) if out.strip() else None
-        except ValueError:
-            found = None
+        base = [self.cluster_bin, "doctor", "--json"]
+        if not with_vendors:
+            code, out, err = self.call_in_home(h.home, [*base, "--no-vendors"])
+            if code == 2 and "bad_args" in out:
+                code, out, err = self.call_in_home(h.home, base)
+        else:
+            code, out, err = self.call_in_home(h.home, base)
+        found = _parse_last_json(out)
         if not isinstance(found, dict) or not found.get("ok"):
-            raise Failed("doctor", f"`cluster doctor` exited {code}: {(err or out)[:300]}")
+            raise Failed("doctor", f"{h.home}: `cluster doctor` exited {code}:"
+                         f" {(err or out)[:300]}")
         return found
+
+    def doctor(self) -> dict[str, Any]:
+        return self.doctor_for(self.primary, with_vendors=False)
 
     def resolve(self, url: str) -> str:
         if _SHA.match(self.opts.to):
@@ -406,79 +627,98 @@ class Upgrade:
                 return sha
         raise Failed("resolve", f"{self.opts.to!r} is not a branch or tag of {url}")
 
-    def active(self, unit: str) -> bool:
-        _code, out, _ = self.call(["systemctl", "--user", "is-active", unit])
-        return out.strip() in _RUNNING
+    # -- stopping and starting services
 
-    def main_pid(self, unit: str) -> int | None:
-        code, out, _ = self.call(["systemctl", "--user", "show", "-p", "MainPID", "--value",
-                                  unit])
-        try:
-            pid = int(out.strip()) if code == 0 else 0
-        except ValueError:
-            return None
-        return pid or None
-
-    # -- stopping and starting
-
-    def _wait_exit(self, unit: str, seconds: float) -> bool:
-        deadline = self.runner.now() + seconds
-        while self.active(unit):
-            if self.runner.now() >= deadline:
-                return False
-            self.runner.sleep(UNIT_POLL_S)
-        return True
-
-    def stop(self, unit: str) -> None:
-        """SIGTERM to the unit's main process only, then wait for its exit; past
-        `stop_timeout_s`, `systemctl stop` (systemd's timeout, then SIGKILL) and wait again.
-        From the SIGTERM on, the unit is owed a start (`owed`)"""
-        if unit not in self.owed:
-            self.owed.append(unit)  # before the signal: it cannot be taken back
-        self.down_since.setdefault(unit, self.runner.now())
+    def _stop_service(self, h: HomeState, spec: services.ServiceSpec) -> None:
+        """Stop `spec` gracefully via its manager. From the stop signal on, `spec` is owed a
+        start (`h.owed`)."""
+        if spec.name not in h.owed:
+            h.owed.append(spec.name)  # before the signal: it cannot be taken back
+        now = self.runner.now()
+        h.down_since.setdefault(spec.name, now)
         if self.first_down is None:
-            self.first_down = self.down_since[unit]
-        code, _, err = self.call(["systemctl", "--user", "kill", "--kill-whom=main",
-                                  "--signal=SIGTERM", unit])
-        if code != 0 and self.active(unit):
-            raise Failed("stop", f"{unit}: systemctl kill exited {code}: {err.strip()[:200]}")
-        if not self._wait_exit(unit, self.opts.stop_timeout_s):
-            self.step("stop_escalated", unit=unit, after_s=self.opts.stop_timeout_s)
-            self.call(["systemctl", "--user", "stop", unit], timeout=ESCALATE_TIMEOUT_S)
-            if not self._wait_exit(unit, AFTER_ESCALATE_S):
-                raise Failed("stop", f"{unit} still runs after SIGTERM and `systemctl --user"
-                             " stop`")
-        self.step("stopped", unit=unit)
+            self.first_down = h.down_since[spec.name]
+        mgr = self._mgr(spec.manager)
+        try:
+            if isinstance(mgr, services.SystemdManager):
+                escalated = mgr.stop(
+                    spec, timeout_s=self.opts.stop_timeout_s,
+                    escalate_timeout_s=ESCALATE_TIMEOUT_S,
+                    after_escalate_s=AFTER_ESCALATE_S,
+                )
+                if escalated:
+                    extra = {"home": str(h.home)} if self.multi else {}
+                    self.step("stop_escalated", unit=spec.name,
+                              after_s=self.opts.stop_timeout_s, **extra)
+            else:
+                mgr.stop(spec, timeout_s=self.opts.stop_timeout_s)
+        except services.ServiceError as exc:
+            raise Failed("stop", exc.detail) from exc
+        extra = {"home": str(h.home)} if self.multi else {}
+        self.step("stopped", unit=spec.name, **extra)
 
-    def start(self, unit: str, verb: str = "start") -> None:
-        code, _, err = self.call(["systemctl", "--user", verb, unit])
-        if code != 0 or not self.active(unit):
-            raise Failed("start", f"{unit}: systemctl {verb} exited {code}:"
-                         f" {err.strip()[:200]}")
-        if unit in self.owed:
-            self.owed.remove(unit)
-        if unit in self.down_since:
-            self.outage[unit] = round(self.runner.now() - self.down_since.pop(unit), 3)
-        self.step("started" if verb == "start" else "restarted", unit=unit)
+    def _start_service(self, h: HomeState, spec: services.ServiceSpec) -> None:
+        mgr = self._mgr(spec.manager)
+        try:
+            mgr.start(spec)
+        except services.ServiceError as exc:
+            raise Failed("start", exc.detail) from exc
+        if spec.name in h.owed:
+            h.owed.remove(spec.name)
+        if spec.name in h.down_since:
+            h.outage[spec.name] = round(self.runner.now() - h.down_since.pop(spec.name), 3)
+        extra = {"home": str(h.home)} if self.multi else {}
+        self.step("started", unit=spec.name, **extra)
 
-    def bring_back(self) -> list[dict[str, str]]:
-        """Start every unit the upgrade stopped, in start order, waiting (and escalating) for
-        an old process still exiting first. Never raises: the units it could not start, each
-        with why and the command to start it"""
-        down = []
-        for u in [u for u in self.starting if u in self.owed]:
-            try:
-                if self.active(u):
-                    if not self._wait_exit(u, self.opts.stop_timeout_s):
-                        self.call(["systemctl", "--user", "stop", u],
-                                  timeout=ESCALATE_TIMEOUT_S)
-                        if not self._wait_exit(u, AFTER_ESCALATE_S):
-                            raise Failed("start", f"{u}: its old process will not exit")
-                self.start(u)
-            except Failed as exc:
-                down.append({"unit": u, "why": exc.detail,
-                             "command": f"systemctl --user start {u}"})
+    def _restart_service(self, h: HomeState, spec: services.ServiceSpec) -> None:
+        mgr = self._mgr(spec.manager)
+        try:
+            mgr.restart(spec)
+        except services.ServiceError as exc:
+            raise Failed("start", exc.detail) from exc
+        if spec.name in h.owed:
+            h.owed.remove(spec.name)
+        if spec.name in h.down_since:
+            h.outage[spec.name] = round(self.runner.now() - h.down_since.pop(spec.name), 3)
+        extra = {"home": str(h.home)} if self.multi else {}
+        self.step("restarted", unit=spec.name, **extra)
+
+    def bring_back_all(self) -> list[dict[str, str]]:
+        """Start every service the upgrade stopped across all homes, in start order, waiting
+        (and escalating) for an old process still exiting first. Never raises."""
+        down: list[dict[str, str]] = []
+        for h in self.homes:
+            for spec in [s for s in h.starting if s.name in h.owed]:
+                mgr = self._mgr(spec.manager)
+                try:
+                    if isinstance(mgr, services.SystemdManager):
+                        if mgr.is_active(spec):
+                            if not mgr.wait_inactive(spec, self.opts.stop_timeout_s):
+                                self.call(["systemctl", "--user", "stop", spec.name],
+                                          timeout=ESCALATE_TIMEOUT_S)
+                                if not mgr.wait_inactive(spec, AFTER_ESCALATE_S):
+                                    raise Failed(
+                                        "start", f"{spec.name}: its old process will not exit")
+                    else:
+                        if mgr.is_loaded(spec):
+                            if not mgr.wait_unloaded(spec, self.opts.stop_timeout_s):
+                                self.call(["launchctl", "bootout", mgr.target(spec)])
+                                if not mgr.wait_unloaded(spec, AFTER_ESCALATE_S):
+                                    raise Failed(
+                                        "start", f"{spec.name}: its old process will not exit")
+                    self._start_service(h, spec)
+                except Failed as exc:
+                    entry: dict[str, str] = {
+                        "unit": spec.name,
+                        "why": exc.detail,
+                        "command": mgr.start_command(spec),
+                    }
+                    if self.multi:
+                        entry["home"] = str(h.home)
+                    down.append(entry)
         return down
+
+    # -- staging, schema, cgroups, switching, cleanup
 
     def stage(self, url: str, sha: str) -> str:
         """Build the commit into `$CLUSTER_HOME/versions/<sha>` (a uv tool directory of its
@@ -516,45 +756,56 @@ class Upgrade:
         if self.staged_dir is None:
             return None
         py = self.staged_dir / "tools" / TOOL_NAME / "bin" / "python"
-        code, out, err = self.call([str(py), "-I", "-c", "from cluster import schema;"
-                                    " print(schema.SCHEMA_VERSION)"])
+        code, out, _err = self.call([str(py), "-I", "-c", "from cluster import schema;"
+                                     " print(schema.SCHEMA_VERSION)"])
         try:
             return int(out.strip().splitlines()[-1]) if code == 0 else None
         except (ValueError, IndexError):
             return None
 
-    def check_schema(self) -> None:
-        """Refuse, before anything stops, a commit that raises the store's schema version,
-        unless `--wait-quiet` or `--allow-schema-change`: the first `cluster` process on the
-        new code migrates the store, a hook of a session that works through the outage among
-        them, after which every process still on the old code refuses the store
-        (`schema_too_new`) and the previous commit can no longer be rolled back to"""
+    def check_schema_all(self) -> None:
+        """Refuse, before anything stops, a commit that raises ANY home's store schema version
+        (or whose schema / any home's store schema cannot be read), unless `--wait-quiet` or
+        `--allow-schema-change`."""
         if self.staged_dir is None:
             return
-        unknown = []
-        now_v: int | None = None
-        if home.db_path(self.root).is_file():
-            try:
-                now_v = store_version(self.root)
-            except sqlite3.Error as exc:
-                unknown.append(f"the store's schema version could not be read ({exc})")
-            if now_v is None and not unknown:
-                unknown.append("the store records no schema version")
         to_v = self.target_schema()
+        unknown: list[str] = []
+        raises: list[tuple[HomeState, int]] = []
         if to_v is None:
             unknown.append("the staged build did not report its schema version")
-        if not unknown and (now_v is None or to_v is None or to_v <= now_v):
+        for h in self.homes:
+            prefix = f"{h.home}: " if self.multi else ""
+            if home.db_path(h.home).is_file():
+                now_v: int | None = None
+                read_err = False
+                try:
+                    now_v = store_version(h.home)
+                except sqlite3.Error as exc:
+                    read_err = True
+                    unknown.append(f"{prefix}the store's schema version could not be read ({exc})")
+                if now_v is None and not read_err:
+                    unknown.append(f"{prefix}the store records no schema version")
+                elif now_v is not None and to_v is not None and to_v > now_v:
+                    raises.append((h, now_v))
+        if not unknown and not raises:
             return
-        self.step("schema_change", store=now_v, target=to_v, unknown=unknown)
+        first_store = raises[0][1] if raises else None
+        self.step("schema_change", store=first_store, target=to_v, unknown=unknown)
         if self.opts.wait_quiet_min is None and not self.opts.allow_schema_change:
-            why = ("; ".join(unknown) + ": it may raise the store schema" if unknown else
-                   f"the target commit raises the store schema from {now_v} to {to_v}")
+            parts: list[str] = list(unknown)
+            for h, was_v in raises:
+                prefix = f"{h.home}: " if self.multi else ""
+                parts.append(f"{prefix}the target commit raises the store schema from {was_v}"
+                             f" to {to_v}")
+            why = ("; ".join(parts) + ": it may raise the store schema" if unknown and not raises
+                   else "; ".join(parts))
             raise Failed("schema", f"{why}: hooks of sessions working through the outage would"
                          " migrate it, and a failed upgrade could not roll back. Run it with"
                          " --wait-quiet MINUTES (no session acting) or --allow-schema-change")
 
     def check_cgroups(self, names: Sequence[str]) -> list[dict[str, Any]]:
-        """The `claude` processes inside a unit about to stop: refused unless
+        """The `claude` processes inside a systemd unit about to stop: refused unless
         `--allow-kill-sessions`, before anything stops (and in `--dry-run`)"""
         found, unreadable = units.scan_claude(tuple(names))
         self.unreadable = unreadable
@@ -623,11 +874,8 @@ class Upgrade:
                               " (a stderr line on each call; `cluster doctor` counts them)")
 
     def install_commit(self, url: str, sha: str) -> None:
-        """The staged build made live: `cluster_bin` flipped to its entry point (one rename,
-        atomic) when it is a symlink; otherwise `uv tool install --force` over the live tool
-        directory, which it empties and refills in place (measured with uv 0.11: the entry
-        point is gone for about half a second and comes back before every module has), with
-        the swap marker present"""
+        """Make the staged build live: flip `cluster_bin` with one atomic rename when it is a
+        symlink, otherwise `uv tool install --force` with `upgrade.swap` present in every home."""
         spec = f"git+{url}@{sha}"
         self.install = "in_flight"
         live = _link_target(self.cluster_bin)
@@ -640,7 +888,9 @@ class Upgrade:
         self.notes.append(f"{self.cluster_bin} is not a symlink to a staged build: the install"
                           " replaced the package in place (not atomic; the hooks wait on"
                           " the swap marker and fail closed meanwhile)")
-        with swap_marker(self.root):
+        with ExitStack() as stack:
+            for h in self.homes:
+                stack.enter_context(swap_marker(h.home))
             code, _, err = self.call(["uv", "tool", "install", "--force", spec],
                                      timeout=INSTALL_TIMEOUT_S)
         if code != 0:
@@ -649,19 +899,115 @@ class Upgrade:
         self.step("installed", spec=spec)
 
     def check_commit(self, sha: str) -> dict[str, Any]:
-        found = self.doctor()
+        found = self.doctor_for(self.primary, with_vendors=False)
         have = found.get("commit") or ""
         if not (have and have.startswith(sha)):
             raise Failed("version", f"installed commit is {have or 'unknown'}, not {sha}")
         self.step("version", commit=have, version=found.get("version"))
         return found
 
+    def _new_python(self) -> str:
+        """Python interpreter of the newly installed cluster package."""
+        try:
+            cand = Path(os.path.realpath(self.cluster_bin)).parent / "python"
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            pass
+        if self.staged_dir is not None:
+            return str(self.staged_dir / "tools" / TOOL_NAME / "bin" / "python")
+        return str(Path(self.cluster_bin).parent / "python")
+
+    def _run_one_selftest(self, h: HomeState, vendor: str, *,
+                          subcluster: bool = False) -> None:
+        py = self._new_python()
+        if vendor == "agy":
+            argv = [py, "-I", "-m", "cluster.vendors.agy_selftest",
+                    *(["--subcluster"] if subcluster else [])]
+        else:
+            argv = [py, "-I", "-m", "cluster.vendors.codex_selftest"]
+        rc, out, err = self.call_in_home(
+            h.home, argv, timeout=SELFTEST_TIMEOUT_S, force_env=True)
+        payload = _parse_last_json(out)
+        label = f"{vendor} subcluster" if subcluster else vendor
+        if vendor == "agy":
+            # `agy_selftest` exits 0 even on failure/pending: require `status == "passed"`!
+            status = payload.get("status") if isinstance(payload, dict) else None
+            detail = (payload.get("detail") if isinstance(payload, dict) else None) or (
+                err.strip() or out.strip())[:300]
+            passed = rc == 0 and status == "passed"
+            rec: dict[str, Any] = {
+                "vendor": vendor, "subcluster": subcluster, "passed": passed,
+                "status": status, "version": payload.get("version") if payload else None,
+                "detail": detail,
+            }
+            h.selftests.append(rec)
+            self.step("selftest", home=str(h.home), vendor=vendor,
+                      **({"subcluster": True} if subcluster else {}),
+                      status=status or f"exit:{rc}")
+            if not passed:
+                raise Failed("selftest", f"{h.home}: {label} self-test did not pass"
+                             f" (exit {rc}, status={status!r}): {detail}")
+            return
+        passed = rc == 0 and isinstance(payload, dict) and payload.get("passed") is True
+        detail = (payload.get("detail") if isinstance(payload, dict) else None) or (
+            err.strip() or out.strip())[:300]
+        rec = {
+            "vendor": vendor, "passed": passed,
+            "version": payload.get("version") if payload else None,
+            "detail": detail,
+        }
+        h.selftests.append(rec)
+        self.step("selftest", home=str(h.home), vendor=vendor, passed=passed)
+        if not passed:
+            raise Failed("selftest", f"{h.home}: {label} self-test failed"
+                         f" (exit {rc}): {detail}")
+
+    def run_vendor_selftests(self) -> None:
+        """Before supervisors start (so no vendor order can resume yet), ensure every home has
+        a passing self-test verdict for the new install for each installed vendor CLI (`agy`,
+        `codex`). Any failed or inconclusive self-test fails the upgrade and triggers rollback."""
+        for h in self.homes:
+            doc = self.doctor_for(h, with_vendors=True)
+            vendors_list = doc.get("vendors")
+            if not isinstance(vendors_list, list):
+                continue
+            for v in vendors_list:
+                if not isinstance(v, Mapping):
+                    continue
+                name = v.get("name")
+                if name not in ("agy", "codex"):
+                    continue
+                if not (v.get("available") and v.get("found") and v.get("version")):
+                    continue
+                if name == "agy":
+                    if v.get("selftest") != "passed":
+                        self._run_one_selftest(h, "agy", subcluster=False)
+                    sub_verdict = v.get("selftest_subcluster")
+                    need_sub = (
+                        sub_verdict != "passed"
+                        and (_has_subcluster_verdicts(h.home)
+                             or sub_verdict not in (None, "not run"))
+                    )
+                    if need_sub:
+                        self._run_one_selftest(h, "agy", subcluster=True)
+                elif name == "codex":
+                    if v.get("selftest") != "passed":
+                        self._run_one_selftest(h, "codex")
+
     # -- the flow
 
-    def wait_quiet(self, deadline: float) -> None:
+    def _all_busy(self) -> list[dict[str, Any]]:
+        now = self.runner.now()
+        out: list[dict[str, Any]] = []
+        for h in self.homes:
+            out.extend(busy_sessions(h.home, now))
+        return out
+
+    def wait_quiet_all(self, deadline: float) -> None:
         assert self.opts.wait_quiet_min is not None
         while True:
-            busy = busy_sessions(self.root, self.runner.now())
+            busy = self._all_busy()
             if not busy:
                 self.step("quiet")
                 return
@@ -671,15 +1017,24 @@ class Upgrade:
                              + ", ".join(f"{b['role']} {b['session_id']}" for b in busy[:5]))
             self.runner.sleep(self.opts.poll_s)
 
-    def run(self) -> dict[str, Any]:
-        report: dict[str, Any] = {"ok": False, "contract": CONTRACT, "backup": None,
-                                  "dry_run": self.opts.dry_run, "from": self.commit,
-                                  "to": None, "steps": self.steps, "notes": self.notes,
-                                  "rolled_back": False, "down": []}
-        before = self.doctor()
-        orders = order_states(self.root)
-        report["before"] = {"problems": before.get("problems", []), "orders": orders}
-        self.step("recorded", orders=len(orders))
+    def _preflight_homes(self, report: dict[str, Any]) -> tuple[str, str, bool]:
+        """Preflight EVERY home before stopping anything. Returns `(url, sha, restart_only)`."""
+        blockers = [b for h in self.homes for b in h.blockers]
+        if blockers:
+            raise Failed("preflight", "; ".join(blockers))
+
+        total_orders = 0
+        for h in self.homes:
+            h.before_doctor = self.doctor_for(h, with_vendors=False)
+            h.before_orders = order_states(h.home)
+            h.before_stalls = _stall_ids(h.before_doctor)
+            total_orders += len(h.before_orders)
+        report["before"] = {
+            "problems": self.primary.before_doctor.get("problems", []),
+            "orders": self.primary.before_orders,
+        }
+        self.step("recorded", orders=total_orders)
+
         url = self.opts.repo or self.url
         if url is None:
             raise Failed("source", "the installed package records no repository: pass --repo")
@@ -688,76 +1043,168 @@ class Upgrade:
         if self.commit is None:
             raise Failed("source", "the installed package records no commit (not a `uv tool"
                          " install git+...`): there would be nothing to roll back to")
-        client, sup, ui = (self.opts.client_unit, self.opts.supervisor_unit,
-                           self.opts.ui_unit)
-        was = {u: self.active(u) for u in (client, sup, ui)}
-        report["units"] = was
-        stopping = [u for u in (client, sup) if was[u]]
-        self.restart_ui = was[ui]
+
         restart_only = self.commit.startswith(sha)
+        for h in self.homes:
+            for kind in ("client", "supervisor", "ui"):
+                spec = h.specs.get(kind)
+                if spec is None:
+                    continue
+                mgr = self._mgr(spec.manager)
+                is_up = mgr.is_active(spec)
+                h.was_active[spec.name] = is_up
+                if isinstance(mgr, services.LaunchdManager) and is_up:
+                    plist = mgr.resolve_plist(spec)
+                    if plist is None:
+                        raise Failed(
+                            "preflight",
+                            f"{h.home}: launchd {spec.kind} ({spec.name}) has no readable"
+                            " LaunchAgent plist",
+                        )
+                    if plist != spec.plist:
+                        h.specs[kind] = services.ServiceSpec(
+                            kind=spec.kind, name=spec.name, manager=spec.manager,
+                            plist=plist, owned=spec.owned, installer=spec.installer,
+                        )
+            h.ui_spec = h.specs.get("ui")
+            h.stopping = [
+                h.specs[k] for k in ("client", "supervisor")
+                if k in h.specs and h.was_active.get(h.specs[k].name)
+            ]
+            h.restart_ui = bool(h.ui_spec is not None and h.was_active.get(h.ui_spec.name))
+            h.before_holders = self.list_holders_fn(h.home)
+
+        report["units"] = dict(self.primary.was_active)
+
         if restart_only:
-            stale = {p.get("kind") for p in before.get("processes") or [] if p.get("stale")}
-            units_of = {getattr(self.opts, _KIND_UNIT[k]) for k in stale if k in _KIND_UNIT}
-            stopping = [u for u in stopping if u in units_of]
-            self.restart_ui = was[ui] and ui in units_of
-            for p in before.get("processes") or []:
-                if p.get("stale") and p.get("kind") == "ui" and not was[ui]:
-                    self.notes.append(f"a `cluster ui` run by hand (pid {p.get('pid')}) runs"
-                                      " an older commit: restart it")
-            if not stopping and not self.restart_ui:
+            any_work = False
+            restarting_names: list[str] = []
+            for h in self.homes:
+                doc_procs = h.before_doctor.get("processes") or []
+                stale_kinds = {p.get("kind") for p in doc_procs if p.get("stale")}
+                h.stopping = [s for s in h.stopping if s.kind in stale_kinds]
+                h.restart_ui = bool(
+                    h.restart_ui and h.ui_spec is not None and "ui" in stale_kinds)
+                ui_active = bool(h.ui_spec is not None and h.was_active.get(h.ui_spec.name))
+                for p in doc_procs:
+                    if p.get("stale") and p.get("kind") == "ui" and not ui_active:
+                        note = (f"a `cluster ui` run by hand (pid {p.get('pid')}) runs"
+                                " an older commit: restart it")
+                        h.hand_uis.append({"pid": p.get("pid"), "commit": p.get("commit")})
+                        h.notes.append(note)
+                        self.notes.append(note)
+                h.has_stale_holders = any(
+                    p.get("stale") and p.get("kind") in holders.HOLDER_KINDS
+                    for p in doc_procs
+                ) or any(
+                    procs.stale(lh, self.version, self.commit) for lh in h.before_holders
+                )
+                if h.stopping or h.restart_ui or h.has_stale_holders:
+                    any_work = True
+                    restarting_names.extend(s.name for s in h.stopping)
+                    if h.restart_ui and h.ui_spec is not None:
+                        restarting_names.append(h.ui_spec.name)
+                    if h.has_stale_holders:
+                        restarting_names.append(f"{h.home}:holders")
+            if not any_work:
                 self.notes.append(f"{sha} is installed already: nothing to do")
-                report["ok"] = True
-                return report
-            again = [*stopping, *([ui] if self.restart_ui else [])]
+                return url, sha, restart_only
             self.notes.append(f"{sha} is installed already; restarting what runs an older"
-                              f" commit: {', '.join(again)}")
-        if not was[sup]:
-            self.notes.append(f"{sup} is not active: not stopped or started")
-        self.starting = list(reversed(stopping))
-        report["claude_in_units"] = self.check_cgroups(
-            [*stopping, *([ui] if self.restart_ui else [])])
-        if self.opts.dry_run:
-            # information only: the upgrade does not wait for them (`--wait-quiet` does)
-            report["busy"] = busy_sessions(self.root, self.runner.now())
-            plan = []
-            where = self.root / VERSIONS_NAME / sha
-            if not restart_only:
-                plan.append(f"UV_TOOL_DIR={where}/tools uv tool install --force"
-                            f" git+{url}@{sha}  (staged, nothing stopped yet)")
-                # the target's schema version is known only from its staged build
-                report["schema_checked"] = False
-                self.notes.append("schema check not performed in a dry run (it builds"
-                                  " nothing): the real upgrade refuses a target that raises"
-                                  " the store schema, or whose schema it cannot read, unless"
-                                  " --wait-quiet or --allow-schema-change")
-            plan += [f"systemctl --user kill --kill-whom=main --signal=SIGTERM {u}"
-                     for u in stopping]
-            if not restart_only and _link_target(self.cluster_bin) is not None:
-                plan.append(f"ln -sfn {where}/tools/{TOOL_NAME}/bin/cluster {self.cluster_bin}"
-                            "  (one rename)")
-            elif not restart_only:
-                plan.append(f"uv tool install --force git+{url}@{sha}")
-            plan += [f"systemctl --user start {u}" for u in self.starting]
-            if self.restart_ui:
-                plan.append(f"systemctl --user restart {ui}")
-            report["plan"] = plan
+                              f" commit: {', '.join(restarting_names)}")
+
+        for h in self.homes:
+            sup_spec = h.specs.get("supervisor")
+            if sup_spec is not None and not h.was_active.get(sup_spec.name):
+                note = f"{sup_spec.name} is not active: not stopped or started"
+                h.notes.append(note)
+                self.notes.append(note)
+            h.starting = list(reversed(h.stopping))
+
+        systemd_targets = [
+            spec.name
+            for h in self.homes
+            for spec in (*h.stopping, *([h.ui_spec] if h.restart_ui and h.ui_spec else []))
+            if spec.manager == "systemd"
+        ]
+        report["claude_in_units"] = (
+            self.check_cgroups(systemd_targets) if systemd_targets else []
+        )
+        return url, sha, restart_only
+
+    def _build_dry_run(self, url: str, sha: str, restart_only: bool,
+                       report: dict[str, Any]) -> dict[str, Any]:
+        # information only: the upgrade does not wait for them (`--wait-quiet` does)
+        report["busy"] = self._all_busy()
+        plan: list[str] = []
+        where = self.root / VERSIONS_NAME / sha
+        if not restart_only:
+            plan.append(f"UV_TOOL_DIR={where}/tools uv tool install --force"
+                        f" git+{url}@{sha}  (staged, nothing stopped yet)")
+            # the target's schema version is known only from its staged build
+            report["schema_checked"] = False
+            self.notes.append("schema check not performed in a dry run (it builds"
+                              " nothing): the real upgrade refuses a target that raises"
+                              " the store schema, or whose schema it cannot read, unless"
+                              " --wait-quiet or --allow-schema-change")
+        for h in self.homes:
+            for spec in h.stopping:
+                mgr = self._mgr(spec.manager)
+                if restart_only and spec.manager == "launchd" and not h.has_stale_holders:
+                    continue
+                plan.append(mgr.stop_command(spec))
+        for h in self.homes:
+            if h.before_holders and (not restart_only or h.has_stale_holders):
+                plan.append(f"stop {len(h.before_holders)} vendor holder(s) in {h.home}")
+        if not restart_only and _link_target(self.cluster_bin) is not None:
+            plan.append(f"ln -sfn {where}/tools/{TOOL_NAME}/bin/cluster {self.cluster_bin}"
+                        "  (one rename)")
+        elif not restart_only:
+            plan.append(f"uv tool install --force git+{url}@{sha}")
+        for h in self.homes:
+            for spec in h.starting:
+                mgr = self._mgr(spec.manager)
+                if restart_only and spec.manager == "launchd" and not h.has_stale_holders:
+                    plan.append(mgr.restart_command(spec))
+                else:
+                    plan.append(mgr.start_command(spec))
+            if h.restart_ui and h.ui_spec is not None:
+                plan.append(self._mgr(h.ui_spec.manager).restart_command(h.ui_spec))
+        report["plan"] = plan
+        report["homes"] = {str(h.home): h.summary() for h in self.homes}
+        report["ok"] = True
+        return report
+
+    def run(self) -> dict[str, Any]:
+        report: dict[str, Any] = {"ok": False, "contract": CONTRACT, "backup": None,
+                                  "dry_run": self.opts.dry_run, "from": self.commit,
+                                  "to": None, "steps": self.steps, "notes": self.notes,
+                                  "rolled_back": False, "down": [], "homes": {}}
+        url, sha, restart_only = self._preflight_homes(report)
+        if restart_only and not any(
+                h.stopping or h.restart_ui or h.has_stale_holders for h in self.homes):
+            report["homes"] = {str(h.home): h.summary() for h in self.homes}
             report["ok"] = True
             return report
+        if self.opts.dry_run:
+            return self._build_dry_run(url, sha, restart_only, report)
+
         with _signals_raise():
             try:
-                after = self._window(url, sha, orders, stopping, restart_only, report)
+                self._window(url, sha, restart_only, report)
             except Interrupted as exc:
                 report["interrupted"] = str(exc)
                 report["failed"] = {"step": "interrupted", "detail": f"{exc} received"}
                 self._recover(report, url, rollback=self.install in ("in_flight", "done"))
                 self.drop_stage()
+                report["homes"] = {str(h.home): h.summary() for h in self.homes}
                 return report
             except Failed as exc:
                 report["failed"] = {"step": exc.step, "detail": exc.detail}
                 rollback = self.install in ("in_flight", "done") or (
-                    self.install == "verified" and exc.step in ("start", "verify"))
+                    self.install == "verified" and exc.step in ("start", "verify", "selftest"))
                 self._recover(report, url, rollback=rollback)
                 self.drop_stage()
+                report["homes"] = {str(h.home): h.summary() for h in self.homes}
                 return report
             except Exception as exc:  # noqa: BLE001 - whatever it is, the units come back
                 traceback.print_exc()
@@ -765,169 +1212,340 @@ class Upgrade:
                                     "detail": f"{type(exc).__name__}: {str(exc)[:300]}"}
                 self._recover(report, url, rollback=self.install in ("in_flight", "done"))
                 self.drop_stage()
+                report["homes"] = {str(h.home): h.summary() for h in self.homes}
                 return report
             finally:
-                # from the first unit's SIGTERM to the supervisor's first tick on the new code;
-                # unverified: to the supervisor's start
-                report["outage_s"] = (self.outage_s if self.outage_s is not None
-                                      else self.outage.get(sup))
-                report["outage"] = dict(self.outage)
-        changed, _ = compare(orders, after)
-        report["after"] = {"orders": after, "changed": changed}
+                sup_spec = self.primary.specs.get("supervisor")
+                sup_name = sup_spec.name if sup_spec is not None else self.opts.supervisor_unit
+                report["outage_s"] = (
+                    self.outage_s if self.outage_s is not None
+                    else self.primary.outage.get(sup_name)
+                )
+                merged_outage: dict[str, float] = {}
+                for h in self.homes:
+                    merged_outage.update(h.outage)
+                report["outage"] = merged_outage
+        report["after"] = {
+            "orders": self.primary.after_orders,
+            "changed": self.primary.changed_orders,
+        }
+        report["homes"] = {str(h.home): h.summary() for h in self.homes}
         report["ok"] = True
         return report
 
-    def _window(self, url: str, sha: str, orders: dict[str, dict[str, Any]],
-                stopping: list[str], restart_only: bool, report: dict[str, Any]
-                ) -> dict[str, dict[str, Any]]:
-        """From the stage to the verified start; raises on any failure (the caller recovers:
-        a failed stage has stopped nothing)"""
+    def _window(self, url: str, sha: str, restart_only: bool, report: dict[str, Any]) -> None:
+        """From the stage to the verified start across every home; raises on any failure
+        (the caller recovers: a failed stage has stopped nothing)."""
         if not restart_only:
             sha = self.stage(url, sha)
             report["to"] = sha
-            self.check_schema()
+            self.check_schema_all()
         quiet = self.opts.wait_quiet_min
         deadline = self.runner.now() + (quiet or 0.0) * 60.0
         while True:
             if quiet is not None:
-                self.wait_quiet(deadline)
-            self.working_at_stop = busy_sessions(self.root, self.runner.now())
-            report["working_at_stop"] = self.working_at_stop
-            self.step("stopping", units=list(stopping),
-                      working=[w["session_id"] for w in self.working_at_stop])
-            for u in stopping:
-                self.stop(u)
+                self.wait_quiet_all(deadline)
+            now = self.runner.now()
+            all_working: list[dict[str, Any]] = []
+            stopping_names: list[str] = []
+            for h in self.homes:
+                h.working_at_stop = busy_sessions(h.home, now)
+                all_working.extend(h.working_at_stop)
+                h.kickstart_only = []
+                for spec in h.stopping:
+                    if (restart_only and quiet is None and spec.manager == "launchd"
+                            and not h.has_stale_holders):
+                        h.kickstart_only.append(spec)
+                    else:
+                        stopping_names.append(spec.name)
+            report["working_at_stop"] = all_working
+            if stopping_names or not restart_only:
+                self.step("stopping", units=stopping_names,
+                          working=[w["session_id"] for w in all_working])
+            for h in self.homes:
+                for spec in h.stopping:
+                    if spec not in h.kickstart_only:
+                        self._stop_service(h, spec)
             if quiet is None:
                 break  # sessions work on through the outage: nothing to re-check
-            busy = busy_sessions(self.root, self.runner.now())
+            busy = self._all_busy()
             if not busy:
                 break
             self.step("busy_after_stop", sessions=[b["session_id"] for b in busy])
-            down = self.bring_back()
+            down = self.bring_back_all()
             if down:
                 raise Failed("start", "; ".join(f"{d['unit']}: {d['why']}" for d in down))
             if self.runner.now() >= deadline:
                 raise Failed("quiet", "sessions became active while the loops were stopped,"
                              " and the wait ran out")
             self.runner.sleep(self.opts.poll_s)
+
+        # Supervisors are stopped across all homes: gracefully stop every live vendor holder
+        for h in self.homes:
+            if restart_only and not h.has_stale_holders:
+                continue
+            res = self.stop_holders_fn(h.home, self.opts.holder_wait_s)
+            stopped_list = list(res.get("stopped") or [])
+            remaining_list = list(res.get("remaining") or [])
+            if stopped_list:
+                h.holders_stopped = stopped_list
+                self.step("holders_stopped", home=str(h.home), count=len(stopped_list),
+                          pids=[x.get("pid") for x in stopped_list])
+            if remaining_list:
+                detail = "; ".join(
+                    f"{x.get('kind')} pid {x.get('pid')} ({x.get('reason', 'still running')})"
+                    for x in remaining_list
+                )
+                raise Failed("holders", f"{h.home}: {len(remaining_list)} vendor holder(s)"
+                             f" failed to stop: {detail}")
+
         if not restart_only:
-            # before the install: from it on the new code is on PATH, and any `cluster` verb
-            # run then migrates the store; the copy is the store `schema_before` describes
-            self.schema_before = store_version(self.root)
-            self.backup = backup_store(self.root,
-                                       f"store-before-upgrade-{(self.commit or 'unknown')[:12]}.db")
-            if self.backup is not None:
-                self.step("backed_up", path=str(self.backup), schema=self.schema_before)
+            # Before the binary switch: back up every home's store while it is at schema_before
+            backup_name = f"store-before-upgrade-{(self.commit or 'unknown')[:12]}.db"
+            for h in self.homes:
+                h.schema_before = store_version(h.home)
+                h.backup = backup_store(h.home, backup_name)
+                if h.backup is not None:
+                    extra = {"home": str(h.home)} if self.multi else {}
+                    self.step("backed_up", path=str(h.backup), schema=h.schema_before, **extra)
+            self.schema_before = self.primary.schema_before
+            self.backup = self.primary.backup
+
             self.install_commit(url, sha)
             self.check_commit(sha)
-            self.install = "verified"
             self.note_protocol(report)
-        started_at = self.runner.now()
-        for u in self.starting:
-            self.start(u)
-            self.started.append(u)
-        if self.restart_ui:
-            self.start(self.opts.ui_unit, "restart")
-            self.started.append(self.opts.ui_unit)
-        return self.verify(started_at, orders)
+            # While supervisors are STILL STOPPED, run missing vendor self-tests on the new build
+            self.run_vendor_selftests()
+            self.install = "verified"
 
-    def verify(self, started_at: float, before: dict[str, dict[str, Any]]
-               ) -> dict[str, dict[str, Any]]:
+        started_at = self.runner.now()
+        for h in self.homes:
+            for spec in h.starting:
+                if spec in h.kickstart_only:
+                    self._restart_service(h, spec)
+                else:
+                    self._start_service(h, spec)
+                h.started.append(spec.name)
+            if h.restart_ui and h.ui_spec is not None:
+                self._restart_service(h, h.ui_spec)
+                h.started.append(h.ui_spec.name)
+
+        self.verify_all(started_at)
+
+    def verify_all(self, started_at: float) -> None:
+        """Verify EVERY home after starting services."""
         deadline = self.runner.now() + self.opts.settle_s
-        while True:
-            found = self.doctor()
-            tick = (found.get("supervisor") or {}).get("last_tick")
-            if (self.opts.supervisor_unit not in self.started
-                    or (tick is not None and float(tick) >= started_at)):
+        docs: dict[str, dict[str, Any]] = {}
+        ticks: dict[str, float | None] = {}
+
+        # Wait for every started supervisor across all homes to tick within `settle_s`
+        pending = list(self.homes)
+        while pending:
+            still_waiting: list[HomeState] = []
+            for h in pending:
+                found = self.doctor_for(h, with_vendors=False)
+                docs[str(h.home)] = found
+                tick = (found.get("supervisor") or {}).get("last_tick")
+                ticks[str(h.home)] = float(tick) if tick is not None else None
+                sup_spec = h.specs.get("supervisor")
+                sup_started = sup_spec is not None and sup_spec.name in h.started
+                if not sup_started or (tick is not None and float(tick) >= started_at):
+                    continue
+                still_waiting.append(h)
+            if not still_waiting:
                 break
             if self.runner.now() >= deadline:
-                raise Failed("verify", f"the supervisor did not tick within"
+                names = ", ".join(str(h.home) for h in still_waiting)
+                prefix = f"{names}: " if self.multi else ""
+                raise Failed("verify", f"{prefix}the supervisor did not tick within"
                              f" {int(self.opts.settle_s)} s of its start")
             self.runner.sleep(self.opts.poll_s)
-        if found.get("schema_version") != found.get("schema_expected"):
-            raise Failed("verify", f"store schema {found.get('schema_version')}, the new code"
-                         f" runs {found.get('schema_expected')}")
-        missing = (found.get("indexes") or {}).get("missing")
-        if missing:
-            raise Failed("verify", f"missing indexes: {', '.join(missing)}")
-        mine: dict[int, str] = {}
-        for u in self.started:
-            if not self.active(u):
-                raise Failed("verify", f"{u} is not active after its start")
-            pid = self.main_pid(u)
-            if pid is not None:
-                mine[pid] = u
-        for p in found.get("processes") or []:
-            if not p.get("stale"):
-                continue
-            if p.get("pid") in mine:
-                raise Failed("verify", f"{mine[p['pid']]} (pid {p['pid']}) still runs"
-                             f" {p.get('commit') or p.get('version')}")
-            self.notes.append(f"a `cluster {p.get('kind')}` (pid {p.get('pid')}), not"
-                              " started by this upgrade, runs an older commit: restart it")
-        after = order_states(self.root)
-        _, worse = compare(before, after)
-        if worse:
-            raise Failed("verify", "orders newly failed or paused since the upgrade began: "
-                         + ", ".join(f"{w['order_id']} ({w['after']['state']},"
-                                     f" {w['after']['paused']})" for w in worse))
-        if tick is not None and self.first_down is not None:
-            self.outage_s = round(float(tick) - self.first_down, 3)
-        self.step("verified", supervisor_tick=tick)
+            pending = still_waiting
+
+        outages: list[float] = []
+        for h in self.homes:
+            found = docs[str(h.home)]
+            tick = ticks[str(h.home)]
+            prefix = f"{h.home}: " if self.multi else ""
+
+            if (found.get("db_exists", True)
+                    and found.get("schema_version") != found.get("schema_expected")):
+                raise Failed("verify", f"{prefix}store schema {found.get('schema_version')},"
+                             f" the new code runs {found.get('schema_expected')}")
+            missing = (found.get("indexes") or {}).get("missing")
+            if missing:
+                raise Failed("verify", f"{prefix}missing indexes: {', '.join(missing)}")
+            if found.get("schema_too_new"):
+                raise Failed("verify", f"{prefix}schema_too_new detected after upgrade")
+
+            mine: dict[int, str] = {}
+            for spec in (*h.starting, *([h.ui_spec] if h.restart_ui and h.ui_spec else [])):
+                if spec.name not in h.started:
+                    continue
+                mgr = self._mgr(spec.manager)
+                if not mgr.is_active(spec):
+                    raise Failed("verify", f"{prefix}{spec.name} is not active after its start")
+                pid = mgr.main_pid(spec)
+                if pid is not None:
+                    mine[pid] = spec.name
+
+            target_commit = found.get("commit")
+            target_ver = str(found.get("version") or self.version)
+            seen_proc_pids: set[int] = set()
+            for p in found.get("processes") or []:
+                if p.get("pid") is not None:
+                    seen_proc_pids.add(int(p["pid"]))
+                if not p.get("stale"):
+                    continue
+                pid = p.get("pid")
+                kind = p.get("kind")
+                if pid in mine:
+                    raise Failed("verify", f"{prefix}{mine[pid]} (pid {pid}) still runs"
+                                 f" {p.get('commit') or p.get('version')}")
+                if kind in ("supervisor", "client", *holders.HOLDER_KINDS):
+                    raise Failed("verify", f"{prefix}stale {kind} (pid {pid}) still runs"
+                                 f" {p.get('commit') or p.get('version')}")
+                note = (f"a `cluster {kind}` (pid {pid}), not started by this upgrade,"
+                        " runs an older commit: restart it")
+                if kind == "ui":
+                    h.hand_uis.append({"pid": pid, "commit": p.get("commit"),
+                                       "version": p.get("version")})
+                h.notes.append(note)
+                self.notes.append(note)
+
+            # Direct holder check catches any live holder not surfaced by a mocked doctor
+            for lh in self.list_holders_fn(h.home):
+                lpid = lh.get("pid")
+                if lpid is not None and int(lpid) in seen_proc_pids:
+                    continue
+                if procs.stale(lh, target_ver, target_commit):
+                    raise Failed("verify", f"{prefix}stale {lh.get('kind')} (pid {lpid}) still"
+                                 f" runs {lh.get('commit') or lh.get('version')}")
+
+            after = order_states(h.home)
+            changed, worse = compare(h.before_orders, after)
+            if worse:
+                raise Failed("verify", f"{prefix}orders newly failed or paused since the upgrade"
+                             " began: " + ", ".join(
+                                 f"{w['order_id']} ({w['after']['state']},"
+                                 f" {w['after']['paused']})" for w in worse))
+
+            after_stalls = [
+                s for s in (found.get("stalls") or [])
+                if isinstance(s, Mapping) and isinstance(s.get("order_id"), str)
+                and s["order_id"] not in h.before_stalls
+            ]
+            if after_stalls:
+                raise Failed("verify", f"{prefix}orders newly stalled since the upgrade began: "
+                             + ", ".join(
+                                 f"{s['order_id']} ({s.get('detail', 'stalled')})"
+                                 for s in after_stalls))
+
+            h.after_orders = after
+            h.changed_orders = changed
+            h.verified = True
+            if tick is not None and self.first_down is not None:
+                h.outage_s = round(float(tick) - self.first_down, 3)
+                outages.append(h.outage_s)
+
+        if outages:
+            self.outage_s = max(outages)
+        primary_tick = ticks.get(str(self.primary.home))
+        self.step("verified", supervisor_tick=primary_tick)
         if self.flipped_from is not None or self.staged_dir is not None:
             self.cleanup()
-        return after
 
-    def _refuse_rollback(self, report: dict[str, Any], url: str, was: int, now: int) -> None:
-        """The store moved to a schema the previous code refuses: no rollback. The new code
-        stays installed; its units are started again by the caller (`bring_back`)"""
-        detail = (f"the store moved from schema {was} to {now} under the new code, and the"
-                  f" previous commit refuses it (schema_too_new): rollback refused, the new code"
-                  f" stays installed and running")
+    def _refuse_rollback(self, report: dict[str, Any], url: str,
+                         moved: Sequence[tuple[HomeState, int, int]]) -> None:
+        """At least one store moved to a schema the previous code refuses without permission
+        to restore: no rollback. The new code stays installed; its services stay running."""
+        if len(moved) == 1 and not self.multi:
+            h0, was, now = moved[0]
+            detail = (f"the store moved from schema {was} to {now} under the new code, and the"
+                      f" previous commit refuses it (schema_too_new): rollback refused, the new"
+                      f" code stays installed and running")
+        else:
+            desc = ", ".join(f"{h.home} ({was}->{now})" for h, was, now in moved)
+            detail = (f"store schema moved under the new code ({desc}), and the previous commit"
+                      " refuses it (schema_too_new): rollback refused, the new code stays"
+                      " installed and running")
         report["rolled_back"] = False
-        report["rollback"] = {"ok": False, "to": self.commit, "refused": "schema_moved",
-                              "detail": detail,
-                              "backup": str(self.backup) if self.backup else None}
-        units_ = [u for u in self.starting]
+        report["rollback"] = {
+            "ok": False, "to": self.commit, "refused": "schema_moved",
+            "detail": detail,
+            "backup": str(self.backup) if self.backup else None,
+            "moved": [{"home": str(h.home), "was": was, "now": now,
+                       "backup": str(h.backup) if h.backup else None}
+                      for h, was, now in moved],
+        }
         self.notes.append(f"ROLLBACK REFUSED: {detail}")
-        if self.backup is not None:
-            db_file = home.db_path(self.root)
-            steps = [f"systemctl --user stop {' '.join(reversed(units_))}" if units_ else "",
-                     f"cp {self.backup} {db_file}",
-                     f"uv tool install --force git+{url}@{self.commit}",
-                     f"systemctl --user start {' '.join(units_)}" if units_ else ""]
-            self.notes.append("to go back by hand (what the new code did since its start is"
-                              " not in the copy: check its sessions and PRs first): "
-                              + " && ".join(s for s in steps if s))
+        for h, _was, _now in moved:
+            if h.backup is None:
+                continue
+            db_file = home.db_path(h.home)
+            stop_cmds: list[str] = []
+            start_cmds: list[str] = []
+            if h.starting:
+                if all(s.manager == "systemd" for s in h.starting):
+                    names = [s.name for s in h.starting]
+                    stop_cmds.append(f"systemctl --user stop {' '.join(reversed(names))}")
+                    start_cmds.append(f"systemctl --user start {' '.join(names)}")
+                else:
+                    for s in reversed(h.starting):
+                        stop_cmds.append(self._mgr(s.manager).stop_command(s))
+                    for s in h.starting:
+                        start_cmds.append(self._mgr(s.manager).start_command(s))
+            steps = [*stop_cmds, f"cp {h.backup} {db_file}",
+                     f"uv tool install --force git+{url}@{self.commit}", *start_cmds]
+            prefix = f"[{h.home}] " if self.multi else ""
+            note = (f"{prefix}to go back by hand (what the new code did since its start is"
+                    " not in the copy: check its sessions and PRs first): "
+                    + " && ".join(s for s in steps if s))
+            h.notes.append(note)
+            self.notes.append(note)
 
     def _recover(self, report: dict[str, Any], url: str, *, rollback: bool) -> None:
         """Every way out of the stopped window: a working commit installed (the previous one
-        when the new one is not known good), then every unit the upgrade stopped started
-        again. Signals are ignored meanwhile; never raises"""
+        when the new one is not known good), any migrated stores restored when permitted, then
+        every service the upgrade stopped started again. Signals are ignored meanwhile; never
+        raises."""
         with _signals_ignored():
             out: dict[str, Any] = {"ok": True, "to": self.commit} if rollback else {}
             broken = False
-            try:
-                now_v = store_version(self.root) if rollback else None
-            except sqlite3.Error:
-                now_v = None
-            restore = False
-            if (rollback and self.schema_before is not None and now_v is not None
-                    and now_v > self.schema_before):
-                if self.backup is not None and (self.opts.allow_schema_change
-                                                or self.opts.wait_quiet_min is not None):
-                    restore = True  # asked for: the copy goes back with the previous code
+            moved: list[tuple[HomeState, int, int]] = []
+            if rollback:
+                for h in self.homes:
+                    try:
+                        now_v = store_version(h.home)
+                    except sqlite3.Error:
+                        now_v = None
+                    if (h.schema_before is not None and now_v is not None
+                            and now_v > h.schema_before):
+                        moved.append((h, h.schema_before, now_v))
+
+            restore_homes: list[HomeState] = []
+            if rollback and moved:
+                permitted = self.opts.allow_schema_change or self.opts.wait_quiet_min is not None
+                if permitted and all(h.backup is not None for h, _, _ in moved):
+                    restore_homes = [h for h, _, _ in moved]
                 else:
-                    self._refuse_rollback(report, url, self.schema_before, now_v)
+                    self._refuse_rollback(report, url, moved)
                     rollback = False
+
             if rollback:
                 try:
-                    for u in [u for u in reversed(self.starting) if u in self.started]:
-                        if self.active(u):
-                            try:  # the new code stopped gracefully, then owed a start
-                                self.stop(u)
-                            except Failed as exc:  # still exiting: `bring_back` waits
-                                self.notes.append(f"rollback: {exc.detail}")
+                    any_started = False
+                    for h in self.homes:
+                        for spec in [s for s in reversed(h.starting) if s.name in h.started]:
+                            any_started = True
+                            if self._mgr(spec.manager).is_active(spec):
+                                try:
+                                    self._stop_service(h, spec)
+                                except Failed as exc:  # still exiting: `bring_back_all` waits
+                                    self.notes.append(f"rollback: {exc.detail}")
+                    if any_started:
+                        for h in self.homes:
+                            self.stop_holders_fn(h.home, self.opts.holder_wait_s)
                     if self.commit is None:
                         raise Failed("rollback", "no previous commit recorded")
                     if self.flipped_from is not None:
@@ -937,22 +1555,31 @@ class Upgrade:
                             raise Failed("install", f"switching back: {exc}") from exc
                     else:
                         self.install_commit(url, self.commit)
-                    # after the previous code is live: a hook still on the new code
-                    # would migrate the copy again; meanwhile the old code refuses the
-                    # migrated store (schema_too_new), so a PreToolUse fails closed
-                    if restore and self.backup is not None:
+                    # After the previous code is live: restore migrated stores so no hook on
+                    # the new code can re-migrate them.
+                    restored_map: dict[str, str] = {}
+                    for h in restore_homes:
+                        assert h.backup is not None
                         try:
-                            restore_store(self.root, self.backup)
+                            restore_store(h.home, h.backup)
                         except sqlite3.Error as exc:
-                            raise Failed("rollback", f"restoring {self.backup}: {exc}") from exc
-                        self.step("restored", path=str(self.backup), schema=self.schema_before)
-                        self.notes.append(f"the store was restored from {self.backup} (schema"
-                                          f" {self.schema_before}): what the new code wrote"
-                                          " since its start is not in it")
+                            raise Failed("rollback", f"restoring {h.backup}: {exc}") from exc
+                        h.restored = h.backup
+                        restored_map[str(h.home)] = str(h.backup)
+                        extra = {"home": str(h.home)} if self.multi else {}
+                        self.step("restored", path=str(h.backup), schema=h.schema_before, **extra)
+                        note = (f"the store was restored from {h.backup} (schema"
+                                f" {h.schema_before}): what the new code wrote since its start"
+                                " is not in it")
+                        h.notes.append(note)
+                        self.notes.append(note)
                     self.check_commit(self.commit)
                     self.note_protocol(report)
-                    if restore:
-                        out["restored"] = str(self.backup)
+                    if restored_map:
+                        if self.primary.restored is not None:
+                            out["restored"] = str(self.primary.restored)
+                        if self.multi:
+                            out["restored_homes"] = restored_map
                 except Failed as exc:
                     out = {"ok": False, "to": self.commit,
                            "failed": {"step": exc.step, "detail": exc.detail}}
@@ -963,20 +1590,34 @@ class Upgrade:
                     broken = True
                 report["rolled_back"] = True
                 report["rollback"] = out
+
             if broken:
-                spec = f"git+{url}@{self.commit}"
+                spec_str = f"git+{url}@{self.commit}"
                 again = (f"ln -sfn {self.flipped_from} {self.cluster_bin}"
-                         if self.flipped_from is not None else f"uv tool install --force {spec}")
-                down = [{"unit": u, "why": "no working install: not started on it",
-                         "command": f"{again} && systemctl --user start {u}"}
-                        for u in self.starting if u in self.owed]
+                         if self.flipped_from is not None
+                         else f"uv tool install --force {spec_str}")
+                down: list[dict[str, str]] = []
+                for h in self.homes:
+                    for s in h.starting:
+                        if s.name in h.owed:
+                            start_cmd = self._mgr(s.manager).start_command(s)
+                            entry: dict[str, str] = {
+                                "unit": s.name,
+                                "why": "no working install: not started on it",
+                                "command": f"{again} && {start_cmd}",
+                            }
+                            if self.multi:
+                                entry["home"] = str(h.home)
+                            down.append(entry)
             else:
-                down = self.bring_back()
-                if self.restart_ui and self.opts.ui_unit in self.started and rollback:
-                    try:
-                        self.start(self.opts.ui_unit, "restart")
-                    except Failed as exc:
-                        self.notes.append(str(exc))
+                down = self.bring_back_all()
+                if rollback:
+                    for h in self.homes:
+                        if h.restart_ui and h.ui_spec is not None and h.ui_spec.name in h.started:
+                            try:
+                                self._restart_service(h, h.ui_spec)
+                            except Failed as exc:
+                                self.notes.append(str(exc))
             report["down"] = down
             for d in down:
                 self.notes.append(f"UNIT DOWN: {d['unit']} ({d['why']}); start it with:"
@@ -1105,8 +1746,8 @@ class _Parser(argparse.ArgumentParser):
 
 def parser() -> argparse.ArgumentParser:
     p = _Parser(prog="cluster upgrade", description="install another commit of the cluster"
-                " and restart its services at once (sessions work on); rolled back on a"
-                " failure")
+                " and restart its services at once across every home (sessions work on); rolled"
+                " back on a failure")
     p.add_argument("--to", default="main", help="a commit SHA, a branch or a tag (main)")
     p.add_argument("--wait-quiet", type=float, default=DEFAULT_WAIT_QUIET_MIN,
                    metavar="MINUTES", help="opt in: first wait at most MINUTES for no session"
@@ -1121,31 +1762,86 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def upgrade(opts: Options, runner: Runner | None = None, *, cluster_bin: str | None = None,
-            root: Path | None = None, version: tuple[str, str | None] | None = None,
-            url: str | None = None) -> dict[str, Any]:
+def upgrade(
+    opts: Options,
+    runner: Runner | None = None,
+    *,
+    cluster_bin: str | None = None,
+    root: Path | None = None,
+    version: tuple[str, str | None] | None = None,
+    url: str | None = None,
+    registry_path: Path | str | None = None,
+    proc_root: Path | str | None = None,
+    ps_runner: services.Runner | services.RunCallable | None = None,
+    launch_agents_dir: Path | str | None = None,
+    uid: int | None = None,
+    stop_holders: StopHoldersFn | None = None,
+    list_holders: ListHoldersFn | None = None,
+) -> dict[str, Any]:
     ver, commit = installed() if version is None else version
     base = root or home.cluster_home()
-    lock = None if opts.dry_run else acquire_lock(base)  # Locked: `upgrade_running`
+    rnr = runner or SystemRunner()
+    bin_path = cluster_bin or resolve_cluster_bin(None)
+
+    eff_proc_root = proc_root
+    eff_ps_runner = ps_runner
+    if eff_proc_root is None and eff_ps_runner is None:
+        if (isinstance(rnr, _SYSTEM_RUNNER_TYPE) and not sys.platform.startswith("linux")
+                and units.PROC_ROOT == Path("/proc")):
+            eff_ps_runner = rnr
+        else:
+            eff_proc_root = units.PROC_ROOT
+
+    discovered = services.discover_homes(
+        bin_path, base,
+        registry_path=registry_path,
+        proc_root=eff_proc_root,
+        ps_runner=eff_ps_runner,
+        launch_agents_dir=launch_agents_dir,
+    )
+    skipped_notes: list[str] = []
+    active_discovered: list[services.DiscoveredHome] = []
+    for d in discovered:
+        if not d.primary and not d.home.exists() and not d.processes and not d.blockers:
+            skipped_notes.append(f"skipped missing registered home {d.home}")
+            continue
+        active_discovered.append(d)
+
+    home_states = _build_home_states(active_discovered, opts, rnr)
+    locks: list[IO[str]] = []
+    if not opts.dry_run:
+        locks = acquire_locks([h.home for h in home_states])  # Locked: `upgrade_running`
     try:
-        u = Upgrade(opts=opts, runner=runner or SystemRunner(),
-                    cluster_bin=cluster_bin or resolve_cluster_bin(None),
-                    root=base, version=ver, commit=commit,
-                    url=source_url() if url is None else url)
+        u = Upgrade(
+            opts=opts,
+            runner=rnr,
+            cluster_bin=bin_path,
+            root=base,
+            version=ver,
+            commit=commit,
+            url=source_url() if url is None else url,
+            homes=home_states,
+            uid=uid,
+            launch_agents_dir=launch_agents_dir,
+            stop_holders_fn=stop_holders or _default_stop_holders,
+            list_holders_fn=list_holders or _default_list_holders,
+            notes=list(skipped_notes),
+        )
         try:
             report = u.run()
         except Failed as exc:  # before anything was stopped
             u.drop_stage()
             return {"ok": False, "error": "upgrade_failed", "contract": CONTRACT,
                     "failed": {"step": exc.step, "detail": exc.detail}, "steps": u.steps,
-                    "notes": u.notes, "rolled_back": False, "down": []}
+                    "notes": u.notes, "rolled_back": False, "down": [],
+                    "homes": {str(h.home): h.summary() for h in u.homes}}
         report["backup"] = str(u.backup) if u.backup is not None else None
         if not report["ok"]:
             report["error"] = "upgrade_failed"
         return report
     finally:
-        if lock is not None:
-            lock.close()
+        for lk in reversed(locks):
+            lk.close()
 
 
 def render(r: dict[str, Any]) -> str:
@@ -1170,6 +1866,36 @@ def render(r: dict[str, Any]) -> str:
         lines.append(f"  ROLLBACK REFUSED: {r['rollback']['detail']}")
     if r.get("backup"):
         lines.append(f"  store copy: {r['backup']}")
+    homes_map = r.get("homes") or {}
+    if isinstance(homes_map, Mapping) and (
+        len(homes_map) > 1
+        or any(
+            h.get("holders_stopped") or h.get("selftests") or h.get("hand_uis")
+            for h in homes_map.values() if isinstance(h, Mapping)
+        )
+    ):
+        for hpath, hinfo in homes_map.items():
+            if not isinstance(hinfo, Mapping):
+                continue
+            mgr = hinfo.get("manager") or "none"
+            inst = hinfo.get("installer") or "cluster"
+            status = "verified" if hinfo.get("verified") else "not verified"
+            parts = [f"manager={mgr}", f"installer={inst}", status]
+            if hinfo.get("holders_stopped"):
+                parts.append(f"holders_stopped={len(hinfo['holders_stopped'])}")
+            if hinfo.get("selftests"):
+                st_str = ",".join(
+                    f"{st.get('vendor')}{'-sub' if st.get('subcluster') else ''}:"
+                    f"{'pass' if st.get('passed') else 'fail'}"
+                    for st in hinfo["selftests"]
+                )
+                parts.append(f"selftests={st_str}")
+            if hinfo.get("hand_uis"):
+                pids = ",".join(str(u.get("pid")) for u in hinfo["hand_uis"])
+                parts.append(f"hand_ui_pids={pids}")
+            if hinfo.get("backup"):
+                parts.append(f"backup={hinfo['backup']}")
+            lines.append(f"  home {hpath}: {', '.join(parts)}")
     lines += [f"  note: {n}" for n in r.get("notes", [])]
     return "\n".join(lines)
 
@@ -1186,6 +1912,7 @@ def main(verb: str, argv: list[str]) -> int:
                                allow_schema_change=ns.allow_schema_change))
 
     return boundary.guarded(body, as_json, render)
+
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)

@@ -568,9 +568,45 @@ def test_the_report_prints_the_client_lead_line_and_footer(cluster_home, capsys)
                 "api_units": leadcost.API_UNIT}}}}, "transcripts": {}}
     main(["report", "--order", "o-1"])
     text = capsys.readouterr().out
-    assert "client lead: 1.5 calls" in text
-    assert "project lead (all orders): attributed 1.5 calls" in text
+    # a call split between orders is kept exactly in the JSON; the text shows a whole count
+    assert "client lead: ~2 calls" in text
+    assert "project lead (all orders): attributed ~2 calls" in text
     assert "unattributed 1 calls ~-" in text  # an unknown model is never priced
+
+
+def test_the_report_text_never_prints_a_fraction_of_a_call(cluster_home, capsys):
+    """A call of a session seen for three projects is split between them (1/3 each): the
+    JSON keeps 62.6667 exactly, the text shows ~63 calls, not "62.6667 calls" (#54 review)"""
+    from cluster.cli import main
+
+    conn = db.connect()
+    rows.order(conn, "o-1", state="running")
+    conn.close()
+    zero = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache_write_5m": 0,
+            "cache_write_1h": 0, "cache_write_unsplit": 0}
+    state = StateFile(cluster_home / "client")
+    with state.transaction() as data:
+        data["lead_usage"] = {"read_at": NOW, "orders": {"o-1": {"project": "p", "by_model": {
+            MODEL: {**zero, "api_units": 0}}, "sessions": [SID]}},
+            "ignored": {"p": {"by_model": {MODEL: {
+                **zero, "api_units": leadcost.API_UNIT * 188 // 3}}}},
+            "transcripts": {}}
+    main(["report", "--order", "o-1", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["client_lead_project"]["ignored"]["api_calls"] == 62.6667
+    main(["report", "--order", "o-1"])
+    text = capsys.readouterr().out
+    assert "other sessions naming no order (ignored) ~63 calls" in text
+    assert "62.6667" not in text
+
+
+@pytest.mark.parametrize(("v", "shown"), [
+    (None, "-"), (0, "0"), (3, "3"), (3.0, "3"), (1.5, "~2"), (2.5, "~3"), (62.6667, "~63"),
+    (0.3333, "<1"), (1234, "1234")])
+def test_a_call_count_is_shown_whole(v, shown):
+    from cluster import report
+
+    assert report.shown_calls(v) == shown
 
 
 def test_client_loop_children_record_nothing(monkeypatch, cluster_home, claude_home):
@@ -1107,3 +1143,49 @@ def test_every_call_read_is_in_exactly_one_reported_class(tmp_path, claude_home)
 def test_the_longest_registered_checkout_holding_the_cwd_wins(cwd, project, lead):
     checkouts = {"a": "/w/app", "b": "/w"}
     assert leadcost.is_lead({"cwd": cwd}, project, checkouts) is lead
+
+
+def _lead_line(terms, total, balanced=True):
+    from cluster import report
+
+    keys = ("attributed_to_orders", "unattributed", "other_sessions", "ignored", "uncounted")
+    overall: dict[str, Any] = {k: {"api_calls": v} for k, v in zip(keys, terms, strict=True)}
+    overall.update({"sum": {"api_calls": total}, "read": {"api_calls": total},
+                    "balanced": balanced})
+    r = {"orders": [], "since": NOW, "until": NOW, "project": None,
+         "prices": {"as_of": "2026-01-01"},
+         "reconciliation": {"cluster": {"overall": {"store": {"api_calls": 0},
+                                                    "sum_over_orders": {"api_calls": 0},
+                                                    "balanced": True}},
+                            "client_lead": {"overall": overall}, "projects": None},
+         "phase_aggregates": None}
+    [line] = [ln for ln in report.render_orders(r).splitlines()
+              if ln.startswith("client lead (all time)")]
+    return line
+
+
+def test_the_reconciliation_identity_shows_exact_shares():
+    """Rounded whole, three shares of 188/3 read `~63 + ~63 + ~63 = 188`: a false mismatch on
+    screen. The identity shows 2 decimals, and says when they cannot add up (#72 review)"""
+    third = 62.6667
+    line = _lead_line([0, 0, third, third, third], 188)
+    assert ("attributed 0 + unattributed 0 + other sessions 62.67 + ignored 62.67"
+            " + uncounted 62.67 = 188 calls (terms rounded); read 188") in line
+    assert "~" not in line and "NOT BALANCED" not in line
+    assert "(terms rounded)" not in _lead_line([0.5, 0.25, 1, 0, 0], 1.75)
+    assert "NOT BALANCED" in _lead_line([0.5, 0.25, 1, 0, 0], 1.75, balanced=False)
+
+
+def test_a_whole_number_identity_reads_as_before():
+    line = _lead_line([3, 1, 2, 0, 4], 10)
+    assert ("client lead (all time): attributed 3 + unattributed 1 + other sessions 2"
+            " + ignored 0 + uncounted 4 = 10 calls; read 10") == line
+
+
+@pytest.mark.parametrize(("v", "shown"), [
+    (None, "-"), (0, "0"), (3.0, "3"), (62.6667, "62.67"), (1.5, "1.5"), (0.004, "0"),
+    (1234, "1234")])
+def test_an_identity_call_count_is_exact_to_two_places(v, shown):
+    from cluster import report
+
+    assert report.exact_calls(v) == shown

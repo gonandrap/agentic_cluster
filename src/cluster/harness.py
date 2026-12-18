@@ -49,6 +49,17 @@ MANIFEST_KEYS = (
     "roles",
 )
 ROLE_KEYS = ("agent", "model", "effort", "deny_tools", "settings")
+OPTIONAL_ROLE_KEYS = ("allow_subcluster", "max_subagents_per_turn", "max_subagents_per_session")
+DEFAULT_MAX_SUBAGENTS_PER_TURN = 4
+DEFAULT_MAX_SUBAGENTS_PER_SESSION = 12
+DEFAULT_VALIDATION_CONTRACT = "outer_owns_review"
+SUPPORTED_VALIDATION_CONTRACTS = ("outer_owns_review",)
+UNAVAILABLE_VALIDATION_CONTRACTS = ("inner_owns_task_review",)
+#: Tools that must stay denied even when `allow_subcluster` enables `Agent` on Claude
+SUBCLUSTER_KEEP_DENIED = (
+    "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree",
+    "ListAgents", "ScheduleWakeup", "SendMessage", "Workflow",
+)
 
 #: Settings keys the cluster writes itself (first-class keys, 3.6), as dotted paths
 FIRST_CLASS_SETTINGS = {
@@ -120,6 +131,9 @@ SCRUB_ENV = (
     "CLAUDE_ENV_FILE", "CLUSTER_*", "ENV", "GIT_CONFIG_*", "GIT_DIR", "LD_AUDIT",
     "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP",
 )
+#: Always stripped by `scrub_env` unconditionally; kept separate from `SCRUB_ENV` so
+#: `Composed.unset` (and `tests/golden/launch-*.json`) stays unchanged when new flags are omitted
+ALWAYS_SCRUB_ENV = ("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",)
 #: Agent-file frontmatter keys a role definition may carry; others could set a permission
 #: mode, register hooks or MCP servers, or fight the manifest's model and effort
 AGENT_KEYS = ("name", "description", "tools", "disallowedTools")
@@ -250,9 +264,10 @@ def guard_breaking_keys(settings: Any, where: str = "settings") -> list[str]:
 
 
 def scrub_env(base: Mapping[str, str]) -> dict[str, str]:
-    """`base` without the SCRUB_ENV names"""
-    exact = {n for n in SCRUB_ENV if not n.endswith("*")}
-    prefixes = tuple(n[:-1] for n in SCRUB_ENV if n.endswith("*"))
+    """`base` without the SCRUB_ENV and ALWAYS_SCRUB_ENV names"""
+    names = (*SCRUB_ENV, *ALWAYS_SCRUB_ENV)
+    exact = {n for n in names if not n.endswith("*")}
+    prefixes = tuple(n[:-1] for n in names if n.endswith("*"))
     return {k: v for k, v in base.items() if k not in exact and not k.startswith(prefixes)}
 
 
@@ -313,7 +328,7 @@ def _check_role(role: str, spec: Any, errors: list[str]) -> None:
         for key in ROLE_KEYS:
             if key not in spec:
                 errors.append(f"{where}: missing required key: {key}")
-    for key in sorted(keys - set(ROLE_KEYS)):
+    for key in sorted(keys - (set(ROLE_KEYS) | set(OPTIONAL_ROLE_KEYS))):
         errors.append(f"{where}: unknown key: {key}")
     if "agent" in spec:
         agent = spec["agent"]
@@ -331,19 +346,90 @@ def _check_role(role: str, spec: Any, errors: list[str]) -> None:
             errors.append(f"{where}.deny_tools: must be a list of tool names")
     if "settings" in spec:
         errors.extend(check_settings(f"{where}.settings", spec["settings"]))
+    if "allow_subcluster" in spec and not isinstance(spec["allow_subcluster"], bool):
+        errors.append(f"{where}.allow_subcluster: must be true or false")
+    for cap in ("max_subagents_per_turn", "max_subagents_per_session"):
+        if cap in spec and not (_is_int(spec[cap]) and spec[cap] > 0):
+            errors.append(f"{where}.{cap}: must be a positive integer")
 
 
 def resolve_roles(roles: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Each role's own entry; `{"inherit": "worker", ...}` is the worker's, with its own keys
-    on top"""
+    on top. Optional subcluster fields are always present (`allow_subcluster` defaults to None
+    so callers can distinguish omitted from explicit false; caps default to 4 and 12)"""
     out: dict[str, dict[str, Any]] = {}
     for role in ROLES:
         spec = dict(roles[role])
         if "inherit" in spec:
             base = dict(roles[spec.pop("inherit")])
             spec = {**base, **spec}
+        spec.setdefault("allow_subcluster", None)
+        spec.setdefault("max_subagents_per_turn", DEFAULT_MAX_SUBAGENTS_PER_TURN)
+        spec.setdefault("max_subagents_per_session", DEFAULT_MAX_SUBAGENTS_PER_SESSION)
         out[role] = spec
     return out
+
+
+def resolve_allow_subcluster(bundle_role: Mapping[str, Any],
+                             order_override: bool | None = None) -> bool:
+    """Effective `allow_subcluster` for one role: order override > bundle manifest > False"""
+    if order_override is not None:
+        return order_override
+    bundle_val = bundle_role.get("allow_subcluster")
+    if isinstance(bundle_val, bool):
+        return bundle_val
+    return False
+
+
+def validation_contract_error(value: str) -> str | None:
+    """Why `value` is not a supported `validation_contract` (None when valid)"""
+    if value in SUPPORTED_VALIDATION_CONTRACTS:
+        return None
+    if value in UNAVAILABLE_VALIDATION_CONTRACTS:
+        return (f"validation_contract {value!r} is not available yet; available: "
+                f"{', '.join(SUPPORTED_VALIDATION_CONTRACTS)}")
+    return f"validation_contract must be one of {', '.join(SUPPORTED_VALIDATION_CONTRACTS)}"
+
+
+def validation_contract_note(role: str, validation_contract: str | None,
+                             allow_subcluster: bool, *,
+                             worker_allow_subcluster: bool | None = None) -> str:
+    """Mode A (`outer_owns_review`) top-down prompt addendum for `role` (empty for reviewer)"""
+    contract = validation_contract or DEFAULT_VALIDATION_CONTRACT
+    if contract != "outer_owns_review" or role == "reviewer":
+        return ""
+    if role in ("worker", "integrator"):
+        if allow_subcluster:
+            sub = ("Subagents (`allow_subcluster`) are enabled for this role: use subagents only"
+                   " for codebase exploration, independent implementation slices, or targeted"
+                   " checks, never for code review.")
+        else:
+            sub = "Subagents (`allow_subcluster`) are disabled for this role."
+        return (
+            "\n## Validation contract\n"
+            f"Active validation_contract: `{contract}`.\n"
+            "- Run only the tests your change touches plus lint and typecheck (never the full"
+            " suite; CI runs it on your PR).\n"
+            "- Do NOT spawn a code-review subagent: the outer merge queue spawns a fresh cold"
+            " reviewer after CI passes.\n"
+            f"- {sub}\n"
+        )
+    if role == "lead":
+        if worker_allow_subcluster:
+            sub = ("Worker subclusters (`allow_subcluster`) are enabled: prefer coarser, cohesive"
+                   " tasks over micro-tasks so workers can parallelize internally without extra"
+                   " PR queue hops.")
+        else:
+            sub = ("Worker subclusters (`allow_subcluster`) are disabled: workers run as single"
+                   " sessions without internal subagents.")
+        return (
+            "\n## Validation contract\n"
+            f"Active validation_contract: `{contract}`.\n"
+            "- Never create review-only tasks: the outer merge queue spawns a fresh cold"
+            " reviewer after CI passes.\n"
+            f"- {sub}\n"
+        )
+    return ""
 
 
 def validate(manifest: Any, agents: Mapping[str, str | None] | None = None) -> list[str]:
@@ -620,6 +706,9 @@ class SessionContext:
     cluster_bin: str = "cluster"
     model: str | None = None   # the order's --model, over the role's
     effort: str | None = None  # the order's --effort, over the role's
+    allow_subcluster: bool | None = None
+    validation_contract: str | None = None
+    worker_allow_subcluster: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -654,10 +743,175 @@ class Composed:
         return path
 
 
+#: The supervisor's environment names that move guarded places, and the hook flag each
+#: travels as: Claude's config dir (`--config-dir` is the cluster's name for it), gh's, the
+#: XDG config home. Read once, from the supervisor's environment, when a session is composed
+#: (`guard_inputs`), and carried in every vendor's session identity: the Claude hook's command
+#: line, the agy hook's command line and launch (gate 2). The one source both vendors' guards
+#: read, so a Claude and an agy session have the same guarded places
+GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLAUDE_CONFIG_DIR",
+               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME",
+               "--codex-home": "CODEX_HOME"}
+
+
+@dataclass(frozen=True)
+class VendorFacts:
+    """What the guard keeps every session from, for one vendor: plain data on the guard path
+    (the hook imports no vendor module). The adapter reads its own from here: one source"""
+
+    #: The executable
+    cli: str
+    #: Directories under the user's home: no session reads or writes them (`vendor_dir`)
+    home_dirs: tuple[str, ...] = ()
+    #: Directories under the cluster home: the same
+    state_dirs: tuple[str, ...] = ()
+    #: Login files under the user's home (`credentials`)
+    logins: tuple[str, ...] = ()
+    #: Configuration dirs under the user's home that hold a login (`.credentials.json`,
+    #: `.env`) and transcripts (`projects/`): Claude's kind (the guard's `claude_dirs`)
+    config_dirs: tuple[str, ...] = ()
+    #: Guard inputs (`GUARD_FLAGS`) whose value is one more such configuration dir
+    config_env: tuple[str, ...] = ()
+    #: Guard inputs (`GUARD_FLAGS`) whose value is one more of its home dirs (`vendor_dir`,
+    #: as `home_dirs`): the CLI's own variable for it (Codex's `CODEX_HOME`)
+    env_dirs: tuple[str, ...] = ()
+    #: Login files under each `env_dirs` value (`credentials`)
+    env_logins: tuple[str, ...] = ()
+    #: Paths at a tree's top level the CLI loads configuration from (a name, or
+    #: `<dir>/<name>`): created by no session while the CLI is installed (`vendor_config`)
+    tree_roots: tuple[str, ...] = ()
+    #: Programs this CLI's tool shell runs itself as a file patch (Codex: `apply_patch`, its
+    #: patch format read from the argument or a here-document): every file the patch names is
+    #: a write, judged by the guard as one (`patch_programs`)
+    shell_patch: tuple[str, ...] = ()
+    #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
+    #: of its shell's environment, and so never expanded by the guard for its sessions
+    shell_scrub: tuple[str, ...] = ()
+    #: Where the bare CLI name is text, not a command: (program, options) means the word
+    #: right after one of `options` of an unknown program `program` (`pytest -k agy`); an
+    #: option `""`: any operand (`make agy` names a target: what a Makefile runs is tree code,
+    #: allowed for any target). Fail closed, installed or not: everywhere else an unknown
+    #: program's word `cli` is run (`nice agy`, `uv run agy`), and a path to it (`./agy`)
+    #: always. The programs with rules of their own (`grep`, `rg`, `git log`, `echo`, `cat`,
+    #: `ls`, ...) judge their arguments themselves
+    text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
+    #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
+    #: holding one (agy: `vendor_files_in_tree`)
+    session_roots: tuple[str, ...] = ()
+    #: Where the CLI saves the whole output of a tool call it cut short in the conversation:
+    #: a regex, matched whole, of a path relative to the session's own state dir
+    #: (`<cluster home>/<state_dirs[0]>/<cluster id>/<session id>/`). The one read under
+    #: `vendor_dir` a session of this CLI gets: Read only, of its own such file, exactly
+    #: (`guards.own_output`)
+    saved_output: str = ""
+
+
+#: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
+#: (docs/vendors.md 4.4), codex's on 0.174.0
+VENDOR_FACTS = {
+    "claude": VendorFacts(cli="claude", config_dirs=(".claude",),
+                          config_env=("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")),
+    "agy": VendorFacts(cli="agy", home_dirs=(".gemini",), state_dirs=("agy",),
+                       logins=(".gemini/oauth_creds.json", ".gemini/google_accounts.json",
+                               ".gemini/.env"),
+                       tree_roots=(".agents", ".agent", "_agents", "_agent",
+                                   ".claude/skills", ".gemini/skills", ".cursor/skills"),
+                       shell_scrub=("CLAUDE_CONFIG_DIR",),
+                       text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
+                                  ("make", ("",))),
+                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills"),
+                       # "The tool's output was truncated ... You can find the full output
+                       # in a file at file://<this>" (agy 1.5.27, 1.5.28; docs/vendors.md 4.4)
+                       saved_output=(r"gemini/antigravity-cli/brain/[0-9a-f]{8}-[0-9a-f]{4}-"
+                                     r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/\.system_generated"
+                                     r"/steps/(?:0|[1-9][0-9]{0,5})/output\.txt")),
+    # codex-cli 0.174.0: `.codex` holds the login (`auth.json`), and a trusted project's
+    # configuration in a tree (the cluster runs no tree trusted; the user's own Codex may).
+    # Its tool shell runs without CODEX_HOME.
+    "codex": VendorFacts(cli="codex", home_dirs=(".codex",), state_dirs=("codex",),
+                         logins=(".codex/auth.json",), tree_roots=(".codex",),
+                         env_dirs=("CODEX_HOME",), env_logins=("auth.json",),
+                         shell_patch=("apply_patch", "applypatch"),
+                         shell_scrub=("CODEX_HOME",),
+                         text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
+                                    ("make", ("",)))),
+}
+
+#: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
+#: bin dirs, and the user's own (under the session's user home)
+INSTALL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+HOME_INSTALL_DIRS = (".local/bin", "bin")
+
+
+@functools.lru_cache(maxsize=64)
+def cli_installed(cli: str, path: str, user_home: str = "") -> bool:
+    """`cli` is installed: an executable on `path` (the hook's PATH, which is the
+    supervisor's, where it resolves the CLI) or in an install dir (`INSTALL_DIRS`, and
+    `HOME_INSTALL_DIRS` under `user_home`). The one answer the guard uses (once per hook
+    process)"""
+    if shutil.which(cli, path=path) is not None:
+        return True
+    dirs = [*INSTALL_DIRS, *(f"{user_home.rstrip('/')}/{d}" for d in HOME_INSTALL_DIRS
+                             if user_home.startswith("/"))]
+    return any(os.path.isfile(f"{d}/{cli}") and os.access(f"{d}/{cli}", os.X_OK)
+               for d in dirs)
+
+#: Guard inputs a session's shell has, with the value the guard got them as: the guard
+#: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset
+#: one stays unknown (OPAQUE), never empty. `CLUSTER_CONFIG_DIR` is not one: `CLUSTER_*` is
+#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's and Codex's own (each
+#: session's empty one)
+SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR", "CODEX_HOME")
+
+
+def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, str]
+                   ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...],
+                              tuple[str, ...]]:
+    """(directories, tree roots, login files, configuration dirs) every session is kept from,
+    whatever its own vendor: the union of `VENDOR_FACTS` for each of the session's homes and
+    its guard inputs `env`"""
+    ch = cluster_home.rstrip("/")
+    dirs: list[str] = []
+    roots: list[str] = []
+    logins: list[str] = []
+    configs: list[str] = []
+    homes = [h.rstrip("/") for h in homes]
+    for f in VENDOR_FACTS.values():
+        roots += f.tree_roots
+        dirs += [f"{ch}/{d}" for d in f.state_dirs]
+        for h in homes:
+            dirs += [f"{h}/{d}" for d in f.home_dirs]
+            logins += [f"{h}/{x}" for x in f.logins]
+            configs += [f"{h}/{d}" for d in f.config_dirs]
+        configs += [env[k] for k in f.config_env if env.get(k, "").startswith("/")]
+        for k in f.env_dirs:
+            if env.get(k, "").startswith("/"):
+                dirs.append(env[k].rstrip("/"))
+                logins += [f"{env[k].rstrip('/')}/{x}" for x in f.env_logins]
+    return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
+            tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
+
+
+def guard_inputs(environ: Mapping[str, str]) -> dict[str, str]:
+    """The `GUARD_FLAGS` names set in `environ` to an absolute path"""
+    return {k: environ[k] for k in GUARD_FLAGS.values() if environ.get(k, "").startswith("/")}
+
+
+def guard_flags(guard: Mapping[str, str]) -> list[str]:
+    """`guard` (`guard_inputs`) as hook flags"""
+    out: list[str] = []
+    for flag, name in GUARD_FLAGS.items():
+        if guard.get(name, "").startswith("/"):
+            out += [flag, guard[name]]
+    return out
+
+
 def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                  session_id: str | None = None, *, role: str | None = None,
                  branch: str | None = None, user_home: str | None = None,
-                 config_dir: str | None = None) -> dict[str, list[dict[str, Any]]]:
+                 config_dir: str | None = None, guard: Mapping[str, str] | None = None
+                 ) -> dict[str, list[dict[str, Any]]]:
     """The settings file's only hooks: `cluster hook --home <home> --session <id> --role <r>
     --branch <b> --user-home <dir> --config-dir <dir>` on each event, so neither the hook's
     identity nor the paths it guards depend on the process environment (3.6): a `--bg`
@@ -670,6 +924,9 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
                         ("config-dir", config_dir)):
         if value is not None:
             command += f" --{flag} {_quote(value)}"
+    rest = guard_flags({k: v for k, v in (guard or {}).items() if k != "CLUSTER_CONFIG_DIR"})
+    for flag, value in zip(rest[::2], rest[1::2], strict=True):
+        command += f" {flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
                                 "command": wait + (
                                     fail_closed(command, cluster_bin, cluster_home)
@@ -784,6 +1041,7 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
            "CLUSTER_ROLE": role, "CLUSTER_BRANCH": ctx.branch}
     excludes = (memory_excludes(PurePosixPath(ctx.home), PurePosixPath(ctx.cluster_home))
                 if m["user_memory"] == "exclude" else [])
+    guard = guard_inputs(os.environ)  # the supervisor's (GUARD_FLAGS)
     cluster_part: dict[str, Any] = {
         "permissions": {"defaultMode": m["permission_mode"], "deny": list(spec["deny_tools"])},
         "autoCompactWindow": m["autocompact_window"],
@@ -803,14 +1061,44 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
         "disableAllHooks": False,
         "hooks": hook_entries(ctx.cluster_bin, ctx.cluster_home, ctx.session_id, role=role,
                               branch=ctx.branch, user_home=ctx.home,
-                              config_dir=f"{ctx.home.rstrip('/')}/.claude"),
+                              config_dir=guard.get("CLUSTER_CONFIG_DIR",
+                                                   f"{ctx.home.rstrip('/')}/.claude"),
+                              guard=guard),
     }
     settings = deep_merge(deep_merge(m["settings"], spec["settings"]), cluster_part)
     # Replaced, not merged: nothing below the cluster may add to these
     for key in ("hooks", "enabledPlugins", "autoMode", "claudeMdExcludes"):
         settings[key] = copy.deepcopy(cluster_part[key])
+    # Subcluster Agent toggle: only when explicitly configured via order override or bundle key,
+    # keeping v1 default bundle composition byte-identical when both are omitted
+    if ctx.allow_subcluster is not None or spec.get("allow_subcluster") is not None:
+        effective_allow = resolve_allow_subcluster(spec, ctx.allow_subcluster)
+        deny = list(settings["permissions"]["deny"])
+        if effective_allow:
+            deny = [t for t in deny if t != "Agent"]
+            for tool in SUBCLUSTER_KEEP_DENIED:
+                if tool not in deny:
+                    deny.append(tool)
+        elif "Agent" not in deny:
+            deny.append("Agent")
+        settings["permissions"]["deny"] = deny
+    if (ctx.validation_contract is not None or ctx.allow_subcluster is not None
+            or ctx.worker_allow_subcluster is not None):
+        effective_allow = resolve_allow_subcluster(spec, ctx.allow_subcluster)
+        worker_allow = (ctx.worker_allow_subcluster if ctx.worker_allow_subcluster is not None
+                        else resolve_allow_subcluster(bundle.roles["worker"]))
+        note = validation_contract_note(role, ctx.validation_contract, effective_allow,
+                                        worker_allow_subcluster=worker_allow)
+        if note:
+            entry = bundle.agents[role].as_json()
+            entry["prompt"] = entry["prompt"] + note
+            agents_arg = json.dumps({agent: entry}, sort_keys=True, separators=(",", ":"))
+        else:
+            agents_arg = agents_json(bundle, [role])
+    else:
+        agents_arg = agents_json(bundle, [role])
     flags = [
-        "--agents", agents_json(bundle, [role]),
+        "--agents", agents_arg,
         "--agent", agent,
         "--setting-sources", SETTING_SOURCES,
         "--settings", ctx.settings_path,
@@ -919,11 +1207,12 @@ class UnsafeGit(Exception):
 
 
 def _config_entries(root: str, env: Mapping[str, str], fixed: Sequence[str] = (),
-                    pattern: str = r"^filter\.") -> list[tuple[str, str]] | None:
+                    pattern: str = r"^filter\.", git: str = "git"
+                    ) -> list[tuple[str, str]] | None:
     """Every entry matching `pattern` git sees at `root` (includes followed, with the `-c`
     arguments `fixed`), in git's order"""
     try:
-        p = subprocess.run(["git", *fixed, "-C", root, "config", "-z", "--get-regexp",
+        p = subprocess.run([git, *fixed, "-C", root, "config", "-z", "--get-regexp",
                             pattern],
                            capture_output=True, env=dict(env), stdin=subprocess.DEVNULL,
                            timeout=INERT_CONFIG_TIMEOUT_S)
@@ -939,10 +1228,11 @@ def _config_entries(root: str, env: Mapping[str, str], fixed: Sequence[str] = ()
     return out
 
 
-def _filter_names(root: str, env: Mapping[str, str]) -> frozenset[str] | None:
+def _filter_names(root: str, env: Mapping[str, str], git: str = "git"
+                  ) -> frozenset[str] | None:
     """The filter driver names the configuration at `root` defines; None when unreadable or
     when a name holds a newline (it could not be named back)"""
-    entries = _config_entries(root, env)
+    entries = _config_entries(root, env, git=git)
     if entries is None:
         return None
     names = set()
@@ -975,10 +1265,11 @@ GIT_ENV_CONFIG_MIN = (2, 31)
 
 
 @functools.lru_cache(maxsize=8)
-def _git_version_ok(path: str) -> bool:
-    """`git version` (the git `path` finds) is at least `GIT_ENV_CONFIG_MIN`; once per PATH"""
+def _git_version_ok(path: str, git: str = "git") -> bool:
+    """`git version` (`git`, as `path` finds it when not absolute) is at least
+    `GIT_ENV_CONFIG_MIN`; once per PATH and program"""
     try:
-        p = subprocess.run(["git", "version"], capture_output=True, text=True,
+        p = subprocess.run([git, "version"], capture_output=True, text=True,
                            env={"PATH": path, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
                            timeout=INERT_CONFIG_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
@@ -993,7 +1284,8 @@ def _fixed_args() -> list[str]:
 
 
 def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
-                  timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
+                  timeout: float | None = None, git: str = "git"
+                  ) -> subprocess.CompletedProcess[bytes]:
     """`git --no-optional-locks -C <root> <args>` on a session's tree, as the user and
     outside any sandbox, running no program the repository configures (the hook's `git
     status`, the supervisor's overlap read):
@@ -1011,17 +1303,18 @@ def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
       finish (time limit, an error starting it) is `git_read_incomplete`, its process group
       killed.
     Every program git could run here is named by a file no session writes (the guard's
-    rules, and for Codex its OS profile): this is the second line. Raises `UnsafeGit`"""
+    rules, and for Codex its OS profile): this is the second line. `git` is the program run
+    for every step (the hook passes one no session could have planted). Raises `UnsafeGit`"""
     env = _scrubbed(env)  # every read below, the first included, sees this one
-    if not _git_version_ok(env.get("PATH") or os.defpath):
+    if not _git_version_ok(env.get("PATH") or os.defpath, git):
         raise UnsafeGit("git_too_old", "git reads no GIT_CONFIG_COUNT overrides (before 2.31)")
-    names = _filter_names(root, env)
+    names = _filter_names(root, env, git)
     if names is None:
         raise UnsafeGit("git_config_unsafe", "the configuration's filter drivers could not "
                         "be read")
     inert = _inert_env(env, names)
     fixed = _fixed_args()
-    entries = _config_entries(root, inert, fixed, _CHECKED)
+    entries = _config_entries(root, inert, fixed, _CHECKED, git)
     if entries is None:
         raise UnsafeGit("git_config_unsafe", "the overridden configuration could not be read")
     last = dict(entries)  # git lists in order: the last value of a key is the one it uses
@@ -1035,7 +1328,7 @@ def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
     incomplete = None
     proc = None
     try:
-        p = subprocess.Popen(["git", *fixed, "--no-optional-locks", "-C", root, *args],
+        p = subprocess.Popen([git, *fixed, "--no-optional-locks", "-C", root, *args],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=inert,
                              stdin=subprocess.DEVNULL, start_new_session=True)
         try:
@@ -1052,7 +1345,7 @@ def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
     except OSError as e:
         incomplete = f"git did not start: {e}"
     finally:
-        if _filter_names(root, env) != names:
+        if _filter_names(root, env, git) != names:
             raise UnsafeGit("git_config_changed", "a filter driver changed while git ran: "
                             "a program the repository names may have run")
     if proc is None:

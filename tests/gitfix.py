@@ -1,19 +1,32 @@
 """Local bare remotes and orders for the clone, worktree and pre-push tests"""
 
+import os
 import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 from cluster import clones, db
 
 ID = ["-c", "user.name=test", "-c", "user.email=test", "-c", "commit.gpgsign=false",
       "-c", "init.defaultBranch=unused-default"]
+_GIT_CONFIG_DROP = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+_GIT_CONFIG_DROP_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def clean_git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Caller env less injected `GIT_CONFIG_*` overrides (`queuestate.test_env()` sets
+    `remote.origin.pushurl` to block outer-repo pushes; local bare remotes must still push)"""
+    src = os.environ if base is None else base
+    return {k: v for k, v in src.items()
+            if k not in _GIT_CONFIG_DROP and not k.startswith(_GIT_CONFIG_DROP_PREFIXES)}
 
 
 def git(*args: str, cwd: Path | str | None = None,
         check: bool = True) -> subprocess.CompletedProcess[str]:
-    p = subprocess.run(["git", *ID, *args], cwd=cwd, capture_output=True, text=True)
+    p = subprocess.run(["git", *ID, *args], cwd=cwd, env=clean_git_env(),
+                       capture_output=True, text=True)
     if check and p.returncode != 0:
         raise AssertionError(f"git {' '.join(args)}: {p.stderr}")
     return p
@@ -60,10 +73,11 @@ def new_cluster(conn: sqlite3.Connection, tmp_path: Path, default: str = "trunk"
 
 
 def order(conn: sqlite3.Connection, order_id: str = "o-1", cluster_id: str = "k-0000000a",
-          state: str = "starting", repo: str = "acme/app", default: str = "trunk") -> None:
+          state: str = "starting", repo: str = "acme/app", default: str = "trunk",
+          experiment_id: str | None = None, base_sha: str | None = None) -> None:
     with db.write(conn):
         conn.execute(
             "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
-            " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
-            " VALUES (?, ?, 'h', 'p', ?, 'work', 't', 'b', 45, ?, ?, 1, 1)",
-            (order_id, cluster_id, repo, default, state))
+            " brief, ci_timeout_min, default_branch, state, experiment_id, base_sha, created_at,"
+            " updated_at) VALUES (?, ?, 'h', 'p', ?, 'work', 't', 'b', 45, ?, ?, ?, ?, 1, 1)",
+            (order_id, cluster_id, repo, default, state, experiment_id, base_sha))

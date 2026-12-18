@@ -317,7 +317,9 @@ def _golden(name: str, data) -> None:
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_compose_snapshot(role):
+def test_compose_snapshot(role, monkeypatch):
+    for var in harness.GUARD_FLAGS.values():  # the golden files hold no machine's paths
+        monkeypatch.delenv(var, raising=False)
     bundle = harness.load_default()
     out = harness.compose(bundle, role, ctx(role))
     assert out.settings_text == json.dumps(out.settings, indent=2, sort_keys=True) + "\n"
@@ -332,7 +334,9 @@ def test_compose_snapshot(role):
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_compose_invariants(role):
+def test_compose_invariants(role, monkeypatch):
+    for var in harness.GUARD_FLAGS.values():  # the golden files hold no machine's paths
+        monkeypatch.delenv(var, raising=False)
     m = manifest()
     out = harness.compose(harness.load_default(), role, ctx(role))
     s = out.settings
@@ -663,3 +667,142 @@ def test_the_pretooluse_command_fails_closed_when_the_binary_is_gone(tmp_path):
     assert p.returncode == 2 and "could not run or decide (exit 127)" in p.stderr
     assert _run_hook(entries, "PostToolUse").returncode == 127
     assert _run_hook(entries, "Stop").returncode == 127
+
+
+# -- subclusters, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS scrub, and Mode A prompts
+
+
+def test_role_subcluster_and_caps_manifest_validation(tmp_path):
+    m = manifest()
+    m["roles"]["worker"]["allow_subcluster"] = True
+    m["roles"]["worker"]["max_subagents_per_turn"] = 3
+    m["roles"]["worker"]["max_subagents_per_session"] = 10
+    assert harness.validate(m) == []
+    bundle = harness.load(bundle_copy(tmp_path, lambda d: d["roles"]["worker"].update(
+        allow_subcluster=True, max_subagents_per_turn=3, max_subagents_per_session=10)))
+    assert bundle.roles["worker"]["allow_subcluster"] is True
+    assert bundle.roles["worker"]["max_subagents_per_turn"] == 3
+    assert bundle.roles["worker"]["max_subagents_per_session"] == 10
+    # integrator inherits from worker
+    assert bundle.roles["integrator"]["allow_subcluster"] is True
+    assert bundle.roles["integrator"]["max_subagents_per_turn"] == 3
+    assert bundle.roles["integrator"]["max_subagents_per_session"] == 10
+    # default bundle leaves allow_subcluster None and defaults caps to 4 and 12
+    default = harness.load_default()
+    for role in ROLES:
+        assert default.roles[role]["allow_subcluster"] is None
+        assert default.roles[role]["max_subagents_per_turn"] == 4
+        assert default.roles[role]["max_subagents_per_session"] == 12
+
+
+@pytest.mark.parametrize("key, value, needle", [
+    ("allow_subcluster", "true", "roles.worker.allow_subcluster: must be true or false"),
+    ("allow_subcluster", 1, "roles.worker.allow_subcluster: must be true or false"),
+    ("max_subagents_per_turn", 0,
+     "roles.worker.max_subagents_per_turn: must be a positive integer"),
+    ("max_subagents_per_turn", -1,
+     "roles.worker.max_subagents_per_turn: must be a positive integer"),
+    ("max_subagents_per_turn", True,
+     "roles.worker.max_subagents_per_turn: must be a positive integer"),
+    ("max_subagents_per_session", 0,
+     "roles.worker.max_subagents_per_session: must be a positive integer"),
+    ("max_subagents_per_session", False,
+     "roles.worker.max_subagents_per_session: must be a positive integer"),
+    ("max_subagents_per_session", "12",
+     "roles.worker.max_subagents_per_session: must be a positive integer"),
+])
+def test_bad_subcluster_role_keys_rejected(key, value, needle, tmp_path):
+    m = manifest()
+    m["roles"]["worker"][key] = value
+    assert needle in harness.validate(m)
+    with pytest.raises(BundleError):
+        harness.load(bundle_copy(tmp_path, lambda d: d["roles"]["worker"].__setitem__(key, value)))
+
+
+def test_resolve_allow_subcluster_precedence():
+    assert harness.resolve_allow_subcluster({"allow_subcluster": None}, None) is False
+    assert harness.resolve_allow_subcluster({"allow_subcluster": True}, None) is True
+    assert harness.resolve_allow_subcluster({"allow_subcluster": True}, False) is False
+    assert harness.resolve_allow_subcluster({"allow_subcluster": False}, True) is True
+
+
+def test_claude_agent_deny_toggle_for_subclusters(tmp_path):
+    default = harness.load_default()
+    # Explicit False adds Agent to worker deny list
+    w_off = harness.compose(default, "worker", ctx("worker", allow_subcluster=False))
+    assert "Agent" in w_off.settings["permissions"]["deny"]
+    # Explicit True removes Agent even for lead (which denies Agent in default bundle)
+    l_on = harness.compose(default, "lead", ctx("lead", allow_subcluster=True))
+    deny = set(l_on.settings["permissions"]["deny"])
+    assert "Agent" not in deny
+    assert set(harness.SUBCLUSTER_KEEP_DENIED) <= deny
+    # Bundle-level allow_subcluster=False adds Agent; order True overrides it
+    bundle_off = harness.load(bundle_copy(
+        tmp_path / "off", lambda d: d["roles"]["worker"].update(allow_subcluster=False)))
+    assert "Agent" in harness.compose(bundle_off, "worker", ctx("worker")).settings[
+        "permissions"]["deny"]
+    assert "Agent" not in harness.compose(
+        bundle_off, "worker", ctx("worker", allow_subcluster=True)
+    ).settings["permissions"]["deny"]
+    # Bundle-level allow_subcluster=True removes Agent; order False overrides it
+    bundle_on = harness.load(bundle_copy(
+        tmp_path / "on", lambda d: d["roles"]["lead"].update(allow_subcluster=True)))
+    assert "Agent" not in harness.compose(bundle_on, "lead", ctx("lead")).settings[
+        "permissions"]["deny"]
+    assert "Agent" in harness.compose(
+        bundle_on, "lead", ctx("lead", allow_subcluster=False)
+    ).settings["permissions"]["deny"]
+
+
+def test_scrub_env_strips_experimental_agent_teams():
+    env = {"PATH": "/usr/bin", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
+           "CLAUDE_CODE_SIMPLE": "1"}
+    scrubbed = harness.scrub_env(env)
+    assert scrubbed == {"PATH": "/usr/bin"}
+    assert "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" not in scrubbed
+
+
+def test_mode_a_validation_contract_note_in_composed_prompts():
+    from cluster.vendors import agy
+
+    bundle = harness.load_default()
+    # Worker with subagents enabled
+    w = harness.compose(bundle, "worker", ctx("worker", validation_contract="outer_owns_review",
+                                              allow_subcluster=True))
+    w_prompt = json.loads(w.flags[w.flags.index("--agents") + 1])["cluster-worker"]["prompt"]
+    assert "outer_owns_review" in w_prompt
+    assert "Do NOT spawn a code-review subagent" in w_prompt
+    assert "enabled for this role" in w_prompt
+    # Integrator with subagents disabled
+    i = harness.compose(bundle, "integrator",
+                        ctx("integrator", validation_contract="outer_owns_review",
+                            allow_subcluster=False))
+    i_prompt = json.loads(i.flags[i.flags.index("--agents") + 1])["cluster-integrator"]["prompt"]
+    assert "outer_owns_review" in i_prompt
+    assert "disabled for this role" in i_prompt
+    # Lead with worker subclusters enabled vs disabled
+    l_on = harness.compose(bundle, "lead", ctx("lead", validation_contract="outer_owns_review",
+                                               allow_subcluster=False,
+                                               worker_allow_subcluster=True))
+    l_on_prompt = json.loads(l_on.flags[l_on.flags.index("--agents") + 1])["cluster-lead"]["prompt"]
+    assert "outer_owns_review" in l_on_prompt
+    assert "Never create review-only tasks" in l_on_prompt
+    assert "prefer coarser, cohesive tasks" in l_on_prompt
+    l_off = harness.compose(bundle, "lead", ctx("lead", validation_contract="outer_owns_review",
+                                                allow_subcluster=False,
+                                                worker_allow_subcluster=False))
+    l_off_prompt = json.loads(
+        l_off.flags[l_off.flags.index("--agents") + 1])["cluster-lead"]["prompt"]
+    assert "Worker subclusters (`allow_subcluster`) are disabled" in l_off_prompt
+    # Reviewer prompt is untouched
+    r = harness.compose(bundle, "reviewer", ctx("reviewer",
+                                                validation_contract="outer_owns_review",
+                                                allow_subcluster=False))
+    r_prompt = json.loads(r.flags[r.flags.index("--agents") + 1])["cluster-reviewer"]["prompt"]
+    assert r_prompt == bundle.agents["reviewer"].prompt
+    # Agy compose also appends Mode A note when validation_contract is set
+    agy_out = agy.VENDOR.compose(bundle, "worker",
+                                 ctx("worker", validation_contract="outer_owns_review",
+                                     allow_subcluster=True))
+    assert "outer_owns_review" in agy_out.settings["system_prompt"]
+    assert "Do NOT spawn a code-review subagent" in agy_out.settings["system_prompt"]

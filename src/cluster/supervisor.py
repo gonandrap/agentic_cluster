@@ -24,7 +24,8 @@ Stages, in tick order (what each calls outside the store in brackets):
 - `lost`: a lost worker respawned with what was done, up to a cap; a lost lead replaced with
   a handover from the records (`git log`, `claude --bg`).
 - `questions`: `questions.tick`.
-- `answers`: a parked worker's answer by resume, then delivered (`claude --resume`).
+- `answers`: an idle or parked asker's answer by resume (unless a fresh `cluster wait` will
+  deliver it), then delivered (`claude --resume`).
 - `reopen`: a lead's reopen of a merged task: its resting worker's branch refreshed onto the
   integration head, the request mailed with what moved, the same session resumed (`git`,
   `claude --resume`); a worker that cannot be resumed gives the reopen up (`reopen`). A
@@ -73,6 +74,8 @@ command every session runs names it) and runs the hook self-test (`adapter.hook_
 either failing, it refuses to run. The `selftest` stage runs it again every
 `Config.selftest_every_s` (every tick while it fails): a failure pauses every live order with
 reason `guard_unavailable` (and a `guard_unavailable` event), a pass lifts those pauses.
+The `verification` stage does the same for a vendor's own check (agy's self-test) of an order
+whose session start found no verdict yet (`agy_verifying`, `stage_verification`).
 The safety fuse (`fuse` stage, `Config.max_sessions_per_order` and `Config.max_hours`) pauses
 an order with reason `ceiling` past either total; the spawn path itself refuses a new session
 past it (`adapter.fuse_blocks`), so no later stage of the same tick overshoots.
@@ -114,6 +117,7 @@ from . import (
     questions,
     queue,
     redrive,
+    registry,
     reopen,
     roster,
     sessions,
@@ -127,6 +131,7 @@ from . import commands_apply as capply
 from . import queuestate as qs
 from .adapter import (
     ENV_FAILURES,
+    UNCOUNTED_LOSSES,
     Runtime,
     SessionsAdapter,
     clear_limit,
@@ -140,9 +145,10 @@ from .adapter import (
 )
 from .errors import Busy, VerbError
 from .lead_verbs import task_overrides
-from .orders import order_row
+from .orders import order_row, order_uses_subcluster
 
-STAGES = ("commands", "limits", "selftest", "fuse", "hold", "starting", "guards", "reconcile",
+STAGES = ("commands", "limits", "selftest", "verification", "fuse", "hold", "starting",
+          "guards", "pauses", "reconcile",
           "lost", "questions", "answers", "reopen", "mail", "unpause", "turns", "subagents",
           "redrive",
           "stalled", "graph", "tasks", "queue", "cleanup")
@@ -160,11 +166,17 @@ NON_TERMINAL_ORDER = ("held", "starting", "running", "paused", "finishing", "rea
 WORKER_ROLES = ("worker",)
 #: The pause (and event) of a failed periodic hook self-test; lifted when it passes again
 GUARD_UNAVAILABLE = "guard_unavailable"
+#: A vendor's session start found no verdict of its check (agy's self-test: a guard change, an
+#: agy update) and paused the order for good (`agy_unverified`); while that verdict is to come
+#: the pause is this one, which the supervisor lifts on a pass (`stage_verification`)
+UNVERIFIED, SUBCLUSTER_UNVERIFIED, VERIFYING = (
+    "agy_unverified", "agy_subcluster_unverified", "agy_verifying",
+)
 #: The pause `supervisor stop-all` records: only the client's `resume` lifts it
 CLIENT_STOP = "client_stop"
 #: VerbError codes of `setup_clone` that no retry fixes: the order fails with the code
 SETUP_FATAL = ("bad_tracked_settings", "default_branch_mismatch", "clone_mismatch",
-               "no_default_branch", "bad_args")
+               "no_default_branch", "bad_base_sha", "bad_args")
 UNPAUSED = "The cluster was paused and is running again; continue where you were."
 NUDGE = ("The supervisor has seen no activity from you for {minutes} minutes. If you are "
          "stuck, ask (`cluster ask`); if you are done, deliver or end your turn.")
@@ -231,6 +243,9 @@ class Config:
     subagent_file_cap: int = subagents.FILE_CAP
     blocked_s: float = sessions.BLOCKED_WINDOW_S
     lead_unread_s: float = 600.0
+    #: A lead with no background `cluster wait` (agy) is woken for waiting items after this,
+    #: doubled after each wake that left the same items unread, up to `lead_unread_s`
+    lead_wake_floor_s: float = 30.0
     #: Transient setup failures (git) before a `starting` order fails
     setup_retries: int = 3
     #: The safety fuse (a runaway brake on totals, not a cap on parallel agents): sessions
@@ -498,6 +513,65 @@ class Supervisor:
             paused.append(o["order_id"])
         return paused
 
+    # -- a vendor's own check (agy: its self-test) for an order that waits on it
+
+    def _verify_order(self, v: vendors.Vendor, o: sqlite3.Row, env: Mapping[str, str], *,
+                      start: bool) -> tuple[str, str | None, str]:
+        """Run base verification and, when `o` resolves any role to `allow_subcluster = True`,
+        subcluster verification too. Returns `(status, why, fail_rule)`."""
+        status, why = v.verification(env, start=start)
+        if status != "passed":
+            return status, why, f"{v.name}_unverified"
+        if order_uses_subcluster(o, self.rt.home):
+            sub_status, sub_why = v.verification(env, start=start, subcluster=True)
+            if sub_status != "passed":
+                return sub_status, sub_why, f"{v.name}_subcluster_unverified"
+        return "passed", None, f"{v.name}_unverified"
+
+    def stage_verification(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """A session start that finds no verdict of its vendor's check (agy's self-test: a
+        guard change, an agy update, of a running order) pauses the order for good
+        (`agy_unverified` / `agy_subcluster_unverified`), and only `_start` starts the check,
+        for `starting` orders. So each such pause is looked at once (its `since`): when the
+        verdict is still to come (`pending`), the pause becomes `agy_verifying`. That one waits
+        for the check, started here in the background (`verification(start=True)`: one at a
+        time, never twice, a retry only when due): a pass lifts it (`agy_verified`), a failure
+        pauses the order for good (`agy_unverified` / `agy_subcluster_unverified`, one
+        `guard_refused` event naming why). A pause for a failure known when it was made is left
+        to `cluster resume`; nothing starts while either lasts"""
+        env = os.environ if self.rt.env is None else self.rt.env
+        out: dict[str, Any] = {}
+        for o in _orders(conn, NON_TERMINAL_ORDER):
+            oid, reason = o["order_id"], capply.pause_reason(conn, o)
+            v = vendors.for_teardown(o)
+            if v is None or reason not in (UNVERIFIED, SUBCLUSTER_UNVERIFIED, VERIFYING):
+                continue
+            seen = capply.verification_key(oid)
+            if reason in (UNVERIFIED, SUBCLUSTER_UNVERIFIED):
+                h = capply.hold(conn, oid)
+                since = h.get("at") if h is not None else o["paused_at"]
+                if since is not None and qs.get(conn, seen) == since:
+                    continue  # looked at already: the client's `resume` lifts it
+                if not capply.was_pending_unverified(conn, oid):
+                    with db.write(conn):
+                        qs.put(conn, seen, since)
+                    continue
+                status, why, rule = self._verify_order(v, o, env, start=self._guard_ok)
+                with db.write(conn):
+                    qs.put(conn, seen, since)
+                    capply.set_pause_reason(conn, order_row(conn, oid), VERIFYING, now)
+            else:
+                status, why, rule = self._verify_order(v, o, env, start=self._guard_ok)
+            if status == "pending":
+                out[oid] = "waiting_verification"
+            elif status != "passed":
+                out[oid] = self._unverified(conn, oid, rule, why or status, now)
+            elif self._guard_ok:  # a failing hook self-test keeps every order paused
+                with db.write(conn):
+                    capply.resume_order(conn, order_row(conn, oid), "agy_verified", now)
+                out[oid] = "resumed"
+        return out
+
     # -- starting
 
     def ensure_selftest(self) -> dict[str, Any]:
@@ -521,6 +595,16 @@ class Supervisor:
         oid = o["order_id"]
         if limited(conn, oid, now):
             return "waiting_limit"
+        v = vendors.for_teardown(o)
+        if v is not None:
+            # the vendor's own check (agy: its self-test), never run inside a session's start:
+            # started in the background, the order waits; a failure pauses it
+            status, why, rule = self._verify_order(
+                v, o, os.environ if self.rt.env is None else self.rt.env, start=True)
+            if status == "pending":
+                return "waiting_verification"
+            if status != "passed":
+                return self._unverified(conn, oid, rule, why or status, now)
         attempts_key = _key(oid, "setup")
         try:
             clones.setup_clone(conn, oid, self.config.source(o), config=self.rt.claude_config,
@@ -552,6 +636,12 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
+                if (exc.code in (UNVERIFIED, SUBCLUSTER_UNVERIFIED)
+                        or capply.is_paused(conn, order_row(conn, oid))):
+                    # the holder's own check failed and paused the order: no start is spent
+                    return {"paused": exc.code}
+                if self.stage_pauses(conn, now) and capply.is_paused(conn, order_row(conn, oid)):
+                    return {"paused": exc.code}
                 held = note_start_failure(conn, oid, exc.code, exc.detail, now)
                 if held is not None:
                     return {"limit": held["code"], "until": held["until"]}
@@ -564,6 +654,20 @@ class Supervisor:
                                     now=now)
             qs.put(conn, attempts_key, None)
         return {"running": lead}
+
+    def _unverified(self, conn: sqlite3.Connection, oid: str, rule: str, detail: str,
+                    now: float) -> dict[str, Any]:
+        """The order pauses for good (`rule`), with one `guard_refused` event naming why, as a
+        holder's own pause does; `cluster resume` starts it again (a new verdict is checked)"""
+        with db.write(conn):
+            if capply.pause_for_good(conn, order_row(conn, oid), rule, now):
+                h = capply.hold(conn, oid)
+                since = h.get("at") if h is not None else order_row(conn, oid)["paused_at"]
+                qs.put(conn, capply.verification_key(oid), since)
+                events.append_for_order(conn, "guard_refused", oid, ts=now, failure_id=None,
+                                        session_id=None, rule=rule, tool=None,
+                                        detail=detail[:300])
+        return {"paused": rule, "detail": detail[:200]}
 
     def _lead_start_failed(self, conn: sqlite3.Connection, oid: str, code: str,
                            now: float) -> dict[str, Any]:
@@ -634,19 +738,54 @@ class Supervisor:
             return {"paused": "guard_tampered", "repairs": n}
         return {"repairs": n} if n else None
 
+    def stage_pauses(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
+        """A pause a session's own process recorded and could not make (agy's holder: the
+        store was busy past its retries, or it was killed between the record and the pause):
+        made here, for good, with the same `guard_refused` event, before `lost` could replace
+        the session. Read before the session's directory can be removed"""
+        env = os.environ if self.rt.env is None else self.rt.env
+        out: dict[str, Any] = {}
+        for name in vendors.names():
+            v = vendors.get(name)
+            for short_id, session_id, reason, detail, fid in v.pending_pauses(env):
+                row = conn.execute("SELECT s.session_id, s.order_id, o.state FROM sessions s"
+                                   " JOIN orders o ON o.order_id = s.order_id WHERE"
+                                   " s.session_id = ?", (session_id,)).fetchone()
+                # the holder's pause committed before it was killed (no `pause_done`): its
+                # event names the failure, and the pause is not made again
+                done = row is not None and conn.execute(
+                    "SELECT 1 FROM events WHERE order_id = ? AND type = 'guard_refused' AND"
+                    " json_extract(payload, '$.failure_id') = ? LIMIT 1",
+                    (row["order_id"], fid)).fetchone() is not None
+                if row is not None and row["state"] in NON_TERMINAL_ORDER and not done:
+                    with db.write(conn):
+                        # one event per pause made: a pause the holder made before it was
+                        # killed (no `pause_done` yet) changes nothing here, and adds nothing
+                        paused = capply.pause_for_good(conn, order_row(conn, row["order_id"]),
+                                                       reason, now)
+                        if paused:
+                            events.append_for_order(conn, "guard_refused", row["order_id"],
+                                                    ts=now, failure_id=fid,
+                                                    session_id=row["session_id"],
+                                                    rule=reason, tool=None, detail=detail[:300])
+                    if paused:
+                        out[row["order_id"]] = {"paused": reason, "session": row["session_id"]}
+                v.pause_taken(short_id, env)
+        return out
+
     def _pause(self, conn: sqlite3.Connection, oid: str, reason: str, now: float) -> bool:
         with db.write(conn):
             return capply.pause_order(conn, order_row(conn, oid), reason, now) is not None
 
     # -- reconcile, agents
 
-    def _read_roster(self) -> list[roster.Row]:
+    def _read_roster(self, conn: sqlite3.Connection) -> list[roster.Row]:
         if self._roster is None:
-            self._roster = sessions.read_roster(self.rt.env)
+            self._roster = sessions.read_roster(self.rt.env, conn)
         return self._roster
 
     def stage_reconcile(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        rows = self._read_roster()
+        rows = self._read_roster(conn)
         out: dict[str, Any] = {}
         marks = ",".join("?" * len(handover.LIVE_SESSION))
         omarks = ",".join("?" * len(NON_TERMINAL_ORDER))
@@ -731,7 +870,7 @@ class Supervisor:
                             " ORDER BY created_at DESC, rowid DESC LIMIT 1", (oid,)).fetchone()
         old = last["session_id"] if last else None
         reason = lost_reason(conn, old) if old else None
-        counted = last is not None and last["state"] == "lost" and reason not in ENV_FAILURES
+        counted = last is not None and last["state"] == "lost" and reason not in UNCOUNTED_LOSSES
         with db.write(conn):
             o = order_row(conn, oid)
             mark = qs.get(conn, _key(oid, "handover")) or {}
@@ -826,7 +965,7 @@ class Supervisor:
                 rec = self._respawns(conn, tid)
                 if last["session_id"] not in rec["handled"]:
                     rec["handled"] = [*rec["handled"], last["session_id"]][-20:]
-                    if reason not in ENV_FAILURES:
+                    if reason not in UNCOUNTED_LOSSES:
                         rec["count"] = int(rec["count"]) + 1
                     qs.put(conn, _key(tid, "respawns"), rec)
                 if rec["count"] > self.config.worker_respawns:
@@ -851,7 +990,10 @@ class Supervisor:
             t = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone()
             if t["state"] != "running":
                 continue  # back to `repair`: the queue's integrator takes it
-            out[tid] = self._spawn_worker(conn, o, t, now, fresh=False, attempt=rec["count"])
+            started = conn.execute(
+                "SELECT 1 FROM sessions WHERE task_id = ? AND role = 'worker' AND"
+                " claude_session_id IS NOT NULL LIMIT 1", (tid,)).fetchone() is not None
+            out[tid] = self._spawn_worker(conn, o, t, now, fresh=not started, attempt=rec["count"])
         return out
 
     def _spawn_worker(self, conn: sqlite3.Connection, o: sqlite3.Row, t: sqlite3.Row,
@@ -878,16 +1020,19 @@ class Supervisor:
         return questions.tick(conn, now)
 
     def stage_answers(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
-        """A parked worker gets its answer by resume, then the answer is marked delivered
-        (a lead reads its answers in `cluster wait`)"""
+        """Any idle or parked asker (lead included) gets its answer by resume, then the answer
+        is marked delivered, unless a fresh `cluster wait` heartbeat is active (which delivers
+        it via `waitverb.collect`)"""
         out: dict[str, Any] = {}
         for q in questions.undelivered_answers(conn):
             s = sessions.session_row(conn, q["asker_session_id"])
             o = order_row(conn, q["order_id"])
-            if (s["role"] == "lead" or s["state"] not in ("idle", "parked")
+            waiting = (s["waiting_since"] is not None
+                       and now - float(s["waiting_since"]) < waitverb.STALE_WAIT_S)
+            if (waiting or s["state"] not in ("idle", "parked") or not s["claude_session_id"]
                     or o["state"] not in ACTIVE or self._over(o["order_id"])
                     or limited(conn, o["order_id"], now)):
-                continue  # a working asker gets it once its turn ends
+                continue  # a working asker gets it once its turn ends; a live wait delivers it
             with self._timed(o["order_id"]):
                 # who decided, named plainly: a client answer never reads as the lead's
                 text = (f"Answer to your question {q['question_id']} from "
@@ -895,7 +1040,7 @@ class Supervisor:
                 try:
                     sessions.resume(conn, s["session_id"], text, cluster_bin=self.rt.cluster_bin,
                                     env=self.rt.env,
-                                    config=self.rt.claude_config, home=self.rt.home)
+                                    config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, o["order_id"], exc, now)
                     out[q["question_id"]] = {"error": exc.code}
@@ -980,15 +1125,18 @@ class Supervisor:
                     with self._timed(oid):
                         got = sessions.send(conn, s["session_id"], cluster_bin=self.rt.cluster_bin,
                                             env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
                         if (not got and s["role"] == "lead" and s["state"] == "idle"
                                 and s["waiting_since"] is None
                                 and now - float(s["events_after_at"] or s["last_turn_at"]
-                                                or s["created_at"]) >= self.config.lead_unread_s
+                                                or s["created_at"]) >= self._unread_s(conn, o, s)
                                 and waitverb.has_items(conn, s["session_id"])):
                             sessions.resume(conn, s["session_id"], LEAD_ITEMS,
                                             cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                            config=self.rt.claude_config, home=self.rt.home)
+                                            config=self.rt.claude_config, home=self.rt.home,
+                                            now=now)
+                            self._woken(conn, o, s)
                             got = ["items"]
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
@@ -997,6 +1145,36 @@ class Supervisor:
                 if got:
                     out[s["session_id"]] = got
         return out
+
+    def _unread_s(self, conn: sqlite3.Connection, order: sqlite3.Row,
+                  s: sqlite3.Row) -> float:
+        """How long an idle lead's waiting items wait before the supervisor wakes it. A vendor
+        without a background `cluster wait` (agy) is woken after `lead_wake_floor_s`, doubled
+        for each wake in a row that left the same items unread (its digest cursor did not
+        move), up to `lead_unread_s` (docs/vendors.md)"""
+        v = vendors.for_teardown(order)
+        if v is None or v.background_wait:
+            return self.config.lead_unread_s
+        n = self._empty_wakes(conn, order, s)
+        return min(self.config.lead_unread_s, self.config.lead_wake_floor_s * 2 ** min(n, 16))
+
+    def _empty_wakes(self, conn: sqlite3.Connection, order: sqlite3.Row,
+                     s: sqlite3.Row) -> int:
+        """Wakes in a row of this lead at its current digest cursor"""
+        m = qs.get(conn, _key(order["order_id"], "lead_wakes")) or {}
+        same = m.get("session") == s["session_id"] and m.get("cursor") == \
+            waitverb.floor_cursor(conn, s)
+        return int(m.get("n") or 0) if same else 0
+
+    def _woken(self, conn: sqlite3.Connection, order: sqlite3.Row, s: sqlite3.Row) -> None:
+        v = vendors.for_teardown(order)
+        if v is None or v.background_wait:
+            return
+        n = self._empty_wakes(conn, order, s) + 1
+        with db.write(conn):
+            qs.put(conn, _key(order["order_id"], "lead_wakes"),
+                   {"session": s["session_id"], "cursor": waitverb.floor_cursor(conn, s),
+                    "n": n})
 
     def stage_unpause(self, conn: sqlite3.Connection, now: float) -> dict[str, Any]:
         """Sessions a pause stopped mid-turn continue once their order runs again"""
@@ -1013,7 +1191,7 @@ class Supervisor:
                     with self._timed(oid):
                         sessions.resume(conn, s["session_id"], UNPAUSED,
                                         cluster_bin=self.rt.cluster_bin, env=self.rt.env,
-                                        config=self.rt.claude_config, home=self.rt.home)
+                                        config=self.rt.claude_config, home=self.rt.home, now=now)
                 except sessions.SessionError as exc:
                     self._env_failure(conn, oid, exc, now)
                     out[s["session_id"]] = {"error": exc.code}
@@ -1093,7 +1271,7 @@ class Supervisor:
                     mark = {"at": s["stalled_at"]}
                 if not mark.get("nudged"):
                     minutes = max(1, int(orderwait.unpaused(
-                        conn, s["order_id"], float(s["last_hook_at"] or s["created_at"]), now)
+                        conn, s["order_id"], sessions.last_activity(conn, s), now)
                                          // 60))
                     qs.tell(conn, s["order_id"], NUDGE.format(minutes=minutes), now, to=sid)
                     mark["nudged"] = now
@@ -1275,7 +1453,7 @@ class Supervisor:
                                         conn, env=self.rt.env, home=self.rt.home),
                                     config=self.rt.claude_config, home=self.rt.home)
                 for k in ("purge", "limit", "handover", "setup", "lead_start",
-                          "guard_unknown"):
+                          "guard_unknown", "verification"):
                     if k == "purge" or qs.get(conn, _key(oid, k)) is not None:
                         qs.store(conn, _key(oid, k), None)
                 out[oid] = r.get("removed")
@@ -1346,6 +1524,10 @@ class Loop:
         conn = None
         last = None
         try:
+            if not once:
+                given_bin = (self.sup.rt.cluster_bin
+                             if os.path.isabs(self.sup.rt.cluster_bin) else None)
+                registry.register_service("supervisor", self.sup.rt.home, binary=given_bin)
             self.sup.ensure_selftest()
             conn = db.connect()
             with procs.running("supervisor", self.sup.rt.home):
@@ -1376,12 +1558,17 @@ def tick(conn: sqlite3.Connection, now: float | None = None, *,
 
 
 def unit_text(home: Path | None = None, exe: str | None = None,
-              path: str | None = None) -> str:
-    """The systemd user unit (`units.unit_text`): the absolute `cluster` (as the supervisor
-    resolves it) and the `PATH` captured now (where `claude`, `git` and `gh` are found);
-    nothing else of the environment, so nothing secret. `KillMode=mixed`: a stop signals
-    this process only, which finishes its step in flight and exits 0"""
-    return units.unit_text(units.SUPERVISOR, home, exe, path)
+              path: str | None = None, env: Mapping[str, str] | None = None,
+              *, launchd: bool = False) -> str:
+    """The systemd user unit (`units.unit_text`) or macOS LaunchAgent plist
+    (`units.launchd_plist`): the absolute `cluster` (as the supervisor resolves it),
+    `CLUSTER_HOME`, the `PATH` captured now (where `claude`, `git` and `gh` are found), and
+    any non-empty variable on `units.IDENTITY_ENV` (`GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`,
+    `GH_HOST`); nothing secret. `KillMode=mixed` (systemd) / `ExitTimeOut` (launchd): a stop
+    signals this process only, which finishes its step in flight and exits 0"""
+    if launchd:
+        return units.launchd_plist(units.SUPERVISOR, home, exe, path, env=env)
+    return units.unit_text(units.SUPERVISOR, home, exe, path, env=env)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -1455,27 +1642,38 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
 
 
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster supervisor run [--once] [--interval S]`, `supervisor tick`, `supervisor unit`,
-    `supervisor stop-all [--order <id>]`"""
+    """`cluster supervisor run [--once] [--interval S]`, `supervisor tick`,
+    `supervisor unit [--launchd] [--json]`, `supervisor stop-all [--order <id>]`"""
     as_json = "--json" in argv
     rest = [a for a in argv if a != "--json"]
-    if rest[:1] == ["unit"] and not as_json and len(rest) == 1:
-        print(unit_text(), end="")
-        return 0
     p = _Parser(prog="cluster supervisor", description="the cluster's loop")
     sub = p.add_subparsers(dest="action", required=True)
     run = sub.add_parser("run", help="run the loop in the foreground")
     run.add_argument("--once", action="store_true", help="one tick, then exit")
     run.add_argument("--interval", type=float, default=Config.interval)
     sub.add_parser("tick", help="one tick, its result printed")
-    sub.add_parser("unit", help="print a systemd user unit for this cluster home")
+    u = sub.add_parser("unit", help="print a systemd user unit (or --launchd plist) for this"
+                       " cluster home")
+    u.add_argument("--launchd", action="store_true",
+                   help="print a macOS LaunchAgent plist instead of a systemd unit")
     sa = sub.add_parser("stop-all", help="stop every live session now, without the loop")
     sa.add_argument("--order", default=None, help="only this order's sessions")
+
+    if rest[:1] == ["unit"] and not as_json:
+        try:
+            ns = p.parse_args(rest)
+        except VerbError as exc:
+            boundary.emit(exc.payload(), as_json)
+            return boundary.BAD_ARGS
+        except SystemExit as exc:  # --help
+            return int(exc.code or 0)
+        print(unit_text(launchd=ns.launchd), end="")
+        return 0
 
     def body() -> dict[str, Any]:
         ns = p.parse_args(rest)
         if ns.action == "unit":
-            return {"ok": True, "contract": CONTRACT, "unit": unit_text()}
+            return {"ok": True, "contract": CONTRACT, "unit": unit_text(launchd=ns.launchd)}
         if ns.action == "stop-all":
             conn = db.connect()
             try:

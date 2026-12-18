@@ -140,6 +140,38 @@ def test_no_shared_path_no_pair():
                          {"t-a": {"api.py"}, "t-b": {"caller.py"}}) == []
 
 
+def test_same_experiment_arms_never_pair_including_everything():
+    arm_a1 = Candidate("t-a1", "exp1--a", (1.0, 1), (1.0, 1), experiment_id="exp-1")
+    arm_a2 = Candidate("t-a2", "exp1--a", (1.0, 2), (1.0, 1), experiment_id="exp-1")
+    arm_b = Candidate("t-b1", "exp1--b", (1.0, 3), (1.0, 2), experiment_id="exp-1")
+    arm_c = Candidate("t-c1", "exp1--c", (1.0, 4), (1.0, 3), experiment_id="exp-1")
+    other_exp = Candidate("t-d1", "exp2--a", (1.0, 5), (1.0, 4), experiment_id="exp-2")
+    plain = Candidate("t-p1", "o-plain", (1.0, 6), (1.0, 5), experiment_id=None)
+
+    # Identical files across 3 arms of exp-1: zero cross-arm pairs; intra-arm + unrelated kept
+    found = overlap.pairs(
+        [arm_a1, arm_a2, arm_b, arm_c, other_exp, plain],
+        {t: {"shared.py"} for t in ("t-a1", "t-a2", "t-b1", "t-c1", "t-d1", "t-p1")},
+    )
+    pair_set = {(o.dependent, o.target) for o in found}
+    assert ("t-a2", "t-a1") in pair_set  # intra-arm preserved
+    # No cross-arm pairs inside exp-1
+    exp1_arms = {"t-a1": "a", "t-a2": "a", "t-b1": "b", "t-c1": "c"}
+    for dep, tgt in pair_set:
+        if dep in exp1_arms and tgt in exp1_arms:
+            assert exp1_arms[dep] == exp1_arms[tgt]
+    # Unrelated orders (other experiment and non-experiment) still pair with exp-1 arms
+    assert ("t-d1", "t-a1") in pair_set and ("t-d1", "t-b1") in pair_set
+    assert ("t-p1", "t-c1") in pair_set and ("t-p1", "t-d1") in pair_set
+
+    # EVERYTHING sentinel on arm A still never pairs with sibling arms B or C
+    ev_found = overlap.pairs(
+        [arm_a1, arm_a2, arm_b, arm_c, plain],
+        {"t-a1": {overlap.EVERYTHING}, "t-a2": set(), "t-b1": set(), "t-c1": set(), "t-p1": set()},
+    )
+    assert {(o.dependent, o.target) for o in ev_found} == {("t-a2", "t-a1"), ("t-p1", "t-a1")}
+
+
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t",
                            "-c", "commit.gpgsign=false", *args],
@@ -252,7 +284,7 @@ def test_a_worktree_read_that_cannot_be_trusted_records_everything_and_pauses(
     g.task(conn, "t-1", "o-1")
     names = iter([frozenset(), frozenset({"late"})] if code == "git_config_changed"
                  else [None])
-    monkeypatch.setattr(harness, "_filter_names", lambda root, env: next(names))
+    monkeypatch.setattr(harness, "_filter_names", lambda root, env, git="git": next(names))
     assert overlap.refresh_from_worktree(conn, "t-1", repo, "base", session_id="s-1") == 1
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
     assert conn.execute("SELECT state FROM orders WHERE order_id = 'o-1'").fetchone()[0] \

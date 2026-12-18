@@ -12,7 +12,8 @@ SPEC_COLUMNS = {
     "orders": "order_id cluster_id args_hash project repo kind pr title brief depends_on"
               " ci_checks test_cmd ci_timeout_min model effort bundle default_branch state"
               " reason lead_respawns main_pr main_pr_head synced_main_sha created_at"
-              " released_at paused_at cleaned_at updated_at vendor",
+              " released_at paused_at cleaned_at updated_at vendor role_models role_efforts"
+              " role_subclusters validation_contract experiment_id base_sha",
     "tasks": "task_id order_id kind title brief state reason branch asked_from pr delivered_at"
              " created_at updated_at",
     "edges": "edge_id project kind from_type from_id to_type to_id paths state reason created_at",
@@ -34,9 +35,17 @@ SPEC_COLUMNS = {
                 " created_at applied_at",
     "trust": "path order_id",
     "events": "id ts type project order_id cluster_id payload",
+    "experiments": "exp_id project repo default_branch title brief base_sha state winner_arm"
+                   " spec_hash created_at released_at decided_at updated_at",
+    "experiment_arms": "exp_id arm_name arm_order order_id description profile_json"
+                       " harness_spec_json diff_stat_json created_at",
+    "experiment_judgements": "judgement_id exp_id session_id judge_vendor judge_model"
+                             " judge_effort seed label_map_json state winner_arm ranking_json"
+                             " scores_json raw_json error created_at completed_at",
 }
 SPEC_PKS = {"orders": ["order_id"], "prs": ["order_id", "number"],
-            "touched_paths": ["task_id", "path"], "commands": ["command_id"], "events": ["id"]}
+            "touched_paths": ["task_id", "path"], "commands": ["command_id"], "events": ["id"],
+            "experiment_arms": ["exp_id", "arm_name"]}
 
 
 def _tables(conn: sqlite3.Connection) -> set[str]:
@@ -68,6 +77,9 @@ def test_spec_indexes_and_uniques(conn):
     idx = {r[0]: r[1] for r in conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")}
     assert "(project, state, created_at)" in idx["orders_project_state"]
+    assert "(experiment_id)" in idx["orders_experiment"]
+    assert "(project, state, created_at)" in idx["experiments_project_state"]
+    assert "(exp_id, created_at)" in idx["experiment_judgements_exp"]
     assert "(state, created_at)" in idx["commands_state"]
     assert "(order_id, id)" in idx["events_order"]
     assert "(type, id)" in idx["events_type"]
@@ -79,15 +91,15 @@ def test_spec_indexes_and_uniques(conn):
 
 
 def test_schema_version_and_wal(conn):
-    assert schema.version(conn) == schema.SCHEMA_VERSION == 2
+    assert schema.version(conn) == schema.SCHEMA_VERSION == 5
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
 def test_migrate_is_idempotent_and_refuses_newer(conn):
-    assert schema.migrate(conn) == 2
+    assert schema.migrate(conn) == 5
     assert db.connect().execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 1
-    conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
     with pytest.raises(schema.SchemaTooNew):
         db.connect()
 
@@ -117,7 +129,159 @@ def test_additive_index_on_open_keeps_version_1_both_ways(conn, cluster_home):
     again = db.connect()
     names = {r[0] for r in again.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert "commands_order_verb" in names
-    assert schema.version(again) == schema.SCHEMA_VERSION == 2
-    assert schema.migrate(again) == 2  # nothing missing: a read only
+    assert schema.version(again) == schema.SCHEMA_VERSION == 5
+    assert schema.migrate(again) == 5  # nothing missing: a read only
     # older code returns early on version 1 and checks only tables and columns: unaffected
     assert _tables(again) == set(SPEC_COLUMNS)
+
+
+def _v3_store(path):
+    c = sqlite3.connect(path)
+    for statement in (*schema.V1, *schema.V2, *schema.V3):
+        c.execute(statement)
+    c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '3')")
+    c.execute("INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+              " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+              " VALUES ('o-v3', 'k-0000000a', 'h', 'p', 'a/b', 'work', 't', 'b', 45, 'main',"
+              " 'running', 1, 1)")
+    c.commit()
+    c.close()
+
+
+def _v4_store(path):
+    c = sqlite3.connect(path)
+    for statement in (*schema.V1, *schema.V2, *schema.V3, *schema.V4):
+        c.execute(statement)
+    c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '4')")
+    c.execute("INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+              " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+              " VALUES ('o-v4', 'k-0000000b', 'h', 'p', 'a/b', 'work', 't', 'b', 45, 'main',"
+              " 'running', 1, 1)")
+    c.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state, created_at,"
+              " updated_at) VALUES ('t-v4', 'o-v4', 'work', 'task', 'b', 'running', 1, 1)")
+    c.execute("INSERT INTO touched_paths (task_id, path) VALUES ('t-v4', 'src/app.py')")
+    c.commit()
+    c.close()
+
+
+def _shape(c: sqlite3.Connection) -> dict[str, list[tuple]]:
+    tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'"
+                                      " AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    return {t: [tuple(r) for r in c.execute(f"PRAGMA table_info({t})")] for t in tables}
+
+
+def test_v3_store_migrates_to_v5_in_place_matching_fresh_schema(cluster_home, tmp_path):
+    path = home.db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _v3_store(path)
+    migrated = db.connect()
+    assert schema.version(migrated) == schema.SCHEMA_VERSION == 5
+    row = migrated.execute(
+        "SELECT role_subclusters, validation_contract, experiment_id, base_sha"
+        " FROM orders WHERE order_id = 'o-v3'"
+    ).fetchone()
+    assert tuple(row) == (None, None, None, None)
+    assert _shape(migrated) == _shape(db.connect(tmp_path / "fresh.db"))
+    assert schema.migrate(migrated) == 5
+
+
+def test_v4_store_migrates_to_v5_in_place_matching_fresh_schema(cluster_home, tmp_path):
+    path = home.db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _v4_store(path)
+    migrated = db.connect()
+    assert schema.version(migrated) == schema.SCHEMA_VERSION == 5
+    row = migrated.execute(
+        "SELECT experiment_id, base_sha FROM orders WHERE order_id = 'o-v4'"
+    ).fetchone()
+    assert tuple(row) == (None, None)
+    assert _shape(migrated) == _shape(db.connect(tmp_path / "fresh.db"))
+    assert schema.migrate(migrated) == 5
+
+
+def test_v4_store_readonly_fallback_in_status_and_graph(cluster_home):
+    from cluster import graph, status
+    from cluster.ui import store as uistore
+
+    path = home.db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _v4_store(path)
+    ro = uistore.open_readonly(path)
+    assert ro is not None
+    try:
+        assert schema.version(ro) == 4
+        assert status.has_table(ro, "orders") is True
+        assert status.has_table(ro, "experiments") is False
+        assert status.has_table(ro, "experiment_arms") is False
+        st = status.status(ro)
+        [c] = st["projects"]["p"]["clusters"]
+        assert c["order_id"] == "o-v4"
+        assert "experiment_id" not in c and "base_sha" not in c
+        o_row = ro.execute("SELECT * FROM orders WHERE order_id = 'o-v4'").fetchone()
+        assert status.experiment_id_of(o_row) is None
+        assert status.base_sha_of(o_row) is None
+        cands, paths = graph._candidates(ro, "p")
+        assert len(cands) == 1 and cands[0].task_id == "t-v4" and cands[0].experiment_id is None
+        assert paths["t-v4"] == {"src/app.py"}
+        pg = graph.project_graph(ro, "p")
+        assert any(n["id"] == "o-v4" for n in pg["nodes"])
+    finally:
+        ro.close()
+
+
+def test_legacy_push_args_hash_preserved_across_v5_fields(conn):
+    from cluster import idempotency, orders
+    from cluster.errors import VerbError
+
+    legacy = {
+        "order_id": "o-1", "project": "p", "repo": "acme/app", "default_branch": "main",
+        "title": "t", "brief": "b", "kind": "work", "pr": None, "depends_on": [],
+        "model": None, "effort": None, "ci_checks": ["ci"], "test_cmd": None,
+        "ci_timeout_min": 45, "bundle": None,
+    }
+    plain = orders.normalise(order_id="o-1", project="p", repo="acme/app",
+                             default_branch="main", title="t", brief="b", ci_checks=["ci"])
+    with_default = orders.normalise(order_id="o-1", project="p", repo="acme/app",
+                                    default_branch="main", title="t", brief="b", ci_checks=["ci"],
+                                    validation_contract="outer_owns_review",
+                                    experiment_id=None, base_sha=None)
+    assert plain.digest() == idempotency.args_hash(legacy)
+    assert with_default.digest() == plain.digest()
+    assert "role_subclusters" not in plain.hashed()
+    assert "validation_contract" not in plain.hashed()
+    assert "experiment_id" not in plain.hashed()
+    assert "base_sha" not in plain.hashed()
+    with_sub = orders.normalise(order_id="o-1", project="p", repo="acme/app",
+                                default_branch="main", title="t", brief="b", ci_checks=["ci"],
+                                role_subclusters={"worker": True})
+    assert with_sub.digest() == idempotency.args_hash(
+        {**legacy, "role_subclusters": {"worker": True}})
+    assert orders.push(conn, plain)["ok"] is True
+    assert orders.push(conn, with_default)["duplicate"] is True
+
+    sha40 = "0123456789abcdef" * 2 + "01234567"
+    exp_order = orders.normalise(order_id="o-exp", project="p", repo="acme/app",
+                                 default_branch="main", title="t", brief="b", ci_checks=["ci"],
+                                 experiment_id="exp-00000001", base_sha=sha40)
+    assert exp_order.hashed()["experiment_id"] == "exp-00000001"
+    assert exp_order.hashed()["base_sha"] == sha40
+    assert orders.push(conn, exp_order)["ok"] is True
+    row = conn.execute("SELECT experiment_id, base_sha FROM orders WHERE order_id = 'o-exp'"
+                       ).fetchone()
+    assert tuple(row) == ("exp-00000001", sha40)
+
+    for bad_sha in ("", "abc123", "A" * 40, "z" * 40, "0" * 41):
+        bad = orders.normalise(order_id=f"o-bad-{bad_sha[:4]}", project="p", repo="acme/app",
+                               default_branch="main", title="t", brief="b", ci_checks=["ci"],
+                               base_sha=bad_sha)
+        with pytest.raises(VerbError) as exc:
+            orders.push(conn, bad)
+        assert exc.value.error == "bad_args"
+        assert "40-char lowercase hex" in exc.value.fields["detail"]
+
+    empty_exp = orders.normalise(order_id="o-bad-exp", project="p", repo="acme/app",
+                                 default_branch="main", title="t", brief="b", ci_checks=["ci"],
+                                 experiment_id="   ")
+    with pytest.raises(VerbError) as exc:
+        orders.push(conn, empty_exp)
+    assert exc.value.error == "bad_args" and "experiment_id" in exc.value.fields["detail"]

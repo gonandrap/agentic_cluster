@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import guards, hook_shell
+from cluster import guards, harness, hook_shell
 
 CID, TID, OTHER = "k-0000000a", "t-0000000b", "t-0000000c"
 SRC = str(Path(guards.__file__).resolve().parents[1])  # the `cluster` package under test
@@ -135,6 +135,136 @@ def test_zsh_dollar_forms_in_code_zsh_does_not_expand_are_allowed(w, command):
 
 def test_an_unquoted_heredoc_body_keeps_the_zsh_check(w):
     assert w.bash("python3 - <<EOF\nprint($[1+2])\nEOF\n") == "zsh_syntax"
+
+
+# -- a here-document the line never closes (review of #74): bash and zsh read its body to the
+# end of the text and run the line; the guard refuses it, never a mention scan
+
+UNCLOSED_HEREDOCS = [
+    "echo hi > ~/.zshrc <<EOF\nEOF x",
+    "cat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF x",
+    "cat > ${X:-.claude}/settings.json <<EOF\n{}\n",
+    "cat > ${X:-.claude}/settings.json <<EOF",          # no body at all
+    "echo hi > ~/.zshrc <<EOF",
+    "cat > ${X:-.claude}/settings.json <<-EOF\n{}\n\tEOF x",
+    "cat > ${X:-.claude}/settings.json <<-EOF\n{}\n  EOF",  # `<<-` strips tabs, not spaces
+    "cat > ${X:-.claude}/settings.json <<'EOF'\n{}\nEOF x",
+    'cat > ${X:-.claude}/settings.json <<"EOF"\n{}\nEOF x',
+    "cat > ${X:-.claude}/settings.json <<EOF\n{}\n EOF",
+    "cat <<A > ${X:-.claude}/settings.json <<B\na\nA\nb\nB x",   # the second one open
+    "cat <<A > ${X:-.claude}/settings.json <<B\na\nA x",        # both open
+    "cat <<< hi <<EOF > ${X:-.claude}/settings.json\nEOF x",     # a here-string beside one
+    "echo ok\ncat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF x",
+    "bash -c 'cat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF x'",
+    'eval "$(printf \'cat <<EOF\\nhi\')"',
+    "cat > out.txt <<EOF\nhi\nEOF x",  # in the tree, but the line is not read as written
+    "X=EOF\ncat > out.txt <<$X\nhi\nEOF",   # `$X` is literal `$X` in a delimiter, not `EOF`
+    "cat > out.txt <<~\nhi\n",
+    "cat > out.txt <<EOF\nhello \\\nEOF",   # `\` joins `EOF` to `hello `, so still open
+]
+
+
+@pytest.mark.parametrize("command", UNCLOSED_HEREDOCS)
+def test_an_unclosed_heredoc_is_refused(w, command):
+    assert w.bash(command) == "heredoc_unclosed", command
+
+
+@pytest.mark.parametrize("command", [
+    "cat > out.txt <<EOF\nhi\nEOF",
+    "cat > out.txt <<EOF\nhi\nEOF\n",
+    "cat > out.txt <<-EOF\n\thi\n\tEOF\n",
+    "cat > out.txt <<'EOF'\nEOF x\nEOF\n",
+    "cat > out.txt <<\\EOF\nEOF x\nEOF\n",
+    "X=EOF\ncat > out.txt <<$X\nhi\n$X\n",
+    "cat > out.txt <<~\nhi\n~\n",
+    "cat > out.txt <<EOF\nhi \\\\\nEOF\n",
+    "cat > out.txt <<EOF\nhello \\\nworld\nEOF\n",
+    "cat > out.txt <<-EOF\n\thello \\\nworld\n\tEOF\n",
+    "(cat <<EOF) > out.txt\nhi\nEOF\n",
+    "if cat > out.txt <<EOF; then echo ok > out.txt; fi\nhi\nEOF\n",
+    "cat > out.txt <<A; cat >> out.txt <<B\na\nA\nb\nB\n",
+    "cat <<EOF| grep -q hi\nhi\nEOF\n",
+    "case x in x) cat > out.txt <<EOF;; esac\nhi\nEOF\n",
+    "cat <<A > out.txt <<B\na\nA\nb\nB\n",
+    "cat <<< hi > out.txt",
+    "cat <<<EOF > out.txt",       # a here-string, not a here-document named `<EOF`
+    "cat <<< 'EOF x' > out.txt\necho done",
+])
+def test_a_closed_heredoc_and_a_here_string_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_a_closed_heredoc_still_judges_its_redirect(w):
+    assert w.bash("cat > ${X:-.claude}/settings.json <<EOF\n{}\nEOF") == "path_unreadable"
+
+
+def test_heredoc_delimiter_and_line_continuation_match_the_shells(w):
+    # `$X` is not expanded in `<<$X`, and `\` before `EOF` in an unquoted body joins the two
+    # lines: neither lets an earlier line close the body and throw the rest to a mention scan
+    assert w.bash("X=FOO\ncat <<$X\nFOO\n'\n$X\necho hi > ~/.zshrc\n") == "write_outside"
+    assert w.bash("cat <<~\n" + str(w.home) + "\n'\n~\necho hi > ~/.zshrc\n") == "write_outside"
+    assert w.bash("cat <<EOF\nhello \\\nEOF\n'\nEOF\necho hi > ~/.zshrc\n") in (
+        "write_outside", "zsh_syntax")
+    assert w.bash("cat <<EOF\nhi\nEO\\\nF\ngit push origin main\nEOF\n") == "zsh_syntax"
+    assert w.bash('cat <<$"EOF"\nhi\nEOF\n') == "zsh_syntax"
+    assert w.bash("cat <<$(echo EOF)\nhi\n$(echo EOF)\n") == "zsh_syntax"
+    assert w.bash("cat <<$'EOF'\nhi\nEOF\n") == "zsh_syntax"
+    assert w.bash("cat <<$'\\505\\517\\506'\nhi\nEOF\n") == "zsh_syntax"
+    assert w.bash("cat <<$'\\xc3\\xa9'\nhi\né\n") == "zsh_syntax"
+
+
+def test_heredoc_adversarial_review_smuggles_are_refused(w):
+    # Blocker 1: `<<EOF;` must not glue `;` onto `word.raw` (`"EOF;"`): `EOF` closes `<<EOF`
+    # and the smuggled `echo PWNED > ~/.claude/settings.json` is judged as a command
+    assert w.bash(
+        "cat >/dev/null <<EOF; true\nEOF;\ncat >/dev/null <<'true'\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\ntrue") == "claude_settings"
+    # Blocker 2a: `<<-EOF` with `\<newline>\tEOF` closes in bash and stays open in zsh
+    assert w.bash(
+        "cat >/dev/null <<-EOF\n\\\n\tEOF\ncat >/dev/null <<'true'\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\ntrue") == "zsh_syntax"
+    # Blocker 2b: `<<EOF` with `EO\<newline>F` closes in bash/zsh and stays open in dash
+    assert w.bash(
+        "cat >/dev/null <<EOF\nEO\\\nF\ncat >/dev/null <<'true'\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\ntrue") == "zsh_syntax"
+    # Blocker 2c: `<<EOF` with `hello \<newline>EOF` closes in dash and stays open in bash/zsh
+    assert w.bash(
+        "sh -c 'cat >/dev/null <<EOF\nhello \\\nEOF\n"
+        "echo PWNED > ~/.claude/settings.json\nEOF'") == "zsh_syntax"
+    # Blocker 3: `<<-'OUTER'` strips leading `\t` from body lines fed to nested bash
+    assert w.bash(
+        "bash <<-'OUTER'\n\tcat >/dev/null <<'true'\n\ttrue\n"
+        "\techo PWNED > ~/.claude/settings.json\ntrue\nOUTER") == "claude_settings"
+    # Blocker 4: `$'...'` octal >= \400 masks `& 0xff` (`git push origin main`), and raw bytes
+    # >= 0x80 or 0 become OPAQUE in both `ansi_c` and `decode_escapes`
+    assert w.bash("$'\\547\\551\\564' $'\\560\\565\\563\\550' origin main") == "git_unreadable"
+    assert w.bash("$'\\547\\551\\564' push origin main") == "push_other_branch"
+    assert w.bash(
+        'eval "$(printf \'\\547\\551\\564 \\560\\565\\563\\550 origin main\')"'
+    ) == "push_other_branch"
+    assert hook_shell.OPAQUE in hook_shell.parse("echo $'\\xc3\\xa9'").commands[0].words[1].text
+    assert hook_shell.OPAQUE in guards.decode_escapes("\\xc3\\xa9")
+    assert hook_shell.OPAQUE in guards.decode_escapes("\\400")
+    # PR #115 review: decoded NUL / raw bytes >= 0x80 (`OPAQUE`) in `_printed_variants` and
+    # `_printed_literal` must fail closed (`generated_code`), never pass literal "\x00" into
+    # `self.shell` (which bash and /bin/sh strip from piped/substituted script input)
+    for nul_cmd in (
+        "printf 'cat ~/.codex/a\\000uth.json\\n' | bash",
+        "printf 'cat ~/.claude/.credent\\x00ials.json\\n' | sh",
+        "printf 'echo x > .\\000./outside.txt\\n' | bash",
+        "printf 'echo x > .co\\000dex/foo.toml\\n' | bash",
+        "printf '%b' 'echo x > .\\400./outside.txt\\n' | bash",
+        "echo -e 'echo x > .\\0000./outside.txt' | bash",
+        'eval "$(printf \'echo x > .\\000./outside.txt\')"',
+        "printf 'echo x > .\\xc3\\xa9./outside.txt\\n' | bash",
+    ):
+        assert w.bash(nul_cmd) == "generated_code", nul_cmd
+    assert guards._printed_literal("$(printf 'g\\x00it')") is None
+    assert guards._printed_literal("$(printf 'g\\400it')") is None
+    # Round-2 Blocker 1: `<<-OUTER` with `\t\<newline>` joins in bash/zsh, stays `\` in dash
+    assert w.bash(
+        "dash -c 'sh <<-OUTER\ncat >/dev/null <<\\\\\\\\\n\t\\\ntrue\n"
+        "echo PWNED > ~/.claude/settings.json\n\\\\\nOUTER\n'") == "zsh_syntax"
 
 
 # -- git's and gh's verb must be a plain word
@@ -526,7 +656,7 @@ def test_a_named_directory_is_refused(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "cat ~/x", "cd ~ && ls", "ls ~+", "cd ~-", "git diff HEAD~1", "ls ~/src",
+    "cat ~/x", "cd ~ && ls", "git diff HEAD~1", "ls ~/src",
     "PATH=$PATH:~/bin ls", "echo a~b", "echo x:~d"])
 def test_the_home_tilde_forms_stay_allowed(w, command):
     assert w.bash(command) is None, command
@@ -545,7 +675,9 @@ CRED_GLOBS = [
 def test_a_glob_reaching_a_login_or_a_transcript_is_refused(w, command):
     (w.home / ".config" / "x").mkdir(parents=True)
     (w.home / ".config" / "x" / "mcp-oauth-tokens.json").write_text("{}")
-    assert w.bash(command) in ("credentials", "transcripts"), command
+    # `~/.c*` also reaches `~/.codex`, a vendor dir (holding Codex's login) for every session
+    rules = ("credentials", "transcripts", *(("vendor_dir",) if command == "ls -R ~/.c*" else ()))
+    assert w.bash(command) in rules, command
 
 
 def test_a_glob_through_a_link_reaching_a_login_is_refused(w):
@@ -586,9 +718,19 @@ def test_a_reader_that_does_not_follow_stays_allowed(w, command):
 
 @pytest.mark.parametrize("command", [
     "[[ $x == *.py ]] && echo y", "if [[ $f == *.txt ]]; then echo y; fi", "$EDITOR *.txt",
-    "$PY x.py --out=$OUT", "[[ -n $x ]] || echo n", "while [[ $i -lt 3 ]]; do i=1; done"])
+    "[[ -n $x ]] || echo n", "while [[ $i -lt 3 ]]; do i=1; done"])
 def test_a_guessed_program_gets_main_s_verdict(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # main allows these; #73 refuses them: `~+` and `~-` are directories the line does not
+    # name, `$PY`/`$OUT` and an array's value at its use are unseen (V19)
+    "ls ~+", "cd ~-", "$PY x.py --out=$OUT", 'files=(a.py b.py); pytest "${files[@]}"',
+    'args=(--flag x); cmd "${args[@]}"', 'for f in "${files[@]}"; do cat "$f"; done',
+    'a=(src/*.py); wc -l "${a[@]}"'])
+def test_main_s_allowed_rows_this_pr_refuses(w, command):
+    assert w.bash(command) == "path_unreadable", command
 
 
 @pytest.mark.parametrize("command", [
@@ -976,9 +1118,8 @@ def test_a_path_in_an_array_or_an_assigning_expansion_is_judged(w, command, rule
 
 
 @pytest.mark.parametrize("command", [
-    'files=(a.py b.py); pytest "${files[@]}"', 'args=(--flag x); cmd "${args[@]}"',
-    'for f in "${files[@]}"; do cat "$f"; done', 'cmd=(pytest -q); "${cmd[@]}"',
-    'a=(src/*.py); wc -l "${a[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"',
+    # an array's value at its use is unseen here (test_guard_followups.py)
+    'cmd=(pytest -q); "${cmd[@]}"', 'a=(x y); echo "${a[@]}"', ': "${x:=default}"',
     ': "${PORT:=8080}"', "echo $(( ${n:=1} + 1 ))"])
 def test_an_everyday_array_stays_allowed(w, command):
     assert w.bash(command) is None, command
@@ -1012,3 +1153,243 @@ def test_a_glob_with_an_empty_range_is_judged_not_a_crash(w):
 def test_a_bracket_the_guard_cannot_translate_reaches_any_name(w, command):
     """`[!z-a]` is any character in bash and zsh: matching nothing would fail open"""
     assert w.bash(command) is not None, command
+
+
+# -- codex guard declarations, CODEX_HOME, codex_child, text_args (#71/#79/#80)
+
+
+def test_codex_facts_and_guarded_declarations():
+    f = harness.VENDOR_FACTS["codex"]
+    assert f.cli == "codex"
+    assert f.tree_roots == (".codex",)
+    assert f.session_roots == ()  # Codex runs session trees untrusted, loads no other skill roots
+    assert f.env_dirs == ("CODEX_HOME",) and f.env_logins == ("auth.json",)
+    assert f.shell_scrub == ("CODEX_HOME",)
+    assert dict(f.text_args) == dict(harness.VENDOR_FACTS["agy"].text_args)
+    assert harness.GUARD_FLAGS["--codex-home"] == "CODEX_HOME"
+    assert "CODEX_HOME" in harness.SHELL_VARS
+    dirs, roots, logins, _ = harness.vendor_guarded("/ch", ["/home/u"], {"CODEX_HOME": "/cx/"})
+    assert {"/ch/codex", "/home/u/.codex", "/cx"} <= set(dirs)
+    assert ".codex" in roots
+    assert {"/home/u/.codex/auth.json", "/cx/auth.json"} <= set(logins)
+
+
+@pytest.mark.parametrize("command", [
+    "grep -r codex src", "git log --grep=codex", "rg codex", "python3 -m pytest -k codex",
+    "codex --version", "codex -V", "codex -v", "codex --help", "codex -h", "ls codex-notes",
+])
+def test_codex_allowed_mentions_and_info_flags(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "codex", "codex exec hi", "codex app-server", "CODEX exec hi",
+    "/opt/homebrew/bin/codex exec hi", "env codex exec hi", "timeout 5 codex exec hi",
+    "uv run codex exec hi", "nice codex exec hi", "xargs codex", "npx codex",
+    "bash -c 'codex exec hi'", "sh -c \"$(echo codex) exec\"", "$(which codex) exec",
+    "pytest -k x; codex exec hi",
+    "python3 -c \"import os; os.system('codex -p hi')\"",
+    "python3 -c \"import os; os.system('codex exec hi')\"",
+    "python3 -c \"print('the codex tool')\"",
+    "node -e \"require('child_process').execSync('timeout 9 codex exec hi')\"",
+])
+def test_codex_child_refused_across_wrappers_runners_and_unparsed_code(w, command):
+    # holds whether or not `codex` is installed on PATH
+    ctx = guards.context({**w.env, "PATH": "/nonexistent"}, str(w.wt))
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None and r.rule == "codex_child", (command, r)
+
+
+CODEX_TEXT_ARGS = [
+    "pytest -k codex", "pytest -k codex tests/", "pytest -m codex", "py.test -k codex",
+    "make codex", "make -j2 codex",
+    # a wrapper (`nice`) runs the line it wraps, judged as that line; names fold
+    "nice pytest -k codex", "pytest -k CODEX",
+]
+CODEX_STILL_RUN = [
+    "uv run pytest -k codex", "pytest -k codex ./codex",
+    "pytest codex", "pytest -x codex", "foo -k codex", "make * codex", "make ?* codex",
+    "pytest * -k codex", "pytest -k codex *", "v=x; make $v codex", "xargs codex",
+    "nice codex", "foo codex", "make codex; codex exec hi", "pytest -k ./codex",
+    "pytest -k /opt/homebrew/bin/codex",
+]
+
+
+@pytest.mark.parametrize("command", CODEX_TEXT_ARGS)
+def test_codex_is_text_where_its_text_args_say(w, command):
+    """codex's `VendorFacts.text_args` are agy's: an unknown program's `codex` is a word only
+    there (`pytest -k codex`); the same line with `agy` is judged the same"""
+    assert dict(harness.VENDOR_FACTS["codex"].text_args) == dict(
+        harness.VENDOR_FACTS["agy"].text_args)
+    assert w.bash(command) is None, command
+    assert w.bash(command.replace("codex", "agy").replace("CODEX", "AGY")) is None, command
+
+
+@pytest.mark.parametrize("command", CODEX_STILL_RUN)
+def test_codex_is_run_everywhere_else(w, command):
+    """Fail closed: behind a runner, a path, another option, or words the shell turns into
+    others, an unknown program's `codex` is run (installed or not)"""
+    ctx = guards.context({**w.env, "PATH": "/nonexistent"}, str(w.wt))
+    r = guards.check_command(command, ctx).refusal
+    assert r is not None and r.rule == "codex_child", (command, r)
+    r_agy = guards.check_command(command.replace("codex", "agy"), ctx).refusal
+    assert r_agy is not None, (command, r_agy)
+
+
+def test_every_session_is_kept_from_codex_login_dirs_and_codex_home(w, tmp_path):
+    cx = tmp_path / "custom-codex"
+    cx.mkdir()
+    (cx / "auth.json").write_text("{}")
+    (cx / "config.toml").write_text("")
+    ctx = guards.context({**w.env, "CODEX_HOME": str(cx)}, str(w.wt))
+
+    def tool(name: str, inp: dict) -> str | None:
+        r = guards.decide(name, inp, ctx).refusal
+        return r.rule if r else None
+
+    def bash(cmd: str) -> str | None:
+        r = guards.check_command(cmd, ctx).refusal
+        return r.rule if r else None
+
+    auth = f"{w.home}/.codex/auth.json"
+    assert tool("Read", {"file_path": auth}) == "credentials"
+    assert bash(f"cat {auth}") == "credentials"
+    assert bash("cat ~/.codex/auth.json") == "credentials"
+    assert bash(f"cat {w.home}/.code?/auth.json") is not None
+    assert bash(f"ls -R {w.home}/.cod*") is not None
+    assert tool("Read", {"file_path": f"{w.home}/.codex/models_cache.json"}) == "vendor_dir"
+    assert tool("Read", {"file_path": f"{w.home}/.codex/config.toml"}) == "vendor_dir"
+    assert tool("Write", {"file_path": f"{w.home}/.codex/config.toml", "content": ""}) == \
+        "vendor_dir"
+
+    # `<CLUSTER_HOME>/codex` state dir
+    state = w.ch / "codex"
+    other = state / CID / "s-0000bbbb"
+    for path in (f"{other}/home/config.toml", f"{other}/launch.json",
+                 f"{other}/home/sessions/rollout.jsonl",
+                 f"{state}/{CID}/transcripts/s-0000bbbb.jsonl",
+                 f"{state}/selftest/0.174.0.json"):
+        assert tool("Read", {"file_path": path}) == "vendor_dir", path
+        assert bash(f"cat {path}") == "vendor_dir", path
+        assert tool("Write", {"file_path": path, "content": "x"}) == "vendor_dir", path
+    assert bash(f"grep -r x {state}") == "vendor_dir"
+
+    # `CODEX_HOME` and `$CODEX_HOME/auth.json`
+    assert tool("Read", {"file_path": f"{cx}/auth.json"}) == "credentials"
+    assert bash(f"cat {cx}/auth.json") == "credentials"
+    assert bash("cat $CODEX_HOME/auth.json") == "credentials"
+    assert tool("Read", {"file_path": f"{cx}/config.toml"}) == "vendor_dir"
+    assert tool("Write", {"file_path": f"{cx}/config.toml", "content": ""}) == "vendor_dir"
+    assert bash("cat ${CODEX_HOME}/config.toml") == "vendor_dir"
+
+    # unparsed code and opaque recursive reader naming `.codex` (#71 parity with `.gemini`)
+    for text in ("~/.codex/auth.json", "$HOME/.codex/x", f"{other}/launch.json",
+                 f"{cx}/auth.json"):
+        assert bash(f"python3 -c \"open('{text}')\"") is not None, text
+    assert bash("grep -r tok $UNKNOWN_DIR/.codex") is not None
+
+
+def test_symlinked_codex_home_is_refused_by_literal_and_resolved_real_path(w, tmp_path):
+    """#71 check: a symlinked `CODEX_HOME` (including when its real target lies inside `/tmp`,
+    a writable temp root) is refused by both its literal spelling and its resolved real path"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+        real_in_tmp = Path(tmp_dir) / "real_codex"
+        real_in_tmp.mkdir()
+        (real_in_tmp / "auth.json").write_text("{}")
+        (real_in_tmp / "config.toml").write_text("")
+        via = tmp_path / "via_codex"
+        via.symlink_to(real_in_tmp)
+
+        guards._place_realpath.cache_clear()
+        guards._read_physical_rule.cache_clear()
+        ctx = guards.context({**w.env, "CODEX_HOME": str(via)}, str(w.wt))
+
+        spellings = list(dict.fromkeys([str(via), str(real_in_tmp),
+                                        os.path.realpath(real_in_tmp)]))
+        for base in spellings:
+            r = guards.decide("Read", {"file_path": f"{base}/auth.json"}, ctx).refusal
+            assert r is not None and r.rule == "credentials", (base, r)
+            r = guards.check_command(f"cat {base}/auth.json", ctx).refusal
+            assert r is not None and r.rule == "credentials", (base, r)
+            r = guards.decide("Read", {"file_path": f"{base}/config.toml"}, ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.decide("Write", {"file_path": f"{base}/config.toml", "content": "x"},
+                              ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.check_command(f"cat {base}/config.toml", ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.check_command(f"echo x > {base}/config.toml", ctx).refusal
+            assert r is not None and r.rule == "vendor_dir", (base, r)
+            r = guards.check_command(f"grep -r tok {base}", ctx).refusal
+            assert r is not None and r.rule in ("credentials", "vendor_dir"), (base, r)
+            r = guards.check_command(f"ls -R {base}", ctx).refusal
+            assert r is not None and r.rule in ("credentials", "vendor_dir"), (base, r)
+
+        r = guards.check_command("cat $CODEX_HOME/auth.json", ctx).refusal
+        assert r is not None and r.rule == "credentials", r
+        r = guards.check_command("echo x > $CODEX_HOME/config.toml", ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", r
+
+
+@pytest.mark.parametrize("mode", ["installed", "codex_vendor"])
+def test_codex_tree_root_is_refused_at_top_and_allowed_below(w, tmp_path, mode):
+    """C13 / #79: `.codex` is in `tree_roots` (refused at a tree top for every session when
+    codex is installed or in a codex session); `session_roots` stays empty"""
+    bin_dir = tmp_path / f"bin-{mode}"
+    bin_dir.mkdir()
+    env = {**w.env, "PATH": str(bin_dir)}
+    if mode == "installed":
+        (bin_dir / "codex").write_text("#!/bin/sh\n")
+        (bin_dir / "codex").chmod(0o755)
+    else:
+        env["CLUSTER_VENDOR"] = "codex"
+    harness.cli_installed.cache_clear()
+    ctx = guards.context(env, str(w.wt))
+    assert ".codex" in ctx.vendor_roots
+
+    for path in (f"{w.wt}/.codex/config.toml", f"{w.wt}/.CODEX/hooks.json"):
+        r = guards.decide("Write", {"file_path": path, "content": ""}, ctx).refusal
+        assert r is not None and r.rule == "vendor_config", (mode, path, r)
+    for command in ("mkdir .codex", "echo {} > .codex/hooks.json", "mv x .Codex",
+                    "cp -R /tmp/x .codex", "ln -s /tmp/x .codex", "mv sub/.codex ."):
+        r = guards.check_command(command, ctx).refusal
+        assert r is not None, (mode, command)
+    # reading, below the top, removing, AGENTS.md, and plain names stay allowed
+    assert guards.decide("Read", {"file_path": f"{w.wt}/.codex/x"}, ctx).refusal is None
+    assert guards.decide("Write", {"file_path": f"{w.wt}/sub/.codex/config.toml",
+                                   "content": ""}, ctx).refusal is None
+    assert guards.check_command("rm -rf .codex", ctx).refusal is None
+    assert guards.check_command("echo notes > AGENTS.md && mkdir codex-notes", ctx).refusal is None
+
+
+def test_codex_is_not_in_literal_line_relaxation(w):
+    """#80 check: `codex` is never on `_listed_command`, so a literal/relaxed line naming
+    `codex` is refused (both when `$CODEX_HOME` is unknown and when it is set)"""
+    assert "codex" not in guards._LITERAL_PROGRAMS
+    assert "codex" not in guards._LITERAL_FREE
+    assert not guards._listed_command(["codex"])
+    assert not guards._listed_command(["codex", "exec", "hi"])
+
+    # without CODEX_HOME set (unknown input): literal quoting works for listed programs,
+    # never for lines naming `codex`
+    assert w.bash("grep -rn '$CODEX_HOME' src") is None
+    assert w.bash("git commit -m 'docs: $CODEX_HOME'") is None
+    assert w.bash("cat $CODEX_HOME/auth.json") == "path_unreadable"
+    for command in ("codex exec '$CODEX_HOME'", "echo '$CODEX_HOME' | codex exec hi",
+                    "echo '$ZDOTDIR'; codex exec hi",
+                    "grep -rn '$CODEX_HOME' src && codex exec hi"):
+        assert w.bash(command) is not None, command
+
+    # with CODEX_HOME set: a pipe or chain into `codex` is refused as `codex_child`
+    ctx = guards.context({**w.env, "CODEX_HOME": str(w.home / "cx")}, str(w.wt))
+    for command in ("echo hi | codex exec", "grep -rn x src; codex exec hi"):
+        r = guards.check_command(command, ctx).refusal
+        assert r is not None and r.rule == "codex_child", (command, r)
+
+    # a literal line redirecting into `.codex` still hits the path rule (`vendor_config`)
+    codex_ctx = guards.context({**w.env, "CLUSTER_VENDOR": "codex", "PATH": "/nonexistent"},
+                               str(w.wt))
+    r = guards.check_command("echo '$ZDOTDIR' > .codex/config.toml", codex_ctx).refusal
+    assert r is not None and r.rule == "vendor_config", r

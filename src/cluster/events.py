@@ -26,7 +26,8 @@ TYPES = frozenset({
     "ready_for_main", "merged", "guard_refused", "learning", "stalled", "cleaned",
     "queue_error", "guard_unavailable", "ci_not_reported", "ci_check_skipped",
     "client_feedback", "reviewed", "reopen", "order_wait", "review_redrive", "guard_unknown",
-    "final_read_failing", "stall_cleared", "claude_unscoped",
+    "final_read_failing", "stall_cleared", "claude_unscoped", "turn_recovery",
+    "experiment_created", "experiment_state", "experiment_judged", "experiment_decided",
 })
 MAX_LIMIT = 1000
 

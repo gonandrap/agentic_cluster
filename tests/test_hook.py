@@ -547,7 +547,7 @@ def test_post_a_git_read_that_cannot_be_trusted_records_everything_and_pauses(
     _git("commit", "-qm", "base", cwd=wt)
     names = iter([frozenset(), frozenset({"late"})] if code == "git_config_changed"
                  else [None])
-    monkeypatch.setattr(harness, "_filter_names", lambda root, env: next(names))
+    monkeypatch.setattr(harness, "_filter_names", lambda root, env, git="git": next(names))
     assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
     order = conn.execute("SELECT state FROM orders WHERE order_id = 'o-1'").fetchone()
@@ -675,6 +675,9 @@ def test_post_a_git_that_timed_out_records_everything(env, wt, conn, tmp_path, m
     _repo(wt)
     monkeypatch.setattr(hook, "STATUS_TIMEOUT_S", 1.0)
     _fake_git(tmp_path, monkeypatch, 'if "status" in args:\n    time.sleep(30)')
+    # the hook runs only a trusted git, and a temporary root is not trusted: run the fake
+    monkeypatch.setattr(guards, "trusted_program",
+                        lambda name, path, ctx: str(tmp_path / "fakebin" / "git"))
     assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
 
@@ -974,3 +977,308 @@ def test_inert_git_scrubs_the_variables_that_redirect_git(wt, tmp_path, monkeypa
             assert k not in line.split(), (k, line)
         assert "GIT_TRACE" not in line, line
     assert not trace.exists()
+
+
+# -- root identity normalization, child restrictions, and fan-out caps (S8, S9, S12)
+
+
+def test_is_child_payload_variants():
+    assert not hook.is_child_payload({"session_id": CLAUDE_SID})
+    assert not hook.is_child_payload({"session_id": CLAUDE_SID, "agent_id": ""})
+    assert not hook.is_child_payload({"session_id": CLAUDE_SID, "agent_id": None})
+    assert not hook.is_child_payload({"conversationId": CLAUDE_SID,
+                                      "rootConversationId": CLAUDE_SID})
+    assert hook.is_child_payload({"session_id": CLAUDE_SID, "agent_id": "a-1"})
+    assert hook.is_child_payload({"session_id": CLAUDE_SID,
+                                  "child_conversation_id": "conv-child"})
+    assert hook.is_child_payload({"conversationId": "conv-child",
+                                  "rootConversationId": CLAUDE_SID})
+
+
+def test_child_post_normalizes_root_identity_records_touched_paths_and_skips_check_agent(
+        env, wt, conn, tmp_path):
+    session_row(conn, state="idle", claude_id=CLAUDE_SID)
+    with db.write(conn):
+        conn.execute("INSERT INTO messages (order_id, to_session_id, sender, body, created_at)"
+                     " VALUES ('o-1', ?, 's-lead', 'keep for parent', 1)", (SID,))
+    calls: list[tuple[str, object]] = []
+
+    def check(_conn, sid, agent_type, **_kw):
+        calls.append((sid, agent_type))
+        return True
+
+    def post(p: dict) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = hook.run([], json.dumps(p), env, out, err, (), check)
+        return code, out.getvalue(), err.getvalue()
+
+    child_tx = str(tmp_path / "child.jsonl")
+    # 1. Claude child payload (`agent_id`)
+    c1 = {**payload("PostToolUse", tool="Write", cwd=wt, file_path=str(wt / "src" / "c1.py"),
+                    content="x"), "agent_id": "a-1", "agent_type": "Explore",
+          "transcript_path": child_tx}
+    assert post(c1) == (0, "", "")
+    # 2. agy raw child payload (`conversationId != rootConversationId`, even with session_id=child)
+    c2 = {"hook_event_name": "PostToolUse", "session_id": "conv-child-1",
+          "conversationId": "conv-child-1", "rootConversationId": CLAUDE_SID,
+          "cwd": str(wt), "tool_name": "Edit", "tool_input": {"file_path": "src/c2.py"},
+          "transcript_path": child_tx}
+    assert post(c2) == (0, "", "")
+    # 3. agy normalized child payload (`session_id=parent`, `child_conversation_id=child`)
+    c3 = {"hook_event_name": "PostToolUse", "session_id": CLAUDE_SID,
+          "child_conversation_id": "conv-child-2", "cwd": str(wt),
+          "tool_name": "Write", "tool_input": {"file_path": "src/c3.py", "content": "y"}}
+    assert post(c3) == (0, "", "")
+
+    assert calls == []  # check_agent never ran for any child
+    paths = [tuple(r) for r in conn.execute(
+        "SELECT task_id, path, session_id FROM touched_paths ORDER BY path")]
+    assert paths == [(TID, "src/c1.py", SID), (TID, "src/c2.py", SID), (TID, "src/c3.py", SID)]
+    row = conn.execute("SELECT state, transcript_path FROM sessions WHERE session_id = ?",
+                       (SID,)).fetchone()
+    assert row["state"] == "working"
+    assert row["transcript_path"] is None  # child transcript never overwrites parent's
+    # Mailbox message stayed pending for the parent (never consumed by a child)
+    assert conn.execute("SELECT delivered_at FROM messages").fetchone()[0] is None
+
+    # Now parent hook fires (reset last_hook_at to simulate first main-thread hook)
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET last_hook_at = NULL WHERE session_id = ?", (SID,))
+    parent_tx = str(tmp_path / "parent.jsonl")
+    p_code, p_out, _ = post({
+        "hook_event_name": "PostToolUse", "conversationId": CLAUDE_SID,
+        "rootConversationId": CLAUDE_SID, "cwd": str(wt), "tool_name": "Read",
+        "tool_input": {"file_path": "src/c1.py"}, "agent_type": "cluster-worker",
+        "transcript_path": parent_tx,
+    })
+    assert p_code == 0
+    assert calls == [(SID, "cluster-worker")]
+    assert "keep for parent" in p_out
+    assert conn.execute("SELECT transcript_path FROM sessions WHERE session_id = ?",
+                        (SID,)).fetchone()["transcript_path"] == parent_tx
+
+
+@pytest.mark.parametrize("marker", [
+    {"agent_id": "a-1"},
+    {"child_conversation_id": "conv-child"},
+    {"session_id": "conv-child", "conversationId": "conv-child",
+     "rootConversationId": CLAUDE_SID},
+])
+def test_child_refuses_mutating_cluster_verbs_and_allows_status(env, wt, conn, marker):
+    from cluster import identity
+
+    session_row(conn, claude_id=CLAUDE_SID)
+    refused_cmds = [
+        "cluster delivered --pr 1",
+        "cluster ask 'q?'",
+        "cluster send lead 'hi'",
+        "cluster complete --summary x",
+        "cluster task new --title t --brief b",
+        "cluster edge add t-1 t-2",
+        "cluster review 1 --pass",
+        "cluster claim q-1",
+        "cluster answer q-1 'yes'",
+        "cluster escalate q-1",
+        "cluster withdraw q-1",
+    ]
+    for i, cmd in enumerate(refused_cmds):
+        p = {**payload(cwd=wt, use_id=f"u-{i}", command=cmd), **marker}
+        code, _, err = run(env, p)
+        assert code == 2 and "subagent_verb_refused" in err, (marker, cmd, err)
+    assert conn.execute("SELECT COUNT(*) FROM verb_calls").fetchone()[0] == 0
+
+    # cluster status remains allowed
+    status_p = {**payload(cwd=wt, use_id="u-status", command="cluster status"), **marker}
+    assert run(env, status_p)[0] == 0
+
+    # Allowed recorded verb normalizes to parent claude_session_id -> no forged_session
+    learn_p = {**payload(cwd=wt, use_id="u-learn", command="cluster learning 'note'"), **marker}
+    assert run(env, learn_p)[0] == 0
+    rec = conn.execute("SELECT claude_session_id, session_id FROM verb_calls"
+                       " WHERE tool_use_id = 'u-learn'").fetchone()
+    assert (rec["claude_session_id"], rec["session_id"]) == (CLAUDE_SID, SID)
+    caller = identity.authenticate(conn, "learning", ["note"], env, cwd=str(wt))
+    assert caller.session_id == SID and caller.role == "worker"
+
+
+@pytest.mark.parametrize("tool", ["Agent", "invoke_subagent", "define_subagent"])
+@pytest.mark.parametrize("marker", [
+    {"agent_id": "a-1"},
+    {"child_conversation_id": "conv-child"},
+    {"conversationId": "conv-child", "rootConversationId": CLAUDE_SID},
+])
+def test_child_refuses_nested_subagent_spawn_in_hook(env, wt, conn, tool, marker):
+    session_row(conn, claude_id=CLAUDE_SID)
+    p = {**payload(tool=tool, cwd=wt, prompt="nested"), **marker}
+    code, _, err = run(env, p)
+    assert code == 2 and "subagent_depth_exceeded" in err
+    assert events_of(conn, "guard_refused")[-1] == {
+        "session_id": SID, "tool": tool, "rule": "subagent_depth_exceeded"}
+
+
+def test_child_confinement_through_hook(env, wt, conn):
+    session_row(conn, claude_id=CLAUDE_SID)
+    marker = {"agent_id": "a-1"}
+    inside = str(wt / "src" / "ok.py")
+    assert run(env, {**payload(tool="Write", cwd=wt, file_path=inside, content="x"),
+                     **marker})[0] == 0
+    assert run(env, {**payload("PostToolUse", tool="Write", cwd=wt, file_path=inside,
+                               content="x"), **marker})[0] == 0
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"src/ok.py"}
+
+    for tool, kwargs, rule in [
+        ("Write", {"file_path": "/etc/bad.txt", "content": "x"}, "write_outside"),
+        ("Bash", {"command": "git worktree add /tmp/w"}, "git_worktree"),
+        ("Bash", {"command": "git clone https://github.com/o/r /tmp/r"}, "git_clone"),
+        ("Bash", {"command": "claude -p hi"}, "claude_child"),
+    ]:
+        code, _, err = run(env, {**payload(tool=tool, cwd=wt, **kwargs), **marker})
+        assert code == 2 and rule in err, (tool, kwargs, err)
+
+
+def _meta(conn, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row is not None else None
+
+
+def test_subagent_caps_default_turn_session_and_resets(env, wt, conn):
+    session_row(conn, claude_id=CLAUDE_SID)
+
+    def spawn(n: int) -> tuple[int, str, str]:
+        return run(env, payload(tool="Agent", cwd=wt, use_id=f"u-agent-{n}", prompt=f"job {n}"))
+
+    # 4 spawns allowed in turn 1; async PostToolUse(Agent) at launch must NOT decrement
+    for i in range(1, 5):
+        assert spawn(i)[0] == 0
+        assert run(env, payload("PostToolUse", tool="Agent", cwd=wt, use_id=f"u-agent-{i}",
+                                prompt=f"job {i}"))[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "4"
+    assert _meta(conn, f"subagents_session/{SID}") == "4"
+
+    # 5th spawn hits max_subagents_per_turn (4) even after PostToolUse(Agent) fired at launch
+    code, _, err = spawn(5)
+    assert code == 2 and "subagent_cap_exceeded" in err and "max_subagents_per_turn (4)" in err
+    assert events_of(conn, "guard_refused")[-1] == {
+        "session_id": SID, "tool": "Agent", "rule": "subagent_cap_exceeded"}
+    assert _meta(conn, f"subagents_turn/{SID}") == "4"
+    assert _meta(conn, f"subagents_session/{SID}") == "4"
+
+    # SubagentStop(a-1) decrements active count once; child Stop(a-1) for the SAME child must
+    # NOT double-decrement (4 -> 3, not 4 -> 2)
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "SubagentStop",
+                     "agent_id": "a-1", "cwd": str(wt)})[0] == 0
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "agent_id": "a-1", "cwd": str(wt)})[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "3"
+    assert conn.execute("SELECT state FROM sessions WHERE session_id = ?",
+                        (SID,)).fetchone()["state"] == "working"
+    assert spawn(5)[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "4"
+    assert _meta(conn, f"subagents_session/{SID}") == "5"
+    # A duplicate SubagentStop for already-stopped a-1 must not free the new child's slot
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "SubagentStop",
+                     "agent_id": "a-1", "cwd": str(wt)})[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "4"
+    assert spawn(6)[0] == 2
+
+    # Child Stop for a distinct child (a-2) decrements once and keeps parent working (not idle)
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "agent_id": "a-2", "cwd": str(wt)})[0] == 0
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "SubagentStop",
+                     "agent_id": "a-2", "cwd": str(wt)})[0] == 0
+    assert conn.execute("SELECT state FROM sessions WHERE session_id = ?",
+                        (SID,)).fetchone()["state"] == "working"
+    assert _meta(conn, f"subagents_turn/{SID}") == "3"
+    assert spawn(6)[0] == 0
+    assert _meta(conn, f"subagents_session/{SID}") == "6"
+
+    # Parent Stop moves parent to idle and resets turn count to 0 -> 4 more spawns (7..10)
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "cwd": str(wt)})[0] == 0
+    assert conn.execute("SELECT state FROM sessions WHERE session_id = ?",
+                        (SID,)).fetchone()["state"] == "idle"
+    assert _meta(conn, f"subagents_turn/{SID}") == "0"
+    assert _meta(conn, f"subagents_stopped/{SID}") is None
+    for i in range(7, 11):
+        assert spawn(i)[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "4"
+    assert _meta(conn, f"subagents_session/{SID}") == "10"
+
+    # UserPromptSubmit resets turn count to 0 -> spawns 11 & 12 succeed
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "UserPromptSubmit",
+                     "cwd": str(wt)})[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "0"
+    assert spawn(11)[0] == 0
+    assert spawn(12)[0] == 0
+    assert _meta(conn, f"subagents_session/{SID}") == "12"
+
+    # Even after parent Stop resets turn count to 0, 13th spawn hits max_subagents_per_session
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "cwd": str(wt)})[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "0"
+    code, _, err = spawn(13)
+    assert (code == 2 and "subagent_cap_exceeded" in err
+            and "max_subagents_per_session (12)" in err)
+    assert _meta(conn, f"subagents_session/{SID}") == "12"
+
+
+def test_subagent_cap_rejects_forked_or_unknown_session_without_consuming_budget(env, wt, conn):
+    # Unknown session row: refused and writes nothing to meta
+    code, _, err = run(env, payload(tool="Agent", cwd=wt, prompt="job"))
+    assert code == 2 and "forged_session" in err
+    assert _meta(conn, f"subagents_turn/{SID}") is None
+    assert _meta(conn, f"subagents_session/{SID}") is None
+
+    # Live session exists with CLAUDE_SID: forked copy with another session_id (or missing one)
+    # is refused and cannot consume the live session's turn or session subagent budget
+    session_row(conn, claude_id=CLAUDE_SID)
+    forked = {**payload(tool="Agent", cwd=wt, prompt="job"), "session_id": "forked-copy-id"}
+    code, _, err = run(env, forked)
+    assert code == 2 and "forged_session" in err
+    missing_sid = {k: v for k, v in payload(tool="Agent", cwd=wt, prompt="job").items()
+                   if k != "session_id"}
+    code, _, err = run(env, missing_sid)
+    assert code == 2 and "forged_session" in err
+    assert _meta(conn, f"subagents_turn/{SID}") is None
+    assert _meta(conn, f"subagents_session/{SID}") is None
+
+    # Live session itself still has its full budget intact
+    assert run(env, payload(tool="Agent", cwd=wt, prompt="real job"))[0] == 0
+    assert _meta(conn, f"subagents_turn/{SID}") == "1"
+    assert _meta(conn, f"subagents_session/{SID}") == "1"
+
+
+def test_subagent_caps_custom_manifest_overrides(env, wt, conn, cluster_home, tmp_path):
+    import shutil
+
+    src = tmp_path / "custom-bundle"
+    shutil.copytree(harness.DEFAULT_BUNDLE_DIR, src)
+    manifest = json.loads((src / "manifest.json").read_text())
+    manifest["name"] = "capped"
+    manifest["version"] = "1"
+    manifest["roles"]["worker"]["max_subagents_per_turn"] = 2
+    manifest["roles"]["worker"]["max_subagents_per_session"] = 3
+    (src / "manifest.json").write_text(json.dumps(manifest))
+    harness.add(src, cluster_home)
+
+    session_row(conn, claude_id=CLAUDE_SID)
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET bundle = 'capped@1' WHERE session_id = ?", (SID,))
+
+    def spawn(n: int) -> tuple[int, str, str]:
+        return run(env, payload(tool="Agent", cwd=wt, use_id=f"u-c-{n}", prompt=f"job {n}"))
+
+    assert spawn(1)[0] == 0
+    assert spawn(2)[0] == 0
+    code, _, err = spawn(3)
+    assert code == 2 and "subagent_cap_exceeded" in err and "max_subagents_per_turn (2)" in err
+
+    # Parent Stop resets turn counter; 3rd session spawn succeeds, 4th hits session cap (3)
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "cwd": str(wt)})[0] == 0
+    assert spawn(3)[0] == 0
+    assert run(env, {"session_id": CLAUDE_SID, "hook_event_name": "Stop",
+                     "cwd": str(wt)})[0] == 0
+    code, _, err = spawn(4)
+    assert (code == 2 and "subagent_cap_exceeded" in err
+            and "max_subagents_per_session (3)" in err)

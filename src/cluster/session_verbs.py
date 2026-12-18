@@ -27,6 +27,7 @@ no command; the asker's read of an answer and `inbox --id` are its delivery.
 | `wait [--timeout N]` | lead, worker, integrator | blocks, prints a digest (one wait per session) |
 | `delivered --pr <n>` | worker, integrator | PR checked, task `in_queue` |
 | `review <n> --pass/--fail --notes [--findings N]` | reviewer (assigned) | verdict, `reviewed` |
+| `judge <id> --scores-file/--scores-json` | reviewer (assigned) | `experiment_judged` |
 | `learning <text>` | all | `learning` event |
 """
 
@@ -195,6 +196,11 @@ def _parser(verb: str) -> Parser:
         p.add_argument("--notes", required=True)
         p.add_argument("--findings", type=_count,
                        help="how many real defects the verdict names (0 on a clean pass)")
+    elif verb == "judge":
+        p.add_argument("judgement_id")
+        g = p.add_mutually_exclusive_group(required=True)
+        g.add_argument("--scores-file", help="read JSON judgement payload from this file")
+        g.add_argument("--scores-json", help="inline JSON judgement payload")
     elif verb == "learning":
         p.add_argument("text")
     return p
@@ -266,6 +272,12 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
         return "review", args, \
             lambda: delivery.review(conn, c, ns.pr, ns.verdict, ns.notes, now,
                                     findings=ns.findings)
+    if verb == "judge":
+        from . import exp_judge
+
+        payload = exp_judge.load_scores_payload(ns.scores_json, ns.scores_file)
+        return "judge", {"judgement_id": ns.judgement_id, "payload": payload}, \
+            lambda: exp_judge.submit_judgement(conn, c, ns.judgement_id, payload, now)
     if verb == "learning":
         return "learning", {"text": ns.text}, lambda: _learning(conn, c, ns.text, now)
     raise AssertionError(verb)

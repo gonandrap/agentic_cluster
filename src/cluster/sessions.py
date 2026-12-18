@@ -88,7 +88,7 @@ from . import (
     vendors,
 )
 from .errors import Busy, StateChanged, VerbError
-from .orders import order_row
+from .orders import order_row, role_subcluster, role_value, validation_contract_of
 
 #: Seconds a session without a process that we did not stop gets to come back by itself
 #: (step 6: the CLI restarted a killed session about 16 s later)
@@ -498,21 +498,36 @@ def default_prompt(conn: sqlite3.Connection, order: sqlite3.Row, task_id: str | 
 def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
              cluster_bin: str, home: Path | None) -> harness.Composed:
     bundle = _bundle(row["bundle"], home)
-    _, branch = _where(conn, order, row["role"], row["task_id"], home)
+    role = row["role"]
+    _, branch = _where(conn, order, role, row["task_id"], home)
+    allow_subcluster = harness.resolve_allow_subcluster(
+        bundle.roles[role], role_subcluster(order, role))
+    worker_allow_subcluster = (
+        harness.resolve_allow_subcluster(
+            bundle.roles["worker"], role_subcluster(order, "worker"))
+        if role == "lead" else None
+    )
     ctx = harness.SessionContext(
-        role=row["role"], session_id=row["session_id"], cluster_home=str(layout.home_dir(home)),
+        role=role, session_id=row["session_id"], cluster_home=str(layout.home_dir(home)),
         home=str(Path.home()), branch=branch, settings_path=row["settings_path"],
         cluster_bin=cluster_bin, model=row["model"] or order["model"],
-        effort=row["effort"] or order["effort"])
-    return vendors.of(row).compose(bundle, row["role"], ctx)
+        effort=row["effort"] or order["effort"],
+        allow_subcluster=allow_subcluster,
+        validation_contract=validation_contract_of(order),
+        worker_allow_subcluster=worker_allow_subcluster)
+    return vendors.of(row).compose(bundle, role, ctx)
 
 
 def recompose(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
-              home: Path | None = None) -> None:
+              env: Mapping[str, str] | None = None, home: Path | None = None) -> None:
     """Write the session's settings file again from the store, before a resume reads it: a
     reopened task's worker runs on the task's new branch (`CLUSTER_BRANCH`, design 3.11). The
-    path is the same, so the saved options still carry it (resume guard 2)"""
+    path is the same, so the saved options still carry it (resume guard 2); a live-resume
+    holder (`agy`) is stopped first so the resume starts one on the new `launch.json`"""
     row = session_row(conn, session_id)
+    v = vendors.for_teardown(row)
+    if v is not None and v.live_resume and row["short_id"]:
+        stop(conn, session_id, env=env, home=home)
     _compose(conn, row, order_row(conn, row["order_id"]), cluster_bin, home).write()
 
 
@@ -557,8 +572,10 @@ def spawn(conn: sqlite3.Connection, order_id: str, role: str, task_id: str | Non
           now: float | None = None, model: str | None = None,
           effort: str | None = None) -> sqlite3.Row:
     """Start the order's `role` session (for `task_id`; none for the lead) and return its row.
-    `model`/`effort` (a task's `task new --model/--effort`) win over the order's and the
-    role's; the effort must be one the order's vendor takes, the model a name it could take.
+    `model`/`effort` (a task's `task new --model/--effort`) win over the order's per-role
+    value (`--role-model/--role-effort`), which wins over the order's `--model/--effort`, which
+    wins over the bundle's role; the effort must be one the order's vendor takes, the model a
+    name it could take.
 
     Idempotent: while the order has a non-terminal session for this role and task, that one is
     returned; only the caller that claims an unrecorded row runs the CLI, so nothing is started
@@ -629,8 +646,10 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
-                     model or order["model"] or spec["model"],
-                     effort or order["effort"] or spec["effort"], order["vendor"], ts))
+                     model or role_value(order, "role_models", role) or order["model"]
+                     or vendors.of(order).role_model(spec["model"]),
+                     effort or role_value(order, "role_efforts", role) or order["effort"]
+                     or spec["effort"], order["vendor"], ts))
             except sqlite3.IntegrityError:
                 continue
             row = session_row(conn, sid)
@@ -730,7 +749,7 @@ def check_agent(conn: sqlite3.Connection, session_id: str, agent_type: str | Non
 def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
            cluster_bin: str = "cluster", env: Mapping[str, str] | None = None,
            config: Path | None = None, home: Path | None = None,
-           stop_wait: float = STOP_WAIT_S) -> sqlite3.Row:
+           stop_wait: float = STOP_WAIT_S, now: float | None = None) -> sqlite3.Row:
     """Hand a recorded idle, parked or stopped session `message` by a guarded resume (design
     3.4). On success the session is `working` and not marked stopped. `SessionBusy`: it is
     `working` with a live process (left as it is). `ResumeRefused` and `ResumeForked` leave it
@@ -749,7 +768,8 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
     entry = roster.by_id(v.roster(base), cid)
     # 1. not in the roster: once, with the full flag set; the roster must show the same id
     if entry is None:
-        return _resume_full(conn, row, order, message, cluster_bin, base, home, stop_wait)
+        return _resume_full(conn, row, order, message, cluster_bin, base, home, stop_wait,
+                            now=now)
     if row["state"] in ("working", "spawning") and entry.alive:
         raise SessionBusy(f"{row['state']} with a live process: not resumed",
                           session_id=session_id)
@@ -759,22 +779,46 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         raise ResumeRefused(f"saved options lack --settings {row['settings_path']}",
                             session_id=session_id, reason="settings_not_carried")
     # 3. a process, or no process without our stop: stop it first and wait for the pid
-    if entry.alive or row["stopped_at"] is None:
+    if (entry.alive or row["stopped_at"] is None) and not v.live_resume:
         if not v.stop(entry.short_id, base, stop_wait):
             raise StopFailed(f"session {entry.short_id} would not stop", session_id=session_id)
         with db.write(conn):
             conn.execute("UPDATE sessions SET stopped_at = ? WHERE session_id = ?",
                          (db.now(), session_id))
-    # 4. bare resume; a different short id is a copy
-    got, said = v.resume(cid, message, cwd=row["cwd"], env=base)
+    # 4. bare resume (for a stopped live-resume holder, a fresh launch clears any prior
+    # recorded failure once no unapplied pause waits on it, and carries the current branch,
+    # `cluster_bin` and guard inputs); a different short id is a copy
+    full = None
+    inbox: Path | None = None
+    before_inbox: set[Path] = set()
+    if v.live_resume and not entry.alive:
+        for short, _sid, reason, detail, _fid in v.pending_pauses(
+                {**base, "CLUSTER_HOME": str(layout.home_dir(home))}):
+            if short == entry.short_id:
+                err = StartFailed(detail)
+                err.code = err.error = reason
+                raise err
+        full = _compose(conn, row, order, cluster_bin, home)
+        full.write()
+        sdir = full.settings.get("dir") if isinstance(full.settings, dict) else None
+        inbox = Path(sdir) / "inbox" if isinstance(sdir, str) and sdir else None
+        before_inbox = set(inbox.iterdir()) if inbox and inbox.is_dir() else set()
+    try:
+        got, said = v.resume(cid, message, cwd=row["cwd"], env=base,
+                             name=row["name"] if full is not None else None, full=full)
+    except StartFailed:
+        if inbox and inbox.is_dir():  # a holder start that failed never took the posted prompt
+            for p in set(inbox.iterdir()) - before_inbox:
+                p.unlink(missing_ok=True)
+        raise
     if got != entry.short_id:
         _drop_copy(conn, session_id, got, "forked", base, stop_wait, said, home)
-    return _resumed(conn, session_id, entry.short_id)
+    return _resumed(conn, session_id, entry.short_id, now=now)
 
 
 def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, message: str,
                  cluster_bin: str, base: Mapping[str, str], home: Path | None,
-                 stop_wait: float) -> sqlite3.Row:
+                 stop_wait: float, *, now: float | None = None) -> sqlite3.Row:
     """Guard 1: the roster no longer has the session, so a bare resume would run without our
     settings file; resume with the full flag set and check the id the roster then shows"""
     sid, cid = row["session_id"], row["claude_session_id"]
@@ -787,7 +831,7 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     if entry is None or entry.session_id != cid:
         _drop_copy(conn, sid, got, "fork_on_resume", base, stop_wait, said, home)
     assert entry is not None
-    return _resumed(conn, sid, entry.short_id)
+    return _resumed(conn, sid, entry.short_id, now=now)
 
 
 def _drop_copy(conn: sqlite3.Connection, session_id: str, copy: str | None, reason: str,
@@ -801,17 +845,19 @@ def _drop_copy(conn: sqlite3.Connection, session_id: str, copy: str | None, reas
                        session_id=session_id, reason=reason, copy=copy, abandoned=not gone)
 
 
-def _resumed(conn: sqlite3.Connection, session_id: str, short: str) -> sqlite3.Row:
+def _resumed(conn: sqlite3.Connection, session_id: str, short: str, *,
+             now: float | None = None) -> sqlite3.Row:
+    ts = db.now() if now is None else now
     with db.write(conn):
-        conn.execute("UPDATE sessions SET stopped_at = NULL, short_id = ? WHERE session_id = ?",
-                     (short, session_id))
+        conn.execute("UPDATE sessions SET stopped_at = NULL, stalled_at = NULL, short_id = ?"
+                     " WHERE session_id = ?", (short, session_id))
         row = session_row(conn, session_id)
         if row["state"] in ("idle", "parked"):
             row = machines.move_session(conn, session_id, row["state"], "working",
-                                        fields={"reason": "resumed"})
+                                        fields={"reason": "resumed"}, now=ts)
         else:  # a reconcile resume of an interrupted session: no move, still a resume
             events.append_for_order(
-                conn, "session", row["order_id"], session_id=session_id, role=row["role"],
+                conn, "session", row["order_id"], ts=ts, session_id=session_id, role=row["role"],
                 task_id=row["task_id"], parent_session_id=row["parent_session_id"],
                 state=row["state"], model=row["model"],
                 transcript_path=row["transcript_path"], reason="resumed")
@@ -856,7 +902,8 @@ def _pending_mail(conn: sqlite3.Connection, row: sqlite3.Row) -> list[sqlite3.Ro
 def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "cluster",
          env: Mapping[str, str] | None = None, config: Path | None = None,
          home: Path | None = None,
-         states: Sequence[str] = ("idle", "parked")) -> list[int]:
+         states: Sequence[str] = ("idle", "parked"),
+         now: float | None = None) -> list[int]:
     """Deliver an idle or parked session's pending mail by guarded resume (design 3.4
     "Mailbox"; a working session gets it from PostToolUse). Returns the message ids marked
     delivered (`via = 'resume'`); none when there is no mail or the session is not in
@@ -870,7 +917,8 @@ def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "clust
         return []
     body = MAILBOX_HEADER + "\n\n" + "\n\n".join(f"[from {m['sender']}] {m['body']}"
                                                   for m in mail)
-    resume(conn, session_id, body, cluster_bin=cluster_bin, env=env, config=config, home=home)
+    resume(conn, session_id, body, cluster_bin=cluster_bin, env=env, config=config, home=home,
+           now=now)
     ids_ = [m["id"] for m in mail]
     with db.write(conn):
         marks = ",".join("?" * len(ids_))
@@ -882,11 +930,22 @@ def send(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "clust
 # -- reconcile
 
 
-def read_roster(env: Mapping[str, str] | None = None) -> list[roster.Row]:
+def read_roster(env: Mapping[str, str] | None = None,
+                conn: sqlite3.Connection | None = None) -> list[roster.Row]:
     """One roster read per vendor this install runs, merged and filtered to the cluster's
-    rows (`roster.select`). The environment as given, as `roster.read` takes it"""
+    rows (`roster.select`). The environment as given, as `roster.read` takes it. With `conn`,
+    a vendor whose CLI is not on `PATH` and that has no live session in the store is skipped
+    (an install that runs only agy has no `claude`); one with a live session is read, and
+    its error stands"""
     base = os.environ if env is None else env
-    return [r for name in vendors.names() for r in roster.select(vendors.get(name).roster(base))]
+    names = vendors.names()
+    if conn is not None:
+        marks = ",".join("?" * len(TERMINAL))
+        live = {r[0] for r in conn.execute(
+            f"SELECT DISTINCT vendor FROM sessions WHERE state NOT IN ({marks})",
+            tuple(TERMINAL))}
+        names = [n for n in names if n in live or vendors.get(n).available(base)]
+    return [r for name in names for r in roster.select(vendors.get(name).roster(base))]
 
 
 @dataclass(frozen=True)
@@ -1070,7 +1129,7 @@ def _reconcile(conn: sqlite3.Connection, sid: str, rows: Sequence[roster.Row],
     pidless.pop(sid, None)
     try:
         resumed = resume(conn, sid, INTERRUPTED, cluster_bin=cluster_bin, env=env,
-                         config=config, home=home)
+                         config=config, home=home, now=ts)
     except (ResumeRefused, ResumeForked, VendorMissing) as e:
         return Decision(sid, "lost", _state_of(conn, sid), e.fields.get("reason") or e.error,
                         copies)
@@ -1118,6 +1177,38 @@ def lead_waits_on_others(conn: sqlite3.Connection, row: sqlite3.Row, now: float)
                         (row["order_id"], *_LIVE_TASK)).fetchone() is not None
 
 
+def last_resumed_at(conn: sqlite3.Connection, row: sqlite3.Row) -> float | None:
+    """When the session was last resumed (`session` event with `reason: resumed`) during its
+    current wake, or None. Stops at a non-usage `idle`/`parked` transition so an earlier
+    wake's resume never bleeds into a later one. Opens no transaction."""
+    if not row["order_id"]:
+        return None
+    sid = row["session_id"]
+    for r in conn.execute("SELECT ts, payload FROM events WHERE order_id = ? AND"
+                          " type = 'session' ORDER BY id DESC", (row["order_id"],)):
+        try:
+            p = json.loads(r["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(p, dict) or p.get("session_id") != sid:
+            continue
+        if p.get("reason") == "resumed":
+            return float(r["ts"])
+        if p.get("state") in ("idle", "parked") and "usage" not in p:
+            return None
+    return None
+
+
+def last_activity(conn: sqlite3.Connection, row: sqlite3.Row) -> float:
+    """When the session's silence clock starts: the latest of `last_hook_at` (or `created_at`
+    when none) and its latest resume in the current wake (`last_resumed_at`), so a session
+    resumed from `idle`/`parked` or across a pause is measured from the resume rather than its
+    prior idle duration. Opens no transaction."""
+    base = float(row["last_hook_at"] or row["created_at"])
+    resumed = last_resumed_at(conn, row)
+    return max(base, resumed) if resumed is not None else base
+
+
 def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: float,
            blocked: MutableMapping[str, float], stall_after: float, blocked_window: float,
            copies: list[str], marks: MutableMapping[str, float] | None = None) -> Decision:
@@ -1139,7 +1230,8 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
                 conn.execute("UPDATE sessions SET stalled_at = NULL WHERE session_id = ?"
                              " AND stalled_at = ?", (sid, row["stalled_at"]))
         return Decision(sid, "keep", row["state"], copies=copies)
-    activity = row["last_hook_at"] or row["created_at"]
+    hook_at = float(row["last_hook_at"] or row["created_at"])
+    activity = last_activity(conn, row)
     reason, minutes = None, 0
     if entry.state == "blocked":
         hit = turn_usage_limit(row["transcript_path"])
@@ -1170,7 +1262,7 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
     if reason is None and row["state"] == "working" and not waiting \
             and ts - activity >= stall_after:
         # paused time is no one's silence: only the order's unpaused time counts
-        quiet = (orderwait.unpaused(conn, row["order_id"], float(activity), ts)
+        quiet = (orderwait.unpaused(conn, row["order_id"], activity, ts)
                  if row["order_id"] else ts - activity)
         if quiet >= stall_after:
             reason, minutes = "stalled", int(quiet // 60)
@@ -1179,8 +1271,9 @@ def _watch(conn: sqlite3.Connection, row: sqlite3.Row, entry: roster.Row, ts: fl
         marks[sid + _SSEEN] = ts  # its record: still seen silent now
     if not flagged and marks is not None and sid + _STALL in marks:
         # hook activity after a `stalled` flag: that episode ended at the activity
+        end_at = hook_at if hook_at >= marks[sid + _STALL] else activity
         _end_stall(conn, row, marks, ts, "activity",
-                   until=max(float(activity), marks[sid + _STALL]))
+                   until=max(end_at, marks[sid + _STALL]))
     if reason is None:
         if row["stalled_at"] is not None and not flagged:
             with db.write(conn):
@@ -1407,7 +1500,7 @@ def _resume_episodes(conn: sqlite3.Connection, row: sqlite3.Row, rows: Sequence[
     cid = row["claude_session_id"]
     entry = roster.by_id(rows, cid) if cid else None
     alive = entry is not None and entry.alive and row["state"] not in TERMINAL
-    activity = float(row["last_hook_at"] or row["created_at"])
+    activity = last_activity(conn, row)
     if flag["reason"] == "blocked":
         if alive and entry is not None and entry.state == "blocked":
             blocked[sid + _FLAG], blocked[sid + _SEEN] = flag["ts"], ts
@@ -1597,10 +1690,12 @@ def record_usage(conn: sqlite3.Connection, session_id: str, *,
     sets: dict[str, Any] = {"transcript_offset": u.offset,
                             "usage": json.dumps(total, sort_keys=True)}
     start = row["start_context"]
-    if start is None and u.start_context is not None:
+    # a CLI that reports a turn's sum only (agy): no first call, no calls per wake (`n/a`)
+    per_call = vendors.per_call_usage(row["vendor"])
+    if per_call and start is None and u.start_context is not None:
         start = sets["start_context"] = u.start_context
     wake = u.last_wake
-    if wake is not None:
+    if wake is not None and per_call:
         sets.update(last_wake_calls=wake.api_calls, last_wake_reads=wake.first_call_reads)
     with db.write(conn):
         assignments = ", ".join(f"{k} = ?" for k in sets)

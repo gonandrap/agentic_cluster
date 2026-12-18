@@ -42,7 +42,7 @@ from .. import CONTRACT
 from . import config as config_mod
 from . import leadcost, notify
 from .judge import Judge, Question
-from .state import StateFile, enqueue_learning, enqueue_notice
+from .state import MOVED_TO_TICK, StateFile, TickFile, enqueue_learning, enqueue_notice
 from .transport import ContractMismatch, Gh, Options, Transport, check_contract
 
 EVENTS_PAGE = 500
@@ -122,6 +122,9 @@ class Client:
         #: When `read_lead_usage` may read the lead's transcripts again
         self.next_lead_read = 0.0
         self.lead_seen = leadcost.Seen(state.dir / leadcost.SEEN_FILE)
+        #: What changes every tick (`last_tick`, `status`'s snapshot, the PR poll schedule):
+        #: kept out of `state.json`, so an idle tick does not rewrite it
+        self.tick_file = TickFile(state.dir)
 
     def log(self, message: str) -> None:
         print(f"cluster client: {message}", file=self._log or sys.stderr, flush=True)
@@ -259,8 +262,10 @@ class Client:
                     q["delivered_at"] = self.clock()
         elif t == "ready_for_main" and oid:
             order = self._order(data, e)
+            # a fresh poll schedule (`poll_prs`): poll now, no failure counted yet
             order.update(state="ready", pr=e.get("pr"), url=e.get("url"),
-                         head_sha=e.get("head_sha"), next_poll=0.0, gh_attempts=0)
+                         head_sha=e.get("head_sha"), next_poll=0.0, gh_attempts=0,
+                         poll_reset=e.get("id"))
             order["repo"] = order.get("repo") or repo_from_url(e.get("url"))
             enqueue_notice(data, f"ready:{oid}:{e.get('head_sha')}", "ready",
                            f"[ready {oid}] {self._label(data, oid)}: PR #{e.get('pr')} to the"
@@ -432,15 +437,43 @@ class Client:
         self.log(f"feedback {kind} on {oid} not accepted: {out.get('error')}")
         return "retry"
 
-    def poll_prs(self) -> None:
-        now = self.clock()
-        for oid, order in self.state.read()["orders"].items():
+    def _poll_schedules(self, orders: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """`{order_id: {reset, next_poll, gh_attempts}}` of the orders polled now: `tick.json`'s
+        entry while it counts from the order's last `ready_for_main` (`poll_reset`), else the
+        schedule that event reset in `state.json` (poll now, no failure yet). Others dropped"""
+        known = self.tick_file.read().get("polls")
+        known = known if isinstance(known, dict) else {}
+        out: dict[str, dict[str, Any]] = {}
+        for oid, order in orders.items():
             if order["state"] not in POLLED or order.get("pr") is None:
                 continue
-            if now < order.get("next_poll", 0.0):
+            s = known.get(oid)
+            if (isinstance(s, dict) and s.get("reset") == order.get("poll_reset")
+                    and isinstance(s.get("next_poll"), int | float)
+                    and isinstance(s.get("gh_attempts"), int)):
+                out[oid] = dict(s)
+            else:
+                out[oid] = {"reset": order.get("poll_reset"),
+                            "next_poll": float(order.get("next_poll") or 0.0),
+                            "gh_attempts": int(order.get("gh_attempts") or 0)}
+        return out
+
+    def poll_prs(self) -> None:
+        """Each polled PR when its schedule says; the schedule (`tick.json` `polls`, not
+        `state.json`: a poll that changes nothing else rewrites no state) is written before
+        reacting, as `gh` answered or failed"""
+        now = self.clock()
+        orders = self.state.read()["orders"]
+        polls = self._poll_schedules(orders)
+        for oid, order in orders.items():
+            if oid not in polls:
+                continue
+            sched = polls[oid]
+            if now < sched["next_poll"]:
                 continue
             repo = order.get("repo") or repo_from_url(order.get("url"))
-            argv = ["pr", "view", str(order["pr"]), "--json", "state,url,reviews,comments"]
+            argv = ["pr", "view", str(order["pr"]), "--json",
+                    "state,url,reviews,comments,isCrossRepository,headRepositoryOwner"]
             if repo:
                 argv += ["--repo", repo]
             code, out, err = self.gh.run(*argv)
@@ -450,45 +483,115 @@ class Client:
                     pr = json.loads(out)
                 except ValueError:
                     err = "not JSON"
-            with self.state.transaction() as data:
-                o = data["orders"][oid]
-                if isinstance(pr, dict):
-                    o["gh_attempts"] = 0
-                    o["next_poll"] = now + self.cfg.poll_seconds
-                else:
-                    o["gh_attempts"] = o.get("gh_attempts", 0) + 1
-                    o["next_poll"] = now + max(self.cfg.poll_seconds,
-                                               self.backoff.delay(o["gh_attempts"]))
+            if isinstance(pr, dict):
+                sched["gh_attempts"] = 0
+                sched["next_poll"] = now + self.cfg.poll_seconds
+            else:
+                sched["gh_attempts"] += 1
+                sched["next_poll"] = now + max(self.cfg.poll_seconds,
+                                               self.backoff.delay(sched["gh_attempts"]))
+            self.tick_file.update(polls=polls)
             if not isinstance(pr, dict):
                 self.log(f"gh pr view {order['pr']} for {oid} failed: {err.strip()[:200]}")
                 continue
             self._react_to_pr(oid, order, repo, pr)
+        self.tick_file.update(polls=polls)  # orders no longer polled dropped
+
+    def _trusted(self, repo: str | None, item: dict[str, Any]) -> bool:
+        """Whether a review's or comment's author may send the cluster back to work: its
+        login equals `review_login` (default: the repo's owner), compared without case as
+        GitHub does, or GitHub reports its `authorAssociation` as OWNER, MEMBER or
+        COLLABORATOR. A missing association trusts nobody but that login, so an app's
+        review (association NONE) is not trusted; a `[bot]` login is also refused outright.
+        No extra allowlist: an outside reviewer is made a collaborator on GitHub."""
+        author = str((item.get("author") or {}).get("login") or "")
+        if not author or author.endswith("[bot]"):
+            return False
+        login = self.cfg.review_login or (repo.split("/")[0] if repo else None)
+        if login and author.casefold() == login.casefold():
+            return True
+        return str(item.get("authorAssociation") or "").upper() in TRUSTED_ASSOCIATIONS
 
     def _relayable(self, repo: str | None, pr: dict[str, Any]) -> list[tuple[str, str, str]]:
-        """(key, author, text) of feedback that sends the cluster back to work: a
-        CHANGES_REQUESTED review, or a COMMENTED review or PR comment by the repo owner's
-        login that starts with `review_marker`. Bots and plain comments are ignored."""
-        login = self.cfg.review_login or (repo.split("/")[0] if repo else None)
+        """(key, author, text) of feedback that sends the cluster back to work, from a
+        trusted author only (`_trusted`): a CHANGES_REQUESTED review, or a COMMENTED review
+        or PR comment that starts with `review_marker`. Approvals and plain comments are
+        ignored."""
         marker = self.cfg.review_marker
         out = []
         for kind, items in (("r", pr.get("reviews") or []), ("c", pr.get("comments") or [])):
             for item in items:
+                if not self._trusted(repo, item):
+                    continue
                 author = str((item.get("author") or {}).get("login") or "")
                 body = str(item.get("body") or "").strip()
-                if author.endswith("[bot]"):
-                    continue
                 key = f"{kind}:{_item_key(item)}"
                 if kind == "r" and item.get("state") == "CHANGES_REQUESTED":
                     out.append((key, author, body or "(changes requested)"))
-                elif ((kind == "c" or item.get("state") == "COMMENTED")
-                      and login and author == login and body.startswith(marker)):
+                elif (kind == "c" or item.get("state") == "COMMENTED") and body.startswith(marker):
                     text = body[len(marker):].strip()
                     if text:
                         out.append((key, author, text))
         return out
 
+    def _untrusted_changes(self, repo: str | None,
+                           pr: dict[str, Any]) -> list[tuple[str, str]]:
+        """(key, login) of each CHANGES_REQUESTED review by an author `_trusted` refuses,
+        `[bot]` logins aside: it is not relayed, only noted to the user, without its text"""
+        out = []
+        for item in pr.get("reviews") or []:
+            author = str((item.get("author") or {}).get("login") or "")
+            if (item.get("state") != "CHANGES_REQUESTED" or author.endswith("[bot]")
+                    or self._trusted(repo, item)):
+                continue
+            out.append((f"r:{_item_key(item)}", _safe_login(author)))
+        return out
+
+    def _note_ignored(self, oid: str, ignored: list[tuple[str, str]]) -> None:
+        """One notice per ignored review for the first `IGNORED_NOTICES` of an order, then
+        one more saying how many were ignored past them; a review the client already relayed
+        (before this rule) is not one. The order keeps at most `IGNORED_NOTICES` keys"""
+        with self.state.transaction() as data:
+            o = data["orders"][oid]
+            noted = list(o.get("reviews_ignored") or [])
+            new = [(k, a) for k, a in ignored
+                   if k not in noted and k not in o["reviews_relayed"]]
+            if not new:
+                return
+            label, project = self._label(data, oid), o.get("project")
+            for key, author in new:
+                if len(noted) < IGNORED_NOTICES:
+                    noted.append(key)
+                    enqueue_notice(data, f"review-ignored:{oid}:{key}", "review",
+                                   f"[review {oid}] {label}: ignored a changes-requested"
+                                   f" review by {author}, who is not a trusted reviewer"
+                                   " (not relayed to the lead)", oid, project)
+                elif not o.get("reviews_ignored_more"):
+                    o["reviews_ignored_more"] = True
+                    more = sum(1 for k, _ in new if k not in noted)
+                    enqueue_notice(data, f"review-ignored-more:{oid}", "review",
+                                   f"[review {oid}] {label}: {more} more changes-requested"
+                                   " reviews by untrusted authors ignored; no further"
+                                   " notice for this order", oid, project)
+                    break
+            o["reviews_ignored"] = noted
+
+    def _foreign(self, repo: str | None, pr: dict[str, Any]) -> bool:
+        """The PR's head is not a branch of `repo` (or GitHub did not say): never acted on"""
+        owner = pr.get("headRepositoryOwner")
+        login = owner.get("login") if isinstance(owner, dict) else None
+        return not (repo and pr.get("isCrossRepository") is False and isinstance(login, str)
+                    and login and login.casefold() == repo.split("/")[0].casefold())
+
     def _react_to_pr(self, oid: str, order: dict[str, Any], repo: str | None,
                      pr: dict[str, Any]) -> None:
+        if self._foreign(repo, pr):
+            with self.state.transaction() as data:
+                enqueue_notice(data, f"pr-foreign:{oid}:{order['pr']}", "review",
+                               f"[review {oid}] {self._label(data, oid)}: PR #{order['pr']}"
+                               " is not from a branch of the repository; its state and"
+                               " reviews are not acted on", oid, order.get("project"))
+            return
         state = pr.get("state")
         if state in ("MERGED", "CLOSED") and order["state"] != "ready":
             return  # mid-round: the supervisor and the next `ready` settle it
@@ -499,6 +602,9 @@ class Client:
                 with self.state.transaction() as data:
                     data["orders"][oid]["state"] = REPORTED[kind]
             return
+        ignored = self._untrusted_changes(repo, pr)
+        if ignored:
+            self._note_ignored(oid, ignored)
         fresh = [r for r in self._relayable(repo, pr) if r[0] not in order["reviews_relayed"]]
         if not fresh:
             return
@@ -520,10 +626,11 @@ class Client:
     def remind(self) -> None:
         now = self.clock()
         every = self.cfg.remind_minutes * 60
+        # the loop is alive: `status` (read by `release` next) must not call it down
+        self.tick_file.update(last_tick=now)
         with self.state.transaction() as data:
-            # the loop is alive: `status` (read by `release` next) must not call it down, and
-            # follows the settings this loop runs with, not a client.toml edited since
-            data["last_tick"] = now
+            # `status` follows the settings this loop runs with, not a client.toml edited
+            # since (the same every tick of a run: written once)
             data["config"] = {"cap": self.cfg.cap, "max_ready": self.cfg.max_ready,
                               "tick_seconds": self.cfg.tick_seconds,
                               "wait_minutes": self.cfg.wait_minutes,
@@ -544,7 +651,8 @@ class Client:
     def release(self) -> None:
         """Release under the cap; then record why each order still held waits (`held_why`,
         from `status`) and this tick's time (`last_tick`, for `client inbox` and `cluster
-        inbox` to tell a loop that is down)"""
+        inbox` to tell a loop that is down) in `tick.json`; `state.json` only gets the
+        `[waiting ...]` notices, once per wait"""
         code, out = self.call("status")
         if not out.get("ok"):
             self.log(f"status failed ({code}): {out.get('error')}")
@@ -590,9 +698,8 @@ class Client:
                  if isinstance(c.get("waiting"), dict) and c["waiting"].get("since") is not None
                  and waited(c["waiting"]) >= self.cfg.wait_minutes * 60}
         with self.state.transaction() as data:
-            data["holds"] = holds
-            data["held_why"] = held_why
-            data["waiting"] = waits
+            for key in MOVED_TO_TICK:  # an older loop's copies: `tick.json` has them now
+                data.pop(key, None)
             for oid, w in waits.items():  # once per wait: its key is the wait's start
                 on = ", ".join(
                     f"{x.get('order_id')}"
@@ -602,7 +709,8 @@ class Client:
                                f"[waiting {oid}] {self._label(data, oid)}: its PR to the default"
                                f" branch has waited {int(waited(w) // 60)} min"
                                f" on {on}: {w.get('detail')}", oid, w["project"])
-            data["last_tick"] = self.clock()
+        self.tick_file.update(holds=holds, held_why=held_why, waiting=waits,
+                              last_tick=self.clock())
 
     # -- 9. the client-side lead's usage
 
@@ -674,6 +782,18 @@ class Client:
         return None
 
 
+#: GitHub `authorAssociation` values whose reviews and marked comments are relayed
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+#: Per order, ignored reviews noticed one by one; past them, one notice counts the rest
+IGNORED_NOTICES = 3
+
+
+def _safe_login(login: str) -> str:
+    """A login as a notice shows it: GitHub's login characters only, at most 39"""
+    kept = "".join(ch for ch in login if ch.isascii() and (ch.isalnum() or ch == "-"))
+    return kept[:39] or "(unknown)"
+
+
 def _item_key(item: dict[str, Any]) -> str:
     iid = item.get("id")
     if iid:
@@ -686,7 +806,7 @@ def new_order(project: str | None) -> dict[str, Any]:
     return {"project": project, "title": None, "seq": None, "state": None, "repo": None,
             "pr": None, "url": None, "head_sha": None, "next_poll": 0.0, "gh_attempts": 0,
             "reviews_relayed": [], "feedback": {}, "reason": None, "stalled": None,
-            "cluster_id": None}
+            "cluster_id": None, "poll_reset": None}
 
 
 def new_question(order_id: str | None, project: str | None, text: str | None,

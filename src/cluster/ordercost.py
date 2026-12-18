@@ -332,7 +332,8 @@ def _lead_spend(conn: sqlite3.Connection, oid: str, leads: list[sqlite3.Row],
                 a = b = float(r["ts"])
             place(float(a), float(b), counted, usd)
         for cur in (subagents.load(conn, oid).get("files") or {}).values():
-            if cur.get("session") in ids:
+            sid = cur.get("session")
+            if sid in ids and not subagents.is_folded(ids[sid]):
                 bm = cur.get("by_model") or {}
                 a, b = cur.get("first_at"), cur.get("last_at")
                 if not bm or not isinstance(a, int | float) or not isinstance(b, int | float):
@@ -369,7 +370,9 @@ def _session_parts(s: sqlite3.Row, state: dict[str, Any], table: prices.Table
     own = telemetry.session_usage(s["usage"])
     bm = stored.get("by_model") if isinstance(stored, dict) else None
     bm = bm if isinstance(bm, dict) else None
-    sub = telemetry.subagents_of(subagents.session_view(state, s), table)
+    vendor = s["vendor"] if "vendor" in s.keys() else None
+    folded = subagents.is_folded(s, vendor=vendor)
+    sub = telemetry.subagents_of(subagents.session_view(state, s, vendor=vendor), table)
     gaps: list[str] = []
     if own is None:
         status, gaps = "missing", ["session_without_transcript"]
@@ -411,6 +414,7 @@ def _session_parts(s: sqlite3.Row, state: dict[str, Any], table: prices.Table
                      "files", "missing", "skipped_lines", "uncounted", "capped_files",
                      "capped_bytes", "pending_files", "pending_bytes", "lost_files",
                      "lost_bytes", "error")}),
+                 **({"subagents_folded": True} if folded else {}),
                  "api_calls": None if sub is None else sub["usage"]["api_calls"],
                  "gaps": sgaps + _price_gaps(sub_priced)}
     return {"own": own, "own_by_model": bm, "own_priced": own_priced, "sub": sub,
@@ -555,7 +559,8 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
                   | ({"no_usage_measured"} if not calls_read else set()))
     lead_rows = [s for s in rows if s["role"] == "lead"]
     lead = roles.get("lead")
-    return {
+    order_folded = subagents.is_folded(o) or any(subagents.is_folded(s) for s in rows)
+    out: dict[str, Any] = {
         "order_id": oid, "project": o["project"], "title": o["title"], "state": o["state"],
         **times,
         "usd_total": usd_total,
@@ -588,6 +593,9 @@ def order_cost(conn: sqlite3.Connection, o: sqlite3.Row, table: prices.Table,
         "prices_as_of": table.describe()["as_of"],
         "phases": phase_obj,
     }
+    if order_folded:
+        out["subagents_folded"] = True
+    return out
 
 
 def _acc(acc: list[float], p: dict[str, Any]) -> None:
@@ -724,7 +732,8 @@ def _project_totals(conn: sqlite3.Connection, costs: list[dict[str, Any]],
                 own = _priced(bm if isinstance(bm, dict) else None, table)
                 out.append(_part(telemetry.session_usage(row["usage"]), own["usd"],
                                  own["calls_priced"]))
-                view = subagents.session_view(state, row)
+                vendor = row["vendor"] if "vendor" in row.keys() else None
+                view = subagents.session_view(state, row, vendor=vendor)
                 if view is not None:
                     sub = _priced(view["by_model"], table)
                     out.append(_part(telemetry.models_usage(view["by_model"]), sub["usd"],
@@ -813,7 +822,8 @@ def _cluster_reconcile(conn: sqlite3.Connection, costs: list[dict[str, Any]]
             state = subagents.load(conn, oid)
             for row in conn.execute("SELECT * FROM sessions WHERE order_id = ?", (oid,)):
                 telemetry._add(acc, telemetry.session_usage(row["usage"]) or telemetry.total([]))
-                view = subagents.session_view(state, row)
+                vendor = row["vendor"] if "vendor" in row.keys() else None
+                view = subagents.session_view(state, row, vendor=vendor)
                 if view is not None:
                     telemetry._add(acc, telemetry.models_usage(view["by_model"]))
         return _calls_tokens(acc)

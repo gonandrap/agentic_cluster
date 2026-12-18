@@ -27,6 +27,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "report": "review telemetry of one order: per PR, per round",
         "doctor": "read-only: schema, indexes, version, loop ticks",
         "inbox": "client-owned questions, ready, failed, held and paused orders",
+        "exp": "push | release | status | report | judge | pick | cancel (N-arm experiments)",
     },
     "Lead verbs (2.2)": {
         "task": "new | send | cancel | reopen",
@@ -43,13 +44,16 @@ GROUPS: dict[str, dict[str, str]] = {
     "Worker and reviewer verbs (2.3)": {
         "delivered": "report a PR into the cluster branch",
         "review": "pass or fail a PR",
+        "judge": "submit a blind experiment judgement",
     },
     "Host (3.2, 3.5, 3.6, 4, 5)": {
         "supervisor": "run | tick | unit | stop-all",
         "harness": "add <dir>: install a harness bundle",
         "hook": "the sessions' hook entry point",
         "agy-hook": "the agy sessions' hook entry point (docs/vendors.md 4)",
-        "agy-holder": "<dir>: hold one agy session (agy acp)",
+        "agy-holder": "<dir>: hold one agy session (agy acp); started by the supervisor",
+        "codex-hook": "the codex sessions' hook entry point (docs/vendors.md 5)",
+        "codex-holder": "<dir>: hold one codex session (app-server); started by the supervisor",
         "client": "the thin client: run | push | unit",
         "ui": "the local status page",
         "upgrade": "install another commit and restart the services; sessions work on",
@@ -91,6 +95,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "learning": ("cluster.session_verbs:run", 10),
     "delivered": ("cluster.session_verbs:run", 10),
     "review": ("cluster.session_verbs:run", 10),
+    "judge": ("cluster.session_verbs:run", 15),
     # `edge drop` is a lead verb: step 10 resolves the caller from its verb record, then
     # calls `graph.drop_edge` (step 11) inside its write
     "edge": ("cluster.session_verbs:run", 10),
@@ -98,11 +103,14 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "hook": ("cluster.hook:main", 7),
     "agy-hook": ("cluster.vendors.agy:hook_main", 7),
     "agy-holder": ("cluster.vendors.agy_holder:main", 7),
+    "codex-hook": ("cluster.vendors.codex:hook_main", 7),
+    "codex-holder": ("cluster.vendors.codex_holder:main", 7),
     "supervisor": ("cluster.supervisor:main", 9),
     "client": ("cluster.thin_client:main", 13),
     "ui": ("cluster.ui:main", 14),
     "doctor": ("cluster.doctor:main", 9),
     "upgrade": ("cluster.upgrade:main", 9),
+    "exp": ("cluster.experiments:exp_verb", 15),
 }
 
 Handler = Callable[[str, list[str]], int]
@@ -121,7 +129,7 @@ def usage() -> str:
     lines = ["usage: cluster [--version] [--help] <verb> [args...]", ""]
     for title, verbs in GROUPS.items():
         lines.append(f"{title}:")
-        lines += [f"  {verb:<12}{text}" for verb, text in verbs.items()]
+        lines += [f"  {verb:<13}{text}" for verb, text in verbs.items()]
         lines.append("")
     lines.append("Every verb takes --json. Specification: docs/design.md.")
     return "\n".join(lines)

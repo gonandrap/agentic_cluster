@@ -5,12 +5,11 @@ import json
 import os
 import subprocess
 import threading
-import time
 
 import pytest
 from gitfix import new_cluster
 
-from cluster import db, events, harness, machines, roster, sessions, trust, worktrees
+from cluster import db, events, harness, machines, roster, sessions, trust, vendors, worktrees
 from cluster.errors import VerbError
 
 CID = "k-0000000a"
@@ -447,7 +446,9 @@ def test_a_live_pid_is_kept(conn, idle_lead, fake_claude):
 
 
 def test_the_cli_restart_window_is_waited_out(conn, made, fake_claude):
-    fake_claude.configure(crash_restart_s=0.3)
+    # the fake's restart is held off while the window is checked, then made due: a short real
+    # window could pass before the first roster read on a loaded runner, so no sleep
+    fake_claude.configure(crash_restart_s=600)
     row = sessions.spawn(conn, "o-1", "lead")
     sid = row["session_id"]
     to_state(conn, sid, "working")
@@ -460,7 +461,7 @@ def test_the_cli_restart_window_is_waited_out(conn, made, fake_claude):
     assert (d.action, d.reason) == ("wait", "restart_window") and seen == {sid: 1000.0}
     assert sessions.RESTART_WINDOW_S == 60.0  # review 9
     assert rec(conn, sid, rows, seen=seen, now=1059.0).action == "wait"
-    time.sleep(0.4)  # the CLI restarts it, same id
+    fake_claude.configure(crash_restart_s=0)  # the CLI restarts it at the next read, same id
     d = rec(conn, sid, roster.read(), seen=seen, now=1061.0)
     assert d.action == "keep" and seen == {}
     assert resumes(fake_claude) == [] and not any(
@@ -924,3 +925,22 @@ def test_start_context_is_set_by_the_first_read_that_sees_a_call(conn, idle_lead
         f.write(_assistant("m1", reads=500))
     sessions.record_usage(conn, sid)
     assert sessions.session_row(conn, sid)["start_context"] == 510
+
+
+def test_an_agy_session_keeps_no_per_call_numbers(conn, idle_lead, tmp_path):
+    """#69 review: agy's ACP reports one usage sum per prompt, never per model call, so the
+    first call's reads (`start_context`) and a wake's calls and first reads are unknown:
+    left null (shown `n/a`), not a turn's sum passed off as one call's"""
+    sid = idle_lead["session_id"]
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET vendor = 'agy' WHERE session_id = ?", (sid,))
+    path = tmp_path / "t.jsonl"
+    path.write_text(_user("go") + _assistant("m1", reads=1_400_000))
+    _point_at(conn, sid, path)
+    assert sessions.record_usage(conn, sid) is not None
+    row = sessions.session_row(conn, sid)
+    assert row["start_context"] is None
+    assert row["last_wake_calls"] is None and row["last_wake_reads"] is None
+    assert json.loads(row["usage"])["cache_read"] == 1_400_000  # the turn's sums are kept
+    assert not vendors.per_call_usage("agy")
+    assert vendors.per_call_usage("claude") and vendors.per_call_usage(None)

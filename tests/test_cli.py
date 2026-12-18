@@ -28,7 +28,7 @@ def test_every_verb_has_a_handler_and_a_build_step():
         set(client_verbs.VERBS) - {"answer"})
     assert HANDLERS["answer"] == ("cluster.session_verbs:answer_verb", 10)
     for target, step in HANDLERS.values():
-        assert target.startswith("cluster.") and ":" in target and 3 <= step <= 14
+        assert target.startswith("cluster.") and ":" in target and 3 <= step <= 15
 
 
 @pytest.mark.parametrize("verb", sorted(v for v in VERBS if handler_for(v) is None))

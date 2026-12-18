@@ -118,7 +118,8 @@ guarded target, or if its arguments would be refused to git or gh. A variable th
 set in a way the lexer cannot follow (a loop, `read`, `export`, `declare`, a second
 assignment, any assignment to a `CLUSTER_*` or `HOME` name) is unknown. Text that cannot
 be split as commands (an interpreter's `-c` code or here-document, a pipe into a shell, an
-unparseable line) is refused when it mentions a guarded target.
+unparseable line) is refused when it mentions a guarded target; a line whose here-document
+is never closed is refused outright (`heredoc_unclosed`).
 
 What this cannot stop (design 6), and does not pretend to: a script file, Makefile, test or
 package script that pushes or merges (`bash push.sh`, `make release`, `npm test`), since only
@@ -141,23 +142,30 @@ layers.
 import dataclasses
 import fnmatch
 import functools
+import inspect
+import itertools
 import os
 import posixpath
 import re
 import stat
+import subprocess
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import roleverbs
+from . import harness, roleverbs
 from .ghcmd import CI_SKIP
 from .hook_shell import (
+    _IMPLICIT,
+    HIDDEN_MARK,
     OPAQUE,
     WRITE_REDIRECTS,
     Command,
+    Parsed,
     ParseError,
+    UnclosedHeredoc,
     Word,
     ZshSyntax,
     assigning_words,
@@ -180,6 +188,13 @@ ROLE_VERBS: dict[str, frozenset[str]] = roleverbs.ROLE_VERBS
 SESSION_READS = frozenset({"status"})
 #: Verbs whose call PreToolUse records in `verb_calls` (the verb takes identity from it): all
 RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
+#: Mutating cluster lifecycle verbs a child subagent may never invoke (S8)
+CHILD_REFUSED_VERBS = frozenset({
+    "delivered", "ask", "send", "complete", "review", "judge",
+    "task", "edge", "claim", "answer", "escalate", "withdraw",
+})
+#: Subagent-spawning tools refused to child subagents (max_depth = 1, S12)
+SUBAGENT_SPAWN_TOOLS = frozenset({"Agent", "invoke_subagent", "define_subagent"})
 
 #: Every rule the guard refuses by, as `guard_refused.rule` carries it
 RULES: dict[str, str] = {
@@ -220,12 +235,32 @@ RULES: dict[str, str] = {
     "pinned_hooks": "the cluster's pinned hooks",
     "cluster_home": "the cluster home outside the session's own area",
     "write_outside": "a write outside the session's worktree and /tmp",
-    "path_unreadable": "a write whose target the guard cannot read, on a line naming a "
-                       "guarded path",
+    "path_unreadable": "a path the guard cannot read: a write target on a line naming a "
+                       "guarded path, or an argument an expansion can point anywhere unseen "
+                       "(`${x%/}`, `~+`, a name set by `read`, `$(...)` or `printf -v`), or a "
+                       "path a disk lookup fails on",
     "transcripts": "the transcripts directory",
     "jarvis": "the cluster never calls jarvis",
+    "signal_sender": "a signal to processes the guard cannot name, or that this session did "
+                     "not start (pkill, killall, kill of 0, a negative pid, $PPID, $$, a "
+                     "computed pid, a pid outside the session): it could stop the hook that "
+                     "guards every session; kill a job (%1), $! or a pid this session started",
+    "process_attach": "a debugger, tracer or injector that can attach to a running process "
+                      "or run commands from its own command language (stdin, init files): it "
+                      "could change or stop the hook that guards every session; a tracer "
+                      "(strace, ltrace, dtruss) running its own program is allowed",
     "claude_child": "an unharnessed claude session: in code the guard cannot read, the name "
                     "counts wherever it stands; put such code in a file",
+    "agy_child": "an unharnessed agy session: in code the guard cannot read, the name counts "
+                 "wherever it stands; put such code in a file",
+    "codex_child": "an unharnessed codex session: in code the guard cannot read, the name "
+                   "counts wherever it stands; put such code in a file",
+    "vendor_dir": "a session CLI's own state or configuration (the cluster's agy and codex "
+                  "state, ~/.gemini, ~/.codex)",
+    "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
+                     ".agents, .agent, _agents, _agent; for an agy session also the skill "
+                     "roots other CLIs own: .claude/skills, ...; codex: .codex)",
+    "patch_unreadable": "a file patch whose files the guard cannot read",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
     "alias": "sessions define no aliases",
@@ -233,9 +268,16 @@ RULES: dict[str, str] = {
     "git_index_write": "git index and object plumbing (update-index, read-tree, "
                        "checkout-index, hash-object -w)",
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
+    "judge_blind": "a blind judge session may not query GitHub or network remotes",
     "cluster_not_simple": "a cluster command must be one simple command",
     "cluster_role": "this role may not call that verb",
+    "subagent_verb_refused": "a subagent may not invoke mutating cluster lifecycle verbs",
+    "subagent_depth_exceeded": "a subagent may not spawn nested subagents (max_depth = 1)",
+    "subagent_cap_exceeded": "subagent spawn cap exceeded",
+    "forged_session": "the hook payload's session does not match this cluster session",
     "git_unreadable": "a git command the guard cannot read",
+    "heredoc_unclosed": "a here-document the command never closes: the shell reads the rest "
+                        "of the text as its body; end it with its delimiter alone on a line",
     "too_deep": "nested too deeply to check",
     "over_budget": "a call the guard cannot check within its time and size budgets",
     "zsh_syntax": "a construct zsh reads differently from POSIX sh (a parameter flag such as "
@@ -270,7 +312,40 @@ class Decision:
     verb: str | None = None
 
 
-TMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+class Unreadable(Exception):
+    """A filesystem helper failed on a word (a NUL in it, a name the OS rejects): the call is
+    refused as `path_unreadable`, never let through and never crashed out of the guard"""
+
+
+def _fail_closed(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Any exception in a helper that touches the disk becomes `Unreadable`, named with the
+    helper and the exception type; the budget's own refusal passes through as it is"""
+    def wrap(e: Exception) -> Unreadable:
+        return Unreadable(f"{fn.__name__} raised {type(e).__name__}")
+
+    if inspect.isgeneratorfunction(fn):
+        @functools.wraps(fn)
+        def gen(*args: Any, **kwargs: Any) -> Any:
+            try:
+                yield from fn(*args, **kwargs)
+            except (OverBudget, Unreadable):
+                raise
+            except Exception as e:  # noqa: BLE001 - fail closed on anything
+                raise wrap(e) from e
+        return gen
+
+    @functools.wraps(fn)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except (OverBudget, Unreadable):
+            raise
+        except Exception as e:  # noqa: BLE001 - fail closed on anything
+            raise wrap(e) from e
+    return call
+
+
+TMP_ROOTS =("/tmp", "/var/tmp", "/dev/shm")
 _DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/fd",
             "/proc/self/fd")
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/nix", "/snap")
@@ -291,6 +366,8 @@ class Context:
     write_area: tuple[str, ...] = TMP_ROOTS
     claude_dirs: tuple[str, ...] = ()
     git_config_dirs: tuple[str, ...] = ()
+    #: gh's config dirs (`~/.config/gh`, `$XDG_CONFIG_HOME/gh`, `$GH_CONFIG_DIR`): its login
+    gh_config_dirs: tuple[str, ...] = ()
     cdpath: bool = False
     #: (real path, path as named) of the session's places whose real path differs (`/tmp` is
     #: `/private/tmp` on macOS): a real path is read back in the names the rules use
@@ -299,11 +376,41 @@ class Context:
     #: reached through a link): a real path under one is also read in the guarded name,
     #: for refusing only
     guarded_real: tuple[tuple[str, str], ...] = ()
+    #: Every registered vendor's own directories, read and written by no session
+    #: (`harness.vendor_guarded`)
+    vendor_dirs: tuple[str, ...] = ()
+    #: Paths at a tree's top level an installed vendor CLI loads configuration from
+    #: (`VendorFacts.tree_roots`, as `found_roots` reads them): created by no session
+    vendor_roots: tuple[str, ...] = ()
+    #: The tree tops such a CLI runs in: the clone and every task worktree of the cluster
+    tree_tops: tuple[str, ...] = ()
+    #: agy is installed (on PATH) or this is an agy session: `agy_child` applies
+    agy_cli: bool = True
+    #: Every registered vendor's login files (`credentials`)
+    vendor_logins: tuple[str, ...] = ()
+    #: (name, value) of the `harness.SHELL_VARS` the session's shell has
+    shell_vars: tuple[tuple[str, str], ...] = ()
+    #: `harness.SHELL_VARS` names the guard has no value for and the vendor does not scrub:
+    #: a word using one is refused
+    shell_unknown: tuple[str, ...] = ()
+    #: Programs the session's vendor runs as a file patch (`VendorFacts.shell_patch`; a vendor
+    #: the guard has no facts for: every vendor's): each file a patch names is a write
+    patch_programs: tuple[str, ...] = ()
+    #: The session's own state dir in the cluster home (`<state dir>/<cluster id>/<session
+    #: id>/`, from its identity) and the regex of its vendor's saved tool outputs in it
+    #: (`VendorFacts.saved_output`): empty but for a session of such a vendor (`own_output`)
+    saved_output: tuple[str, str] = ("", "")
+    #: True when the hook payload carries a child subagent marker (S8, S12)
+    is_child: bool = False
+    #: True when this reviewer session is an isolated blind experiment judge (E10)
+    is_judge: bool = False
 
     @property
     def variables(self) -> dict[str, str]:
-        return {"HOME": self.home, "CLUSTER_HOME": self.cluster_home, "PWD": self.cwd,
-                "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
+        """Every variable the guard expands, with the session shell's value; any other one is
+        unknown (OPAQUE) where a path is judged, never empty"""
+        return {**dict(self.shell_vars), "HOME": self.home, "CLUSTER_HOME": self.cluster_home,
+                "PWD": self.cwd, "CLUSTER_BRANCH": self.branch, "CLUSTER_ROLE": self.role,
                 "CLUSTER_SESSION": self.session}
 
 
@@ -312,7 +419,7 @@ def _norm(path: str) -> str:
     return "/" + p.lstrip("/") if p.startswith("//") else p
 
 
-def context(env: Mapping[str, str], cwd: Any = None) -> Context:
+def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) -> Context:
     """The session's identity from the hook's environment (CLUSTER_* come from the settings
     file, 3.6); IdentityError when it does not name a cluster session"""
     role = env.get("CLUSTER_ROLE", "")
@@ -322,39 +429,64 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
     if role not in ROLES or not session or not branch or not home_dir.startswith("/"):
         raise IdentityError("no cluster identity in the hook environment")
     parts = branch.split("/")
+    is_judge = False
+    ch = _norm(home_dir)
     if role in PUSHERS:
         if len(parts) != 3 or parts[0] != "work" or not all(parts):
             raise IdentityError(f"a {role} runs on work/<cluster>/<task>, not {branch!r}")
         # a reopened task's branch is `<task>-r<n>` (design 3.11); its worktree is the task's
         cluster_id, task_id = parts[1], re.sub(r"-r[0-9]+$", "", parts[2])
+        base = f"{ch}/clusters/{cluster_id}"
+        own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
+        write_area = (own[0], *TMP_ROOTS)
+        tree_tops: tuple[str, ...] = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
+    elif role == "reviewer" and parts[0] == "judge":
+        # Blind cold judge (E10): `judge/<k-id>/<exp_id>/<judgement_id>` (or 3-part without k-id)
+        if (len(parts) == 4 and _CLUSTER_ID.fullmatch(parts[1])
+                and _EXP_ID.fullmatch(parts[2]) and _JUDGE_ID.fullmatch(parts[3])):
+            cluster_id, exp_id, judge_id = parts[1], parts[2], parts[3]
+        elif (len(parts) == 3 and _EXP_ID.fullmatch(parts[1])
+              and _JUDGE_ID.fullmatch(parts[2])):
+            cluster_id, exp_id, judge_id = "", parts[1], parts[2]
+        else:
+            raise IdentityError(f"bad judge branch {branch!r}")
+        task_id = None
+        is_judge = True
+        judge_root = f"{ch}/experiments/{exp_id}/judge/{judge_id}"
+        own = (f"{judge_root}/tree", f"{judge_root}/inputs")
+        write_area = TMP_ROOTS
+        tree_tops = (f"{judge_root}/tree",)
     else:
         if len(parts) < 2 or parts[0] not in ("cluster", "work") or not all(parts):
             raise IdentityError(f"no cluster id in {branch!r}")
         cluster_id, task_id = parts[1], None
-    ch = _norm(home_dir)
-    base = f"{ch}/clusters/{cluster_id}"
-    if role in PUSHERS:
-        own: tuple[str, ...] = (f"{base}/wt/{task_id}",)
-        write_area = (own[0], *TMP_ROOTS)
-    elif role == "lead":
-        own = (f"{base}/clone",)
-        write_area = TMP_ROOTS
-    else:
-        own = (f"{base}/clone", f"{base}/wt")
-        write_area = TMP_ROOTS
+        base = f"{ch}/clusters/{cluster_id}"
+        if role == "lead":
+            own = (f"{base}/clone",)
+            write_area = TMP_ROOTS
+        else:
+            own = (f"{base}/clone", f"{base}/wt")
+            write_area = TMP_ROOTS
+        tree_tops = (f"{base}/clone", f"{base}/wt/{OPAQUE}")
     # the user's home and Claude's config dir come from the hook command line (compose:
     # `--user-home`, `--config-dir`); what the process inherited only adds guarded dirs
     inherited = _norm(env.get("HOME") or os.path.expanduser("~"))
     given_home = env.get("CLUSTER_USER_HOME", "")
     user_home = _norm(given_home) if given_home.startswith("/") else inherited
     homes = list(dict.fromkeys([user_home, inherited]))
-    claude_dirs = [f"{h}/.claude" for h in homes]
-    for key in ("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR"):
-        if env.get(key, "").startswith("/"):
-            claude_dirs.append(_norm(env[key]))
+    # every vendor's declarations (`harness.VENDOR_FACTS`: data, no vendor module on the
+    # hook's path), from the session's guard inputs (`harness.GUARD_FLAGS`: the same for a
+    # Claude and an agy session of one supervisor)
+    vendor_dirs, vendor_roots, vendor_logins, config_dirs = harness.vendor_guarded(
+        ch, homes, env)
+    claude_dirs = [_norm(d) for d in config_dirs]
     git_dirs = [f"{h}/.config/git" for h in homes]
+    gh_dirs = [f"{h}/.config/gh" for h in homes]
     if env.get("XDG_CONFIG_HOME", "").startswith("/"):
         git_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/git")
+        gh_dirs.append(_norm(env["XDG_CONFIG_HOME"]) + "/gh")
+    if env.get("GH_CONFIG_DIR", "").startswith("/"):
+        gh_dirs.append(_norm(env["GH_CONFIG_DIR"]))
     # TMPDIR (macOS: /var/folders/.../T) is a write area as /tmp is, when it is the user's
     # own private directory and lies neither at nor above the session's places nor in the
     # cluster home
@@ -366,23 +498,317 @@ def context(env: Mapping[str, str], cwd: Any = None) -> Context:
             write_area = (*write_area, t)
     here = _norm(cwd) if isinstance(cwd, str) and cwd.startswith("/") else own[0]
     transcripts = [d + "/projects" for d in claude_dirs]
-    guarded = [*transcripts, *claude_dirs, *git_dirs,
-               *(f"{h}/{n}" for h in homes for n in (".ssh", ".config/gh", ".git-credentials",
-                                                      ".netrc"))]
+    vendor_dirs = tuple(_norm(d) for d in vendor_dirs)
+    guarded = [*transcripts, *claude_dirs, *git_dirs, *gh_dirs,
+               *(f"{h}/{n}" for h in homes for n in (".ssh", ".git-credentials", ".netrc"))]
     real_roots = _real_roots(ch, [*own, *write_area], guarded)
     # the directory the command really runs in (a link in the tree to another task's
     # worktree is that worktree), named as the rules name it
     here = _mapped(_place_realpath(here), real_roots)
+    path = env.get("PATH") or os.environ.get("PATH") or ""
+    found = {n for n, f in harness.VENDOR_FACTS.items()
+             if env.get("CLUSTER_VENDOR") == n or harness.cli_installed(f.cli, path, user_home)}
+    # a root other vendors own too (`.claude/skills`) only to the CLI's own sessions
+    vendor_roots = tuple(dict.fromkeys(r for n, f in harness.VENDOR_FACTS.items() if n in found
+                                       for r in f.tree_roots
+                                       if r not in f.session_roots
+                                       or env.get("CLUSTER_VENDOR") == n))
+    # only a known vendor's own scrub list is unset in its shell: a vendor the guard has no
+    # facts for has every guard input expanded (fail closed), never "all unset"
+    facts = harness.VENDOR_FACTS.get(env.get("CLUSTER_VENDOR") or "claude")
+    unset = facts.shell_scrub if facts is not None else ()
+    shell_vars = tuple((k, _norm(env[k])) for k in harness.SHELL_VARS
+                       if k not in unset and env.get(k, "").startswith("/"))
+    shell_unknown = tuple(k for k in harness.SHELL_VARS
+                          if k not in unset and k not in dict(shell_vars))
+    patch_programs = facts.shell_patch if facts is not None else tuple(dict.fromkeys(
+        p for f in harness.VENDOR_FACTS.values() for p in f.shell_patch))
+    # the session's own saved outputs: its state dir named from its identity alone, never
+    # from a path a tool call gives, and only for ids of the shape the cluster mints
+    saved = ("", "")
+    if (facts is not None and facts.saved_output and facts.state_dirs
+            and _CLUSTER_ID.fullmatch(cluster_id) and _SESSION_ID.fullmatch(session)):
+        saved = (f"{facts.state_dirs[0]}/{cluster_id}/{session}/", facts.saved_output)
     return Context(
         role=role, session=session, branch=branch, cluster_home=ch, home=user_home, cwd=here,
         cluster_id=cluster_id, task_id=task_id, own=own,
         transcripts=tuple(dict.fromkeys(transcripts)),
         write_area=write_area, claude_dirs=tuple(dict.fromkeys(claude_dirs)),
         git_config_dirs=tuple(dict.fromkeys(git_dirs)), cdpath=bool(env.get("CDPATH")),
-        real_roots=real_roots, guarded_real=_guarded_real(guarded))
+        gh_config_dirs=tuple(dict.fromkeys(gh_dirs)),
+        # the agy state is in the cluster home: not a mark against the cluster home's own pair
+        real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
+        vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
+        vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
+        shell_unknown=shell_unknown, patch_programs=patch_programs,
+        tree_tops=tree_tops, agy_cli="agy" in found,
+        saved_output=saved, is_child=is_child, is_judge=is_judge)
+
+
+#: A cluster id, session id, experiment id and judgement id as `ids.new_id` / `expfile` mint them
+_CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
+_SESSION_ID = re.compile(r"s-[0-9a-f]{8}")
+_JUDGE_ID = re.compile(r"j-[0-9a-f]{8}")
+_EXP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def own_output(path: str, ctx: Context) -> bool:
+    """`path`, as a Read gives it, is one of the session's own saved tool outputs
+    (`VendorFacts.saved_output`): the one read under `vendor_dir` any session gets. Exactly:
+    an absolute path spelled as it is (no `..`, `.`, `//`, `~`, case variant) under the
+    session's own state dir as its identity names it, in the cluster home as given or by its
+    real path (agy names the real one: `layout.home_dir` resolves it), the whole rest
+    matching the vendor's pattern. Physically: no link below the cluster home on the way (the
+    path's real path is the cluster home's real path plus the same rest), and the file is a
+    regular file of the user's with one name (no hard link to another file). Anything else
+    is judged by the read rules as before (`vendor_dir`)"""
+    rel, pattern = ctx.saved_output
+    if not rel or _norm(path) != path:
+        return False
+    ch = ctx.cluster_home
+    real_ch = _place_realpath(ch)
+    for home in dict.fromkeys((ch, real_ch)):
+        own = f"{home}/{rel}"
+        if (path.startswith(own) and re.fullmatch(pattern, path[len(own):])
+                and _realpath(path) == real_ch + path[len(home):]):
+            break
+    else:
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
+
+
+def own_prompt(path: str, ctx: Context) -> bool:
+    """`path`, as a Read gives it, is a non-judge session's own overflow prompt file
+    (`sessions.prompt_path`: `<cluster_home>/clusters/<cluster_id>/prompts/<session_id>.md`).
+    Exact canonical absolute path only (no `..`, `.`, `//`, `~`, case variant); when present on
+    disk it must not traverse a symlink below the cluster home and must be a single-link regular
+    file owned by the user."""
+    if ctx.is_judge or not ctx.cluster_id or not ctx.session or _norm(path) != path:
+        return False
+    if not (_CLUSTER_ID.fullmatch(ctx.cluster_id) and _SESSION_ID.fullmatch(ctx.session)):
+        return False
+    rel = f"clusters/{ctx.cluster_id}/prompts/{ctx.session}.md"
+    ch = ctx.cluster_home
+    real_ch = _place_realpath(ch)
+    for home in dict.fromkeys((ch, real_ch)):
+        if path == f"{home}/{rel}":
+            if _realpath(path) != f"{real_ch}/{rel}":
+                return False
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            return stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid()
+    return False
+
+
+#: The patch format's markers, exactly (Codex 0.174.0's `apply_patch` grammar, the one its
+#: tool description gives the model). Codex's own parser is more lenient (it trims a line
+#: before matching a marker): every form other than this one is refused, never read
+_PATCH_HEADER = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (\S(?:.*\S)?)")
+_PATCH_HUNK_LINE = re.compile(r"(?:[+\- ].*|@@|@@ .+)")
+
+
+def _patch_targets(body: str) -> tuple[list[tuple[bool, str]], str | None]:
+    """(removed, path) for every file a patch names, or why the guard cannot read it. Exact or
+    refused: the canonical form only (`_PATCH_HEADER`), with `*** Begin Patch` the first line
+    and `*** End Patch` the last (one final newline allowed); an added file's lines all `+`;
+    an update's lines `+`, `-`, ` `, `@@` or `*** End of File`, `*** Move to:` only right after
+    its header; any other line, a line that is a marker once trimmed (` *** Add File: x`),
+    a carriage return, an undecodable byte, or no file at all: unreadable"""
+    if "\r" in body or "\ufffd" in body:
+        return [], "a carriage return or an undecodable byte"
+    text = body[:-1] if body.endswith("\n") else body
+    lines = text.split("\n")
+    if len(lines) < 2 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        return [], "not framed by *** Begin Patch and *** End Patch"
+    targets: list[tuple[bool, str]] = []
+    # "": start; "add": after Add File; "update": after Update File (Move to allowed next);
+    # "moved": after Move to; "change": after a hunk line; "delete": after Delete File;
+    # "eof": after *** End of File
+    state = ""
+    added = 0
+    for n, line in enumerate(lines[1:-1], 2):
+        m = _PATCH_HEADER.fullmatch(line)
+        if m and m.group(1) != "Move to":
+            if state == "add" and not added:
+                return [], f"line {n}: an added file with no line"
+            if state in ("update", "moved"):
+                return [], f"line {n}: an updated file with no hunk line"
+            kind, path = m.group(1), m.group(2)
+            if len(path) > 4096:
+                return [], f"line {n}: path too long"
+            targets.append((kind == "Delete File", path))
+            state = {"Add File": "add", "Update File": "update", "Delete File": "delete"}[kind]
+            added = 0
+        elif m:
+            if state != "update":
+                return [], f"line {n}: *** Move to: not right after *** Update File:"
+            path = m.group(2)
+            if len(path) > 4096:
+                return [], f"line {n}: path too long"
+            targets.append((False, path))
+            state = "moved"
+        elif line.lstrip().startswith("***"):
+            if line == "*** End of File" and state == "change":
+                state = "eof"
+                continue
+            return [], f"line {n}: a marker the guard does not read exactly ({line[:80]!r})"
+        elif state == "add" and line.startswith("+"):
+            added += 1
+        elif state in ("update", "moved", "change") and _PATCH_HUNK_LINE.fullmatch(line):
+            state = "change"
+        else:
+            return [], f"line {n}: not a line of the patch format ({line[:80]!r})"
+    if state == "add" and not added:
+        return [], "an added file with no line"
+    if state in ("update", "moved"):
+        return [], "an updated file with no hunk line"
+    if not targets:
+        return [], "no file"
+    return targets, None
+
+
+def _at_or_above_top(p: str, ctx: "Context") -> bool:
+    """`p` (folded, absolute) is a tree's top, or a directory above one"""
+    pc = p.rstrip("/").split("/")
+    for top in ctx.tree_tops:
+        tc = top.split("/")
+        if len(pc) <= len(tc) and all(a == b or b == OPAQUE for a, b in zip(pc, tc,
+                                                                            strict=False)):
+            return True
+    return False
+
+
+#: Programs that never run an argument as code, each with the option words it may carry:
+#: `(regex, takes)`, a full match of the option word, and the options whose next word is
+#: their value (anything else, an abbreviated long option included, is judged as written).
+#: For these alone a guard input named in quoted text is no use of it. The audit, by entry
+#: (options that run a program, read a file or write; what is kept), from the installed
+#: tools' help (ugrep 7.8.4 as `grep` here, BSD grep 2.6.0, rg 15.1.0, git's man pages):
+#:   echo        none                                   -n -e -E
+#:   grep/e/f    ugrep's --filter, --pager, --view,     short flags of no argument, -e,
+#:               --config (run or load commands);       -A/-B/-C N, --include=, --exclude=,
+#:               -f FILE reads patterns                 --exclude-dir= (globs: names only)
+#:   rg          --pre, --pre-glob, --hostname-bin run  the same short flags, -e, -A/-B/-C N,
+#:               programs; -z runs decompressors        -g GLOB, -t TYPE, --hidden
+#:   ls          none                                   any short flags
+#:   cat         none                                   -b -e -n -s -t -u -v
+#:   wc          --files0-from=F reads the names of     -c -l -m -w -L
+#:               the files to read from F (never judged)
+#:   cut         none                                   -b/-c/-f LIST, -d DELIM, -s, -n, -w
+#:   git commit  hooks run the repo's own code (never   -m[…] -a -q --amend --no-edit
+#:               the argument); -e/--edit an editor;    --allow-empty
+#:               -F/--template read files; -S gpg
+#:   git log     --ext-diff, --textconv run drivers;    -S… -G… --grep[=…] --oneline -n…
+#:               -p may run a configured diff; a pager  -<n> --all -i, --format=/--pretty=
+#:               from config or the environment;        without %G (the %G placeholders
+#:               --output=F writes F; --show-signature  run gpg to verify a signature)
+#:               and %G… run gpg
+#:   any other git subcommand, or a git option before one (`git -C x`): not listed
+#:   sort        --compress-program runs a program      not listed
+#:   uniq        writes its second operand, a write the not listed
+#:               path rules would judge as a read
+#: `--` ends the options: every word after it is an operand. An option's value is a word
+#: like any other, so it too must be plain (`_plain`).
+#: What each does with its stdin and its file operands, the ways a relaxed command's text
+#: reaches another command of the line (a pipe, a file a redirection wrote): echo, ls, git
+#: commit and git log (without --stdin, not listed) never read stdin; grep, rg, cat, wc,
+#: cut, head and tail read it, and their file operands, as data and print it or a count.
+#: None runs a file operand. A file a redirection writes is judged by the path rules (a
+#: write to `.git/hooks` or `.git/config` is refused), and every word of the line by them.
+#: Any assignment before a command (`GIT_PAGER=...`) makes the line not literal.
+_GREP_OPTS = (r"-[rRnilLcvwxEFshHoq]+|-e|-[ABC]\d*|--(include|exclude|exclude-dir)=.+",
+              frozenset({"-e", "-A", "-B", "-C"}))
+_LITERAL_PROGRAMS: dict[str, tuple[str, frozenset[str]]] = {
+    "echo": (r"-[neE]+", frozenset()),
+    "grep": _GREP_OPTS, "egrep": _GREP_OPTS, "fgrep": _GREP_OPTS,
+    "rg": (r"-[nilLcvwxFsHoq]+|-e|-[ABC]\d*|-[gt]|--hidden",
+           frozenset({"-e", "-A", "-B", "-C", "-g", "-t"})),
+    "ls": (r"-[A-Za-z1@]+", frozenset()),
+    "cat": (r"-[benstuv]+", frozenset()),
+    "wc": (r"-[clmwL]+", frozenset()),
+    "cut": (r"-[bcf]([\d,-]+)?|-d.?|-[snw]+", frozenset({"-b", "-c", "-f", "-d"})),
+}
+_LITERAL_GIT: dict[str, tuple[str, frozenset[str]]] = {
+    # `-m<message>` stuck: git takes the rest of the word as the message
+    "commit": (r"-(a|q|aq)?m.*|-a|-q|--amend|--no-edit|--allow-empty",
+               frozenset({"-m", "-am", "-qm", "-aqm"})),
+    "log": (r"-S.*|-G.*|--grep(=.*)?|--oneline|-n\d*|-\d+|--all|-i"
+            r"|--(format|pretty)=(?!.*%G).*", frozenset({"--grep", "-n"})),
+}
+#: Commands a literal line may hold with any options: none of their options runs a program,
+#: reads a file as code or writes (`cd -P/-L/-e/-@`; `head`/`tail` `-n -c -q -v`, `tail`'s
+#: `-f -F --pid -s --retry` only wait and print)
+_LITERAL_FREE = frozenset({"cd", "head", "tail"})
+
+
+def _listed_command(words: list[str]) -> bool:
+    """`words` (the command's program word first) is one of `_LITERAL_FREE`, or a program of
+    `_LITERAL_PROGRAMS` or a `_LITERAL_GIT` git subcommand carrying only the option words
+    listed for it (a full match; the word after one of its `takes` is that option's value,
+    every word after `--` an operand). Every command of a literal line must pass: a relaxed
+    command's text reaches the others through a pipe or a file a redirection wrote (#80
+    review: `echo '…' | git rebase -x sh` ran it)"""
+    if not words:
+        return False
+    prog, args = words[0], words[1:]
+    if prog in _LITERAL_FREE:
+        return True
+    if prog == "git":
+        if not args or args[0] not in _LITERAL_GIT:
+            return False  # `git -C x …`, `git --exec-path=…`: a git option before it
+        (opts, takes), rest = _LITERAL_GIT[args[0]], args[1:]
+    elif prog in _LITERAL_PROGRAMS:
+        (opts, takes), rest = _LITERAL_PROGRAMS[prog], args
+    else:
+        return False
+    after_arg = False  # the word after an option that takes one: its value
+    for a in rest:
+        if a == "--" and not after_arg:
+            return True  # what follows is operands (`git log -- src`)
+        if a.startswith("-") and not after_arg:
+            if not re.fullmatch(opts, a):
+                return False
+            after_arg = a in takes
+        else:
+            after_arg = False
+    return True
+
+
+#: Redirections a literal line may carry: to and from a plain file, and a descriptor's copy
+#: (`>&2`, `2>&1`: a digit, no file)
+_LITERAL_REDIRECTS = frozenset({">", ">>", "<"})
+_LITERAL_DUPS = frozenset({">&", "<&"})
+#: `$NAME`, `${NAME...}` of a `harness.SHELL_VARS` name
+_SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
+
+
+def _root_at_top(comps: list[str], ctx: "Context") -> bool:
+    """`comps` (a folded path) names a vendor root at the top of a tree a vendor CLI runs in,
+    or something under one: `<tree>/.agents/...`, `<tree>/.claude/skills/...`; not
+    `<tree>/src/pkg/_agent` (agy reads the tree's top level only, `agy.found_roots`)"""
+    for top in ctx.tree_tops:
+        t = top.split("/")
+        if len(comps) <= len(t) or any(a != b for a, b in zip(t, comps, strict=False)
+                                       if a != OPAQUE):
+            continue
+        rest = comps[len(t):]
+        for r in ctx.vendor_roots:
+            rc = r.split("/")
+            if rest[:len(rc)] == rc:
+                return True
+    return False
 
 
 @functools.lru_cache(maxsize=1024)
+@_fail_closed
 def _place_realpath(p: str) -> str:
     """The real path of one of the session's places or guarded places, once per process (a
     hook is one process per tool call)"""
@@ -433,17 +859,18 @@ def _mapped(real: str, real_roots: tuple[tuple[str, str], ...]) -> str:
     return real
 
 
+@_fail_closed
 def _physical(raw: str, ctx: "Context") -> str:
     """Where `raw` really is: its real path with `..` applied physically (after a link, `..`
     is the link target's parent, as the kernel takes it), named in the rules' names"""
     return _mapped(_realpath(raw), ctx.real_roots)
 
 
-def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
-    """The rule `raw`'s real path breaks, read both as named (`_mapped`) and as it is: the
-    renamed form never stands alone in the decision (only "outside the write area" is left
-    to the renamed form, which is what the renaming is for)"""
-    real = _realpath(raw)
+@_fail_closed
+def _real_rule(real: str, ctx: "Context", write: bool) -> str | None:
+    """The rule a resolved path breaks, read both as named (`_mapped`) and as it is, plus
+    through `guarded_real`: the renamed form never stands alone in the decision (only "outside
+    the write area" is left to the renamed form, which is what the renaming is for)"""
     named = _mapped(real, ctx.real_roots)
     rule = path_rule(named, ctx, write)
     if rule is None and named != real:
@@ -458,7 +885,63 @@ def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
     return rule
 
 
+@_fail_closed
+def _physical_rule(raw: str, ctx: "Context", write: bool) -> str | None:
+    """The rule `raw`'s real path breaks (`_real_rule`)"""
+    return _real_rule(_realpath(raw), ctx, write)
+
+
+def _write_target_rule(p: str, raw: str, ctx: "Context") -> str | None:
+    """The rule a write to `raw` (`p` its lexical form) breaks: as written, then where it
+    really is. Only "outside the write area" defers to the real path: a temporary root named
+    by its real spelling (`/private/tmp/x`, `/private/var/folders/.../T/x` on macOS) is the
+    root, judged by `_physical_rule` in the rules' names; every other refusal as written
+    stands. The real path only allows what the name with just its parent resolved allows
+    too, whatever the name as written gives: a write acts on the last component itself
+    (`mv`, `ln -sf`, `rm`, `sed -i` replace or remove a link), so `~/.bashrc -> /tmp/t`
+    stays outside, written as itself or through a link to the home (`/tmp/o -> ~`,
+    `/tmp/o/.bashrc`)"""
+    rule = path_rule(p, ctx, write=True)
+    if rule in (None, "write_outside") and OPAQUE not in p and OPAQUE not in raw:
+        rule = _physical_rule(raw, ctx, write=True)
+        if rule is None:
+            head, _, name = raw.rstrip("/").rpartition("/")
+            if name not in ("", ".", ".."):
+                parent = _realpath(head or "/").rstrip("/") + "/" + name
+                rule = _real_rule(parent, ctx, write=True)
+    elif rule in (None, "write_outside") and not p.startswith(OPAQUE):
+        if OPAQUE in raw and re.search(r"/\.\.(?:/|$)", raw[raw.index(OPAQUE):]):
+            return "path_unreadable"
+        for src in dict.fromkeys((p, raw)):
+            if not src.startswith("/") or OPAQUE not in src:
+                continue
+            before = src[:src.index(OPAQUE)]
+            if before.endswith("/"):
+                prefix = before.rstrip("/") or "/"
+                rule = _write_target_rule(_norm(prefix), prefix, ctx)
+            else:
+                for m in _glob_walk(before + "*", create=False):
+                    rule = _write_target_rule(_norm(m), m, ctx)
+                    if rule:
+                        break
+                if not rule:
+                    prefix = before.rsplit("/", 1)[0] or "/"
+                    rule = _write_target_rule(_norm(prefix), prefix, ctx)
+            if rule:
+                break
+    return rule
+
+
+@functools.lru_cache(maxsize=64)
+def _transcripts_folded(ctx: "Context") -> tuple[str, ...]:
+    """The transcripts folded, as given and by real path, for a deny check: a case variant of
+    their real spelling (a config dir given through a link) is them on a folding volume"""
+    return tuple(dict.fromkeys(_fold(x) for t in ctx.transcripts
+                               for x in (t, _place_realpath(t))))
+
+
 @functools.lru_cache(maxsize=4096)
+@_fail_closed
 def _read_physical_rule(raw: str, ctx: "Context") -> str | None:
     """`_physical_rule` for a read, once per path per process"""
     return _physical_rule(raw, ctx, write=False)
@@ -534,6 +1017,7 @@ class _Budget:
 _budget = _Budget()
 
 
+@_fail_closed
 def _realpath(p: str) -> str:
     _budget.spend(realpaths=1)
     return os.path.realpath(p)
@@ -555,10 +1039,74 @@ def _in_write_area(p: str, ctx: Context) -> bool:
     return any(_under(p, a) and (not inside or _under(a, ch)) for a in ctx.write_area)
 
 
+def trusted_program(name: str, path: str, ctx: Context) -> str | None:
+    """`name` on `path` as the hook runs it: only from absolute directories no session can
+    write (none in the write area, the cluster home or a temporary root, by their real paths
+    too), so a session cannot plant a program the hook then runs; None when there is none"""
+    for d in path.split(os.pathsep):
+        if not d.startswith("/"):
+            continue
+        real = os.path.realpath(d)
+        if any(_in_write_area(x, ctx) or _under(x, ctx.cluster_home)
+               or any(_under(x, t) for t in TMP_ROOTS) for x in (d, real)):
+            continue
+        exe = os.path.join(d, name)
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+    return None
+
+
 #: A login wherever it lies (Claude's MCP OAuth tokens)
 LOGIN_FILES = frozenset({"mcp-oauth-tokens.json"})
 #: Rules that refuse a read (the rest refuse only writes, or are the cluster home's)
-READ_GUARDED = frozenset({"transcripts", "credentials"})
+READ_GUARDED = frozenset({"transcripts", "credentials", "vendor_dir"})
+#: Rules that refuse a read for a blind judge session (confined strictly to `ctx.own`)
+_JUDGE_READ_GUARDED = READ_GUARDED | frozenset({"cluster_home", "pinned_hooks"})
+
+
+def _read_guarded(ctx: Context) -> frozenset[str]:
+    return _JUDGE_READ_GUARDED if ctx.is_judge else READ_GUARDED
+
+
+def _judge_outside_own(folded_path: str, ctx: Context) -> bool:
+    """True when `folded_path` is at/above `cluster_home` or inside `cluster_home` outside
+    `ctx.own` (confines blind judge globs and recursive reads strictly to `ctx.own`)"""
+    fchs = {_fold(ctx.cluster_home), _fold(_place_realpath(ctx.cluster_home))}
+    fowns = tuple({_fold(o) for o in ctx.own} | {_fold(_place_realpath(o)) for o in ctx.own})
+    return any(
+        _under(fch, folded_path)
+        or (_under(folded_path, fch) and not any(_under(folded_path, fo) for fo in fowns))
+        for fch in fchs
+    )
+
+
+def _judge_glob_braces_unsafe(value: str) -> bool:
+    """True when a judge `Glob` pattern starts with `{`, has unbalanced/nested braces, or
+    places `/`, `~`, or `..` inside a brace group (or `..` alongside braces)."""
+    if value.startswith("{"):
+        return True
+    if "{" not in value and "}" not in value:
+        return False
+    if ".." in value:
+        return True
+    depth = 0
+    in_group: list[str] = []
+    for ch in value:
+        if ch == "{":
+            if depth > 0:
+                return True
+            depth = 1
+            in_group = []
+        elif ch == "}":
+            if depth != 1:
+                return True
+            body = "".join(in_group)
+            if "/" in body or "~" in body or ".." in body:
+                return True
+            depth = 0
+        elif depth == 1:
+            in_group.append(ch)
+    return depth != 0
 
 
 def _credentials(p: str, ctx: Context) -> bool:
@@ -566,11 +1114,13 @@ def _credentials(p: str, ctx: Context) -> bool:
     p, ctx = _fold(p), _folded(ctx)
     h = ctx.home
     name = p.rsplit("/", 1)[-1]
-    return (_under(p, f"{h}/.config/gh") or _under(p, f"{h}/.ssh") or p in (
+    return (_under(p, f"{h}/.config/gh") or any(_under(p, d) for d in ctx.gh_config_dirs)
+            or _under(p, f"{h}/.ssh") or p in (
         f"{h}/.git-credentials", f"{h}/.netrc")
         or name in LOGIN_FILES
         or any(_under(p, d + "/credentials") for d in ctx.git_config_dirs)
         or any(p == d + "/.credentials.json" for d in ctx.claude_dirs)
+        or p in ctx.vendor_logins
         or ((name == ".env" or name.startswith(".env.")) and any(
             _under(p, d) for d in ctx.claude_dirs)))
 
@@ -578,9 +1128,10 @@ def _credentials(p: str, ctx: Context) -> bool:
 def _login_files(ctx: Context) -> list[str]:
     """The fixed login paths"""
     h = ctx.home
-    return [f"{h}/.config/gh", f"{h}/.ssh", f"{h}/.git-credentials", f"{h}/.netrc",
+    return [f"{h}/.config/gh", *ctx.gh_config_dirs, f"{h}/.ssh", f"{h}/.git-credentials",
+            f"{h}/.netrc",
             *(d + "/credentials" for d in ctx.git_config_dirs),
-            *(d + "/.credentials.json" for d in ctx.claude_dirs)]
+            *(d + "/.credentials.json" for d in ctx.claude_dirs), *ctx.vendor_logins]
 
 
 def path_rule(p: str, ctx: Context, write: bool) -> str | None:
@@ -589,13 +1140,17 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
     compare exactly"""
     exact = p
     p, fctx = _fold(p), _folded(ctx)
-    for t in fctx.transcripts:
+    for t in _transcripts_folded(ctx):
         if _under(p, t):
             return "transcripts"
     if _credentials(p, ctx):
         return "credentials"
+    if any(_under(p, d) for d in fctx.vendor_dirs):
+        return "vendor_dir"
     if write:
         comps = p.split("/")
+        if fctx.vendor_roots and _root_at_top(comps, fctx):
+            return "vendor_config"
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
             if c == ".claude":
@@ -664,13 +1219,23 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
 
 def _probes(ctx: Context, cwd: str) -> list[str]:
     """Concrete guarded paths a glob is tested against"""
-    roots = dict.fromkeys([cwd, *ctx.own, f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"])
+    roots = dict.fromkeys([cwd, *ctx.own, *(
+        [f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone"]
+        if ctx.cluster_id and not ctx.is_judge else [])])
     out = [f"{ctx.cluster_home}/cluster.db", f"{ctx.cluster_home}/hooks/session/pre-push",
            f"{ctx.cluster_home}/hooks", f"{ctx.home}/.claude/settings.json",
            f"{ctx.home}/.gitconfig", f"{ctx.home}/.claude.json",
            f"{ctx.home}/.config/gh/hosts.yml", f"{ctx.home}/.git-credentials",
-           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts]
+           *(t + "/x" for t in ctx.transcripts), *ctx.transcripts,
+           *(d + "/x" for d in ctx.vendor_dirs), *ctx.vendor_dirs]
+    if ctx.is_judge:
+        out += [
+            f"{ctx.cluster_home}/clusters/k-00000000/clone/x",
+            f"{ctx.cluster_home}/clusters/k-00000000/settings/x",
+            f"{ctx.cluster_home}/experiments/x/judge/j-00000000/settings/x",
+        ]
     for r in roots:
+        out += [x for v in ctx.vendor_roots for x in (f"{r}/{v}", f"{r}/{v}/x")]
         out += [f"{r}/.git", f"{r}/.git/config", f"{r}/.git/hooks", f"{r}/.git/hooks/pre-push",
                 f"{r}/.claude", f"{r}/.claude/settings.json", f"{r}/.claude/settings.local.json",
                 f"{r}/.mcp.json"]
@@ -709,17 +1274,19 @@ def _reaches(pattern: tuple[str, ...], guarded: tuple[str, ...], ancestors: bool
     return m(0, 0)
 
 
-def _glob_walk(p: str) -> Iterable[str]:
+@_fail_closed
+def _glob_walk(p: str, create: bool = False) -> Iterable[str]:
     """What an absolute glob matches on disk, as the shell expands it, every directory entry
     it lists paid from the walk budget: `*`, `?`, `[...]` within a component (a leading
     wildcard skips dotfiles); zsh's `**` any number of directories, not through links, and
-    `***` through links"""
+    `***` through links. With `create`, non-existent literal components after a matched
+    directory are yielded too so a write through `<area>/[o]/.new_zshrc` is judged"""
     comps = p.split("/")
     todo: list[tuple[str, int]] = [("", 1)]
     while todo:
         base, i = todo.pop()
         if i >= len(comps):
-            if os.path.lexists(base or "/"):
+            if create or os.path.lexists(base or "/"):
                 yield base or "/"
             continue
         c = comps[i]
@@ -743,10 +1310,13 @@ def _glob_walk(p: str) -> Iterable[str]:
                         continue
                     if enter:
                         todo.append((e.path, i))
+                    elif not e.name.startswith(".") and (i + 1 >= len(comps) or e.is_symlink()):
+                        todo.append((e.path, i + 1))
                 elif _comp_match(c, e.name):
                     todo.append((e.path, i + 1))
 
 
+@_fail_closed
 def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: bool = False
                ) -> str | None:
     """The read rule an absolute glob breaks by pattern: it can match a transcript or a login
@@ -774,17 +1344,33 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         for f in _login_files(fctx):
             if _reaches(parts, tuple(f.split("/")), ancestors):
                 return "credentials"
+        for d in fctx.vendor_dirs:
+            if _reaches(parts, tuple(d.split("/")), ancestors):
+                return "vendor_dir"
         for d in fctx.claude_dirs:
             # `.env`, `.env.*` and `.credentials.json` at any depth: a component that can
             # match a dotfile under a Claude config directory
             if parts[-1].startswith(".") and _reaches(parts[:-1], tuple(d.split("/")), False):
                 return "credentials"
     if OPAQUE in p:
+        if write and not p.startswith(OPAQUE):
+            before = p[:p.index(OPAQUE)]
+            walk_pat = (before.rstrip("/") or "/") if before.endswith("/") else before + "*"
+            if any(ch in walk_pat for ch in "*?["):
+                for match in _glob_walk(walk_pat, create=True):
+                    rule = _write_target_rule(_norm(match), match, ctx)
+                    if rule:
+                        return rule
         return None
     # the shell's own expansion: each match by its real path (a link among the matches or
     # in a matched directory leads elsewhere); one real path per directory and per link
+    read_guarded = _read_guarded(ctx)
     parents: dict[str, str] = {}
-    for match in _glob_walk(p):
+    for match in _glob_walk(p, create=write):
+        if write:
+            rule = _write_target_rule(_norm(match), match, ctx)
+            if rule:
+                return rule
         head, _, name = match.rpartition("/")
         if head not in parents:
             parents[head] = _realpath(head or "/")
@@ -794,11 +1380,14 @@ def _glob_rule(p: str, ctx: Context, cwd: str, write: bool = False, ancestors: b
         for candidate in dict.fromkeys((match, real, _mapped(real, ctx.real_roots),
                                         _mapped(real, ctx.guarded_real))):
             rule = path_rule(candidate, ctx, write=False)
-            if rule in READ_GUARDED:
+            if rule in read_guarded:
                 return rule
             if ancestors:
+                fc = _fold(candidate)
+                if ctx.is_judge and _judge_outside_own(fc, ctx):
+                    return "cluster_home"
                 for root, rule in _read_roots(fctx):
-                    if _under(root, _fold(candidate)):
+                    if _under(root, fc):
                         return rule
     return None
 
@@ -816,27 +1405,65 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
         return None
     for variant in [text]:
         p = _resolve(variant, cwd)
-        if glob and any(ch in p for ch in "*?["):
-            rule = _glob_rule(p, ctx, cwd, write)
-            if rule:
-                return rule
-            rx = _glob_regex(p.replace(OPAQUE, "*"))
-            for probe in _probes(ctx, cwd):
-                if rx.fullmatch(probe):
-                    rule = path_rule(probe, ctx, write)
-                    if rule:
-                        return rule
-            if write:
-                cut = min(p.find(c) for c in "*?[" if c in p)
-                rule = path_rule(p[:cut].rsplit("/", 1)[0] or "/", ctx, write)
+        raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
+        if glob and any(ch in raw for ch in "*?["):
+            pats = tuple(dict.fromkeys(x for x in (p, raw)
+                                       if x.startswith("/") and any(ch in x for ch in "*?[")))
+            for pat in pats:
+                rule = _glob_rule(pat, ctx, cwd, write)
                 if rule:
                     return rule
+            for pat in pats or (p,):
+                rx = _glob_regex(pat.replace(OPAQUE, "*"))
+                for probe in _probes(ctx, cwd):
+                    if rx.fullmatch(probe):
+                        rule = path_rule(probe, ctx, write)
+                        if rule:
+                            return rule
+            if write:
+                if not any(ch in p for ch in "*?["):
+                    rule = _write_target_rule(p, p, ctx)
+                    if rule:
+                        return rule
+                for pat in pats:
+                    cut = min(pat.find(c) for c in "*?[" if c in pat)
+                    prefix = pat[:cut].rsplit("/", 1)[0] or "/"
+                    rule = _write_target_rule(_norm(prefix), prefix, ctx)
+                    if rule:
+                        return rule
+            elif ctx.is_judge:
+                # Blind judge: a read glob must never escape `ctx.own` into `cluster_home`
+                # even when it matches zero files on disk or uses `..` after a wildcard
+                if not any(ch in p for ch in "*?["):
+                    rule = path_rule(p, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                for pat in pats:
+                    seg_parts = pat.split("/")
+                    if ".." in seg_parts:
+                        last_dd = len(seg_parts) - 1 - seg_parts[::-1].index("..")
+                        if any(any(c in seg for c in "*?[") for seg in seg_parts[:last_dd]):
+                            return "cluster_home"
+                    cut = min(pat.find(c) for c in "*?[" if c in pat)
+                    prefix = pat[:cut].rsplit("/", 1)[0] or "/"
+                    norm_prefix = _norm(prefix)
+                    rule = path_rule(norm_prefix, ctx, write=False)
+                    if rule in _JUDGE_READ_GUARDED:
+                        return rule
+                    phys = _read_physical_rule(prefix, ctx)
+                    if phys in _JUDGE_READ_GUARDED:
+                        return phys
+                    if "**" in pat and _judge_outside_own(_fold(norm_prefix), ctx):
+                        return "cluster_home"
             continue
-        rule = path_rule(p, ctx, write)
-        if rule is None and OPAQUE not in p and (write or not variant.startswith("-")):
-            raw = variant if variant.startswith("/") else f"{cwd}/{variant}"
-            rule = _physical_rule(raw, ctx, write) if write else _read_physical_rule(raw, ctx)
-            if not write and rule not in READ_GUARDED:
+        if write:
+            rule = _write_target_rule(p, raw, ctx)
+        else:
+            rule = path_rule(p, ctx, write)
+        if (rule is None and OPAQUE not in p and OPAQUE not in raw and not write
+                and not variant.startswith("-")):
+            rule = _read_physical_rule(raw, ctx)
+            if rule not in _read_guarded(ctx):
                 rule = None  # a read through a link: only where reads are guarded
         if rule:
             return rule
@@ -851,6 +1478,41 @@ def _word_rule(text: str, ctx: Context, cwd: str, write: bool, glob: bool = True
 #: prose naming it is refused too (`print('the claude tool')`). Only a hyphenated or dotted
 #: name is not the word (`claude-sdk`, `claude.md`)
 _CLI_WORD = r"(?<![\w.-])"
+#: Debuggers, injectors, attach tools and kernel tracers refused outright, as a program and
+#: as a whole word in code the guard cannot parse (one list for both): each attaches to a
+#: running process or runs commands from a command language the guard cannot see (stdin from
+#: any enclosing redirection, an init file under `$HOME` or `$XDG_CONFIG_HOME`, a script):
+#: gdb and lldb (`shell`, `platform shell`) and their front ends and servers, rr (gdb), delve,
+#: radare2, frida, jdb and the JVM attach tools (`jcmd` loads agents; the attach API signals
+#: the target), pyrasite, memray (`attach` injects code), reptyr, gcore, py-spy and austin
+#: (attach by pid), dtrace (`-c`, `system()`), bpftrace (`system()`, `signal()`), perf (`-p`,
+#: `perf script`), sample and spindump (their argument is always a process)
+_ATTACH_ALWAYS = frozenset({
+    "gdb", "gdb-multiarch", "gdbserver", "cgdb", "ddd", "pwndbg", "gef", "udb", "lldb",
+    "lldb-server", "lldb-dap", "lldb-vscode", "debugserver", "rr", "dlv", "r2", "radare2",
+    "frida", "frida-trace", "frida-kill", "frida-discover", "frida-server", "frida-inject",
+    "jdb", "jcmd", "jstack", "jmap", "jinfo", "jhsdb", "pyrasite", "memray", "reptyr", "gcore",
+    "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump", "gdbtui", "ggdb",
+    "scanmem", "gstack", "pstack", "eu-stack", "criu", "rbspy", "asprof", "pystack",
+    # Instruments' CLI: `xctrace record --attach` (`--launch` refused too: an over-refusal)
+    "xctrace"})
+#: Python debugger modules in code the guard cannot parse (`import debugpy`), as `pdb` is
+_ATTACH_CODE_MODULES = ("debugpy", "pydevd", "bdb")
+#: Names in code the guard cannot parse that attach by themselves: Python 3.14's
+#: `sys.remote_exec`, node's `process._debugProcess`, and `ptrace`
+_ATTACH_CALLS = ("remote_exec", "_debugProcess", "ptrace")
+#: The debugger families, by any prefix or suffix: `rust-gdb`, `arm-none-eabi-gdb`, `gdb-15`,
+#: `gdb-multiarch`, `rust-lldb`, `lldb-18`, `pdb3`, `pdb3.12`, `ipdb3`, `pudb3`
+_ATTACH_FAMILY = (r"(?:[A-Za-z0-9_.+]+-)*(?:gdb|lldb)(?:-[A-Za-z0-9_.+]+)*"
+                  r"|(?:i?pdb|pudb)[0-9.]*")
+#: Names of the list too generic to find in code (`random.sample`, `console.log(perf)`): the
+#: program rule still refuses them
+_ATTACH_GENERIC = frozenset({"sample", "perf", "rr", "gef"})
+
+
+def _attach_program(name: str) -> bool:
+    """An attach tool or debugger as a program name: the list, or a debugger family"""
+    return name in _ATTACH_ALWAYS or re.fullmatch(_ATTACH_FAMILY, name, re.I) is not None
 _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_settings", re.compile(r"\.claude[/\\]+settings", re.I)),
     ("git_config", re.compile(r"\.git[/\\]+(config|worktrees)", re.I)),
@@ -866,12 +1528,34 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"mcp-oauth-tokens\.json|\.credentials\.json", re.I)),
     ("credentials", re.compile(r"find-(generic|internet)-password|dump-keychain", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
+    # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`)
+    # the whole word, whatever follows: a call shape is too easy to respell
+    # (`subprocess.run(["kill", ...])`, `kill -- -1`)
+    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
+                                 r"(?![\w-])", re.I)),
+    # an attach tool in code the guard cannot read (`subprocess.run(["lldb", ...])`): every
+    # name of `_ATTACH_ALWAYS` but the generic ones, a debugger family, not after a `.` (an
+    # attribute: `random.sample`); and the calls that attach by themselves, also as attributes
+    ("process_attach", re.compile(
+        r"(?<![\w-])(?:" + "|".join(re.escape(n) for n in sorted(
+            (_ATTACH_ALWAYS - _ATTACH_GENERIC) | set(_ATTACH_CALLS) | set(_ATTACH_CODE_MODULES),
+            key=len, reverse=True))
+        + "|" + _ATTACH_FAMILY + r")(?![\w-])"
+        # a generic name only inside a quoted string (a string prefix allowed: `f"rr replay"`),
+        # at its start, after a path (`"/usr/bin/sample 1"`) or after a space or separator
+        # (`"x; sample 1"`), followed by the string's end, a space, a separator or an escape
+        # (`"perf\ttrace"`); never as an attribute or a bare name (`random.sample(...)`)
+        + r"""|(?<![\w.-])[rbuf]{0,2}['"](?:[^'"\n]*?[\s;&|/])?(?:"""
+        + "|".join(sorted(_ATTACH_GENERIC)) + r""")(?=['"\s;&|\\])""", re.I)),
     ("claude_child", re.compile(_CLI_WORD + r"claude(?![\w.-])|claude-code\b(?!-)|"
                                 r"claude/versions", re.I)),
+    ("agy_child", re.compile(_CLI_WORD + r"agy(?![\w.-])", re.I)),
+    ("codex_child", re.compile(_CLI_WORD + r"codex(?![\w.-])", re.I)),
 )
 _GIT = re.compile(r"\bgit\b", re.I)
 #: A guarded path named in so many words (patch text, `git apply` on such a line)
-_GUARDED_PATHS = re.compile(r"\.claude\b|\.git/|\.mcp\.json|\.gitconfig|cluster\.db|"
+_GUARDED_PATHS = re.compile(r"\.claude\b|\.gemini\b|\.codex\b|\.git/|\.mcp\.json|\.gitconfig|"
+                            r"cluster\.db|"
                             r"\.config/(git|gh)\b|\.git-credentials")
 _PUSH = re.compile(r"\bpush\b", re.I)
 _GH = re.compile(r"\bgh\b", re.I)
@@ -879,11 +1563,29 @@ _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
 _ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|filter-branch)\b", re.I)
+                           r"jarvis|claude|agy|codex|filter-branch|p?kill|killall5?|gdb|lldb)\b",
+                           re.I)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
-_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|settings|\bhooks\b|\bconfig\b|"
+_GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.agents?\b|"
+                            r"\.codex\b|\bcodex\b|"
+                            r"\b_agents?\b|settings|\bhooks\b|\bconfig\b|"
                             r"\.mcp|cluster\.db|credentials|hosts\.yml|gitconfig|CLUSTER_HOME|"
                             r"\.ssh|\.netrc|projects")
+
+
+#: Patch-grammar markers that identify a file patch in unparsed or opaque shell text
+_PATCH_HINT = re.compile(r"\b(?:Begin Patch|End Patch|Add File:|Update File:|Delete File:|"
+                         r"Move to:)")
+
+
+def _patch_word(text: str, ctx: Context) -> bool:
+    """Whether `text` names one of `ctx.patch_programs` as a word (not as a substring of
+    another identifier or filename such as `test_apply_patch.py`)"""
+    if not ctx.patch_programs:
+        return False
+    low = _fold(text)
+    return any(re.search(_CLI_WORD + re.escape(p) + r"(?![\w.-])", low)
+               for p in ctx.patch_programs)
 
 
 def mention_rule(text: str, ctx: Context) -> str | None:
@@ -891,7 +1593,7 @@ def mention_rule(text: str, ctx: Context) -> str | None:
     if len(text) > MAX_SCAN:
         raise OverBudget(f"more than {MAX_SCAN} characters to scan")
     for rule, rx in _MENTIONS:
-        if rx.search(text):
+        if rx.search(text) and (rule != "agy_child" or ctx.agy_cli):
             return rule
     # the guarded places by their absolute paths, whatever they are called (folded)
     low, fctx = _fold(text), _folded(ctx)
@@ -899,6 +1601,17 @@ def mention_rule(text: str, ctx: Context) -> str | None:
         return "transcripts"
     if any(f in low for f in _login_files(fctx)):
         return "credentials"
+    for d in fctx.vendor_dirs:
+        # absolute, `~/` and `$HOME/` forms, and the name under the home (`.gemini`)
+        rel = d[len(fctx.home) + 1:] if _under(d, fctx.home) and d != fctx.home else None
+        forms = [d] + ([f"~/{rel}", f"$home/{rel}", f"${{home}}/{rel}"] if rel else [])
+        if any(f in low for f in forms) or (rel and re.search(
+                r"(?<![\w.-])" + re.escape(rel) + r"(?![\w-])", low)):
+            return "vendor_dir"
+    for r in fctx.vendor_roots:
+        if "/" not in r and re.search(
+                r"(?:^|[/\\'\"\s=])" + re.escape(r) + r"(?:[/\\'\"\s]|$)", low):
+            return "vendor_config"
     if fctx.cluster_home in low:
         return "cluster_home"
     if _GIT.search(text) and _PUSH.search(text):
@@ -907,6 +1620,9 @@ def mention_rule(text: str, ctx: Context) -> str | None:
         return "gh_unreadable"
     if _API_WRITE.search(text):
         return "gh_api_write"
+    if _patch_word(text, ctx) or (ctx.patch_programs and "***" in text
+                                  and _PATCH_HINT.search(text)):
+        return "patch_unreadable"
     return None
 
 
@@ -919,16 +1635,32 @@ def _base(word: Word) -> str:
     return _fold(posixpath.basename(word.text)) if not word.opaque else word.text
 
 
+def _short_arg_opt(t: str, short_takes: set[str]) -> tuple[str, str | None] | None:
+    """For a short-option token `-...`, the first arg-taking option letter and its attached
+    value (or None if the value is the next argv word); None if no arg-taking option appears"""
+    if not t.startswith("-") or t.startswith("--") or len(t) < 2:
+        return None
+    for k, ch in enumerate(t[1:], 1):
+        if ch in short_takes:
+            return ch, (t[k + 1:] if k + 1 < len(t) else None)
+    return None
+
+
 def _skip_opts(words: list[Word], i: int, with_arg: Iterable[str]) -> int:
     """Index of the first word after the options starting at `i`"""
     takes = set(with_arg)
+    short_takes = {o[1] for o in takes if len(o) == 2 and o.startswith("-")}
+    long_takes = tuple(o for o in takes if o.startswith("--"))
     while i < len(words):
         t = words[i].text
         if t == "--":
             return i + 1
         if not t.startswith("-") or t == "-":
             return i
-        if t in takes:
+        short = _short_arg_opt(t, short_takes)
+        if short is not None:
+            i += 2 if short[1] is None else 1
+        elif t in takes or ("=" not in t and _abbrev_of(t, long_takes)):
             i += 2
         else:
             i += 1
@@ -937,7 +1669,7 @@ def _skip_opts(words: list[Word], i: int, with_arg: Iterable[str]) -> int:
 
 #: Wrappers that run the rest of their words as a command: options taking a value
 _WRAPPERS: dict[str, tuple[str, ...]] = {
-    "env": ("-u", "--unset", "-C", "--chdir"),
+    "env": ("-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"),
     "sudo": ("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group",
              "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
              "--command-timeout", "--close-from"),
@@ -947,9 +1679,8 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
     "nice": ("-n", "--adjustment"), "ionice": ("-c", "-n", "-p", "-t"), "setsid": ("",),
     "stdbuf": ("-i", "-o", "-e"), "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
     "timeout": ("-s", "-k", "--signal", "--kill-after"),
-    "xargs": ("-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--arg-file", "--delimiter",
-              "--max-args", "--max-procs", "--max-lines", "--eof", "--max-chars",
-              "--replace", "-e", "-l"),
+    "xargs": ("-I", "-J", "-R", "-S", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--arg-file",
+              "--delimiter", "--max-args", "--max-procs", "--max-chars"),
 }
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
                      "source", "."})
@@ -959,7 +1690,12 @@ _CODE_FLAGS = ("-c", "-e", "-E", "--eval", "-p", "--print", "-r", "--exec")
 _CHANGES_DIR = frozenset({"cd", "pushd", "popd"})
 _WRITERS_ALL = frozenset({"tee", "mv", "rm", "rmdir", "unlink", "shred", "truncate", "touch",
                           "chmod", "chown", "chgrp", "mkdir", "mkfifo", "sed", "perl"})
-_WRITERS_LAST = frozenset({"cp", "install", "ln", "link", "rsync", "scp"})
+_WRITERS_LAST = frozenset({"cp", "install", "ln", "link", "rsync", "scp", "ditto"})
+#: Writers that put their sources in a target that may be a directory: each source also
+#: lands at `<target>/<its name>` (`mv build/.agents .`), which is judged too
+_INTO_DIR = frozenset({"mv", "cp", "install", "ln", "link", "rsync", "scp", "ditto"})
+#: Writers whose every path argument goes away: removing a vendor root is allowed
+_REMOVERS = frozenset({"rm", "rmdir", "unlink"})
 #: Programs that only print, compare or read data: their arguments never run
 _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more", "wc", "sort",
                    "uniq", "cut", "tr", "nl", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls",
@@ -975,6 +1711,71 @@ _DATA = frozenset({"echo", "printf", "cat", "tac", "head", "tail", "less", "more
 _RECURSIVE = frozenset({"rg", "ag", "ack", "find", "tar", "gtar", "zip", "7z", "7za", "7zr",
                         "rsync", "scp", "rgrep", "fd", "fdfind", "du", "tree", "cpio", "pax",
                         "bsdtar"})
+#: Programs that only print or compare their arguments: an unseen expansion there reads nothing
+def _cannot_assign(words: list[Word]) -> bool:
+    """A printer that sets no variable it does not show: not `printf -v` / `print -v` (also
+    in a cluster of options), no unreadable first argument"""
+    if _fold(words[0].text) not in _PRINTERS:
+        return False
+    if _fold(words[0].text) in ("printf", "print") and (
+            (len(words) > 1 and words[1].text.startswith(OPAQUE))  # `printf $opt name ...`
+            or any(re.fullmatch(r"-[A-Za-z]*v[A-Za-z]*", w.text) for w in words[1:])):
+        return False
+    # an assigning expansion (`: "${PORT:=8080}"`) is no exception: its word is judged where
+    # it sits (`assigning_words`) and the name is unseen from then on (`unseen_names`)
+    return True
+
+
+_PRINTERS = frozenset({"echo", "printf", "print", "test", "[", ":", "true", "false"})
+def _string_test(cmd: Command) -> bool:
+    """A test with an unseen word that only compares strings, read exactly:
+    - `[[ ... ]]`: its operators are syntax, so an unseen word is only an operand; allowed when
+      every operator is `-z`, `-n`, `=`, `==`, `!=`, `&&`, `||`, `!` or a parenthesis;
+    - `test` / `[`: an unseen value may itself be an operator or change the argument count,
+      so only `-z "<w>"`, `-n "<w>"` and `"<w>" =|==|!= <w>` (either side), optionally after
+      `!`, each unseen word one double-quoted word and every other word seen.
+    No other operator is on the list: a number comparison (`-eq`...`-ge`) with an unseen
+    operand is refused, as before this allowance (`[[` evaluates it as arithmetic)"""
+    words = cmd.words
+    texts = [w.text for w in words]
+    while texts and texts[0] in ("if", "elif", "while", "until", "!", "then", "do"):
+        words, texts = words[1:], texts[1:]
+    if texts[:1] == ["[["]:
+        # `=~` reaches here as `=` and a tilde expansion; `<` and `>` as redirections
+        return not cmd.redirects and all(HIDDEN_MARK in t or not (
+            (t.startswith("=") and t not in ("=", "=="))
+            or (t.startswith("-") and t not in ("-z", "-n"))) for t in texts[1:-1])
+    if texts[:1] == ["["] and texts[-1:] == ["]"]:
+        args = words[1:-1]
+    elif texts[:1] == ["test"]:
+        args = words[1:]
+    else:
+        return False
+    if args and args[0].text == "!":
+        args = args[1:]
+
+    def operand(w: Word) -> bool:
+        if HIDDEN_MARK in w.text:
+            return re.fullmatch(r'"[^"]*"', w.raw) is not None
+        return OPAQUE not in w.text
+    ops = [w.text for w in args]
+    if len(args) == 2:
+        return ops[0] in ("-z", "-n") and operand(args[1])
+    if len(args) == 3:
+        return (ops[1] in ("=", "==", "!=") and operand(args[0])
+                and operand(args[2]))
+    return False
+
+#: Redirection targets that keep nothing
+_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+
+
+def _to_sink(r) -> bool:
+    """A redirection that sends no output on: a read, a here-document, or an output to a
+    sink or duplicated onto standard output or error (`>&2`, `2>&1`)"""
+    if r.op.startswith("<") and r.op != "<>":
+        return True
+    return r.target.text in _SINKS or ("&" in r.op and r.target.text in ("1", "2"))
 #: Programs whose operands are only paths: a brace word there is read as its paths
 _PATH_ONLY = frozenset({"cp", "mv", "mkdir", "touch", "rm", "rmdir", "ls", "cat", "tac", "head",
                         "tail", "less", "more", "wc", "stat", "file", "du", "tree", "ln",
@@ -1073,8 +1874,48 @@ def _brace_paths(w: Word, home: str) -> list[str] | None:
 
 
 _HTTP = frozenset({"curl", "wget", "http", "https", "xh", "xhs", "httpie"})
-_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "jarvis", "cluster", "send-pack",
-                               "receive-pack", "upload-pack", "security"})
+#: Tracers allowed only as `<tool> <program> [plain words]` (the program judged as a command):
+#: no option, no word the guard cannot read, no all-digit word (a pid) and no input. None of
+#: them reads commands: strace and dtruss read no init file, and ltrace's config files
+#: (`-F`, `~/.ltrace.conf`) declare prototypes only
+_ATTACHERS = frozenset({"strace", "ltrace", "dtruss"})
+#: Service, session and message-bus control and terminal multiplexers: allowed only with a
+#: subcommand of their read set (`_READ_SUBCOMMANDS`); a bus message can stop a unit
+#: (`dbus-send ... StopUnit`), a multiplexer can type into or run commands in another
+#: session's pane (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`)
+_SIGNAL_ALWAYS = frozenset({"dbus-send", "gdbus"})
+_GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "codex", "jarvis", "cluster",
+                               "send-pack", "receive-pack", "upload-pack", "security", "kill",
+                               "pkill", "killall", "killall5", "xkill", "skill", "snice", "fuser",
+                               "launchctl", "systemctl", "loginctl", "busctl", "tmux",
+                               "screen", *_SIGNAL_ALWAYS, *_ATTACH_ALWAYS, *_ATTACHERS})
+#: Programs that signal processes chosen by a pattern or a name: what they reach cannot be
+#: judged, so they are refused whatever their arguments
+_PATTERN_KILLERS = frozenset({"pkill", "killall", "killall5", "xkill", "skill", "snice"})
+#: The only subcommands allowed of the programs that control services, login sessions, the
+#: message bus and terminal multiplexers: they read (systemctl's from its man page: every
+#: `is-*`, `list-*`, `show`, `status`, `cat`, `show-environment`); every other one may stop,
+#: restart or signal a service (the supervisor may run as one), kill a user's processes or
+#: type into another session's pane. A fixed set, never a pattern
+_READ_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "systemctl": frozenset({
+        "status", "show", "cat", "is-active", "is-enabled", "is-failed", "is-system-running",
+        "list-units", "list-unit-files", "list-timers", "list-dependencies", "list-jobs",
+        "list-sockets", "list-automounts", "list-paths", "list-machines", "show-environment",
+        "--version"}),
+    "launchctl": frozenset({"list", "print", "print-disabled", "blame", "version", "help"}),
+    "loginctl": frozenset({"list-sessions", "session-status", "show-session", "list-users",
+                           "user-status", "show-user", "list-seats", "seat-status",
+                           "show-seat", "--version"}),
+    "busctl": frozenset({"list", "status", "tree", "introspect", "get-property", "--version"}),
+    # no server is started by these; a format (`-F '#(cmd)'`) is refused below
+    "tmux": frozenset({"ls", "list-sessions", "list-windows", "list-panes", "list-clients",
+                       "has-session", "has"}),
+    "screen": frozenset({"-ls", "-list", "-v", "--version"}),
+}
+#: The only options allowed before systemctl's subcommand: they take no value, so they cannot
+#: shift it
+_SYSTEMCTL_LEAD = frozenset({"--user", "--system", "--no-pager"})
 #: zsh-only commands that load code, change how later text is read, or repeat a command
 _ZSH_ONLY = frozenset({"repeat", "foreach", "zmodload", "autoload", "setopt", "unsetopt",
                        "emulate", "sched", "zpty", "zargs", "zle", "vared", "zcompile",
@@ -1310,19 +2151,42 @@ def _follows(prog: str, args: list[Word], letters: set[str]) -> bool:
 def _read_roots(ctx: Context) -> list[tuple[str, str]]:
     """What a recursive reader may not reach, with the rule it breaks"""
     return [*((t, "transcripts") for t in ctx.transcripts),
-            *((f, "credentials") for f in _login_files(ctx))]
+            *((f, "credentials") for f in _login_files(ctx)),
+            *((d, "vendor_dir") for d in ctx.vendor_dirs)]
 
 
+@functools.lru_cache(maxsize=64)
+def _folded_read_roots(ctx: Context) -> tuple[tuple[str, str], ...]:
+    """The read roots (`_read_roots`) folded, as given and by real path"""
+    roots = _read_roots(ctx)
+    return tuple(dict.fromkeys([*((_fold(r), rule) for r, rule in roots),
+                                *((_fold(_place_realpath(r)), rule) for r, rule in roots)]))
+
+
+def _root_reached(paths: Iterable[str], ctx: Context, recursive: bool) -> str | None:
+    """The rule of a read root (`_read_roots`) that a reader at `paths` (named and real)
+    reaches: one the reader is at or under, or, when it recurses, one under it. The one
+    ancestor check of the file tools and the shell's tree readers; compared folded"""
+    fpaths = [_fold(x) for x in paths]
+    # the read roots by their real paths too (a config dir given through a link)
+    for root, rule in _folded_read_roots(ctx):
+        if any(_under(x, root) or (recursive and _under(root, x)) for x in fpaths):
+            return rule
+    return None
+
+
+@_fail_closed
 def _own_git_dirs(ctx: Context) -> frozenset[str]:
     """The real git directories of the session's places and of its cluster's clone: the only
     `.git` a walk skips (a `.git` planted anywhere else is walked like any directory)"""
     places = [*ctx.own]
-    if ctx.cluster_id:
+    if ctx.cluster_id and not ctx.is_judge:
         places.append(f"{ctx.cluster_home}/clusters/{ctx.cluster_id}/clone")
     return frozenset(_place_realpath(p + "/.git") for p in places
                      if os.path.isdir(p + "/.git"))
 
 
+@_fail_closed
 def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str | None:
     """Walk `root` as a link-following reader does (within the entry budget, `.git` aside):
     the rule the real path of any link under it breaks for a read, or of a directory above a
@@ -1335,10 +2199,16 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
     roots += [(_fold(_place_realpath(r)), rule) for r, rule in _read_roots(ctx)]
     own_git = _own_git_dirs(ctx)
     # a root that is itself a link is read where it leads
+    read_guarded = _read_guarded(ctx)
     if os.path.islink(root):
         rule = _physical_rule(root, ctx, write=False)
-        if rule in READ_GUARDED:
+        if rule in read_guarded:
             return rule
+        if ctx.is_judge and (
+            _judge_outside_own(_fold(_physical(root, ctx)), ctx)
+            or _judge_outside_own(_fold(_realpath(root)), ctx)
+        ):
+            return "cluster_home"
     todo, seen = [root], {root}
     while todo:
         d = todo.pop()
@@ -1365,11 +2235,16 @@ def _followed_rule(root: str, ctx: Context, skip: tuple[str, ...] = ()) -> str |
                     continue
                 real = _physical(e.path, ctx)
                 rule = _physical_rule(e.path, ctx, write=False)
-                if rule in READ_GUARDED:
+                if rule in read_guarded:
                     return rule
                 bare = _fold(_realpath(e.path))
+                freal = _fold(real)
+                if ctx.is_judge and (
+                    _judge_outside_own(freal, ctx) or _judge_outside_own(bare, ctx)
+                ):
+                    return "cluster_home"
                 for r, rule in roots:
-                    if _under(r, _fold(real)) or _under(r, bare):
+                    if _under(r, freal) or _under(r, bare):
                         return rule
                 if real not in seen and not _under(real, root) and os.path.isdir(real):
                     seen.add(real)
@@ -1383,6 +2258,82 @@ def _safe_key(key: str) -> bool:
     return k in _SAFE_KEYS or k.startswith(_SAFE_KEY_PREFIX)
 
 
+#: CPython 3.12's options, exactly as its `python3 --help-all` lists them (a test compares):
+#: the short flags with no value, those that take one (the rest of the group or the next
+#: word), and the long options with none and with one (the next word). An option word outside
+#: the table, and any option of another interpreter (PyPy: no table), is never guessed at
+_PY_TABLE_VERSION = (3, 12)
+_PY_FLAGS = frozenset("bBdEhiIOPqsSuvVx?")
+_PY_VALUE_FLAGS = frozenset("WX")
+_PY_LONG = frozenset({"--help", "--help-env", "--help-xoptions", "--help-all", "--version"})
+_PY_VALUE_LONG = frozenset({"--check-hash-based-pycs"})
+#: Modules refused as `python -m`: every attach tool's name as a module (`py-spy` is
+#: `py_spy`), and the debuggers that are modules only (pdb's command language, or an attach)
+_ATTACH_MODULES = frozenset({n.replace("-", "_") for n in _ATTACH_ALWAYS} | {
+    "pdb", "bdb", "ipdb", "pudb", "debugpy", "pydevd", "pyrasite", "frida_tools"})
+#: Python debugger modules that are files a script word can name (`.../pdb.py`); a tree file
+#: named after another tool (`./gdb.py`) is the session's own code
+_DEBUGGER_FILES = frozenset({"pdb", "bdb", "ipdb", "pudb", "debugpy", "pydevd", "pyrasite",
+                             "frida_tools"})
+#: Modules that run another module, program or code named by a later word (`-m runpy pdb`,
+#: `-m cProfile -m pdb`, `-m timeit '<code>'`, `-m pipx run gdb`): their later words are all
+#: judged, with no parser for each (casefolded)
+_REENTRY_MODULES = frozenset({"runpy", "cprofile", "profile", "trace", "timeit", "coverage",
+                              "kernprof", "ipython", "code", "pipx", "uv"})
+
+
+def _python_module(prog: str, args: list[Word]) -> tuple[str, int] | None:
+    """The module `python -m` runs and where its own words start, read exactly as CPython 3.12
+    reads its options: `-m mod`, `-mmod`, `-m` ending a short-flag group (`-Im mod`), after
+    `-W`/`-X` values; `-c`, a script, `-` or `--` ends them. An option word outside the table,
+    one it cannot read, and any option of another interpreter give OPAQUE as the module"""
+    found = _python_target(prog, args)
+    return None if found is None or found[0] == _SCRIPT else (found[1], found[2])
+
+
+_SCRIPT = "script"
+
+
+def _python_target(prog: str, args: list[Word]) -> tuple[str, str, int] | None:
+    """What a `python` command runs, by the one option reader: ("module", name, k) for `-m`,
+    (_SCRIPT, word, k) for a script file at `args[k]`, ("module", OPAQUE, k) when an option
+    cannot be read exactly; None for `-c`, `-` (the program on stdin, which the guard does not
+    parse) or nothing. `--` ends the options: the next word is the script"""
+    cpython = re.fullmatch(r"python[0-9.]*", _fold(prog)) is not None
+    k = 0
+    while k < len(args):
+        t = args[k].text
+        if t == "--" and k + 1 < len(args) and args[k + 1].text != "-":
+            script = args[k + 1].text
+            return ("module", OPAQUE, k + 1) if script.startswith(OPAQUE) else (
+                _SCRIPT, script, k + 1)
+        if t in ("-", "--"):
+            return None
+        if not t.startswith(("-", OPAQUE)):
+            return _SCRIPT, t, k
+        if OPAQUE in t or not cpython:
+            return "module", OPAQUE, k
+        if t.startswith("--"):
+            if t not in _PY_LONG | _PY_VALUE_LONG:
+                return "module", OPAQUE, k
+            k += 2 if t in _PY_VALUE_LONG else 1
+            continue
+        for j, c in enumerate(t[1:], 1):
+            if c == "c":
+                return None
+            if c == "m":
+                if t[j + 1:]:
+                    return "module", t[j + 1:], k + 1
+                return ("module", args[k + 1].text, k + 2) if k + 1 < len(args) else None
+            if c in _PY_VALUE_FLAGS:
+                k += j + 1 == len(t)  # the value is the next word
+                break
+            if c not in _PY_FLAGS:
+                return "module", OPAQUE, k
+        k += 1
+    return None
+
+
 def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
     """The option `token` names, exactly or as git's unambiguous-prefix abbreviation"""
     name = token.split("=", 1)[0]
@@ -1391,13 +2342,458 @@ def _abbrev_of(token: str, options: Iterable[str]) -> str | None:
     return next((o for o in options if o.startswith(name)), None)
 
 
+#: A `kill` target the guard can name: a job (`%1`, `%+`, `%%`, `%name`) or `$!`, the last
+#: background job of the same shell
+_KILL_JOB = re.compile(r"%(?:\d+|[+%-]|[\w.][\w.-]*)")
+_KILL_LAST = frozenset({"$!", '"$!"', "${!}", '"${!}"'})
+
+
+def _kill_rule(args: list[Word], tail_opaque: bool) -> Refusal | None:
+    """`kill` only of targets the guard can name: a job, `$!`, or a literal pid this session
+    started (a descendant of its CLI process, `session_root`).
+    Refused: 0 (the process group), a negative pid (a group, -1: every process), `$PPID`, `$$`,
+    and any word it cannot read (`$(pgrep ...)`, `$x`, a glob), or targets from stdin
+    (`pgrep x | xargs kill`)"""
+    if tail_opaque:
+        return Refusal("signal_sender", "kill with targets the guard cannot read")
+    if args and not args[0].opaque and (args[0].text in ("-l", "-L", "--list", "--help")
+                                        or args[0].text.startswith("-l")):
+        return None  # lists signal names
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w.opaque:
+            break
+        if w.text == "--":
+            i += 1
+            break
+        if w.text in ("-s", "-n", "--signal"):
+            i += 2
+            continue
+        if i == 0 and w.text.startswith("-") and len(w.text) > 1:
+            i += 1  # the signal: `-9`, `-KILL`, `-SIGTERM`, `-s9`
+            continue
+        break
+    pids: list[int] = []
+    for w in args[i:]:
+        if w.raw in _KILL_LAST:
+            continue
+        if w.opaque or w.glob:
+            return Refusal("signal_sender", f"kill {w.raw}: a target the guard cannot read")
+        t = w.text
+        if _KILL_JOB.fullmatch(t):
+            continue
+        if re.fullmatch(r"[1-9]\d*", t) and int(t) > 1:
+            pids.append(int(t))
+            continue
+        return Refusal("signal_sender", f"kill {w.raw}")
+    if pids:
+        outside = _first_outside(pids)
+        if outside is not None:
+            return Refusal("signal_sender", f"kill {outside}: not a process this session "
+                           "started")
+    return None
+
+
+#: Where `ps` is: absolute paths only, never the hook's PATH (the hook runs in the session's
+#: tree, and a relative PATH entry would let the session plant a `ps`). macOS has `/bin/ps`;
+#: Linux has `/bin/ps` (procps, or `/bin` a link to `/usr/bin`) or `/usr/bin/ps`
+PS_PATHS = ("/bin/ps", "/usr/bin/ps")
+
+
+def _ps() -> str | None:
+    return next((p for p in PS_PATHS if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+@_fail_closed
+def _process_table() -> dict[int, tuple[int, str]] | None:
+    """pid: (parent pid, command line) of every process, from one `ps` run. `-ww`: procps
+    cuts the command at `$COLUMNS` without it, and the hook-run marker could be cut off"""
+    ps = _ps()
+    if ps is None:
+        return None
+    try:
+        out = subprocess.run([ps, "-ww", "-A", "-o", "pid=,ppid=,command="],
+                             capture_output=True, text=True, timeout=3,
+                             stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table: dict[int, tuple[int, str]] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return table or None
+
+
+#: A hook command line: a process running one, or the shell that wraps it, is never a target.
+#: Every vendor's hook verb: `cluster hook` (Claude), `cluster agy-hook` and any later
+#: `cluster <vendor>-hook` (the vendor facts carry no hook command, so the verb's shape)
+_HOOK_LINE = re.compile(r"(?:^|[\s/])cluster\s+(?:[a-z][a-z0-9]*-)?hook\b|"
+                        r"CLUSTER_HOOK_ALLOW_EXIT")
+
+
+def _program_name(command_line: str) -> str:
+    return posixpath.basename(command_line.split(None, 1)[0]) if command_line.strip() else ""
+
+
+#: Between the hook and its session's CLI: the shell that runs the hook command, and the hook's
+#: own interpreter
+_HOOK_RUNNERS = re.compile(r"-?(?:sh|bash|zsh|dash|ksh|fish|python[\d.]*|cluster|uv)",
+                           re.I)
+
+
+@_fail_closed
+def session_root(table: dict[int, tuple[int, str]]) -> tuple[int, set[int]] | None:
+    """The session's CLI process (the first ancestor of this hook process that is neither a
+    shell nor the hook's interpreter) and the hook's own ancestry up to it; None when unknown.
+    None too when the guard runs in no hook process: a holder's in-process gate (agy's
+    permission answer, Codex's approval answer) is not under the CLI, so its ancestors name
+    no session (under a terminal, every process of that terminal would pass)"""
+    pid = os.getpid()
+    if not _HOOK_LINE.search(table.get(pid, (0, ""))[1]):
+        return None
+    chain = {pid}
+    for _ in range(32):
+        parent = table.get(pid, (0, ""))[0]
+        if parent <= 1:
+            return None
+        chain.add(parent)
+        if not _HOOK_RUNNERS.fullmatch(_program_name(table.get(parent, (0, ""))[1])):
+            return parent, chain
+        pid = parent
+    return None
+
+
+@_fail_closed
+def _first_outside(pids: list[int]) -> int | None:
+    """The first of `pids` this session did not start (`_session_started`), from one process
+    snapshot for them all; None when it started every one"""
+    table = _process_table()
+    found = session_root(table) if table is not None else None
+    for pid in pids:
+        if table is None or found is None or not _started(pid, table, found):
+            return pid
+    return None
+
+
+@_fail_closed
+def _session_started(pid: int) -> bool:
+    """Whether `pid` is a descendant of the session's CLI process, and none of the hook's own
+    ancestors (the CLI, the shell running the hook) nor another hook run (a parallel call)"""
+    return _first_outside([pid]) is None
+
+
+def _started(pid: int, table: dict[int, tuple[int, str]],
+             found: tuple[int, set[int]]) -> bool:
+    if pid not in table:
+        return False
+    root, own = found
+    if pid in own:
+        return False
+    for _ in range(256):
+        if _HOOK_LINE.search(table.get(pid, (0, ""))[1]):
+            return False
+        pid = table.get(pid, (0, ""))[0]
+        if pid == root:
+            return True
+        if pid <= 1:
+            return False
+    return False
+
+
+def _plain(w: Word) -> bool:
+    """A word the shell passes as written, its quotes removed: no glob, no brace expansion,
+    no array elements, no expansion of any kind. An option allowlist judges a word as
+    written, so only a plain word can be judged: `*` or `{--pre=sh,x}` may become an option
+    (a file named `--pre=sh` in the tree), a variable any word"""
+    return (not w.opaque and not w.glob and not w.elements and w.live == ""
+            and not brace_expansion(w.raw))
+
+
+def _word_has_dollar_quote(raw: str) -> bool:
+    """Whether a single shell word's source `raw` uses unquoted `$'...'` or `$"..."` (including
+    inside `$(...)` or backticks in double quotes; `raw` has no comments or heredoc bodies)"""
+    i, n = 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            end = raw.find("'", i + 1)
+            i = n if end < 0 else end + 1
+        elif c == '"':
+            i += 1
+            while i < n and raw[i] != '"':
+                if raw[i] == "\\":
+                    i += 2
+                elif raw.startswith("$(", i):
+                    depth, j = 0, i + 1
+                    while j < n:
+                        if raw[j] == "\\":
+                            j += 2
+                            continue
+                        if raw[j] == "'":
+                            end = raw.find("'", j + 1)
+                            j = n if end < 0 else end + 1
+                            continue
+                        if raw[j] == '"':
+                            j += 1
+                            while j < n and raw[j] != '"':
+                                j += 2 if raw[j] == "\\" else 1
+                            j += 1
+                            continue
+                        depth += (raw[j] == "(") - (raw[j] == ")")
+                        if depth == 0:
+                            break
+                        j += 1
+                    if _word_has_dollar_quote(raw[i + 2:j]):
+                        return True
+                    i = j + 1
+                elif raw[i] == "`":
+                    j = i + 1
+                    while j < n and raw[j] != "`":
+                        j += 2 if raw[j] == "\\" else 1
+                    if _word_has_dollar_quote(raw[i + 1:j]):
+                        return True
+                    i = j + 1
+                else:
+                    i += 1
+            i += 1
+        elif c == "$" and i + 1 < n and raw[i + 1] in ("'", '"'):
+            return True
+        else:
+            i += 1
+    return False
+
+
+def _parsed_has_dollar_quote(commands: list[Command], src: str, seeds: Mapping[str, str],
+                             untracked: frozenset[str]) -> bool:
+    """Whether any parsed word in `commands` used `$'...'` (ANSI-C quoting) or `$"..."` (locale
+    translation), including `\\<newline>` between `$` and the quote. Operates on
+    `hook_shell.parse`'s isolated words so comments, heredoc bodies, and double-quoted `$(...)`
+    can never desynchronize quote parity"""
+    if re.search(r"\$(?:\\\n)+['\"]", src):
+        return True
+    if "$'" not in src and '$"' not in src:
+        return False
+    local_vars = {k: v for k, v in seeds.items() if k not in untracked}
+    for cmd in commands:
+        for w in [*cmd.words, *(r.target for r in cmd.redirects)]:
+            if (not w.raw and w.text) or _word_has_dollar_quote(w.raw):
+                return True
+            if w.raw.startswith('"') and f"${w.raw}" in src:
+                return True
+            if w.raw and not w.elements:
+                # `hook_shell` sets `word_start` after a leading `$'...'` segment, so `w.raw`
+                # drops that prefix and no longer re-parses to `w.text`
+                try:
+                    reparsed = parse(w.raw, local_vars, untracked)
+                except (ParseError, ZshSyntax):
+                    return True
+                if (len(reparsed.commands) != 1 or len(reparsed.commands[0].words) != 1
+                        or reparsed.commands[0].words[0].text != w.text):
+                    return True
+        if cmd.words and all(assignment(w.text) for w in cmd.words):
+            for w in cmd.words:
+                name, value = assignment(w.text) or ("", "")
+                if OPAQUE in value or name in untracked:
+                    local_vars.pop(name, None)
+                else:
+                    local_vars[name] = value
+    return False
+
+
+_ENV_S_MAP = {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v", "_": " ",
+              "#": "#", "$": "$", "'": "'", '"': '"', "\\": "\\"}
+
+
+def _split_env_s(s: str) -> list[Word] | None:
+    """Split BSD/GNU `env -S` string `s` into its argv words, decoding `\\n`, `\\"`, `\\'`,
+    `\\_`, `\\c` and marking `${...}` as OPAQUE; None on an unclosed quote or `${`"""
+    words: list[Word] = []
+    buf: list[str] = []
+    started = False
+    i, n = 0, len(s)
+
+    def flush() -> None:
+        nonlocal started
+        if started:
+            text = "".join(buf)
+            raw = text if OPAQUE in text else "'" + text.replace("'", "'\"'\"'") + "'"
+            words.append(Word(text, raw, live="" if OPAQUE not in text else None))
+            buf.clear()
+            started = False
+
+    while i < n:
+        c = s[i]
+        if c in " \t\n\r\f\v":
+            flush()
+            i += 1
+        elif c == "#" and not started:
+            break
+        elif c == "'":
+            started = True
+            i += 1
+            while i < n and s[i] != "'":
+                if s[i] == "\\" and i + 1 < n and s[i + 1] in ("'", "\\"):
+                    buf.append(s[i + 1])
+                    i += 2
+                else:
+                    buf.append(s[i])
+                    i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif c == '"':
+            started = True
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\" and i + 1 < n:
+                    e = s[i + 1]
+                    if e == "c":
+                        flush()
+                        return words
+                    buf.append(_ENV_S_MAP.get(e, e))
+                    i += 2
+                elif s.startswith("${", i):
+                    end = s.find("}", i + 2)
+                    if end < 0:
+                        return None
+                    buf.append(OPAQUE)
+                    i = end + 1
+                else:
+                    buf.append(s[i])
+                    i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            e = s[i + 1]
+            if e == "_":
+                flush()
+            elif e == "c":
+                flush()
+                return words
+            else:
+                started = True
+                buf.append(_ENV_S_MAP.get(e, e))
+            i += 2
+        elif s.startswith("${", i):
+            end = s.find("}", i + 2)
+            if end < 0:
+                return None
+            started = True
+            buf.append(OPAQUE)
+            i = end + 1
+        else:
+            started = True
+            buf.append(c)
+            i += 1
+    flush()
+    return words
+
+
+def _xargs_placeholders(opts: list[Word]) -> list[str]:
+    """Replacement placeholder strings active on `xargs` (`-I`, `-J`, `-i`, `--replace`,
+    including bundled short flags such as `-0I`)"""
+    short_takes = {o[1] for o in _WRAPPERS["xargs"] if len(o) == 2 and o.startswith("-")}
+    out: list[str] = []
+    i = 0
+    while i < len(opts):
+        t = opts[i].text
+        short = _short_arg_opt(t, short_takes)
+        if short is not None:
+            ch, val = short
+            if ch in ("I", "J"):
+                tok = val if val is not None else (opts[i + 1].text if i + 1 < len(opts) else "")
+                if tok:
+                    out.append(tok)
+            i += 2 if val is None else 1
+            continue
+        if t == "-i":
+            out.append("{}")
+        elif t.startswith("-") and not t.startswith("--") and "i" in t[1:]:
+            after = t[t.index("i") + 1:]
+            out.append(after or "{}")
+        elif _abbrev_of(t, ("--replace",)) == "--replace":
+            out.append((t.split("=", 1)[1] or "{}") if "=" in t else "{}")
+        i += 1
+    return out
+
+
+def _text_arg(prog: str, args: list[Word], j: int) -> bool:
+    """`args[j]` is the bare word naming a vendor CLI (`agy`, `codex`) where the unknown
+    program `prog` reads it as text, by that vendor's `harness.VendorFacts.text_args`
+    (`pytest -k agy`): the only place an unknown program's CLI word is not run. Fail closed:
+    a list of the programs that run it could never be whole"""
+    w = args[j]
+    facts = None if w.opaque else harness.VENDOR_FACTS.get(_fold(w.text))
+    if facts is None or not facts.text_args:
+        return False
+    if not all(_plain(a) for a in args):
+        return False  # `make * agy`: a file named `SHELL=agy` makes make run it
+    options = dict(facts.text_args).get(prog, ())
+    return "" in options or (j > 0 and args[j - 1].text in options)
+
+
+def _module_rule(module: str) -> Refusal | None:
+    """A module `python -m` must not run: `cluster`, `jarvis`, an attach tool or debugger"""
+    name = module.split(".")[0].replace("-", "_").casefold()
+    if name == "cluster":
+        return Refusal("cluster_not_simple", f"python -m {module}")
+    if name == "jarvis":
+        return Refusal("jarvis")
+    if name in _ATTACH_MODULES:
+        # attaches to a running process or runs a debugger's command language (pdb: `-p` on
+        # Python 3.14, stdin, `.pdbrc`)
+        return Refusal("process_attach", f"python -m {module}")
+    return None
+
+
+#: Programs that fetch and run a tool named by a package spec, where a URL or VCS spec is
+#: refused on top of the name check every program's later words get
+_LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "npm", "yarn"})
+
+
+def _spec_name(text: str, launcher: bool) -> str | None:
+    """A later word as the tool a package spec names: the leading name, casefolded, `_` and
+    `.` read as `-`. After a launcher any word (and an `--opt=` value) gives its leading name,
+    and OPAQUE when no plain name can be read from it: an aliased or bare-`@` npm spec, a
+    `npm:`/`github:`/`file:`/URL/VCS form, a tarball. After any other program only a word whose
+    name is followed by a spec (`@`, `[`, `(`, `==`, `;`, `,`...) or by nothing is read
+    (`pnpx memray@1`, `poetry run Py_Spy`; not `gdb.sh`, `perf/x.py`). A scoped npm name
+    (`@scope/name`) gives the name after the scope"""
+    value = (text.split("=", 1)[1] if launcher and text.startswith("--") and "=" in text
+             else text)
+    if launcher:
+        # a scoped npm name (`@types/node`, `@scope/x@1`) is judged by the name after the scope
+        value = re.sub(r"^\s*@[A-Za-z0-9._-]+/(?=[A-Za-z0-9._-])", "", value)
+    if launcher and re.search(
+            r"^\s*@|(?:^|@)\s*(?:[a-z]+\+)?(?:npm|github|gitlab|bitbucket|gist|file|link|"
+            r"workspace|git|https?|ssh):|://|\.t(?:ar\.)?gz$", value, re.I):
+        return OPAQUE
+    if re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*=(?!=)", value):
+        return None  # an environment assignment (`uv run GIT_DIR=x git`): judged as one
+    m = re.match(r"\s*([A-Za-z0-9._-]+)" + ("" if launcher else r"(?=$|==|[@\[(<>~!;,])"), value)
+    if not m:
+        return None
+    name = m.group(1).casefold().replace("_", "-")
+    dotted = name.replace(".", "-")
+    # `.` is `-` in a package name (`Py.Spy`), but only to reach a listed name: a file name
+    # (`gdb.sh`) is no debugger family
+    name = dotted if dotted in _GUARDED_PROGRAMS else name
+    # `_` read as `-` must not make a `git-` program of another word (`GIT_LFS`)
+    return None if name.startswith("git-") and "_" in m.group(1) else name
+
+
 def _guarded_program(text: str) -> bool:
     if OPAQUE in text:
         return False
     text = _fold(text)
     b = posixpath.basename(text)
-    return (b in _GUARDED_PROGRAMS or b.startswith("git-") or "claude/versions/" in text
-            or "@anthropic-ai/claude-code" in text)
+    return (b in _GUARDED_PROGRAMS or _attach_program(b) or b.startswith("git-")
+            or "claude/versions/" in text or "@anthropic-ai/claude-code" in text)
 
 
 _RULED = (_WRITERS_ALL | _WRITERS_LAST | (_SHELLS - {".", "source"}) | _HTTP | _RECURSIVE
@@ -1419,62 +2815,545 @@ def _ruled_program(text: str) -> bool:
 
 
 _ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|0?[0-7]{1,3}"
-                     r"|[abefnrtv\\'\"])")
+                     r"|[abcefnrtv\\'\"])")
+#: Bash `echo -e`, zsh `echo`/`echo -e`, and POSIX `printf %b` require a leading `0` on octal
+_OCTAL_ZERO_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|"
+                                r"0[0-7]{1,3}|[abcefnrtv\\'\"])")
+#: In a `printf` format string, octal escapes take at most 3 digits (`\0120` is `\n` + `0`),
+#: and zsh builtin `printf` treats `\c` as early-stop (refused via `stopped` in `_printf`)
+_PRINTF_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}"
+                            r"|[abcefnrtv\\'\"])")
 _SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r": "\r",
                    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"'}
 
 
-def decode_escapes(text: str) -> str:
-    """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`"""
-    def one(m: re.Match[str]) -> str:
+def _decode_escapes_inner(text: str, *, printf_fmt: bool = False,
+                          octal_zero: bool = False) -> tuple[str, bool]:
+    """Decode printf / `echo -e` escapes into (text, stopped_by_backslash_c). Octal wraps mod
+    256 (matching `ansi_c` and POSIX/bash/zsh `printf`), and NUL or raw non-ASCII bytes
+    (`>= 0x80`) or invalid `\\u`/`\\U` code points become `OPAQUE`"""
+    rx = _PRINTF_ESCAPE if printf_fmt else (_OCTAL_ZERO_ESCAPE if octal_zero else _ESCAPE)
+    out: list[str] = []
+    pos = 0
+    stopped = False
+    for m in rx.finditer(text):
+        if m.start() > pos:
+            out.append(text[pos:m.start()])
         e = m.group(1)
-        if e[0] in "xuU":
-            return chr(int(e[1:], 16))
-        if e[0] in "01234567":
-            return chr(int(e, 8) & 0x10FFFF)
-        return _SIMPLE_ESCAPES[e]
-    return _ESCAPE.sub(one, text)
+        if e == "c":
+            stopped = True
+            pos = len(text)
+            break
+        if e[0] == "x":
+            v = int(e[1:], 16)
+            out.append(chr(v) if 0 < v < 0x80 else OPAQUE)
+        elif e[0] in "uU":
+            v = int(e[1:], 16)
+            out.append(chr(v) if 0 < v <= 0x10FFFF and not (0xD800 <= v <= 0xDFFF) else OPAQUE)
+        elif e[0] in "01234567":
+            v = int(e, 8) & 0xFF
+            out.append(chr(v) if 0 < v < 0x80 else OPAQUE)
+        else:
+            out.append(_SIMPLE_ESCAPES[e])
+        pos = m.end()
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out), stopped
 
 
-def _printf(fmt: str, args: list[str]) -> str:
-    out, k = [], 0
-    for piece in re.split(r"(%[-+ #0-9.]*[sdbqcixXu%])", decode_escapes(fmt)):
-        if piece.startswith("%") and len(piece) > 1:
-            if piece == "%%":
+def decode_escapes(text: str, *, printf_fmt: bool = False) -> str:
+    """What printf, `echo -e` and `$'...'` make of `\\x67`, `\\165`, `\\u0067`, `\\n`: octal
+    wraps mod 256, and NUL or raw non-ASCII bytes (`>= 0x80`) become `OPAQUE`"""
+    return _decode_escapes_inner(text, printf_fmt=printf_fmt)[0]
+
+
+_FMT_SPEC = re.compile(r"%(%|([-+ #0]*)(\*|\d*)(?:\.(\*|\d*))?([sdbqcixXu])|.)")
+
+
+def _parse_printf_int(value: str) -> int | None:
+    """POSIX `printf` integer argument: decimal, `0`-octal, `0x`-hex, or `'c`/`\"c` char code"""
+    s = value.strip()
+    if not s:
+        return 0
+    if len(s) >= 2 and s[0] in ("'", '"'):
+        return ord(s[1])
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+_MAX_PRINTF_OUT = 65536
+
+
+def _printf(fmt: str, args: list[str], *, octal_zero: bool = True) -> str | None:
+    """What `printf fmt args...` prints, repeating `fmt` for excess args and modelling field
+    widths, `%c`, `%q`, `%.Ns`, `%b` `\\c` stop, and integer `%d`/`%i`/`%u`/`%x`/`%X`; None on
+    dynamic `*`, positional `%n$`, `\\c` in format, precision on `%b`/`%c`/`%q`, control chars
+    in `%q`, unsupported `%` specifiers, or output exceeding `_MAX_PRINTF_OUT`"""
+    decoded, fmt_stopped = _decode_escapes_inner(fmt, printf_fmt=True)
+    if fmt_stopped or OPAQUE in decoded or re.search(r"%[1-9]\d*\$", decoded):
+        return None
+    matches = list(_FMT_SPEC.finditer(decoded))
+    has_conv = any(m.group(1) != "%" for m in matches)
+    out: list[str] = []
+    total_len = 0
+    k = 0
+    while True:
+        start_k = k
+        pos = 0
+        stopped = False
+        for m in matches:
+            if m.start() > pos:
+                chunk = decoded[pos:m.start()]
+                total_len += len(chunk)
+                if total_len > _MAX_PRINTF_OUT:
+                    return None
+                out.append(chunk)
+            pos = m.end()
+            if m.group(1) == "%":
+                total_len += 1
+                if total_len > _MAX_PRINTF_OUT:
+                    return None
                 out.append("%")
                 continue
+            conv = m.group(5)
+            if conv is None or m.group(3) == "*" or m.group(4) == "*":
+                return None  # unknown specifier or dynamic `*` width/precision
+            flags = m.group(2) or ""
+            w_str, p_str = m.group(3), m.group(4)
+            if w_str and (len(w_str) > 6 or int(w_str) > _MAX_PRINTF_OUT):
+                return None
+            if p_str and (len(p_str) > 6 or int(p_str) > _MAX_PRINTF_OUT):
+                return None
+            width = int(w_str) if w_str else 0
+            prec = (int(p_str) if p_str else 0) if p_str is not None else None
             value = args[k] if k < len(args) else ""
             k += 1
-            out.append(decode_escapes(value) if piece.endswith("b") else value)
-        else:
-            out.append(piece)
+            if conv == "b":
+                if prec is not None:
+                    return None  # bash/zsh ignore precision on %b
+                val, stopped = _decode_escapes_inner(value, octal_zero=octal_zero)
+                if OPAQUE in val:
+                    return None
+            elif conv == "s":
+                val = value[:prec] if prec is not None else value
+            elif conv == "c":
+                if prec is not None:
+                    return None  # POSIX/bash/zsh ignore precision on %c
+                val = value[:1]
+            elif conv == "q":
+                if prec is not None or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                    return None  # bash/zsh use ANSI-C `$'...'` for control chars in %q
+                val = (re.sub(r"([^A-Za-z0-9_@%+=:,./-])", r"\\\1", value)
+                       if value else "''")
+            else:
+                num = _parse_printf_int(value)
+                if num is None:
+                    return None
+                if conv == "u" and num < 0:
+                    num &= (1 << 64) - 1
+                neg = num < 0 and conv in ("d", "i")
+                sign = "-" if neg else ("+" if "+" in flags else (" " if " " in flags else ""))
+                mag = abs(num) if conv in ("d", "i") else (num & ((1 << 64) - 1))
+                prefix = ""
+                if "#" in flags and mag != 0 and conv in ("x", "X"):
+                    prefix = "0x" if conv == "x" else "0X"
+                digits = f"{mag:x}" if conv == "x" else (f"{mag:X}" if conv == "X" else f"{mag:d}")
+                if prec is not None:
+                    digits = "" if prec == 0 and mag == 0 else digits.zfill(prec)
+                if "0" in flags and "-" not in flags and prec is None and width > len(
+                        sign) + len(prefix) + len(digits):
+                    digits = digits.zfill(width - len(sign) - len(prefix))
+                val = sign + prefix + digits
+            if width > len(val):
+                val = val.ljust(width) if "-" in flags else val.rjust(width)
+            total_len += len(val)
+            if total_len > _MAX_PRINTF_OUT:
+                return None
+            out.append(val)
+            if stopped:
+                return "".join(out)
+        if pos < len(decoded):
+            chunk = decoded[pos:]
+            total_len += len(chunk)
+            if total_len > _MAX_PRINTF_OUT:
+                return None
+            out.append(chunk)
+        if not has_conv or k >= len(args) or k == start_k:
+            break
     return "".join(out)
 
 
-def _printed(cmd: Command) -> str | None:
-    """The literal text `cmd` prints, decoded; None when it is not a literal printer"""
-    words = cmd.words
+_NON_RUNNERS = _DATA | frozenset({"pytest", "unittest", "vitest", "jest", "mocha"})
+_BRACE_FD = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]+\])?\}")
+
+
+def _is_brace_fd(w: Word, line_flat: str) -> bool:
+    """`{fd}>/dev/null` / `{fd}</tmp/p`: bash 4.1+/zsh fd-variable prefix left in `cmd.words`"""
+    return (not w.opaque and w.raw == w.text and bool(_BRACE_FD.fullmatch(w.text))
+            and bool(re.search(re.escape(w.raw) + r"[<>]", line_flat)))
+
+
+def _glob_program(text: str, ctx: Context) -> bool:
+    """True when a globbed word's basename pattern can match a guarded, shell, wrapper,
+    interpreter, writer, or patch program (so `/bin/s?` and `/usr/local/bin/apply_patc?` are
+    inspected while `tests/*.py` and `tests/test_*.py` are not)"""
+    base = _fold(posixpath.basename(text))
+    if not base or base in ("[", "[["):
+        return False
+    # bash/zsh accept `[^...]` for negated character classes; Python `fnmatch` uses `[!...]`
+    pat = base.replace("[^", "[!")
+    targets = (*ctx.patch_programs, *_SHELLS, *_WRAPPERS, *_CHANGES_DIR,
+               *_WRITERS_ALL, *_WRITERS_LAST, *_RECURSIVE, *_HTTP,
+               "git", "gh", "cluster", "eval", "jarvis", "claude", "codex", "agy", "antigravity",
+               "python", "python3", "perl", "ruby", "node", "nodejs", "bun", "deno", "php",
+               "lua", "awk", "gawk", "mawk", "osascript")
+    return any(fnmatch.fnmatchcase(_fold(t), pat) for t in targets)
+
+
+def _skip_parens(s: str, i: int) -> int:
+    """Given `s[i] == '('`, return index just after its matching `)` (or `len(s)` if unclosed)"""
+    depth, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            end = s.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\":
+                    i += 2
+                elif s.startswith("$(", i):
+                    i = _skip_parens(s, i + 1)
+                elif s[i] == "`":
+                    i += 1
+                    while i < n and s[i] != "`":
+                        i += 2 if s[i] == "\\" else 1
+                    i += 1
+                else:
+                    i += 1
+            i += 1
+            continue
+        if c == "`":
+            i += 1
+            while i < n and s[i] != "`":
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _heredoc_scan(src: str) -> tuple[bool, bool, bool]:
+    """Scan `src` while skipping here-document bodies by exact delimiter line (never `.replace`).
+    Returns `(bad_delim, has_nonstdin_fd, has_heredoc)`:
+    - `bad_delim`: a here-document delimiter uses `$'...'`, `$"..."`, `$(...)`, `${...}`, or
+      backticks (including across `\\<newline>`), which bash/zsh/dash treat inconsistently.
+    - `has_nonstdin_fd`: a here-document targets a non-zero or brace-variable fd (`3<<`, `{fd}<<`).
+    - `has_heredoc`: `src` declares at least one here-document (including on compound commands)."""
+    bad_delim = False
+    has_nonstdin_fd = False
+    has_heredoc = False
+    pending: list[tuple[str, bool]] = []
+    i, n = 0, len(src)
+    at_word_start = True
+    word_start = 0
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            i += 1
+            while pending:
+                delim, strip_tabs = pending.pop(0)
+                while i < n:
+                    end = src.find("\n", i)
+                    line = src[i:] if end < 0 else src[i:end]
+                    i = n if end < 0 else end + 1
+                    if (line.lstrip("\t") if strip_tabs else line) == delim:
+                        break
+            at_word_start = True
+            word_start = i
+            continue
+        if c == "\\" and i + 1 < n and src[i + 1] == "\n":
+            i += 2
+            continue
+        if c in " \t":
+            at_word_start = True
+            i += 1
+            word_start = i
+            continue
+        if c == "#" and at_word_start:
+            end = src.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if c == "\\":
+            at_word_start = False
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and src[i + 1] == "'":
+            at_word_start = False
+            i += 2
+            while i < n and src[i] != "'":
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "$" and i + 1 < n and src[i + 1] == "(":
+            at_word_start = False
+            i = _skip_parens(src, i + 1)
+            continue
+        if c == "`":
+            at_word_start = False
+            i += 1
+            while i < n and src[i] != "`":
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "'":
+            at_word_start = False
+            end = src.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if c == '"':
+            at_word_start = False
+            i += 1
+            while i < n and src[i] != '"':
+                if src[i] == "\\":
+                    i += 2
+                elif src.startswith("$(", i):
+                    i = _skip_parens(src, i + 1)
+                elif src[i] == "`":
+                    i += 1
+                    while i < n and src[i] != "`":
+                        i += 2 if src[i] == "\\" else 1
+                    i += 1
+                else:
+                    i += 1
+            i += 1
+            continue
+        if c == "<" and src.startswith("<<<", i):
+            i += 3
+            at_word_start = True
+            word_start = i
+            continue
+        if c == "<" and src.startswith("<<", i):
+            has_heredoc = True
+            if not at_word_start:
+                prefix = src[word_start:i].replace("\\\n", "")
+                if (prefix.isdigit() and int(prefix) != 0) or _BRACE_FD.fullmatch(prefix):
+                    has_nonstdin_fd = True
+            strip_tabs = src.startswith("<<-", i)
+            i += 3 if strip_tabs else 2
+            while i < n:
+                if src[i] in " \t":
+                    i += 1
+                elif src.startswith("\\\n", i):
+                    i += 2
+                else:
+                    break
+            delim_chars: list[str] = []
+            while i < n and src[i] not in " \t\n;&|()<>":
+                dc = src[i]
+                if dc == "\\" and i + 1 < n and src[i + 1] == "\n":
+                    i += 2
+                    continue
+                if dc == "\\":
+                    if i + 1 < n:
+                        delim_chars.append(src[i + 1])
+                    i += 2
+                    continue
+                if dc == "'":
+                    end = src.find("'", i + 1)
+                    if end < 0:
+                        delim_chars.append(src[i + 1:])
+                        i = n
+                    else:
+                        delim_chars.append(src[i + 1:end])
+                        i = end + 1
+                    continue
+                if dc == '"':
+                    i += 1
+                    while i < n and src[i] != '"':
+                        if src[i] == "\\":
+                            if i + 1 < n and src[i + 1] == "\n":
+                                i += 2
+                            elif i + 1 < n and src[i + 1] in '$`"\\':
+                                delim_chars.append(src[i + 1])
+                                i += 2
+                            else:
+                                delim_chars.append(src[i:i + 2])
+                                i += 2
+                        elif src[i] == "`" or src.startswith(("$(", "${"), i):
+                            bad_delim = True
+                            delim_chars.append(src[i])
+                            i += 1
+                        else:
+                            delim_chars.append(src[i])
+                            i += 1
+                    i += 1
+                    continue
+                if dc == "`":
+                    bad_delim = True
+                elif dc == "$":
+                    k = i + 1
+                    while src.startswith("\\\n", k):
+                        k += 2
+                    if k < n and src[k] in ("'", '"', "(", "{"):
+                        bad_delim = True
+                        if src[k] == "'":
+                            i = k + 1
+                            while i < n and src[i] != "'":
+                                i += 2 if src[i] == "\\" else 1
+                            i += 1
+                            continue
+                        if src[k] == '"':
+                            i = k + 1
+                            while i < n and src[i] != '"':
+                                i += 2 if src[i] == "\\" else 1
+                            i += 1
+                            continue
+                delim_chars.append(dc)
+                i += 1
+            pending.append(("".join(delim_chars), strip_tabs))
+            at_word_start = True
+            word_start = i
+            continue
+        if c in ";&|()<>":
+            at_word_start = True
+            i += 1
+            word_start = i
+            continue
+        if at_word_start:
+            word_start = i
+            at_word_start = False
+        i += 1
+    return bad_delim, has_nonstdin_fd, has_heredoc
+
+
+def _strip_substitutions(text: str) -> str:
+    """Return `text` with every `$(...)`, `<(...)`, `>(...)`, and backtick substitution removed"""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith(("$(", "<(", ">("), i):
+            i = _skip_parens(text, i + 1)
+        elif text[i] == "`":
+            end = text.find("`", i + 1)
+            while end > 0 and text[end - 1] == "\\":
+                end = text.find("`", end + 1)
+            i = n if end < 0 else end + 1
+        elif text[i] == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _has_opaque_head(text: str) -> bool:
+    """True when `text` fails to parse or contains a command whose program word is opaque"""
+    try:
+        parsed = parse(text, {}, frozenset())
+    except (ParseError, ZshSyntax):
+        return True
+    for cmd in parsed.commands:
+        words = cmd.words
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if not w.opaque and w.text in _RESERVED and i < len(words) - 1:
+                i += 1
+                continue
+            if assignment(w.text) or (_assigned(w.text) if not w.opaque else None):
+                i += 1
+                continue
+            break
+        if i < len(words) and words[i].opaque:
+            return True
+    return False
+
+
+def _printed_variants(cmd: Command, line_src: str = "") -> list[str] | None:
+    """Every literal text `cmd` may print (bash vs zsh `echo` default escapes when neither `-e`
+    nor `-E` is given); None when `cmd` is not a literal printer"""
+    line_flat = line_src.replace("\\\n", "")
+    words = ([w for w in cmd.words if not _is_brace_fd(w, line_flat)]
+             if (cmd.redirects or cmd.heredocs) and line_flat else cmd.words)
     if not words or any(OPAQUE in w.text for w in words):
         return None
-    if any(r.op not in ("<<", "<<-", ">", ">>", "2>", "2>&1", ">&") and r.op in (
-            "<", "<&", "<<<") for r in cmd.redirects):
+    if any(r.op in ("<", "<&", "<<<", "<>") for r in cmd.redirects):
         return None
+    has_out_redir = any(r.op in WRITE_REDIRECTS or r.op == ">&" for r in cmd.redirects)
     prog = posixpath.basename(words[0].text)
     args = [w.text for w in words[1:]]
+    result: list[str] | None = None
     if prog == "echo":
-        escapes = False
+        escapes: bool | None = None
+        newline = True
         while args and re.fullmatch(r"-[neE]+", args[0]):
-            escapes = escapes or ("e" in args[0] and "E" not in args[0])
+            for ch in args[0][1:]:
+                if ch == "n":
+                    newline = False
+                elif ch == "e":
+                    escapes = True
+                elif ch == "E":
+                    escapes = False
             args = args[1:]
-        text = " ".join(args)
-        return decode_escapes(text) if escapes else text
-    if prog == "printf":
+        nl = "\n" if newline else ""
+        # zsh `echo` consumes a lone `-` option-end token; bash prints it literally
+        arg_lists = [args[1:], args] if args[:1] == ["-"] else [args]
+        out_vars: list[str] = []
+        for a in arg_lists:
+            text = " ".join(a)
+            if escapes is True:
+                for oz in (True, False):
+                    dec, stopped = _decode_escapes_inner(text, octal_zero=oz)
+                    out_vars.append(dec + ("" if stopped else nl))
+            elif escapes is False or "\\" not in text:
+                out_vars.append(text + nl)
+            else:
+                # no `-e`/`-E`: zsh decodes escapes (`\0NNN`), bash prints literally
+                for oz in (True, False):
+                    dec, stopped = _decode_escapes_inner(text, octal_zero=oz)
+                    out_vars.append(dec + ("" if stopped else nl))
+                out_vars.append(text + nl)
+        result = list(dict.fromkeys(out_vars))
+    elif prog == "printf":
         if args[:1] == ["--"]:
             args = args[1:]
-        return _printf(args[0], args[1:]) if args else ""
-    if prog == "cat" and not args and cmd.heredocs:
-        return "\n".join(cmd.heredocs)
-    return None
+        elif args and args[0].startswith("-") and args[0] != "-":
+            return None  # `printf -v VAR ...` (or any option): fail closed
+        if not args:
+            result = [""]
+        else:
+            p0 = _printf(args[0], args[1:], octal_zero=True)
+            p1 = _printf(args[0], args[1:], octal_zero=False)
+            if p0 is None or p1 is None:
+                return None
+            result = list(dict.fromkeys([p0, p1]))
+    elif prog == "cat" and not args and cmd.heredocs:
+        if any(r.op == ">&" for r in cmd.redirects):
+            return None
+        if len(cmd.heredocs) != 1 or len(cmd.heredoc_live) != 1 or cmd.heredoc_live[0] != "":
+            return None
+        _, nonstdin, _ = _heredoc_scan(line_src)
+        if nonstdin:
+            return None
+        result = [cmd.heredocs[0] + "\n"]
+    if result is None or any(OPAQUE in s for s in result):
+        return None
+    return list(dict.fromkeys(["", *result])) if has_out_redir else result
 
 
 _PRINT_SUB = re.compile(r"\$\((?:echo|printf)\s+(?:-n\s+)?(['\"]?)([\w./-]*)\1\s*\)"
@@ -1489,7 +3368,7 @@ def _printed_literal(raw: str) -> str | None:
     out = _PRINT_SUB.sub(lambda m: decode_escapes(
         m.group(2) if m.group(2) is not None else m.group(4)), raw)
     out = out.replace('"', "").replace("'", "")
-    return None if re.search(r"[$`\\]", out) else out
+    return None if OPAQUE in out or re.search(r"[$`\\]", out) else out
 
 
 def _option_values(args: list[Word], names: tuple[str, ...]) -> list[Word]:
@@ -1516,58 +3395,188 @@ class _Checker:
         self.cluster_calls: list[tuple[int, Command, bool]] = []  # depth, command, wrapped
         self.cdpath = ctx.cdpath or "CDPATH" in top_src
         self.line: list[Command] = []  # the commands of the line being checked
+        self.line_piped = False  # a pipe on that line: a command's stdin may be another's
+        self.line_seps: list[str] = []  # the operators between its commands
+        self.line_nested: list[str] = []  # its substitutions' bodies
+        # every name the lines being checked set: unseen in a body another shell or `eval`
+        # runs, unless the body sets it itself
+        self.line_sets: frozenset[str] = frozenset()
+        self.line_src: str = top_src  # the shell source of the line being checked
+        self.in_pipe: bool = False  # inside a line holding `|` or `|&` (zsh MULTIOS)
+        self.has_stdin_redir: bool = False  # ancestor/line redirects stdin (`<`/`<&`/`<>`/`>&`)
+        self.saw_dollar_quote: bool = False  # `$'...'` / `$"..."` seen in parsed words
+        self.uncertain_cwds: tuple[str, ...] = ()  # prior cwds still reachable after uncertain cd
+        self.from_generated: bool = False  # inside `env -S`, `xargs`, `sh <<EOF` or `produced`
+        self.untrusted_wrapper: bool = False  # behind an unknown outer program (`later_words`)
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
     # entry
 
-    def shell(self, src: str, cwd: str, depth: int) -> Refusal | None:
+    def shell(self, src: str, cwd: str, depth: int, enclosing: Parsed | None = None,
+              unseen: frozenset[str] = frozenset(), *,
+              must_parse: bool = True) -> Refusal | None:
         if depth > MAX_DEPTH:
             return Refusal("too_deep")
-        seeds = {**self.ctx.variables, "PWD": cwd}
+        # a substitution starts from the names its line holds: exactly, or unseen
+        seeds = {**self.ctx.variables, **(enclosing.names if enclosing else {}), "PWD": cwd}
+        hidden = (enclosing.hidden if enclosing else frozenset()) | unseen
         if OPAQUE in cwd:
             seeds.pop("PWD")
         refusal = self.assigned(src, seeds, cwd)  # parsed or not
         if refusal:
             return refusal
+        untracked = unstable_names(src, frozenset(seeds))
         try:
-            parsed = parse(src, seeds, unstable_names(src, frozenset(seeds)))
+            parsed = parse(src, seeds, untracked, hidden,
+                           enclosing.candidates if enclosing else frozenset())
         except ZshSyntax as e:
             return Refusal("zsh_syntax", str(e))
+        except UnclosedHeredoc as e:
+            return Refusal("heredoc_unclosed", str(e))
         except ParseError as e:
-            rule = mention_rule(src, self.ctx) or (
-                "cluster_not_simple" if re.search(r"\bcluster\b", src) else None)
+            rule = (mention_rule(src, self.ctx)
+                    or mention_rule(re.sub(r"['\"\\]", "", src), self.ctx)
+                    or ("cluster_not_simple" if re.search(r"\bcluster\b", src) else None))
+            if rule is None and self.ctx.patch_programs and (
+                    must_parse or "too many substitutions" in str(e)):
+                rule = "patch_unreadable"
             return Refusal(rule, f"unparsed: {e}") if rule else None
-        # substitutions first: what they run is named more precisely than the outer word
-        for body in parsed.nested:
-            refusal = self.shell(body, cwd, depth + 1)
-            if refusal:
-                return refusal
-        here = cwd
-        outer, self.line = self.line, parsed.commands
-        try:
-            for cmd in parsed.commands:
-                refusal, here = self.command(cmd, here, depth)
-                if refusal:
-                    return refusal
-        finally:
-            self.line = outer
+        # a `$'...'`, `$"..."`, unquoted/double-quoted `$` or backtick, or unquoted `~`
+        # here-document delimiter expands differently in `hook_shell` vs bash/zsh, closing early
+        # to expose smuggled commands; also detect compound-command heredocs (`( "$A$B" ) <<EOF`)
+        bad_delim, _, has_heredoc = _heredoc_scan(src) if "<<" in src else (False, False, False)
+        if bad_delim:
+            return Refusal("zsh_syntax", "an expanded or `$'...'` here-document delimiter")
+        refusal = self.judge(parsed, cwd, depth, src, seeds, untracked, has_heredoc)
+        if refusal:
+            return refusal
+        if parsed.choices:
+            # judged again with each value the line's plain-valued names can hold (at most
+            # MAX_COMBINATIONS lines): an added check only, the cluster calls counted once
+            calls = list(self.cluster_calls)
+            try:
+                for combo in itertools.product(*parsed.choices.values()):
+                    variant = parse(src, seeds, untracked, hidden,
+                                    enclosing.candidates if enclosing else frozenset(),
+                                    dict(zip(parsed.choices, combo, strict=True)))
+                    refusal = self.judge(variant, cwd, depth, src, seeds, untracked,
+                                         has_heredoc)
+                    if refusal:
+                        return refusal
+            finally:
+                self.cluster_calls = calls
         if depth == 0:
             return self.cluster_rule(parsed.simple, len(parsed.commands))
         return None
 
-    def text(self, text: str, cwd: str, depth: int, raw: str = "") -> Refusal | None:
+    def judge(self, parsed: Parsed, cwd: str, depth: int, src: str, seeds: dict[str, str],
+              untracked: frozenset[str], has_heredoc: bool) -> Refusal | None:
+        """One parse of a line: its substitutions, then its commands"""
+        # substitutions first: what they run is named more precisely than the outer word;
+        # the second pass only when the line adds a name: one pass each when it adds none
+        base = {**self.ctx.variables, "PWD": cwd}
+        adds = bool(parsed.hidden - _IMPLICIT or parsed.candidates) or any(
+            base.get(k) != v for k, v in parsed.names.items())
+        outer_dq = self.saw_dollar_quote
+        self.saw_dollar_quote = outer_dq or _parsed_has_dollar_quote(
+            parsed.commands, src, seeds, untracked)
+        try:
+            here = cwd
+            strict_and = (all(s == "&&" for s in parsed.separators)
+                          and not any(w.text in _RESERVED for c in parsed.commands
+                                      for w in c.words[:1]))
+            outer = (self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe,
+                     self.uncertain_cwds, self.line_piped, self.line_sets)
+            self.line, self.line_seps, self.line_nested, self.line_src = (
+                parsed.commands, parsed.separators, parsed.nested, src)
+            self.line_piped = any(sep.startswith("|") for sep in parsed.separators)
+            self.line_sets = self.line_sets | parsed.sets
+            self.in_pipe = self.in_pipe or any(s in ("|", "|&") for s in parsed.separators)
+            # sticky across nested `eval`/`self.shell` so `eval "exec < /tmp/p"; "$A$B"`,
+            # `( : "$( "$A$B" )" ) < /tmp/p`, and `( "$A$B" ) <<EOF` stay marked
+            self.has_stdin_redir = self.has_stdin_redir or has_heredoc or any(
+                bool(c.heredocs) or any(r.op in ("<", "<&", "<>", ">&", "<<<") for r in c.redirects)
+                for c in parsed.commands)
+            try:
+                for body in parsed.nested:
+                    # judged as on main, and again from the line's names: an added check only
+                    refusal = (self.shell(body, cwd, depth + 1)
+                               or (adds and self.shell(body, cwd, depth + 1, parsed)) or None)
+                    if refusal:
+                        return refusal
+                for cmd in parsed.commands:
+                    if here != cwd:
+                        # re-check substitutions inside `cmd` at the updated `cwd` after `cd`
+                        hd_live = [h for h, live in zip(cmd.heredoc_src, cmd.heredoc_live,
+                                                        strict=False) if live]
+                        raws = [*(w.raw for w in cmd.words),
+                                *(r.target.raw for r in cmd.redirects), *hd_live]
+                        for raw_piece in raws:
+                            try:
+                                subs = substitutions(raw_piece)
+                            except ParseError:
+                                subs = list(parsed.nested)
+                            for body in subs:
+                                refusal = (self.shell(body, here, depth + 1)
+                                           or (adds and self.shell(body, here, depth + 1,
+                                                                   parsed)) or None)
+                                if refusal:
+                                    return refusal
+                    prev_here = here
+                    refusal, here = self.command(cmd, here, depth)
+                    if refusal:
+                        return refusal
+                    if (here != prev_here and not strict_and
+                            and prev_here not in self.uncertain_cwds):
+                        self.uncertain_cwds = (*self.uncertain_cwds, prev_here)
+            finally:
+                (self.line, self.line_seps, self.line_nested, self.line_src, self.in_pipe,
+                 self.uncertain_cwds, self.line_piped, self.line_sets) = outer
+        finally:
+            self.saw_dollar_quote = outer_dq
+        return None
+
+    def text(self, text: str, cwd: str, depth: int, raw: str = "", *,
+             exec_shell: bool = False) -> Refusal | None:
         """A string some program runs as a command line"""
         if OPAQUE in text:
-            return self.generated(raw or text, cwd, depth)
-        return self.shell(text, cwd, depth + 1)
+            src_raw = raw or text
+            refusal = self.generated(src_raw, cwd, depth, exec_shell=exec_shell)
+            if refusal:
+                return refusal
+            if exec_shell and self.ctx.patch_programs:
+                # check the command structure of opaque shell code (`sh -c "$A$B ..."`,
+                # `eval "$A$B ..."`, `sh -c "$A$B < /tmp/p"`) and refuse when a command's
+                # program word itself is opaque from an unverified parameter expansion
+                refusal = self.body(text, cwd, depth)
+                if refusal:
+                    return refusal
+                if "$" in _strip_substitutions(src_raw) and _has_opaque_head(text):
+                    return Refusal("generated_code", "opaque command in shell text")
+            return None
+        return self.body(text, cwd, depth, must_parse=exec_shell)
 
-    def generated(self, raw: str, cwd: str, depth: int) -> Refusal | None:
+    def body(self, text: str, cwd: str, depth: int, *, must_parse: bool = True) -> Refusal | None:
+        """Code another shell or `eval` runs (`sh -c`, `eval`, `x=~ sh -c`): judged as on main,
+        and again with every name the enclosing lines set unseen, unless the body sets it"""
+        refusal = self.shell(text, cwd, depth + 1, must_parse=must_parse)
+        if refusal is None and self.line_sets:
+            refusal = self.shell(text, cwd, depth + 1, unseen=self.line_sets,
+                                 must_parse=must_parse)
+        return refusal
+
+    def generated(self, raw: str, cwd: str, depth: int, *,
+                  exec_shell: bool = False) -> Refusal | None:
         """Code that a substitution prints (`eval "$(echo ...)"`, `bash <(printf ...)`): what
         each command in the substitution is given to print is checked as a command line, and
         the text is refused if it mentions a guarded target"""
         rule = mention_rule(raw, self.ctx)
         if rule is None and _ACTION_WORDS.search(raw):
             rule = "program_unreadable"
+        if rule is None and self._patch_hint(self.top_src):
+            rule = "patch_unreadable"
+        if rule is None and exec_shell and re.search(r"\$['\"]", raw.replace("\\\n", "")):
+            rule = "generated_code"
         if rule:
             return Refusal(rule, "command not readable")
         if depth > MAX_DEPTH:
@@ -1581,6 +3590,8 @@ class _Checker:
                 parsed = parse(body, {}, unstable_names(body))
             except ZshSyntax as e:
                 return Refusal("zsh_syntax", str(e))
+            except UnclosedHeredoc as e:
+                return Refusal("heredoc_unclosed", str(e))
             except ParseError:
                 return Refusal("generated_code", "an unreadable substitution")
             refusal = self.produced(parsed.commands, cwd, depth)
@@ -1590,16 +3601,41 @@ class _Checker:
 
     def produced(self, producers: list[Command], cwd: str, depth: int) -> Refusal | None:
         """Code that `producers` print for a shell or eval: each must print literal text
-        (`echo`, `printf`, `cat` of a here-document), which is decoded and checked as
-        commands; anything else (`base64 -d`, `rev`, `tr`, `$(<file)`) is refused"""
+        (`echo`, `printf`, `cat` of a here-document), which is decoded and checked both
+        individually and across every combination of bash/zsh/POSIX escape variants;
+        anything else (`base64 -d`, `rev`, `tr`, `$(<file)`) is refused"""
+        all_variants: list[list[str]] = []
         for cmd in producers:
-            text = _printed(cmd)
-            if text is None:
+            variants = _printed_variants(cmd, self.line_src)
+            if variants is None:
                 return Refusal("generated_code", " ".join(w.raw for w in cmd.words)[:60]
                                or "a redirection")
-            refusal = self.shell(text, cwd, depth + 1) if text.strip() else None
-            if refusal:
-                return refusal
+            all_variants.append(variants)
+        prev_gen = self.from_generated
+        self.from_generated = True
+        try:
+            streams: list[str] = []
+            if len(all_variants) > 1:
+                total_combos = 0
+                # check every suffix `all_variants[start:]` so prefix commands outside the pipe
+                # (`echo -n "true # " && (printf ...; printf ...) | sh`) cannot comment it out
+                for start in range(len(all_variants) - 1):
+                    seg = all_variants[start:]
+                    combos = 1
+                    for v in seg:
+                        combos *= len(v)
+                        if total_combos + combos > 32:
+                            return Refusal("generated_code",
+                                           "too many shell-dialect escape variants in pipe")
+                    total_combos += combos
+                    streams.extend("".join(parts) for parts in itertools.product(*seg))
+            texts = [*streams, *(t for v in all_variants for t in v)]
+            for text in dict.fromkeys(texts):
+                refusal = self.body(text, cwd, depth) if text.strip() else None
+                if refusal:
+                    return refusal
+        finally:
+            self.from_generated = prev_gen
         return None
 
     def cluster_rule(self, simple: bool, count: int) -> Refusal | None:
@@ -1612,11 +3648,122 @@ class _Checker:
             return Refusal("cluster_not_simple")
         return None
 
-    def write_target(self, w: Word, cwd: str) -> Refusal | None:
+    def _patch_program(self, text: str) -> bool:
+        return (OPAQUE not in text and not text.startswith("-")
+                and _fold(posixpath.basename(text)) in self.ctx.patch_programs)
+
+    def _patch_hint(self, text: str) -> bool:
+        return bool(self.ctx.patch_programs) and (
+            _patch_word(text, self.ctx) or "***" in text or bool(_PATCH_HINT.search(text)))
+
+    def _chdir(self, target: str, base: str) -> str:
+        """The working directory after a wrapper's `-C`/`--chdir`/`-D` target; OPAQUE when
+        unreadable or relative from an unknown base"""
+        if not target or OPAQUE in target or (OPAQUE in base and not target.startswith("/")):
+            return OPAQUE
+        joined = target if target.startswith("/") else f"{base}/{target}"
+        return _physical(joined, self.ctx)
+
+    def _wrapper_cwd(self, prog: str, opts: list[Word], cwd: str) -> str:
+        """Working directory a `_WRAPPERS` program runs its target in (`sudo -D/--chdir/-i`,
+        `doas -C`); `cwd` unchanged for wrappers that do not change directory"""
+        sub_cwd = cwd
+        if prog == "sudo":
+            short_takes = {o[1] for o in _WRAPPERS["sudo"] if len(o) == 2 and o.startswith("-")}
+            i = 0
+            while i < len(opts):
+                if opts[i].opaque:
+                    sub_cwd = OPAQUE
+                    i += 1
+                    continue
+                t = opts[i].text
+                lo = _abbrev_of(t, ("--chdir", "--login"))
+                short = _short_arg_opt(t, short_takes)
+                if short is not None:
+                    ch, val = short
+                    if ch == "D":
+                        target = val if val is not None else (
+                            opts[i + 1].text if i + 1 < len(opts) else "")
+                        sub_cwd = self._chdir(target, sub_cwd) if target else OPAQUE
+                    if "i" in t[1:t.index(ch)]:
+                        sub_cwd = OPAQUE
+                    i += 2 if val is None else 1
+                    continue
+                if lo == "--chdir":
+                    if "=" in t:
+                        sub_cwd = self._chdir(t.split("=", 1)[1], sub_cwd)
+                        i += 1
+                    else:
+                        sub_cwd = (self._chdir(opts[i + 1].text, sub_cwd)
+                                   if i + 1 < len(opts) else OPAQUE)
+                        i += 2
+                    continue
+                if lo == "--login" or (t.startswith("-") and not t.startswith("--")
+                                       and "i" in t[1:]):
+                    sub_cwd = OPAQUE
+                i += 1
+        elif prog == "doas":
+            short_takes = {o[1] for o in _WRAPPERS["doas"] if len(o) == 2 and o.startswith("-")}
+            for w in opts:
+                if w.opaque:
+                    return OPAQUE
+                short = _short_arg_opt(w.text, short_takes)
+                if short is not None and short[0] == "C":
+                    return OPAQUE
+        return sub_cwd
+
+    def patch(self, prog: str, args: list[Word], cmd: Command, cwd: str) -> Refusal | None:
+        """A file patch the vendor applies itself (`ctx.patch_programs`): its body is one plain
+        argument (no `$'...'` or `$"..."`) or one quoted (unexpanded) stdin here-document, with
+        no input or descriptor redirection; every file it adds, updates, deletes or moves to is
+        judged as a write from `cwd` (and any prior cwd still reachable after an uncertain `cd`).
+        Any other form or body the guard cannot read is refused"""
+        if self.saw_dollar_quote:
+            return Refusal("patch_unreadable", f"{prog}: ANSI-C or locale quoting on the line")
+        if any(r.op in ("<", "<<<", "<&", "<>", ">&") for r in cmd.redirects):
+            return Refusal("patch_unreadable", f"{prog}: input or descriptor redirection")
+        if len(args) == 1 and not cmd.heredocs:
+            if not _plain(args[0]) or not args[0].raw or _word_has_dollar_quote(args[0].raw):
+                return Refusal("patch_unreadable", f"{prog}: argument is not a plain word")
+            body = args[0].text
+        elif not args and len(cmd.heredocs) == 1:
+            if self.in_pipe:
+                return Refusal("patch_unreadable", f"{prog}: piped here-document")
+            if len(cmd.heredoc_live) != 1 or cmd.heredoc_live[0] != "":
+                return Refusal("patch_unreadable", f"{prog}: an unquoted here-document")
+            _, nonstdin, _ = _heredoc_scan(self.line_src)
+            if nonstdin:
+                return Refusal("patch_unreadable", f"{prog}: non-stdin here-document")
+            body = cmd.heredocs[0]
+        else:
+            return Refusal("patch_unreadable", f"{prog}: not one argument or one here-document")
+        if OPAQUE in body:
+            return Refusal("patch_unreadable", f"{prog}: a body the guard cannot read")
+        targets, why = _patch_targets(body)
+        if why is not None:
+            return Refusal("patch_unreadable", f"{prog}: {why}")
+        cwds = tuple(dict.fromkeys([cwd, *self.uncertain_cwds]))
+        for removed, path in targets:
+            for c in cwds:
+                if OPAQUE in c and not path.startswith("/"):
+                    return Refusal("patch_unreadable", f"{prog}: working directory is not known")
+                refusal = self.write_target(Word(path, path), c, removed=removed)
+                if refusal:
+                    return refusal
+        if self.from_generated:
+            return Refusal("patch_unreadable", f"{prog}: generated command")
+        if self.untrusted_wrapper:
+            return Refusal("patch_unreadable", f"{prog}: behind an unknown program")
+        return None
+
+    def write_target(self, w: Word, cwd: str, removed: bool = False) -> Refusal | None:
+        """`removed`: the path goes away (`rm`, `rmdir`, `unlink`, `git rm`, a move's
+        source), so removing a vendor root is allowed; creating one never is"""
         p = _resolve(w.text, cwd)
         if OPAQUE in p and _GUARDED_NAMES.search(self.top_src):
             return Refusal("path_unreadable", w.raw)
-        rule = _word_rule(w.text, self.ctx, cwd, write=True, glob=w.glob)
+        ctx = dataclasses.replace(self.ctx, vendor_roots=()) if removed else self.ctx
+        rule = _word_rule(w.text, ctx, cwd, write=True, glob=w.glob)
         return Refusal(rule) if rule else None
 
     def assigned(self, src: str, seeds: dict[str, str], cwd: str) -> Refusal | None:
@@ -1643,6 +3790,41 @@ class _Checker:
 
     # one simple command
 
+    def _literal_line(self, words: list[Word], first: int | None) -> bool:
+        """The command is a program of `_LITERAL_PROGRAMS` (or a `_LITERAL_GIT` git
+        subcommand) as its program word, carrying only the option words listed for it, and
+        the line runs no code any other way: no substitution or process substitution (none
+        parsed, and none of `$(`, a backtick, `<(`, `>(` in the line's unquoted text, the
+        parts of its words that expand and the operators between commands: both must
+        hold; single-quoted text and a quoted here-document run nothing), no assignment,
+        no word or redirection target the shell turns into another (`_plain`: a glob, a
+        brace, an expansion), a redirection only to or from a plain file or a descriptor's
+        copy, and every command of the line passing the same allowlist (`_listed_command`)"""
+        if first != 0 or not words or words[0].opaque:
+            return False
+        if words[0].text in _LITERAL_FREE or not _listed_command([w.text for w in words]):
+            return False
+        if self.line_nested:
+            return False
+        unquoted = [*self.line_seps, *(h for c in self.line for h in c.heredoc_live),
+                    *(w.expanding for c in self.line
+                      for w in [*c.words, *(r.target for r in c.redirects)])]
+        if any(t in u for u in unquoted for t in ("$(", "`", "<(", ">(")):
+            return False
+        for c in self.line:
+            # every command, not the relaxed one alone (#80 review: `echo '…' | git rebase
+            # -x sh` ran the text): no command of the line reads its input or a file as code
+            if not c.words or not _listed_command([w.text for w in c.words]):
+                return False
+            if not all(_plain(w) for w in c.words):
+                return False
+            if any(not _plain(r.target) or not (
+                    r.op in _LITERAL_REDIRECTS
+                    or (r.op in _LITERAL_DUPS and r.target.text.isdigit()))
+                   for r in c.redirects):
+                return False
+        return True
+
     def command(self, cmd: Command, cwd: str, depth: int) -> tuple[Refusal | None, str]:
         ctx = self.ctx
         words = cmd.words
@@ -1657,10 +3839,34 @@ class _Checker:
                 listing = listing or (len(words) > 2 and words[2].text == "in")
             listing = listing or t == "[["
             words = words[2:] if t in ("function", "for", "select") else words[1:]
+        if cmd.redirects or cmd.heredocs:
+            line_flat = self.line_src.replace("\\\n", "")
+            words = [w for w in words if not _is_brace_fd(w, line_flat)]
         # every word, assignment value and redirection target, read as a path; a bare
         # program name is looked up on PATH, not in the working directory
         first = next((k for k, w in enumerate(words) if not assignment(w.text)), None)
         # defense in depth: a `{` neither read as a brace expansion nor proven literal
+        # every word as written, quotes included, and every here-document body: a program
+        # may run its argument again as code. Only a line of programs that never do
+        # (`_literal_line`) has just what expands judged (`Word.live`): there,
+        # single-quoted and `$'...'` text and an escaped `$` name no value
+        every = [*words, *(r.target for r in cmd.redirects)]
+        every += [e for v in every for e in v.elements]
+        if self._literal_line(words, first):
+            texts = [*(w.expanding for w in every), *cmd.heredoc_live]
+        else:
+            texts = [*(w.raw for w in every), *cmd.heredoc_src]
+        for text in texts:
+            for m in _SHELL_VAR_USE.finditer(text):
+                if m.group(1) in ctx.shell_unknown:
+                    # a guard input the session's shell may have and the guard has no value
+                    # for: never an unknown prefix that lets the word through
+                    # (`$ZDOTDIR/.zshenv`, `$GH_CONFIG_DIR$ZDOTDIR`)
+                    return Refusal("path_unreadable", f"${m.group(1)}: a value the guard "
+                                   "does not have"), cwd
+            if "${!" in text:
+                # indirect expansion (`${!x}`, `${!prefix*}`): any variable, never exact
+                return Refusal("path_unreadable", "an indirect expansion"), cwd
         for w in [*words, *(r.target for r in cmd.redirects)]:
             if not brace_expansion(w.raw) and unproven_braces(w.raw):
                 return Refusal("path_unreadable", "a `{` the guard cannot read as literal or "
@@ -1687,6 +3893,18 @@ class _Checker:
                                       glob=w.glob or any(c in text for c in "*?["))
                     if rule:
                         return Refusal(rule), cwd
+        # what a here-string gives, and a here-document given to `xargs` or `parallel`, may
+        # become a path as a piped word does (`xargs cat <<< ~/.ssh/k`): each word is judged
+        feeds = [r.target.text for r in cmd.redirects if r.op == "<<<"]
+        if {"xargs", "parallel"} & {posixpath.basename(w.text) for w in cmd.words}:
+            feeds += cmd.heredocs
+        for piece in (p for f in feeds for p in f.split()):
+            if HIDDEN_MARK in piece:
+                return Refusal("path_unreadable", "an expansion that can name any place unseen "
+                               "in a here-string or here-document"), cwd
+            rule = _word_rule(piece, ctx, cwd, write=False, glob=False)
+            if rule:
+                return Refusal(rule), cwd
         for r in cmd.redirects:
             if r.op == "<<<":
                 continue
@@ -1716,8 +3934,50 @@ class _Checker:
                     return Refusal("no_verify"), cwd
                 if "@anthropic-ai/claude-code" in t:
                     return Refusal("claude_child"), cwd
+        # `${HOME%/}/.ssh/x`, `~-/..`, an array's value: unseen, they can name a guarded
+        # place. As a redirection target it is refused on every command form the lexer makes,
+        # before any return for one with no program: a group, a subshell, a loop, `if`,
+        # `case`, a function body (`{ cat; } < ...`), a bare `< ...` (`$(< ...)`), one of
+        # assignments only (`x=1 < ...`), a `[[ ... ]]` or a `for` list
+        if any(HIDDEN_MARK in r.target.text for r in cmd.redirects if r.op != "<<<"):
+            return Refusal("path_unreadable", "an expansion that can name any place unseen "
+                           "(`${NAME<op>...}`, `~+`, `~-`, an array value) in a "
+                           "redirection"), cwd
+        # a test is no print: `test`, `[`, `[[` with an unseen word may ask the place whether
+        # it exists (`-e`, `-nt`). Allowed only in the shapes `_string_test` reads exactly
+        texts = [w.text for w in cmd.words]
+        if ({"test", "[", "[["} & set(texts) and any(HIDDEN_MARK in t for t in texts)
+                and not _string_test(cmd)):
+            return Refusal("path_unreadable", "an expansion that can name any place unseen "
+                           "in a test"), cwd
         if not words or listing:
             return None, cwd
+        # as an argument it is refused but a printer's or a typeset-family assignment
+        # (`declare a=(x)`: the name is then unseen where it is used; `dd if=...` is not one).
+        # A printer whose output goes on is no exception: into a pipe (`echo ... | xargs
+        # cat`), a file (`echo ... > list`) or a substitution (`$(echo ${HOME%/})`)
+        # A function defined on the line may print into a substitution (`f() { echo ...; };
+        # cat $(f)`): then no printer is exempt
+        printed = depth == 0 and not self.line_piped and all(
+            _to_sink(r) for c in self.line for r in c.redirects) and not any(
+            c.words and c.words[0].text in ("exec", "function") for c in self.line) and not any(
+            a == "(" and b == ")" for a, b in itertools.pairwise(self.line_seps))
+        if first is not None and (
+                not (printed and _cannot_assign(words[first:]))
+                and any(HIDDEN_MARK in w.text and not (
+                    words[first].text in _TYPESET and _assigned(w.text))
+                    for w in words[first + 1:])):
+            # judged first as main judges it (the unseen word as an unknown one), so a rule
+            # main names (`write_outside` through a link) keeps its name; refused either way
+            seen = dataclasses.replace(cmd, words=[
+                dataclasses.replace(w, text=w.text.replace(HIDDEN_MARK, "")) for w in cmd.words])
+            refusal, _ = self.command(seen, cwd, depth)
+            return refusal or Refusal(
+                "path_unreadable", "an expansion that can name any place unseen "
+                "(`${NAME<op>...}`, `~+`, `~-`, an array value) in an argument"), cwd
+        # past this check an unseen word is an unknown one, as `$x` is
+        words = [dataclasses.replace(w, text=w.text.replace(HIDDEN_MARK, ""))
+                 if HIDDEN_MARK in w.text else w for w in words]
         if first is not None:
             # a brace word is a word the guard cannot read, as `$x` is: every check that needs
             # a readable word refuses it. A path-only program's operands are the exception:
@@ -1777,7 +4037,7 @@ class _Checker:
             # a word a brace expansion made, taken for a program (`env {git,push}`)
             return Refusal("program_unreadable", f"a brace expansion as a program ({head.raw})"
                            ), cwd
-        if head.opaque:
+        if head.opaque or (head.glob and _glob_program(head.text, ctx)):
             return self.opaque_program(words, cmd, cwd, depth, tail_opaque), cwd
         prog = _base(head)
         args = words[1:]
@@ -1794,8 +4054,10 @@ class _Checker:
         if tail_opaque:
             args = [*args, Word(OPAQUE, "")]
 
-        # the session's own directory changes
+        # the session's own directory changes (only unqualified builtins, never `/usr/bin/cd`)
         if prog in _CHANGES_DIR:
+            if "/" in head.text:
+                return None, cwd
             return None, self.cd(prog, args, cwd)
         cwd_rule = path_rule(cwd, ctx, write=False) if OPAQUE not in cwd else None
         if cwd_rule:
@@ -1820,35 +4082,150 @@ class _Checker:
                         return refusal, cwd
             return None, cwd
         if prog == "env":
+            sub_cwd = cwd
+            env_short_takes = {"u", "C", "P", "S", "a"}
+            env_opaque_opt = False
             j = 0
             while j < len(args):
                 t = args[j].text
-                if t in ("-S", "--split-string") or t.startswith(("-S", "--split-string=")):
+                if t == "--":
+                    j += 1
+                    break
+                if t == "-":
+                    j += 1
+                    continue
+                if not t.startswith("-"):
+                    break
+                if args[j].opaque:
+                    sub_cwd = OPAQUE
+                    env_opaque_opt = True
+                    # an opaque option (`env "-$OPT" ...`) may expand to `-S` or `-C`
+                    if j + 1 < len(args) and (
+                            args[j + 1].opaque or re.search(r"[\s\\]", args[j + 1].text)):
+                        s = args[j + 1].text
+                        if self.ctx.patch_programs and (
+                                _patch_word(s.replace(r"\_", " "), self.ctx)
+                                or "***" in s or _PATCH_HINT.search(s)):
+                            return Refusal("patch_unreadable", "patch inside opaque env"), cwd
+                        split_words = _split_env_s(s) if not args[j + 1].opaque else None
+                        if split_words is None or any(w.opaque for w in split_words):
+                            return Refusal("generated_code", "unreadable env option"), cwd
+                        if split_words:
+                            if depth >= MAX_DEPTH:
+                                return Refusal("too_deep"), cwd
+                            sub_cmd = Command([*split_words, *args[j + 2:]], cmd.redirects,
+                                              cmd.heredocs, cmd.heredoc_live, cmd.heredoc_src)
+                            prev_gen = self.from_generated
+                            self.from_generated = True
+                            try:
+                                refusal, _ = self.command(sub_cmd, OPAQUE, depth + 1)
+                                if refusal:
+                                    return refusal, cwd
+                            finally:
+                                self.from_generated = prev_gen
+                    j += 1
+                    continue
+                lo = _abbrev_of(t, ("--split-string", "--chdir", "--unset", "--argv0"))
+                short = _short_arg_opt(t, env_short_takes)
+                if lo == "--split-string" or (short is not None and short[0] == "S"):
                     if any(w.opaque or brace_expansion(w.raw) or brace_expansion(w.text)
                            for w in args[j:]):
                         return Refusal("generated_code",
                                        "env -S with a word the guard cannot read"), cwd
-                    s = args[j + 1].text if t in ("-S", "--split-string") and j + 1 < len(
-                        args) else t.split("=", 1)[1] if "=" in t else t[2:]
-                    return self.text(s + " " + " ".join(w.text for w in args[j + 2:]), cwd,
-                                     depth), cwd
-                if t.startswith("-") and t != "-":
-                    j += 2 if t in _WRAPPERS["env"] else 1
+                    if lo == "--split-string":
+                        if "=" in t:
+                            s, rest = t.split("=", 1)[1], args[j + 1:]
+                        else:
+                            s = args[j + 1].text if j + 1 < len(args) else ""
+                            rest = args[j + 2:]
+                    elif short is not None and short[1] is not None:
+                        s, rest = short[1], args[j + 1:]
+                    else:
+                        s = args[j + 1].text if j + 1 < len(args) else ""
+                        rest = args[j + 2:]
+                    if self.ctx.patch_programs and (
+                            _patch_word(s.replace(r"\_", " "), self.ctx)
+                            or "***" in s or _PATCH_HINT.search(s)):
+                        return Refusal("patch_unreadable", "patch inside env -S"), cwd
+                    split_words = _split_env_s(s)
+                    if split_words is None or any(w.opaque for w in split_words):
+                        return Refusal("generated_code", "unreadable env -S string"), cwd
+                    if not split_words and not rest:
+                        return None, cwd
+                    target_words = [*split_words, *rest]
+                    if target_words[0].text.startswith("-"):
+                        if any(_abbrev_of(w.text, ("--split-string",))
+                               or ((sh := _short_arg_opt(w.text, env_short_takes)) is not None
+                                   and sh[0] == "S") for w in split_words):
+                            return Refusal("generated_code", "nested env -S"), cwd
+                        target_words = [Word("env", "env", live=""), *target_words]
+                    if depth >= MAX_DEPTH:
+                        return Refusal("too_deep"), cwd
+                    sub_cmd = Command(target_words, cmd.redirects, cmd.heredocs,
+                                      cmd.heredoc_live, cmd.heredoc_src)
+                    prev_gen = self.from_generated
+                    self.from_generated = True
+                    try:
+                        refusal, _ = self.command(sub_cmd, sub_cwd, depth + 1)
+                        return refusal, cwd
+                    finally:
+                        self.from_generated = prev_gen
+                if lo == "--chdir":
+                    if "=" in t:
+                        sub_cwd = self._chdir(t.split("=", 1)[1], sub_cwd)
+                        j += 1
+                    else:
+                        sub_cwd = (self._chdir(args[j + 1].text, sub_cwd)
+                                   if j + 1 < len(args) else OPAQUE)
+                        j += 2
                     continue
-                break
+                if short is not None:
+                    ch, val = short
+                    if ch == "C":
+                        target = val if val is not None else (
+                            args[j + 1].text if j + 1 < len(args) else "")
+                        sub_cwd = self._chdir(target, sub_cwd) if target else OPAQUE
+                    j += 2 if val is None else 1
+                    continue
+                j += 2 if (lo in ("--unset", "--argv0") and "=" not in t) else 1
             if j >= len(args):
                 return None, cwd
-            return self.program(args[j:], cmd, cwd, depth, True, tail_opaque)
+            prev_gen = self.from_generated
+            self.from_generated = prev_gen or env_opaque_opt
+            try:
+                refusal, _ = self.program(args[j:], cmd, sub_cwd, depth, True, tail_opaque)
+                return refusal, cwd
+            finally:
+                self.from_generated = prev_gen
         if prog in _WRAPPERS:
             if prog == "command" and any(w.text in ("-v", "-V") for w in args[:1]):
                 return None, cwd
             j = _skip_opts(args, 0, _WRAPPERS[prog])
+            sub_cwd = self._wrapper_cwd(prog, args[:j], cwd)
             if prog == "timeout" and j < len(args):
                 j += 1  # the duration
             if j >= len(args):
                 return None, cwd
-            return self.program(args[j:], cmd, cwd, depth, True,
-                                tail_opaque or prog == "xargs")
+            sub_args = args[j:]
+            if prog == "xargs":
+                for tok in _xargs_placeholders(args[:j]):
+                    sub_args = [Word(w.text.replace(tok, OPAQUE), w.raw) if tok in w.text else w
+                                for w in sub_args]
+            sub_cmd = Command(sub_args) if prog == "xargs" else cmd
+            prev_gen = self.from_generated
+            self.from_generated = prev_gen or prog == "xargs"
+            try:
+                refusal, new_cwd = self.program(sub_args, sub_cmd, sub_cwd, depth, True,
+                                                tail_opaque or prog == "xargs")
+                if prog in ("builtin", "time", "noglob", "nocorrect", "-") and "/" not in head.text:
+                    return refusal, new_cwd
+                if prog == "command" and "/" not in head.text and new_cwd != cwd:
+                    if cwd not in self.uncertain_cwds:
+                        self.uncertain_cwds = (*self.uncertain_cwds, cwd)
+                    return refusal, new_cwd
+                return refusal, cwd
+            finally:
+                self.from_generated = prev_gen
         if prog == "alias":
             if any("=" in w.text or w.opaque for w in args):
                 return Refusal("alias"), cwd
@@ -1859,8 +4236,9 @@ class _Checker:
         if (prog == "eval" or prog in _SHELLS) and any(brace_expansion(w.raw) for w in args):
             return Refusal("generated_code", "a brace expansion in what a shell or eval runs"), cwd
         if prog == "eval":
-            return self.text(" ".join(w.text for w in args), cwd, depth,
-                             " ".join(w.raw for w in args)), cwd
+            refusal = self.text(" ".join(w.text for w in args), cwd, depth,
+                                " ".join(w.raw for w in args), exec_shell=True)
+            return refusal, OPAQUE
         if prog == "find":
             for j, w in enumerate(args):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -1869,21 +4247,86 @@ class _Checker:
                     sub = [Word(OPAQUE, x.raw) if "{}" in x.text else x
                            for x in args[j + 1:end]]
                     if sub:
-                        refusal, _ = self.program(sub, cmd, cwd, depth, True, False)
+                        sub_cwd = OPAQUE if w.text in ("-execdir", "-okdir") else cwd
+                        refusal, _ = self.program(sub, cmd, sub_cwd, depth, True, False)
                         if refusal:
                             return refusal, cwd
             return None, cwd
         if prog in _SHELLS:
-            return self.shell_program(prog, args, cmd, cwd, depth, tail_opaque), cwd
+            if prog in ("source", "."):
+                self.has_stdin_redir = True
+            refusal = self.shell_program(prog, args, cmd, cwd, depth, tail_opaque)
+            return refusal, (OPAQUE if prog in ("source", ".") else cwd)
         if _INTERPRETERS.fullmatch(prog):
-            return self.interpreter(prog, args, cmd), cwd
+            return self.interpreter(
+                prog, args, cmd,
+                lambda rest, module: self.reentry(rest, cmd, cwd, depth, module)), cwd
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
+        if prog in ctx.patch_programs:
+            return self.patch(prog, args, cmd, cwd), cwd
+        if prog in _PATTERN_KILLERS:
+            return Refusal("signal_sender", f"{prog} signals processes by pattern or name"), cwd
+        if prog in _SIGNAL_ALWAYS:
+            return Refusal("signal_sender", f"{prog} sends bus messages (a unit's stop)"), cwd
+        if _attach_program(prog):
+            return Refusal("process_attach", prog), cwd
+        if prog == "kill":
+            return _kill_rule(args, tail_opaque), cwd
+        if prog == "fuser" and any(w.opaque or (w.text.startswith("-") and "k" in w.text)
+                                   for w in args):
+            return Refusal("signal_sender", "fuser -k"), cwd
+        if prog in _READ_SUBCOMMANDS:
+            # the subcommand is the first word, after at most the valueless options; after a
+            # read subcommand nothing more is judged (`status stop` asks about a unit)
+            i = 0
+            while (prog == "systemctl" and i < len(args) and not args[i].opaque
+                   and args[i].text in _SYSTEMCTL_LEAD):
+                i += 1
+            why = None
+            if i < len(args) and (args[i].opaque
+                                  or _fold(args[i].text) not in _READ_SUBCOMMANDS[prog]):
+                why = f"{prog} {args[i].raw}: not a read"
+            elif prog in ("tmux", "screen") and (
+                    i >= len(args) or any(w.opaque or "#(" in w.text or w.text.startswith("-F")
+                                          or w.text.endswith(";")
+                                          or (prog == "screen" and w.text.startswith("-"))
+                                          for w in args[i + 1:])):
+                # bare `tmux`/`screen` starts a session; a format runs `#(cmd)`; a word ending
+                # in `;` starts tmux's next command (`tmux ls \; kill-server`); no option comes
+                # before the subcommand (`-f file`, `-c cmd`, `-S`/`-L` another server)
+                why = f"{prog}: a session, a format or a command sequence"
+            if why:
+                # a command line it runs is judged first, for its own reason
+                # (`tmux new 'git push'`)
+                inner = (self.later_words(args, cmd, cwd, depth, prog)
+                         if prog in ("tmux", "screen") else None)
+                return inner or Refusal("signal_sender", why), cwd
+        if prog in _ATTACHERS and (
+                not args or cmd.heredocs
+                or any(r.op.startswith("<") for r in cmd.redirects)
+                or self.line_piped
+                or any(w.opaque or w.text.startswith("-") or w.text.isdigit() for w in args)):
+            return Refusal("process_attach", prog), cwd
         if prog == "claude" or "claude/versions/" in _fold(head.text):
             if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
                 return None, cwd
             return Refusal("claude_child"), cwd
+        if prog == "agy":
+            # a program word named `agy`, by any path, is the CLI whether or not one is
+            # installed where the guard looks: no legitimate program has the name, and the
+            # line can change what it resolves to (`PATH=`, `path+=`, `hash -p`, a file
+            # made earlier on the line)
+            if args and all(w.text in ("--version", "-v", "--help", "-h") for w in args):
+                return None, cwd
+            return Refusal("agy_child"), cwd
+        # codex: refused wherever it is a program, installed or not (agy's install check is
+        # agy's only); its `text_args` are judged in `later_words`, as agy's
+        if prog == "codex":
+            if args and all(w.text in ("--version", "-V", "-v", "--help", "-h") for w in args):
+                return None, cwd
+            return Refusal("codex_child"), cwd
         if prog == "cluster":
             self.cluster_calls.append((depth, Command(words, cmd.redirects, cmd.heredocs),
                                        wrapped or tail_opaque))
@@ -1898,9 +4341,17 @@ class _Checker:
             return _security_rule(args), cwd
         if prog == "gh":
             return self.gh(args), cwd
+        if prog == "rg":
+            for v in _option_values(args, ("--pre",)):
+                # rg runs it on every file it searches: a program, judged as one
+                if OPAQUE in v.text:
+                    return Refusal("program_unreadable", "rg --pre"), cwd
+                refusal, _ = self.program([v], Command([v]), cwd, depth, True, True)
+                if refusal:
+                    return refusal, cwd
         if prog in _DATA:
             return None, cwd
-        return self.later_words(args, cmd, cwd, depth), cwd
+        return self.later_words(args, cmd, cwd, depth, prog), cwd
 
     def opaque_program(self, words: list[Word], cmd: Command, cwd: str, depth: int,
                        tail_opaque: bool) -> Refusal | None:
@@ -1910,6 +4361,13 @@ class _Checker:
                            head.raw)
         if looked and _fold(looked.group(1)) == "claude":
             return Refusal("claude_child", head.raw)  # `$(which claude) -p`
+        if looked and _fold(looked.group(1)) == "agy" and self.ctx.agy_cli:
+            return Refusal("agy_child", head.raw)
+        if looked and _fold(looked.group(1)) == "codex":
+            return Refusal("codex_child", head.raw)
+        patch_args = [*words[1:], Word(OPAQUE, "")] if tail_opaque else words[1:]
+        if looked and _fold(looked.group(1)) in self.ctx.patch_programs:
+            return self.patch(_fold(looked.group(1)), patch_args, cmd, cwd)
         if "$(" in head.raw or "`" in head.raw:
             refusal = self.generated(head.raw, cwd, depth)
             if refusal and not re.fullmatch(
@@ -1927,6 +4385,30 @@ class _Checker:
                                       True, tail_opaque)
             if refusal:
                 return refusal
+        # it may be a patch program when the line names one, passes patch markers (even
+        # quote-split, in args, here-strings, or piped producers), carries a here-document or
+        # here-string, reads stdin with 0 positional args (pipe or input redirect), passes an
+        # opaque/multiline single argument, or has a non-trivial literal piece of a patch name
+        dequoted_cmd = " ".join([*(w.text for w in words[1:]),
+                                 *(r.target.text for r in cmd.redirects), *cmd.heredocs])
+        dequoted_line = " ".join(w.text for c in self.line
+                                 for w in [*c.words, *(r.target for r in c.redirects)])
+        reads_stdin = (self.in_pipe or self.has_stdin_redir or bool(cmd.heredocs)
+                       or any(r.op in ("<", "<&", "<>", ">&", "<<<") for r in cmd.redirects))
+        if self.ctx.patch_programs and (
+                self._patch_hint(self.top_src)
+                or self._patch_hint(re.sub(r"['\"\\]", "", self.top_src))
+                or self._patch_hint(dequoted_cmd)
+                or self._patch_hint(dequoted_line)
+                or bool(cmd.heredocs)
+                or any(r.op == "<<<" for r in cmd.redirects)
+                or (not words[1:] and reads_stdin)
+                or (len(words) == 2 and (words[1].opaque or "\n" in words[1].text))
+                or (len(stripped) >= 3
+                    and any(_fold(stripped) in p for p in self.ctx.patch_programs))):
+            refusal = self.patch(self.ctx.patch_programs[0], patch_args, cmd, cwd)
+            if refusal:
+                return refusal
         # it may be git or gh: the arguments are checked as either
         for guess in ("git", "gh"):
             # a guess: git's and gh's own "a plain word" checks are for the real programs
@@ -1938,67 +4420,244 @@ class _Checker:
                 self.guessing -= 1
             if refusal:
                 return Refusal(refusal.rule, f"an unreadable program word ({refusal.reason})")
-        raw = " ".join(w.raw for w in words)
+        raw = " ".join([*(w.raw for w in words), *cmd.heredoc_src])
         rule = mention_rule(raw, self.ctx)
         if rule is None and _ACTION_WORDS.search(raw):
             rule = "program_unreadable"
         return Refusal(rule, "program not readable") if rule else None
 
-    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int
-                    ) -> Refusal | None:
+    def later_words(self, args: list[Word], cmd: Command, cwd: str, depth: int,
+                    prog: str = "") -> Refusal | None:
         """An unknown program: any later word that names a guarded program runs it from there
         (`uv run git push`, `strace git push`, `ssh host git push`); an argument holding a
         command line is checked as one (`tmux new 'git push'`, `script -qc '...'`)"""
-        for j, w in enumerate(args):
-            if w.opaque and OPAQUE in w.text:
-                rest = " ".join(x.raw for x in args[j:])
-                if _ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx):
-                    refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
-                    if refusal:
-                        return refusal
-                continue
-            if (_guarded_program(w.text) or _ruled_program(w.text)
-                    or (not w.opaque and _fold(w.text) in _DATA)):
-                # the command from here on is the known program's: its rules read the rest;
-                # allowed, any later guarded program word is still checked from there
-                # (`direnv exec . git push`, `foo echo git push`, `foo rm -f x git push`)
-                refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
-                if refusal:
-                    return refusal
-                for k in range(j + 1, len(args)):
-                    if _guarded_program(args[k].text):
-                        refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
+        prev_untrusted = self.untrusted_wrapper
+        self.untrusted_wrapper = True
+        try:
+            for j, w in enumerate(args):
+                if _text_arg(prog, args, j):
+                    continue  # `pytest -k agy`: text, not a command
+                if (w.opaque and OPAQUE in w.text) or (w.glob and _glob_program(w.text, self.ctx)):
+                    rest = " ".join([*(x.raw for x in args[j:]), *cmd.heredoc_src])
+                    rest_text = " ".join([*(x.text for x in args[j:]),
+                                          *(r.target.text for r in cmd.redirects), *cmd.heredocs])
+                    reads_stdin = (self.in_pipe or self.has_stdin_redir or bool(cmd.heredocs)
+                                   or any(r.op in ("<", "<&", "<>", ">&", "<<<")
+                                          for r in cmd.redirects))
+                    can_run_opaque = prog not in _NON_RUNNERS and not (
+                        prog == "uv" and bool(args) and args[0].text == "run"
+                        and any(not args[m].opaque and not args[m].text.startswith("-")
+                                and _fold(posixpath.basename(args[m].text)) in _NON_RUNNERS
+                                for m in range(1, j)
+                                if not (m > 1 and args[m - 1].text.startswith("-"))))
+                    opaque_pair = (can_run_opaque and len(args) - j == 2
+                                   and (args[j + 1].opaque or "\n" in args[j + 1].text))
+                    opaque_stdin = can_run_opaque and len(args) - j == 1 and reads_stdin
+                    if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
+                            or self._patch_hint(self.top_src) or self._patch_hint(rest_text)
+                            or (self.ctx.patch_programs and (
+                                (can_run_opaque and bool(cmd.heredocs))
+                                or (w.glob and bool(cmd.heredocs))
+                                or opaque_pair
+                                or opaque_stdin
+                                or any(r.op == "<<<" for r in cmd.redirects)))):
+                        refusal = self.opaque_program(args[j:], cmd, cwd, depth, False)
                         if refusal:
                             return refusal
-                return None
-            elif re.search(r"[\s;&|`]", w.text) or (w.opaque and "$(" in w.raw):
-                refusal = self.text(w.text, cwd, depth, w.raw)
-                if refusal:
-                    return refusal
-        return None
+                    continue
+                tool = None if w.opaque else _spec_name(w.text, _fold(prog) in _LAUNCHERS)
+                if tool == OPAQUE:
+                    return Refusal("program_unreadable", f"{prog}: a package spec with no plain "
+                                   "name (a URL, VCS, npm alias or scope)")
+                if tool and tool != w.text and _guarded_program(tool):
+                    # a package spec names the tool it runs (`uvx memray@1.0`, `uvx 'memray >=1'`,
+                    # `pipx run --spec Py_Spy py-spy`): judged as that tool too. An added check
+                    # only: the word itself is still judged below, as on main
+                    # a word with spaces brings its own words (`npx -c 'claude --version'`)
+                    own = [Word(t, t) for t in w.text.split()[1:]]
+                    refusal, _ = self.program([Word(tool, w.raw), *own, *args[j + 1:]], cmd, cwd,
+                                              depth, True, False)
+                    if refusal:
+                        return refusal
+                if (_guarded_program(w.text) or _ruled_program(w.text)
+                        or self._patch_program(w.text)
+                        or (not w.opaque and _fold(w.text) in _DATA)):
+                    # the command from here on is the known program's: its rules read the rest;
+                    # allowed, any later guarded program, shell, wrapper, interpreter, opaque
+                    # program or patch-carrying command string is still checked from there
+                    # (`direnv exec . git push`, `uv run --color false sh -c ...`,
+                    # `tmux new -d -s test "apply_patch ..."`)
+                    refusal, _ = self.program(args[j:], cmd, cwd, depth, True, False)
+                    if refusal:
+                        return refusal
+                    j_base = _fold(posixpath.basename(w.text)) if not w.opaque else ""
+                    j_interp = bool(_INTERPRETERS.fullmatch(j_base))
+                    j_flag_val = j > 0 and args[j - 1].text.startswith("-")
+                    for k in range(j + 1, len(args)):
+                        ak = args[k]
+                        if ((ak.opaque and OPAQUE in ak.text)
+                                or (ak.glob and _glob_program(ak.text, self.ctx))):
+                            rest = " ".join([*(x.raw for x in args[k:]), *cmd.heredoc_src])
+                            rest_text = " ".join([*(x.text for x in args[k:]),
+                                                  *(r.target.text for r in cmd.redirects),
+                                                  *cmd.heredocs])
+                            reads_stdin = (self.in_pipe or self.has_stdin_redir
+                                           or bool(cmd.heredocs)
+                                           or any(r.op in ("<", "<&", "<>", ">&", "<<<")
+                                                  for r in cmd.redirects))
+                            in_cmd_pos = j_flag_val and not any(
+                                not args[m].opaque and not args[m].text.startswith("-")
+                                and not args[m - 1].text.startswith("-")
+                                for m in range(j + 1, k))
+                            opaque_pair = (in_cmd_pos and len(args) - k == 2
+                                           and (args[k + 1].opaque or "\n" in args[k + 1].text))
+                            opaque_stdin = in_cmd_pos and len(args) - k == 1 and reads_stdin
+                            if (_ACTION_WORDS.search(rest) or mention_rule(rest, self.ctx)
+                                    or self._patch_hint(self.top_src)
+                                    or self._patch_hint(rest_text)
+                                    or (self.ctx.patch_programs and (
+                                        (in_cmd_pos and any(cmd.heredoc_live))
+                                        or opaque_pair
+                                        or opaque_stdin
+                                        or (ak.glob and bool(cmd.heredocs))
+                                        or any(r.op == "<<<" for r in cmd.redirects)))):
+                                refusal = self.opaque_program(args[k:], cmd, cwd, depth, False)
+                                if refusal:
+                                    return refusal
+                            continue
+                        b = _fold(posixpath.basename(ak.text)) if not ak.opaque else ""
+                        if (_guarded_program(ak.text) or self._patch_program(ak.text)
+                                or b in (_SHELLS | frozenset(_WRAPPERS) | {"eval"})
+                                or bool(_INTERPRETERS.fullmatch(b))):
+                            refusal, _ = self.program(args[k:], cmd, cwd, depth, True, False)
+                            if refusal:
+                                return refusal
+                        elif (not (j_interp and args[k - 1].text in _CODE_FLAGS)
+                              and (self._patch_hint(ak.text)
+                                   or self._patch_hint(re.sub(r"['\"\\]", "", ak.text))
+                                   or (self.ctx.patch_programs
+                                       and bool(re.search(
+                                           r"\$\(|\$\{?[_A-Za-z0-9@*#?!$-]|`|\\\n", ak.text))))
+                              and (re.search(r"[\s;&|`]", ak.text)
+                                   or (ak.opaque and "$(" in ak.raw))):
+                            refusal = self.text(ak.text, cwd, depth, ak.raw)
+                            if refusal:
+                                return refusal
+                    return None
+                elif re.search(r"[\s;&|`]", w.text) or (w.opaque and "$(" in w.raw):
+                    refusal = self.text(w.text, cwd, depth, w.raw)
+                    if refusal:
+                        return refusal
+            return None
+        finally:
+            self.untrusted_wrapper = prev_untrusted
 
     def cd(self, prog: str, args: list[Word], cwd: str) -> str:
         """The working directory after `cd` / `pushd` / `popd`; OPAQUE when unknown"""
         if prog == "popd":
             return OPAQUE
-        targets = [w for w in args if not (w.text.startswith("-") and w.text != "-")]
+        targets: list[Word] = []
+        physical = False
+        after_dd = False
+        for w in args:
+            t = w.text
+            if not after_dd:
+                if t == "--":
+                    after_dd = True
+                    continue
+                if re.fullmatch(r"[+-]\d+", t):
+                    return OPAQUE  # zsh `cd +1`/`cd -1` and `pushd +1`/`pushd -0` dirstack jump
+                if t.startswith("-") and t != "-":
+                    if prog == "pushd" and not t.startswith("--") and "n" in t[1:]:
+                        return cwd  # `pushd -n`: rotates/pushes stack without changing cwd
+                    if not t.startswith("--") and "P" in t[1:]:
+                        physical = True
+                    continue
+            targets.append(w)
         if not targets:
-            return self.ctx.home
+            return self.ctx.home if prog == "cd" else OPAQUE
+        if len(targets) >= 2:
+            return OPAQUE  # zsh two-arg `cd old new`: substitutes in cwd
+        if targets[0].glob:
+            return OPAQUE  # glob target (`cd **/**/**/a`): depth/target unknown
         t = targets[0].text
         if t == "-" or OPAQUE in t or (OPAQUE in cwd and not t.startswith("/")):
             return OPAQUE
         if self.cdpath and not t.startswith(("/", ".")):
             return OPAQUE
         joined = t if t.startswith("/") else f"{cwd}/{t}"
-        physical = any(w.text.startswith("-") and "P" in w.text for w in args)
         # where the shell really is: `cd lnk` is the link's target; `cd -P d/..` its parent,
         # `cd d/..` (logical) the directory `d` is in
         return _physical(joined if physical else _norm(joined), self.ctx)
 
-    def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
-        targets: list[Word] = []
+    def into_dir(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        """A source put in a target that may be a directory lands at `<target>/<its name>`:
+        a vendor root made there is `vendor_config` (`mv x/.agents .`, `cp -R x/.agents
+        $PWD`, `ln -s ../x/.agents .`). The guard cannot know the target is a directory, so
+        it always assumes it may be. A source whose name is a glob, or whose content is
+        copied (`x/`, `x/.`, `ditto`), may make any root. A link to a tree's top (`ln -s .
+        sub`) is refused: it names the top under another path. Routes no command line shows
+        (an archive extracted, a checkout) are the holder's check after every tool call"""
+        fctx = _folded(self.ctx)
+        if not fctx.vendor_roots:
+            return None
         plain = [w for w in args if not w.text.startswith("-")]
-        if prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
+        explicit = _option_values(args, ("-t", "--target-directory"))
+        if explicit:
+            ids = {id(w) for w in explicit}
+            sources = [w for w in plain if id(w) not in ids and w.text not in
+                       {e.text for e in explicit}]
+            targets = explicit
+        elif prog in ("ln", "link") and len(plain) == 1:
+            sources, targets = plain, [Word(".", ".")]
+        elif len(plain) >= 2:
+            sources, targets = plain[:-1], plain[-1:]
+        else:
+            return None
+        links = prog in ("ln", "link") or any(
+            w.text in ("-s", "-l", "--symbolic-link", "--link") for w in args)
+        firsts = {r.split("/")[0]: r for r in fctx.vendor_roots}
+        for src in sources:
+            text = src.text
+            if links and OPAQUE not in text:
+                p = _fold(_resolve(text, cwd))
+                if _at_or_above_top(p, fctx):
+                    return Refusal("vendor_config", f"{prog}: a link to a tree's top")
+            name = _fold(posixpath.basename(text.rstrip("/")))
+            contents = (prog == "ditto" or (text.endswith("/") and prog != "mv")
+                        or name in (".", ""))
+            if OPAQUE in name:
+                made = list(fctx.vendor_roots)  # unknown: may be any
+            elif contents:
+                made = list(fctx.vendor_roots)
+            elif src.glob or any(c in name for c in "*?["):
+                made = [r for f, r in firsts.items() if fnmatch.fnmatchcase(f, name)]
+            else:
+                made = [name, *([firsts[name]] if name in firsts else [])]
+            for t in targets:
+                for n in made:
+                    w = Word(f"{t.text.rstrip('/') or '/'}/{n}", t.raw)
+                    if _word_rule(w.text, self.ctx, cwd, write=True) == "vendor_config":
+                        return Refusal("vendor_config",
+                                       f"{prog}: {src.raw} into {t.raw} may make {n}")
+        return None
+
+    def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        refusal = self.written(prog, args, cwd)
+        if refusal is None and prog in _INTO_DIR:
+            refusal = self.into_dir(prog, args, cwd)  # after: a named target's rule first
+        return refusal
+
+    def written(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
+        targets: list[Word] = []
+        removed: list[Word] = []
+        plain = [w for w in args if not w.text.startswith("-")]
+        if prog in _REMOVERS:
+            removed = plain
+        elif prog == "mv":
+            explicit = _option_values(args, ("-t", "--target-directory"))
+            removed, targets = (plain, explicit) if explicit else (plain[:-1], plain[-1:])
+        elif prog in _WRITERS_ALL and (prog not in ("sed", "perl") or any(
                 w.text.startswith(("-i", "--in-place")) or (
                     prog == "perl" and w.text.startswith("-") and "i" in w.text[1:])
                 for w in args)):
@@ -2022,6 +4681,10 @@ class _Checker:
             targets = _option_values(args, ("-C", "--directory", "-d"))
         elif prog == "dd":
             targets = [Word(w.text[3:], w.raw) for w in args if w.text.startswith("of=")]
+        for w in removed:
+            refusal = self.write_target(w, cwd, removed=True)
+            if refusal:
+                return refusal
         for w in targets:
             refusal = self.write_target(w, cwd)
             if refusal:
@@ -2058,15 +4721,36 @@ class _Checker:
         for w in paths:
             p = _resolve(w.text, cwd)
             if OPAQUE in p:
-                if re.search(r"\.claude|projects|~|\bHOME\b", self.top_src):
+                if re.search(r"\.claude|\.gemini|\.codex|projects|~|\bHOME\b", self.top_src):
                     return Refusal("transcripts", f"{prog} on an unreadable path")
+                if self.ctx.is_judge and re.search(
+                    r"CLUSTER_HOME|clusters|experiments|judge|settings|cluster\.db", self.top_src
+                ):
+                    return Refusal("cluster_home", f"{prog} on an unreadable path")
                 continue
-            for t in self.ctx.transcripts:
-                if _under(t, p) or _under(p, t):
+            # as written and where it really is, in the guarded places' names too (a config
+            # dir given through a link), compared folded: a deny check
+            real = _realpath(p)
+            forms = {_fold(x) for x in (p, real, _mapped(real, self.ctx.real_roots),
+                                        _mapped(real, self.ctx.guarded_real))}
+            for t in _transcripts_folded(self.ctx):
+                if any(_under(t, x) or _under(x, t) for x in forms):
                     return Refusal("transcripts", f"{prog} reads {p} whole")
-            for root, rule in _read_roots(self.ctx):
-                if _under(root, p) and p != root:
-                    return Refusal(rule, f"{prog} reads {root} through {p}")
+            rule = _root_reached(forms, self.ctx, True)
+            if rule:
+                return Refusal(rule, f"{prog} reads {p}, at or above a guarded place")
+            if self.ctx.is_judge:
+                if any(_judge_outside_own(x, self.ctx) for x in forms):
+                    return Refusal("cluster_home", f"{prog} reads {p} outside judge workspace")
+                if w.glob and any(ch in p for ch in "*?["):
+                    cut = min(p.find(c) for c in "*?[" if c in p)
+                    gprefix = _norm(p[:cut].rsplit("/", 1)[0] or "/")
+                    greal = _realpath(gprefix)
+                    gforms = {_fold(x) for x in (gprefix, greal,
+                                                 _mapped(greal, self.ctx.real_roots),
+                                                 _mapped(greal, self.ctx.guarded_real))}
+                    if any(_judge_outside_own(x, self.ctx) for x in gforms):
+                        return Refusal("cluster_home", f"{prog} reads {w.raw} outside judge area")
             if w.glob:
                 rule = _glob_rule(p, self.ctx, cwd, ancestors=True)
                 if rule:
@@ -2089,11 +4773,14 @@ class _Checker:
         return None
 
     def http(self, args: list[Word]) -> Refusal | None:
-        """curl / wget / http / xh writing to GitHub's API"""
+        """curl / wget / http / xh writing to GitHub's API (and any network call for a blind
+        judge, E10)"""
         texts = [w.text for w in args]
         github = any(re.search(r"(api|uploads)\.github\.com", t) for t in texts) or (
             any(OPAQUE in t for t in texts) and "github" in self.top_src)
         if not github:
+            if self.ctx.is_judge:
+                return Refusal("judge_blind", "network HTTP tool refused in blind judge")
             return None
         write = False
         for k, t in enumerate(texts):
@@ -2110,7 +4797,11 @@ class _Checker:
                 write = True
             elif re.fullmatch(r"[\w.-]+:?=.*|[\w.-]+=@.*", t) and "github.com" not in t:
                 write = True  # httpie / xh data items
-        return Refusal("gh_api_write", "an HTTP write to GitHub") if write else None
+        if write:
+            return Refusal("gh_api_write", "an HTTP write to GitHub")
+        if self.ctx.is_judge:
+            return Refusal("judge_blind", "GitHub HTTP read refused in blind judge")
+        return None
 
     def shell_program(self, prog: str, args: list[Word], cmd: Command, cwd: str, depth: int,
                       tail_opaque: bool) -> Refusal | None:
@@ -2118,43 +4809,134 @@ class _Checker:
             refusal, _ = self.program(args, cmd, cwd, depth, True, tail_opaque)
             return refusal
         j = 0
+        from_stdin = False
+        from_c = False
+        saw_opaque_opt = False
         while prog not in ("source", ".") and j < len(args) and args[j].text.startswith(
-                ("-", "+")) and args[j].text not in ("-", "+"):
+                ("-", "+")) and args[j].text != "-":
             t = args[j].text
             if t == "--":
                 j += 1
                 break
-            if t in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            if args[j].opaque:
+                saw_opaque_opt = True
+                refusal = self.generated(args[j].raw, cwd, depth, exec_shell=True)
+                if refusal:
+                    return refusal
+                j += 1
+                continue
+            if t in ("--rcfile", "--init-file"):
+                if j + 1 < len(args) and args[j + 1].opaque:
+                    refusal = self.generated(args[j + 1].raw, cwd, depth, exec_shell=True)
+                    if refusal:
+                        return refusal
                 j += 2
                 continue
-            if not t.startswith("--") and "c" in t[1:]:
+            if t.startswith(("--rcfile=", "--init-file=")):
+                if args[j].opaque:
+                    refusal = self.generated(args[j].raw, cwd, depth, exec_shell=True)
+                    if refusal:
+                        return refusal
+                j += 1
+                continue
+            if t.startswith("--") and _fold(t[2:]).replace("_", "").replace("-", "") in (
+                    "shinstdin", "stdin"):
+                from_stdin = True
+                j += 1
+                continue
+            if t == "--command" or (prog == "fish" and t in ("-C", "--init-command")):
                 if j + 1 < len(args):
-                    return self.text(args[j + 1].text, cwd, depth, args[j + 1].raw)
-                return Refusal("too_deep", "shell -c without a command")
+                    refusal = self.text(args[j + 1].text, cwd, depth, args[j + 1].raw,
+                                        exec_shell=True)
+                    if refusal:
+                        return refusal
+                    if t == "--command":
+                        return None
+                    j += 2
+                    continue
+                return Refusal("too_deep", "shell command option without a command")
+            if t.startswith("--command=") or (prog == "fish" and t.startswith("--init-command=")):
+                val = t.split("=", 1)[1]
+                refusal = self.text(val, cwd, depth, args[j].raw, exec_shell=True)
+                if refusal:
+                    return refusal
+                if t.startswith("--command="):
+                    return None
+                j += 1
+                continue
+            if not t.startswith(("--", "++")):
+                sign = t[0]
+                opt_arg: str | None = None
+                took_next = False
+                for idx, ch in enumerate(t[1:], 1):
+                    if ch in ("o", "O"):
+                        if idx + 1 < len(t):
+                            opt_arg = t[idx + 1:]
+                        else:
+                            opt_arg = args[j + 1].text if j + 1 < len(args) else ""
+                            took_next = True
+                        if ch == "o" and opt_arg:
+                            if OPAQUE in opt_arg:
+                                from_stdin = True
+                                saw_opaque_opt = True
+                            else:
+                                norm = _fold(opt_arg).replace("_", "").replace("-", "")
+                                if (sign == "-" and norm in ("shinstdin", "stdin")) or (
+                                        sign == "+" and norm in ("noshinstdin", "nostdin")):
+                                    from_stdin = True
+                        break
+                    if ch == "c":
+                        from_c = True
+                    elif ch == "s":
+                        from_stdin = True
+                j += 2 if took_next else 1
+                continue
             j += 1
-        script = args[j] if j < len(args) else None
+        if from_c:
+            if j < len(args):
+                return self.text(args[j].text, cwd, depth, args[j].raw, exec_shell=True)
+            return Refusal("too_deep", "shell -c without a command")
+        if saw_opaque_opt:
+            for arg in args[j:]:
+                refusal = self.text(arg.text, cwd, depth, arg.raw, exec_shell=True)
+                if refusal:
+                    return refusal
+        script = None if (from_stdin or saw_opaque_opt) else (args[j] if j < len(args) else None)
         if script is not None and not script.opaque and script.text not in (
                 "-", "/dev/stdin") and not script.text.startswith(("/dev/fd/", "/proc/self/fd/")):
             return None  # a script file: not readable here (module docstring)
         if script is not None and script.opaque:
-            refusal = self.generated(script.raw, cwd, depth)
+            refusal = self.generated(script.raw, cwd, depth, exec_shell=True)
             if refusal:
                 return refusal
-        for body in cmd.heredocs:
-            refusal = self.text(body, cwd, depth)
+            # an opaque first word (`sh "$F" "..." </dev/null`) may expand to `-c` / `-s`, so
+            # trailing arguments may be executed as shell command strings
+            for arg in args[j + 1:]:
+                refusal = self.text(arg.text, cwd, depth, arg.raw, exec_shell=True)
+                if refusal:
+                    return refusal
+        for idx, body in enumerate(cmd.heredocs):
+            live = idx < len(cmd.heredoc_live) and bool(cmd.heredoc_live[idx])
+            prev_gen = self.from_generated
+            self.from_generated = self.from_generated or live
+            try:
+                refusal = self.text(body, cwd, depth, exec_shell=True)
+            finally:
+                self.from_generated = prev_gen
             if refusal:
                 return refusal
         strings = [r.target for r in cmd.redirects if r.op == "<<<"]
         for w in strings:
-            refusal = self.text(w.text, cwd, depth, w.raw)
+            refusal = self.text(w.text, cwd, depth, w.raw, exec_shell=True)
             if refusal:
                 return refusal
         if cmd.heredocs or strings:
             return None
         if any(r.op in ("<", "<&") for r in cmd.redirects):
             return None  # `bash < file`: a script file (module docstring)
-        # reads a pipe: what fills it is the rest of this line, which must print literal text
-        producers = [c for c in self.line if c is not cmd]
+        # reads a pipe: only commands preceding `cmd` on this line can feed its stdin
+        cmd_idx = next((k for k, c in enumerate(self.line) if c is cmd), len(self.line))
+        producers = self.line[:cmd_idx]
         if producers and not any(OPAQUE in w.text or w.text in _SHELLS for c in producers
                                  for w in c.words[:1]):
             return self.produced(producers, cwd, depth)
@@ -2163,15 +4945,59 @@ class _Checker:
         rule = mention_rule(self.top_src, self.ctx)
         return Refusal(rule, f"{prog} reading its script from stdin") if rule else None
 
-    def interpreter(self, prog: str, args: list[Word], cmd: Command) -> Refusal | None:
+    def reentry(self, args: list[Word], cmd: Command, cwd: str, depth: int,
+                module: str) -> Refusal | None:
+        """The words after a module that runs another module, program or code: a word the
+        guard cannot read is refused; each word (`-mpdb` and `--module=pdb` too) naming a
+        refused module is; code is judged as unparsed code; then as an unknown program's"""
+        for w in args:
+            if OPAQUE in w.text:
+                return Refusal("program_unreadable", f"python -m {module}: a word the guard "
+                               "cannot read")
+            word = re.sub(r"^(?:-m|--module=)", "", w.text)
+            refusal = _module_rule(word)
+            if refusal:
+                return refusal
+            rule = mention_rule(w.text, self.ctx)
+            if rule:
+                return Refusal(rule, f"python -m {module} code")
+        return self.later_words(args, cmd, cwd, depth, module.casefold())
+
+    def interpreter(self, prog: str, args: list[Word], cmd: Command,
+                    later: "Callable[[list[Word], str], Refusal | None] | None" = None,
+                    ) -> Refusal | None:
         ctx = self.ctx
-        for k, w in enumerate(args[:-1]):
-            if w.text == "-m":
-                module = args[k + 1].text.split(".")[0]
-                if module == "cluster":
-                    return Refusal("cluster_not_simple", f"{prog} -m cluster")
-                if module == "jarvis":
-                    return Refusal("jarvis")
+        if re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)):
+            target = _python_target(prog, args)
+            if target is not None and target[0] == _SCRIPT and re.fullmatch(
+                    r"(?:" + "|".join(sorted(_DEBUGGER_FILES)) + r")[0-9.]*\.py",
+                    posixpath.basename(target[1]), re.I):
+                # a Python debugger module's own file run as the script (`python3 .../pdb.py`),
+                # found by the same exact option reader as `-m`; the words after the script
+                # are its own arguments, never judged by this rule
+                return Refusal("process_attach", target[1])
+            found = _python_module(prog, args)
+            if found is not None:
+                module, after = found
+                if OPAQUE in module:
+                    return Refusal("program_unreadable", f"{prog}: an option or module the "
+                                   "guard cannot read exactly")
+                refusal = _module_rule(module)
+                if refusal:
+                    return refusal
+                name = module.split(".")[0]
+                if name.casefold() in _REENTRY_MODULES and later is not None:
+                    refusal = later(args[after:], name)
+                    if refusal:
+                        return refusal
+        if re.fullmatch(r"node(js)?", _fold(prog)):
+            # node's debugger client attaches to a running node (`-p <pid>`, `host:port`). It
+            # is the first word that is not an option; an option before it may take a value,
+            # so then `inspect` anywhere later is refused (exact or refused)
+            first = next((k for k, w in enumerate(args) if not w.text.startswith("-")), None)
+            if first is not None and (args[first].opaque or args[first].text == "inspect" or (
+                    first > 0 and any(w.text == "inspect" for w in args[first:]))):
+                return Refusal("process_attach", f"{prog} inspect")
         code = [args[k + 1].text for k, w in enumerate(args[:-1])
                 if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
                                              w.text.startswith("--") and w.text[-1:] in "ce"
@@ -2244,10 +5070,17 @@ class _Checker:
             refusal = self.read_only_git(sub, args)
             if refusal:
                 return refusal
+        if ctx.is_judge and sub in ("fetch", "pull", "ls-remote", "remote"):
+            return Refusal("judge_blind", f"git {sub}")
         for w in _option_values(args, _GIT_EXEC_OPTS.get(sub, ())):
             if sub in ("fetch", "pull", "ls-remote", "archive"):
                 return Refusal("push_plumbing", f"git {sub} with a remote program")
-            refusal = self.text(w.text, here, depth, w.raw)
+            prev_untrusted = self.untrusted_wrapper
+            self.untrusted_wrapper = True
+            try:
+                refusal = self.text(w.text, here, depth, w.raw, exec_shell=True)
+            finally:
+                self.untrusted_wrapper = prev_untrusted
             if refusal:
                 return refusal
         if sub in ("commit", "push", "merge", "tag") and any(
@@ -2276,11 +5109,21 @@ class _Checker:
             return self.git_config(args)
         if sub == "submodule" and args and args[0].text == "foreach":
             rest = [w for w in args[1:] if not w.text.startswith("--")]
-            return self.text(" ".join(w.text for w in rest), here, depth,
-                             " ".join(w.raw for w in rest))
+            prev_untrusted = self.untrusted_wrapper
+            self.untrusted_wrapper = True
+            try:
+                return self.text(" ".join(w.text for w in rest), here, depth,
+                                 " ".join(w.raw for w in rest), exec_shell=True)
+            finally:
+                self.untrusted_wrapper = prev_untrusted
         if sub == "bisect" and args and args[0].text == "run" and len(args) > 1:
-            refusal, _ = self.program(args[1:], Command(args[1:]), here, depth, True, False)
-            return refusal
+            prev_untrusted = self.untrusted_wrapper
+            self.untrusted_wrapper = True
+            try:
+                refusal, _ = self.program(args[1:], Command(args[1:]), here, depth, True, False)
+                return refusal
+            finally:
+                self.untrusted_wrapper = prev_untrusted
         return None
 
     def git_writes(self, sub: str, args: list[Word], here: str) -> Refusal | None:
@@ -2317,8 +5160,14 @@ class _Checker:
             if sub == "checkout" and after_dashes:
                 continue  # the tree-ish before `--`
             targets.append(w)
-        for w in targets:
-            refusal = self.write_target(w, here)
+        if sub == "mv":
+            refusal = self.into_dir("mv", targets, here)
+            if refusal:
+                return refusal
+        # `git rm` removes its paths; `git mv` removes all but its last (the destination)
+        gone = len(targets) if sub == "rm" else len(targets) - 1 if sub == "mv" else 0
+        for k, w in enumerate(targets):
+            refusal = self.write_target(w, here, removed=k < gone)
             if refusal:
                 return refusal
         return None
@@ -2402,7 +5251,7 @@ class _Checker:
                 continue
             positionals.append(w)
             j += 1
-        if any(OPAQUE in w.text or "$" in w.raw or "`" in w.raw for w in positionals):
+        if any(OPAQUE in w.text or "$" in w.expanding or "`" in w.expanding for w in positionals):
             return Refusal("push_unreadable", "an expansion in the push arguments")
         refspecs = positionals if remote_given else positionals[1:]
         if not remote_given and positionals and positionals[0].text != "origin":
@@ -2555,9 +5404,16 @@ class _Checker:
                 return Refusal("role_no_pr_write", f"gh pr {action}")
             if action in ("create", "edit"):
                 return self.gh_base(words, required=action == "create")
+            if ctx.is_judge:
+                return Refusal("judge_blind", f"gh pr {action}".strip())
             return None
         if group == "api":
-            return self.gh_api(words[words.index(pos[0]) + 1:])
+            refusal = self.gh_api(words[words.index(pos[0]) + 1:])
+            if refusal is not None:
+                return refusal
+            if ctx.is_judge:
+                return Refusal("judge_blind", "gh api")
+            return None
         if group == "auth" and (action in ("token", "git-credential") or (
                 action == "status" and any(t in ("-t", "--show-token") for t in texts))):
             return Refusal("credentials", f"gh auth {action}")
@@ -2571,6 +5427,8 @@ class _Checker:
                 group == "release" and action in ("create", "edit", "delete", "upload")) or (
                 group == "ruleset" and action not in ("list", "view", "check", "")):
             return Refusal("gh_repo_admin", f"gh {group} {action}")
+        if ctx.is_judge:
+            return Refusal("judge_blind", f"gh {group} {action}".strip())
         return None
 
     def gh_base(self, words: list[Word], required: bool) -> Refusal | None:
@@ -2668,6 +5526,14 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
         path = ctx.home + path[1:]
     raw = path if path.startswith("/") else f"{ctx.cwd}/{path}"
     p = _norm(raw)
+    if write:
+        # the file tools take `..` lexically (`lnk/../f` is the `f` beside `lnk`); a tool that
+        # resolves it after the link (an MCP server) writes where the kernel would. Either
+        # reading refusing refuses
+        rule = _write_target_rule(p, p, ctx)
+        if rule is None and raw != p:
+            rule = _write_target_rule(p, raw, ctx)
+        return rule
     rule = path_rule(p, ctx, write)
     if rule is None:
         rule = _physical_rule(raw, ctx, write)
@@ -2677,6 +5543,8 @@ def _tool_path_rule(path: str, ctx: Context, write: bool) -> str | None:
 def _mcp(tool_name: str, tool_input: dict[str, Any], ctx: Context) -> Decision:
     if _MCP_WRITE.search(tool_name):
         return Decision(Refusal("mcp_write", tool_name))
+    if ctx.is_judge and tool_name.casefold().startswith("mcp__github"):
+        return Decision(Refusal("judge_blind", tool_name))
     want = f"cluster/{ctx.cluster_id}"
     for key in _MCP_BASE_KEYS:
         value = tool_input.get(key)
@@ -2706,11 +5574,15 @@ def decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
         return _decide(tool_name, tool_input, ctx)
     except OverBudget as e:
         return Decision(Refusal("over_budget", str(e)))
+    except Unreadable as e:
+        return Decision(Refusal("path_unreadable", str(e)))
 
 
 def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
     if not isinstance(tool_name, str) or not tool_name or not isinstance(tool_input, dict):
         return Decision(Refusal("malformed"))
+    if ctx.is_child and tool_name in SUBAGENT_SPAWN_TOOLS:
+        return Decision(Refusal("subagent_depth_exceeded", tool_name))
     if tool_name.startswith("mcp__"):
         return _mcp(tool_name, tool_input, ctx)
     if tool_name in WRITE_TOOLS:
@@ -2722,29 +5594,83 @@ def _decide(tool_name: Any, tool_input: Any, ctx: Context) -> Decision:
         rule = _tool_path_rule(path, ctx, write=True)
         return Decision(Refusal(rule, tool_name) if rule else None)
     if tool_name in READ_TOOLS:
+        glob_base = ctx.cwd
+        if tool_name == "Glob":
+            bp_raw = tool_input.get("path")
+            if isinstance(bp_raw, str) and bp_raw:
+                bp = ctx.home + bp_raw[1:] if bp_raw.startswith("~") else bp_raw
+                glob_base = _norm(bp if bp.startswith("/") else f"{ctx.cwd}/{bp}")
         for key in ("file_path", "path", "notebook_path", "pattern"):
             value = tool_input.get(key)
             if isinstance(value, str) and value:
-                if key == "pattern" and not value.startswith(("/", "~")):
+                if key == "pattern" and tool_name != "Glob" and not value.startswith(("/", "~")):
                     continue
-                value = ctx.home + value[1:] if value.startswith("~") else value
-                raw = value if value.startswith("/") else f"{ctx.cwd}/{value}"
-                p = _norm(raw)
-                bare = _realpath(raw if not any(c in raw for c in "*?[") else p)
-                real = _mapped(bare, ctx.real_roots)
-                if _credentials(p, ctx) or _credentials(real, ctx) or _credentials(bare, ctx):
-                    return Decision(Refusal("credentials", tool_name))
-                # a glob reaches whatever lies under its literal prefix (and that prefix's
-                # real path); Grep and Glob recurse, so a directory above the transcripts
-                # reaches them too
-                cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
-                prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
-                prefixes = (prefix, _realpath(prefix))
-                recursive = tool_name in ("Grep", "Glob") or cut < len(p)
-                for t in ctx.transcripts:
-                    if (_under(p, t) or _under(real, t) or _under(bare, t)
-                            or (recursive and any(_under(t, x) for x in prefixes))):
-                        return Decision(Refusal("transcripts", tool_name))
+                if tool_name == "Read" and key == "file_path" and (
+                        own_output(value, ctx) or own_prompt(value, ctx)):
+                    continue
+                candidates = [value]
+                if tool_name == "Glob" and key == "pattern":
+                    if ctx.is_judge and _judge_glob_braces_unsafe(value):
+                        return Decision(Refusal("cluster_home", tool_name))
+                    if not value.startswith(("/", "~")):
+                        # `**` or `*` before `..` can match 0 levels (`**/../settings/*` ->
+                        # `../settings/*`); check the zero-depth variant too so normpath never
+                        # cancels `..` against a preceding wildcard component.
+                        comps = value.split("/")
+                        if ".." in comps:
+                            last_up = max(i for i, c in enumerate(comps) if c == "..")
+                            if ctx.is_judge and any(
+                                any(ch in seg for ch in "*?[{}") for seg in comps[:last_up]
+                            ):
+                                return Decision(Refusal("cluster_home", tool_name))
+                            stripped = "/".join(
+                                c for i, c in enumerate(comps)
+                                if not (i < last_up and any(ch in c for ch in "*?["))
+                            )
+                            if stripped and stripped != value:
+                                candidates.append(stripped)
+                base_dir = glob_base if (tool_name == "Glob" and key == "pattern") else ctx.cwd
+                for cand in candidates:
+                    cval = ctx.home + cand[1:] if cand.startswith("~") else cand
+                    raw = cval if cval.startswith("/") else f"{base_dir}/{cval}"
+                    p = _norm(raw)
+                    bare = _realpath(raw if not any(c in raw for c in "*?[") else p)
+                    # as written, where it really is, and that real path in the rules' names
+                    # and in the guarded places' names (a config dir given through a link)
+                    forms = (p, _mapped(bare, ctx.real_roots), bare,
+                             _mapped(bare, ctx.guarded_real))
+                    if any(_credentials(x, ctx) for x in forms):
+                        return Decision(Refusal("credentials", tool_name))
+                    # a glob reaches whatever lies under its literal prefix (and that prefix's
+                    # real path); Grep and Glob recurse, so a directory above the transcripts
+                    # reaches them too. Compared folded: a deny check
+                    cut = min([p.find(c) for c in "*?[" if c in p] or [len(p)])
+                    prefix = (p[:cut].rsplit("/", 1)[0] if cut < len(p) else p) or "/"
+                    real_prefix = _realpath(prefix)
+                    prefixes = {_fold(x) for x in (prefix, real_prefix,
+                                                   _mapped(real_prefix, ctx.real_roots),
+                                                   _mapped(real_prefix, ctx.guarded_real))}
+                    folded = {_fold(x) for x in forms}
+                    recursive = tool_name in ("Grep", "Glob") or cut < len(p)
+                    for t in _transcripts_folded(ctx):
+                        if (any(_under(x, t) for x in folded)
+                                or (recursive and any(_under(t, x) for x in prefixes))):
+                            return Decision(Refusal("transcripts", tool_name))
+                    rule = _root_reached(forms, ctx, False) or (
+                        _root_reached(prefixes, ctx, True) if recursive else None)
+                    if rule:
+                        return Decision(Refusal(rule, tool_name))
+                    ch_rule = path_rule(p, ctx, False) or _real_rule(bare, ctx, False)
+                    if ch_rule is None and recursive:
+                        ch_rule = path_rule(prefix, ctx, False) or _real_rule(real_prefix, ctx,
+                                                                              False)
+                    if ch_rule is None and recursive:
+                        fch = _folded(ctx).cluster_home
+                        fch_real = _fold(_place_realpath(ctx.cluster_home))
+                        if any(_under(fch, x) or _under(fch_real, x) for x in prefixes):
+                            ch_rule = "cluster_home"
+                    if ch_rule:
+                        return Decision(Refusal(ch_rule, tool_name))
         return Decision()
     command = tool_input.get("command")
     if tool_name in ("Bash", "Monitor") and "command" not in tool_input:
@@ -2763,6 +5689,8 @@ def check_command(command: str, ctx: Context, bash: bool = True) -> Decision:
         return _check_command(command, ctx, bash)
     except OverBudget as e:
         return Decision(Refusal("over_budget", str(e)))
+    except Unreadable as e:
+        return Decision(Refusal("path_unreadable", str(e)))
 
 
 def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
@@ -2779,7 +5707,11 @@ def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
     if not verb or verb in ("--version", "--help", "-h"):
         return Decision()
     if verb in SESSION_READS:
+        if ctx.is_judge:
+            return Decision(Refusal("judge_blind", f"cluster {verb}"))
         return Decision()
+    if ctx.is_child and verb in CHILD_REFUSED_VERBS:
+        return Decision(Refusal("subagent_verb_refused", f"subagent may not call {verb}"))
     if verb not in ROLE_VERBS[ctx.role]:
         return Decision(Refusal("cluster_role", f"{ctx.role} may not call {verb}"))
     return Decision(verb=verb if verb in RECORDED_VERBS else None)

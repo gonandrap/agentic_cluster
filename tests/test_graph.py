@@ -633,3 +633,48 @@ def test_status_shows_no_edges_of_an_order_that_ended(conn):
         {"edge_id": eid, "kind": "declared", "from_type": "order", "from": "o-2",
          "to_type": "order", "to": "o-1", "paths": [], "level": "order",
          "blocking": False}]  # o-1 merged: the edge holds nothing
+
+
+def test_experiment_arms_have_zero_cross_arm_observed_edges(conn, monkeypatch):
+    """Decision E4: 2-arm and 3-arm experiments touching identical files (and EVERYTHING) produce
+    zero cross-arm edges, while intra-arm and unrelated cross-order edges remain active"""
+    from cluster import overlap
+
+    monkeypatch.setenv(overlap.MAX_PATHS_ENV, "3")
+    g.order(conn, "exp1--a", experiment_id="exp-1", created_at=1.0)
+    g.order(conn, "exp1--b", experiment_id="exp-1", created_at=2.0)
+    g.order(conn, "exp1--c", experiment_id="exp-1", created_at=3.0)
+    g.order(conn, "o-other", experiment_id=None, created_at=4.0)
+
+    g.task(conn, "t-a1", "exp1--a", created_at=1.0)
+    g.task(conn, "t-a2", "exp1--a", created_at=2.0)
+    g.task(conn, "t-b1", "exp1--b", created_at=3.0)
+    g.task(conn, "t-c1", "exp1--c", created_at=4.0)
+    g.task(conn, "t-o1", "o-other", created_at=5.0)
+
+    for tid in ("t-a1", "t-a2", "t-b1", "t-c1", "t-o1"):
+        g.touch(conn, tid, "src/shared.py")
+
+    graph.tick(conn)
+    pairs = {(e["from_id"], e["to_id"]) for e in _edges(conn)}
+    # Intra-arm task overlap in exp1--a exists
+    assert ("t-a2", "t-a1") in pairs
+    # Zero cross-arm observed edges among exp1--a, exp1--b, exp1--c
+    arm_of = {"t-a1": "a", "t-a2": "a", "t-b1": "b", "t-c1": "c"}
+    for frm, to in pairs:
+        if frm in arm_of and to in arm_of:
+            assert arm_of[frm] == arm_of[to], f"unexpected cross-arm edge {frm} -> {to}"
+    # Unrelated order o-other still gets observed order-level edges to the experiment arms
+    assert {("t-o1", "t-a1"), ("t-o1", "t-a2"), ("t-o1", "t-b1"), ("t-o1", "t-c1")} <= pairs
+    assert graph.order_ready_for_main(conn, "exp1--a")
+    assert graph.order_ready_for_main(conn, "exp1--b")
+    assert graph.order_ready_for_main(conn, "exp1--c")
+    assert not graph.order_ready_for_main(conn, "o-other")
+
+    # Even when arm B hits the EVERYTHING path cap, no cross-arm edge is created in exp-1
+    g.touch(conn, "t-b1", "f1.py", "f2.py", "f3.py", "f4.py")
+    graph.tick(conn)
+    pairs_after = {(e["from_id"], e["to_id"]) for e in _edges(conn)}
+    for frm, to in pairs_after:
+        if frm in arm_of and to in arm_of:
+            assert arm_of[frm] == arm_of[to], f"EVERYTHING leaked cross-arm edge {frm} -> {to}"
