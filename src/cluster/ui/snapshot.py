@@ -16,7 +16,18 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import CONTRACT, db, exp_report, graph, harness, machines, phases, status, vendors
+from .. import (
+    CONTRACT,
+    db,
+    exp_report,
+    graph,
+    harness,
+    machines,
+    phases,
+    refusals,
+    status,
+    vendors,
+)
 from . import graph_read
 
 #: Spec 3.5 targets, used when a session's bundle cannot be read
@@ -329,6 +340,12 @@ def _held(conn: sqlite3.Connection, project: str) -> list[dict[str, Any]]:
              "position": i} for i, r in enumerate(rows, 1)]
 
 
+def _refused(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any]:
+    """Additive, only on an order whose lead start was refused for good (`refusals`)"""
+    rec = refusals.view(conn, r)
+    return {} if rec is None else {"refused": rec}
+
+
 def _finished(conn: sqlite3.Connection, project: str, now: float) -> list[dict[str, Any]]:
     terminal = sorted(machines.CLUSTER.terminal)
     marks = ", ".join("?" for _ in terminal)
@@ -337,7 +354,7 @@ def _finished(conn: sqlite3.Connection, project: str, now: float) -> list[dict[s
         " AND ((state = 'failed' AND cleaned_at IS NULL) OR updated_at >= ?)"
         " ORDER BY updated_at DESC, rowid DESC LIMIT ?",
         (project, *terminal, now - FINISHED_WINDOW_S, FINISHED_MAX))
-    return [{"order_id": r["order_id"], "cluster_id": r["cluster_id"],
+    return [{**_refused(conn, r), "order_id": r["order_id"], "cluster_id": r["cluster_id"],
              "vendor": status.vendor_of(r),
              "role_subclusters": status.role_subclusters_of(r),
              "validation_contract": status.validation_contract_of(r),
@@ -384,7 +401,8 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
             if f["state"] == "failed":
                 found.append((2, {"project": name, "order_id": f["order_id"],
                                   "title": f["title"], "kind": "failed", "reason": f["reason"],
-                                  "since": f["updated_at"]}))
+                                  "since": f["updated_at"],
+                                  **({"refused": f["refused"]} if "refused" in f else {})}))
     found.sort(key=lambda item: (item[0], item[1]["since"] or now))
     return [item for _, item in found]
 

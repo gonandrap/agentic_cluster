@@ -11,7 +11,18 @@ import time
 import pytest
 from supfix import ORDER, make
 
-from cluster import adapter, commands_apply, db, gitcmd, layout, machines, queue, sessions, waitverb
+from cluster import (
+    adapter,
+    commands_apply,
+    db,
+    gitcmd,
+    layout,
+    machines,
+    queue,
+    refusals,
+    sessions,
+    waitverb,
+)
 from cluster import supervisor as sv
 from cluster.adapter import Runtime
 from cluster.cli import main
@@ -788,3 +799,70 @@ def test_the_runtime_passes_a_tasks_model_and_effort_to_spawn(monkeypatch):
     monkeypatch.setattr(sessions, "spawn", spawn)
     Runtime().spawn(None, "o", "worker", "t", prompt="p", overrides={"model": "m"})  # type: ignore[arg-type]
     assert seen == {"prompt": "p", "model": "m", "effort": None}
+
+
+# -- start refusals: transient ones retried, the ones no resume clears final (issue #163)
+
+
+def _refusing(monkeypatch, code, times):
+    """`sessions.spawn` raises a start failure named `code` for the first `times` lead starts,
+    as a vendor's holder reports one; each call is listed"""
+    real, calls = sessions.spawn, []
+
+    def spawn(conn, order_id, role, *a, **kw):
+        calls.append(role)
+        if role == "lead" and len([c for c in calls if c == "lead"]) <= times:
+            e = sessions.StartFailed(f"refused: {code}")
+            e.code = e.error = code
+            raise e
+        return real(conn, order_id, role, *a, **kw)
+
+    monkeypatch.setattr(sessions, "spawn", spawn)
+    return calls
+
+
+def test_a_transient_lead_start_failure_is_retried_as_before(w, monkeypatch):
+    calls = _refusing(monkeypatch, "start_failed", 1)
+    w.push()
+    r = w.tick()
+    assert r.stages["starting"][ORDER] == {"lead_start_failed": "start_failed", "attempt": 1}
+    assert w.order()["state"] == "starting" and refusals.get(w.conn, ORDER) is None
+    w.tick()
+    assert w.order()["state"] == "running" and calls == ["lead", "lead"]
+    assert "refused" not in w.cli("status", "--order", ORDER, "--json")[1]["projects"]["p"][
+        "clusters"][0]
+
+
+def test_a_lead_replacement_refused_for_good_pauses_the_order_as_final(w, monkeypatch):
+    """Mid-run (a lost lead replaced), the order cannot fail from `paused`: it stays paused,
+    for good and final; a resume is refused with the rule and spawns nothing"""
+    lead = running(w)
+    calls = _refusing(monkeypatch, "vendor_files_in_tree", 99)
+    vanish(w, lead)
+    w.tick()
+    w.tick()
+    o = w.order()
+    assert o["state"] == "paused" and o["reason"] == "vendor_files_in_tree"
+    assert calls == ["lead"]  # one refused start, and no other
+    [c] = w.cli("status", "--order", ORDER, "--json")[1]["projects"]["p"]["clusters"]
+    assert c["refused"]["rule"] == "vendor_files_in_tree" and c["refused"]["final"] is True
+    assert c["pause"]["lifted_by"] == "none" and "final" in c["pause"]["detail"]
+    code, out = w.cli("resume", ORDER, "--command-id", "c-resume", "--json")
+    assert code != 0 and out["error"] == refusals.REASON and out["final"] is True, out
+    assert out["rule"] == "vendor_files_in_tree"
+    for _ in range(3):
+        w.tick()
+    assert calls == ["lead"] and w.order()["state"] == "paused"
+    w.client("cancel", ORDER)  # what the client can do with it
+    w.tick()
+    assert w.order()["state"] == "cancelled"
+
+
+def test_a_long_refusal_detail_is_cut_with_a_visible_ellipsis():
+    """The vendor message can pass the record's bound: the cut shows, it does not read as text"""
+    assert refusals.clip(None) == ""
+    exact = "x" * refusals.DETAIL_MAX
+    assert refusals.clip(exact) == exact
+    cut = refusals.clip("a" * 290 + " (remove it, then resume)")
+    assert len(cut) <= refusals.DETAIL_MAX and cut.endswith("…")
+    assert cut.startswith("a" * 290)

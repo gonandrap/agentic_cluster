@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from supfix import REPO, SupWorld, make
+from gitfix import commit_to
+from supfix import DEFAULT, REPO, SupWorld, make
 
+from cluster import adapter, db, events, layout, machines, refusals, transcript
 from cluster import commands_apply as capply
-from cluster import layout, transcript
+from cluster.orders import order_row
 from cluster.vendors import agy
 
 
@@ -741,3 +743,69 @@ def test_subcluster_agy_order_waits_for_background_subcluster_probe_and_starts(
     agy._write(sub_cache, {"version": agy.VERIFIED_VERSION, "passed": True, "at": time.time()})
     w.until(lambda: w.order("o-sub")["state"] == "running"
             and w.sessions_of("lead", oid="o-sub") != [])
+
+
+# -- a start refusal no resume clears (issue #163, item 4)
+
+
+def _tracking_an_agy_skill(w: AgyWorld) -> None:
+    """The repository tracks one of agy's own roots at its top level, which agy would load:
+    the holder refuses every tree of it (`vendor_files_in_tree`). The push check that
+    refuses it first (`pushtree`) is skipped here: the suite's repository source cannot be
+    fetched. Another vendor's root would not do: agy trees hide those (`sparse`)"""
+    commit_to(w.bare, DEFAULT, ".agents/skills/x/SKILL.md", "---\nname: x\n---\n")
+
+
+def test_a_start_refused_for_good_fails_the_order_after_one_lost_lead(w):
+    _tracking_an_agy_skill(w)
+    w.push("o-1", "--vendor", "agy")
+    w.until(lambda: w.order()["state"] == "failed", green=False)
+    o = w.order()
+    assert o["reason"] == refusals.REASON
+    [lead] = w.sessions_of("lead")  # exactly one lead, lost with the vendor's rule
+    assert lead["state"] == "lost"
+    assert adapter.lost_reason(w.conn, lead["session_id"]) == "vendor_files_in_tree"
+    assert w.fake.calls("initialize") == []  # refused before agy ever ran
+    [failed] = [e for e in w.events("cluster_state") if e.get("to") == "failed"]
+    assert failed["rule"] == "vendor_files_in_tree" and failed["final"] is True
+    assert ".agents" in failed["detail"] and failed["hint"] == refusals.HINT
+    # the client sees the rule and the message as final
+    code, st = w.cli("status", "--order", "o-1", "--json")
+    assert code == 0, st
+    [c] = st["projects"]["p"]["clusters"]
+    assert c["state"] == "failed" and c["reason"] == refusals.REASON
+    assert c["refused"]["rule"] == "vendor_files_in_tree" and c["refused"]["final"] is True
+    assert ".agents" in c["refused"]["detail"]
+    # a resume spawns nothing: it reports the final reason instead
+    code, out = w.cli("resume", "o-1", "--command-id", "c-resume", "--json")
+    assert code != 0 and out["error"] == refusals.REASON, out
+    assert out["rule"] == "vendor_files_in_tree" and ".agents" in out["detail"]
+    assert out["final"] is True
+    for _ in range(3):
+        w.tick()
+    assert len(w.sessions_of("lead")) == 1 and w.order()["state"] == "failed"
+
+
+def test_an_order_held_by_such_a_refusal_before_the_check_fails_on_resume(w):
+    """An order held at `starting` by the refusal from before it failed orders (the loop of
+    issue #163): its resume fails it with the final reason and starts nothing"""
+    w.push("o-1", "--vendor", "agy")
+    with db.write(w.conn):
+        o = order_row(w.conn, "o-1")
+        if o["state"] == "held":
+            o = machines.move_order(w.conn, "o-1", "held", "starting", reason="released")
+        capply.pause_order(w.conn, o, "vendor_files_in_tree", w.now)
+        events.append_for_order(w.conn, "guard_refused", "o-1", rule="vendor_files_in_tree",
+                                detail="agy would load ['/c/.claude/skills']", tool=None,
+                                session_id=None, failure_id=None)
+    w.tick()
+    assert w.order()["state"] == "starting" and w.sessions_of("lead") == []
+    w.client("resume", "o-1")
+    w.tick()
+    o = w.order()
+    assert (o["state"], o["reason"]) == ("failed", refusals.REASON)
+    rec = refusals.get(w.conn, "o-1")
+    assert rec is not None and rec["detail"] == "agy would load ['/c/.claude/skills']"
+    for _ in range(2):
+        w.tick()
+    assert w.sessions_of("lead") == []

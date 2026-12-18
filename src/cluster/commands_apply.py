@@ -59,9 +59,10 @@ from . import (
     mailbox,
     mainsync,
     questions,
+    refusals,
 )
 from . import queuestate as qs
-from .client_commands import MID_ROUND_STATES, held_refusal
+from .client_commands import MID_ROUND_STATES, final_refusal, held_refusal
 from .errors import VerbError
 from .orders import order_row
 
@@ -405,6 +406,15 @@ def pause_for_good(conn: sqlite3.Connection, order: sqlite3.Row, reason: str,
     return True
 
 
+def _refusal_detail(conn: sqlite3.Connection, order_id: str, rule: str) -> str:
+    """The vendor's message of the order's last `guard_refused` event for `rule`"""
+    row = conn.execute("SELECT json_extract(payload, '$.detail') FROM events WHERE"
+                       " order_id = ? AND type = 'guard_refused' AND"
+                       " json_extract(payload, '$.rule') = ? ORDER BY id DESC LIMIT 1",
+                       (order_id, rule)).fetchone()
+    return str(row[0] or "") if row else ""
+
+
 def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
            view: dict[str, Any] | None, now: float) -> dict[str, Any]:
     verb = cmd["verb"]
@@ -433,6 +443,16 @@ def _apply(conn: sqlite3.Connection, cmd: sqlite3.Row, args: dict[str, Any],
         return {"order_id": oid, "state": row["state"], "paused": True,
                 "held": row["state"] != "paused"}
     if verb == "resume":
+        final_refusal(conn, oid, order["state"])
+        if order["state"] == "starting" and refusals.permanent(pause_reason(conn, order)):
+            # held at its start by a refusal no resume clears (recorded before such a
+            # refusal failed the order): it fails now, and nothing starts again
+            rule = str(pause_reason(conn, order))
+            refusals.record_in(conn, oid, rule, _refusal_detail(conn, oid, rule), now)
+            rec = refusals.get(conn, oid) or {}
+            return {"order_id": oid, "state": "failed", "reason": refusals.REASON,
+                    "rule": rule, "detail": rec.get("detail"), "hint": rec.get("hint"),
+                    "final": True}
         if not is_paused(conn, order):
             _refuse(order, verb)
         raised = raise_fuse(conn, oid)
