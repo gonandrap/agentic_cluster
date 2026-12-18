@@ -339,7 +339,11 @@ the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
   `$1[x]`, `$#a[x]`, `${a}[x]`) are arithmetic. A `[[` ends only at an unquoted `]]` that
   ends a piece (`[[ "]]" == x && X -eq 1 ]]`). A value `read`, `printf -v`, `mapfile`,
   `getopts`, `for`, `select` or `${y:=...}` gives a `-i` name is refused: it is evaluated. So
-  is any other builtin word naming one (zsh `vared`, `zparseopts`, `sysread`, `zstat -A`).
+  is any other command whose words hold a `-i` name anywhere, attached options included (zsh
+  `zparseopts -Ay`, `read -ry`, `eval 'y=x'`), except `let`, the tests, `for`, `select`,
+  `unset`, `echo`, `:`, `true` and `false`. A `-i` array's elements are arithmetic
+  (`y=(x)`). Every special parameter, `$(...)`, `$((...))` and a nested `${...}` take zsh
+  subscripts too (`$?[x]`, `$(cmd)[x]`, `${a:-${b}}[x]`).
   `${x@P}` runs `$(...)` in the value: only `@Q @U @u @L @a @K @k @E @A` are allowed. A name
   inside a `${...}` or `((...))` span counts as a read only when the span holds no quote,
   escape or separator (`echo '(('; read i; echo '))'` is no span).

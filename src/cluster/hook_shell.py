@@ -79,6 +79,10 @@ class ZshSyntax(ParseError):
 
 
 _INT = re.compile(r"-?[0-9]+")
+#: Commands that assign no name their words hold (an attributed name in them is no setter;
+#: `let`, `[[` and the tests check their names as arithmetic; `for` / `select` are read)
+_NO_ASSIGN = frozenset({"let", "[[", "test", "[", "for", "select", "unset", "echo", ":",
+                        "true", "false"})
 #: The `${x@op}` transforms that run nothing (`@P` expands a prompt: it runs `$(...)`)
 _SAFE_TRANSFORMS = frozenset({"@Q", "@U", "@u", "@L", "@a", "@K", "@k", "@E", "@A"})
 #: The `[[` operators that evaluate their operands as arithmetic in bash
@@ -594,8 +598,10 @@ class _Lexer:
             if setting and m:
                 self.arith_text(m.group(2))  # `a[$x]=1`
             a = _ASSIGN_NAME.fullmatch(w.text)
-            if setting and a and a.group(1) in self.attributed:
-                self.arith_text(a.group(2))  # `declare -i y=x`, `y=$x` once `y` is
+            if (setting and a and a.group(1) in self.attributed
+                    and not re.match(r"[A-Za-z_][A-Za-z0-9_]*\+?=\(", w.raw)):
+                # `declare -i y=x`, `y=$x` once `y` is; `y=(...)`: `array` reads each element
+                self.arith_text(a.group(2))
         if prog == "let":
             for w in args:
                 self.arith_text(w.raw)  # `let "y=x"`
@@ -665,14 +671,13 @@ class _Lexer:
                     self.arith_text(m.group(2))
         if prog in ("for", "select") and len(texts) > i + 1 and texts[i + 1] in self.attributed:
             names.append((texts[i + 1], words[i + 1].raw))
-        elif self.attributed and not typeset and prog not in ("let", "[[", "test", "[", "for",
-                                                             "select", "unset"):
-            # any other builtin that names an attributed name may assign it (zsh `vared`,
-            # `zparseopts -A y`, `sysread`, `zstat -A`, `strftime -s`...): refused
-            for w in args:
-                pieces = re.split(r"[=:\[,+]", w.text.lstrip("-"))
-                if any(p in self.attributed for p in pieces):
-                    self.unreadable(f"{prog} {w.raw}, which may assign the arithmetic name")
+        elif self.attributed and not typeset and prog not in _NO_ASSIGN:
+            # any other command whose words hold an attributed name anywhere may assign it
+            # (zsh `vared`, `zparseopts -Ay`, `sysread`, `read -ry`, `eval y=...`): refused
+            for w in words[i:]:
+                if any(name in w.text for name in self.attributed):
+                    self.unreadable(f"{w.raw}, which may assign the arithmetic name")
+                    break
         for text, raw in names:
             self.name_argument(text, raw)
             if re.split(r"\[", text, maxsplit=1)[0] in self.attributed:
@@ -758,6 +763,11 @@ class _Lexer:
         if _ARRAY_ZSH.search(re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", "", body)):
             raise ZshSyntax("`=prog` or `~name` in an array")
         elements = self.words_of(body)
+        target = re.split(r"\+?=", "".join(self.buf), maxsplit=1)[0]
+        if target in self.attributed:
+            # `declare -ai y; y=(x)`: every element is evaluated as arithmetic
+            for w in elements:
+                self.arith_text(w.raw)
         for w in elements:
             # `a=([k]=v)`: the subscript is arithmetic (bash and zsh), unless `a` is associative
             # (not read from the line: every subscript is checked)
@@ -823,6 +833,7 @@ class _Lexer:
                 self.nest(body)
             self.add(OPAQUE, quoted=in_dq)
             self.i = end + 1
+            self.zsh_subscripts(self.i)  # `$(cmd)[x]`, `$((1))[x]`: checked, fail closed
         elif nxt == "{":
             end = s.find("}", i + 2)
             if end < 0:
@@ -842,6 +853,7 @@ class _Lexer:
                 if k >= n:
                     raise ParseError("unclosed ${")
                 self.param_arith(s[i + 2:k])
+                self.zsh_subscripts(k + 1)  # `${a:-${b}}[x]`: after the real end
             # a subscript and an offset are arithmetic (`${a[i]}`, `${x:off}`, `${a[i]:o:n}`,
             # `${1:o:n}`, `${@:o}`), whatever operator follows (`${a[i]-d}`, `${a[i]#p}`);
             # an indirection (`${!x}`) reads the name `x` holds, subscript included. A form
@@ -883,8 +895,8 @@ class _Lexer:
                 self.zsh_subscripts(m.end())
             elif nxt == "#" and (length := _NAME.match(s, i + 2)):
                 self.zsh_subscripts(length.end())  # `$#a[x]`
-            elif nxt and (nxt.isdigit() or nxt in "@*"):
-                self.zsh_subscripts(i + 2)  # `$1[x]`, `$@[x]`
+            elif nxt and (nxt.isdigit() or nxt in "@*#?$!-"):
+                self.zsh_subscripts(i + 2)  # `$1[x]`, `$@[x]`, `$?[x]`, `$#[x]`
             if m:
                 name = m.group(0)
                 self.add(self.vars[name] if name in self.vars else

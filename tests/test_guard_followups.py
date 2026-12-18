@@ -781,3 +781,26 @@ def test_the_third_automated_review_s_rows_are_refused(w, command):
     "echo $1[0-9] ${a}[1]", "a=(1 2); echo $a[1][2]", "declare -i y=1; grep foo f"])
 def test_the_third_automated_review_s_neighbours_stay_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # an attributed name anywhere in another command's words, attached options too
+    "integer y; zparseopts -Ay", "integer y; zparseopts -D -Ay", "integer y; read -ry",
+    "declare -i y; eval 'y=X'", "declare -i y; builtin read y", "declare -i y; command read y",
+    # every special parameter takes a zsh subscript
+    "echo $?[X]", "echo $$[X]", "echo $![X]", "echo $-[X]", "echo $#[X]",
+    # after the real end of a nested `${...}`, a substitution, or an arithmetic expansion
+    "a=(1); echo ${a:-${b}}[X]", "a=(1); echo ${a[${b}]}[X]", "echo $(echo 1)[X]",
+    "echo $((1))[X]",
+    # the elements of an attributed array
+    "declare -ai y; y=(X)", "declare -ai y; y=($X)", "declare -ai y; y+=(X)"])
+def test_the_fourth_automated_review_s_rows_are_refused(w, command):
+    """The automated review of f25985d and its siblings"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "declare -ai y; y=(1 2)", "a=(1); echo ${a:-${b}}[1]", "echo $?[1] $#",
+    "declare -i n=1; echo $n"])
+def test_the_fourth_automated_review_s_neighbours_stay_allowed(w, command):
+    assert w.bash(command) is None, command
