@@ -495,6 +495,33 @@ class _Lexer:
         substitutions were nested when it was scanned; here they are only unseen operands"""
         self.arithmetic(text, nest=False)
 
+    def param_arith(self, inner: str) -> None:
+        """The arithmetic in a `${...}` body: a subscript, an offset and length, an
+        indirection. The parameter and subscript are read first, whatever follows; what
+        follows must be an operator this reads (`:off`, `:-`, `-`, `#`, `%`, `/`, `^`, `,`,
+        `@`) or nothing, else the form is refused once it has a subscript, `!`, or a `:`"""
+        m = re.match(r"([#!]?)([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[([^]]*)\])?",
+                     inner)
+        if m is None:
+            if "[" in inner or inner.startswith("!") or ":" in inner:
+                self.unreadable("${" + inner + "}")
+            return
+        bang, name, subscript = m.groups()
+        rest = inner[m.end():]
+        if subscript is not None and subscript not in ("@", "*"):
+            self.arith_text(subscript)
+        if bang == "!" and subscript is None and rest in ("*", "@"):
+            return  # `${!prefix*}`: the names that start with `prefix`
+        if bang == "!" and subscript not in ("@", "*") and not (
+                subscript is None and _NAME.fullmatch(self.vars.get(name, ""))):
+            self.unreadable("${" + inner + "}")
+        if not rest:
+            return
+        if rest.startswith(":") and rest[1:2] not in ("-", "=", "+", "?"):
+            self.arith_text(rest[1:])  # an offset and a length
+        elif bang == "#" or not re.match(r":?[-=+?]|[#%/^,@]", rest):
+            self.unreadable("${" + inner + "}")
+
     def name_argument(self, text: str, raw: str) -> None:
         """A word a builtin takes as a name (`unset`, `read`, `printf -v`, `[[ -v ]]`...): bash
         evaluates a subscript in it as arithmetic. One the lexer cannot read is refused"""
@@ -752,20 +779,12 @@ class _Lexer:
             if end < 0:
                 raise ParseError("unclosed ${")
             inner = s[i + 2:end]
-            # a subscript and an offset are arithmetic (`${a[i]}`, `${x:off}`, `${a[i]:o:n}`);
-            # an indirection (`${!x}`) reads the name `x` holds, subscript included
-            sub = re.fullmatch(r"([#!]?)([A-Za-z_][A-Za-z0-9_]*)(?:\[([^]]*)\])?"
-                               r"(?::(?![-=+?])(.*))?", inner, re.S)
-            if sub:
-                bang, name, subscript, offset = sub.groups()
-                if subscript is not None:
-                    self.arith_text(subscript)
-                if offset is not None:
-                    self.arith_text(offset)
-                if bang == "!" and subscript not in ("@", "*") and not (
-                        subscript is None and _NAME.fullmatch(self.vars.get(name, ""))):
-                    self.unreadable("${" + inner + "}")
-            elif re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*):?=.*", inner, re.S):
+            # a subscript and an offset are arithmetic (`${a[i]}`, `${x:off}`, `${a[i]:o:n}`,
+            # `${1:o:n}`, `${@:o}`), whatever operator follows (`${a[i]-d}`, `${a[i]#p}`);
+            # an indirection (`${!x}`) reads the name `x` holds, subscript included. A form
+            # with a subscript, an offset or an indirection that is not read here is refused
+            self.param_arith(inner)
+            if re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*):?=.*", inner, re.S):
                 d = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*):?=(-?[0-9]+)", inner)
                 if d:
                     self.int_defaults[d.group(1)] += 1  # `${n:=1}`
@@ -1253,8 +1272,10 @@ def integer_names(src: str, lexer: _Lexer, printed: frozenset[tuple[int, str]]
     line may set the name (`_setters` counts no more than the lexer followed: those, the writes
     of arithmetic, which store numbers only, and the defaults)"""
     masked = _masked(src, printed)
+    # a subscript or offset in `${...}` (`${a[i]}`, `${x:n:2}`) reads a name like arithmetic
     spans = _arith_spans(src) + [(m.start(), m.end()) for m in re.finditer(
-        r"(?:(?<=^)|(?<=[\s;&|(]))let\s[^;&|\n)]*", src)]
+        r"(?:(?<=^)|(?<=[\s;&|(]))let\s[^;&|\n)]*", src)] + [
+        (m.start(), m.end()) for m in re.finditer(r"\$\{[^{}]*\}", src)]
     out = set()
     for name in set(lexer.int_shapes) | set(lexer.arith_sets) | set(lexer.int_defaults):
         shapes = lexer.int_shapes.get(name, [])

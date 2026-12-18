@@ -658,3 +658,31 @@ def test_the_third_review_s_arithmetic_rows_are_refused(w, command):
     "export -n FOO", "declare -A m=()", "declare -A m; m[1]=x; echo ${m[1]}"])
 def test_a_readable_typeset_name_or_nameref_stays_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # a subscript is arithmetic whatever operator follows it
+    f"x={P}; a=(1); echo ${{a[x]-d}}", f"x={P}; a=(1); echo ${{a[x]:-d}}",
+    f"x={P}; a=(1); echo ${{a[x]:=d}}", f"x={P}; a=(1); echo ${{a[x]#p}}",
+    f"x={P}; a=(1); echo ${{a[x]%p}}", f"x={P}; a=(1); echo ${{a[x]/y/z}}",
+    f"x={P}; a=(1); echo ${{a[x]^^}}", f"x={P}; a=(1); echo ${{a[x]@Q}}",
+    f"x={P}; a=(1); echo ${{a[x]+y}}", f"x={P}; a=(1); echo ${{#a[x]}}",
+    "echo ${a[$(cat f)]-x}",
+    # an offset and a length on a positional or special parameter are arithmetic too
+    f"x={P}; set -- abc; echo ${{1:x}}", f"x={P}; echo ${{@:x}}", f"x={P}; echo ${{*:1:x}}",
+    f"x={P}; echo ${{10:x}}",
+    # an indirection followed by an operator, and a form the lexer cannot classify
+    f"x={P}; echo ${{!x-d}}", "x=$(cat f); echo ${!x:-d}", "a=(1); echo ${a[b[1]]}"])
+def test_every_parameter_expansion_s_arithmetic_is_checked(w, command):
+    """The security review of #176: a subscript followed by an operator other than a
+    `:` offset, and an offset on `$1`, `$@` or `$*`, were not checked"""
+    assert w.bash(command) in ("generated_code", "path_unreadable"), command
+
+
+@pytest.mark.parametrize("command", [
+    "a=(1 2); echo ${a[1]-d} ${a[0]#x} ${a[@]/x/y} ${#a[@]}", "echo ${1:-x} ${@:2} ${*:1:2}",
+    "echo ${x:-d} ${x#p} ${x%%.*} ${x/a/b} ${x^^} ${x,} ${x@Q}", "echo ${#} ${#@}",
+    "i=0; a=(1); echo ${a[i]:-d}", "echo ${HOME: -3}", "n=1; echo ${@:n:2}",
+    "n=1; echo ${x:n:2}", "i=0; a=(1); echo ${a[i]}"])
+def test_readable_parameter_expansions_stay_allowed(w, command):
+    assert w.bash(command) is None, command
