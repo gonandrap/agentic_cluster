@@ -108,6 +108,17 @@ def no_machine_install_dirs(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_version_cache():
+    """Every test: no `--version` result kept from another test (`vendors.read_version`
+    keys on the binary, and the fakes are one file whose version is configured per test)"""
+    from cluster import vendors
+
+    vendors.clear_version_cache()
+    yield
+    vendors.clear_version_cache()
+
+
+@pytest.fixture(autouse=True)
 def cluster_home(tmp_path, monkeypatch) -> Path:
     """Every test gets its own `$CLUSTER_HOME`; nothing touches `~/.cluster`. Every other
     `CLUSTER_*` variable is removed: a suite run inside a cluster session (its settings put

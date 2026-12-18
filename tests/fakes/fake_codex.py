@@ -557,6 +557,11 @@ class FakeCodex:
         (state / "pids").mkdir(parents=True, exist_ok=True)
 
     def config(self, **kw: Any) -> None:
+        # the version a fake prints is this config, not its file: forget the one
+        # this process kept (`vendors.read_version` keys on the binary's stat)
+        from cluster import vendors
+
+        vendors.clear_version_cache()
         path = self.state / "config.json"
         data = _read(path)
         data.update(kw)

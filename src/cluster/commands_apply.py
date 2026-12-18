@@ -338,6 +338,7 @@ _PENDING_REASONS = (
     ": the subcluster self-test failed (",
     ": the self-test gave up after inconclusive runs (",
     ": the subcluster self-test gave up after inconclusive runs (",
+    " --version timed out after ",  # a slow cold start: asked again, never a failed verdict
 )
 
 

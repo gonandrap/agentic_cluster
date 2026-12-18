@@ -131,13 +131,56 @@ def _expected_command(command: Any, expect: tuple[str, ...]) -> bool:
             and words[2].strip() in expect)
 
 
-def verify(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, str | None]:
-    """`(version, why)`: `why` is None when `version` passed the self-test (running it first if
-    due); otherwise why Codex turns are blocked. Returns the single `version` that was checked
-    so the caller never re-queries `codex --version`"""
-    version, rec = state(env, cluster_home)
+#: In the `why` of a `codex --version` that timed out (`timed_out`): transient, retried
+TIMED_OUT = " --version timed out after "
+
+
+def timed_out(why: str | None) -> bool:
+    """Whether `why` (`verify`'s, `check`'s) is a `codex --version` timeout: a slow cold start,
+    retried, never a failed verdict"""
+    return why is not None and why.startswith(codex.CLI + TIMED_OUT)
+
+
+def _version(env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """`(version, why)` of the installed Codex: why there is none (a timeout: `timed_out`)"""
+    from .codex_vendor import VENDOR, VERSION_TIMEOUT_S
+
+    version, _, transient = VENDOR.version_status(env)
+    if version is None and transient:
+        return None, f"{codex.CLI}{TIMED_OUT}{VERSION_TIMEOUT_S:g}s"
     if version is None:
         return None, "codex --version printed no version"
+    return version, None
+
+
+def check(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None, str | None]:
+    """`(status, why, version)`, running nothing (agy's `agy_selftest.check` alike): `passed`;
+    `pending` (no verdict for this version and guard, a failure's retry is due, or
+    `codex --version` timed out: asked again next time); `failed`: no version printed, or a
+    failed verdict whose retry is not due"""
+    version, why = _version(env)
+    if version is None:
+        return ("pending" if timed_out(why) else "failed"), why, None
+    rec = holder.read_json(cache_file(cluster_home, version))
+    if rec.get("passed"):
+        return "passed", None, version
+    if not rec:
+        return "pending", f"codex {version} has no self-test verdict yet", version
+    if _due(rec):
+        return "pending", f"codex {version}: the self-test failed ({rec.get('detail')}), " \
+                          "run again", version
+    return "failed", f"codex {version} failed the self-test: {rec.get('detail')}", version
+
+
+def verify(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, str | None]:
+    """`(version, why)`: `why` is None when `version` passed the self-test (running it first if
+    due); otherwise why Codex turns are blocked (a `codex --version` timeout: `timed_out`,
+    transient). Returns the single `version` that was checked so the caller never re-queries
+    `codex --version`"""
+    version, why = _version(env)
+    if version is None:
+        return None, why
+    rec = holder.read_json(cache_file(cluster_home, version))
     if rec.get("passed"):
         return version, None
     f = cache_file(cluster_home, version)

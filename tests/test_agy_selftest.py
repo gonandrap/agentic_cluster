@@ -4,6 +4,7 @@ happens outside a session's start, and the self-test allows only the calls it as
 
 import os
 import queue
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -722,3 +723,96 @@ def test_subcluster_probe_reports_odd_call_when_child_step_missing(cluster_home,
     ])
     with pytest.raises(agy_selftest.Inconclusive, match="run_command: ls -la"):
         agy_selftest.run_subcluster(dict(os.environ), "9.9.32")
+
+
+def _timeout(*args: Any, **kwargs: Any) -> Any:
+    raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout") or 0)
+
+
+def test_a_version_timeout_is_pending_and_never_a_failed_verdict(cluster_home, fake_agy,
+                                                                monkeypatch):
+    """#128: a cold `agy --version` past `VERSION_TIMEOUT_S` (launchd QoS) is transient:
+    `pending` with the timeout, so the order waits and it is asked again; not kept"""
+    from cluster import commands_apply as capply
+    from cluster import vendors
+
+    assert agy.VERSION_TIMEOUT_S == 30.0
+    with monkeypatch.context() as m:
+        m.setattr(vendors.subprocess, "run", _timeout)
+        assert agy.VENDOR.version_status(os.environ) == (
+            None, "agy --version timed out after 30s", True)
+        assert agy.VENDOR.version(os.environ) is None  # the old contract holds
+        status, why, version = agy_selftest.check(os.environ, cluster_home)
+        assert (status, why, version) == ("pending", "agy --version timed out after 30s", None)
+        assert why is not None and "printed no version" not in why
+        # a holder's `agy_unverified` pause with this reason waits on the check
+        assert any(s in why for s in capply._PENDING_REASONS)
+        assert agy.VENDOR.verification(os.environ) == ("pending", why)
+    # not kept: the next ask runs `agy --version` again and reads it
+    assert agy_selftest.check(os.environ, cluster_home) == ("passed", None, agy.VERIFIED_VERSION)
+
+
+def test_a_version_that_cannot_be_read_stays_failed(cluster_home, fake_agy, monkeypatch):
+    from cluster import vendors
+
+    monkeypatch.setattr(vendors.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 1, "", "boom"))
+    assert agy.VENDOR.version_status(os.environ) == (
+        None, "agy --version printed no version", False)
+    assert agy_selftest.check(os.environ, cluster_home) == (
+        "failed", "agy --version printed no version", None)
+
+
+def _counting_cli(bin_dir: Path, name: str, out: str) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    cli = bin_dir / name
+    cli.write_text(f'#!/bin/sh\necho run >> "$VERSION_RUNS"\necho "{out}"\n')
+    cli.chmod(0o755)
+    return cli
+
+
+def test_the_version_is_kept_while_the_binary_is_unchanged(tmp_path):
+    """#128: `agy --version` runs once per binary `(realpath, st_mtime_ns, st_size)`; an
+    upgrade (another size, another mtime, another target) runs it again"""
+    runs = tmp_path / "runs"
+    real = _counting_cli(tmp_path / "real", "agy", "1.5.27")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "agy").symlink_to(real)
+    env = {"PATH": f"{tmp_path / 'bin'}{os.pathsep}/usr/bin:/bin", "VERSION_RUNS": str(runs)}
+
+    def count() -> int:
+        return len(runs.read_text().splitlines()) if runs.exists() else 0
+
+    assert agy.VENDOR.version(env) == "1.5.27"
+    assert agy.VENDOR.version_status(env) == ("1.5.27", None, False)
+    assert count() == 1  # unchanged: not run again
+    st = real.stat()
+    real.write_text(real.read_text().replace("1.5.27", "1.5.28"))  # same size
+    os.utime(real, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert agy.VENDOR.version(env) == "1.5.28" and count() == 2  # another mtime
+    real.write_text(real.read_text().replace("1.5.28", "1.5.290"))
+    os.utime(real, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert agy.VENDOR.version(env) == "1.5.290" and count() == 3  # another size
+    other = _counting_cli(tmp_path / "other", "agy", "1.6.0")
+    (tmp_path / "bin" / "agy").unlink()
+    (tmp_path / "bin" / "agy").symlink_to(other)
+    assert agy.VENDOR.version(env) == "1.6.0" and count() == 4  # another realpath
+    assert agy.VENDOR.version(env) == "1.6.0" and count() == 4
+
+
+def test_a_timeout_is_never_kept_in_the_version_cache(tmp_path, monkeypatch):
+    from cluster import vendors
+
+    runs = tmp_path / "runs"
+    _counting_cli(tmp_path / "bin", "agy", "1.5.27")
+    env = {"PATH": f"{tmp_path / 'bin'}{os.pathsep}/usr/bin:/bin", "VERSION_RUNS": str(runs)}
+    with monkeypatch.context() as m:
+        m.setattr(vendors.subprocess, "run", _timeout)
+        assert agy.VENDOR.version_status(env)[2] is True
+    assert not runs.exists()
+    assert agy.VENDOR.version_status(env) == ("1.5.27", None, False)
+    assert agy.VENDOR.version(env) == "1.5.27"
+    assert len(runs.read_text().splitlines()) == 1
+    vendors.clear_version_cache()
+    assert agy.VENDOR.version(env) == "1.5.27"
+    assert len(runs.read_text().splitlines()) == 2
