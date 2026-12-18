@@ -4,9 +4,9 @@
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
 age_s, loop, down, detail}, processes, order_waits, stalls, owner_waits, gh_reads,
-final_read_failing, vendors: [{name, available, cli, found, path, version}],
-problems}`. The store's content is never written: it is opened read-only (`mode=ro`), never
-created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
+final_read_failing, gh_repos, gh_repo_errors, vendors: [{name, available, cli, found, path,
+version}], problems}`. The store's content is never written: it is opened read-only (`mode=ro`),
+never created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
 does may create its `-wal` / `-shm` companion files when absent; the database itself is
 unchanged. The thin client's `client/state.json` is only read.
 
@@ -46,6 +46,15 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 - `final_read_failing` (additive): orders whose read of the PR to the default branch has
   failed in a row for an hour or longer (`queue.READ_FAIL_REPORT_S`): `{order_id, pr, state,
   since, fails, error}`, a problem line each until a read answers; null without a store.
+- `gh_repos` (additive): every distinct repository with an open (non-terminal) order, checked
+  with `gh repo view <repo>` under the supervisor's `ghcmd.env()` and a short timeout:
+  `{repo, ok, user, error}` (plus `user_error` when `gh api user` also fails). A failing repo
+  adds a problem line naming both the repository and the `gh api user` login (or why `gh`
+  could not identify a user); null without a readable store.
+- `gh_repo_errors` (additive): deduplicated `queue_error` events at stage `gh` whose error
+  contains `Could not resolve to a Repository` on open orders:
+  `{order_id, repo, count, last_ts, error}`, one problem line per affected order/repo; null
+  without a readable store.
 - `vendors` (additive): one line per known vendor (`vendors.KNOWN`): `available` (this
   install runs it), `cli` (its command), `found`/`path` (on `PATH`, and where), `version`
   (the `--version` line, only for an available vendor found on `PATH`, run with the scrubbed
@@ -72,6 +81,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -80,6 +90,7 @@ from . import (
     CONTRACT,
     boundary,
     db,
+    ghcmd,
     ghreads,
     graph,
     harness,
@@ -149,12 +160,16 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
     out["gh_reads"] = None
     out["final_read_failing"] = None
     out["local_tests"] = None
+    out["gh_repos"] = None
+    out["gh_repo_errors"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _waits(out, path, loop, ts)
         problems += _stalls(out, path, root, loop, ts)
         problems += _gh_reads(out, path, ts)
         problems += _read_failing(out, path)
         problems += _local_tests(out, path, root, ts)
+        problems += _gh_repos(out, path)
+        problems += _gh_repo_errors(out, path)
     out["problems"] = problems
     return out
 
@@ -533,6 +548,161 @@ def _local_tests(out: dict[str, Any], path: Any, root: Path, ts: float) -> list[
     finally:
         conn.close()
     out["local_tests"] = found
+    return problems
+
+
+#: Seconds one read-only `gh` probe in `doctor` may take (bounded, no retry loop)
+GH_TIMEOUT_S = 10.0
+#: GitHub GraphQL error substring when `gh` cannot resolve a repository under the active identity
+REPO_RESOLVE_ERROR = "Could not resolve to a Repository"
+
+
+def _one_line(text: str, fallback: str, limit: int = 200) -> str:
+    flat = " ".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    return flat[:limit] if flat else fallback
+
+
+def _run_gh(argv: list[str], env: Mapping[str, str], timeout: float = GH_TIMEOUT_S
+            ) -> tuple[int, str, str]:
+    """Run one read-only `gh` command with a bounded timeout; never raises"""
+    try:
+        p = subprocess.run(["gh", *argv], capture_output=True, text=True, env=dict(env),
+                           timeout=timeout)
+    except FileNotFoundError:
+        return 127, "", "gh not found on PATH"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {int(timeout)} s"
+    except OSError as exc:
+        return 126, "", str(exc)[:200]
+    return p.returncode, p.stdout, p.stderr
+
+
+def _gh_user(env: Mapping[str, str], timeout: float = GH_TIMEOUT_S
+             ) -> tuple[str | None, str | None]:
+    """The authenticated `gh` login from `gh api user` `(login, error)`; never raises"""
+    code, stdout, stderr = _run_gh(["api", "user"], env, timeout=timeout)
+    if code != 0:
+        return None, _one_line(stderr or stdout, f"exited {code}")
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None, "gh api user returned non-JSON"
+    login = data.get("login") if isinstance(data, dict) else None
+    if isinstance(login, str) and login:
+        return login, None
+    return None, "gh api user returned no login"
+
+
+def _gh_repos(out: dict[str, Any], path: Any) -> list[str]:
+    """`gh_repos`: check `gh repo view <repo>` for every distinct repo with an open
+    (non-terminal) order under `ghcmd.env()` and a short timeout. On failure, query
+    `gh api user` and report both repo and user as a problem line; never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"open order repos unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        marks = ", ".join("?" for _ in graph.TERMINAL_ORDER)
+        rows = conn.execute(
+            f"SELECT DISTINCT repo FROM orders WHERE state NOT IN ({marks}) ORDER BY repo",
+            graph.TERMINAL_ORDER).fetchall()
+    except sqlite3.Error as exc:
+        return [f"open order repos unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    repos = [r[0] for r in rows if isinstance(r[0], str) and r[0]]
+    found: list[dict[str, Any]] = []
+    problems: list[str] = []
+    if not repos:
+        out["gh_repos"] = found
+        return problems
+    env = ghcmd.env()
+    user_checked = False
+    gh_user: str | None = None
+    gh_user_err: str | None = None
+    for repo in repos:
+        if repo.startswith("-") or not ghcmd._REPO.match(repo):  # noqa: SLF001
+            code, stdout, stderr = 1, "", f"bad repository name {repo!r}"
+        else:
+            code, stdout, stderr = _run_gh(["repo", "view", repo, "--json", "nameWithOwner"], env)
+        if code == 0:
+            found.append({"repo": repo, "ok": True, "user": None, "error": None})
+            continue
+        err = _one_line(stderr or stdout, f"exited {code}")
+        if not user_checked:
+            gh_user, gh_user_err = _gh_user(env)
+            user_checked = True
+        entry: dict[str, Any] = {"repo": repo, "ok": False, "user": gh_user, "error": err}
+        if gh_user is None and gh_user_err:
+            entry["user_error"] = gh_user_err
+        found.append(entry)
+        if gh_user is not None:
+            problems.append(
+                f"gh cannot access repo {repo} as user {gh_user} ({err}):"
+                " check GH_CONFIG_DIR / gh auth")
+        else:
+            why = (f"gh user unknown: {gh_user_err}" if gh_user_err == err
+                   else f"gh user unknown: {gh_user_err}; {err}")
+            problems.append(f"gh cannot access repo {repo} ({why}): check GH_CONFIG_DIR / gh auth")
+    out["gh_repos"] = found
+    return problems
+
+
+def _gh_repo_errors(out: dict[str, Any], path: Any) -> list[str]:
+    """`gh_repo_errors`: `queue_error` events at stage `gh` whose error mentions
+    `Could not resolve to a Repository` on open orders (deduplicated per order/repo);
+    never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"gh queue errors unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        marks = ", ".join("?" for _ in graph.TERMINAL_ORDER)
+        rows = conn.execute(
+            "SELECT e.order_id, o.repo, e.ts, e.payload FROM events e"
+            " LEFT JOIN orders o ON o.order_id = e.order_id"
+            f" WHERE e.type = 'queue_error' AND (o.state IS NULL OR o.state NOT IN ({marks}))"
+            " ORDER BY e.id",
+            graph.TERMINAL_ORDER).fetchall()
+    except sqlite3.Error as exc:
+        return [f"gh queue errors unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    grouped: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+    for oid, repo, ev_ts, raw in rows:
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or payload.get("stage") != "gh":
+            continue
+        err = payload.get("error")
+        if not isinstance(err, str) or REPO_RESOLVE_ERROR not in err:
+            continue
+        k = (oid, repo)
+        entry = grouped.get(k)
+        if entry is None:
+            grouped[k] = {"order_id": oid, "repo": repo, "count": 1,
+                          "last_ts": ev_ts, "error": err}
+        else:
+            entry["count"] += 1
+            entry["last_ts"] = ev_ts
+            entry["error"] = err
+    found = list(grouped.values())
+    problems: list[str] = []
+    for item in found:
+        oid, repo = item["order_id"], item["repo"]
+        if oid and repo:
+            label = f"order {oid} ({repo})"
+        elif oid:
+            label = f"order {oid}"
+        elif repo:
+            label = f"repo {repo}"
+        else:
+            label = "merge queue"
+        err_line = _one_line(item["error"], REPO_RESOLVE_ERROR, limit=160)
+        problems.append(f"{label}: gh queue_error ({item['count']}x): {err_line}")
+    out["gh_repo_errors"] = found
     return problems
 
 
