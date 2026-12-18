@@ -118,3 +118,193 @@ def test_expected_indexes_cover_the_schema():
     names = doctor.expected_indexes()
     assert "orders_project_state" in names and "commands_order_verb" in names
     assert names == sorted(set(names))
+
+
+def test_doctor_flags_stale_supervisor_ui_holders_and_legacy_holder(
+        cluster_home, conn, monkeypatch):
+    import fcntl
+    import os
+    import subprocess
+    import sys
+
+    from cluster import procs
+    from cluster.vendors import agy
+
+    old_commit = "a" * 40
+    new_commit = "b" * 40
+    now = time.time()
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 5)
+    monkeypatch.setattr(doctor, "installed", lambda: ("0.2.0", new_commit))
+    monkeypatch.setattr(procs, "alive", lambda pid, _started=None: True)
+
+    procs.record("supervisor", cluster_home, pid=1001, version=("0.1.0", old_commit),
+                 schema_version=schema.SCHEMA_VERSION)
+    procs.record("ui", cluster_home, pid=1002, version=("0.1.0", old_commit))
+    procs.record("agy-holder", cluster_home, pid=1003, version=("0.1.0", old_commit),
+                 session_dir=str(cluster_home / "agy" / "k-1" / "s-1"),
+                 schema_version=schema.SCHEMA_VERSION)
+    procs.record("codex-holder", cluster_home, pid=1004, version=("0.1.0", old_commit),
+                 session_dir=str(cluster_home / "codex" / "k-1" / "s-2"),
+                 schema_version=schema.SCHEMA_VERSION)
+    # One fresh holder that must NOT be flagged stale
+    procs.record("agy-holder", cluster_home, pid=1005, version=("0.2.0", new_commit),
+                 session_dir=str(cluster_home / "agy" / "k-1" / "s-3"),
+                 schema_version=schema.SCHEMA_VERSION)
+
+    # Legacy live holder: holds flock on lock, no proc record, no version/commit in state.json
+    legacy_dir = agy.session_dir(cluster_home, "k-00001111", "s-legacy01")
+    legacy_dir.mkdir(parents=True)
+    locker = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, json, os, sys, time; from pathlib import Path; "
+         "d = Path(sys.argv[1]); fd = os.open(d / 'lock', os.O_RDWR | os.O_CREAT, 0o600); "
+         "fcntl.flock(fd, fcntl.LOCK_EX); "
+         "(d / 'state.json').write_text(json.dumps({'pid': os.getpid(), 'status': 'idle'})); "
+         "time.sleep(30)", str(legacy_dir)],
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not agy.alive(legacy_dir) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert agy.alive(legacy_dir)
+        # Ensure we didn't accidentally import fcntl unused
+        assert hasattr(fcntl, "LOCK_EX") and os.getpid() > 0
+
+        out = doctor.doctor(now=now, vendors=False)
+        by_pid = {p["pid"]: p for p in out["processes"]}
+        assert by_pid[1001]["stale"] is True and by_pid[1001]["kind"] == "supervisor"
+        assert by_pid[1002]["stale"] is True and by_pid[1002]["kind"] == "ui"
+        assert by_pid[1003]["stale"] is True and by_pid[1003]["kind"] == "agy-holder"
+        assert by_pid[1004]["stale"] is True and by_pid[1004]["kind"] == "codex-holder"
+        assert by_pid[1005]["stale"] is False
+        assert by_pid[locker.pid]["stale"] is True and by_pid[locker.pid]["kind"] == "agy-holder"
+
+        restart_lines = [p for p in out["problems"] if "restart it" in p]
+        assert any("supervisor (pid 1001)" in p and old_commit[:12] in p and new_commit[:12] in p
+                   for p in restart_lines)
+        assert any("ui (pid 1002)" in p for p in restart_lines)
+        assert any("agy-holder (pid 1003)" in p for p in restart_lines)
+        assert any("codex-holder (pid 1004)" in p for p in restart_lines)
+        assert any(f"agy-holder (pid {locker.pid})" in p and "unknown" in p
+                   for p in restart_lines)
+        assert not any("1005" in p for p in restart_lines)
+    finally:
+        locker.kill()
+        locker.wait(timeout=5)
+
+
+def test_doctor_detects_schema_too_new_marker_and_ignores_resolved_marker_readonly(
+        cluster_home, conn, monkeypatch):
+    from cluster import procs
+
+    now = time.time()
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 60)
+
+    marker_path = procs.record_schema_too_new(
+        cluster_home, store_schema=schema.SCHEMA_VERSION,
+        code_schema=schema.SCHEMA_VERSION - 1, pid=4242, kind="supervisor",
+        detail="store schema newer",
+    )
+    assert marker_path is not None and marker_path.is_file()
+
+    out = doctor.doctor(now=now, vendors=False)
+    assert out["schema_too_new"] is not None
+    assert "marker" in out["schema_too_new"]["sources"]
+    assert out["schema_too_new"]["marker"]["pid"] == 4242
+    assert any("schema_too_new" in p and "supervisor" in p
+               for p in out["problems"]), out["problems"]
+
+    # After a newer supervisor tick, marker is resolved/ignored AND not deleted (read-only)
+    with db.write(conn):
+        qs.put(conn, "as_of", time.time() + 10)
+    out2 = doctor.doctor(now=time.time() + 12, vendors=False)
+    assert out2["schema_too_new"] is None
+    assert not any("schema_too_new" in p for p in out2["problems"]), out2["problems"]
+    assert marker_path.is_file()  # strictly read-only
+
+
+def test_doctor_detects_schema_too_new_from_stale_supervisor_schema_and_stuck_tick(
+        cluster_home, conn, monkeypatch):
+    from cluster import procs
+
+    old_commit = "c" * 40
+    new_commit = "d" * 40
+    now = time.time()
+    monkeypatch.setattr(doctor, "installed", lambda: ("0.2.0", new_commit))
+    monkeypatch.setattr(procs, "alive", lambda pid, _started=None: True)
+
+    # Case 1: recorded schema_version < store schema
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 5)
+    p = procs.record("supervisor", cluster_home, pid=2001, version=("0.1.0", old_commit),
+                     schema_version=schema.SCHEMA_VERSION - 1)
+    out = doctor.doctor(now=now, vendors=False)
+    assert out["schema_too_new"] is not None
+    assert "supervisor" in out["schema_too_new"]["sources"]
+    assert any("schema_too_new" in line and "supervisor" in line and "2001" in line
+               for line in out["problems"]), out["problems"]
+    procs.forget(p)
+
+    # Case 2: old supervisor without schema_version whose last_tick is stale
+    with db.write(conn):
+        qs.put(conn, "as_of", now - doctor.SUPERVISOR_STALE_TICK_S - 30)
+    procs.record("supervisor", cluster_home, pid=2002, version=("0.1.0", old_commit))
+    out2 = doctor.doctor(now=now, vendors=False)
+    assert out2["schema_too_new"] is not None
+    assert "supervisor" in out2["schema_too_new"]["sources"]
+    assert any("schema_too_new" in line and "supervisor" in line and "2002" in line
+               for line in out2["problems"]), out2["problems"]
+
+
+def test_doctor_detects_schema_too_new_from_live_holder_log(cluster_home, conn):
+    import subprocess
+    import sys
+
+    from cluster.vendors import agy
+
+    now = time.time()
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 2)
+    d = agy.session_dir(cluster_home, "k-00002222", "s-logerr01")
+    d.mkdir(parents=True)
+    (d / "holder.log").write_text(
+        "starting holder\n"
+        "hook PostToolUse: SchemaTooNew: store schema 6 is newer than this cluster (5)\n"
+    )
+    locker = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, json, os, sys, time; from pathlib import Path; "
+         "d = Path(sys.argv[1]); fd = os.open(d / 'lock', os.O_RDWR | os.O_CREAT, 0o600); "
+         "fcntl.flock(fd, fcntl.LOCK_EX); "
+         "(d / 'state.json').write_text(json.dumps({'pid': os.getpid(), 'status': 'idle'})); "
+         "time.sleep(30)", str(d)],
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not agy.alive(d) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        out = doctor.doctor(now=now, vendors=False)
+        assert out["schema_too_new"] is not None
+        assert "holder_log" in out["schema_too_new"]["sources"]
+        assert len(out["schema_too_new"]["holders"]) == 1
+        assert any("schema_too_new" in p and "agy-holder" in p and str(locker.pid) in p
+                   for p in out["problems"]), out["problems"]
+    finally:
+        locker.kill()
+        locker.wait(timeout=5)
+
+
+def test_doctor_handles_corrupt_schema_too_new_marker_without_crashing(cluster_home, conn):
+    from cluster import procs
+
+    now = time.time()
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 2)
+    run = procs.run_dir(cluster_home)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / procs.SCHEMA_TOO_NEW_FILE).write_text("{corrupt json")
+    out = doctor.doctor(now=now, vendors=False)
+    assert out["ok"] is True
+    assert out["schema_too_new"] is None
