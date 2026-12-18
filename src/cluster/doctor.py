@@ -189,12 +189,20 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
 
 
 def _git(out: dict[str, Any]) -> list[str]:
-    """`git`: the version of the git on PATH; a problem when it is older than
+    """`git`: the version of the trusted git on PATH (`overlap.trusted_git`); a problem when
+    there is none, or when it is older than
     `harness.GIT_ENV_CONFIG_MIN` (2.31), the oldest that reads the overrides keeping a
     session's tree inert: before it, every Bash call of a session pauses its order
     (`git_too_old`). Never raised"""
-    v, text = harness.git_version(os.environ.get("PATH") or os.defpath)
+    from . import overlap
+
     need = ".".join(map(str, harness.GIT_ENV_CONFIG_MIN))
+    git = overlap.trusted_git()  # never one a session could have planted
+    if git is None:
+        out["git"] = {"version": None, "minimum": need, "ok": False}
+        return ["no git on PATH outside the cluster home and the temporary roots: the hook"
+                " and the supervisor read no session's tree"]
+    v, text = harness.git_version(os.environ.get("PATH") or os.defpath, git)
     out["git"] = {"version": text, "minimum": need,
                   "ok": v is not None and v >= harness.GIT_ENV_CONFIG_MIN}
     if out["git"]["ok"]:

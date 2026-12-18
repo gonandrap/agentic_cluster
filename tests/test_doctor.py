@@ -7,7 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from cluster import db, doctor, events, harness, schema
+from cluster import db, doctor, events, harness, home, schema
 from cluster import queuestate as qs
 from cluster.cli import main
 
@@ -590,3 +590,22 @@ def test_doctor_reports_a_git_too_old_for_the_inert_reads(monkeypatch):
                                                                         "git version 2.54.0"))
     out = doctor.doctor(vendors=False)
     assert out["git"]["ok"] and not any("git_too_old" in p for p in out["problems"])
+
+
+def test_doctor_runs_no_git_a_session_could_plant(tmp_path, monkeypatch):
+    """The `git` doctor asks for its version comes from where no session writes: a planted
+    one first on PATH (a temporary root, the cluster home) never runs"""
+    marker = tmp_path / "ran"
+    planted = home.cluster_home() / "bin"  # a place a session can write
+    planted.mkdir(parents=True)
+    (planted / "git").write_text(f"#!/bin/sh\ntouch {marker}\necho git version 9.99.0\n")
+    (planted / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"bin:{planted}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    out = doctor.doctor(vendors=False)
+    assert not marker.exists()
+    assert out["git"]["ok"] and "9.99" not in out["git"]["version"]
+    monkeypatch.setenv("PATH", f"{planted}")
+    out = doctor.doctor(vendors=False)
+    assert not marker.exists()
+    assert not out["git"]["ok"] and any("no git on PATH" in p for p in out["problems"])

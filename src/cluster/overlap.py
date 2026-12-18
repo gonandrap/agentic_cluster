@@ -126,17 +126,23 @@ class BaseMissing(GitError):
         self.base, self.worktree = base, worktree
 
 
-def _trusted_git(worktree: Path) -> str:
-    """The `git` the supervisor runs on a session's worktree: as the hook's
-    (`guards.trusted_program`), only from an absolute PATH directory outside the worktree,
-    the cluster home and the temporary roots, so no session can plant it"""
+def trusted_git(*untrusted: str) -> str | None:
+    """The `git` the supervisor (and `cluster doctor`) runs: as the hook's
+    (`guards.trusted_program`), only from an absolute PATH directory outside `untrusted`, the
+    cluster home and the temporary roots, so no session can plant it; None when there is
+    none"""
     from . import guards
 
     ctx = guards.Context(role="supervisor", session="", branch="",
                          cluster_home=str(home.cluster_home()), home=os.path.expanduser("~"),
-                         cwd=str(worktree), cluster_id="", task_id=None, own=(),
-                         transcripts=(), write_area=(*guards.TMP_ROOTS, str(worktree)))
-    git = guards.trusted_program("git", os.environ.get("PATH") or os.defpath, ctx)
+                         cwd=os.getcwd(), cluster_id="", task_id=None, own=(),
+                         transcripts=(), write_area=(*guards.TMP_ROOTS, *untrusted))
+    return guards.trusted_program("git", os.environ.get("PATH") or os.defpath, ctx)
+
+
+def _trusted_git(worktree: Path) -> str:
+    """`trusted_git`, never from inside `worktree`; a `GitError` when there is none"""
+    git = trusted_git(str(worktree))
     if git is None:
         raise GitError("no git on PATH outside the places a session writes")
     return git
