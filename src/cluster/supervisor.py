@@ -117,6 +117,7 @@ from . import (
     questions,
     queue,
     redrive,
+    refusals,
     registry,
     reopen,
     roster,
@@ -636,6 +637,8 @@ class Supervisor:
             except sessions.FuseTripped:
                 return {"fuse": "tripped"}  # no start burned: the fuse stage pauses the order
             except sessions.SessionError as exc:
+                if refusals.permanent(exc.code):
+                    return self._refused(conn, oid, exc, now)  # no resume clears it: final
                 if (exc.code in (UNVERIFIED, SUBCLUSTER_UNVERIFIED)
                         or capply.is_paused(conn, order_row(conn, oid))):
                     # the holder's own check failed and paused the order: no start is spent
@@ -668,6 +671,14 @@ class Supervisor:
                                         session_id=None, rule=rule, tool=None,
                                         detail=detail[:300])
         return {"paused": rule, "detail": detail[:200]}
+
+    def _refused(self, conn: sqlite3.Connection, oid: str, exc: sessions.SessionError,
+                 now: float) -> dict[str, Any]:
+        """A lead start refused for a reason no resume clears (`refusals.PERMANENT`): this
+        one lost lead is the last. A `starting` order fails (`start_refused`), any other stays
+        paused for good with a final reason; nothing spawns again for it"""
+        out = refusals.record(conn, oid, exc.code, exc.detail, now)
+        return out or {"refused": exc.code}
 
     def _lead_start_failed(self, conn: sqlite3.Connection, oid: str, code: str,
                            now: float) -> dict[str, Any]:
@@ -895,6 +906,8 @@ class Supervisor:
         try:
             new = self.rt.spawn(conn, oid, "lead", prompt=prompt, now=now)
         except sessions.SessionError as exc:
+            if refusals.permanent(exc.code):
+                return self._refused(conn, oid, exc, now)  # no resume clears it: final
             if self._env_failure(conn, oid, exc, now):
                 return {"limit": exc.code}
             return {"lead_start_failed": exc.code}
