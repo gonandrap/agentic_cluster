@@ -17,7 +17,7 @@ import pytest
 import rows
 from fakes.fake_gh import init_remote, pr_create
 
-from cluster import db, events, machines
+from cluster import db, events, machines, refusals
 from cluster.thin_client import answer, config, inbox, push, run_loop
 from cluster.thin_client.client import Backoff, Client
 from cluster.thin_client.judge import AskUser
@@ -1714,3 +1714,18 @@ def test_orderfile_rejects_bad_local_tests(tmp_path, conn, extra, needle):
     assert (code, out["error"]) == (2, "bad_args")
     assert out["detail"] == needle
     assert conn.execute("SELECT 1 FROM orders WHERE order_id = 'o-bad'").fetchone() is None
+
+
+def test_a_start_refused_for_good_tells_the_client_the_rule_and_that_it_is_final(
+        h, sup, tmp_path):
+    """Issue #163 item 4: the failed notice names the rule, the message and what to do"""
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    with db.write(sup.conn):
+        refusals.record_in(sup.conn, "o-1", "vendor_files_in_tree",
+                           "would load ['/c/.claude/skills']", time.time())
+    c.tick()
+    [line] = [x for x in h.lines() if x.startswith("[failed o-1]")]
+    assert "start_refused" in line and "vendor_files_in_tree" in line
+    assert ".claude/skills" in line and "a resume cannot clear" in line

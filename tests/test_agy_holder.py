@@ -66,7 +66,8 @@ def spec(cluster_home: Path, role: str = "worker") -> dict:
      ("Write", {"file_path": "/a", "content": "c"})),
     ("edit_file", {"Path": "/a", "Target": "x", "Replacement": "y"},
      ("Edit", {"file_path": "/a"})),
-    ("manage_task", {"Action": "kill", "TaskId": "1"}, ("manage_task", {})),
+    ("manage_task", {"Action": "kill", "TaskId": "conv-1/task-1"}, ("manage_task", {})),
+    ("manage_task", {"Action": "list", "toolSummary": "x"}, ("manage_task", {})),
 ])
 def test_translate_known_tools(tool, args, want):
     assert agy.translate(tool, args) == want
@@ -78,6 +79,10 @@ def test_translate_known_tools(tool, args, want):
     ("run_command", {"CommandLine": "ls", "IsDaemon": True}),
     ("run_command", {"CommandLine": "ls", "Env": {"A": "1"}}),
     ("read_file", {"Path": "/a", "Follow": True}), ("manage_task", {"Action": "send_input"}),
+    ("manage_task", {"Action": "status"}), ("manage_task", {"Action": "kill", "TaskId": "1"}),
+    ("manage_task", {"Action": "status", "TaskId": "c/task-1", "Input": "y"}),
+    ("manage_task", {"Action": "status", "TaskId": ["c/task-1"]}),
+    ("manage_task", {"Action": "list", "TaskId": "c/task-1/x"}),
     (None, {}), ("run_command", "ls"),
 ])
 def test_translate_refuses_what_it_does_not_read(tool, args):
@@ -684,6 +689,167 @@ def test_a_tool_that_ran_without_a_permission_request_fails_the_turn(cluster_hom
     r.ended("agy_unguarded_tool_call")
 
 
+#: agy 1.6.0 asks neither the hook nor the client for these (issue 172)
+UNHOOKED = ["manage_task", "update_steps"]
+
+
+def _background(r: "Run", fake) -> str:
+    """A run_command sent to the background in the open turn: its task id"""
+    res = fake.tool(r.conv, "run_command", {"CommandLine": "sleep 20", "WaitMsBeforeAsync": 500},
+                    background=True)
+    assert res["asked"] and not res["blocked"], res
+    return res["output"].rsplit("TaskId: ", 1)[1]
+
+
+def test_an_unasked_manage_task_on_its_own_task_is_allowed_after_the_fact(cluster_home,
+                                                                         fake_agy):
+    """Issue 172: agy 1.6.0 runs manage_task without asking the hook or the holder. A call the
+    hook would have allowed (list; status and kill on this session's own task) is no failure:
+    allowed after the fact, `post_allow` in hooks.log, once per call. update_steps too"""
+    fake_agy.config(unhooked=UNHOOKED)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    task = _background(r, fake_agy)
+    assert task == f"{r.conv}/task-1"
+    for args in ({"Action": "status", "TaskId": "{task}"}, {"Action": "list"},
+                 {"Action": "kill", "TaskId": "{task}", "toolSummary": "stop it"}):
+        res = fake_agy.tool(r.conv, "manage_task", args)
+        assert not res["asked"] and not res["blocked"], res
+    res = fake_agy.tool(r.conv, "update_steps", {"Steps": ["a"]})
+    assert not res["asked"] and not res["blocked"]
+    r.end_turn()
+    assert "failure" not in r.state
+    lines = [x.split("\t") for x in (r.d / "hooks.log").read_text().splitlines()]
+    post = [(x[1], x[2]) for x in lines if x[2] == "post_allow"]
+    assert post == [("manage_task", "post_allow")] * 3 + [("update_steps", "post_allow")]
+    assert len({x[0] for x in lines if x[2] == "post_allow"}) == 4  # one line per call
+    assert [x["tool"] for x in r.transcript("post_allow")] == ["manage_task"] * 3 + [
+        "update_steps"]
+
+
+@pytest.mark.parametrize("args", [
+    {"Action": "send_input", "TaskId": "{task}", "Input": "y"},
+    {"Action": "status", "TaskId": "other-conv/task-1"},
+    {"Action": "status", "TaskId": "{task}", "Follow": True},
+    {"Action": "kill"},
+])
+def test_an_unasked_manage_task_the_hook_would_refuse_still_pauses(cluster_home, fake_agy,
+                                                                   args):
+    """Issue 172: send_input, another session's task, a key the cluster does not read, a
+    kill with no task: the hook's own check refuses it, so it ran unguarded"""
+    fake_agy.config(unhooked=UNHOOKED)
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    _background(r, fake_agy)
+    res = fake_agy.tool(r.conv, "manage_task", args)
+    assert not res["asked"] and not res["blocked"]
+    r.ended("agy_unguarded_tool_call")
+    assert "manage_task" in r.state["failure"]["detail"]
+    assert "post_allow" not in (r.d / "hooks.log").read_text()
+
+
+def test_a_hooked_manage_task_is_judged_by_the_same_check(cluster_home, fake_agy):
+    """A version that asks the hook for manage_task: its own task is allowed by both gates;
+    another session's task is denied by the hook and does not run (no failure)"""
+    r = Run(cluster_home, fake_agy)
+    r.start()
+    _background(r, fake_agy)
+    own = fake_agy.tool(r.conv, "manage_task", {"Action": "status", "TaskId": "{task}"})
+    assert own["asked"] and not own["blocked"], own
+    other = fake_agy.tool(r.conv, "manage_task",
+                          {"Action": "status", "TaskId": "other-conv/task-1"})
+    assert other["blocked"] and not other["asked"] and "task_refused" in other["reason"]
+    r.end_turn()
+    assert "failure" not in r.state
+    assert "post_allow" not in (r.d / "hooks.log").read_text()
+
+
+def _ran(name: str) -> dict:
+    return {"name": name, "status": "completed", "raw": {"output": "", "exit_code": 0},
+            "turn": 1}
+
+
+def test_the_after_the_fact_judge_needs_the_session_conversation(cluster_home, tmp_path):
+    """Lead decision on issue 172: with this session's conversation id not known yet, a
+    manage_task call is refused (the order pauses), never guessed"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+    h.call_inputs["call_1"] = [{"Action": "status", "TaskId": "conv-1/task-1"}]
+    h.call_inputs["call_2"] = [{"Action": "list"}]
+    for tid in ("call_1", "call_2"):
+        failure = h.check({"tools": {tid: _ran("manage_task")}})
+        assert failure is not None and failure[0] == "agy_unguarded_tool_call"
+        assert "not known yet" in failure[1]
+    h.sid = "conv-1"
+    for tid in ("call_1", "call_2"):
+        assert h.check({"tools": {tid: _ran("manage_task")}}) is None
+        assert h.check({"tools": {tid: _ran("manage_task")}}) is None  # the turn end's re-check
+    assert (h.d / "hooks.log").read_text() == (
+        "call_1\tmanage_task\tpost_allow\ncall_2\tmanage_task\tpost_allow\n")
+
+
+def test_the_after_the_fact_judge_reads_every_input_and_honours_the_gates(cluster_home,
+                                                                          tmp_path):
+    """Each input agy reported for the call is judged; a call with none, one a gate stopped
+    (the holder rejected it, the hook denied it) and a tool of a permission kind are never
+    allowed after the fact"""
+    h = _holder_with_turn(cluster_home, tmp_path)
+    h.sid = "conv-1"
+    own = {"Action": "status", "TaskId": "conv-1/task-1"}
+    h.call_inputs["c1"] = [own, {"Action": "status", "TaskId": "conv-2/task-1"}]
+    h.call_inputs["c3"] = [own]
+    h.call_inputs["c4"] = [own]
+    h.call_inputs["c5"] = [{"CommandLine": "ls"}]
+    h.rejected.add((1, "c3", "manage_task"))
+    (h.d / "hooks.log").write_text("c4\tmanage_task\tdeny\n")
+    for tid, name in (("c1", "manage_task"), ("c2", "manage_task"), ("c3", "manage_task"),
+                      ("c4", "manage_task"), ("c5", "run_command")):
+        failure = h.check({"tools": {tid: _ran(name)}})
+        assert failure is not None and failure[0] == "agy_unguarded_tool_call", tid
+    assert "post_allow" not in (h.d / "hooks.log").read_text()
+
+
+def test_an_unasked_update_steps_is_no_failure(cluster_home, tmp_path):
+    h = _holder_with_turn(cluster_home, tmp_path)
+    h.sid = "conv-1"
+    h.call_inputs["s1"] = [{"Steps": ["a"]}]
+    assert h.check({"tools": {"s1": _ran("update_steps")}}) is None
+    assert (h.d / "hooks.log").read_text() == "s1\tupdate_steps\tpost_allow\n"
+
+
+def test_the_hook_and_gate_2_refuse_another_sessions_task(cluster_home):
+    """The tightened hook (lead decision on issue 172): status and kill name a task of this
+    session's conversation or one of its recorded child conversations; with no conversation id
+    recorded yet, every manage_task is denied"""
+    s = spec(cluster_home)
+    d = Path(s["dir"])
+    d.mkdir(parents=True)
+    argv = ["--home", s["cluster_home"], "--session", SID, "--role", "worker", "--branch",
+            s["branch"], "--user-home", s["user_home"], "--dir", s["dir"]]
+
+    def ask(args):
+        payload = {"hookEventName": "PreToolUse", "conversationId": "conv-1", "cwd": s["cwd"],
+                   "toolCall": {"name": "manage_task", "args": args, "id": "m"}}
+        return json.loads(agy.hook_decide(argv, json.dumps(payload)))
+
+    assert ask({"Action": "list"})["decision"] == "deny"  # no conversation id recorded
+    agy._write(d / "state.json", {"conversation_id": "conv-1",
+                                  "child_conversations": ["child-1"]})
+    assert ask({"Action": "list"})["decision"] == "force_ask"
+    assert ask({"Action": "status", "TaskId": "conv-1/task-3"})["decision"] == "force_ask"
+    assert ask({"Action": "kill", "TaskId": "child-1/task-1"})["decision"] == "force_ask"
+    refused = ask({"Action": "kill", "TaskId": "conv-2/task-1"})
+    assert refused["decision"] == "deny" and "task_refused" in refused["reason"]
+    assert ask({"Action": "status", "TaskId": "conv-1/task-1", "X": 1})["decision"] == "deny"
+    assert agy.permission(s, "manage_task", {"Action": "list"}) is not None  # no conversation
+    assert agy.permission(s, "manage_task", {"Action": "status", "TaskId": "conv-1/task-1"},
+                          conversation_id="conv-1") is None
+    assert "task_refused" in str(agy.permission(
+        s, "manage_task", {"Action": "status", "TaskId": "conv-2/task-1"},
+        conversation_id="conv-1"))
+    assert agy.permission(s, "manage_task", {"Action": "status", "TaskId": "child-1/task-1"},
+                          conversation_id="conv-1", child_conversations={"child-1"}) is None
+
+
 def test_an_unknown_tool_is_refused_by_both_gates(cluster_home, fake_agy):
     r = Run(cluster_home, fake_agy)
     r.start()
@@ -1261,7 +1427,7 @@ def test_gate_2_rejects_when_the_guard_passes_its_deadline(cluster_home, monkeyp
     from cluster.vendors import agy_holder
 
     monkeypatch.setattr(agy_holder, "GATE_DEADLINE_S", 0.3)
-    monkeypatch.setattr(agy, "permission", lambda *a: time.sleep(2))
+    monkeypatch.setattr(agy, "permission", lambda *a, **k: time.sleep(2))
     began = time.monotonic()
     why = agy_holder._gate(spec(cluster_home), "run_command", {"CommandLine": "ls"})
     assert why is not None and why.startswith("over_budget") and time.monotonic() - began < 1.5

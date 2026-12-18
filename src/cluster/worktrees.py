@@ -8,7 +8,8 @@ share its config, so the pinned `core.hooksPath` holds in them too. A task whose
 on the remote (a repair after its worktree was removed: design 3.10, "spawned in a worktree on the
 PR's own head branch") gets the worktree on that branch at the remote's head instead. Each call
 first runs `prepush.ensure_guard` on the clone, and refuses a worktree whose tracked settings
-break the guards (`clones.tracked_settings`).
+break the guards (`clones.tracked_settings`). In an order whose vendor hides other vendors'
+roots (agy), the worktree is a sparse checkout without them, as the clone is (`sparse`).
 
 The lead has no worktree of its own: its cwd is the clone, HEAD detached at
 `origin/cluster/<id>` (`clones.refresh_lead_checkout`).
@@ -18,7 +19,7 @@ import shutil
 import sqlite3
 from pathlib import Path
 
-from . import clones, gitcmd, layout, machines, prepush, vendors
+from . import clones, gitcmd, harness, layout, machines, prepush, sparse, vendors
 from .errors import VerbError
 from .orders import order_row
 
@@ -86,9 +87,11 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
                 f"refs/remotes/origin/cluster/{cluster_id}")
             gitcmd.run("worktree", "add", "-q", "--no-track", "-b", branch, str(path), base,
                        cwd=clone)
+    order = order_row(conn, order_id)
+    # the order's vendor's sessions run here: the roots it does not load stay off disk
+    sparse.apply(path, harness.hidden_roots(order["vendor"]))
     clones.tracked_settings(path)
-    vendors.of(order_row(conn, order_id)).trust(conn, order_id, [path], trust_store=config,
-                                                home=home)
+    vendors.of(order).trust(conn, order_id, [path], trust_store=config, home=home)
     return path
 
 

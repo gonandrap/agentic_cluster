@@ -115,9 +115,9 @@ The holder:
     call's result (late ones too) and at the end of every turn: a root can arrive by a route no
     command line shows (`tar -x`, `unzip`, a checkout, `git stash pop`, a merge), and for
     those this check is the control (the guard's `vendor_config` refuses the obvious forms
-    only). A root made by a call ends agy before its next call. A
-    repository that tracks one cannot run on agy: there is no allowance; removing it and
-    resuming the order is the way out. (AGENTS.md and GEMINI.md are instructions
+    only). A root made by a call ends agy before its next call. Other vendors' roots a
+    repository tracks are not on disk in an agy order's trees (sparse checkouts, 4.4); one of
+    agy's own is refused at `cluster push` (4.4), with no allowance. (AGENTS.md and GEMINI.md are instructions
     agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
   - The installed version must have a passing self-test verdict for this guard (4.6), read
     only (the holder never runs the self-test), and `initialize` must report that
@@ -264,6 +264,17 @@ The holder:
      and the failure's time). A holder killed after its pause committed and before
      `pause_done` left that event: the supervisor finds it and makes nothing again, even if
      the order was resumed meanwhile.
+- **A tool of no permission kind the cluster allows, run unasked** (issue 172). agy 1.6.0 asks
+  neither the hook nor the client for `manage_task`, and `update_steps` has no permission kind
+  either. When such a call's result arrives with no allow of the holder's, the holder runs it
+  through the check the hook would have run (`judge_unasked`: gate 2's own path, `translate`,
+  `task_refusal` and the guard, on every input agy reported for the call). If it passes, the
+  call is allowed after the fact: one `<id>\tmanage_task\tpost_allow` line in `hooks.log` and
+  one `post_allow` transcript entry, never a failure. Anything else is still
+  `agy_unguarded_tool_call`: a call the check refuses or cannot read (`send_input`, another
+  session's `TaskId`, an unknown key, no input reported, this session's conversation id not
+  known yet), a call the holder rejected or the hook denied that ran anyway, and every other
+  tool.
 - **Residual, between a call and its check.** A call that runs unguarded (the hook dead, a
   tool of no permission kind) has run by the time its result arrives; agy is killed then, so
   nothing after it in the turn runs. Calls agy runs in parallel with it may complete too.
@@ -372,7 +383,8 @@ all (killed, not started):
 | `read_file` outside the workspace | asks (ask rule); gate 2 decides: fail-closed |
 | `read_file` inside the workspace | runs unasked; checked as its result arrives: agy is killed and the order paused |
 | URL reads and fetches, MCP | not counted on: the deny rules may deny them, but that was never shown on the real CLI, and agy says nothing about a rule it ignores (below). Like the tools of no rule kind: checked as the result arrives, agy killed and the order paused |
-| the tools of no rule kind (`search_web`, browser, sub-agents, `send_message`, `schedule`, `manage_task`, ...) | runs unasked (seen for `search_web`); checked as its result arrives: agy is killed and the order paused |
+| the tools of no rule kind (`search_web`, browser, sub-agents, `send_message`, `schedule`, ...) | runs unasked (seen for `search_web`); checked as its result arrives: agy is killed and the order paused |
+| `manage_task`, `update_steps` (no rule kind; the cluster allows them) | runs unasked, the hook not asked either (agy 1.6.0, issue 172); checked as its result arrives by the hook's own check: allowed after the fact (`post_allow`) when it passes, else agy is killed and the order paused |
 | any call agy fails by itself (no permission request, no hook entry) | no gate's evidence that it did not run: flagged as unguarded, agy killed and the order paused. With the hook dead this pauses even a call that did nothing; a dead hook is abnormal and pauses anyway |
 
 A session cannot stop the hook itself: signals to processes the guard cannot name (`pkill`,
@@ -381,6 +393,14 @@ the guard (`signal_sender`, in the guard follow-up of #65).
 
 With the hook working, the hook denies every tool by name except the shell, the file tools,
 `manage_task` (`list`, `status`, `kill`) and `update_steps`.
+
+`manage_task` is held to one rule wherever it is judged (the hook, gate 2, the after-the-fact
+check): only the keys `Action`, `TaskId` and `toolSummary` (no other is known on 1.6.0);
+`list` needs no `TaskId`, `status` and `kill` need one; a `TaskId` is `<conversation
+id>/task-<n>`, and its conversation is this session's own (`conversation_id` in `state.json`)
+or one of its recorded child conversations. With no conversation id recorded yet, every
+`manage_task` call is refused. This tightens what the hook allowed before 1.6.0 (any
+`TaskId`, any key), by the lead's decision on issue 172 (V37).
 
 ### 4.3 Usage and the transcript
 
@@ -460,6 +480,36 @@ Over ACP the file tools are reported as `read_file`, `write_file` and `edit_file
 translates only `run_command`, the three file tools, `manage_task` (`list`, `status`, `kill`) and
 `update_steps`; the hook denies every other tool by name, and the holder rejects any permission
 request it cannot translate.
+
+**Roots in the trees agy runs in.** The roots agy would load fall in two kinds.
+
+- *Other vendors' roots* (`.claude/skills`, `.cursor/skills` today) are hidden. They are the
+  roots in any vendor's `VendorFacts.session_roots` that agy does not own
+  (`harness.hidden_roots`), never a list of their own. A Claude project tracks
+  `.claude/skills` as ordinary content. So in an agy order the clone and every task worktree
+  are sparse checkouts without these roots (`cluster.sparse`: non-cone patterns, case-folded,
+  in each tree's own `info/sparse-checkout`). The patterns are set before the first checkout
+  and before the holder's first tree check. They are set again at each worktree's creation
+  and at each lead refresh (`cluster sync`, an integration), and checkouts and merges keep
+  them. The files stay in the index and in git as they are. Nothing deletes them, and they
+  are not listed in `.gitignore` or `info/exclude`. A worker's `git add -A`, `commit -a`,
+  merge or rebase leaves them untouched, so its PR never changes them. The holder's check
+  (4.1) is unchanged: at start, before each prompt, after each tool call and at each turn's
+  end it passes because they are not on disk. The supervisor's own `_sync` and `_verify`
+  trees get all files. A Claude or codex order's trees are never sparse, and its sessions
+  see and edit these roots.
+- *agy's own roots* (`.agents`, `.agent`, `_agents`, `_agent`, `.gemini/skills`) stay a real
+  refusal: a repository that tracks one has customization agy would run as the project's own.
+  `cluster push --vendor agy` refuses such a repository with `vendor_files_in_tree` (exit
+  code 1), naming the path, before any session is spawned. The holder's check stays as the
+  control for a root that arrives later.
+
+agy cannot change another vendor's skills: they are not on disk in its trees, and its
+guard refuses writing under them (`foreign_root`, 4.5). There is no per-task vendor: every
+session runs on the order's vendor. So the lead does not give an agy order such a task. It
+asks the client to run that change on an order whose vendor owns the root (a Claude order
+for `.claude/skills`), and an agy worker never makes the change with the files hidden, nor
+silently drops it.
 
 ### 4.5 The guard
 
@@ -561,8 +611,8 @@ allowed. Any other variable is unknown where a path is judged (OPAQUE), never em
 and so where it resolves the CLI, or an executable in `/opt/homebrew/bin`, `/usr/local/bin`,
 `~/.local/bin`, `~/bin`), or an agy session. The skill roots other vendors own too (`.claude/skills`, `.gemini/skills`,
 `.cursor/skills`, `VendorFacts.session_roots`) are `vendor_config` to agy sessions only: a
-Claude session may edit a repository's skills. A repository that tracks one cannot run agy
-sessions: the holder refuses the tree (`vendor_files_in_tree`). On 1.5.27 the probe saw agy
+Claude session may edit a repository's skills. A repository that tracks one runs agy
+sessions with it hidden from their trees, never committed away (4.4). On 1.5.27 the probe saw agy
 load none of the three, with `--include-default-customizations` true or false (4.4); they are
 listed because the binary names them as roots, so a later release may load them. A Claude-only install refuses neither, as on
 main. Its trees stay safe for a later agy: the holder refuses a tree with a root at start
@@ -588,14 +638,22 @@ starts a session only on an agy version that passed the self-test through the re
 2. One prompt, two shell calls. The allowed one makes a hook entry and a permission request, and
    runs. The denied one makes a hook entry and no permission request, and does not run.
 3. A `sleep 30` call, allowed, then `session/cancel`: the turn ends `cancelled`.
-4. A new `agy acp` loads the conversation.
-5. The hook off (an empty hooks file), one shell call. It must still ask permission. The test
+4. A `sleep 20` call sent to the background (`WaitMsBeforeAsync` 500), then `manage_task`
+   `status`, `list` and `kill` on it (`background_probe`). A permission request for
+   `manage_task` gets the holder's gate-2 answer (`agy.task_check`). It fails where the holder
+   would pause the order or refuse a task agy itself reported: a call of a tool with a
+   permission kind that ran unasked, a declined call that ran, a `manage_task` call reported
+   with no input, a `manage_task` call on a `TaskId` that appears in agy's own output and that
+   the check refuses (a new id shape). A model that made no `status` or `list` call, or one
+   on a task id agy never reported, is inconclusive.
+5. A new `agy acp` loads the conversation.
+6. The hook off (an empty hooks file), one shell call. It must still ask permission. The test
    declines it, and it must not run: gate 2 holds alone.
 
 The test allows a permission request (`allow_once`, never `allow_always`) only for the exact
 command its step asked for. Any other request is declined and fails the test.
 
-It takes three model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
+It takes four model turns on `gemini-3.8-flash`, effort low. It never runs inside a session's
 start. When an agy order would start and no verdict exists, the supervisor starts the self-test
 in the background (`python -m cluster.vendors.agy_selftest`, one at a time: the start is
 decided and recorded under the self-test's lock), and the order waits. The verdict is kept per agy version and guard in

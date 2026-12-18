@@ -8,7 +8,8 @@
   `{reason, since, held_in_place, lifted_by, until, detail}`. `lifted_by` is `cluster` when the
   supervisor lifts it by itself (`usage_limit` at its reset time `until`; `guard_unavailable`
   when the hook self-test passes again; `agy_verifying` when the agy self-test passes), else
-  `resume`: only `cluster resume <order>` lifts it.
+  `resume`: only `cluster resume <order>` lifts it; `none` when the pause is final (a lead start
+  refused for a reason no resume clears, `refusals`): resume is refused, `cancel` ends it.
   An ended order has none, whatever hold key it left behind.
 - `held_why(...)`: why each `held` order of a project still waits, oldest first, as the
   client loop decides it (design 4): `max_ready` (that many PRs to the default branch await the
@@ -47,6 +48,7 @@ def pause(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any] | None
     from .adapter import limit
     from .commands_apply import auto_resumed, hold
     from .machines import CLUSTER
+    from .refusals import get as get_refusal
 
     if order["state"] in CLUSTER.terminal:
         return None  # an ended order: a hold key it left behind holds nothing
@@ -59,7 +61,12 @@ def pause(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any] | None
     else:
         return None
     until = None
-    if auto_resumed(conn, order):
+    refused = get_refusal(conn, oid)
+    if refused is not None:
+        lifted_by = "none"
+        detail = (f"final: {refused.get('rule')}: {refused.get('detail')}; "
+                  f"{refused.get('hint')}; `cluster resume {oid}` is refused, `cancel` ends it")
+    elif auto_resumed(conn, order):
         lifted_by = "cluster"
         if reason == "usage_limit":
             lim = limit(conn, oid)

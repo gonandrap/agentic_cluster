@@ -13,10 +13,13 @@ from gitfix import scrub_git_config
 
 
 def test_no_cluster_variable_but_the_test_home_reaches_a_test(cluster_home):
-    leaked = sorted(v for v in os.environ
-                    if v.startswith("CLUSTER_") and v not in ("CLUSTER_HOME", "CLUSTER_REGISTRY"))
+    own = ("CLUSTER_HOME", "CLUSTER_REGISTRY", "CLUSTER_REPO_SOURCE")
+    leaked = sorted(v for v in os.environ if v.startswith("CLUSTER_") and v not in own)
     assert leaked == []
     assert os.environ["CLUSTER_HOME"] == str(cluster_home)
+    # the suite's own source, a missing path beside the test home: no test reaches a network
+    assert os.environ["CLUSTER_REPO_SOURCE"] == str(
+        cluster_home.parent / "no-such-source" / "{repo}")
 
 
 def _git_config_vars() -> list[str]:

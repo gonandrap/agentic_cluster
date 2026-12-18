@@ -17,6 +17,7 @@ from . import (
     leadview,
     machines,
     prices,
+    refusals,
     stalls,
     telemetry,
     whyheld,
@@ -160,6 +161,11 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
     paused = whyheld.pause(conn, o)
     if paused is not None:
         out["pause"] = paused
+    # additive: only on an order whose lead start was refused for good (`refusals`): failed
+    # (`start_refused`) or paused with a final reason; `cluster resume` refuses it
+    refused = refusals.view(conn, o)
+    if refused is not None:
+        out["refused"] = refused
     if o["state"] == "held" and held_why and oid in held_why:
         out["held_why"] = held_why[oid]
     # additive: only on an order held at `finishing` by edges to other orders

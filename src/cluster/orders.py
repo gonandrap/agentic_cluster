@@ -4,11 +4,12 @@
 import json
 import re
 import sqlite3
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import CONTRACT, db, events, harness, home, idempotency, ids, machines, vendors
+from . import CONTRACT, db, events, harness, home, idempotency, ids, machines, pushtree, vendors
 from .errors import VerbError
 
 MAX_BRIEF_BYTES = 64 * 1024
@@ -318,6 +319,8 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
     The key is the order id. An accepted order: same arguments replay it, others are
     `order_id_reused`. A rejected push is stored too: the identical retry replays the
     rejection without a new event; a corrected push under the same id is evaluated afresh.
+    An agy order whose repository tracks agy's own roots is refused `vendor_files_in_tree`
+    (`pushtree`), not stored: a retry after they are removed is evaluated afresh.
     """
     ts = db.now() if now is None else now
     digest = a.digest()
@@ -329,6 +332,7 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
                 harness.bundle_dir(home.cluster_home(), a.bundle or harness.DEFAULT_REF))
         except harness.BundleError as exc:
             bundle_problems = exc.errors
+    tree = _tree_check(conn, a, digest)
     refusal: VerbError | None = None
     cluster_id = ""
     with db.write(conn):
@@ -353,6 +357,13 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
                    or _against_store(conn, a))
         if problem is not None:
             refusal = _store_rejection(conn, a, digest, *problem, ts=ts)
+        elif tree is not None and tree.roots:
+            # not stored: the same push once the repository no longer tracks them is accepted
+            events.append(conn, "rejected", project=a.project, order_id=a.order_id,
+                          reason="vendor_files_in_tree", ts=ts)
+            refusal = VerbError("vendor_files_in_tree", order_id=a.order_id,
+                                vendor=a.vendor, paths=tree.roots, files=tree.files,
+                                detail=tree.refusal_detail(a.vendor))
         else:
             cluster_id = ids.new_cluster_id(
                 a.default_branch, taken=lambda cid: conn.execute(
@@ -361,6 +372,23 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
     if refusal is not None:
         raise refusal
     return accepted(a.order_id, cluster_id)
+
+
+def _tree_check(conn: sqlite3.Connection, a: PushArgs, digest: str
+                ) -> pushtree.TreeCheck | None:
+    """The repository's tracked own roots of the order's vendor (`pushtree`), read before the
+    store is locked; None for a vendor not checked, a push refused anyway without the store,
+    or the replay of an order already pushed. A check that cannot run is a warning on stderr:
+    the push goes on (the agy holder still checks the tree at start)"""
+    if a.vendor not in pushtree.VENDORS or _invalid(a) is not None:
+        return None
+    if conn.execute("SELECT 1 FROM orders WHERE order_id = ? AND args_hash = ?",
+                    (a.order_id, digest)).fetchone() is not None:
+        return None
+    tree = pushtree.own_roots_check(a.vendor, a.repo, a.default_branch, a.base_sha)
+    if tree.skipped:
+        print(tree.warning(a.vendor), file=sys.stderr)
+    return tree
 
 
 def _against_store(conn: sqlite3.Connection, a: PushArgs) -> tuple[str, str] | None:

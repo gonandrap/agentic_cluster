@@ -79,6 +79,18 @@ def held_refusal(order_id: str, state: str) -> VerbError:
                      " send the review feedback again")
 
 
+def final_refusal(conn: sqlite3.Connection, order_id: str, state: str) -> None:
+    """A resume of an order whose lead start was refused for good (`refusals`): refused with
+    the rule and the vendor's message, so nothing starts again for the same refusal"""
+    from . import refusals
+
+    rec = refusals.get(conn, order_id)
+    if rec is not None:
+        raise VerbError(refusals.REASON, order_id=order_id, state=state,
+                        rule=rec.get("rule"), detail=rec.get("detail"), hint=rec.get("hint"),
+                        final=True)
+
+
 def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict[str, Any]:
     order_id = args.get("order_id")
     if order_id is None:
@@ -87,6 +99,8 @@ def _validate(conn: sqlite3.Connection, verb: str, args: dict[str, Any]) -> dict
     projected = projected_state(conn, order_id, order["state"])
     accepts = ACCEPTS[verb]
     to = target(verb, args)
+    if verb == "resume":
+        final_refusal(conn, order_id, order["state"])
     if verb in ("pause", "resume") and projected not in ("paused", "cancelled") and _held(
             conn, order_id, projected):
         # a pause held in place (no edge to `paused`): resume lifts it, pause is a no-op
