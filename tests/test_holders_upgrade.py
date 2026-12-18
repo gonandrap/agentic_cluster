@@ -242,6 +242,13 @@ def test_list_live_holders_combines_and_deduplicates_sources(cluster_home, tmp_p
         assert by_pid[p_legacy.pid]["has_proc_record"] is False
         assert by_pid[p_legacy.pid]["schema_too_new"] is not None
         assert "SchemaTooNew" in by_pid[p_legacy.pid]["schema_too_new"]
+
+        # A holder.log whose mtime predates the current holder's started_at is ignored
+        old_ts = (by_pid[p_agy.pid]["started_at"] or time.time()) - 600
+        (agy_d / "holder.log").write_text("old: SchemaTooNew: store schema 6 > 5\n")
+        os.utime(agy_d / "holder.log", (old_ts, old_ts))
+        found2 = {h["pid"]: h for h in holders.list_live_holders(cluster_home)}
+        assert found2[p_agy.pid]["schema_too_new"] is None
     finally:
         for p in (p_agy, p_codex, p_legacy):
             p.kill()

@@ -50,12 +50,22 @@ def _pid_alive(pid: int) -> bool:
     return procs.alive(pid)
 
 
-def _scan_holder_log_schema_too_new(d: Path) -> str | None:
+def _safe_float(val: Any) -> float | None:
+    if isinstance(val, int | float) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def _scan_holder_log_schema_too_new(d: Path, *, since: float | None = None) -> str | None:
     """Return the most recent `SchemaTooNew` / `schema_too_new` line from the bounded tail of
-    `d / 'holder.log'`, or None. Never raises."""
+    `d / 'holder.log'`, or None. When `since` is given and the log's mtime predates `since`,
+    any line in it came from an earlier holder process and None is returned. Never raises."""
     log = d / "holder.log"
     try:
-        size = log.stat().st_size
+        st = log.stat()
+        if since is not None and st.st_mtime < since:
+            return None
+        size = st.st_size
         with open(log, "rb") as fh:
             if size > HOLDER_LOG_TAIL_BYTES:
                 fh.seek(size - HOLDER_LOG_TAIL_BYTES)
@@ -115,19 +125,20 @@ def list_live_holders(home: Path | str | None = None) -> list[dict[str, Any]]:
         pid = _safe_int(raw_pid)
         real_dir = os.path.realpath(str(d))
         key = (vendor, real_dir)
+        started_at = _safe_float(state.get("ready_at"))
         entry = {
             "kind": _VENDOR_TO_KIND[vendor],
             "vendor": vendor,
             "pid": pid,
             "version": state.get("version"),
             "commit": state.get("commit"),
-            "started_at": state.get("ready_at"),
+            "started_at": started_at,
             "schema_version": _safe_int(state.get("schema_version")),
             "session_dir": str(d),
             "status": state.get("status"),
             "has_proc_record": False,
             "proc_path": None,
-            "schema_too_new": _scan_holder_log_schema_too_new(d),
+            "schema_too_new": _scan_holder_log_schema_too_new(d, since=started_at),
         }
         dir_entries[key] = entry
         if pid is not None:
@@ -156,14 +167,15 @@ def list_live_holders(home: Path | str | None = None) -> list[dict[str, Any]]:
         if matched_key is not None:
             consumed_dirs.add(matched_key)
             de = dir_entries[matched_key]
+            merged_started = (_safe_float(p.get("started_at"))
+                              if p.get("started_at") is not None else de["started_at"])
             merged: dict[str, Any] = {
                 "kind": kind,
                 "vendor": vendor,
                 "pid": pid if pid is not None else de["pid"],
                 "version": p.get("version") if p.get("version") is not None else de["version"],
                 "commit": p.get("commit") if p.get("commit") is not None else de["commit"],
-                "started_at": (p.get("started_at") if p.get("started_at") is not None
-                               else de["started_at"]),
+                "started_at": merged_started,
                 "schema_version": (_safe_int(p.get("schema_version"))
                                    if p.get("schema_version") is not None
                                    else de["schema_version"]),
@@ -171,11 +183,13 @@ def list_live_holders(home: Path | str | None = None) -> list[dict[str, Any]]:
                 "status": de["status"],
                 "has_proc_record": True,
                 "proc_path": p.get("path"),
-                "schema_too_new": de["schema_too_new"],
+                "schema_too_new": _scan_holder_log_schema_too_new(
+                    Path(de["session_dir"]), since=merged_started),
             }
         else:
             d_path = Path(sdir) if sdir else None
             state = holder.read_json(d_path / "state.json") if d_path and d_path.is_dir() else {}
+            merged_started = _safe_float(p.get("started_at"))
             merged = {
                 "kind": kind,
                 "vendor": vendor,
@@ -184,14 +198,15 @@ def list_live_holders(home: Path | str | None = None) -> list[dict[str, Any]]:
                             else state.get("version")),
                 "commit": (p.get("commit") if p.get("commit") is not None
                            else state.get("commit")),
-                "started_at": p.get("started_at"),
+                "started_at": merged_started,
                 "schema_version": _safe_int(p.get("schema_version")),
                 "session_dir": sdir,
                 "status": state.get("status"),
                 "has_proc_record": True,
                 "proc_path": p.get("path"),
-                "schema_too_new": (_scan_holder_log_schema_too_new(d_path)
-                                   if d_path and d_path.is_dir() else None),
+                "schema_too_new": (
+                    _scan_holder_log_schema_too_new(d_path, since=merged_started)
+                    if d_path and d_path.is_dir() else None),
             }
         if merged["pid"] is not None:
             seen_pids.add((vendor, merged["pid"]))

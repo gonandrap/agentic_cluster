@@ -308,3 +308,82 @@ def test_doctor_handles_corrupt_schema_too_new_marker_without_crashing(cluster_h
     out = doctor.doctor(now=now, vendors=False)
     assert out["ok"] is True
     assert out["schema_too_new"] is None
+
+
+def test_doctor_ignores_prior_holder_log_schema_too_new_after_upgrade_and_restart(
+        cluster_home, conn, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    from cluster import procs
+    from cluster.vendors import agy
+
+    new_commit = "e" * 40
+    now = time.time()
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 2)
+    monkeypatch.setattr(doctor, "installed", lambda: ("0.2.0", new_commit))
+
+    d = agy.session_dir(cluster_home, "k-00003333", "s-restarted")
+    d.mkdir(parents=True)
+    log = d / "holder.log"
+    log.write_text(
+        "hook PostToolUse: SchemaTooNew: store schema 6 is newer than this cluster (5)\n"
+    )
+    # Give the prior log an mtime predating the restarted holder
+    old_ts = now - 600
+    os.utime(log, (old_ts, old_ts))
+
+    locker = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, json, os, sys, time; from pathlib import Path; "
+         "d = Path(sys.argv[1]); fd = os.open(d / 'lock', os.O_RDWR | os.O_CREAT, 0o600); "
+         "fcntl.flock(fd, fcntl.LOCK_EX); "
+         "(d / 'state.json').write_text(json.dumps({"
+         "'pid': os.getpid(), 'status': 'idle', 'version': '0.2.0', "
+         f"'commit': {new_commit!r}, 'ready_at': time.time()"
+         "})); time.sleep(30)", str(d)],
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not agy.alive(d) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        procs.record("agy-holder", cluster_home, pid=locker.pid, version=("0.2.0", new_commit),
+                     session_dir=str(d), schema_version=schema.SCHEMA_VERSION)
+
+        # Case 1: holder.log mtime < started_at -> ignored
+        out = doctor.doctor(now=time.time(), vendors=False)
+        assert out["schema_too_new"] is None
+        assert not any("schema_too_new" in p for p in out["problems"]), out["problems"]
+
+        # Case 2: healthy upgraded holder appends a benign line to holder.log (bumping mtime
+        # past started_at while the old SchemaTooNew line remains in the tail) -> still ignored
+        with open(log, "a") as fh:
+            fh.write("healthy restarted holder message\n")
+        out2 = doctor.doctor(now=time.time(), vendors=False)
+        assert out2["schema_too_new"] is None
+        assert not any("schema_too_new" in p for p in out2["problems"]), out2["problems"]
+    finally:
+        locker.kill()
+        locker.wait(timeout=5)
+
+
+def test_doctor_reports_unreadable_holders_only_once(cluster_home, conn, monkeypatch):
+    from cluster import holders
+
+    now = time.time()
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 2)
+    calls = 0
+
+    def boom(_root=None):
+        nonlocal calls
+        calls += 1
+        raise PermissionError("holders denied")
+
+    monkeypatch.setattr(holders, "list_live_holders", boom)
+    out = doctor.doctor(now=now, vendors=False)
+    assert calls == 1
+    matches = [p for p in out["problems"] if "holder processes unreadable" in p]
+    assert len(matches) == 1, out["problems"]

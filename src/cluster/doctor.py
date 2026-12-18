@@ -143,13 +143,14 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
         out["client_loop"] = {k: loop[k] for k in out["client_loop"]}
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
-    live_holders: list[dict[str, Any]] | None = None
+    live_holders: list[dict[str, Any]] = []
     try:
         live_holders = holders.list_live_holders(root)
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"holder processes unreadable: {type(exc).__name__}: {exc}")
     problems += _processes(out, version, commit, root, live_holders=live_holders)
-    problems += _schema_too_new(out, root, ts, live_holders=live_holders or [])
+    problems += _schema_too_new(out, root, ts, live_holders=live_holders,
+                                version=version, commit=commit)
     problems += _claude_cgroups(out, root)
     out["vendors"] = vendor_lines(os.environ) if vendors else None
     out["guard_unknown"] = None
@@ -335,7 +336,9 @@ def _processes(out: dict[str, Any], version: str, commit: str | None,
 
 
 def _schema_too_new(out: dict[str, Any], root: Path, ts: float, *,
-                    live_holders: list[dict[str, Any]]) -> list[str]:
+                    live_holders: list[dict[str, Any]],
+                    version: str | None = None,
+                    commit: str | None = None) -> list[str]:
     """Detect active `schema_too_new` loops from the marker file, live stale/schema-mismatched
     processes, or recent `SchemaTooNew` lines in live holders' `holder.log`. Strictly
     read-only; never raises."""
@@ -416,20 +419,36 @@ def _schema_too_new(out: dict[str, Any], root: Path, ts: float, *,
         sources.append("supervisor" if any(m["kind"] == "supervisor" for m in mismatched_procs)
                        else "process_schema")
 
-    # (c) Recent SchemaTooNew / schema_too_new lines in live holders' holder.log
+    # (c) Recent SchemaTooNew / schema_too_new lines in live holders' holder.log:
+    # ignore healthy upgraded holders whose append-only holder.log still carries lines from a
+    # previous holder run
+    ver = out["version"] if version is None else version
+    cmt = out["commit"] if commit is None else commit
+    store_newer_than_installed = (
+        isinstance(store_schema, int) and store_schema > schema.SCHEMA_VERSION
+    )
     for h in live_holders:
         line = h.get("schema_too_new")
-        if isinstance(line, str) and line:
-            kind = str(h["kind"])
-            pid = h.get("pid")
-            pid_label = pid if pid is not None else "unknown"
-            sdir = h.get("session_dir")
-            holder_errors.append({
-                "kind": kind, "pid": pid, "session_dir": sdir, "line": line,
-            })
-            problems.append(
-                f"schema_too_new in {kind} (pid {pid_label}, {sdir}):"
-                f" {line[:120]}: restart {kind}")
+        if not (isinstance(line, str) and line):
+            continue
+        h_stale = procs.stale(h, ver, cmt)
+        h_schema = h.get("schema_version")
+        schema_older = (
+            isinstance(h_schema, int) and not isinstance(h_schema, bool)
+            and isinstance(store_schema, int) and h_schema < store_schema
+        )
+        if not (h_stale or schema_older or store_newer_than_installed):
+            continue
+        kind = str(h["kind"])
+        pid = h.get("pid")
+        pid_label = pid if pid is not None else "unknown"
+        sdir = h.get("session_dir")
+        holder_errors.append({
+            "kind": kind, "pid": pid, "session_dir": sdir, "line": line,
+        })
+        problems.append(
+            f"schema_too_new in {kind} (pid {pid_label}, {sdir}):"
+            f" {line[:120]}: restart {kind}")
     if holder_errors:
         sources.append("holder_log")
 
