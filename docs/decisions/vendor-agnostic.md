@@ -330,6 +330,20 @@ the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
   holds, subscript included, so its value is a name argument: `declare -n r=x` is allowed,
   `declare -n r='a[$(cmd)]'` and `local -n r=$1` are refused. One with no value is refused: a
   later `r=...` gives it its target. (`export -n` un-exports in bash: no nameref.)
+- **Bodies and contexts read whole.** A `((`/`$((` body that is no plain arithmetic (a quote:
+  `(( "$x" ))`, `(( a['x'] ))`; an escape: `(( a\[x] ))`; a command: `((echo x))`) is refused.
+  The `-eq`...`-ge` operands of `[[` are checked through `(`, `!`, `&&` and `||`. The
+  subscripts of an array compound assignment (`a=([k]=v)`, `declare -a`, `a+=(...)`), an
+  unquoted here-document's `$((...))` and `${a[x]}`, a nested `${...}` in an offset
+  (`${a:${x}}`), and zsh's unbraced `$a[x]` are arithmetic. A value `read`, `printf -v`,
+  `mapfile`, `getopts`, `for` or `${y:=...}` gives a `-i` name is refused: it is evaluated.
+  `${x@P}` runs `$(...)` in the value: only `@Q @U @u @L @a @K @k @E @A` are allowed. A name
+  inside a `${...}` or `((...))` span counts as a read only when the span holds no quote,
+  escape or separator (`echo '(('; read i; echo '))'` is no span).
+- **Costs.** A substitution as an operand is refused even when it prints a number:
+  `echo $(( $(date +%s) - start ))` and `[[ $(wc -l < f) -gt 3 ]]` (`[ "$(wc -l < f)" -gt 3 ]`
+  is allowed: `[` compares without arithmetic). Also refused: `a=1; (( a && 1 ))` (`&&` breaks
+  a span), `i=1; a=([i]=x)`, `local -n r=$1`, `export $(... .env | xargs)`.
 - **No associative exemption.** A subscript of a `declare -A` array is no arithmetic in bash,
   but whether a name is one is not read from the line (the declaration may be in a function,
   a branch never taken, or another scope), so every subscript is checked:

@@ -715,3 +715,46 @@ def test_safe_transforms_and_quoted_expansions_stay_allowed(w, command):
 def test_a_for_loop_s_semicolons_are_its_own(w):
     assert w.bash("for ((i=0; i<3; i++)); do echo $((i*2)); done") is None
     assert w.bash("i=0; echo for '(('; read i; echo '))'; (( i ))") == "generated_code"
+
+
+@pytest.mark.parametrize("command", [
+    # a `((`/`$((` body that is no plain arithmetic: quoted, escaped, or a command
+    '(( "$X" ))', "(( 'X' ))", 'x=$X; (( "x" ))', "(( a['X'] ))", "(( a\\[X] ))",
+    "echo $(( a['X'] ))", "((echo X))", 'echo $(( "X" + 1 ))',
+    # `[[ ]]` split by the lexer at `(` or `&&`
+    "[[ ( X -eq 1 ) ]]", "[[ -n 1 && X -eq 1 ]]", "[[ ! ( X -eq 1 ) ]]",
+    "x=$X; [[ 1 -eq 1 && x -eq 1 ]]", "[[ -n 1 || ( 1 -eq 1 && X -lt 2 ) ]]",
+    # an array compound assignment's subscripts
+    "a=([X]=1)", "a=([$X]=1)", "b=$X; a=([b]=1)", "declare -a a=([X]=1)", "local -a a=([X]=1)",
+    "typeset -a a=([X]=1)", "a+=([X]=1)", "a=([b[X]]=1)",
+    # an unquoted here-document's arithmetic
+    "cat <<E\n$((X))\nE", "cat <<E\n${a[X]}\nE", "cat <<E\n${v:X}\nE", "cat <<E\n$a[X]\nE",
+    # a nested `${...}` in an offset or subscript
+    "a=abc; echo ${a:${X}}", "a=abc; echo ${a:1:${X}}", "a=(1); echo ${a[${X}]}",
+    # a value read into a name with an arithmetic attribute
+    'declare -i y; read y <<< "$X"', 'declare -i y; printf -v y %s "$X"',
+    "declare -i y; for y in $X; do :; done", "declare -i y; echo ${y:=$X}",
+    "integer y; mapfile y < f",
+    # a zsh unbraced subscript
+    "a=(1 2); echo $a[X]", "a=(1 2); echo $a[1,X]", 'a=(1 2); echo "$a[X]"'])
+def test_the_independent_review_s_rows_are_refused(w, command):
+    """The independent review of #176 (3b29250): each ran `$(...)` from `X` in bash 5 or
+    zsh 5.9 and was allowed"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "a=(x y z)", "a=([0]=x [1]=y)", 'let "y = 1 + 2"', "echo ${x:-${y}}",
+    "cat <<E\nhello $HOME \"quoted\" $((1+2)) ${#a[@]}\nE", "cat <<'E'\n$((X))\nE",
+    'grep "$pat[0-9]" f', "[[ -n $x && $x == y ]]", "x=1; [[ $x -eq 1 && -n y ]]",
+    '[ "$(wc -l < f)" -gt 3 ]', "declare -i y=1; read z < f", "a+=([2]=x [3]=y)"])
+def test_the_independent_review_s_neighbours_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "start=$(date +%s); sleep 1; echo $(( $(date +%s) - start ))", "[[ $(wc -l < f) -gt 3 ]]"])
+def test_a_substituted_number_in_arithmetic_is_a_known_cost(w, command):
+    """The guard cannot see that a substitution prints a number: refused (the `[ "$(...)"
+    -gt 3 ]` spelling compares integers without arithmetic and is allowed)"""
+    assert w.bash(command) == "generated_code", command

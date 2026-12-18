@@ -289,6 +289,8 @@ class _Lexer:
         # names with an arithmetic attribute (`declare -i`, `integer`, zsh `float`): every
         # value given to one is evaluated as arithmetic
         self.attributed: set[str] = set(attributed)
+        # inside `[[ ... ]]` across the commands the lexer splits it into (`&&`, `(`)
+        self.dbracket = False
         # what an arithmetic context may run code from: a name whose value may be no number,
         # a substitution or positional operand, or a name argument the lexer cannot read
         self.arith: str | None = None
@@ -514,6 +516,11 @@ class _Lexer:
             # a nested subscript (`${a[b[x]]}`): its real end is not the first `]`
             self.unreadable("${" + inner + "}")
             return
+        if "{" in (subscript or "") or (rest.startswith(":") and "{" in rest
+                                         and rest[1:2] not in ("-", "=", "+", "?")):
+            if "${" not in rest or not rest.endswith("}"):
+                self.unreadable("${" + inner + "}")
+                return
         if rest.startswith("@") and rest not in _SAFE_TRANSFORMS:
             # `${x@P}` expands the value as a prompt, running any `$(...)` in it
             self.unreadable("${" + inner + "}")
@@ -592,7 +599,12 @@ class _Lexer:
         if prog == "let":
             for w in args:
                 self.arith_text(w.raw)  # `let "y=x"`
-        if "[[" in texts:
+        in_test = self.dbracket or "[[" in texts
+        if "]]" in texts:
+            self.dbracket = False
+        elif "[[" in texts:
+            self.dbracket = True
+        if in_test:
             for k, w in enumerate(words):
                 if w.text in _ARITH_TESTS:
                     for o in (k - 1, k + 1):
@@ -648,8 +660,13 @@ class _Lexer:
                 m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[(.*)\]", text, re.S)
                 if m:
                     self.arith_text(m.group(2))
+        if prog == "for" and len(texts) > i + 1 and texts[i + 1] in self.attributed:
+            names.append((texts[i + 1], words[i + 1].raw))
         for text, raw in names:
             self.name_argument(text, raw)
+            if re.split(r"\[", text, maxsplit=1)[0] in self.attributed:
+                # `declare -i y; read y`: the value read is evaluated as arithmetic
+                self.unreadable(f"a value read into {raw}, which evaluates it as arithmetic")
 
     def operator(self) -> None:
         s = self.s
@@ -729,7 +746,18 @@ class _Lexer:
             raise ZshSyntax("a zsh expansion in an array")
         if _ARRAY_ZSH.search(re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.", "", body)):
             raise ZshSyntax("`=prog` or `~name` in an array")
-        self.elements += self.words_of(body)
+        elements = self.words_of(body)
+        for w in elements:
+            # `a=([k]=v)`: the subscript is arithmetic (bash and zsh), unless `a` is associative
+            # (not read from the line: every subscript is checked)
+            m = re.match(r"\[(.*?)\]\+?=", w.text, re.S)
+            if m and "[" in m.group(1):
+                self.unreadable(f"the element {w.raw}")
+            elif m:
+                self.arith_text(m.group(1))
+            elif w.raw.startswith("[") and "]=" in w.raw:
+                self.unreadable(f"the element {w.raw}")
+        self.elements += elements
         self.add(HIDDEN)  # the name: its value is unseen at every use
         self.i = end + 1
 
@@ -789,6 +817,20 @@ class _Lexer:
             if end < 0:
                 raise ParseError("unclosed ${")
             inner = s[i + 2:end]
+            if "${" in inner:
+                # a nested `${...}` (`${a:${x}}`, `${x:-${y}}`): what follows the parameter
+                # is read to its real end; a subscript or offset in it is arithmetic
+                depth, k = 0, i + 2
+                while k < n and not (s[k] == "}" and depth == 0):
+                    if s.startswith("${", k):
+                        depth += 1
+                        k += 1
+                    elif s[k] == "}":
+                        depth -= 1
+                    k += 1
+                if k >= n:
+                    raise ParseError("unclosed ${")
+                self.param_arith(s[i + 2:k])
             # a subscript and an offset are arithmetic (`${a[i]}`, `${x:off}`, `${a[i]:o:n}`,
             # `${1:o:n}`, `${@:o}`), whatever operator follows (`${a[i]-d}`, `${a[i]#p}`);
             # an indirection (`${!x}`) reads the name `x` holds, subscript included. A form
@@ -799,8 +841,10 @@ class _Lexer:
                 if d:
                     self.int_defaults[d.group(1)] += 1  # `${n:=1}`
                 else:
-                    self.int_shapes.setdefault(inner.split(":")[0].split("=")[0],
-                                               []).append(False)
+                    target = inner.split(":")[0].split("=")[0]
+                    self.int_shapes.setdefault(target, []).append(False)
+                    if target in self.attributed:
+                        self.unreadable("${" + inner + "}")
             if _NAME.fullmatch(inner) and inner in self.vars:
                 self.add(self.vars[inner], quoted=in_dq)
             elif inner in self.candidates and inner not in self.hidden:
@@ -823,6 +867,13 @@ class _Lexer:
             self.double_quoted()
         else:
             m = _NAME.match(s, i + 1)
+            if m and s.startswith("[", m.end()):
+                # zsh `$a[x]`, `$a[1,x]`: a subscript, arithmetic (bash: a literal `[`)
+                close = s.find("]", m.end())
+                if close > 0 and "[" in s[m.end() + 1:close]:
+                    self.unreadable(s[i:close + 1])
+                elif close > 0:
+                    self.arith_text(s[m.end() + 1:close])
             if m:
                 name = m.group(0)
                 self.add(self.vars[name] if name in self.vars else
@@ -960,11 +1011,20 @@ class _Lexer:
             else:
                 flat.append(c)
                 j += 1
-        pieces = "".join(flat).split(";") if loop else ["".join(flat)]
+        text = "".join(flat)
+        if not nest:
+            # a word's raw text: its quotes and escapes are the word's own (`let "y=x"`)
+            text = re.sub(r"""['"\\]""", " ", text)
+        pieces = text.split(";") if loop else [text]
         arith = len(pieces) in (1, 3) and all(
             _ARITH.fullmatch(t) and not _ARITH_SIDE.search(t) for t in pieces)
+        if not arith:
+            # a body that is no plain arithmetic: a quote (`(( "$x" ))`, `(( a['x'] ))`), an
+            # escape (`(( a\[x] ))`) or a command (`((echo x))`); bash may still evaluate it
+            # as arithmetic, or run it as a command: refused either way
+            self.unreadable(f"(( {body} ))")
         if arith or not nest:
-            self.arith_names("".join(flat))
+            self.arith_names(text)
             if unseen:
                 self.unreadable(unseen)
         if nest:
@@ -1036,6 +1096,25 @@ class _Lexer:
             if expand:
                 for sub in substitutions(body):
                     self.nest(sub)
+                self.heredoc_arith(body)
+
+    def heredoc_arith(self, body: str) -> None:
+        """An unquoted here-document expands as double-quoted text does: `$((x))`, `${a[x]}`
+        and zsh `$a[x]` in it are arithmetic. Its body is read as one double-quoted word (a
+        `"` in it is literal: it is read as `'`) for that alone; its substitutions are nested
+        already. One the lexer cannot read is refused"""
+        sub = _Lexer('"' + body.replace('"', "'") + '"', self.vars, self.untracked,
+                     frozenset(self.hidden), self.candidates, self.fixed, self.integers,
+                     frozenset(self.attributed), self.line_names)
+        try:
+            sub.run()
+        except ParseError:
+            self.unreadable("a here-document body")
+            return
+        for name, n in sub.arith_sets.items():
+            self.arith_sets[name] += n
+        if sub.arith:
+            self.unreadable(sub.arith)
 
 
 def _heredoc_delim(raw: str) -> tuple[str, bool]:
