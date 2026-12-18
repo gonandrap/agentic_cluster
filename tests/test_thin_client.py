@@ -22,7 +22,7 @@ from cluster.thin_client import answer, config, inbox, push, run_loop
 from cluster.thin_client.client import Backoff, Client
 from cluster.thin_client.judge import AskUser
 from cluster.thin_client.notify import DefaultNotifier
-from cluster.thin_client.state import StateFile
+from cluster.thin_client.state import StateFile, read_tick
 from cluster.thin_client.transport import GhCli, InProcessTransport
 
 REPO = "acme/app"
@@ -1355,7 +1355,183 @@ def test_gh_failures_back_off(cluster_home, clock, sup, tmp_path, fake_gh):
         clock.t += 1
     views = [x for x in fake_gh.calls() if x["argv"][:2] == ["pr", "view"]]
     assert 3 <= len(views) <= 7, len(views)
-    assert h.state.read()["orders"]["o-1"]["gh_attempts"] == len(views)
+    # the live poll schedule is in `tick.json`, not `state.json`
+    assert read_tick(h.state.dir)["polls"]["o-1"]["gh_attempts"] == len(views)
+
+
+# -- idle writes: an idle tick never rewrites `state.json`
+
+
+class CountingState(StateFile):
+    """A `StateFile` that counts its writes of `state.json`"""
+
+    writes = 0
+
+    def _write(self, data, text=None):
+        self.writes += 1
+        super()._write(data, text)
+
+
+def file_id(path: Path) -> tuple[int, int, bytes]:
+    st = path.stat()
+    return st.st_ino, st.st_mtime_ns, path.read_bytes()
+
+
+def reloaded(h: Harness) -> dict[str, Any]:
+    """The state as a restarted process finds it on disk"""
+    return StateFile(h.home / "client").read()
+
+
+def test_idle_ticks_never_rewrite_the_state_file(h, sup, tmp_path, fake_gh, remote, clock):
+    """Idle: no new event, notice, answer or release; a ready PR polled each tick and
+    unchanged, a held order held by `max_ready`. `state.json` keeps its inode, mtime and
+    bytes and is not written once; the loop still heartbeats and polls as often (`tick.json`)"""
+    h.cfg = config.parse({"cap": 1, "max_ready": 1, "poll_seconds": 30})
+    h.state = CountingState(h.home / "client")
+    push_orders(h, tmp_path, "o-1", "o-2")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    number, url = open_main_pr(fake_gh, remote, "cluster/k-o-1")
+    sup.ready("o-1", number, url)
+    c.tick()
+    c.tick()
+    assert h.state.writes > 0  # the release, the events and the notice were written
+    before, writes, views = file_id(h.state.path), h.state.writes, len(gh_argvs(fake_gh))
+    for _ in range(6):
+        clock.t += 31  # the ready PR's poll is due again every tick
+        c.tick()
+        c.deliver_answers()  # the steps that only read, run again
+        c.flush_outbox()
+        c.file_learnings()
+    assert h.state.writes == writes
+    assert file_id(h.state.path) == before
+    assert len(gh_argvs(fake_gh)) - views == 6  # polled as often as before
+    tick = read_tick(h.state.dir)
+    assert tick["last_tick"] == clock.t
+    assert tick["polls"]["o-1"]["next_poll"] == clock.t + 30
+    out = inbox(h.state, now=clock.t)
+    assert out["client_loop"]["loop"] == "running" and out["client_loop"]["last_tick"] == clock.t
+    assert [x["order_id"] for x in out["held"]] == ["o-2"] and "p" in out["releases_held"]
+    assert inbox(h.state) and h.state.writes == writes  # reading the inbox writes nothing
+
+
+def test_state_file_written_only_when_its_content_changes(tmp_path):
+    state = CountingState(tmp_path / "client")
+    with state.transaction() as data:
+        data["cursor"] = 3
+    assert state.writes == 1
+    before = file_id(state.path)
+    with state.transaction() as data:
+        data["cursor"] = max(data["cursor"], 2)  # the same value: nothing changed
+    state.read()
+    state.peek()
+    assert state.writes == 1 and file_id(state.path) == before
+    with state.transaction() as data:
+        data["questions"]["q-1"] = {"state": "awaiting"}
+    assert state.writes == 2 and StateFile(tmp_path / "client").read()["questions"] == {
+        "q-1": {"state": "awaiting"}}
+
+
+def test_real_changes_are_written_and_survive_a_restart(h, sup, tmp_path, conn, clock):
+    """Events, notices, answers and releases are written before they are acted on, exactly
+    as before the idle rule: a restarted process (a fresh `StateFile` over the same directory)
+    finds each, and nothing is lost or sent twice"""
+    h.cfg = config.parse({"cap": 1, "poll_seconds": 30})
+    h.state = CountingState(h.home / "client")
+    push_orders(h, tmp_path, "o-1", "o-2")
+    h.client().tick()  # releases o-1
+    assert states(sup, "o-1", "o-2") == ["starting", "held"]
+    h.client().tick()
+    assert reloaded(h)["orders"]["o-1"]["state"] == "starting"
+    writes = h.state.writes
+    h.client().tick()
+    assert h.state.writes == writes  # idle
+
+    # an event and its notices: handled and queued, then the process dies before notifying
+    sup.start("o-1")
+    sup.question("o-1", "q-1", "Which?")
+    sup.emit("stalled", "o-1", session_id="s-w", minutes=30)
+    h.client().drain_events()
+    disk = reloaded(h)
+    assert disk["cursor"] > 0 and disk["questions"]["q-1"]["state"] == "awaiting"
+    assert {"question:q-1"} <= {n["key"] for n in disk["outbox"]} <= set(disk["done"])
+    assert any(n["kind"] == "stalled" for n in disk["outbox"])
+
+    # an answer recorded while the cluster cannot take it: on disk, delivered after restart
+    class Down:
+        def call(self, verb, positionals=(), options=()):
+            return 3, {"ok": False, "error": "busy", "contract": 1}
+
+    assert answer("q-1", "This one", Down(), h.state, clock=clock)["delivered"] is False
+    q = reloaded(h)["questions"]["q-1"]
+    assert (q["state"], q["answer"]) == ("answered", "This one")
+    clock.t += 600
+    h.client().tick()  # restarted: delivers the answer, sends the notices
+    disk = reloaded(h)
+    assert disk["questions"]["q-1"]["state"] == "delivered" and disk["outbox"] == []
+    assert conn.execute("SELECT answer FROM questions").fetchone()[0] == "This one"
+    assert len([line for line in h.lines() if "[question q-1]" in line]) == 1
+    assert len([line for line in h.lines() if line.startswith("[stalled o-1]")]) == 1
+
+    # a release: o-1 leaves live, the next tick releases o-2; the events that follow land
+    sup.move("o-1", "running", "failed", reason="lead_lost")
+    h.client().tick()
+    assert states(sup, "o-1", "o-2") == ["failed", "starting"]
+    h.client().tick()
+    disk = reloaded(h)
+    assert (disk["orders"]["o-1"]["state"], disk["orders"]["o-2"]["state"]) == (
+        "failed", "starting")
+    assert len([line for line in h.lines() if line.startswith("[failed o-1]")]) == 1
+    writes = h.state.writes
+    h.client().tick()
+    h.client().tick()
+    assert h.state.writes == writes  # idle again
+    assert len([line for line in h.lines() if line.startswith("[failed o-1]")]) == 1
+
+
+def test_a_new_ready_resets_the_poll_schedule(h, sup, tmp_path, fake_gh, remote, clock):
+    """`ready_for_main` again (a new head after a round): polled at once, as when the schedule
+    lived in `state.json`, though the last poll's `next_poll` is still ahead"""
+    h.cfg = config.parse({"poll_seconds": 30})
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    number, url = open_main_pr(fake_gh, remote, "cluster/k-o-1")
+    sup.ready("o-1", number, url)
+    c.tick()
+    views = len(gh_argvs(fake_gh))
+    c.tick()
+    assert len(gh_argvs(fake_gh)) == views  # not due yet
+    sup.emit("ready_for_main", "o-1", pr=number, url=url, head_sha="sha2")
+    c.tick()
+    assert len(gh_argvs(fake_gh)) == views + 1
+    assert read_tick(h.state.dir)["polls"]["o-1"]["next_poll"] == clock.t + 30
+
+
+def test_an_older_loops_tick_keys_are_read_then_moved_out_of_state(h, sup, tmp_path, clock):
+    """`last_tick`, `holds`, `held_why` and `waiting` written by a loop from before
+    `tick.json`: both inboxes still read them; the next tick drops them from `state.json`"""
+    from cluster import whyheld
+
+    h.state.dir.mkdir(parents=True, exist_ok=True)
+    old = {"version": 1, "cursor": 0, "orders": {}, "questions": {}, "outbox": [],
+           "learnings": [], "done": [], "last_tick": clock.t - 5,
+           "holds": {"p": "2 PRs await"},
+           "held_why": {"o-9": {"project": "p", "reason": "max_ready", "position": 1}},
+           "waiting": {}}
+    h.state.path.write_text(json.dumps(old))
+    out = inbox(h.state, now=clock.t)
+    assert out["client_loop"]["last_tick"] == clock.t - 5
+    assert out["releases_held"] == {"p": "2 PRs await"} and out["held"][0]["order_id"] == "o-9"
+    assert whyheld.client_loop(clock.t)["last_tick"] == clock.t - 5
+    h.client().tick()
+    disk = json.loads(h.state.path.read_text())
+    assert not {"last_tick", "holds", "held_why", "waiting"} & set(disk)
+    assert read_tick(h.state.dir)["last_tick"] == clock.t
+    assert whyheld.client_loop(clock.t)["last_tick"] == clock.t
+    assert inbox(h.state, now=clock.t)["held"] == []
 
 
 # -- per-project leads: filters, the answer guard, why held, the loop's health
