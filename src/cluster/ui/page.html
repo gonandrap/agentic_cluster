@@ -39,6 +39,10 @@ h4 { font-size: 12px; margin: 10px 0 4px; color: var(--muted); text-transform: u
   border-left: 3px solid var(--warn); background: var(--warn-bg); font-size: 12px; }
 .wait-callout ul { margin: 4px 0 0; padding-left: 16px; }
 .wait-callout li { margin: 2px 0; }
+.exp-judge { margin: 8px 0 0; padding: 6px 10px; border-radius: 4px;
+  border-left: 3px solid var(--info); background: var(--info-bg); font-size: 12px; }
+.exp-judge div { margin: 2px 0; }
+tr.winner { background: var(--ok-bg); }
 .needs { border: 2px solid var(--bad); border-radius: 6px; padding: 6px 10px; margin: 12px 0; }
 .needs h2 { margin: 2px 0 6px; color: var(--bad); }
 .needs ul { margin: 0; padding-left: 18px; }
@@ -109,8 +113,9 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
   var BAD = ["failed", "lost", "red", "timeout", "fail", "cancelled", "closed", "stalled"];
   var WARN = ["paused", "asking", "repair", "pending", "held", "parked", "starting",
               "spawning", "finishing", "claimed", "assigned", "open"];
-  var OK = ["integrated", "green", "pass", "merged", "ready_for_main", "ended"];
-  var INFO = ["running", "working", "in_queue", "idle"];
+  var OK = ["integrated", "green", "pass", "merged", "ready_for_main", "ended",
+            "decided", "completed"];
+  var INFO = ["running", "working", "in_queue", "idle", "judging"];
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -608,6 +613,175 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
       })));
   }
 
+  function usd(v, complete) {
+    if (v === null || v === undefined) return el("span", {cls: "muted", text: "–"});
+    var suffix = complete === false ? "*" : "";
+    var tip = complete === false ? "incomplete USD coverage" : "estimated USD at list prices";
+    return el("span", {cls: "mono", title: tip, text: "$" + Number(v).toFixed(2) + suffix});
+  }
+  function phasesTitle(phasesNet) {
+    if (!phasesNet || typeof phasesNet !== "object") return null;
+    var parts = [];
+    Object.keys(phasesNet).forEach(function (k) {
+      var v = phasesNet[k];
+      if (v !== null && v !== undefined && v > 0) parts.push(k + ": " + dur(v));
+    });
+    return parts.length ? "phases: " + parts.join(", ") : null;
+  }
+  function subclustersText(sc) {
+    if (!sc || typeof sc !== "object") return null;
+    var keys = Object.keys(sc).sort();
+    if (!keys.length) return null;
+    return keys.map(function (k) { return k + "=" + (sc[k] ? "on" : "off"); }).join(", ");
+  }
+  function armRankCell(a, isPicked, isJudgeWinner) {
+    var parts = [];
+    if (a.judge_rank !== null && a.judge_rank !== undefined) {
+      var rankState = a.judge_rank === 1 ? "merged" : (a.judge_rank === 2 ? "running" : "");
+      parts.push(badge(rankState, "#" + a.judge_rank));
+    }
+    if (isPicked) {
+      if (parts.length) parts.push(" ");
+      parts.push(badge("decided", "winner"));
+    } else if (isJudgeWinner) {
+      if (parts.length) parts.push(" ");
+      parts.push(badge("decided", "judge winner"));
+    }
+    return parts.length ? parts : el("span", {cls: "muted", text: "–"});
+  }
+  function armHarnessCell(a) {
+    var label = a.harness_label || a.bundle_ref;
+    if (!label) return el("span", {cls: "muted", text: "–"});
+    var tips = [];
+    if (a.bundle_ref) tips.push("bundle: " + a.bundle_ref);
+    if (a.bundle_hash_short) tips.push("hash: " + a.bundle_hash_short);
+    var sc = subclustersText(a.role_subclusters);
+    if (sc) tips.push("subclusters: " + sc);
+    if (a.validation_contract) tips.push("contract: " + a.validation_contract);
+    var parts = [el("span", {text: label})];
+    if (a.bundle_hash_short) {
+      parts.push(" ", el("code", {cls: "muted", text: a.bundle_hash_short}));
+    }
+    return el("span", {title: tips.length ? tips.join("; ") : null}, parts);
+  }
+  function armQualityCell(a) {
+    var parts = [
+      exact(a.internal_prs) + " PR",
+      exact(a.review_rounds) + " rev" + (a.first_pass_rate !== null && a.first_pass_rate !== undefined
+        ? " (" + pct(a.first_pass_rate) + ")" : ""),
+      exact(a.internal_findings) + " find",
+      exact(a.ci_red_repairs) + " CI"
+    ];
+    var tip = "internal PRs: " + exact(a.internal_prs) +
+              "; review rounds: " + exact(a.review_rounds) +
+              "; first-pass rate: " + pctDetail(a.first_pass_rate) +
+              "; internal findings: " + exact(a.internal_findings) +
+              "; CI-red repairs: " + exact(a.ci_red_repairs);
+    return el("span", {cls: "mono", title: tip, text: parts.join(" · ")});
+  }
+  function armAutonomyCell(a) {
+    var text = exact(a.human_escalations) + " esc · " +
+               exact(a.stalls) + " stall · " +
+               exact(a.guard_refusals) + " guard";
+    var tip = "human escalations: " + exact(a.human_escalations) +
+              "; stalls: " + exact(a.stalls) +
+              "; guard refusals: " + exact(a.guard_refusals);
+    var quiet = !a.human_escalations && !a.stalls && !a.guard_refusals;
+    return el("span", {cls: quiet ? "muted mono" : "mono", title: tip, text: text});
+  }
+  function armJudgeCell(a) {
+    var hasScore = a.judge_mean_score !== null && a.judge_mean_score !== undefined;
+    var hasBugs = a.external_bugs_total !== null && a.external_bugs_total !== undefined;
+    if (!hasScore && !hasBugs) return el("span", {cls: "muted", text: "–"});
+    var parts = [];
+    if (hasScore) parts.push(el("span", {cls: "mono", text: Number(a.judge_mean_score).toFixed(2) + "/5"}));
+    if (hasBugs) {
+      if (parts.length) parts.push(" ");
+      var bugLabel = a.external_bugs_total + (a.external_bugs_total === 1 ? " bug" : " bugs");
+      if (a.external_bugs_blocker > 0) {
+        parts.push(badge("failed", bugLabel + " (" + a.external_bugs_blocker + " blocker)"));
+      } else {
+        parts.push(el("span", {cls: a.external_bugs_total === 0 ? "muted" : null, text: bugLabel}));
+      }
+    }
+    return parts;
+  }
+  var EXP_ARM_HEAD = ["arm", "rank", "state", "profile", "harness", "PR", "cost",
+                      "working", "internal quality", "autonomy", "judge"];
+  function experimentArmRows(exp) {
+    var j = exp.latest_judgement;
+    return (exp.arms || []).map(function (a) {
+      var isPicked = Boolean(exp.winner_arm && exp.winner_arm === a.arm_name);
+      var isJudgeWinner = Boolean(j && j.winner_arm && j.winner_arm === a.arm_name);
+      var profileText = [a.vendor || "–", a.model || "–", a.effort || "–"].join(" / ");
+      var workTip = phasesTitle(a.phases_net);
+      return el("tr", {cls: isPicked || (!exp.winner_arm && isJudgeWinner) ? "winner" : null},
+        td([el("strong", {text: a.arm_name}), " ", el("code", {cls: "muted", text: a.order_id})]),
+        td(armRankCell(a, isPicked, isJudgeWinner)),
+        td(badge(a.state)),
+        td(profileText),
+        td(armHarnessCell(a)),
+        td(prLink(a.main_pr, a.main_pr_url)),
+        td(usd(a.usd_total, a.usd_complete)),
+        td(el("span", {cls: "mono", title: workTip, text: dur(a.working_s)})),
+        td(armQualityCell(a)),
+        td(armAutonomyCell(a)),
+        td(armJudgeCell(a)));
+    });
+  }
+  function judgementView(j) {
+    if (!j) return null;
+    var header = [
+      el("strong", {text: "Latest judgement "}),
+      el("code", {text: j.judgement_id}),
+      " ", badge(j.state),
+      " · ", j.judge_vendor || "–",
+      j.judge_model ? " / " + j.judge_model : "",
+      j.winner_arm ? [" · winner ", badge("decided", j.winner_arm)] : null,
+      j.created_at !== null && j.created_at !== undefined ? [" · ", rel(j.created_at)] : null
+    ];
+    var rankLine = j.ranking && j.ranking.length
+      ? el("div", {cls: "muted mono"}, "ranking: " + j.ranking.map(function (name, idx) {
+          return "#" + (idx + 1) + " " + name;
+        }).join(" > "))
+      : null;
+    var rationaleLine = j.rationale ? el("div", null, j.rationale) : null;
+    return el("div", {cls: "exp-judge"}, el("div", null, header), rankLine, rationaleLine);
+  }
+  function experimentView(exp) {
+    var key = "exp/" + exp.exp_id;
+    var d = el("details", {cls: "cluster"});
+    if (openState[key] !== false) d.open = true;
+    d.addEventListener("toggle", function () { openState[key] = d.open; });
+    var armCount = exp.arm_count !== null && exp.arm_count !== undefined
+      ? exp.arm_count : (exp.arms ? exp.arms.length : 0);
+    d.appendChild(el("summary", null,
+      el("h3", null, exp.title + " ", badge(exp.state),
+         exp.winner_arm ? [" ", badge("decided", "winner: " + exp.winner_arm)] : null),
+      el("div", {cls: "meta"},
+        el("span", null, el("code", {text: exp.exp_id})),
+        el("span", null, "project ", el("strong", {text: exp.project})),
+        el("span", null, "repo ", el("code", {text: exp.repo})),
+        exp.base_sha ? el("span", null, "base ", el("code", {text: exp.base_sha})) : null,
+        el("span", {text: armCount + " arms"}),
+        el("span", null, "created ", rel(exp.created_at)),
+        exp.decided_at ? el("span", null, "decided ", rel(exp.decided_at)) : null)));
+    var body = el("div", {cls: "body"});
+    var armTbl = table(EXP_ARM_HEAD, experimentArmRows(exp));
+    if (armTbl) add(body, armTbl);
+    add(body, judgementView(exp.latest_judgement));
+    add(body, el("div", {cls: "meta"}, "report: ",
+      el("code", {cls: "cmd", text: "cluster exp report " + exp.exp_id})));
+    d.appendChild(body);
+    return d;
+  }
+  function experimentsView(exps) {
+    if (!exps || !exps.length) return null;
+    var sec = el("section", null, el("h2", {text: "Experiments (" + exps.length + ")"}));
+    exps.forEach(function (exp) { sec.appendChild(experimentView(exp)); });
+    return sec;
+  }
+
   function projectView(name, p) {
     var sec = el("section", null);
     sec.appendChild(el("h2", null, name + " ",
@@ -668,8 +842,11 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
         data.last_reconcile === null ? "The supervisor has never reconciled: states below may not be current."
           : ["The supervisor's last reconcile was ", rel(data.last_reconcile), ": is it running?"]));
       out.push(needsView(data.needs_you));
+      out.push(experimentsView(data.experiments));
       var names = Object.keys(data.projects);
-      if (!names.length) out.push(el("p", {cls: "empty", text: "No orders yet."}));
+      if (!names.length && !(data.experiments && data.experiments.length)) {
+        out.push(el("p", {cls: "empty", text: "No orders yet."}));
+      }
       names.forEach(function (n) { out.push(projectView(n, data.projects[n])); });
       out.push(eventsView(data.events));
     }
