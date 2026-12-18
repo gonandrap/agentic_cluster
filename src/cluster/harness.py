@@ -845,23 +845,15 @@ VENDOR_FACTS = {
                                     ("make", ("",)))),
 }
 
-def foreign_roots(vendor: str) -> tuple[str, ...]:
-    """The `session_roots` of `vendor` it does not own: those under no directory of its own
-    (`home_dirs`). agy: `.claude/skills`, `.cursor/skills` (not `.gemini/skills`). Kept from
-    its trees and refused to its sessions: a task that must change one runs on a vendor that
-    owns it, never on this one"""
-    f = VENDOR_FACTS.get(vendor)
-    if f is None:
-        return ()
-    return tuple(r for r in f.session_roots if r.split("/")[0] not in f.home_dirs)
-
-
 def hidden_roots(vendor: str | None) -> tuple[str, ...]:
-    """The roots left out of the working tree of every tree `vendor`'s sessions run in (the
-    clone and each task worktree, `sparse.apply`): every vendor's `session_roots` that are not
-    `vendor`'s own (`VendorFacts.own_roots`). Only a vendor whose sessions are refused such
-    roots hides any (agy: `.claude/skills`, `.cursor/skills`, as `foreign_roots`); the
-    others, and a vendor with no facts here, none (docs/vendors.md 4.4)"""
+    """The one set of roots `vendor`'s sessions run without: left out of the working tree of
+    every tree they run in (the clone and each task worktree, `sparse.apply`), refused to
+    their edits (`guards.Context.foreign_roots`, rule `foreign_root`) and named to their lead
+    (agy: `lead_note`). Every vendor's `session_roots` that are not `vendor`'s own
+    (`VendorFacts.own_roots`), so the two never overlap. Only a vendor whose sessions are
+    refused such roots hides any (agy: `.claude/skills`, `.cursor/skills`); the others, and a
+    vendor with no facts here, none (docs/vendors.md 4.4). A task that must change one runs
+    on a vendor that owns it, never on this one"""
     f = VENDOR_FACTS.get(vendor or "")
     if f is None or not f.session_roots:
         return ()

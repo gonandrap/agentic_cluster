@@ -4,14 +4,16 @@ out of the working tree (a sparse checkout, `cluster.sparse`), never out of git;
 order on the same repository sees and edits them (docs/vendors.md 4.4, V34)"""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 from gitfix import commit_to, git, make_remote
 from supfix import DEFAULT, make
+from test_agy_holder import CID, SID
 from test_agy_supervisor import AgyWorld
 
-from cluster import harness, layout, sparse
+from cluster import guards, harness, layout, sparse
 from cluster.vendors import agy
 
 SKILL = ".claude/skills/x/SKILL.md"
@@ -58,6 +60,59 @@ def test_the_hidden_roots_follow_the_facts_not_a_list(monkeypatch):
                                            ".other/skills")
     assert harness.hidden_roots("other") == (".claude/skills", ".gemini/skills",
                                              ".cursor/skills")
+
+
+def _lead_note_roots() -> tuple[str, ...]:
+    line = next(x for x in agy.lead_note().splitlines() if "hide the skill roots" in x)
+    return tuple(re.findall(r"`([^`]+)`", line.partition(":")[2]))
+
+
+def _backstop_ctx(tmp_path: Path) -> guards.Context:
+    env = agy.identity_env("/ch", SID, "worker", f"work/{CID}/t-1", "/h")
+    env["PATH"] = str(tmp_path)  # no CLI installed: only the session's own vendor counts
+    return guards.context(env, f"/ch/clusters/{CID}/wt/t-1")
+
+
+def test_todays_hidden_backstop_and_lead_note_sets_are_one(tmp_path):
+    """#163: one derivation (`harness.hidden_roots`); agy's own roots stay its own"""
+    hidden = harness.hidden_roots("agy")
+    assert hidden == (".claude/skills", ".cursor/skills")
+    assert _backstop_ctx(tmp_path).foreign_roots == hidden
+    assert _lead_note_roots() == hidden
+    own = harness.VENDOR_FACTS["agy"].own_roots
+    assert own == (".agents", ".agent", "_agents", "_agent", ".gemini/skills")
+    assert not set(own) & set(hidden)
+
+
+def test_an_extra_vendors_session_root_is_hidden_refused_and_named_alike(monkeypatch,
+                                                                         tmp_path):
+    """#163: a vendor declaring `session_roots` changes the sparse-checkout exclusion, the
+    agy worker edit backstop and the lead instructions together"""
+    facts = dict(harness.VENDOR_FACTS)
+    facts["other"] = harness.VendorFacts(cli="other", home_dirs=(".other",),
+                                         tree_roots=(".other/skills",),
+                                         session_roots=(".other/skills",))
+    monkeypatch.setattr(harness, "VENDOR_FACTS", facts)
+    hidden = harness.hidden_roots("agy")
+    assert hidden == (".claude/skills", ".cursor/skills", ".other/skills")
+    ctx = _backstop_ctx(tmp_path)
+    assert ctx.foreign_roots == hidden
+    assert _lead_note_roots() == hidden
+    assert harness.VENDOR_FACTS["agy"].own_roots == (
+        ".agents", ".agent", "_agents", "_agent", ".gemini/skills")
+    top = f"/ch/clusters/{CID}/wt/t-1"
+    for r in hidden:
+        refusal = guards.decide("Write", {"file_path": f"{top}/{r}/x/SKILL.md",
+                                          "content": "x"}, ctx).refusal
+        assert refusal is not None and refusal.rule == "foreign_root"
+    # the sparse-checkout exclusion: the new root is out of the working tree
+    bare = make_remote(tmp_path / "r.git")
+    commit_to(bare, "trunk", ".other/skills/z/SKILL.md", "o\n")
+    tree = tmp_path / "tree"
+    git("clone", "-q", "--no-checkout", str(bare), str(tree))
+    assert sparse.apply(tree, harness.hidden_roots("agy"))
+    git("checkout", "-q", "trunk", cwd=tree)
+    assert not (tree / ".other" / "skills").exists()
 
 
 def test_a_sparse_tree_hides_a_root_in_any_case_and_keeps_it_in_commits(tmp_path):

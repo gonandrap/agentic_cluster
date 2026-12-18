@@ -1010,7 +1010,7 @@ refused.
 """
 
 #: The lead's addition on this CLI: what the order's agy workers cannot change
-#: (`harness.foreign_roots`)
+#: (`harness.hidden_roots`)
 LEAD_NOTE = """
 ## Other CLIs' skill roots (agy order)
 This order's workers run on agy, and agy trees hide the skill roots other CLIs own: {roots}.
@@ -1023,8 +1023,9 @@ to you: handle it the same way.
 
 
 def lead_note() -> str:
-    """`LEAD_NOTE` naming agy's foreign roots, from `VendorFacts`"""
-    return LEAD_NOTE.format(roots=", ".join(f"`{r}`" for r in harness.foreign_roots(CLI)))
+    """`LEAD_NOTE` naming the roots agy trees hide (`harness.hidden_roots`, from
+    `VendorFacts`)"""
+    return LEAD_NOTE.format(roots=", ".join(f"`{r}`" for r in harness.hidden_roots(CLI)))
 
 class Agy(Vendor):
     name = "agy"
