@@ -91,6 +91,8 @@ END_WAIT_S = 1.0
 PAUSING = frozenset({"codex_unguarded_tool_call", "codex_hook_missing", "codex_unverified",
                      "codex_turn_failed", "codex_malformed_request", "codex_catalog_missing",
                      "codex_tree_tampered", "codex_holder_error", "codex_still_running"})
+#: `codex --version` timed out at the start (`verify`): transient, so not `PAUSING`
+VERSION_TIMEOUT = "codex_version_timeout"
 
 #: The members of a message's `params` the holder reads as objects
 OBJECT_PARAMS = ("item", "turn", "tokenUsage")
@@ -645,6 +647,10 @@ class Holder(holder.Base):
             version, why = codex_selftest.verify(env, Path(self.spec["cluster_home"]))
         except holder.HolderError as e:
             raise Failure(e.code, e.detail) from None
+        if codex_selftest.timed_out(why):
+            # a slow cold start, not a broken CLI: a session failure (not `PAUSING`), which
+            # the supervisor retries within its start / respawn limits
+            raise Failure(VERSION_TIMEOUT, why or "codex --version timed out")
         if why is not None or not version:
             raise Failure("codex_unverified", why or "codex --version printed no version")
         self.version = version

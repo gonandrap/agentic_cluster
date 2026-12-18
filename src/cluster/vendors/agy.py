@@ -996,7 +996,9 @@ EFFORTS = ("low", "medium", "high")
 #: The model `session/new` reports as current when none is set
 DEFAULT_MODEL = "gemini-4-carbon"
 MODEL_NAME = re.compile(r"gemini-[a-z0-9][a-z0-9.-]{0,62}")
-VERSION_TIMEOUT_S = 10.0
+#: A cold `agy --version` (a large binary, a background QoS under launchd) can take seconds;
+#: a timeout is transient (`version_status`), never a failed verdict
+VERSION_TIMEOUT_S = 30.0
 
 #: The role prompt is the bundle's agent text plus this (agy runs no background command)
 ROLE_NOTE = """
@@ -1070,13 +1072,13 @@ class Agy(Vendor):
         return shutil.which(CLI, path=env.get("PATH")) is not None
 
     def version(self, env: Mapping[str, str]) -> str | None:
-        try:
-            p = subprocess.run([self.cli, "--version"], capture_output=True, text=True,
-                               env={**env, **NO_UPDATE}, timeout=VERSION_TIMEOUT_S)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        m = VERSION_TEXT.search(p.stdout)
-        return m.group(0) if p.returncode == 0 and m else None
+        return self.version_status(env)[0]
+
+    def version_status(self, env: Mapping[str, str]) -> tuple[str | None, str | None, bool]:
+        from . import read_version
+
+        return read_version(self.name, self.cli, env, run_env={**env, **NO_UPDATE},
+                            timeout=VERSION_TIMEOUT_S, pattern=VERSION_TEXT)
 
     def compose(self, bundle: harness.Bundle, role: str,
                 ctx: harness.SessionContext) -> harness.Composed:
