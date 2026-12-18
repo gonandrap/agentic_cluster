@@ -803,6 +803,15 @@ class VendorFacts:
     #: (`guards.own_output`)
     saved_output: str = ""
 
+    @property
+    def own_roots(self) -> tuple[str, ...]:
+        """`tree_roots` the CLI loads as the project's own customizations: the ones no other
+        vendor owns too (not in `session_roots`), and the `session_roots` under one of its
+        own `home_dirs` (agy: `.agents`, `.agent`, `_agents`, `_agent`, `.gemini/skills`). A
+        repository that tracks one cannot run on the CLI (`pushtree`)"""
+        return tuple(r for r in self.tree_roots
+                     if r not in self.session_roots or r.partition("/")[0] in self.home_dirs)
+
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
 #: (docs/vendors.md 4.4), codex's on 0.174.0
