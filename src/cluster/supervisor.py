@@ -1231,7 +1231,8 @@ class Supervisor:
                     try:
                         done["paths"] = overlap.refresh_from_worktree(conn, s["task_id"], wt,
                                                                       base, sid)
-                    except (gitcmd.GitError, overlap.BaseMissing) as exc:
+                    except (gitcmd.GitError, overlap.GitError) as exc:
+                        # the task was recorded as touching everything (`refresh_from_worktree`)
                         done["paths_error"] = str(exc)[:200]
             out[sid] = done
         return out

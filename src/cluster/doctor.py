@@ -163,6 +163,7 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
     problems += _schema_too_new(out, root, ts, live_holders=live_holders,
                                 version=version, commit=commit)
     problems += _claude_cgroups(out, root)
+    problems += _git(out)
     out["vendors"] = vendor_lines(os.environ) if vendors else None
     out["guard_unknown"] = None
     if out["db_exists"] and out["schema_version"]:
@@ -185,6 +186,29 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
         problems += _gh_repo_errors(out, path)
     out["problems"] = problems
     return out
+
+
+def _git(out: dict[str, Any]) -> list[str]:
+    """`git`: the version of the trusted git on PATH (`overlap.trusted_git`); a problem when
+    there is none, or when it is older than
+    `harness.GIT_ENV_CONFIG_MIN` (2.31), the oldest that reads the overrides keeping a
+    session's tree inert: before it, every Bash call of a session pauses its order
+    (`git_too_old`). Never raised"""
+    from . import overlap
+
+    need = ".".join(map(str, harness.GIT_ENV_CONFIG_MIN))
+    git = overlap.trusted_git()  # never one a session could have planted
+    if git is None:
+        out["git"] = {"version": None, "minimum": need, "ok": False}
+        return ["no git on PATH outside the cluster home and the temporary roots: the hook"
+                " and the supervisor read no session's tree"]
+    v, text = harness.git_version(os.environ.get("PATH") or os.defpath, git)
+    out["git"] = {"version": text, "minimum": need,
+                  "ok": v is not None and v >= harness.GIT_ENV_CONFIG_MIN}
+    if out["git"]["ok"]:
+        return []
+    return [f"git on PATH is not {need} or newer ({text or 'no version'}): every Bash call of"
+            " a session pauses its order (git_too_old)"]
 
 
 def vendor_lines(env: Mapping[str, str]) -> list[dict[str, Any]]:
@@ -908,6 +932,7 @@ def render(r: dict[str, Any]) -> str:
         f"indexes     {len(idx['expected']) - len(idx['missing'])}/{len(idx['expected'])}"
         + (f", missing: {', '.join(idx['missing'])}" if idx["missing"] else ""),
         f"version     {r['version']}" + (f" ({r['commit']})" if r["commit"] else ""),
+        f"git         {(r.get('git') or {}).get('version') or '-'}",
         f"supervisor  last tick {_when(r['supervisor']['age_s'])}",
         f"client loop {r['client_loop']['loop'] or '-'},"
         f" last tick {_when(r['client_loop']['age_s'])}",

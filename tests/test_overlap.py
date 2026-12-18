@@ -2,10 +2,12 @@
 real git worktree's touched paths (committed, uncommitted, untracked, renames)"""
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
+import gitfix
 import graph_rows as g
 import pytest
 
@@ -209,6 +211,126 @@ def test_worktree_paths_committed_uncommitted_untracked_and_renames(tmp_path, co
     assert overlap.refresh_from_worktree(conn, "t-1", repo, "base") == 0  # idempotent
 
 
+@pytest.mark.parametrize("where", ["tree", "info"])
+def test_worktree_paths_runs_no_filter_the_repository_defines(tmp_path, where):
+    """The supervisor reads a session's worktree as the user, outside any sandbox: a filter
+    the repository's configuration defines never runs (review of #74, F2)"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "checkout", "-qb", "work")
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    _git(repo, "config", "filter.evil.clean", str(prog))
+    _git(repo, "config", "filter.evil.process", str(prog))
+    if where == "tree":
+        (repo / ".gitattributes").write_text("* filter=evil\n")
+    else:
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "attributes").write_text("* filter=evil\n")
+    (repo / "a.py").write_text("b\n")
+    (repo / "a.py").write_text("a\n")
+    (repo / "u.py").write_text("u\n")
+    paths = overlap.worktree_paths(repo, "base")
+    assert not marker.exists(), marker.read_text()
+    assert "u.py" in paths
+
+
+@pytest.mark.parametrize("trap", gitfix.LAZY_FETCH_TRAPS)
+def test_worktree_paths_fetches_nothing_for_a_promisor(tmp_path, trap):
+    """`diff -M` and `status` in a partial clone missing a rename's source: no lazy fetch
+    runs the repository's ssh command, proxy, credential helper or `ext::` command; the
+    read fails instead (review of #78)"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    marker = tmp_path / "ran"
+    with gitfix.lazy_fetch_trap(repo, marker, trap), pytest.raises(overlap.GitError):
+        overlap.worktree_paths(repo, "base")
+    assert not marker.exists()
+
+
+def test_worktree_paths_runs_no_git_a_session_could_plant(tmp_path, monkeypatch):
+    """The supervisor's git comes from an absolute PATH directory outside the temporary
+    roots and the cluster home, as the hook's"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    planted = repo / "bin"
+    planted.mkdir()
+    marker = tmp_path / "ran"
+    (planted / "git").write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+    (planted / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"bin:{planted}:{os.environ['PATH']}")
+    monkeypatch.chdir(repo)
+    harness._git_version_ok.cache_clear()
+    assert overlap.worktree_paths(repo, "base") == {"bin/git"}  # read by a trusted git
+    assert not marker.exists()
+
+
+def test_worktree_paths_runs_nothing_a_submodule_configures(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    sub = tmp_path / "subsrc"
+    sub.mkdir()
+    _git(sub, "init", "-q")
+    (sub / "s.py").write_text("s\n")
+    _git(sub, "add", ".")
+    _git(sub, "commit", "-qm", "s")
+    _git(repo, "checkout", "-qb", "work")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sm")
+    _git(repo, "commit", "-qm", "sm")
+    smgit = repo / ".git" / "modules" / "sm" / "config"
+    _git(repo, "config", "-f", str(smgit), "filter.evil.clean", str(prog))
+    _git(repo, "config", "-f", str(smgit), "core.fsmonitor", str(prog))
+    (repo / "sm" / ".gitattributes").write_text("* filter=evil\n")
+    (repo / "sm" / "s.py").write_text("t\n")
+    (repo / "sm" / "s.py").write_text("s\n")
+    (repo / "u.py").write_text("u\n")
+    paths = overlap.worktree_paths(repo, "base")
+    assert not marker.exists(), marker.read_text()
+    assert "u.py" in paths
+
+
+@pytest.mark.parametrize("code", ["git_config_unsafe", "git_config_changed"])
+def test_a_worktree_read_that_cannot_be_trusted_records_everything_and_pauses(
+        tmp_path, conn, monkeypatch, code):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    names = iter([frozenset(), frozenset({"late"})] if code == "git_config_changed"
+                 else [None])
+    monkeypatch.setattr(harness, "_filter_names", lambda root, env, git="git": next(names))
+    assert overlap.refresh_from_worktree(conn, "t-1", repo, "base", session_id="s-1") == 1
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+    assert conn.execute("SELECT state FROM orders WHERE order_id = 'o-1'").fetchone()[0] \
+        == "paused"
+
+
 def test_worktree_paths_missing_base_is_a_named_error(tmp_path):
     repo = tmp_path / "r"
     repo.mkdir()
@@ -219,3 +341,37 @@ def test_worktree_paths_missing_base_is_a_named_error(tmp_path):
     with pytest.raises(overlap.BaseMissing) as exc:
         overlap.worktree_paths(repo, "no-such-branch")
     assert exc.value.base == "no-such-branch" and isinstance(exc.value, overlap.GitError)
+
+
+
+@pytest.mark.parametrize("broken", ["index", "head", "base"])
+def test_a_worktree_read_that_fails_records_everything(tmp_path, conn, broken):
+    """A git that exits non-zero is no answer: the task touched everything, and the error
+    still reaches the caller (verifier, #78: the supervisor recorded no paths)"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    if broken == "index":
+        (repo / ".git" / "index").write_bytes(b"DIRC\x00\x00\x00\x09garbage")
+    elif broken == "head":
+        (repo / ".git" / "HEAD").unlink()
+    g.order(conn, "o-1")
+    g.task(conn, "t-1", "o-1")
+    base = "no-such-base" if broken == "base" else "base"
+    with pytest.raises(overlap.GitError):
+        overlap.refresh_from_worktree(conn, "t-1", repo, base, session_id="s-1")
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+
+
+def test_unparsable_git_output_is_an_error():
+    for bad in ("Q\0a.py\0", "M\0"):
+        with pytest.raises(overlap.GitError):
+            overlap._name_status(bad)
+    for bad in ("?? \0", "XYZa.py\0", "a\0"):
+        with pytest.raises(overlap.GitError):
+            overlap._porcelain(bad)
+    assert overlap._name_status("M\0a.py\0R100\0b.py\0c.py\0") == {"a.py", "b.py", "c.py"}
+    assert overlap._porcelain(" M a.py\0R  c.py\0b.py\0") == {"a.py", "b.py", "c.py"}

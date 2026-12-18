@@ -18,8 +18,8 @@ onto the current head and requiring green CI (3.10).
 
 import os
 import posixpath
+import re
 import sqlite3
-import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -126,39 +126,82 @@ class BaseMissing(GitError):
         self.base, self.worktree = base, worktree
 
 
+def trusted_git(*untrusted: str) -> str | None:
+    """The `git` the supervisor (and `cluster doctor`) runs: as the hook's
+    (`guards.trusted_program`), only from an absolute PATH directory outside `untrusted`, the
+    cluster home and the temporary roots, so no session can plant it; None when there is
+    none"""
+    from . import guards
+
+    ctx = guards.Context(role="supervisor", session="", branch="",
+                         cluster_home=str(home.cluster_home()), home=os.path.expanduser("~"),
+                         cwd=os.getcwd(), cluster_id="", task_id=None, own=(),
+                         transcripts=(), write_area=(*guards.TMP_ROOTS, *untrusted))
+    return guards.trusted_program("git", os.environ.get("PATH") or os.defpath, ctx)
+
+
+def _trusted_git(worktree: Path) -> str:
+    """`trusted_git`, never from inside `worktree`; a `GitError` when there is none"""
+    git = trusted_git(str(worktree))
+    if git is None:
+        raise GitError("no git on PATH outside the places a session writes")
+    return git
+
+
 def _git(worktree: Path, *args: str) -> str:
-    proc = subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True,
-                          check=False)
+    """git in a session's worktree, as the user and outside any sandbox: no program the
+    repository configures runs (`harness.run_inert_git`; raises `harness.UnsafeGit`)"""
+    proc = harness.run_inert_git(str(worktree), {**os.environ,
+                                                 "GIT_CONFIG_GLOBAL": os.devnull}, args,
+                                 git=_trusted_git(worktree))
     if proc.returncode != 0:
-        raise GitError(f"git {args[0]}: {proc.stderr.strip()}")
-    return proc.stdout
+        raise GitError(f"git {args[0]}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    return proc.stdout.decode("utf-8", "surrogateescape")
+
+
+#: A `--name-status` status: one letter, with a score for a rename or a copy
+_STATUS = re.compile(r"[ADMTUXB]|[RC][0-9]{1,3}")
 
 
 def _name_status(out: str) -> set[str]:
-    """`git diff --name-status -z`: a status token, then one path (two for R and C)"""
+    """`git diff --name-status -z`: a status token, then one path (two for R and C).
+    Anything else is a `GitError`: output this cannot read is no answer"""
     tokens = out.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
     paths: set[str] = set()
     i = 0
-    while i < len(tokens) and tokens[i]:
+    while i < len(tokens):
         status = tokens[i]
+        if not _STATUS.fullmatch(status):
+            raise GitError(f"git diff: unreadable status {status[:20]!r}")
         width = 2 if status[:1] in ("R", "C") else 1
-        paths.update(t for t in tokens[i + 1:i + 1 + width] if t)
+        names = tokens[i + 1:i + 1 + width]
+        if len(names) != width or not all(names):
+            raise GitError("git diff: a status without its paths")
+        paths.update(names)
         i += 1 + width
     return paths
 
 
 def _porcelain(out: str) -> set[str]:
-    """`git status --porcelain=v1 -z`: `XY path`, then the original path for a rename/copy"""
+    """`git status --porcelain=v1 -z`: `XY path`, then the original path for a rename/copy.
+    Anything else is a `GitError`: output this cannot read is no answer"""
     tokens = out.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
     paths: set[str] = set()
     i = 0
-    while i < len(tokens) and tokens[i]:
+    while i < len(tokens):
         entry = tokens[i]
+        if len(entry) < 4 or entry[2] != " ":
+            raise GitError(f"git status: unreadable entry {entry[:20]!r}")
         paths.add(entry[3:])
         i += 1
         if "R" in entry[:2] or "C" in entry[:2]:
-            if i < len(tokens) and tokens[i]:
-                paths.add(tokens[i])
+            if i >= len(tokens) or not tokens[i]:
+                raise GitError("git status: a rename without its source")
+            paths.add(tokens[i])
             i += 1
     return paths
 
@@ -176,8 +219,11 @@ def worktree_paths(worktree: Path | str, base: str) -> set[str]:
     except GitError as exc:
         raise BaseMissing(base, wt) from exc
     merge_base = _git(wt, "merge-base", base, "HEAD").strip()
-    paths = _name_status(_git(wt, "diff", "--name-status", "-z", "-M", merge_base))
-    paths |= _porcelain(_git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
+    paths = _name_status(_git(wt, "diff", "--no-ext-diff", "--no-textconv",
+                              "--ignore-submodules=all", "--name-status", "-z", "-M",
+                              merge_base))
+    paths |= _porcelain(_git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                             "--ignore-submodules=all"))
     return {n for p in paths if (n := normalise(p)) is not None and n != EVERYTHING}
 
 
@@ -215,8 +261,30 @@ def record_paths(conn: sqlite3.Connection, task_id: str, paths: Iterable[str],
 def refresh_from_worktree(conn: sqlite3.Connection, task_id: str, worktree: Path | str,
                           base: str, session_id: str | None = None) -> int:
     """At a Stop: read the worktree (outside any transaction), then record its paths.
-    Raises `BaseMissing` / `GitError` as `worktree_paths` does, before writing anything."""
-    paths = worktree_paths(worktree, base)
+    Raises `BaseMissing` / `GitError` as `worktree_paths` does, before writing anything.
+    A read git could not keep inert or that did not finish (`harness.UnsafeGit`) records the
+    task as touching everything (never as nothing), and pauses its order with the failure's
+    code when that is one of `harness.UNSAFE_GIT_PAUSES`. A git that failed or printed what
+    this cannot read (`GitError`, `BaseMissing` too: a session can delete the base ref) also
+    records everything, then the error is raised for the caller to log"""
+    try:
+        paths = worktree_paths(worktree, base)
+    except GitError:
+        with db.write(conn):
+            record_paths(conn, task_id, [EVERYTHING], session_id, worktree=worktree)
+        raise
+    except harness.UnsafeGit as e:
+        from . import commands_apply
+
+        with db.write(conn):
+            n = record_paths(conn, task_id, [EVERYTHING], session_id, worktree=worktree)
+            row = conn.execute("SELECT order_id FROM tasks WHERE task_id = ?",
+                               (task_id,)).fetchone()
+            order = commands_apply.order_row(conn, row[0]) if row is not None else None
+            if order is not None and e.code in harness.UNSAFE_GIT_PAUSES:
+                commands_apply.pause_order(conn, order, e.code, db.now(),
+                                           {"task_id": task_id, "detail": e.detail})
+            return n
     with db.write(conn):
         return record_paths(conn, task_id, paths, session_id, worktree=worktree)
 

@@ -8,14 +8,17 @@ A bundle is a directory `{manifest.json, agents/<role>.md}`; installed bundles l
 `install_agents`, which read or write the files they name.
 """
 
+import contextlib
 import copy
 import functools
 import json
 import os
 import re
 import shutil
+import signal
+import subprocess
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -1151,6 +1154,233 @@ def harness_verb(_verb: str, argv: list[str]) -> int:
         return {"ok": True, "ref": load(dest).ref, "path": str(dest)}
 
     return boundary.guarded(body, as_json)
+
+
+#: What `run_inert_git` blanks in each filter driver the repository's configuration defines
+_FILTER_KEYS = (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))
+#: Its fixed overrides: no fsmonitor, no hooks, no attributes file of the user's, no
+#: submodule read (a submodule's own configuration is not the one whose drivers are blanked),
+#: and no transport at all: a promisor's lazy fetch of a missing object (a rename's source in
+#: `diff -M` or `status`) would otherwise run the repository's `core.sshCommand`,
+#: `core.gitProxy`, credential helper or `ext::` command
+_INERT_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
+                 ("core.untrackedCache", "false"), ("core.attributesFile", os.devnull),
+                 ("diff.ignoreSubmodules", "all"), ("status.submoduleSummary", "false"),
+                 ("submodule.recurse", "false"), ("fetch.recurseSubmodules", "false"),
+                 ("protocol.allow", "never"))
+#: The sections whose per-name keys `run_inert_git` overrides: every filter driver, and
+#: every `protocol.<name>.allow` (which would win over `protocol.allow`)
+_NAMED = ("filter", "protocol")
+#: What the read-back reads: the fixed keys, every filter driver and every protocol
+_CHECKED = ("^(filter\\.|protocol\\.|"
+            + "|".join(re.escape(k.lower()) + "$" for k, _ in _INERT_CONFIG) + ")")
+#: The environment names that would add configuration of their own
+_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG", "GIT_DIR",
+               "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+#: The environment names that point git at other files than the tree's own (another git dir,
+#: index, object store, work tree or namespace), or make it write a trace: never passed on
+_REDIRECT_ENV = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+                 "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+                 "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_SHALLOW_FILE",
+                 "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND",
+                 "GIT_PAGER", "GIT_EDITOR", "GIT_ASKPASS", "GIT_PROXY_COMMAND",
+                 "GIT_ALLOW_PROTOCOL", "GIT_PROTOCOL_FROM_USER", "GIT_NO_LAZY_FETCH")
+
+
+def _scrubbed(env: Mapping[str, str]) -> dict[str, str]:
+    """`env` without anything that adds configuration, redirects git or traces it"""
+    return {k: v for k, v in env.items()
+            if k not in _CONFIG_ENV and k not in _REDIRECT_ENV
+            and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE"))}
+
+
+#: The longest one configuration read may take
+INERT_CONFIG_TIMEOUT_S = 5.0
+
+
+#: The `UnsafeGit` codes that pause the order (a slow git, `git_read_incomplete`, only makes
+#: its caller read the task as touching everything)
+UNSAFE_GIT_PAUSES = ("git_config_unsafe", "git_config_changed", "git_too_old")
+
+
+class UnsafeGit(Exception):
+    """git on a session's tree could not be kept from running a repository's program:
+    `git_config_unsafe` (the configuration could not be read, or a driver could not be
+    blanked: no git ran) or `git_config_changed` (a filter driver appeared while git ran: a
+    program may already have run). The caller records the task as touching everything and
+    pauses the order"""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+def _config_entries(root: str, env: Mapping[str, str], fixed: Sequence[str] = (),
+                    pattern: str = r"^(filter|protocol)\.", git: str = "git"
+                    ) -> list[tuple[str, str]] | None:
+    """Every entry matching `pattern` git sees at `root` (includes followed, with the `-c`
+    arguments `fixed`), in git's order"""
+    try:
+        p = subprocess.run([git, *fixed, "-C", root, "config", "-z", "--get-regexp",
+                            pattern],
+                           capture_output=True, env=dict(env), stdin=subprocess.DEVNULL,
+                           timeout=INERT_CONFIG_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode not in (0, 1):  # 1: none
+        return None
+    out = []
+    for item in p.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if item:
+            key, _, value = item.partition("\n")
+            out.append((key, value))
+    return out
+
+
+def _filter_names(root: str, env: Mapping[str, str], git: str = "git"
+                  ) -> frozenset[tuple[str, str]] | None:
+    """The (section, name) of every filter driver and every named protocol the configuration
+    at `root` defines; None when unreadable or when a name holds a newline (it could not be
+    named back)"""
+    entries = _config_entries(root, env, git=git)
+    if entries is None:
+        return None
+    names = set()
+    for key, _ in entries:
+        if key.count(".") < 2:
+            continue
+        section, rest = key.split(".", 1)
+        name = rest.rsplit(".", 1)[0]
+        if "\n" in name or "\r" in name:
+            return None
+        if section in _NAMED:
+            names.add((section, name))
+    return frozenset(names)
+
+
+def _inert_env(env: Mapping[str, str], names: frozenset[tuple[str, str]]) -> dict[str, str]:
+    """`env` with every override as `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`: key and value
+    apart, so no name (`a=b`, dots, quotes) splits into another key. Every filter driver is
+    blanked and every named protocol is `never`; `GIT_NO_LAZY_FETCH` also stops a promisor's
+    fetch (a git before 2.45 ignores it: `protocol.allow=never` still holds there)"""
+    out = {k: v for k, v in env.items()
+           if k not in _CONFIG_ENV and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    pairs = [(f"filter.{n}.{k}", v) for s, n in sorted(names) if s == "filter"
+             for k, v in _FILTER_KEYS]
+    pairs += [(f"protocol.{n}.allow", "never") for s, n in sorted(names) if s == "protocol"]
+    out["GIT_CONFIG_COUNT"] = str(len(pairs))
+    for i, (k, v) in enumerate(pairs):
+        out[f"GIT_CONFIG_KEY_{i}"], out[f"GIT_CONFIG_VALUE_{i}"] = k, v
+    out.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"})
+    return out
+
+
+#: The oldest git that reads `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` (2.31)
+GIT_ENV_CONFIG_MIN = (2, 31)
+
+
+def git_version(path: str, git: str = "git") -> tuple[tuple[int, int] | None, str]:
+    """(major, minor) of `git version` (`git`, as `path` finds it when not absolute) and its
+    text; (None, why) when it does not run or answers otherwise (`cluster doctor` too)"""
+    try:
+        p = subprocess.run([git, "version"], capture_output=True, text=True,
+                           env={"PATH": path, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                           timeout=INERT_CONFIG_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"git did not run: {e}"
+    text = p.stdout.strip()
+    m = re.match(r"git version (\d+)\.(\d+)", text)
+    return ((int(m[1]), int(m[2])) if m else None), text
+
+
+@functools.lru_cache(maxsize=8)
+def _git_version_ok(path: str, git: str = "git") -> bool:
+    """`git_version` is at least `GIT_ENV_CONFIG_MIN`; once per PATH and program"""
+    v, _ = git_version(path, git)
+    return v is not None and v >= GIT_ENV_CONFIG_MIN
+
+
+def _fixed_args() -> list[str]:
+    """The fixed overrides as `-c` arguments: constants, so nothing splits them"""
+    return [x for k, v in _INERT_CONFIG for x in ("-c", f"{k}={v}")]
+
+
+def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
+                  timeout: float | None = None, git: str = "git"
+                  ) -> subprocess.CompletedProcess[bytes]:
+    """`git --no-optional-locks -C <root> <args>` on a session's tree, as the user and
+    outside any sandbox, running no program the repository configures (the hook's `git
+    status`, the supervisor's overlap read):
+    - the fixed overrides (`_INERT_CONFIG`: no fsmonitor, hooks, user attributes file or
+      submodule read) as `-c` arguments;
+    - every filter driver the configuration defines, includes too, blanked (`clean`,
+      `smudge`, `process` empty, `required` false), whatever `.gitattributes` or
+      `info/attributes` name. The names come from `git config`, which runs no program; their
+      overrides go through `GIT_CONFIG_KEY_n` (key and value apart), so a git older than
+      2.31, which ignores them, runs nothing (`git_too_old`);
+    - read back with every override applied: each fixed key must resolve to its value and
+      every driver to blank, else no git runs (`git_config_unsafe`);
+    - the driver names read again after the run, whatever its end: a difference is
+      `git_config_changed` (a program the repository names may have run); a git that did not
+      finish (time limit, an error starting it) is `git_read_incomplete`, its process group
+      killed.
+    Every program git could run here is named by a file no session writes (the guard's
+    rules, and for Codex its OS profile): this is the second line. `git` is the program run
+    for every step (the hook passes one no session could have planted). Raises `UnsafeGit`"""
+    env = _scrubbed(env)  # every read below, the first included, sees this one
+    if not _git_version_ok(env.get("PATH") or os.defpath, git):
+        raise UnsafeGit("git_too_old", "git reads no GIT_CONFIG_COUNT overrides (before 2.31)")
+    names = _filter_names(root, env, git)
+    if names is None:
+        raise UnsafeGit("git_config_unsafe", "the configuration's filter drivers could not "
+                        "be read")
+    inert = _inert_env(env, names)
+    fixed = _fixed_args()
+    entries = _config_entries(root, inert, fixed, _CHECKED, git)
+    if entries is None:
+        raise UnsafeGit("git_config_unsafe", "the overridden configuration could not be read")
+    last = dict(entries)  # git lists in order: the last value of a key is the one it uses
+    for k, v in _INERT_CONFIG:
+        if last.get(k.lower()) != v:
+            raise UnsafeGit("git_config_unsafe", f"{k} does not resolve to {v!r}")
+    live = sorted(k for k, v in last.items() if k.startswith("filter.")
+                  and k.rsplit(".", 1)[-1] in ("clean", "smudge", "process") and v != "")
+    if live:
+        raise UnsafeGit("git_config_unsafe", f"a filter driver stays live: {live[0]!r}")
+    allowed = sorted(k for k, v in last.items() if k.startswith("protocol.")
+                     and k.count(".") >= 2 and k.endswith(".allow") and v != "never")
+    if allowed:
+        raise UnsafeGit("git_config_unsafe", f"a protocol stays allowed: {allowed[0]!r}")
+    if inert.get("GIT_NO_LAZY_FETCH") != "1":
+        raise UnsafeGit("git_config_unsafe", "GIT_NO_LAZY_FETCH is not set")
+    incomplete = None
+    proc = None
+    try:
+        p = subprocess.Popen([git, *fixed, "--no-optional-locks", "-C", root, *args],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=inert,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=timeout)
+            proc = subprocess.CompletedProcess(p.args, p.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            incomplete = f"git {args[0] if args else ''} ran past {timeout} s"
+        finally:
+            if proc is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.SubprocessError):
+                    p.communicate(timeout=INERT_CONFIG_TIMEOUT_S)
+    except OSError as e:
+        incomplete = f"git did not start: {e}"
+    finally:
+        if _filter_names(root, env, git) != names:
+            raise UnsafeGit("git_config_changed", "a filter driver changed while git ran: "
+                            "a program the repository names may have run")
+    if proc is None:
+        raise UnsafeGit("git_read_incomplete", incomplete or "git did not finish")
+    return proc
+
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)

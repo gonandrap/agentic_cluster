@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+import gitfix
 import pytest
 import rows
 from fakes.fake_claude import FakeClaude
@@ -441,6 +442,296 @@ def test_post_git_status_runs_no_repository_program(env, wt, conn, tmp_path):
     assert not marker.exists()
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"a.py"}
 
+
+@pytest.mark.parametrize("where", ["tree", "info"])
+def test_post_git_status_runs_no_filter_the_repository_defines(env, wt, conn, tmp_path, where):
+    """A clean or process filter in the repository's configuration, named by the tree's
+    `.gitattributes` or by `info/attributes`: the hook's `git status` (outside any sandbox,
+    as the user) runs neither (review of #74, F2)"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    _git("config", "filter.evil.clean", str(prog), cwd=wt)
+    _git("config", "filter.evil.process", str(prog), cwd=wt)
+    _git("config", "filter.my.dotted.name.clean", str(prog), cwd=wt)
+    if where == "tree":
+        (wt / ".gitattributes").write_text("*.py filter=evil\n*.txt filter=my.dotted.name\n")
+    else:
+        (wt / ".git" / "info").mkdir(exist_ok=True)
+        (wt / ".git" / "info" / "attributes").write_text(
+            "*.py filter=evil\n*.txt filter=my.dotted.name\n")
+    (wt / "a.py").write_text("b\n")
+    (wt / "a.py").write_text("a\n")  # same size and mtime second: compared by content
+    (wt / "n.txt").write_text("new\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists(), marker.read_text()
+    assert "n.txt" in {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
+
+
+def _filter_prog(tmp_path):
+    marker = tmp_path / "ran"
+    prog = tmp_path / "filter.sh"
+    prog.write_text(f"#!/bin/sh\necho $0 >> {marker}\ncat\n")
+    prog.chmod(0o755)
+    return marker, prog
+
+
+def _submodule(wt, tmp_path, prog):
+    """A submodule in `wt` whose own configuration names a clean filter and an fsmonitor"""
+    sub = tmp_path / "subsrc"
+    sub.mkdir()
+    _git("init", "-q", cwd=sub)
+    (sub / "s.py").write_text("s\n")
+    _git("add", ".", cwd=sub)
+    _git("commit", "-qm", "s", cwd=sub)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sm", cwd=wt)
+    _git("commit", "-qm", "sm", cwd=wt)
+    smgit = wt / ".git" / "modules" / "sm"
+    _git("config", "-f", str(smgit / "config"), "filter.evil.clean", str(prog), cwd=wt)
+    _git("config", "-f", str(smgit / "config"), "core.fsmonitor", str(prog), cwd=wt)
+    (wt / "sm" / ".gitattributes").write_text("* filter=evil\n")
+    (wt / "sm" / "s.py").write_text("t\n")
+    (wt / "sm" / "s.py").write_text("s\n")
+
+
+def test_post_git_status_runs_nothing_a_submodule_configures(env, wt, conn, tmp_path):
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker, prog = _filter_prog(tmp_path)
+    _submodule(wt, tmp_path, prog)
+    (wt / "n.txt").write_text("new\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists(), marker.read_text()
+    assert "n.txt" in {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
+
+
+def test_post_git_status_blanks_a_filter_whose_name_holds_an_equals_sign(env, wt, conn,
+                                                                         tmp_path):
+    """`-c filter.a=b.clean=` would set another key: the overrides go key and value apart"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    marker, prog = _filter_prog(tmp_path)
+    _git("config", "filter.a=b.clean", str(prog), cwd=wt)
+    _git("config", "filter.a=b.process", str(prog), cwd=wt)
+    (wt / ".git" / "info").mkdir(exist_ok=True)
+    (wt / ".git" / "info" / "attributes").write_text("*.py filter=a=b\n")
+    (wt / "a.py").write_text("b\n")
+    (wt / "a.py").write_text("a\n")
+    (wt / "n.txt").write_text("new\n")
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists(), marker.read_text()
+    assert "n.txt" in {r["path"] for r in conn.execute("SELECT path FROM touched_paths")}
+
+
+@pytest.mark.parametrize("code", ["git_config_unsafe", "git_config_changed"])
+def test_post_a_git_read_that_cannot_be_trusted_records_everything_and_pauses(
+        env, wt, conn, monkeypatch, code):
+    """The configuration could not be made inert, or a filter appeared while git ran (a
+    program may already have run): the task touched everything (never "nothing changed")
+    and the order pauses"""
+    session_row(conn)
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+    names = iter([frozenset(), frozenset({"late"})] if code == "git_config_changed"
+                 else [None])
+    monkeypatch.setattr(harness, "_filter_names", lambda root, env, git="git": next(names))
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+    order = conn.execute("SELECT state FROM orders WHERE order_id = 'o-1'").fetchone()
+    assert order["state"] == "paused"
+    assert [e["reason"] for e in events_of(conn, "cluster_state")][-1] == code
+
+
+@pytest.mark.parametrize("path", [
+    "clone/.git/config", "clone/.git/worktrees/t-1/config.worktree", "clone/.git/info/attributes",
+    "clone/.git/modules/x/config", "clone/.git/hooks/pre-push"])
+@pytest.mark.parametrize("role", ["worker", "lead"])
+def test_no_session_writes_a_git_configuration_file(cluster_home, path, role):
+    """What makes the blanking hold: no session writes a file git reads drivers or attributes
+    from (the tree's tracked `.gitattributes` and `.gitmodules` it may: every driver is blank
+    and no submodule is read)"""
+    base = cluster_home / "clusters" / CID
+    (base / "clone" / ".git" / "worktrees" / "t-1").mkdir(parents=True, exist_ok=True)
+    (base / "wt" / "t-1").mkdir(parents=True, exist_ok=True)
+    branch = OWN if role == "worker" else f"cluster/{CID}"
+    cwd = base / "wt" / "t-1" if role == "worker" else base / "clone"
+    ctx = guards.context({"CLUSTER_HOME": str(cluster_home), "CLUSTER_SESSION": SID,
+                          "CLUSTER_ROLE": role, "CLUSTER_BRANCH": branch,
+                          "CLUSTER_USER_HOME": os.environ["HOME"],
+                          "HOME": os.environ["HOME"]}, str(cwd))
+    p = base / path
+    for tool, tool_input in (("Write", {"file_path": str(p), "content": "x"}),
+                             ("Bash", {"command": f"echo x >> {p}"}),
+                             ("Bash", {"command": f"git config -f {p} filter.x.clean y"})):
+        assert guards.decide(tool, tool_input, ctx).refusal is not None, (tool, tool_input)
+
+
+# -- `harness.run_inert_git` itself: a git that misbehaves
+
+
+def _fake_git(tmp_path, monkeypatch, body: str) -> None:
+    """A `git` first on PATH (Python): `body` runs first with `args` (argv[1:]) and `REAL`;
+    then it runs the real one with `args`"""
+    import shutil as _shutil
+
+    real = _shutil.which("git")
+    d = tmp_path / "fakebin"
+    d.mkdir()
+    (d / "git").write_text(f"#!{sys.executable}\nimport os, sys, subprocess, time\n"
+                           f"REAL = {real!r}\nargs = sys.argv[1:]\n{body}\n"
+                           "os.execv(REAL, [REAL, *args])\n")
+    (d / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{d}:{os.environ['PATH']}")
+    harness._git_version_ok.cache_clear()
+
+
+def _repo(wt):
+    _git("init", "-q", "-b", OWN, cwd=wt)
+    (wt / "a.py").write_text("a\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "base", cwd=wt)
+
+
+def _inert(wt, **kw):
+    return harness.run_inert_git(str(wt), {"PATH": os.environ["PATH"],
+                                           "GIT_CONFIG_GLOBAL": os.devnull},
+                                 ["status", "--porcelain=v1", "-z"], **kw)
+
+
+def test_inert_git_refuses_a_git_too_old_for_the_env_form(wt, tmp_path, monkeypatch):
+    _repo(wt)
+    _fake_git(tmp_path, monkeypatch, 'if args[:1] == ["version"]:\n'
+                                     '    print("git version 2.30.9")\n'
+                                     '    sys.exit(0)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_too_old"
+
+
+def test_inert_git_refuses_a_git_that_ignores_the_env_form(wt, tmp_path, monkeypatch):
+    """The read-back catches it: a driver still resolves live"""
+    _repo(wt)
+    _git("config", "filter.evil.clean", "/bin/cat", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'os.environ.pop("GIT_CONFIG_COUNT", None)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe"
+
+
+@pytest.mark.parametrize("trap", gitfix.LAZY_FETCH_TRAPS)
+def test_the_lazy_fetch_trap_runs_its_program_under_a_plain_git(wt, tmp_path, trap):
+    """The trap the tests below use is real: a plain `git status` runs the program"""
+    _repo(wt)
+    marker = tmp_path / "ran"
+    with gitfix.lazy_fetch_trap(wt, marker, trap):
+        subprocess.run(["git", "-C", str(wt), "status", "--porcelain"], capture_output=True,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=60)
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("trap", gitfix.LAZY_FETCH_TRAPS)
+def test_post_git_status_fetches_nothing_for_a_promisor(env, wt, conn, tmp_path, trap):
+    """A partial clone missing a rename's source: the hook's `git status` would lazy-fetch
+    it through the repository's ssh command, proxy, credential helper or `ext::` command,
+    as the user and outside any sandbox. No transport runs (`protocol.allow=never`, every
+    `protocol.<name>.allow` too, and `GIT_NO_LAZY_FETCH`); git fails, so the call touched
+    everything (review of #78)"""
+    session_row(conn)
+    _repo(wt)
+    marker = tmp_path / "ran"
+    with gitfix.lazy_fetch_trap(wt, marker, trap):
+        assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists()
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+
+
+def test_inert_git_refuses_a_protocol_override_that_does_not_hold(wt, tmp_path, monkeypatch):
+    """A git that drops GIT_CONFIG_COUNT: the repository's `protocol.ext.allow=always`
+    resolves as it is, and the read-back refuses"""
+    _repo(wt)
+    _git("config", "protocol.ext.allow", "always", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'os.environ.pop("GIT_CONFIG_COUNT", None)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe" and "protocol" in e.value.detail
+
+
+def test_inert_git_refuses_when_protocol_allow_does_not_hold(wt, tmp_path, monkeypatch):
+    _repo(wt)
+    _git("config", "protocol.allow", "always", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'if "protocol.allow=never" in args:\n'
+                                     '    i = args.index("protocol.allow=never")\n'
+                                     '    del args[i - 1:i + 1]')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe" and "protocol.allow" in e.value.detail
+
+
+def test_inert_git_refuses_when_a_fixed_override_does_not_hold(wt, tmp_path, monkeypatch):
+    """A git that drops `-c core.fsmonitor=false`: the read-back sees the repository's"""
+    _repo(wt)
+    _git("config", "core.fsmonitor", "/bin/true", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'if "core.fsmonitor=false" in args:\n'
+                                     '    i = args.index("core.fsmonitor=false")\n'
+                                     '    del args[i - 1:i + 1]')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe"
+
+
+def test_inert_git_checks_again_after_a_git_that_timed_out(wt, tmp_path, monkeypatch):
+    """git ran past its time and a driver appeared meanwhile: `git_config_changed`, and the
+    git's group is killed (its children too)"""
+    _repo(wt)
+    marker = tmp_path / "late"
+    _fake_git(tmp_path, monkeypatch, (
+        'if "status" in args:\n'
+        f'    subprocess.run([REAL, "-C", {str(wt)!r}, "config", "filter.late.clean", '
+        '"/bin/cat"])\n'
+        f'    subprocess.Popen(["/bin/sh", "-c", "sleep 3; touch {marker}"])\n'
+        '    time.sleep(30)'))
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt, timeout=1.0)
+    assert e.value.code == "git_config_changed"
+    time.sleep(3.5)
+    assert not marker.exists()
+
+
+def test_inert_git_names_a_git_that_timed_out(wt, tmp_path, monkeypatch):
+    _repo(wt)
+    _fake_git(tmp_path, monkeypatch, 'if "status" in args:\n    time.sleep(30)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt, timeout=1.0)
+    assert e.value.code == "git_read_incomplete"
+
+
+def test_post_a_git_that_timed_out_records_everything(env, wt, conn, tmp_path, monkeypatch):
+    """The hook reads an incomplete git as "everything may be touched", never as nothing"""
+    session_row(conn)
+    _repo(wt)
+    monkeypatch.setattr(hook, "STATUS_TIMEOUT_S", 1.0)
+    _fake_git(tmp_path, monkeypatch, 'if "status" in args:\n    time.sleep(30)')
+    # the hook runs only a trusted git, and a temporary root is not trusted: run the fake
+    monkeypatch.setattr(guards, "trusted_program",
+                        lambda name, path, ctx: str(tmp_path / "fakebin" / "git"))
+    assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+
+
 def test_post_flags_a_changed_hooks_path_without_blocking(env, wt, conn, cluster_home):
     session_row(conn)
     git_dir = cluster_home / "clusters" / CID / "clone" / ".git"
@@ -644,6 +935,10 @@ def test_end_to_end_through_the_fake_session(fake_claude: FakeClaude, tmp_path, 
                           capture_output=True, text=True, timeout=30,
                           env=out.process_env(os.environ))
     assert proc.returncode == 0, proc.stderr
+    # a task tree is a repository (made one only now: the fake asks no trust for a plain
+    # directory); a `git status` that fails reads as "everything"
+    subprocess.run(["git", "init", "-q", str(wt)], check=True,
+                   env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
 
     allowed = fake_claude.bash(name, "git status")
     assert not allowed.blocked, allowed.reason
@@ -685,6 +980,53 @@ def test_end_to_end_through_the_fake_session(fake_claude: FakeClaude, tmp_path, 
     assert row["state"] == "idle" and row["last_turn_at"] > 0
     assert row["usage"] is None  # record_usage's, not the hook's
     assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"src/x.py"}
+
+
+
+@pytest.mark.parametrize("broken", ["index", "head", "lock"])
+def test_post_a_git_status_that_fails_records_everything(env, wt, conn, broken):
+    """A git that exits non-zero (a corrupt index, no HEAD, a locked index) is no answer:
+    the call may have touched anything, never nothing (verifier, #78)"""
+    session_row(conn)
+    _repo(wt)
+    (wt / "b.py").write_text("b\n")
+    if broken == "index":
+        (wt / ".git" / "index").write_bytes(b"DIRC\x00\x00\x00\x09garbage")
+    elif broken == "head":
+        (wt / ".git" / "HEAD").unlink()  # no HEAD: not a repository to git
+    else:
+        (wt / ".git" / "index").write_bytes(b"not an index at all")
+        (wt / ".git" / "index.lock").write_text("")
+    ctx = guards.context(env)
+    paths, code = hook.touched_paths("Bash", {"command": "make"}, ctx)
+    assert paths == [hook.EVERYTHING] and code is None, paths
+
+
+def test_inert_git_scrubs_the_variables_that_redirect_git(wt, tmp_path, monkeypatch):
+    """GIT_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, the alternates, the namespace, the
+    work tree and GIT_TRACE*: none reaches git, the first configuration read included"""
+    _repo(wt)
+    seen = tmp_path / "seen"
+    _fake_git(tmp_path, monkeypatch,
+              f'open({str(seen)!r}, "a").write(" ".join(sorted(k for k in os.environ '
+              'if k.startswith("GIT_"))) + "\\n")')
+    trace = tmp_path / "trace"
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_DIR": str(tmp_path / "elsewhere"), "GIT_WORK_TREE": str(tmp_path),
+           "GIT_INDEX_FILE": str(tmp_path / "idx"),
+           "GIT_OBJECT_DIRECTORY": str(tmp_path / "obj"),
+           "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(tmp_path / "alt"),
+           "GIT_NAMESPACE": "ns", "GIT_TRACE": str(trace),
+           "GIT_TRACE2_EVENT": str(trace), "GIT_TRACE_PACKET": "1"}
+    harness.run_inert_git(str(wt), env, ["status", "--porcelain=v1", "-z"])
+    lines = seen.read_text().split("\n")
+    assert len([x for x in lines if x]) >= 3  # version, the reads, the run
+    for line in lines:
+        for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"):
+            assert k not in line.split(), (k, line)
+        assert "GIT_TRACE" not in line, line
+    assert not trace.exists()
 
 
 # -- root identity normalization, child restrictions, and fan-out caps (S8, S9, S12)
