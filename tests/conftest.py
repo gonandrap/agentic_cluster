@@ -14,6 +14,7 @@ from fakes.fake_agy import FakeAgy
 from fakes.fake_claude import FakeClaude
 from fakes.fake_codex import FakeCodex
 from fakes.fake_gh import FakeGh
+from gitfix import scrub_git_config
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
 
 from cluster import db
@@ -92,6 +93,10 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     # lead (`thin_client.leadcost`): the ids it would find are the running session's
     for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDECODE"):
         monkeypatch.delenv(var, raising=False)
+    # a suite run as an order's local test command inherits `queuestate.test_env()`'s git
+    # config overrides (`origin`'s push URL pointing nowhere): the tests' own local remotes
+    # must still take pushes, so every injected count, key, value and parameter goes
+    scrub_git_config(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

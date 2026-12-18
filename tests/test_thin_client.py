@@ -1670,3 +1670,47 @@ def test_orderfile_rejects_bad_subclusters_and_validation_contract(tmp_path, ext
     code, out = run_cli("client", "push", str(path))
     assert (code, out["error"]) == (2, "bad_args")
     assert needle in out["detail"]
+
+
+# -- local_tests in the order file (issue 128, part 3)
+
+
+def test_orderfile_local_tests_reaches_the_queue_switch(h, tmp_path, conn):
+    from cluster import queue
+    from cluster.thin_client import orderfile
+    from cluster.thin_client.transport import command
+
+    path = write_order(tmp_path, "o-lt", ci_checks=[], test_cmd="make test", local_tests=True)
+    order = orderfile.load(path)
+    assert order.local_tests is True
+    argv = command("push", options=order.push_options(tmp_path / "brief.md"))
+    assert "--local-tests" in argv and not any(a.startswith("--local-tests=") for a in argv)
+    out = push(path, h.transport, h.state)
+    assert out["ok"] and out["state"] == "held", out
+    assert queue.local_tests(conn, "o-lt") is True
+    plain = write_order(tmp_path, "o-plain", ci_checks=[], test_cmd="make test")
+    assert orderfile.load(plain).local_tests is False
+    assert "--local-tests" not in command(
+        "push", options=orderfile.load(plain).push_options(tmp_path / "brief.md"))
+    assert push(plain, h.transport, h.state)["ok"]
+    assert queue.local_tests(conn, "o-plain") is False
+    off = write_order(tmp_path, "o-off", test_cmd="make test", local_tests=False)
+    assert push(off, h.transport, h.state)["ok"]
+    assert queue.local_tests(conn, "o-off") is False
+
+
+@pytest.mark.parametrize("extra, needle", [
+    ({"local_tests": True}, "--local-tests requires --test-cmd"),
+    ({"local_tests": "true"}, "local_tests must be true or false"),
+    ({"local_tests": 1}, "local_tests must be true or false"),
+])
+def test_orderfile_rejects_bad_local_tests(tmp_path, conn, extra, needle):
+    from cluster.thin_client import orderfile
+
+    path = write_order(tmp_path, "o-bad", **extra)
+    with pytest.raises(orderfile.OrderFileError, match=needle):
+        orderfile.load(path)
+    code, out = run_cli("client", "push", str(path))
+    assert (code, out["error"]) == (2, "bad_args")
+    assert out["detail"] == needle
+    assert conn.execute("SELECT 1 FROM orders WHERE order_id = 'o-bad'").fetchone() is None
