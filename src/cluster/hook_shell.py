@@ -95,6 +95,15 @@ _ASSIGNING_BUILTINS = frozenset({
     "shift", "popd", "pushd", "dirs", "hash", "ulimit", "umask", "zcompile", "zargs"})
 
 
+#: Words that run code the guard does not read in this shell: on a line with an arithmetic
+#: name, refused (`source /dev/stdin <<< 'y=$x'`, `eval "$(cat f)"`)
+_RUNS_CODE = frozenset({"source", ".", "eval", "trap", "emulate", "sched", "fc", "bind",
+                        "coproc", "zargs", "zpty", "autoload"})
+#: Names builtins write without naming them: `read` / `select` REPLY (zsh `read -A` reply),
+#: `getopts` OPTARG and OPTIND, `mapfile` / `readarray` MAPFILE
+_IMPLICIT_TARGETS = frozenset({"REPLY", "reply", "OPTARG", "OPTIND", "MAPFILE"})
+
+
 def _defined_functions(src: str) -> set[str]:
     """The function names a line defines (`f() {...}`, `function f {...}`): a call may assign"""
     return set(re.findall(r"(?:^|[\s;&|(])(?:function\s+)?([\w.:-]+)\s*\(\s*\)", src)) | set(
@@ -696,13 +705,27 @@ class _Lexer:
                 names.append((texts[i + 1], words[i + 1].raw))  # `for i in 1 2 3`: integers
         elif self.attributed and not typeset and prog not in _NO_ASSIGN and self.may_assign(
                 words[i:]):
-            # a builtin, a function or eval-like word whose words hold an attributed name
-            # anywhere may assign it (zsh `vared`, `zparseopts -Ay`, `read -ry`, `eval y=...`);
-            # an external program cannot
+            # a builtin, a function or eval-like word whose words hold an attributed name may
+            # assign it (zsh `vared`, `zparseopts -Ay`, `read -ry`, `eval y=...`); an external
+            # program cannot. In an option word anywhere (`-Ay`), elsewhere as an identifier
             for w in words[i:]:
-                if any(name in w.text for name in self.attributed):
+                if any(name in w.text if w.text.startswith("-") else re.search(
+                        rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", w.text)
+                       for name in self.attributed):
                     self.unreadable(f"{w.raw}, which may assign the arithmetic name")
                     break
+        if self.attributed:
+            target = self.program(words[i:])
+            if target is None or target in _RUNS_CODE:
+                # code the guard does not read (`source`, `.`, `eval`, `trap`...) or a program
+                # word it cannot read may assign an attributed name
+                self.unreadable(f"{prog} on a line with an arithmetic name")
+            elif (self.attributed & _IMPLICIT_TARGETS and (
+                    target in _ASSIGNING_BUILTINS or target == "select")):
+                # a bare `read` / `select` writes REPLY, `getopts` OPTARG and OPTIND,
+                # `mapfile` MAPFILE, zsh `read` REPLY or reply
+                written = sorted(self.attributed & _IMPLICIT_TARGETS)
+                self.unreadable(f"{target}, which may write {written}")
         for text, raw in names:
             self.name_argument(text, raw)
             if re.split(r"\[", text, maxsplit=1)[0] in self.attributed:
@@ -938,6 +961,23 @@ class _Lexer:
             else:
                 self.add("$", quoted=in_dq)
                 self.i = i + 1
+
+    def program(self, words: list[Word]) -> str | None:
+        """The word a command runs, past `command`, `builtin`, `exec`, `noglob`, `nocorrect`
+        and `time`; None when the lexer cannot read it; "" when there is none"""
+        k = 0
+        while k < len(words):
+            w = words[k]
+            if w.raw.rstrip(_WORD_END) != w.text or any(
+                    c in w.text for c in (OPAQUE, HIDDEN, CANDIDATE)):
+                return None
+            if w.text in ("command", "builtin", "exec", "noglob", "nocorrect", "time", "-"):
+                k += 1
+                while k < len(words) and words[k].text.startswith("-"):
+                    k += 2 if words[k].text == "-a" else 1
+                continue
+            return w.text
+        return ""
 
     def may_assign(self, words: list[Word]) -> bool:
         """The command can assign a shell name: a builtin or keyword that may
@@ -1324,13 +1364,15 @@ def parse(src: str, variables: dict[str, str] | None = None,
           untracked: frozenset[str] = frozenset(),
           hidden: frozenset[str] = frozenset(),
           outer_candidates: frozenset[str] = frozenset(),
-          fixed: dict[str, str] | None = None) -> Parsed:
+          fixed: dict[str, str] | None = None,
+          outer_attributed: frozenset[str] = frozenset()) -> Parsed:
     """Split a command line; ParseError when it cannot be split with confidence. A name in
     `untracked` never expands to a value: the line may set it in a way the lexer cannot follow
     (a loop, `read`, `export`, a second assignment). A name the line sets to a value it cannot
     see is HIDDEN everywhere on the line, before its assignment too (a loop runs it again)"""
     fixed = fixed or {}
-    lexer = _Lexer(src, variables or {}, untracked, hidden, outer_candidates, fixed)
+    lexer = _Lexer(src, variables or {}, untracked, hidden, outer_candidates, fixed,
+                   attributed=outer_attributed)
     parsed = lexer.run()
     printed = frozenset((lexer.starts[id(w)], w.raw) for c in parsed.commands
                         if _printer(c.words) for w in c.words[1:] if id(w) in lexer.starts)
@@ -1373,6 +1415,17 @@ def parse(src: str, variables: dict[str, str] | None = None,
         parsed = lexer.run()
     parsed.choices = choices
     parsed.sets = parsed.sets | sets
+    if attributed and parsed.arith is None:
+        # a subshell, `$(...)`, a backquote, `<(...)` keep the line's arithmetic attributes:
+        # each nested body is read again knowing them (`declare -i y; x=$(read y)`)
+        for body in parsed.nested:
+            try:
+                sub = parse(body, variables, untracked, outer_attributed=attributed)
+            except ParseError:
+                continue  # the caller judges the body on its own and refuses what fails
+            if sub.arith:
+                parsed.arith = sub.arith
+                break
     return parsed
 
 

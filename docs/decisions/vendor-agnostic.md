@@ -344,8 +344,14 @@ the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
   `zparseopts -Ay`, `read -ry`, `eval 'y=x'`); `command`, `builtin`, `exec`, `noglob`,
   `nocorrect` and `time` count as what they run, and a program word the lexer cannot read
   (`$r`, `"read"`, `\read`) is refused. An external program assigns no shell name:
-  `declare -i i=0; grep -i foo f` is allowed. A `for` over literal integers gives a `-i` name
-  integers (`for i in 1 2 3`). A `-i` name's value is read raw (`rc=$?` is a number). A `-i`
+  `declare -i i=0; grep -i foo f` is allowed. An option word matches a `-i` name anywhere
+  (`-Ay`), any other word only as an identifier (`read -r line` names no `n`). A `for` over
+  literal integers gives a `-i` name integers (`for i in 1 2 3`). Nested code keeps the
+  line's attributes (`$(...)`, a backquote, `<(...)`, a subshell): each nested body is read
+  again knowing them. On a line with a `-i` name, code the guard does not read is refused
+  (`source` and `.` of anything, `/dev/stdin` included; `eval`, `trap`, `emulate`; a program
+  word it cannot read), and so are the builtins that write a `-i` name without naming it
+  (`read` / `select` REPLY, zsh `read` reply, `getopts` OPTARG and OPTIND, `mapfile` MAPFILE). A `-i` name's value is read raw (`rc=$?` is a number). A `-i`
   array's elements are arithmetic (`y=(x)`). Every special parameter, `$(...)`, `$((...))` and a nested `${...}` take zsh
   subscripts too (`$?[x]`, `$(cmd)[x]`, `${a:-${b}}[x]`).
   `${x@P}` runs `$(...)` in the value: only `@Q @U @u @L @a @K @k @E @A` are allowed. A name
@@ -363,7 +369,9 @@ the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
   - a `[` right after a parameter in a double-quoted string, which zsh reads as a subscript:
     `echo "$1[INFO]"`, `echo "${level}[x]"`, `echo "$f[done]"` (a common log shape; write
     `"${f}"'[done]'` or `"$f"\[done]`);
-  - a builtin or a function given a word that holds a `-i` name (`declare -i n; read -n 1`).
+  - a builtin or a function given a word that holds a `-i` name (`declare -i n; read -n 1`);
+  - on a line with a `-i` name: `source`, `.`, `eval`, `trap`, any program word the guard
+    cannot read (`"$EDITOR" f`), and a nested body that, knowing the attribute, is refused.
 - **No associative exemption.** A subscript of a `declare -A` array is no arithmetic in bash,
   but whether a name is one is not read from the line (the declaration may be in a function,
   a branch never taken, or another scope), so every subscript is checked:

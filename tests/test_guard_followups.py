@@ -832,3 +832,31 @@ def test_a_builtin_that_may_assign_or_a_zsh_subscript_in_a_string_is_refused(w, 
     """Costs listed in the decision: `((cd src; ls))` and `"$1[INFO]"` (zsh reads a subscript
     inside double quotes too)"""
     assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    # nested code keeps the line's arithmetic attributes
+    'declare -i y; x=$(read y <<< "$X")', "declare -i y; x=$(y=$X)",
+    'declare -i y; echo "$(read y <<< "$X")"', 'declare -i y; x=`read y <<< "$X"`',
+    'declare -i y; cat <(read y <<< "$X")', 'declare -i y; x=$(echo $(read y <<< "$X"))',
+    'declare -i y; ( read y <<< "$X" )', 'declare -i y; { read y <<< "$X"; }',
+    # code the guard does not read, on a line with an arithmetic name
+    "declare -i y; source /dev/stdin <<< 'y=$X'", "declare -i y; . /dev/fd/0 <<< 'y=$X'",
+    "declare -i y; source <(echo y=1)", 'declare -i y; eval "$(cat f)"',
+    "declare -i y=1; source ./env.sh",
+    # names a builtin writes without naming them
+    'declare -i REPLY; read <<< "$X"', 'declare -i REPLY; read -t 1 <<< "$X"',
+    'typeset -i REPLY; read <<< "$X"', "declare -i REPLY; while read; do :; done < f",
+    "declare -i REPLY; select x in a; do :; done", 'declare -i OPTARG; getopts a: o -a "$X"',
+    "declare -i OPTIND; getopts a: o", "declare -i MAPFILE; mapfile < f",
+    "declare -i MAPFILE; readarray < f", "integer reply; read -A < f"])
+def test_the_final_review_s_rows_are_refused(w, command):
+    """The final review of b4447bd: nested code, unread code and implicit targets"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "declare -i n=0; while read -r line; do n=$((n+1)); done < f",
+    "declare -i n=0; x=$(echo hi)", "declare -i y=1; (cd src; ls)"])
+def test_the_final_review_s_neighbours_stay_allowed(w, command):
+    assert w.bash(command) is None, command
