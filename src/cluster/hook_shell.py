@@ -83,6 +83,24 @@ _INT = re.compile(r"-?[0-9]+")
 #: `let`, `[[` and the tests check their names as arithmetic; `for` / `select` are read)
 _NO_ASSIGN = frozenset({"let", "[[", "test", "[", "for", "select", "unset", "echo", ":",
                         "true", "false"})
+#: bash and zsh builtins and keywords that may assign a name their words hold, or run code
+#: that does (`eval`, `trap`, `emulate -c`, `sched`); an external program cannot
+_ASSIGNING_BUILTINS = frozenset({
+    "read", "mapfile", "readarray", "printf", "print", "getopts", "wait", "eval", "source",
+    ".", "trap", "set", "fc", "compgen", "complete", "bind", "enable", "coproc", "alias",
+    "vared", "zparseopts", "sysread", "sysopen", "zstat", "stat", "strftime", "zformat",
+    "zregexparse", "zle", "compadd", "compset", "zstyle", "zmodload", "emulate", "sched",
+    "autoload", "functions", "getln", "ztcp", "zsocket", "zselect", "zpty", "zsystem",
+    "pcre_match", "zcurses", "zgetattr", "private", "repeat", "caller",
+    "shift", "popd", "pushd", "dirs", "hash", "ulimit", "umask", "zcompile", "zargs"})
+
+
+def _defined_functions(src: str) -> set[str]:
+    """The function names a line defines (`f() {...}`, `function f {...}`): a call may assign"""
+    return set(re.findall(r"(?:^|[\s;&|(])(?:function\s+)?([\w.:-]+)\s*\(\s*\)", src)) | set(
+        re.findall(r"(?:^|[\s;&|(])function\s+([\w.:-]+)", src))
+
+
 #: The `${x@op}` transforms that run nothing (`@P` expands a prompt: it runs `$(...)`)
 _SAFE_TRANSFORMS = frozenset({"@Q", "@U", "@u", "@L", "@a", "@K", "@k", "@E", "@A"})
 #: The `[[` operators that evaluate their operands as arithmetic in bash
@@ -600,8 +618,10 @@ class _Lexer:
             a = _ASSIGN_NAME.fullmatch(w.text)
             if (setting and a and a.group(1) in self.attributed
                     and not re.match(r"[A-Za-z_][A-Za-z0-9_]*\+?=\(", w.raw)):
-                # `declare -i y=x`, `y=$x` once `y` is; `y=(...)`: `array` reads each element
-                self.arith_text(a.group(2))
+                # `declare -i y=x`, `y=$x` once `y` is; `y=(...)`: `array` reads each element.
+                # The raw value: `rc=$?` is a number, `y=$x` checks `x`, `y=$(...)` is unseen
+                raw = w.raw.rstrip(_WORD_END)
+                self.arith_text(raw.split("=", 1)[1] if "=" in raw else a.group(2))
         if prog == "let":
             for w in args:
                 self.arith_text(w.raw)  # `let "y=x"`
@@ -670,10 +690,15 @@ class _Lexer:
                 if m:
                     self.arith_text(m.group(2))
         if prog in ("for", "select") and len(texts) > i + 1 and texts[i + 1] in self.attributed:
-            names.append((texts[i + 1], words[i + 1].raw))
-        elif self.attributed and not typeset and prog not in _NO_ASSIGN:
-            # any other command whose words hold an attributed name anywhere may assign it
-            # (zsh `vared`, `zparseopts -Ay`, `sysread`, `read -ry`, `eval y=...`): refused
+            loop = words[i + 3:] if texts[i + 2:i + 3] == ["in"] else []
+            if prog == "select" or not loop or not all(
+                    w.raw.rstrip(_WORD_END) == w.text and _INT.fullmatch(w.text) for w in loop):
+                names.append((texts[i + 1], words[i + 1].raw))  # `for i in 1 2 3`: integers
+        elif self.attributed and not typeset and prog not in _NO_ASSIGN and self.may_assign(
+                words[i:]):
+            # a builtin, a function or eval-like word whose words hold an attributed name
+            # anywhere may assign it (zsh `vared`, `zparseopts -Ay`, `read -ry`, `eval y=...`);
+            # an external program cannot
             for w in words[i:]:
                 if any(name in w.text for name in self.attributed):
                     self.unreadable(f"{w.raw}, which may assign the arithmetic name")
@@ -913,6 +938,25 @@ class _Lexer:
             else:
                 self.add("$", quoted=in_dq)
                 self.i = i + 1
+
+    def may_assign(self, words: list[Word]) -> bool:
+        """The command can assign a shell name: a builtin or keyword that may
+        (`_ASSIGNING_BUILTINS`), a function the line defines, or a program word the lexer
+        cannot read (`$r`, `"read"`, `\\read`). `command`, `builtin`, `exec`, `noglob`,
+        `nocorrect` and `time` count as the word they run"""
+        k = 0
+        while k < len(words):
+            w = words[k]
+            if w.raw.rstrip(_WORD_END) != w.text or any(
+                    c in w.text for c in (OPAQUE, HIDDEN, CANDIDATE)):
+                return True
+            if w.text in ("command", "builtin", "exec", "noglob", "nocorrect", "time", "-"):
+                k += 1
+                while k < len(words) and words[k].text.startswith("-"):
+                    k += 2 if words[k].text == "-a" else 1  # `exec -a name`
+                continue
+            return w.text in _ASSIGNING_BUILTINS or w.text in _defined_functions(self.s)
+        return False
 
     def zsh_subscripts(self, pos: int) -> None:
         """zsh reads every `[...]` right after a parameter (`$a[x]`, `$a[1][x]`, `$a[1,2][x]`,

@@ -339,18 +339,31 @@ the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
   `$1[x]`, `$#a[x]`, `${a}[x]`) are arithmetic. A `[[` ends only at an unquoted `]]` that
   ends a piece (`[[ "]]" == x && X -eq 1 ]]`). A value `read`, `printf -v`, `mapfile`,
   `getopts`, `for`, `select` or `${y:=...}` gives a `-i` name is refused: it is evaluated. So
-  is any other command whose words hold a `-i` name anywhere, attached options included (zsh
-  `zparseopts -Ay`, `read -ry`, `eval 'y=x'`), except `let`, the tests, `for`, `select`,
-  `unset`, `echo`, `:`, `true` and `false`. A `-i` array's elements are arithmetic
-  (`y=(x)`). Every special parameter, `$(...)`, `$((...))` and a nested `${...}` take zsh
+  is a builtin, keyword, eval-like word (`eval`, `source`, `trap`, `emulate`...) or function
+  the line defines whose words hold a `-i` name anywhere, attached options included (zsh
+  `zparseopts -Ay`, `read -ry`, `eval 'y=x'`); `command`, `builtin`, `exec`, `noglob`,
+  `nocorrect` and `time` count as what they run, and a program word the lexer cannot read
+  (`$r`, `"read"`, `\read`) is refused. An external program assigns no shell name:
+  `declare -i i=0; grep -i foo f` is allowed. A `for` over literal integers gives a `-i` name
+  integers (`for i in 1 2 3`). A `-i` name's value is read raw (`rc=$?` is a number). A `-i`
+  array's elements are arithmetic (`y=(x)`). Every special parameter, `$(...)`, `$((...))` and a nested `${...}` take zsh
   subscripts too (`$?[x]`, `$(cmd)[x]`, `${a:-${b}}[x]`).
   `${x@P}` runs `$(...)` in the value: only `@Q @U @u @L @a @K @k @E @A` are allowed. A name
   inside a `${...}` or `((...))` span counts as a read only when the span holds no quote,
   escape or separator (`echo '(('; read i; echo '))'` is no span).
 - **Costs.** A substitution as an operand is refused even when it prints a number:
   `echo $(( $(date +%s) - start ))` and `[[ $(wc -l < f) -gt 3 ]]` (`[ "$(wc -l < f)" -gt 3 ]`
-  is allowed: `[` compares without arithmetic). Also refused: `a=1; (( a && 1 ))` (`&&` breaks
-  a span), `i=1; a=([i]=x)`, `local -n r=$1`, `export $(... .env | xargs)`.
+  is allowed: `[` compares without arithmetic). Also refused, each an everyday form:
+  - `a=1; (( a && 1 ))` (`&&` breaks a span) and `i=1; a=([i]=x)`;
+  - `declare -A m; m[key]=1` (no associative exemption, below);
+  - `local -n r=$1` and a nameref with no value;
+  - `export $(grep -v '^#' .env | xargs)`;
+  - `((cd src; ls))`: bash reads `((` as arithmetic first and evaluates `cd` from the
+    environment; `( (cd src; ls) )` is allowed;
+  - a `[` right after a parameter in a double-quoted string, which zsh reads as a subscript:
+    `echo "$1[INFO]"`, `echo "${level}[x]"`, `echo "$f[done]"` (a common log shape; write
+    `"${f}"'[done]'` or `"$f"\[done]`);
+  - a builtin or a function given a word that holds a `-i` name (`declare -i n; read -n 1`).
 - **No associative exemption.** A subscript of a `declare -A` array is no arithmetic in bash,
   but whether a name is one is not read from the line (the declaration may be in a function,
   a branch never taken, or another scope), so every subscript is checked:

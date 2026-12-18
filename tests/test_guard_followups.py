@@ -804,3 +804,31 @@ def test_the_fourth_automated_review_s_rows_are_refused(w, command):
     "declare -i n=1; echo $n"])
 def test_the_fourth_automated_review_s_neighbours_stay_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # an external program assigns no shell name: an attributed name in its words is data
+    "declare -i i=0; grep -i foo f", "declare -i n=3; ls -n",
+    "declare -i y=0; python3 -c 'print(1)'", "local -i rc=0; make || rc=$?",
+    # a `for` over literal integers gives the name integers
+    "declare -i i; for i in 1 2 3; do echo $i; done", "x=1; declare -i y=$x",
+    # `(( ))` spelled with a space is a subshell
+    "( (cd src; ls) )"])
+def test_an_external_program_or_an_integer_loop_stays_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # a builtin, a wrapper, a function the line defines, or a program word the lexer
+    # cannot read may assign the name
+    "declare -i y; command read y", "declare -i y; exec -a foo read y",
+    'declare -i y; "read" y', "declare -i y; \\read y", "declare -i y; r=read; $r y",
+    "declare -i y; f() { :; }; f y", "declare -i y; trap 'y=X' EXIT",
+    "declare -i y; for y in X; do :; done", "declare -i y; select y in 1 2; do :; done",
+    "local -i rc=0; rc=$X", 'declare -i y="$X"',
+    # bash reads `((...))` as arithmetic first; zsh a subscript in a double-quoted string
+    "((cd src; ls))", 'echo "$1[INFO]"', 'level=x; echo "${level}[x]"', 'echo "$f[done]"'])
+def test_a_builtin_that_may_assign_or_a_zsh_subscript_in_a_string_is_refused(w, command):
+    """Costs listed in the decision: `((cd src; ls))` and `"$1[INFO]"` (zsh reads a subscript
+    inside double quotes too)"""
+    assert w.bash(command) == "generated_code", command
