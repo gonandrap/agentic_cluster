@@ -3,11 +3,18 @@
 
 One JSON object, read and rewritten under an exclusive `flock` on `client/state.lock`, then
 replaced by temp file and rename, so `client run` and `client answer` never lose each other's
-writes and a crash leaves the old or the new file, never half of one.
+writes and a crash leaves the old or the new file, never half of one. A transaction that
+changes nothing writes nothing (the state serializes to the very bytes already in the file),
+and a read never writes (but to move a corrupt file aside): an idle loop leaves it untouched.
+
+What the loop refreshes every tick (a heartbeat, a snapshot of `status`, the PR poll schedule)
+lives in the small `client/tick.json` instead (`TickFile`), never in this file.
 
     cursor     the last event id fully handled (its reactions are in this same file)
     orders     {order_id: {project, title, seq, state, repo, pr, url, head_sha, next_poll,
-                gh_attempts, reviews_relayed, feedback, reason, stalled}}
+                gh_attempts, poll_reset, reviews_relayed, feedback, reason, stalled}}
+               `next_poll` and `gh_attempts`: the poll schedule as reset by the order's last
+               `ready_for_main` (event id `poll_reset`); the live schedule is in `tick.json`
     questions  {qid: {order_id, project, text, state, asked_at, notified_at, answer, by,
                 answered_at, delivered_at, error, attempts, next_try}}
                state: awaiting | answered (recorded, not yet delivered) | delivered | failed
@@ -18,16 +25,9 @@ writes and a crash leaves the old or the new file, never half of one.
     done       [key, ...]  notices and learnings already enqueued: never enqueued twice
     rebuilding, suppressed, recovered   corrupt-file recovery (`StateFile`)
     halted     {at, reason}: the loop stopped on a contract mismatch
-    holds      {project: reason}: why releases wait beyond the cap (`max_ready`)
-    held_why   {order_id: {project, reason, since, detail, ...}}: why each held order waited
-               at the last tick (from `status`)
-    waiting    {order_id: {project, title, reason, since, waited_s, on, edges, detail}}: orders
-               held at `finishing` by another order for `wait_minutes` or longer at the last
-               tick (from `status`'s `waiting`)
-    last_tick  when the loop last ticked (Unix time); `cluster inbox` reads it too
     config     {cap, max_ready, tick_seconds, wait_minutes, stall_minutes, loaded_at}: the
-               settings the running loop loaded (at its start), published each tick;
-               `cluster status` follows these
+               settings the running loop loaded (at its start), published each tick (a write
+               only when they differ from the file's); `cluster status` follows these
     lead_calls {orders: {order_id: {project, sessions: {session_id: {transcript, name, cwd,
                first, last, calls}}}}, projects: {project: {session_id: {...}}}}: the Claude
                sessions seen calling verbs (`leadcost`)
@@ -37,10 +37,24 @@ writes and a crash leaves the old or the new file, never half of one.
                seen_bytes (the id store's length these counts cover), resume_at, read_at}: the
                project leads' usage attributed to orders (`leadcost`); only the loop's
                `read_lead_usage` writes it. Counted message ids: `lead_seen.bin` beside it
+
+`client/tick.json` (`TickFile`), rewritten by the loop each tick:
+
+    last_tick  when the loop last ticked (Unix time); `cluster status` and both inboxes read it
+    holds      {project: reason}: why releases wait beyond the cap (`max_ready`)
+    held_why   {order_id: {project, reason, since, detail, ...}}: why each held order waited
+               at the last tick (from `status`)
+    waiting    {order_id: {project, title, reason, since, waited_s, on, edges, detail}}: orders
+               held at `finishing` by another order for `wait_minutes` or longer at the last
+               tick (from `status`'s `waiting`)
+    polls      {order_id: {reset, next_poll, gh_attempts}}: when each polled PR is polled next
+               and its `gh` failures in a row, counted from the `ready_for_main` event `reset`
+
+An older loop kept the first four in `state.json`: they are read from there while `tick.json`
+lacks them (`tick_view`) and dropped from `state.json` by the loop's next tick.
 """
 
 import contextlib
-import copy
 import fcntl
 import json
 import os
@@ -59,8 +73,12 @@ MAPS = ("orders", "questions")
 def empty() -> dict[str, Any]:
     return {"version": VERSION, "cursor": 0, "orders": {}, "questions": {}, "outbox": [],
             "learnings": [], "done": [], "rebuilding": False, "suppressed": [],
-            "recovered": None, "halted": None, "holds": {}, "held_why": {}, "waiting": {},
-            "last_tick": None, "config": None, "lead_calls": {}, "lead_usage": {}}
+            "recovered": None, "halted": None, "config": None, "lead_calls": {},
+            "lead_usage": {}}
+
+
+#: Keys an older loop kept in `state.json`, now in `tick.json` (`TickFile`)
+MOVED_TO_TICK = ("last_tick", "holds", "held_why", "waiting")
 
 
 def _valid(data: Any) -> bool:
@@ -82,21 +100,22 @@ class StateFile:
         self.lock_path = directory / "state.lock"
         self.clock = clock
 
-    def _load(self) -> dict[str, Any]:
+    def _load(self) -> tuple[dict[str, Any], bytes | None]:
+        """The state, and the file's bytes it was read from (None: no file, or rebuilt)"""
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
-            return empty()
+            return empty(), None
         try:
             data = json.loads(raw.decode("utf-8"))
         except ValueError:  # UnicodeDecodeError included
             data = None
         if not _valid(data):
-            return self._recover()
+            return self._recover(), None
         assert isinstance(data, dict)
         base = empty()
         base.update(data)
-        return base
+        return base, raw
 
     def _recover(self) -> dict[str, Any]:
         now = self.clock()
@@ -112,34 +131,98 @@ class StateFile:
         return data
 
     def read(self) -> dict[str, Any]:
-        """A consistent snapshot, taken under the lock (recovering a corrupt file)"""
-        with self.transaction() as data:
-            return copy.deepcopy(data)
+        """A consistent snapshot, taken under the lock (recovering a corrupt file); nothing
+        else is written: the same as `peek`"""
+        return self.peek()
 
     def peek(self) -> dict[str, Any]:
-        """A consistent snapshot, taken under the lock, and nothing written back"""
+        """A consistent snapshot, taken under the lock, and nothing written back (a corrupt
+        file is still moved aside and the rebuild recorded)"""
         self.dir.mkdir(parents=True, exist_ok=True)
         with open(self.lock_path, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return self._load()
+            return self._load()[0]
 
-    def _write(self, data: dict[str, Any]) -> None:
+    @staticmethod
+    def _serialize(data: dict[str, Any]) -> bytes:
+        return json.dumps(data, indent=1, sort_keys=True).encode("utf-8")
+
+    def _write(self, data: dict[str, Any], text: bytes | None = None) -> None:
         tmp = self.path.with_name(f".state.{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1, sort_keys=True)
+        with open(tmp, "wb") as f:
+            f.write(self._serialize(data) if text is None else text)
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(self.path)
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator[dict[str, Any]]:
-        """Lock, load, yield for changes, write back atomically; nothing written on error"""
+        """Lock, load, yield for changes, write back atomically; nothing written on error, nor
+        when the state serializes to the very bytes it was read from (nothing changed)"""
         self.dir.mkdir(parents=True, exist_ok=True)
         with open(self.lock_path, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            data = self._load()
+            data, raw = self._load()
             yield data
-            self._write(data)
+            text = self._serialize(data)
+            if text != raw:
+                self._write(data, text)
+
+
+TICK_FILE = "tick.json"
+
+
+class TickFile:
+    """`client/tick.json`: what the loop refreshes every tick, apart from `state.json` so that
+    file is not rewritten for it (see the module docstring). All of it is recomputed at the next
+    tick, or harmlessly redone if lost (a PR polled early, its failure count restarted), so it
+    is replaced by temp file and rename without fsync. Only the loop writes it (it holds
+    `client.lock`); readers never lock. A write that changes nothing is skipped"""
+
+    def __init__(self, directory: Path):
+        self.dir = directory
+        self.path = directory / TICK_FILE
+
+    def read(self) -> dict[str, Any]:
+        return read_tick(self.dir)
+
+    def update(self, **changes: Any) -> dict[str, Any]:
+        """Set these keys: read, merge, write back when anything differs; the new object"""
+        old = self.read()
+        new = {**old, **changes}
+        if new != old or not self.path.exists():
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f".tick.{os.getpid()}.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(new, f, sort_keys=True)
+            tmp.replace(self.path)
+        return new
+
+
+def read_tick(directory: Path) -> dict[str, Any]:
+    """`<directory>/tick.json`, read-only; {} when absent or unreadable"""
+    try:
+        raw = json.loads((directory / TICK_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _when(value: Any) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def tick_view(state: dict[str, Any], tick: dict[str, Any]) -> dict[str, Any]:
+    """`{last_tick, holds, held_why, waiting}` as of the loop's last tick, from `tick.json`;
+    a key it lacks comes from `state.json`, where an older loop kept it. `last_tick` is the
+    later of the two"""
+    ticks = [t for t in (_when(tick.get("last_tick")), _when(state.get("last_tick")))
+             if t is not None]
+    out: dict[str, Any] = {"last_tick": max(ticks) if ticks else None}
+    for key in ("holds", "held_why", "waiting"):
+        value = tick.get(key) if isinstance(tick.get(key), dict) else state.get(key)
+        out[key] = value if isinstance(value, dict) else {}
+    return out
 
 
 #: A loop whose last tick is older than this looks down (seconds): at least 5 minutes, else

@@ -118,6 +118,20 @@ def test_required_checks_missing_is_not_green():
     assert ghcmd.required_checks([neutral], ["ci"]) == ("green", [], [])
 
 
+def test_check_times_reads_the_earliest_start_and_latest_end():
+    rollup = [
+        {"name": "lint", "startedAt": "2026-12-17T10:00:00Z",
+         "completedAt": "2026-12-17T10:02:00Z"},
+        {"name": "test (1)", "startedAt": "2026-12-17T10:00:30Z",
+         "completedAt": "0001-01-01T00:00:00Z"},  # still running: GitHub's zero time
+        {"context": "docs", "startedAt": "", "state": "PENDING"},
+        {"name": "odd", "startedAt": "not a time"},
+    ]
+    start, end = ghcmd.check_times(rollup)
+    assert start == 1797501600.0 and end == 1797501720.0
+    assert ghcmd.check_times([]) == (None, None) and ghcmd.check_times(None) == (None, None)
+
+
 def test_a_call_killed_at_its_time_limit_is_not_retried(monkeypatch):
     calls = []
 
