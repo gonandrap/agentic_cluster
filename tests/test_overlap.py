@@ -2,10 +2,12 @@
 real git worktree's touched paths (committed, uncommitted, untracked, renames)"""
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
+import gitfix
 import graph_rows as g
 import pytest
 
@@ -237,6 +239,44 @@ def test_worktree_paths_runs_no_filter_the_repository_defines(tmp_path, where):
     paths = overlap.worktree_paths(repo, "base")
     assert not marker.exists(), marker.read_text()
     assert "u.py" in paths
+
+
+@pytest.mark.parametrize("trap", gitfix.LAZY_FETCH_TRAPS)
+def test_worktree_paths_fetches_nothing_for_a_promisor(tmp_path, trap):
+    """`diff -M` and `status` in a partial clone missing a rename's source: no lazy fetch
+    runs the repository's ssh command, proxy, credential helper or `ext::` command; the
+    read fails instead (review of #78)"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    marker = tmp_path / "ran"
+    with gitfix.lazy_fetch_trap(repo, marker, trap), pytest.raises(overlap.GitError):
+        overlap.worktree_paths(repo, "base")
+    assert not marker.exists()
+
+
+def test_worktree_paths_runs_no_git_a_session_could_plant(tmp_path, monkeypatch):
+    """The supervisor's git comes from an absolute PATH directory outside the temporary
+    roots and the cluster home, as the hook's"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "base")
+    (repo / "a.py").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    planted = repo / "bin"
+    planted.mkdir()
+    marker = tmp_path / "ran"
+    (planted / "git").write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+    (planted / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"bin:{planted}:{os.environ['PATH']}")
+    monkeypatch.chdir(repo)
+    harness._git_version_ok.cache_clear()
+    assert overlap.worktree_paths(repo, "base") == {"bin/git"}  # read by a trusted git
+    assert not marker.exists()
 
 
 def test_worktree_paths_runs_nothing_a_submodule_configures(tmp_path):

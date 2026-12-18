@@ -7,7 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from cluster import db, doctor, events, schema
+from cluster import db, doctor, events, harness, schema
 from cluster import queuestate as qs
 from cluster.cli import main
 
@@ -575,3 +575,18 @@ exit 0
     # strictly read-only
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     assert _digest(path) == before
+
+
+def test_doctor_reports_a_git_too_old_for_the_inert_reads(monkeypatch):
+    """A git before 2.31 ignores the overrides that keep a session's tree inert: every Bash
+    call of a session would pause its order (`git_too_old`); doctor names it"""
+    monkeypatch.setattr(harness, "git_version", lambda path, git="git": ((2, 30),
+                                                                        "git version 2.30.2"))
+    out = doctor.doctor(vendors=False)
+    assert out["git"] == {"version": "git version 2.30.2", "minimum": "2.31", "ok": False}
+    assert any("2.31" in p and "git_too_old" in p for p in out["problems"])
+    assert "git         git version 2.30.2" in doctor.render(out)
+    monkeypatch.setattr(harness, "git_version", lambda path, git="git": ((2, 54),
+                                                                        "git version 2.54.0"))
+    out = doctor.doctor(vendors=False)
+    assert out["git"]["ok"] and not any("git_too_old" in p for p in out["problems"])

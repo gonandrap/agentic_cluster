@@ -17,7 +17,11 @@ A first real run of the cluster has been made on its own repository (agentic_clu
 uv tool install --force git+https://github.com/gonandrap/agentic_cluster@main
 ```
 
-`--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`. On machines
+`--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`, and git 2.31
+or newer: the hook and the supervisor read a session's tree with every filter driver and transport
+of the repository's configuration overridden through `GIT_CONFIG_COUNT`, which an older git
+ignores. With an older git (Debian 11 ships 2.30, Ubuntu 20.04 2.25), every Bash call of a session
+pauses its order (`git_too_old`); `cluster doctor` reports it. On machines
 with multiple GitHub or Claude identities, export `GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, or
 `GH_HOST` before printing service units (see "Running the supervisor" below; secrets such as
 `GH_TOKEN` and `GITHUB_TOKEN` are never written into unit files). Over a running cluster, use

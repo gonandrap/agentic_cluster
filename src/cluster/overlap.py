@@ -126,11 +126,28 @@ class BaseMissing(GitError):
         self.base, self.worktree = base, worktree
 
 
+def _trusted_git(worktree: Path) -> str:
+    """The `git` the supervisor runs on a session's worktree: as the hook's
+    (`guards.trusted_program`), only from an absolute PATH directory outside the worktree,
+    the cluster home and the temporary roots, so no session can plant it"""
+    from . import guards
+
+    ctx = guards.Context(role="supervisor", session="", branch="",
+                         cluster_home=str(home.cluster_home()), home=os.path.expanduser("~"),
+                         cwd=str(worktree), cluster_id="", task_id=None, own=(),
+                         transcripts=(), write_area=(*guards.TMP_ROOTS, str(worktree)))
+    git = guards.trusted_program("git", os.environ.get("PATH") or os.defpath, ctx)
+    if git is None:
+        raise GitError("no git on PATH outside the places a session writes")
+    return git
+
+
 def _git(worktree: Path, *args: str) -> str:
     """git in a session's worktree, as the user and outside any sandbox: no program the
     repository configures runs (`harness.run_inert_git`; raises `harness.UnsafeGit`)"""
     proc = harness.run_inert_git(str(worktree), {**os.environ,
-                                                 "GIT_CONFIG_GLOBAL": os.devnull}, args)
+                                                 "GIT_CONFIG_GLOBAL": os.devnull}, args,
+                                 git=_trusted_git(worktree))
     if proc.returncode != 0:
         raise GitError(f"git {args[0]}: {proc.stderr.decode('utf-8', 'replace').strip()}")
     return proc.stdout.decode("utf-8", "surrogateescape")

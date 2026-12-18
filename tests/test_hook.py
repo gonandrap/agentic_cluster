@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+import gitfix
 import pytest
 import rows
 from fakes.fake_claude import FakeClaude
@@ -629,6 +630,55 @@ def test_inert_git_refuses_a_git_that_ignores_the_env_form(wt, tmp_path, monkeyp
     with pytest.raises(harness.UnsafeGit) as e:
         _inert(wt)
     assert e.value.code == "git_config_unsafe"
+
+
+@pytest.mark.parametrize("trap", gitfix.LAZY_FETCH_TRAPS)
+def test_the_lazy_fetch_trap_runs_its_program_under_a_plain_git(wt, tmp_path, trap):
+    """The trap the tests below use is real: a plain `git status` runs the program"""
+    _repo(wt)
+    marker = tmp_path / "ran"
+    with gitfix.lazy_fetch_trap(wt, marker, trap):
+        subprocess.run(["git", "-C", str(wt), "status", "--porcelain"], capture_output=True,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=60)
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("trap", gitfix.LAZY_FETCH_TRAPS)
+def test_post_git_status_fetches_nothing_for_a_promisor(env, wt, conn, tmp_path, trap):
+    """A partial clone missing a rename's source: the hook's `git status` would lazy-fetch
+    it through the repository's ssh command, proxy, credential helper or `ext::` command,
+    as the user and outside any sandbox. No transport runs (`protocol.allow=never`, every
+    `protocol.<name>.allow` too, and `GIT_NO_LAZY_FETCH`); git fails, so the call touched
+    everything (review of #78)"""
+    session_row(conn)
+    _repo(wt)
+    marker = tmp_path / "ran"
+    with gitfix.lazy_fetch_trap(wt, marker, trap):
+        assert run(env, payload("PostToolUse", cwd=wt, command="make"))[0] == 0
+    assert not marker.exists()
+    assert {r["path"] for r in conn.execute("SELECT path FROM touched_paths")} == {"/*"}
+
+
+def test_inert_git_refuses_a_protocol_override_that_does_not_hold(wt, tmp_path, monkeypatch):
+    """A git that drops GIT_CONFIG_COUNT: the repository's `protocol.ext.allow=always`
+    resolves as it is, and the read-back refuses"""
+    _repo(wt)
+    _git("config", "protocol.ext.allow", "always", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'os.environ.pop("GIT_CONFIG_COUNT", None)')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe" and "protocol" in e.value.detail
+
+
+def test_inert_git_refuses_when_protocol_allow_does_not_hold(wt, tmp_path, monkeypatch):
+    _repo(wt)
+    _git("config", "protocol.allow", "always", cwd=wt)
+    _fake_git(tmp_path, monkeypatch, 'if "protocol.allow=never" in args:\n'
+                                     '    i = args.index("protocol.allow=never")\n'
+                                     '    del args[i - 1:i + 1]')
+    with pytest.raises(harness.UnsafeGit) as e:
+        _inert(wt)
+    assert e.value.code == "git_config_unsafe" and "protocol.allow" in e.value.detail
 
 
 def test_inert_git_refuses_when_a_fixed_override_does_not_hold(wt, tmp_path, monkeypatch):

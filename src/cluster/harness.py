@@ -1158,14 +1158,22 @@ def harness_verb(_verb: str, argv: list[str]) -> int:
 
 #: What `run_inert_git` blanks in each filter driver the repository's configuration defines
 _FILTER_KEYS = (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))
-#: Its fixed overrides: no fsmonitor, no hooks, no attributes file of the user's, and no
-#: submodule read (a submodule's own configuration is not the one whose drivers are blanked)
+#: Its fixed overrides: no fsmonitor, no hooks, no attributes file of the user's, no
+#: submodule read (a submodule's own configuration is not the one whose drivers are blanked),
+#: and no transport at all: a promisor's lazy fetch of a missing object (a rename's source in
+#: `diff -M` or `status`) would otherwise run the repository's `core.sshCommand`,
+#: `core.gitProxy`, credential helper or `ext::` command
 _INERT_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
                  ("core.untrackedCache", "false"), ("core.attributesFile", os.devnull),
                  ("diff.ignoreSubmodules", "all"), ("status.submoduleSummary", "false"),
-                 ("submodule.recurse", "false"), ("fetch.recurseSubmodules", "false"))
-#: What the read-back reads: the fixed keys and every filter driver
-_CHECKED = "^(filter\\.|" + "|".join(re.escape(k.lower()) + "$" for k, _ in _INERT_CONFIG) + ")"
+                 ("submodule.recurse", "false"), ("fetch.recurseSubmodules", "false"),
+                 ("protocol.allow", "never"))
+#: The sections whose per-name keys `run_inert_git` overrides: every filter driver, and
+#: every `protocol.<name>.allow` (which would win over `protocol.allow`)
+_NAMED = ("filter", "protocol")
+#: What the read-back reads: the fixed keys, every filter driver and every protocol
+_CHECKED = ("^(filter\\.|protocol\\.|"
+            + "|".join(re.escape(k.lower()) + "$" for k, _ in _INERT_CONFIG) + ")")
 #: The environment names that would add configuration of their own
 _CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG", "GIT_DIR",
                "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
@@ -1175,7 +1183,8 @@ _REDIRECT_ENV = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GI
                  "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
                  "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_SHALLOW_FILE",
                  "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND",
-                 "GIT_PAGER", "GIT_EDITOR", "GIT_ASKPASS", "GIT_PROXY_COMMAND")
+                 "GIT_PAGER", "GIT_EDITOR", "GIT_ASKPASS", "GIT_PROXY_COMMAND",
+                 "GIT_ALLOW_PROTOCOL", "GIT_PROTOCOL_FROM_USER", "GIT_NO_LAZY_FETCH")
 
 
 def _scrubbed(env: Mapping[str, str]) -> dict[str, str]:
@@ -1207,7 +1216,7 @@ class UnsafeGit(Exception):
 
 
 def _config_entries(root: str, env: Mapping[str, str], fixed: Sequence[str] = (),
-                    pattern: str = r"^filter\.", git: str = "git"
+                    pattern: str = r"^(filter|protocol)\.", git: str = "git"
                     ) -> list[tuple[str, str]] | None:
     """Every entry matching `pattern` git sees at `root` (includes followed, with the `-c`
     arguments `fixed`), in git's order"""
@@ -1229,9 +1238,10 @@ def _config_entries(root: str, env: Mapping[str, str], fixed: Sequence[str] = ()
 
 
 def _filter_names(root: str, env: Mapping[str, str], git: str = "git"
-                  ) -> frozenset[str] | None:
-    """The filter driver names the configuration at `root` defines; None when unreadable or
-    when a name holds a newline (it could not be named back)"""
+                  ) -> frozenset[tuple[str, str]] | None:
+    """The (section, name) of every filter driver and every named protocol the configuration
+    at `root` defines; None when unreadable or when a name holds a newline (it could not be
+    named back)"""
     entries = _config_entries(root, env, git=git)
     if entries is None:
         return None
@@ -1239,24 +1249,30 @@ def _filter_names(root: str, env: Mapping[str, str], git: str = "git"
     for key, _ in entries:
         if key.count(".") < 2:
             continue
-        name = key.split(".", 1)[1].rsplit(".", 1)[0]
+        section, rest = key.split(".", 1)
+        name = rest.rsplit(".", 1)[0]
         if "\n" in name or "\r" in name:
             return None
-        names.add(name)
+        if section in _NAMED:
+            names.add((section, name))
     return frozenset(names)
 
 
-def _inert_env(env: Mapping[str, str], names: frozenset[str]) -> dict[str, str]:
+def _inert_env(env: Mapping[str, str], names: frozenset[tuple[str, str]]) -> dict[str, str]:
     """`env` with every override as `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`: key and value
-    apart, so no name (`a=b`, dots, quotes) splits into another key"""
+    apart, so no name (`a=b`, dots, quotes) splits into another key. Every filter driver is
+    blanked and every named protocol is `never`; `GIT_NO_LAZY_FETCH` also stops a promisor's
+    fetch (a git before 2.45 ignores it: `protocol.allow=never` still holds there)"""
     out = {k: v for k, v in env.items()
            if k not in _CONFIG_ENV and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
-    pairs = [(f"filter.{n}.{k}", v) for n in sorted(names) for k, v in _FILTER_KEYS]
+    pairs = [(f"filter.{n}.{k}", v) for s, n in sorted(names) if s == "filter"
+             for k, v in _FILTER_KEYS]
+    pairs += [(f"protocol.{n}.allow", "never") for s, n in sorted(names) if s == "protocol"]
     out["GIT_CONFIG_COUNT"] = str(len(pairs))
     for i, (k, v) in enumerate(pairs):
         out[f"GIT_CONFIG_KEY_{i}"], out[f"GIT_CONFIG_VALUE_{i}"] = k, v
     out.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
-                "GIT_TERMINAL_PROMPT": "0"})
+                "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"})
     return out
 
 
@@ -1264,18 +1280,25 @@ def _inert_env(env: Mapping[str, str], names: frozenset[str]) -> dict[str, str]:
 GIT_ENV_CONFIG_MIN = (2, 31)
 
 
-@functools.lru_cache(maxsize=8)
-def _git_version_ok(path: str, git: str = "git") -> bool:
-    """`git version` (`git`, as `path` finds it when not absolute) is at least
-    `GIT_ENV_CONFIG_MIN`; once per PATH and program"""
+def git_version(path: str, git: str = "git") -> tuple[tuple[int, int] | None, str]:
+    """(major, minor) of `git version` (`git`, as `path` finds it when not absolute) and its
+    text; (None, why) when it does not run or answers otherwise (`cluster doctor` too)"""
     try:
         p = subprocess.run([git, "version"], capture_output=True, text=True,
                            env={"PATH": path, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
                            timeout=INERT_CONFIG_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    m = re.match(r"git version (\d+)\.(\d+)", p.stdout.strip())
-    return m is not None and (int(m[1]), int(m[2])) >= GIT_ENV_CONFIG_MIN
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"git did not run: {e}"
+    text = p.stdout.strip()
+    m = re.match(r"git version (\d+)\.(\d+)", text)
+    return ((int(m[1]), int(m[2])) if m else None), text
+
+
+@functools.lru_cache(maxsize=8)
+def _git_version_ok(path: str, git: str = "git") -> bool:
+    """`git_version` is at least `GIT_ENV_CONFIG_MIN`; once per PATH and program"""
+    v, _ = git_version(path, git)
+    return v is not None and v >= GIT_ENV_CONFIG_MIN
 
 
 def _fixed_args() -> list[str]:
@@ -1325,6 +1348,12 @@ def run_inert_git(root: str, env: Mapping[str, str], args: Sequence[str], *,
                   and k.rsplit(".", 1)[-1] in ("clean", "smudge", "process") and v != "")
     if live:
         raise UnsafeGit("git_config_unsafe", f"a filter driver stays live: {live[0]!r}")
+    allowed = sorted(k for k, v in last.items() if k.startswith("protocol.")
+                     and k.count(".") >= 2 and k.endswith(".allow") and v != "never")
+    if allowed:
+        raise UnsafeGit("git_config_unsafe", f"a protocol stays allowed: {allowed[0]!r}")
+    if inert.get("GIT_NO_LAZY_FETCH") != "1":
+        raise UnsafeGit("git_config_unsafe", "GIT_NO_LAZY_FETCH is not set")
     incomplete = None
     proc = None
     try:

@@ -65,8 +65,10 @@ SUBAGENTS_STOPPED_PREFIX = "subagents_stopped/"
 HOOK_BUSY_MS = 2000
 #: The best-effort `guard_refused` record waits less: the decision is already made
 REFUSAL_BUSY_MS = 500
-#: After Bash, one `git status` in the worktree, bounded in time and in names kept
-STATUS_TIMEOUT_S = 2.0
+#: After Bash, one `git status` in the worktree, bounded in time and in names kept. A status
+#: past this limit records the task as touching everything (`EVERYTHING`) for the rest of its
+#: life, so it waits behind every other task: the limit is generous (a large or cold tree)
+STATUS_TIMEOUT_S = 10.0
 MAX_TOUCHED = 500
 MAILBOX_HEADER = "Messages for you through the cluster mailbox:"
 

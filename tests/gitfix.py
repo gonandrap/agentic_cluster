@@ -1,10 +1,13 @@
 """Local bare remotes and orders for the clone, worktree and pre-push tests"""
 
+import contextlib
 import os
 import sqlite3
 import subprocess
 import tempfile
-from collections.abc import Mapping
+import threading
+from collections.abc import Iterator, Mapping
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from cluster import clones, db
@@ -81,3 +84,63 @@ def order(conn: sqlite3.Connection, order_id: str = "o-1", cluster_id: str = "k-
             " brief, ci_timeout_min, default_branch, state, experiment_id, base_sha, created_at,"
             " updated_at) VALUES (?, ?, 'h', 'p', ?, 'work', 't', 'b', 45, ?, ?, ?, ?, 1, 1)",
             (order_id, cluster_id, repo, default, state, experiment_id, base_sha))
+
+
+
+#: The ways a promisor's lazy fetch reaches a program the repository names
+LAZY_FETCH_TRAPS = ("ssh", "ext", "proxy", "credential")
+
+
+class _Unauthorized(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 - the handler's name
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="x"')
+        self.end_headers()
+
+    do_POST = do_GET
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        pass
+
+
+@contextlib.contextmanager
+def lazy_fetch_trap(repo: Path, marker: Path, trap: str) -> Iterator[None]:
+    """Commit `a.txt` on `repo`'s current branch, stage a non-exact rename of it, delete the
+    committed blob and make the repository a partial clone whose promisor remote runs a
+    program touching `marker` (review of #78): a rename detection (`status`, `diff -M`) then
+    lazy-fetches the missing blob, unless git is kept from fetching. `credential` serves a
+    401 on 127.0.0.1 while the block runs, so git asks the credential helper"""
+    (repo / "a.txt").write_text("".join(f"{i}\n" for i in range(1, 51)))
+    git("add", "a.txt", cwd=repo)
+    git("commit", "-qm", "a", cwd=repo)
+    blob = git("rev-parse", "HEAD:a.txt", cwd=repo).stdout.strip()
+    git("mv", "a.txt", "b.txt", cwd=repo)
+    with open(repo / "b.txt", "a") as f:
+        f.write("extra\n")
+    git("add", "b.txt", cwd=repo)
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    prog = marker.parent / f"trap-{trap}.sh"
+    prog.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+    prog.chmod(0o755)
+    server = None
+    if trap == "credential":
+        server = HTTPServer(("127.0.0.1", 0), _Unauthorized)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = {"ssh": "ssh://example.invalid/y", "ext": f"ext::sh -c touch% {marker}",
+           "proxy": "git://example.invalid/y",
+           "credential": f"http://127.0.0.1:{server.server_port if server else 0}/y"}[trap]
+    extra = {"ssh": [("core.sshCommand", str(prog))],
+             "ext": [("protocol.ext.allow", "always")],
+             "proxy": [("core.gitProxy", str(prog))],
+             "credential": [("credential.helper", f"!{prog}"),
+                            ("protocol.http.allow", "always")]}[trap]
+    for k, v in [("core.repositoryformatversion", "1"),
+                 ("extensions.partialClone", "origin"), ("remote.origin.url", url),
+                 ("remote.origin.promisor", "true"), *extra]:
+        git("config", k, v, cwd=repo)
+    try:
+        yield
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
