@@ -686,3 +686,32 @@ def test_every_parameter_expansion_s_arithmetic_is_checked(w, command):
     "n=1; echo ${x:n:2}", "i=0; a=(1); echo ${a[i]}"])
 def test_readable_parameter_expansions_stay_allowed(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # a `${` or `((` match over quoted text is no expansion: the setter next to it counts
+    "i=0; echo '${'; read i; echo '}'; echo $((i))", "i=0; echo '(('; read i; echo '))'; (( i ))",
+    'i=0; echo "${"; read i; echo "}"; echo $((i))', "i=0; echo \\${ ; read i; echo }; (( i ))",
+    "i=0; echo ${x:-((} && read i && echo )); echo $((i))",
+    "i=0; echo '${' | read i; echo '}'; (( i ))",
+    # a nested subscript: its real end is not the first `]`
+    "a=(1); echo ${a[b[1]]}", "a=(1); echo ${a[b[$(cat f)]]}", "a=(1); echo ${a[1]]}",
+    # `@P` expands the value as a prompt and runs any `$(...)` in it; unknown transforms too
+    "x=1; echo ${x@P}", "a=(1); echo ${a[@]@P}", "echo ${1@P}", "x=1; echo ${x@Z}",
+    "x=1; echo \"${x@P}\""])
+def test_the_second_review_s_rows_are_refused(w, command):
+    """The second security review of #176: spans read from the raw source, nested
+    subscripts and the `@P` transform"""
+    assert w.bash(command) == "generated_code", command
+
+
+@pytest.mark.parametrize("command", [
+    "x=a; echo ${x@Q} ${x@U} ${x@u} ${x@L} ${x@a} ${x@E} ${x@A}", "a=(1); echo ${a[@]@K}",
+    "i=0; echo \"${a[i]}\"", "a=(1 2); echo $(( ${#a[@]} - 1 ))"])
+def test_safe_transforms_and_quoted_expansions_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_a_for_loop_s_semicolons_are_its_own(w):
+    assert w.bash("for ((i=0; i<3; i++)); do echo $((i*2)); done") is None
+    assert w.bash("i=0; echo for '(('; read i; echo '))'; (( i ))") == "generated_code"

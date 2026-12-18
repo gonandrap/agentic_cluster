@@ -79,6 +79,8 @@ class ZshSyntax(ParseError):
 
 
 _INT = re.compile(r"-?[0-9]+")
+#: The `${x@op}` transforms that run nothing (`@P` expands a prompt: it runs `$(...)`)
+_SAFE_TRANSFORMS = frozenset({"@Q", "@U", "@u", "@L", "@a", "@K", "@k", "@E", "@A"})
 #: The `[[` operators that evaluate their operands as arithmetic in bash
 _ARITH_TESTS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
 #: What an arithmetic body may hold once its substitutions are taken out; two operands side by
@@ -508,6 +510,14 @@ class _Lexer:
             return
         bang, name, subscript = m.groups()
         rest = inner[m.end():]
+        if (subscript is not None and "[" in subscript) or "]" in rest:
+            # a nested subscript (`${a[b[x]]}`): its real end is not the first `]`
+            self.unreadable("${" + inner + "}")
+            return
+        if rest.startswith("@") and rest not in _SAFE_TRANSFORMS:
+            # `${x@P}` expands the value as a prompt, running any `$(...)` in it
+            self.unreadable("${" + inner + "}")
+            return
         if subscript is not None and subscript not in ("@", "*"):
             self.arith_text(subscript)
         if bang == "!" and subscript is None and rest in ("*", "@"):
@@ -1205,9 +1215,32 @@ def parse(src: str, variables: dict[str, str] | None = None,
     return parsed
 
 
+#: What a span read from the raw source may not hold: a quote, an escape, a separator, a brace
+#: outside a `${...}`. A match over such text may not be a real expansion (`echo '(('; read i;
+#: echo '))'`), and a mention inside a span counts as a read, not a setter
+_SPAN_BREAK = re.compile(r"""['"\\`;&|\n{}]""")
+
+
+def _real_spans(src: str, pattern: str) -> list[tuple[int, int]]:
+    """The matches of `pattern` that can only be an expansion: no `_SPAN_BREAK` inside (once
+    any plain `${...}` in it is taken out), and not after a backslash. Fail closed: a span
+    dropped here only makes a name's mentions count as setters"""
+    out = []
+    for m in re.finditer(pattern, src):
+        body = m.group(0)
+        inner = re.sub(r"\$\{[^{}'\"\\`;&|\n]*\}", "", body[2:-1] if body.startswith("${")
+                       else body)
+        if body.startswith("((") and re.search(r"(?:^|[\s;&|(])for\s*$", src[:m.start()]):
+            inner = inner.replace(";", "")  # `for ((i=0; i<3; i++))`: elsewhere a parse error
+        if (m.start() and src[m.start() - 1] == "\\") or _SPAN_BREAK.search(inner):
+            continue
+        out.append((m.start(), m.end()))
+    return out
+
+
 def _arith_spans(src: str) -> list[tuple[int, int]]:
     """Where the arithmetic bodies `((...))` and `$((...))` of a line are"""
-    return [(m.start(), m.end()) for m in re.finditer(r"\(\((?:[^()]|\([^()]*\))*\)\)", src)]
+    return _real_spans(src, r"\(\((?:[^()]|\([^()]*\))*\)\)")
 
 
 _WORD_END = " \t\n;&|"
@@ -1275,7 +1308,7 @@ def integer_names(src: str, lexer: _Lexer, printed: frozenset[tuple[int, str]]
     # a subscript or offset in `${...}` (`${a[i]}`, `${x:n:2}`) reads a name like arithmetic
     spans = _arith_spans(src) + [(m.start(), m.end()) for m in re.finditer(
         r"(?:(?<=^)|(?<=[\s;&|(]))let\s[^;&|\n)]*", src)] + [
-        (m.start(), m.end()) for m in re.finditer(r"\$\{[^{}]*\}", src)]
+        *_real_spans(src, r"\$\{[^{}]*\}")]
     out = set()
     for name in set(lexer.int_shapes) | set(lexer.arith_sets) | set(lexer.int_defaults):
         shapes = lexer.int_shapes.get(name, [])
