@@ -5,9 +5,12 @@
 cluster never writes them into `~/.config/systemd/user/` nor runs `systemctl` itself (except
 `cluster upgrade`, which the operator runs, through its injectable runner).
 
-Each unit carries the absolute `cluster` (as the supervisor resolves it), `CLUSTER_HOME` and
-the `PATH` captured when it is printed (where `claude`, `git` and `gh` are found), nothing else
-of the environment, so nothing secret.
+Each unit carries the absolute `cluster` (as the supervisor resolves it), `CLUSTER_HOME`,
+the `PATH` captured when it is printed (where `claude`, `git` and `gh` are found), and — when
+set and non-empty in the caller's environment — the non-secret identity variables in
+`IDENTITY_ENV` (`GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `GH_HOST`). Nothing else of the
+environment is written, so secrets such as `GH_TOKEN` or `GITHUB_TOKEN` never land in a unit
+file.
 
 Stopping: `KillMode=mixed` sends SIGTERM to the main process only. The supervisor and the
 client loop then finish the step in flight (each child `git`, `gh` or `cluster` call runs to
@@ -23,6 +26,7 @@ import os
 import re
 import secrets
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 from . import layout
@@ -33,11 +37,14 @@ SUPERVISOR = "cluster-supervisor"
 CLIENT = "cluster-client"
 UI = "cluster-ui"
 
+#: Identity environment variables carried into service units when set and non-empty
+#: (non-secret paths and host only; never secrets such as `GH_TOKEN` or `GITHUB_TOKEN`)
+IDENTITY_ENV: tuple[str, ...] = ("GH_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "GH_HOST")
+
 _COMMON = """\
 [Service]
 Type=simple
-Environment="CLUSTER_HOME={home}"
-Environment="PATH={path}"
+{env_lines}
 ExecStart={exe} {command}
 Restart=on-failure
 RestartSec=5
@@ -249,18 +256,36 @@ def pids_under(path: Path) -> list[int]:
     return hits
 
 
+def identity_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The non-empty `IDENTITY_ENV` variables from `env` (default `os.environ`), in allowlist
+    order. Never returns secrets (`GH_TOKEN`, `GITHUB_TOKEN`, ...) or unlisted variables"""
+    source = os.environ if env is None else env
+    return {k: v for k in IDENTITY_ENV if (v := source.get(k))}
+
+
+def unit_env(home: Path | None = None, path: str | None = None,
+             env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment variables a service unit carries: `CLUSTER_HOME`, `PATH`, and any
+    non-empty variable in `IDENTITY_ENV` (`GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `GH_HOST`)"""
+    source = os.environ if env is None else env
+    resolved = layout.home_dir(home)
+    search = source.get("PATH", "") if path is None else path
+    return {"CLUSTER_HOME": str(resolved), "PATH": search, **identity_env(source)}
+
+
 def unit_text(name: str, home: Path | None = None, exe: str | None = None,
-              path: str | None = None) -> str:
+              path: str | None = None, env: Mapping[str, str] | None = None) -> str:
     """The user unit `name` (`SUPERVISOR`, `CLIENT` or `UI`) for this cluster home"""
     description, command, kill_mode = KINDS[name]
     resolved = layout.home_dir(home)
-    search = os.environ.get("PATH", "") if path is None else path
+    env_vars = unit_env(resolved, path, env)
+    env_lines = "\n".join(f'Environment="{k}={v}"' for k, v in env_vars.items())
     head = (f"[Unit]\nDescription={description} ({resolved})\n"
             "After=network-online.target\n")
     if name == CLIENT:
         head += f"After={SUPERVISOR}.service\n"
     return head + "\n" + _COMMON.format(
-        home=resolved, path=search, exe=exe or resolve_cluster_bin(None), command=command,
+        env_lines=env_lines, exe=exe or resolve_cluster_bin(None), command=command,
         kill_mode=kill_mode, timeout=TIMEOUT_STOP_S[name])
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,

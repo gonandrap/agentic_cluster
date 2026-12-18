@@ -284,7 +284,7 @@ def test_the_loop_records_itself_and_stops_after_the_stage_in_flight(conn, monke
     (units.SUPERVISOR, "supervisor run", 180), (units.CLIENT, "client run", 90),
     (units.UI, "ui", 15)])
 def test_each_unit_signals_the_main_process_only(cluster_home, name, command, timeout):
-    text = units.unit_text(name, exe="/opt/x/bin/cluster", path="/opt/x/bin:/usr/bin")
+    text = units.unit_text(name, exe="/opt/x/bin/cluster", path="/opt/x/bin:/usr/bin", env={})
     lines = text.splitlines()
     assert "KillMode=mixed" in lines and "KillSignal=SIGTERM" in lines
     assert f"TimeoutStopSec={timeout}" in lines and "Restart=on-failure" in lines
@@ -292,6 +292,79 @@ def test_each_unit_signals_the_main_process_only(cluster_home, name, command, ti
     assert [line for line in lines if line.startswith("Environment=")] == [
         f'Environment="CLUSTER_HOME={cluster_home}"', 'Environment="PATH=/opt/x/bin:/usr/bin"']
     assert "WantedBy=default.target" in lines
+
+
+def test_unit_text_unchanged_without_identity_env_and_empty_values_ignored(cluster_home):
+    expected = (
+        f"[Unit]\nDescription=cluster supervisor ({cluster_home})\n"
+        "After=network-online.target\n\n"
+        "[Service]\nType=simple\n"
+        f'Environment="CLUSTER_HOME={cluster_home}"\n'
+        'Environment="PATH=/opt/x/bin:/usr/bin"\n'
+        "ExecStart=/opt/x/bin/cluster supervisor run\n"
+        "Restart=on-failure\nRestartSec=5\nKillMode=mixed\nKillSignal=SIGTERM\n"
+        "TimeoutStopSec=180\n\n[Install]\nWantedBy=default.target\n"
+    )
+    assert units.unit_text(units.SUPERVISOR, exe="/opt/x/bin/cluster",
+                           path="/opt/x/bin:/usr/bin", env={}) == expected
+    assert units.unit_text(
+        units.SUPERVISOR, exe="/opt/x/bin/cluster", path="/opt/x/bin:/usr/bin",
+        env={"GH_CONFIG_DIR": "", "CLAUDE_CONFIG_DIR": "", "GH_HOST": ""},
+    ) == expected
+
+
+@pytest.mark.parametrize(("var", "value"), [
+    ("GH_CONFIG_DIR", "/home/u/.config/gh-work"),
+    ("CLAUDE_CONFIG_DIR", "/home/u/.claude-work"),
+    ("GH_HOST", "github.corp.example"),
+])
+def test_unit_text_carries_each_allowlisted_identity_var(cluster_home, var, value):
+    text = units.unit_text(units.SUPERVISOR, exe="/opt/x/bin/cluster",
+                           path="/opt/x/bin:/usr/bin", env={var: value})
+    env_lines = [line for line in text.splitlines() if line.startswith("Environment=")]
+    assert env_lines == [
+        f'Environment="CLUSTER_HOME={cluster_home}"',
+        'Environment="PATH=/opt/x/bin:/usr/bin"',
+        f'Environment="{var}={value}"',
+    ]
+
+
+def test_unit_text_carries_all_identity_vars_and_never_writes_secrets(cluster_home, monkeypatch):
+    env = {
+        "PATH": "/opt/x/bin:/usr/bin",
+        "GH_CONFIG_DIR": "/home/u/.config/gh-work",
+        "CLAUDE_CONFIG_DIR": "/home/u/.claude-work",
+        "GH_HOST": "github.corp.example",
+        "GH_TOKEN": "ghp_super_secret_token",
+        "GITHUB_TOKEN": "github_pat_super_secret",
+        "ANTHROPIC_API_KEY": "sk-ant-super-secret",
+        "UNLISTED_VAR": "should_not_appear",
+    }
+    for name in (units.SUPERVISOR, units.CLIENT, units.UI):
+        text = units.unit_text(name, exe="/opt/x/bin/cluster", env=env)
+        env_lines = [line for line in text.splitlines() if line.startswith("Environment=")]
+        assert env_lines == [
+            f'Environment="CLUSTER_HOME={cluster_home}"',
+            'Environment="PATH=/opt/x/bin:/usr/bin"',
+            'Environment="GH_CONFIG_DIR=/home/u/.config/gh-work"',
+            'Environment="CLAUDE_CONFIG_DIR=/home/u/.claude-work"',
+            'Environment="GH_HOST=github.corp.example"',
+        ]
+        for secret in ("GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "UNLISTED_VAR",
+                       "ghp_super_secret_token", "github_pat_super_secret",
+                       "sk-ant-super-secret", "should_not_appear"):
+            assert secret not in text
+
+    # default reads os.environ when env is omitted
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    default_text = units.unit_text(units.SUPERVISOR, exe="/opt/x/bin/cluster")
+    assert 'Environment="GH_CONFIG_DIR=/home/u/.config/gh-work"' in default_text
+    assert 'Environment="CLAUDE_CONFIG_DIR=/home/u/.claude-work"' in default_text
+    assert 'Environment="GH_HOST=github.corp.example"' in default_text
+    assert "GH_TOKEN" not in default_text
+    assert "GITHUB_TOKEN" not in default_text
+    assert "ANTHROPIC_API_KEY" not in default_text
 
 
 def test_the_verbs_print_the_units(capsys, cluster_home):

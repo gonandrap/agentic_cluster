@@ -1552,12 +1552,13 @@ def tick(conn: sqlite3.Connection, now: float | None = None, *,
 
 
 def unit_text(home: Path | None = None, exe: str | None = None,
-              path: str | None = None) -> str:
+              path: str | None = None, env: Mapping[str, str] | None = None) -> str:
     """The systemd user unit (`units.unit_text`): the absolute `cluster` (as the supervisor
-    resolves it) and the `PATH` captured now (where `claude`, `git` and `gh` are found);
-    nothing else of the environment, so nothing secret. `KillMode=mixed`: a stop signals
-    this process only, which finishes its step in flight and exits 0"""
-    return units.unit_text(units.SUPERVISOR, home, exe, path)
+    resolves it), `CLUSTER_HOME`, the `PATH` captured now (where `claude`, `git` and `gh` are
+    found), and any non-empty variable on `units.IDENTITY_ENV` (`GH_CONFIG_DIR`,
+    `CLAUDE_CONFIG_DIR`, `GH_HOST`); nothing secret. `KillMode=mixed`: a stop signals this
+    process only, which finishes its step in flight and exits 0"""
+    return units.unit_text(units.SUPERVISOR, home, exe, path, env=env)
 
 
 class _Parser(argparse.ArgumentParser):
