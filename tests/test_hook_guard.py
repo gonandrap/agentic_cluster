@@ -828,9 +828,20 @@ def test_respelled_allowed_stay_allowed(base):
     # a program word before a subshell (`command (cd src; ls)`) is no bash syntax either:
     # refusing it (as zsh_syntax) is no false refusal. After a reserved word or an operator
     # it is a subshell and must stay allowed
+    # `((cd src; ls))` (the `({c})` respelling of a subshell) is an arithmetic command in bash,
+    # which evaluates `cd` as a name, and its value as arithmetic, before the syntax error: a
+    # `((` body that is no plain arithmetic is refused (`generated_code`), no false refusal
     refused = [(v, rule(v)) for v in _respell(base) if rule(v) is not None
-               and not (rule(v) == "zsh_syntax" and _program_before_paren(v, base))]
+               and not (rule(v) == "zsh_syntax" and _program_before_paren(v, base))
+               and not (rule(v) == "generated_code" and base.startswith("(")
+                        and v == f"({base})")]
     assert refused == []
+
+
+def test_a_subshell_spelled_as_double_parens_is_arithmetic():
+    """bash reads `((cd src; ls))` as arithmetic and evaluates `cd` from the environment"""
+    assert rule("((cd src; ls))") == "generated_code"
+    assert rule("( (cd src; ls) )") is None
 
 
 def _program_before_paren(variant: str, base: str) -> bool:

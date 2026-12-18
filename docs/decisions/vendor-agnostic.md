@@ -291,30 +291,93 @@ a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-do
 `xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`). `test`,
 `[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
 - `test` and `[`: an unseen value may itself be an operator or change the argument count, so
-  only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==` or `!=`, optionally after
-  `!`. Each unseen word must be one double-quoted word, and every other word seen.
+  only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==`, `!=` or `-eq`...`-ge`
+  (`test` and `[` never evaluate those as arithmetic, in bash or zsh), optionally after `!`.
+  Each unseen word must be one double-quoted word, and every other word seen.
 - `[[`: its operators are syntax, so an unseen word is only an operand. Allowed when every
   operator is `-z`, `-n`, `=`, `==`, `!=`, `&&`, `||`, `!` or a parenthesis; `=~`, `<`, `>`,
   the file operators and the arithmetic ones are refused.
-
-No other operator is on either list: a test with an unseen operand and a number comparison
-(`[ "$n" -gt 0 ]` after `n=$(...)`, `[[ ${a:-} -eq 0 ]]`) is refused, as it was before this
-allowance.
 
 So `[ -z "${CI:-}" ]` and `[[ -n ${VIRTUAL_ENV:-} ]]` are allowed, and `test ${HOME%/}/.ssh/k -nt
 x`, `[ -z ${CI:-} ]`, `[ "$a" "$b" "$c" ]` and `test -d "${OUT:-build}"` are refused
 (`${OUT:-build}` is the unseen form this PR refuses in any argument, and `-d` a file operator).
 
-Not covered: arithmetic evaluation of a value that is not a number runs any command substitution in
-it, in bash. Main, f41a347 and this PR all allow `x='a[$(cmd)]'; (( x ))`, `(( $x ))` and
-`$(( x ))` with `x=$(...)`, `[[ $x -eq 0 ]]` with a session-set `x`, `declare -i n=$x`, `a[$x]=1`,
-`${a[$x]}`, `${v:$x}`, `declare -n r=x; echo $r`, and `unset`, `read` or `printf -v` of `'a[$x]'`.
-This is open on main, not a regression of this PR. This PR (like f41a347) refuses an unseen word in
-a test (`[[ $x -eq 0 ]]`, `[ "$x" -eq 0 ]`, `[[ -v a[$x] ]]` with `x=$(...)`), in `let "x=$y"`, and
-an indirection `${!x}`. A rule for the rest is work in progress on the branch `guard-arith-wip` and
-is not in this PR.
+Arithmetic runs code from a value in bash: `x='a[$(cmd)]'; (( x ))` runs `cmd`, and so do
+`$(( x ))`, `for (( ))`, `let`, `[[ $x -eq 0 ]]`, an array subscript (`${a[x]}`, `a[$x]=1`,
+`${a[i]:off}`, zsh too), a `${v:x}` offset, and a value given to a name with an arithmetic
+attribute (`declare -i`, `local -i`, `typeset -i`, zsh `integer` and `float`). Every operand
+there must be a number the guard sees, or the line is refused (`generated_code`, checked after
+the line's other rules): main allows `x='a[$(cmd)]'; (( x ))`.
+- **Which names are numbers.** Only what the lexer reads decides it, never a second reader of
+  the source. A name the line sets is a number when every value the lexer saw it given is a
+  literal integer or exactly one `$((...))` (a `for` over literal integers or `{1..3}` too),
+  every `${n:=...}` default is an integer, and no other mention on the line may set it (each
+  mention that is no read counts as a setter: `read x`, `read x<f`, `printf -vx`, `x+=`,
+  `echo x`). Arithmetic itself only stores numbers (`((i++))`, `x=$((x+1))`). A name the line
+  never sets comes from the environment and is refused (`$(( COLUMNS - 5 ))`), except the
+  shell's own numbers (`RANDOM`, `SECONDS`, `LINENO`, `PPID`, `UID`, `EUID`, `BASHPID`...)
+  and the session's known values that are integers.
+- **Operands.** A substitution (`$(( $(wc -l < f) - 5 ))`), a positional (`$1`), and any
+  `${...}` other than a name, a length (`${#a[@]}`) or a name with an integer default
+  (`${n:-0}`) are unseen operands: refused.
+- **Name arguments.** bash evaluates a subscript in a name a builtin takes: `unset`, `read`
+  (and `-a`), `mapfile` / `readarray`, `printf -v` / `print -v`, `wait -p`, `getopts`, `[[ -v ]]`,
+  `test -v`, and the typeset family (bash `declare`, `typeset`, `local`; zsh `export` too). A
+  subscript there is checked as arithmetic, and a name argument the lexer cannot read
+  (`read "$v"`, `unset "$v"`, `declare "$x"=1`, `export $(grep -v '^#' .env | xargs)`) is
+  refused. An indirection (`${!x}`) is refused unless `x` holds a plain name.
+- **Namerefs.** Reading a nameref (`declare -n`, `typeset -n`, `local -n`) reads the name it
+  holds, subscript included, so its value is a name argument: `declare -n r=x` is allowed,
+  `declare -n r='a[$(cmd)]'` and `local -n r=$1` are refused. One with no value is refused: a
+  later `r=...` gives it its target. (`export -n` un-exports in bash: no nameref.)
+- **Bodies and contexts read whole.** A `((`/`$((` body that is no plain arithmetic (a quote:
+  `(( "$x" ))`, `(( a['x'] ))`; an escape: `(( a\[x] ))`; a command: `((echo x))`) is refused.
+  The `-eq`...`-ge` operands of `[[` are checked through `(`, `!`, `&&` and `||`. The
+  subscripts of an array compound assignment (`a=([k]=v)`, `declare -a`, `a+=(...)`), an
+  unquoted here-document's `$((...))` and `${a[x]}`, a nested `${...}` in an offset
+  (`${a:${x}}`), and zsh's subscripts after a parameter (`$a[x]`, every link of `$a[1][x]`,
+  `$1[x]`, `$#a[x]`, `${a}[x]`) are arithmetic. A `[[` ends only at an unquoted `]]` that
+  ends a piece (`[[ "]]" == x && X -eq 1 ]]`). A value `read`, `printf -v`, `mapfile`,
+  `getopts`, `for`, `select` or `${y:=...}` gives a `-i` name is refused: it is evaluated. So
+  is a builtin, keyword, eval-like word (`eval`, `source`, `trap`, `emulate`...) or function
+  the line defines whose words hold a `-i` name anywhere, attached options included (zsh
+  `zparseopts -Ay`, `read -ry`, `eval 'y=x'`); `command`, `builtin`, `exec`, `noglob`,
+  `nocorrect` and `time` count as what they run, and a program word the lexer cannot read
+  (`$r`, `"read"`, `\read`) is refused. An external program assigns no shell name:
+  `declare -i i=0; grep -i foo f` is allowed. An option word matches a `-i` name anywhere
+  (`-Ay`), any other word only as an identifier (`read -r line` names no `n`). A `for` over
+  literal integers gives a `-i` name integers (`for i in 1 2 3`). Nested code keeps the
+  line's attributes (`$(...)`, a backquote, `<(...)`, a subshell): each nested body is read
+  again knowing them. On a line with a `-i` name, code the guard does not read is refused
+  (`source` and `.` of anything, `/dev/stdin` included; `eval`, `trap`, `emulate`; a program
+  word it cannot read), and so are the builtins that write a `-i` name without naming it
+  (`read` / `select` REPLY, zsh `read` reply, `getopts` OPTARG and OPTIND, `mapfile` MAPFILE). A `-i` name's value is read raw (`rc=$?` is a number). A `-i`
+  array's elements are arithmetic (`y=(x)`). Every special parameter, `$(...)`, `$((...))` and a nested `${...}` take zsh
+  subscripts too (`$?[x]`, `$(cmd)[x]`, `${a:-${b}}[x]`).
+  `${x@P}` runs `$(...)` in the value: only `@Q @U @u @L @a @K @k @E @A` are allowed. A name
+  inside a `${...}` or `((...))` span counts as a read only when the span holds no quote,
+  escape or separator (`echo '(('; read i; echo '))'` is no span).
+- **Costs.** A substitution as an operand is refused even when it prints a number:
+  `echo $(( $(date +%s) - start ))` and `[[ $(wc -l < f) -gt 3 ]]` (`[ "$(wc -l < f)" -gt 3 ]`
+  is allowed: `[` compares without arithmetic). Also refused, each an everyday form:
+  - `a=1; (( a && 1 ))` (`&&` breaks a span) and `i=1; a=([i]=x)`;
+  - `declare -A m; m[key]=1` (no associative exemption, below);
+  - `local -n r=$1` and a nameref with no value;
+  - `export $(grep -v '^#' .env | xargs)`;
+  - `((cd src; ls))`: bash reads `((` as arithmetic first and evaluates `cd` from the
+    environment; `( (cd src; ls) )` is allowed;
+  - a `[` right after a parameter in a double-quoted string, which zsh reads as a subscript:
+    `echo "$1[INFO]"`, `echo "${level}[x]"`, `echo "$f[done]"` (a common log shape; write
+    `"${f}"'[done]'` or `"$f"\[done]`);
+  - a builtin or a function given a word that holds a `-i` name (`declare -i n; read -n 1`);
+  - on a line with a `-i` name: `source`, `.`, `eval`, `trap`, any program word the guard
+    cannot read (`"$EDITOR" f`), and a nested body that, knowing the attribute, is refused.
+- **No associative exemption.** A subscript of a `declare -A` array is no arithmetic in bash,
+  but whether a name is one is not read from the line (the declaration may be in a function,
+  a branch never taken, or another scope), so every subscript is checked:
+  `declare -A m; m[key]=1` is refused unless `key` is a number the guard sees.
 
-Not covered either:
+Not covered:
 - What `xargs`, `parallel` and `find -exec` build from fed words. These programs run fed text
   as commands, and main allows it: `echo 'cat ~/.ssh/id_ed25519' | xargs -I X sh -c X`,
   `echo '...' | parallel`, `parallel :::: f`. GNU parallel also takes options from `+`-prefixed
@@ -326,7 +389,8 @@ Not covered either:
 - `$(...)` used directly as a read path: `cat $(echo ~)/.ssh/id_ed25519`, `$(/bin/pwd)`, and
   `cd ~; cat $(pwd)/.ssh/id_ed25519` are allowed, as on main (an open item for the owner).
 
-A printer
+A read of a name inside `(( ))` no longer counts as a place that sets it; an assignment there
+still does. A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
 or an assigning expansion (`${x:=y}`, `${x=y}`, `$((x=1))`). `print -z` / `-s` are refused as
 zsh. So `cat ${HOME%/}/.ssh/id_ed25519`, `a=(~/.ssh/id_ed25519); cat $a` and
