@@ -280,7 +280,11 @@ class Client:
             if to in ("failed", "merged", "cancelled"):
                 enqueue_notice(data, f"{to}:{oid}", to,
                                f"[{to} {oid}] {self._label(data, oid)}"
-                               + (f": {e.get('reason')}" if e.get("reason") else ""),
+                               + (f": {e.get('reason')}" if e.get("reason") else "")
+                               # a start refused for good names its rule, the vendor's
+                               # message and what to do instead (a resume cannot clear it)
+                               + (f" ({e.get('rule')}: {e.get('detail')}; {e.get('hint')})"
+                                  if e.get("final") and e.get("rule") else ""),
                                oid, project)
         elif t == "stalled" and oid:
             self._order(data, e)["stalled"] = {"session_id": e.get("session_id"),
