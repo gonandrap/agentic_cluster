@@ -806,7 +806,12 @@ no free-form options field); 0 turns a limit off.
 
 **The hook path never fails open.** At start the supervisor resolves `cluster` to an absolute,
 executable path (the running one, else `PATH`) and writes that path into every hook command; the
-unit carries it and the `PATH` captured when the unit was printed, nothing else. Before anything
+unit carries it, `CLUSTER_HOME`, the `PATH` captured when the unit was printed, and — when set
+and non-empty in the caller's environment — the non-secret identity allowlist (`GH_CONFIG_DIR`,
+`CLAUDE_CONFIG_DIR`, `GH_HOST`) so machines with multiple GitHub or Claude identities run the
+service under the intended config directories/host instead of silently using the default identity.
+Nothing else of the environment is written: secrets such as `GH_TOKEN` and `GITHUB_TOKEN`, and any
+unlisted variable, never land in a unit file. Before anything
 is spawned it runs the composed PreToolUse hook command twice in a throwaway home: a harmless
 call must exit 0, a push to the default branch must exit 2; else it refuses to run. The
 PreToolUse command itself fails closed: any exit but the hook's own 0 and 2 (126/127 above all:
@@ -834,7 +839,8 @@ Under the default `KillMode=control-group` every child got SIGTERM at once and d
 With `--launchd`, each unit verb renders a macOS LaunchAgent XML plist instead (rendering only:
 no `launchctl` calls and no directories or files created) with `Label`
 `com.cluster.<home-hash>.{supervisor,client,ui}` (8-char sha256 of resolved `$CLUSTER_HOME`),
-`ProgramArguments`, `EnvironmentVariables` (`CLUSTER_HOME` and `PATH` only), `RunAtLoad = true`,
+`ProgramArguments`, `EnvironmentVariables` (`CLUSTER_HOME`, `PATH`, and any non-empty variable on
+`units.IDENTITY_ENV`), `RunAtLoad = true`,
 `KeepAlive = true` for supervisor and client (`{SuccessfulExit: false}` for ui),
 `ThrottleInterval = 5`, `ExitTimeOut` matching `TimeoutStopSec` (180 / 90 / 15 s), and
 `StandardOutPath` / `StandardErrorPath` under `$CLUSTER_HOME/logs/` (`<unit>.out.log`,

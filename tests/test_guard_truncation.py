@@ -6,6 +6,7 @@ action (one run per distinct compiled code); a cut that does not compile fails o
 (`UV_LINK_MODE=copy`, a cache on another filesystem) can leave any module in any such
 state while a hook runs"""
 
+import ast
 import compileall
 import json
 import marshal
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -30,23 +32,93 @@ NON_COMPILING_SAMPLE = 40
 CHUNKS = 8
 
 
-def _cuts(text: str) -> tuple[list[int], list[int]]:
+def _unit_spans(nodes: list[ast.stmt], lines: list[str], prefix_header: str = ""
+                ) -> list[tuple[int, int, str, bool]]:
+    """Partition AST statements into independent compilation units `(start_line, end_line,
+    enclosing_header, is_future)` (1-based inclusive line numbers). Large `ClassDef` bodies
+    are split per body statement under the class header so prefix compilation stays bounded
+    instead of quadratic in module length."""
+    spans: list[tuple[int, int, ast.stmt | None, bool]] = []
+    for node in nodes:
+        start = node.lineno
+        for dec in getattr(node, "decorator_list", ()):
+            start = min(start, dec.lineno)
+        end = node.end_lineno or node.lineno
+        is_fut = isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        if spans and start <= spans[-1][1]:
+            ps, pe, _, pf = spans[-1]
+            spans[-1] = (ps, max(pe, end), None, pf or is_fut)
+        else:
+            spans.append((start, end, node, is_fut))
+    out: list[tuple[int, int, str, bool]] = []
+    for start, end, node, is_fut in spans:
+        if isinstance(node, ast.ClassDef) and node.body:
+            first_body = node.body[0]
+            fb_start = first_body.lineno
+            for dec in getattr(first_body, "decorator_list", ()):
+                fb_start = min(fb_start, dec.lineno)
+            if fb_start > start:
+                cls_header = "".join(lines[start - 1 : fb_start - 1])
+                out.append((start, fb_start - 1, prefix_header, False))
+                out.extend(_unit_spans(node.body, lines, prefix_header + cls_header))
+                continue
+        out.append((start, end, prefix_header, is_fut))
+    return out
+
+
+@cache
+def _cuts(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """(compiling, not compiling): the lengths of every line-break prefix of `text`. Of the
     compiling cuts that compile to the same code (a cut that only drops blank or comment lines
-    after another), the first stands for all: the same code decides the same way"""
-    good, bad, seen = [], [], set()
-    for i, ch in enumerate(text):
-        if ch != "\n":
+    after another), the first stands for all: the same code decides the same way.
+
+    Each line break is compiled against its enclosing top-level statement (or class-body
+    statement under its class header, plus any prior `from __future__` imports) rather than
+    re-compiling every preceding statement from line 1, avoiding O(N^2) work on large modules
+    like `guards.py` while producing the exact same `(good, bad)` cut lengths."""
+    tree = ast.parse(text)
+    lines = text.splitlines(keepends=True)
+    ends: list[int] = []
+    pos = 0
+    for ln in lines:
+        pos += len(ln)
+        if ln.endswith("\n"):
+            ends.append(pos)
+    units = _unit_spans(tree.body, lines)
+    line_to_unit: list[int | None] = [None] * (len(ends) + 1)
+    for ui, (s, e, _, _) in enumerate(units):
+        for ln in range(s, min(e, len(ends)) + 1):
+            line_to_unit[ln] = ui
+    good: list[int] = []
+    bad: list[int] = []
+    cur_ui = -1
+    cur_seen: set[bytes] = set()
+    empty_seen = False
+    prefix_future = ""
+    for ln_idx in range(1, len(ends) + 1):
+        ui = line_to_unit[ln_idx]
+        if ui is None:
+            if not good and not empty_seen:
+                empty_seen = True
+                good.append(ends[ln_idx - 1])
             continue
+        if ui != cur_ui:
+            if cur_ui >= 0 and units[cur_ui][3]:
+                ps, pe, _, _ = units[cur_ui]
+                prefix_future += "".join(lines[ps - 1 : pe])
+            cur_ui = ui
+            cur_seen = set()
+        s, _, hdr, _ = units[ui]
+        snippet = prefix_future + hdr + "".join(lines[s - 1 : ln_idx])
         try:
-            code = marshal.dumps(compile(text[:i + 1], "cut", "exec"))
+            code = marshal.dumps(compile(snippet, "cut", "exec"))
         except SyntaxError:
-            bad.append(i + 1)
+            bad.append(ends[ln_idx - 1])
             continue
-        if code not in seen:
-            seen.add(code)
-            good.append(i + 1)
-    return good, bad
+        if code not in cur_seen:
+            cur_seen.add(code)
+            good.append(ends[ln_idx - 1])
+    return tuple(good), tuple(bad)
 
 
 def make_env(where: Path, package: Path) -> tuple[Path, Path]:
@@ -193,12 +265,65 @@ def _cut_case(world: World, slot: int, module: str, length: int, text: str,
         os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))  # its compiled copy stays valid
 
 
+def test_cuts_matches_full_prefix_compilation():
+    """The statement-scoped `_cuts` produces the exact same `(good, bad)` cut offsets as
+    compiling every full prefix from line 1, on real modules and tricky Python syntax."""
+
+    def naive(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        good, bad, seen = [], [], set()
+        for i, ch in enumerate(text):
+            if ch != "\n":
+                continue
+            try:
+                code = marshal.dumps(compile(text[:i + 1], "cut", "exec"))
+            except SyntaxError:
+                bad.append(i + 1)
+                continue
+            if code not in seen:
+                seen.add(code)
+                good.append(i + 1)
+        return tuple(good), tuple(bad)
+
+    samples = [
+        (SRC / f"{m}.py").read_text()
+        for m in ("__init__", "cli", "ghcmd", "schema", "errors", "interrupt")
+    ]
+    samples.append(
+        "# leading comment\n"
+        "\n"
+        "from __future__ import annotations\n"
+        "\n"
+        "def dec(x):\n"
+        "    return x\n"
+        "\n"
+        "@dec\n"
+        "class Box(\n"
+        "    object,\n"
+        "):\n"
+        "    '''class\n"
+        "    docstring'''\n"
+        "    # comment between body items\n"
+        "    a = 1; b = 2\n"
+        "\n"
+        "    @staticmethod\n"
+        "    def m(\n"
+        "        x: Box,\n"
+        "    ) -> int:\n"
+        "        return 1\n"
+        "\n"
+        "class OneLine: x = 1\n"
+        "# trailing comment\n"
+    )
+    for text in samples:
+        assert _cuts(text) == naive(text)
+
+
 @pytest.mark.parametrize("chunk", range(CHUNKS))
 @pytest.mark.parametrize("module", GUARD_PATH)
 def test_a_cut_guard_module_never_allows_a_refused_action(world, module, chunk):
     text = (SRC / f"{module}.py").read_text()
     good, bad = _cuts(text)
-    for length in bad:  # these fail on import, before any decision
+    for length in bad[chunk::CHUNKS]:  # these fail on import, before any decision
         with pytest.raises(SyntaxError):
             compile(text[:length], "cut", "exec")
     sample = bad[::NON_COMPILING_SAMPLE]
