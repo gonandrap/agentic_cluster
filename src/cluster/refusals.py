@@ -38,6 +38,16 @@ HINT = ("a resume cannot clear this refusal: every start of this order meets it 
         " Change the repository, or push the order again with another vendor")
 
 
+#: The longest detail kept; a longer one is cut and ends in an ellipsis, so the cut shows
+DETAIL_MAX = 300
+
+
+def clip(detail: str | None) -> str:
+    """`detail` within DETAIL_MAX characters; a cut one ends in "…", never mid-word unmarked"""
+    text = detail or ""
+    return text if len(text) <= DETAIL_MAX else text[:DETAIL_MAX - 1].rstrip() + "…"
+
+
 def permanent(code: str | None) -> bool:
     return code in PERMANENT
 
@@ -62,7 +72,7 @@ def record_in(conn: sqlite3.Connection, order_id: str, rule: str, detail: str,
     o = order_row(conn, order_id)
     if o["state"] in machines.CLUSTER.terminal:
         return None
-    rec = {"rule": rule, "detail": (detail or "")[:300], "at": now, "hint": HINT}
+    rec = {"rule": rule, "detail": clip(detail), "at": now, "hint": HINT}
     qs.put(conn, key(order_id), rec)
     if o["state"] == "starting":
         machines.move_order(conn, order_id, "starting", "failed", reason=REASON, now=now,
