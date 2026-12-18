@@ -496,7 +496,7 @@ A repository that tracks one carries customization agy would run as the project'
 path, before any session exists. The holder's check stays for a root that arrives later.
 
 A task that must change another vendor's skills cannot run on agy: the files are not on disk
-in its trees and `vendor_config` refuses creating them. Every session runs on the order's
+in its trees and the guard refuses writing under them (`foreign_root`). Every session runs on the order's
 vendor, with no per-task vendor. So the lead asks the client to run that change on an order
 whose vendor owns the root (a Claude order for `.claude/skills`). It never lets an agy worker
 drop the change silently.

@@ -50,9 +50,9 @@ def test_the_hidden_roots_are_every_vendors_session_roots_less_agys_own():
 
 def test_the_hidden_roots_follow_the_facts_not_a_list(monkeypatch):
     facts = dict(harness.VENDOR_FACTS)
-    facts["other"] = harness.VendorFacts(cli="other", tree_roots=(".other/skills",),
-                                         session_roots=(".other/skills",),
-                                         own_roots=(".other/skills",))
+    facts["other"] = harness.VendorFacts(cli="other", home_dirs=(".other",),
+                                         tree_roots=(".other/skills",),
+                                         session_roots=(".other/skills",))
     monkeypatch.setattr(harness, "VENDOR_FACTS", facts)
     assert harness.hidden_roots("agy") == (".claude/skills", ".cursor/skills",
                                            ".other/skills")

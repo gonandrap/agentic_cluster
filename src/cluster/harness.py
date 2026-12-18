@@ -797,16 +797,21 @@ class VendorFacts:
     #: holding one (agy: `vendor_files_in_tree`), so its trees leave out those it does not
     #: own (`hidden_roots`)
     session_roots: tuple[str, ...] = ()
-    #: `session_roots` that are this CLI's own customization all the same (agy:
-    #: `.gemini/skills`): refused in its trees as its other `tree_roots` are, never hidden
-    #: from them (`hidden_roots`)
-    own_roots: tuple[str, ...] = ()
     #: Where the CLI saves the whole output of a tool call it cut short in the conversation:
     #: a regex, matched whole, of a path relative to the session's own state dir
     #: (`<cluster home>/<state_dirs[0]>/<cluster id>/<session id>/`). The one read under
     #: `vendor_dir` a session of this CLI gets: Read only, of its own such file, exactly
     #: (`guards.own_output`)
     saved_output: str = ""
+
+    @property
+    def own_roots(self) -> tuple[str, ...]:
+        """`tree_roots` the CLI loads as the project's own customizations: the ones no other
+        vendor owns too (not in `session_roots`), and the `session_roots` under one of its
+        own `home_dirs` (agy: `.agents`, `.agent`, `_agents`, `_agent`, `.gemini/skills`). A
+        repository that tracks one cannot run on the CLI (`pushtree`)"""
+        return tuple(r for r in self.tree_roots
+                     if r not in self.session_roots or r.partition("/")[0] in self.home_dirs)
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
@@ -823,7 +828,6 @@ VENDOR_FACTS = {
                        text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
                                   ("make", ("",))),
                        session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills"),
-                       own_roots=(".gemini/skills",),
                        # "The tool's output was truncated ... You can find the full output
                        # in a file at file://<this>" (agy 1.5.27, 1.5.28; docs/vendors.md 4.4)
                        saved_output=(r"gemini/antigravity-cli/brain/[0-9a-f]{8}-[0-9a-f]{4}-"
@@ -841,17 +845,27 @@ VENDOR_FACTS = {
                                     ("make", ("",)))),
 }
 
+def foreign_roots(vendor: str) -> tuple[str, ...]:
+    """The `session_roots` of `vendor` it does not own: those under no directory of its own
+    (`home_dirs`). agy: `.claude/skills`, `.cursor/skills` (not `.gemini/skills`). Kept from
+    its trees and refused to its sessions: a task that must change one runs on a vendor that
+    owns it, never on this one"""
+    f = VENDOR_FACTS.get(vendor)
+    if f is None:
+        return ()
+    return tuple(r for r in f.session_roots if r.split("/")[0] not in f.home_dirs)
+
+
 def hidden_roots(vendor: str | None) -> tuple[str, ...]:
     """The roots left out of the working tree of every tree `vendor`'s sessions run in (the
     clone and each task worktree, `sparse.apply`): every vendor's `session_roots` that are not
-    `vendor`'s own (`tree_roots` outside its `session_roots`, and its `own_roots`). Only a
-    vendor whose sessions are refused such roots hides any (agy: `.claude/skills`,
-    `.cursor/skills`); the others, and a vendor with no facts here, none (docs/vendors.md
-    4.4)"""
+    `vendor`'s own (`VendorFacts.own_roots`). Only a vendor whose sessions are refused such
+    roots hides any (agy: `.claude/skills`, `.cursor/skills`, as `foreign_roots`); the
+    others, and a vendor with no facts here, none (docs/vendors.md 4.4)"""
     f = VENDOR_FACTS.get(vendor or "")
     if f is None or not f.session_roots:
         return ()
-    own = {r for r in f.tree_roots if r not in f.session_roots} | set(f.own_roots)
+    own = set(f.own_roots)
     return tuple(dict.fromkeys(r for g in VENDOR_FACTS.values() for r in g.session_roots
                                if r not in own))
 

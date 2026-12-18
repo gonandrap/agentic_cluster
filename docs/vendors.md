@@ -485,7 +485,7 @@ request it cannot translate.
   control for a root that arrives later.
 
 agy cannot change another vendor's skills: they are not on disk in its trees, and its
-guard refuses creating them (`vendor_config`, 4.5). There is no per-task vendor: every
+guard refuses writing under them (`foreign_root`, 4.5). There is no per-task vendor: every
 session runs on the order's vendor. So the lead does not give an agy order such a task. It
 asks the client to run that change on an order whose vendor owns the root (a Claude order
 for `.claude/skills`), and an agy worker never makes the change with the files hidden, nor
