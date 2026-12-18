@@ -238,7 +238,7 @@ def scan_claude(names: tuple[str, ...] = tuple(KINDS)
                     for a in (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")]
             if not argv or not _is_claude(argv[0]):
                 continue
-            unit = own_unit((proc / "cgroup").read_text())
+            unit = own_systemd_unit((proc / "cgroup").read_text())
         except (FileNotFoundError, ProcessLookupError):
             continue  # gone since the listing
         except OSError:
