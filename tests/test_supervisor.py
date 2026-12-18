@@ -856,3 +856,13 @@ def test_a_lead_replacement_refused_for_good_pauses_the_order_as_final(w, monkey
     w.client("cancel", ORDER)  # what the client can do with it
     w.tick()
     assert w.order()["state"] == "cancelled"
+
+
+def test_a_long_refusal_detail_is_cut_with_a_visible_ellipsis():
+    """The vendor message can pass the record's bound: the cut shows, it does not read as text"""
+    assert refusals.clip(None) == ""
+    exact = "x" * refusals.DETAIL_MAX
+    assert refusals.clip(exact) == exact
+    cut = refusals.clip("a" * 290 + " (remove it, then resume)")
+    assert len(cut) <= refusals.DETAIL_MAX and cut.endswith("…")
+    assert cut.startswith("a" * 290)
