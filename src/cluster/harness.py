@@ -794,7 +794,8 @@ class VendorFacts:
     text_args: tuple[tuple[str, tuple[str, ...]], ...] = ()
     #: `tree_roots` other vendors own too (`.claude/skills`): refused to this CLI's own
     #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
-    #: holding one (agy: `vendor_files_in_tree`)
+    #: holding one (agy: `vendor_files_in_tree`), so its trees leave out those it does not
+    #: own (`hidden_roots`)
     session_roots: tuple[str, ...] = ()
     #: Where the CLI saves the whole output of a tool call it cut short in the conversation:
     #: a regex, matched whole, of a path relative to the session's own state dir
@@ -853,6 +854,20 @@ def foreign_roots(vendor: str) -> tuple[str, ...]:
     if f is None:
         return ()
     return tuple(r for r in f.session_roots if r.split("/")[0] not in f.home_dirs)
+
+
+def hidden_roots(vendor: str | None) -> tuple[str, ...]:
+    """The roots left out of the working tree of every tree `vendor`'s sessions run in (the
+    clone and each task worktree, `sparse.apply`): every vendor's `session_roots` that are not
+    `vendor`'s own (`VendorFacts.own_roots`). Only a vendor whose sessions are refused such
+    roots hides any (agy: `.claude/skills`, `.cursor/skills`, as `foreign_roots`); the
+    others, and a vendor with no facts here, none (docs/vendors.md 4.4)"""
+    f = VENDOR_FACTS.get(vendor or "")
+    if f is None or not f.session_roots:
+        return ()
+    own = set(f.own_roots)
+    return tuple(dict.fromkeys(r for g in VENDOR_FACTS.values() for r in g.session_roots
+                               if r not in own))
 
 
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'

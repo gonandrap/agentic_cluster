@@ -748,14 +748,16 @@ def test_subcluster_agy_order_waits_for_background_subcluster_probe_and_starts(
 # -- a start refusal no resume clears (issue #163, item 4)
 
 
-def _tracking_a_claude_skill(w: AgyWorld) -> None:
-    """The repository tracks another vendor's skill root at its top level, which agy would
-    load: the holder refuses every tree of it (`vendor_files_in_tree`)"""
-    commit_to(w.bare, DEFAULT, ".claude/skills/x/SKILL.md", "---\nname: x\n---\n")
+def _tracking_an_agy_skill(w: AgyWorld) -> None:
+    """The repository tracks one of agy's own roots at its top level, which agy would load:
+    the holder refuses every tree of it (`vendor_files_in_tree`). The push check that
+    refuses it first (`pushtree`) is skipped here: the suite's repository source cannot be
+    fetched. Another vendor's root would not do: agy trees hide those (`sparse`)"""
+    commit_to(w.bare, DEFAULT, ".agents/skills/x/SKILL.md", "---\nname: x\n---\n")
 
 
 def test_a_start_refused_for_good_fails_the_order_after_one_lost_lead(w):
-    _tracking_a_claude_skill(w)
+    _tracking_an_agy_skill(w)
     w.push("o-1", "--vendor", "agy")
     w.until(lambda: w.order()["state"] == "failed", green=False)
     o = w.order()
@@ -766,18 +768,18 @@ def test_a_start_refused_for_good_fails_the_order_after_one_lost_lead(w):
     assert w.fake.calls("initialize") == []  # refused before agy ever ran
     [failed] = [e for e in w.events("cluster_state") if e.get("to") == "failed"]
     assert failed["rule"] == "vendor_files_in_tree" and failed["final"] is True
-    assert ".claude/skills" in failed["detail"] and failed["hint"] == refusals.HINT
+    assert ".agents" in failed["detail"] and failed["hint"] == refusals.HINT
     # the client sees the rule and the message as final
     code, st = w.cli("status", "--order", "o-1", "--json")
     assert code == 0, st
     [c] = st["projects"]["p"]["clusters"]
     assert c["state"] == "failed" and c["reason"] == refusals.REASON
     assert c["refused"]["rule"] == "vendor_files_in_tree" and c["refused"]["final"] is True
-    assert ".claude/skills" in c["refused"]["detail"]
+    assert ".agents" in c["refused"]["detail"]
     # a resume spawns nothing: it reports the final reason instead
     code, out = w.cli("resume", "o-1", "--command-id", "c-resume", "--json")
     assert code != 0 and out["error"] == refusals.REASON, out
-    assert out["rule"] == "vendor_files_in_tree" and ".claude/skills" in out["detail"]
+    assert out["rule"] == "vendor_files_in_tree" and ".agents" in out["detail"]
     assert out["final"] is True
     for _ in range(3):
         w.tick()

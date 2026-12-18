@@ -115,9 +115,9 @@ The holder:
     call's result (late ones too) and at the end of every turn: a root can arrive by a route no
     command line shows (`tar -x`, `unzip`, a checkout, `git stash pop`, a merge), and for
     those this check is the control (the guard's `vendor_config` refuses the obvious forms
-    only). A root made by a call ends agy before its next call. A
-    repository that tracks one cannot run on agy: there is no allowance; removing it and
-    resuming the order is the way out. (AGENTS.md and GEMINI.md are instructions
+    only). A root made by a call ends agy before its next call. Other vendors' roots a
+    repository tracks are not on disk in an agy order's trees (sparse checkouts, 4.4); one of
+    agy's own is refused at `cluster push` (4.4), with no allowance. (AGENTS.md and GEMINI.md are instructions
     agy loads as Claude loads CLAUDE.md: not refused, and a session may write them.)
   - The installed version must have a passing self-test verdict for this guard (4.6), read
     only (the holder never runs the self-test), and `initialize` must report that
@@ -461,6 +461,36 @@ translates only `run_command`, the three file tools, `manage_task` (`list`, `sta
 `update_steps`; the hook denies every other tool by name, and the holder rejects any permission
 request it cannot translate.
 
+**Roots in the trees agy runs in.** The roots agy would load fall in two kinds.
+
+- *Other vendors' roots* (`.claude/skills`, `.cursor/skills` today) are hidden. They are the
+  roots in any vendor's `VendorFacts.session_roots` that agy does not own
+  (`harness.hidden_roots`), never a list of their own. A Claude project tracks
+  `.claude/skills` as ordinary content. So in an agy order the clone and every task worktree
+  are sparse checkouts without these roots (`cluster.sparse`: non-cone patterns, case-folded,
+  in each tree's own `info/sparse-checkout`). The patterns are set before the first checkout
+  and before the holder's first tree check. They are set again at each worktree's creation
+  and at each lead refresh (`cluster sync`, an integration), and checkouts and merges keep
+  them. The files stay in the index and in git as they are. Nothing deletes them, and they
+  are not listed in `.gitignore` or `info/exclude`. A worker's `git add -A`, `commit -a`,
+  merge or rebase leaves them untouched, so its PR never changes them. The holder's check
+  (4.1) is unchanged: at start, before each prompt, after each tool call and at each turn's
+  end it passes because they are not on disk. The supervisor's own `_sync` and `_verify`
+  trees get all files. A Claude or codex order's trees are never sparse, and its sessions
+  see and edit these roots.
+- *agy's own roots* (`.agents`, `.agent`, `_agents`, `_agent`, `.gemini/skills`) stay a real
+  refusal: a repository that tracks one has customization agy would run as the project's own.
+  `cluster push --vendor agy` refuses such a repository with `vendor_files_in_tree` (exit
+  code 1), naming the path, before any session is spawned. The holder's check stays as the
+  control for a root that arrives later.
+
+agy cannot change another vendor's skills: they are not on disk in its trees, and its
+guard refuses writing under them (`foreign_root`, 4.5). There is no per-task vendor: every
+session runs on the order's vendor. So the lead does not give an agy order such a task. It
+asks the client to run that change on an order whose vendor owns the root (a Claude order
+for `.claude/skills`), and an agy worker never makes the change with the files hidden, nor
+silently drops it.
+
 ### 4.5 The guard
 
 Every session gets these rules, whatever its own vendor. Each registered adapter declares its
@@ -561,8 +591,8 @@ allowed. Any other variable is unknown where a path is judged (OPAQUE), never em
 and so where it resolves the CLI, or an executable in `/opt/homebrew/bin`, `/usr/local/bin`,
 `~/.local/bin`, `~/bin`), or an agy session. The skill roots other vendors own too (`.claude/skills`, `.gemini/skills`,
 `.cursor/skills`, `VendorFacts.session_roots`) are `vendor_config` to agy sessions only: a
-Claude session may edit a repository's skills. A repository that tracks one cannot run agy
-sessions: the holder refuses the tree (`vendor_files_in_tree`). On 1.5.27 the probe saw agy
+Claude session may edit a repository's skills. A repository that tracks one runs agy
+sessions with it hidden from their trees, never committed away (4.4). On 1.5.27 the probe saw agy
 load none of the three, with `--include-default-customizations` true or false (4.4); they are
 listed because the binary names them as roots, so a later release may load them. A Claude-only install refuses neither, as on
 main. Its trees stay safe for a later agy: the holder refuses a tree with a root at start
