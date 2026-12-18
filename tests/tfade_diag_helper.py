@@ -1,5 +1,10 @@
 """Temporary diagnostic (t-fade8460): why an exec of a flipping symlink prints nothing"""
-import os, subprocess, sys, tempfile, threading
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 
@@ -21,7 +26,8 @@ def run(mode, n, base):
         e.parent.mkdir()
         body = f"#!/bin/sh\necho {v}\n"
         if "diag" in mode:
-            body += 'echo "argv0=$0" >&2\nfor f in /proc/$$/fd/*; do echo "$f -> $(readlink $f)" >&2; done\n'
+            body += ('echo "argv0=$0" >&2\n'
+                     'for f in /proc/$$/fd/*; do echo "$f -> $(readlink $f)" >&2; done\n')
         e.write_text(body)
         e.chmod(0o755)
         entries.append(str(e))
@@ -36,7 +42,8 @@ def run(mode, n, base):
             k += 1
             argv = [str(link)]
             if "strace" in mode:
-                argv = ["strace", "-f", "-tt", "-e", "trace=execve,openat,open,read,readlink,newfstatat,statx,fstat",
+                argv = ["strace", "-f", "-tt", "-e",
+                        "trace=execve,openat,open,read,readlink,newfstatat,statx,fstat",
                         "-o", str(d / f"st-{k}"), str(link)]
             p = subprocess.run(argv, capture_output=True, text=True)
             seen.append((k, p.returncode, p.stdout.strip(), p.stderr.strip()))
@@ -47,7 +54,9 @@ def run(mode, n, base):
     t.start()
     i = 0
     while len(seen) < n:
-        if "static" not in mode:
+        if "static" in mode:
+            time.sleep(0.001)
+        else:
             point(str(link), entries[(i + 1) % 2])
         i += 1
     stop.set()
