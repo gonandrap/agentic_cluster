@@ -25,6 +25,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime
 from typing import Any
 
 from . import harness, interrupt
@@ -293,6 +294,24 @@ def required_checks(rollup: list[dict[str, Any]] | None, names: Sequence[str]
     failing = [n for n in names if states.get(n) == "fail"]
     waiting = [n for n in names if states.get(n) != "pass" and n not in failing]
     return ("red" if failing else "pending" if waiting else "green"), failing, waiting
+
+
+def _epoch(stamp: Any) -> float | None:
+    """An ISO-8601 time from GitHub (`2026-12-17T10:00:00Z`) as epoch seconds, else None"""
+    if not isinstance(stamp, str) or not stamp or stamp.startswith("0001-"):
+        return None
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def check_times(rollup: list[dict[str, Any]] | None) -> tuple[float | None, float | None]:
+    """(earliest `startedAt`, latest `completedAt`) of `statusCheckRollup` as epoch seconds,
+    None where no entry carries a readable one"""
+    starts = [t for t in (_epoch(i.get("startedAt")) for i in rollup or []) if t is not None]
+    ends = [t for t in (_epoch(i.get("completedAt")) for i in rollup or []) if t is not None]
+    return (min(starts) if starts else None), (max(ends) if ends else None)
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)

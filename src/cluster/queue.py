@@ -22,14 +22,19 @@ Internal PRs (task branch -> `cluster/<id>`) merge without the client:
 - **CI** on the exact head SHA: every `ci_check` green (or skipped/neutral) in that head's
   status rollup, and, only if the order opted in, `test_cmd` green in `wt/_verify` (detached,
   credentials stripped, polled by later ticks). A check not reported is not green. Past
-  `ci_timeout`: the PR is paused (`ci_timeout`, the lead told once), not sent to repair. A
-  required check with no run at all `ci_absent_minutes` after the head was first seen is told
-  apart from a pending one: `ci_not_reported`, the lead told once, the client asked once per PR,
-  head and check. Only the exact answer `skip-check` skips (anything else is `wait`), and only
-  that check on that PR at that head while it has no run: a run that appears is honoured (red
-  blocks), a new head is asked again, and a skip that would leave no required check green on
-  the head is refused. A head whose commit message carries a CI-skip marker (`[skip ci]` ...)
-  is red at once, never a question.
+  `ci_timeout`: the PR is paused (`ci_timeout`, the lead told once, the text saying how long
+  the run really went and what still ran), not sent to repair. A required check not reported
+  while any other check of the head is queued or in progress is CI running, not missing (an
+  aggregate `needs:` job appears only once its jobs finish): the wait names the jobs still
+  running and how long the run has gone. A required check with no run at all
+  `ci_absent_minutes` after the head was first seen with no check of any kind, or after every
+  other check of the head finished, is told apart: `ci_not_reported`, the elapsed time in its
+  text, the lead told once, the client asked once per PR, head and check. Only the exact
+  answer `skip-check` skips (anything else is `wait`), and only that check on that PR at that
+  head while it has no run: a run that appears is honoured (red blocks), a new head is asked
+  again, and a skip that would leave no required check green on the head is refused. A head
+  whose commit message carries a CI-skip marker (`[skip ci]` ...) is red at once, never a
+  question.
 - **Review**: a fresh reviewer per take, its verdict read from `prs.review_state` and bound to
   the head it was given (`queue/<id>/review/<pr>`). A later head keeps the verdict only if it
   is that head plus the queue's own syncs: merge commits whose first parent is the reviewed
@@ -897,6 +902,7 @@ def _ci_state(ctx: Ctx, number: int, view: dict[str, Any], row: sqlite3.Row,
         _set_pr(ctx, number, verified_sha=head, head_sha=head, ci_state="pending",
                 test_state="pending" if test_cmd else None,
                 ci_deadline=ctx.now + 60.0 * int(order["ci_timeout_min"]))
+        qs.store(ctx.conn, _ci_run_key(ctx, number), None)  # a new head or deadline: a new run
         row = _pr_row(ctx, number) or row
     states = ghcmd.check_states(view.get("statusCheckRollup"))
     # a skip covers only "no run exists": a run that appears is honoured, red included
@@ -930,26 +936,44 @@ def _ci_state(ctx: Ctx, number: int, view: dict[str, Any], row: sqlite3.Row,
             return ("red" if test_state == "red" else "timeout"), (
                 f"test command {test_state} on {qs.short(head)}:\n{tail}")
     if status == "pending":
+        # the head was first seen when its deadline was set (a resume shifts both alike)
+        seen = float(row["ci_deadline"] or ctx.now) - 60.0 * int(order["ci_timeout_min"])
+        run = _ci_run(ctx, number, head, view, states, seen)
+        absent = [n for n in waiting if n not in states]
+        running = sorted(n for n, s in states.items() if s == "pending")
         if ctx.now > float(row["ci_deadline"] or ctx.now):
             _set_pr(ctx, number, ci_state="timeout")
             return "timeout", (f"no green result within {order['ci_timeout_min']} min on "
-                               f"{qs.short(head)} for: {', '.join(waiting)}")
-        absent = [n for n in waiting if n not in states]
-        # the head was first seen when its deadline was set (a resume shifts both alike)
-        seen = float(row["ci_deadline"] or ctx.now) - 60.0 * int(order["ci_timeout_min"])
+                               f"{qs.short(head)} for: {', '.join(waiting)}; "
+                               + _ci_progress(ctx, run, seen, states, running, absent))
+        if running:
+            # a required check that is not reported while others of the head are queued or
+            # in progress has not "never started": an aggregate job (`needs:`) appears only
+            # once the jobs it waits on finish
+            later = f"; not reported yet: {', '.join(absent)}" if absent else ""
+            return "pending", (f"CI running on {qs.short(head)} for "
+                               f"{_mins(ctx.now - run['start'])} min: still running: "
+                               f"{', '.join(running)}{later}")
         minutes = ci_absent_minutes(ctx.conn, ctx.order_id)
-        if absent and ctx.now - seen >= 60.0 * minutes:
-            _ci_not_reported(ctx, number, head, absent, minutes)
+        # no check at all since the head was seen, or every other check finished and the
+        # required one still never appeared: measured from when that became true
+        since = seen if not states else max(seen, float(run["idle"]))
+        if absent and ctx.now - since >= 60.0 * minutes:
+            why = (f"no check of any kind has reported on it in {_mins(ctx.now - seen)} min"
+                   if not states else
+                   f"every other check on it finished ({', '.join(sorted(states))}) "
+                   f"{_mins(ctx.now - float(run['idle']))} min ago and it never appeared")
+            _ci_not_reported(ctx, number, head, absent, why)
             return "pending", (f"CI on {qs.short(head)}: required check never started: "
-                               f"{', '.join(absent)} (the client was asked)")
+                               f"{', '.join(absent)}: {why} (the client was asked)")
         return "pending", f"CI on {qs.short(head)}: waiting for {', '.join(waiting)}"
     _set_pr(ctx, number, ci_state="green")
     return "green", ""
 
 
-def _ci_not_reported(ctx: Ctx, number: int, head: str, absent: list[str],
-                     minutes: float) -> None:
-    """Once per PR, head and check: `ci_not_reported`, the lead told, the client asked"""
+def _ci_not_reported(ctx: Ctx, number: int, head: str, absent: list[str], why: str) -> None:
+    """Once per PR, head and check: `ci_not_reported`, the lead told, the client asked. `why`
+    says what was seen on the head and for how long"""
     conn = ctx.conn
     task = conn.execute("SELECT task_id FROM tasks WHERE order_id = ? AND pr = ?",
                         (ctx.order_id, number)).fetchone()
@@ -961,7 +985,7 @@ def _ci_not_reported(ctx: Ctx, number: int, head: str, absent: list[str],
             if qs.get(conn, k):
                 continue
             text = (f"Required check {name!r} never started on PR #{number} (head "
-                    f"{qs.short(head)}, {minutes:g} min): path filters or workflow triggers? "
+                    f"{qs.short(head)}): {why}. Path filters or workflow triggers? "
                     f"Answer `wait` to keep waiting for it (up to the {timeout}-min CI timeout),"
                     f" or `skip-check` to merge PR #{number} at this head without it (refused "
                     "unless another required check passed on it; a run that appears still "
@@ -974,10 +998,62 @@ def _ci_not_reported(ctx: Ctx, number: int, head: str, absent: list[str],
                                     task_id=task_id)
             qs.tell(conn, ctx.order_id,
                     f"PR #{number}{f' (task {task_id})' if task_id else ''}: required check "
-                    f"{name!r} never started on {qs.short(head)} after {minutes:g} min. The "
-                    f"client was asked ({qid}: wait or skip-check); do not wait on it silently.",
+                    f"{name!r} never started on {qs.short(head)}: {why}. The client was "
+                    f"asked ({qid}: wait or skip-check); do not wait on it silently.",
                     ctx.now)
         ctx.did(f"PR #{number}: ci_not_reported {name}")
+
+
+def _mins(seconds: float) -> str:
+    return f"{max(0.0, seconds) / 60.0:.0f}"
+
+
+def _ci_run_key(ctx: Ctx, number: int) -> str:
+    return qs.key(ctx.order_id, f"ci_run/{number}")
+
+
+def _ci_run(ctx: Ctx, number: int, head: str, view: dict[str, Any], states: dict[str, str],
+            seen: float) -> dict[str, Any]:
+    """The CI run on `head` as the queue saw it: {sha, start, idle}. `start`: when its first
+    check appeared (GitHub's earliest `startedAt` if earlier and readable, else the first tick
+    that saw a check; `seen` while none did). `idle`: since when no check of the head is
+    queued or in progress while some are reported (GitHub's latest `completedAt` if readable),
+    None while any runs. Written only when one of them changes"""
+    k = _ci_run_key(ctx, number)
+    stored = qs.get(ctx.conn, k)
+    rec = (stored if stored and stored.get("sha") == head
+           else {"sha": head, "start": None, "idle": None})
+    began, ended = ghcmd.check_times(view.get("statusCheckRollup"))
+    began = began if began is not None and seen - 86400.0 <= began <= ctx.now else None
+    ended = ended if ended is not None and seen - 86400.0 <= ended <= ctx.now else None
+    new = dict(rec)
+    if states and new["start"] is None:
+        new["start"] = ctx.now if began is None else min(ctx.now, began)
+    elif states and began is not None and began < float(new["start"]):
+        new["start"] = began
+    running = any(s == "pending" for s in states.values())
+    if not states or running:
+        new["idle"] = None
+    elif new["idle"] is None:
+        new["idle"] = ctx.now if ended is None else min(ctx.now, ended)
+    if new != stored:
+        qs.store(ctx.conn, k, new)
+    return new | {"start": seen if new["start"] is None else float(new["start"])}
+
+
+def _ci_progress(ctx: Ctx, run: dict[str, Any], seen: float, states: dict[str, str],
+                 running: list[str], absent: list[str]) -> str:
+    """What the head's CI really did, for the timeout text"""
+    if running:
+        return (f"CI has been running for {_mins(ctx.now - run['start'])} min, still running: "
+                f"{', '.join(running)}")
+    if not states:
+        return f"no check of any kind reported on it in {_mins(ctx.now - seen)} min"
+    idle = float(run["idle"] if run["idle"] is not None else ctx.now)
+    gone = (f"; {', '.join(absent)} never reported in the {_mins(ctx.now - idle)} min since"
+            if absent else "")
+    return (f"every reported check finished, {_mins(idle - run['start'])} min after the run "
+            f"began{gone}")
 
 
 def _ci_answers(ctx: Ctx) -> None:
