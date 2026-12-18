@@ -650,12 +650,15 @@ class Holder(holder.Base):
         self.version = version
 
     def setup(self) -> None:
+        from .. import build
+
+        ver, commit = build.installed()
         s = self.spec
         # the hook's and gate 2's, alike: as the supervisor read them composing the session
         # (`guard` in the launch); a launch without them, the holder's own environment
         s["guard"] = harness.guard_inputs(
             s["guard"] if isinstance(s.get("guard"), dict) else os.environ)
-        self.save(guard=s["guard"])
+        self.save(guard=s["guard"], version=ver, commit=commit)
         # the app-server of a holder that died (SIGKILL) may still run, with its background
         # terminals: ended before verifying, rewriting CODEX_HOME or starting a second one
         if not holder.reap_child(self.d):
@@ -689,8 +692,8 @@ class Holder(holder.Base):
             if started is not None:
                 break
             time.sleep(0.1)
-        self.save(pid=os.getpid(), child_pgid=self.rpc.pgid, child_started=started,
-                  status="starting")
+        self.save(pid=os.getpid(), version=ver, commit=commit, child_pgid=self.rpc.pgid,
+                  child_started=started, status="starting")
         if started is None:
             # the holder's own child: killed and waited for (a group of the holder's own
             # zombie never empties for `reap_child`)
@@ -1351,30 +1354,48 @@ def _error_code(error: Any) -> str:
     return "start_failed"
 
 
+def _cluster_home(d: Path, spec: Mapping[str, Any]) -> Path | None:
+    raw = spec.get("cluster_home") or os.environ.get("CLUSTER_HOME")
+    if isinstance(raw, str) and raw:
+        return Path(raw)
+    resolved = d.resolve()
+    return resolved.parents[2] if len(resolved.parents) >= 3 else None
+
+
 def main(_verb: str, argv: list[str]) -> int:
     """`cluster codex-holder <dir>`"""
     if len(argv) != 1:
         print("usage: cluster codex-holder <session dir>", file=sys.stderr)
         return 2
     d = Path(argv[0])
-    if holder.take_lock(d) is None:
+    fd = holder.take_lock(d)
+    if fd is None:
         return 0  # another holder holds the session
     h = Holder(d)
     signal.signal(signal.SIGTERM, lambda *_: setattr(h, "stopping", True))
+    from .. import procs, schema
+
+    cluster_home = _cluster_home(d, h.spec)
     try:
-        h.run()
-    except Failure as e:
-        print(f"codex-holder: {e}", file=sys.stderr)
-        h.ended(e.code, e.detail)
-    except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
-        h.ended(*uncaught(e, started=h.started))
-        raise
+        with procs.running("codex-holder", cluster_home, session_dir=str(d),
+                           schema_version=schema.SCHEMA_VERSION):
+            try:
+                h.run()
+            except Failure as e:
+                print(f"codex-holder: {e}", file=sys.stderr)
+                h.ended(e.code, e.detail)
+            except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
+                h.ended(*uncaught(e, started=h.started))
+                raise
+            finally:
+                try:
+                    h.stop()
+                finally:
+                    h.save(status="stopped")
+                    (d / "stop").unlink(missing_ok=True)
     finally:
-        try:
-            h.stop()
-        finally:
-            h.save(status="stopped")
-            (d / "stop").unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            os.close(fd)
     return 0
 
 

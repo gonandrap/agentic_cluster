@@ -458,6 +458,11 @@ class Holder:
         self.config_check()
 
     def setup(self) -> None:
+        from .. import build
+
+        ver, commit = build.installed()
+        self.state["version"] = ver
+        self.state["commit"] = commit
         s = self.spec
         tree = Path(s["cwd"])
         self.roots_check()
@@ -502,8 +507,8 @@ class Holder:
             if started is not None:
                 break
             time.sleep(0.1)
-        self.save(pid=os.getpid(), agy_pgid=self.acp.p.pid, agy_started=started,
-                  status="starting")
+        self.save(pid=os.getpid(), version=ver, commit=commit, agy_pgid=self.acp.p.pid,
+                  agy_started=started, status="starting")
         if started is None:
             # the holder's own child: killed and waited for (a group of the holder's own
             # zombie never empties for `reap_agy`)
@@ -1342,6 +1347,14 @@ def _error_code(error: Any) -> str:
     return "start_failed"
 
 
+def _cluster_home(d: Path, spec: Mapping[str, Any]) -> Path | None:
+    raw = spec.get("cluster_home") or os.environ.get("CLUSTER_HOME")
+    if isinstance(raw, str) and raw:
+        return Path(raw)
+    resolved = d.resolve()
+    return resolved.parents[2] if len(resolved.parents) >= 3 else None
+
+
 def main(_verb: str, argv: list[str]) -> int:
     """`cluster agy-holder <dir>`"""
     if len(argv) != 1:
@@ -1356,25 +1369,35 @@ def main(_verb: str, argv: list[str]) -> int:
             break
         except OSError:
             if time.monotonic() >= deadline:
+                os.close(fd)
                 return 0  # another holder holds the session
             time.sleep(0.05)
     holder = Holder(d)
     signal.signal(signal.SIGTERM, lambda *_: setattr(holder, "stopping", True))
+    from .. import procs, schema
+
+    cluster_home = _cluster_home(d, holder.spec)
     try:
-        holder.run()
-    except Failure as e:
-        print(f"agy-holder: {e}", file=sys.stderr)
-        holder.ended(e.code, e.detail)
-    except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
-        holder.ended("start_failed", f"{type(e).__name__}: {e}")
-        raise
+        with procs.running("agy-holder", cluster_home, session_dir=str(d),
+                           schema_version=schema.SCHEMA_VERSION):
+            try:
+                holder.run()
+            except Failure as e:
+                print(f"agy-holder: {e}", file=sys.stderr)
+                holder.ended(e.code, e.detail)
+            except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
+                holder.ended("start_failed", f"{type(e).__name__}: {e}")
+                raise
+            finally:
+                try:
+                    holder.stop()
+                finally:
+                    holder.save(status="stopped", phase="idle", active_tool=None,
+                                active_tool_since=None, silent_recoveries=0)
+                    (d / "stop").unlink(missing_ok=True)
     finally:
-        try:
-            holder.stop()
-        finally:
-            holder.save(status="stopped", phase="idle", active_tool=None, active_tool_since=None,
-                        silent_recoveries=0)
-            (d / "stop").unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            os.close(fd)
     return 0
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
