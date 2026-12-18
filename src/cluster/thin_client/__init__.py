@@ -174,6 +174,7 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
     cfg = cfg or config_mod.Config()
     data = state.read()
     orders = data["orders"]
+    snap = state_mod.tick_view(data, state_mod.read_tick(state.dir))  # as of the last tick
 
     def keep(p: str | None, oid: str | None) -> bool:
         return ((project is None or p == project)
@@ -192,11 +193,11 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
     ready = sorted(((o.get("seq") or 0, oid, o) for oid, o in mine.items()
                     if o.get("state") == "ready"), key=lambda x: (x[0], x[1]))
     held = [{"order_id": oid, **why, "title": orders.get(oid, {}).get("title")}
-            for oid, why in (data.get("held_why") or {}).items()
+            for oid, why in snap["held_why"].items()
             if keep(why.get("project"), oid)
             and orders.get(oid, {}).get("state") in (None, "held")]
     held.sort(key=lambda x: (str(x.get("project")), x.get("position") or 0))
-    loop = state_mod.loop_view(data.get("last_tick"), cfg.tick_seconds, now)
+    loop = state_mod.loop_view(snap["last_tick"], cfg.tick_seconds, now)
     out: dict[str, Any] = {
         "ok": True,
         "questions": questions,
@@ -210,11 +211,11 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
                     for oid, o in mine.items()
                     if o.get("stalled") and o.get("state") in (
                         "starting", "running", "paused", "finishing")],
-        "releases_held": {p: r for p, r in (data.get("holds") or {}).items()
+        "releases_held": {p: r for p, r in snap["holds"].items()
                           if project is None or p == project},
         "held": held,
         "waiting": sorted(({"order_id": oid, **w}
-                           for oid, w in (data.get("waiting") or {}).items()
+                           for oid, w in snap["waiting"].items()
                            if keep(w.get("project"), oid)
                            and orders.get(oid, {}).get("state") in (None, "finishing")),
                           key=lambda x: (float(x.get("since") or 0), x["order_id"])),
