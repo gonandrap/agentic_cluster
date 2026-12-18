@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
+from pathlib import Path
 
-from cluster import db, doctor, schema
+from cluster import db, doctor, events, schema
 from cluster import queuestate as qs
 from cluster.cli import main
 
@@ -123,7 +125,6 @@ def test_expected_indexes_cover_the_schema():
 def test_doctor_flags_stale_supervisor_ui_holders_and_legacy_holder(
         cluster_home, conn, monkeypatch):
     import fcntl
-    import os
     import subprocess
     import sys
 
@@ -312,7 +313,6 @@ def test_doctor_handles_corrupt_schema_too_new_marker_without_crashing(cluster_h
 
 def test_doctor_ignores_prior_holder_log_schema_too_new_after_upgrade_and_restart(
         cluster_home, conn, monkeypatch):
-    import os
     import subprocess
     import sys
 
@@ -387,3 +387,191 @@ def test_doctor_reports_unreadable_holders_only_once(cluster_home, conn, monkeyp
     assert calls == 1
     matches = [p for p in out["problems"] if "holder processes unreadable" in p]
     assert len(matches) == 1, out["problems"]
+
+
+def _seed_healthy_ticks(conn: sqlite3.Connection, cluster_home: Path) -> None:
+    now = time.time()
+    with db.write(conn):
+        qs.put(conn, "as_of", now - 5)
+    (cluster_home / "client").mkdir(parents=True, exist_ok=True)
+    (cluster_home / "client" / "state.json").write_text(json.dumps({"last_tick": now - 2}))
+
+
+def _add_order(conn: sqlite3.Connection, order_id: str, repo: str,
+               state: str = "running") -> None:
+    now = time.time()
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO orders (order_id, cluster_id, args_hash, project, repo, kind, title,"
+            " brief, ci_timeout_min, default_branch, state, created_at, updated_at)"
+            " VALUES (?, ?, 'h', 'p', ?, 'work', 't', 'b', 45, 'main', ?, ?, ?)",
+            (order_id, f"k-{order_id}", repo, state, now, now))
+
+
+def _install_gh(tmp_path: Path, monkeypatch, body: str) -> Path:
+    bin_dir = tmp_path / "doctor-gh-bin"
+    bin_dir.mkdir(exist_ok=True)
+    exe = bin_dir / "gh"
+    exe.write_text("#!/bin/sh\n" + body + "\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return exe
+
+
+def test_doctor_reports_inaccessible_open_order_repo_and_gh_user(
+        cli, conn, cluster_home, tmp_path, monkeypatch):
+    _seed_healthy_ticks(conn, cluster_home)
+    _add_order(conn, "o-priv", "acme/private-repo", state="running")
+    monkeypatch.setenv("GH_REPO", "should-be-cleared/repo")
+    monkeypatch.setenv("CLUSTER_SESSION", "s-should-be-scrubbed")
+    env_log = tmp_path / "gh-env.log"
+    _install_gh(tmp_path, monkeypatch, f"""
+printf '%s|%s|%s|%s\\n' "${{GH_PROMPT_DISABLED:-}}" "${{NO_COLOR:-}}" \\
+  "${{GH_REPO:-}}" "${{CLUSTER_SESSION:-}}" >> '{env_log}'
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  echo "GraphQL: Could not resolve to a Repository with the name '$3'." >&2
+  exit 1
+fi
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  echo '{{"login": "wrong-account"}}'
+  exit 0
+fi
+exit 2
+""")
+    code, out = cli("doctor")
+    assert code == 0 and out["ok"] is True, out
+    assert out["gh_repos"] == [{
+        "repo": "acme/private-repo",
+        "ok": False,
+        "user": "wrong-account",
+        "error": "GraphQL: Could not resolve to a Repository with the name 'acme/private-repo'.",
+    }]
+    repo_problems = [p for p in out["problems"]
+                     if "acme/private-repo" in p and "wrong-account" in p]
+    assert len(repo_problems) == 1, out["problems"]
+    assert "acme/private-repo" in doctor.render(out) and "wrong-account" in doctor.render(out)
+    # supervisor env semantics: GH_PROMPT_DISABLED=1, NO_COLOR=1, GH_REPO/CLUSTER_* removed
+    assert env_log.read_text().splitlines() == ["1|1||", "1|1||"]
+
+
+def test_doctor_passes_when_gh_can_access_open_order_repo(
+        cli, conn, cluster_home, tmp_path, monkeypatch):
+    _seed_healthy_ticks(conn, cluster_home)
+    _add_order(conn, "o-1", "acme/visible-repo", state="running")
+    _add_order(conn, "o-2", "acme/visible-repo", state="finishing")
+    calls = tmp_path / "gh-calls.log"
+    _install_gh(tmp_path, monkeypatch, f"""
+echo "$*" >> '{calls}'
+if [ "$1" = "repo" ] && [ "$2" = "view" ] && [ "$3" = "acme/visible-repo" ]; then
+  echo '{{"nameWithOwner": "acme/visible-repo"}}'
+  exit 0
+fi
+exit 9
+""")
+    code, out = cli("doctor")
+    assert code == 0, out
+    assert out["gh_repos"] == [{
+        "repo": "acme/visible-repo",
+        "ok": True,
+        "user": None,
+        "error": None,
+    }]
+    assert out["problems"] == []
+    # distinct repos checked once; gh api user not called on pass
+    assert len(calls.read_text().splitlines()) == 1
+
+
+def test_doctor_handles_gh_api_user_failure_clearly(
+        cli, conn, cluster_home, tmp_path, monkeypatch):
+    _seed_healthy_ticks(conn, cluster_home)
+    _add_order(conn, "o-priv", "acme/private-repo", state="running")
+    _install_gh(tmp_path, monkeypatch, """
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  echo "GraphQL: Could not resolve to a Repository with the name '$3'." >&2
+  exit 1
+fi
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  echo "You are not logged into any GitHub hosts." >&2
+  exit 4
+fi
+exit 2
+""")
+    code, out = cli("doctor")
+    assert code == 0 and out["ok"] is True, out
+    assert len(out["gh_repos"]) == 1
+    entry = out["gh_repos"][0]
+    assert entry["repo"] == "acme/private-repo" and entry["ok"] is False
+    assert entry["user"] is None
+    assert "not logged into" in entry["user_error"]
+    assert any("acme/private-repo" in p and "gh user unknown" in p and "not logged into" in p
+               for p in out["problems"]), out["problems"]
+
+
+def test_doctor_ignores_terminal_orders_for_repo_checks(
+        cli, conn, cluster_home, tmp_path, monkeypatch):
+    _seed_healthy_ticks(conn, cluster_home)
+    _add_order(conn, "o-m", "acme/merged-repo", state="merged")
+    _add_order(conn, "o-c", "acme/cancelled-repo", state="cancelled")
+    _add_order(conn, "o-f", "acme/failed-repo", state="failed")
+    ran = tmp_path / "gh-ran"
+    _install_gh(tmp_path, monkeypatch, f"touch '{ran}'\nexit 1")
+    code, out = cli("doctor")
+    assert code == 0, out
+    assert out["gh_repos"] == []
+    assert out["problems"] == []
+    assert not ran.exists()
+
+
+def test_doctor_deduplicates_gh_repo_resolution_queue_errors_and_ignores_unrelated(
+        cli, conn, cluster_home, tmp_path, monkeypatch):
+    _seed_healthy_ticks(conn, cluster_home)
+    _add_order(conn, "o-open", "acme/private-repo", state="running")
+    _add_order(conn, "o-done", "acme/done-repo", state="merged")
+    _install_gh(tmp_path, monkeypatch, """
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  echo '{"nameWithOwner": "'"$3"'"}'
+  exit 0
+fi
+exit 0
+""")
+    with db.write(conn):
+        for ts in (100.0, 200.0, 300.0):
+            events.append_for_order(
+                conn, "queue_error", "o-open", ts=ts, stage="gh",
+                error="gh pr view exited 1: GraphQL: Could not resolve to a Repository with"
+                      " the name 'acme/private-repo'.")
+        # unrelated error message at stage gh
+        events.append_for_order(
+            conn, "queue_error", "o-open", ts=310.0, stage="gh",
+            error="gh pr view exited 1: HTTP 502: bad gateway")
+        # matching message at non-gh stage
+        events.append_for_order(
+            conn, "queue_error", "o-open", ts=320.0, stage="git",
+            error="Could not resolve to a Repository")
+        # matching event on a terminal order
+        events.append_for_order(
+            conn, "queue_error", "o-done", ts=330.0, stage="gh",
+            error="GraphQL: Could not resolve to a Repository with the name 'acme/done-repo'.")
+
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    path = cluster_home / "cluster.db"
+    before = _digest(path)
+
+    code, out = cli("doctor")
+    assert code == 0 and out["ok"] is True, out
+    assert out["gh_repo_errors"] == [{
+        "order_id": "o-open",
+        "repo": "acme/private-repo",
+        "count": 3,
+        "last_ts": 300.0,
+        "error": "gh pr view exited 1: GraphQL: Could not resolve to a Repository with"
+                 " the name 'acme/private-repo'.",
+    }]
+    err_problems = [p for p in out["problems"] if "Could not resolve to a Repository" in p]
+    assert len(err_problems) == 1, out["problems"]
+    assert "o-open" in err_problems[0] and "acme/private-repo" in err_problems[0]
+    assert not any("502" in p or "o-done" in p for p in out["problems"])
+
+    # strictly read-only
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert _digest(path) == before

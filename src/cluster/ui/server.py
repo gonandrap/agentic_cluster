@@ -171,12 +171,37 @@ def _port(value: str) -> int:
     return n
 
 
+def _unit_main(argv: list[str]) -> int:
+    p = _Args(prog="cluster ui unit",
+              description="print a systemd user unit (or --launchd plist) for the status page")
+    p.add_argument("--port", type=_port, default=None,
+                   help="pass --port N in the unit (default: omit --port, server uses 8790)")
+    p.add_argument("--launchd", action="store_true",
+                   help="print a macOS LaunchAgent plist instead of a systemd unit")
+    p.add_argument("--json", action="store_true", help="print the unit as one JSON object")
+    try:
+        a = p.parse_args(argv)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": "bad_args", "detail": str(exc),
+                          "contract": CONTRACT}))
+        return 2
+    except SystemExit as exc:  # --help
+        return int(exc.code or 0)
+    text = (units.launchd_plist(units.UI, port=a.port) if a.launchd
+            else units.unit_text(units.UI, port=a.port))
+    if a.json:
+        print(json.dumps({"ok": True, "contract": CONTRACT, "unit": text}, sort_keys=True))
+    else:
+        print(text, end="")
+    return 0
+
+
 def main(verb: str, argv: list[str]) -> int:
     """`cluster ui [--port N] [--host 127.0.0.1] [--json]`: serve until interrupted
-    (Ctrl-C, SIGTERM); `cluster ui unit` prints a systemd user unit for it"""
-    if argv == ["unit"]:
-        print(units.unit_text(units.UI), end="")
-        return 0
+    (Ctrl-C, SIGTERM); `cluster ui unit [--port N] [--launchd] [--json]` prints a systemd
+    user unit or macOS LaunchAgent plist for it"""
+    if argv[:1] == ["unit"]:
+        return _unit_main(argv[1:])
     p = _Args(prog="cluster ui", description="the local, read-only status page")
     p.add_argument("--port", type=_port, default=DEFAULT_PORT, help="0: any free port")
     p.add_argument("--host", default=DEFAULT_HOST, help="a loopback address only")

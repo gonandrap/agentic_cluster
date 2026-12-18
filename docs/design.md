@@ -806,7 +806,12 @@ no free-form options field); 0 turns a limit off.
 
 **The hook path never fails open.** At start the supervisor resolves `cluster` to an absolute,
 executable path (the running one, else `PATH`) and writes that path into every hook command; the
-unit carries it and the `PATH` captured when the unit was printed, nothing else. Before anything
+unit carries it, `CLUSTER_HOME`, the `PATH` captured when the unit was printed, and — when set
+and non-empty in the caller's environment — the non-secret identity allowlist (`GH_CONFIG_DIR`,
+`CLAUDE_CONFIG_DIR`, `GH_HOST`) so machines with multiple GitHub or Claude identities run the
+service under the intended config directories/host instead of silently using the default identity.
+Nothing else of the environment is written: secrets such as `GH_TOKEN` and `GITHUB_TOKEN`, and any
+unlisted variable, never land in a unit file. Before anything
 is spawned it runs the composed PreToolUse hook command twice in a throwaway home: a harmless
 call must exit 0, a push to the default branch must exit 2; else it refuses to run. The
 PreToolUse command itself fails closed: any exit but the hook's own 0 and 2 (126/127 above all:
@@ -829,8 +834,17 @@ its steps, gives the queue threads in flight `stop_grace_s` (20 s) and exits 0; 
 crash-safe, so the next start picks up where it stopped. The units (`cluster supervisor unit`,
 `cluster client unit`, `cluster ui unit`) set `KillMode=mixed`: systemd sends SIGTERM to the main
 process only, and SIGKILL to what is left of the unit only after the main process exited or
-`TimeoutStopSec` (180 s for the supervisor, 90 s for the client loop) ran out. Under the default
-`KillMode=control-group` every child got SIGTERM at once and died mid-step.
+`TimeoutStopSec` (180 s for the supervisor, 90 s for the client loop, 15 s for the UI) ran out.
+Under the default `KillMode=control-group` every child got SIGTERM at once and died mid-step.
+With `--launchd`, each unit verb renders a macOS LaunchAgent XML plist instead (rendering only:
+no `launchctl` calls and no directories or files created) with `Label`
+`com.cluster.<home-hash>.{supervisor,client,ui}` (8-char sha256 of resolved `$CLUSTER_HOME`),
+`ProgramArguments`, `EnvironmentVariables` (`CLUSTER_HOME`, `PATH`, and any non-empty variable on
+`units.IDENTITY_ENV`), `RunAtLoad = true`,
+`KeepAlive = true` for supervisor and client (`{SuccessfulExit: false}` for ui),
+`ThrottleInterval = 5`, `ExitTimeOut` matching `TimeoutStopSec` (180 / 90 / 15 s), and
+`StandardOutPath` / `StandardErrorPath` under `$CLUSTER_HOME/logs/` (`<unit>.out.log`,
+`<unit>.err.log`). All three unit verbs accept `--json`.
 
 **A child that did not finish is never a verdict.** A `git` or `gh` killed by a signal (exit −N,
 or 130/137/143 through a shell) or by its time limit (124) said nothing about the repository or
@@ -1576,8 +1590,8 @@ disables this hold), it releases the oldest `held` order, so releases never race
 do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
-through `cluster inbox` and `cluster answer`. `client run` runs under its own user unit
-(`cluster client unit`, `KillMode=mixed`, `Restart=on-failure`); on SIGTERM it finishes the
+through `cluster inbox` and `cluster answer`. `client run` runs under its own user unit (`cluster client unit [--launchd] [--json]`, systemd
+`KillMode=mixed`, `Restart=on-failure`, or LaunchAgent plist); on SIGTERM it finishes the
 tick's step in flight, starts no later step and exits 0 (3.2 "A graceful stop").
 
 ## 5. The UI
@@ -1585,8 +1599,11 @@ tick's step in flight, starts no later step and exits 0 (3.2 "A graceful stop").
 `cluster ui [--port 8790] [--host 127.0.0.1]`: binds 127.0.0.1 (`--host` takes loopback addresses
 only); answers 421 unless `Host` is `127.0.0.1:<port>`, `localhost:<port>` or the bound address;
 GET only; renders `status` (2.5), each session's start context and last wake beside its target,
-and "as of". `cluster ui unit` prints a user unit for it; a ui left running after an install
-keeps the old code, which `cluster doctor` reports (3.2 "Which code runs").
+and "as of". `cluster ui unit [--port N] [--launchd] [--json]` prints a systemd user unit or
+macOS LaunchAgent plist for it (with `--port N`, `ExecStart` / `ProgramArguments` pass
+`--port N`; without `--port`, the flag is omitted and the server binds its 8790 default); a ui
+left running after an install keeps the old code, which `cluster doctor` reports (3.2 "Which
+code runs").
 
 ## 6. Safety: what is enforced and what is not
 

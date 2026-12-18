@@ -1557,12 +1557,17 @@ def tick(conn: sqlite3.Connection, now: float | None = None, *,
 
 
 def unit_text(home: Path | None = None, exe: str | None = None,
-              path: str | None = None) -> str:
-    """The systemd user unit (`units.unit_text`): the absolute `cluster` (as the supervisor
-    resolves it) and the `PATH` captured now (where `claude`, `git` and `gh` are found);
-    nothing else of the environment, so nothing secret. `KillMode=mixed`: a stop signals
-    this process only, which finishes its step in flight and exits 0"""
-    return units.unit_text(units.SUPERVISOR, home, exe, path)
+              path: str | None = None, env: Mapping[str, str] | None = None,
+              *, launchd: bool = False) -> str:
+    """The systemd user unit (`units.unit_text`) or macOS LaunchAgent plist
+    (`units.launchd_plist`): the absolute `cluster` (as the supervisor resolves it),
+    `CLUSTER_HOME`, the `PATH` captured now (where `claude`, `git` and `gh` are found), and
+    any non-empty variable on `units.IDENTITY_ENV` (`GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`,
+    `GH_HOST`); nothing secret. `KillMode=mixed` (systemd) / `ExitTimeOut` (launchd): a stop
+    signals this process only, which finishes its step in flight and exits 0"""
+    if launchd:
+        return units.launchd_plist(units.SUPERVISOR, home, exe, path, env=env)
+    return units.unit_text(units.SUPERVISOR, home, exe, path, env=env)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -1636,27 +1641,38 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
 
 
 def main(verb: str, argv: list[str]) -> int:
-    """`cluster supervisor run [--once] [--interval S]`, `supervisor tick`, `supervisor unit`,
-    `supervisor stop-all [--order <id>]`"""
+    """`cluster supervisor run [--once] [--interval S]`, `supervisor tick`,
+    `supervisor unit [--launchd] [--json]`, `supervisor stop-all [--order <id>]`"""
     as_json = "--json" in argv
     rest = [a for a in argv if a != "--json"]
-    if rest[:1] == ["unit"] and not as_json and len(rest) == 1:
-        print(unit_text(), end="")
-        return 0
     p = _Parser(prog="cluster supervisor", description="the cluster's loop")
     sub = p.add_subparsers(dest="action", required=True)
     run = sub.add_parser("run", help="run the loop in the foreground")
     run.add_argument("--once", action="store_true", help="one tick, then exit")
     run.add_argument("--interval", type=float, default=Config.interval)
     sub.add_parser("tick", help="one tick, its result printed")
-    sub.add_parser("unit", help="print a systemd user unit for this cluster home")
+    u = sub.add_parser("unit", help="print a systemd user unit (or --launchd plist) for this"
+                       " cluster home")
+    u.add_argument("--launchd", action="store_true",
+                   help="print a macOS LaunchAgent plist instead of a systemd unit")
     sa = sub.add_parser("stop-all", help="stop every live session now, without the loop")
     sa.add_argument("--order", default=None, help="only this order's sessions")
+
+    if rest[:1] == ["unit"] and not as_json:
+        try:
+            ns = p.parse_args(rest)
+        except VerbError as exc:
+            boundary.emit(exc.payload(), as_json)
+            return boundary.BAD_ARGS
+        except SystemExit as exc:  # --help
+            return int(exc.code or 0)
+        print(unit_text(launchd=ns.launchd), end="")
+        return 0
 
     def body() -> dict[str, Any]:
         ns = p.parse_args(rest)
         if ns.action == "unit":
-            return {"ok": True, "contract": CONTRACT, "unit": unit_text()}
+            return {"ok": True, "contract": CONTRACT, "unit": unit_text(launchd=ns.launchd)}
         if ns.action == "stop-all":
             conn = db.connect()
             try:
