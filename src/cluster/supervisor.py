@@ -117,6 +117,7 @@ from . import (
     questions,
     queue,
     redrive,
+    registry,
     reopen,
     roster,
     sessions,
@@ -1522,6 +1523,10 @@ class Loop:
         conn = None
         last = None
         try:
+            if not once:
+                given_bin = (self.sup.rt.cluster_bin
+                             if os.path.isabs(self.sup.rt.cluster_bin) else None)
+                registry.register_service("supervisor", self.sup.rt.home, binary=given_bin)
             self.sup.ensure_selftest()
             conn = db.connect()
             with procs.running("supervisor", self.sup.rt.home):

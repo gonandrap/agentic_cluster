@@ -838,7 +838,8 @@ def test_inbox_verb_lists_what_waits_on_the_client(h, sup, tmp_path, cli, conn):
 
 
 #: Modules of `cluster` that never open the store nor load the supervisor's code
-STORE_FREE = {"__init__", "procs", "units", "build", "exe", "layout", "home", "errors", "ids"}
+STORE_FREE = {"__init__", "procs", "units", "registry", "build", "exe", "layout", "home",
+              "errors", "ids"}
 
 
 def _cluster_imports(module: str) -> set[str]:
@@ -881,7 +882,7 @@ def test_client_reads_the_cluster_only_through_verbs():
     import ast
 
     boundary = {"boundary", "home", "client_verbs", "cli", "CONTRACT"}
-    helpers = {"procs", "units"}
+    helpers = {"procs", "units", "registry"}
     root = Path(__file__).parent.parent / "src" / "cluster" / "thin_client"
     used: set[str] = set()
     for path in root.glob("*.py"):

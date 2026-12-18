@@ -233,7 +233,7 @@ class Server:
                 self.send(act["raw"])
             elif "exit" in act:
                 if act.get("_result"):
-                    Path(act["_result"]).write_text("{}")
+                    _report(act["_result"], {})
                 (_state() / "pids" / str(os.getpid())).unlink(missing_ok=True)
                 os._exit(int(act["exit"]))
             elif "text" in act:
@@ -250,7 +250,7 @@ class Server:
                             self.turn["usage"] = {}
                         self.turn["usage"].update(end_usage)
                 if act.get("_result"):
-                    Path(act["_result"]).write_text("{}")
+                    _report(act["_result"], {})
                 break
         with self.cv:
             ids, cancelled, usage = self.turn["ids"], self.turn["cancelled"], self.turn["usage"]
@@ -471,7 +471,9 @@ class FakeAgy:
     def config(self, **kw: Any) -> None:
         data = _read(self.state / "config.json")
         data.update(kw)
-        (self.state / "config.json").write_text(json.dumps(data))
+        tmp = self.state / f".config.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, self.state / "config.json")
 
     def script(self, *turns: list[dict[str, Any]]) -> None:
         with open(self.state / "script.jsonl", "a") as f:
@@ -546,9 +548,15 @@ class FakeAgy:
 
     def calls(self, method: str | None = None) -> list[dict[str, Any]]:
         try:
-            rows = [json.loads(x) for x in (self.state / "calls.jsonl").read_text().splitlines()]
+            text = (self.state / "calls.jsonl").read_text()
         except OSError:
             return []
+        rows = []
+        for line in text.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue  # a concurrent append still mid-line
         return [r for r in rows if method is None or r.get("method") == method]
 
     def live(self) -> list[int]:

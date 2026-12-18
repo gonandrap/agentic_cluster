@@ -32,10 +32,15 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   `waiting_on` names each review assigned to an idle or gone reviewer and since when, idle
   sessions, unanswered questions, CI pending, another order); null without a readable store.
 - `processes` (additive): the long-running cluster processes alive on this home (`cluster
-  supervisor run`, `cluster client run`, `cluster ui`), from the records each writes as it
-  starts (`procs`): `{kind, pid, version, commit, started_at, stale}`; `stale` when it runs
-  other code than the installed package (it was not restarted after an install), which is
-  also a problem line naming it.
+  supervisor run`, `cluster client run`, `cluster ui`, `cluster agy-holder`, `cluster
+  codex-holder`), from `procs` records merged with live vendor session directories (`holders`):
+  `{kind, pid, version, commit, started_at, stale}`; `stale` when it runs other code than the
+  installed package (or a legacy live holder with unknown commit/version), which is also a
+  problem line naming it.
+- `schema_too_new` (additive): null when clean, or `{sources, marker, processes, holders}` when
+  a `schema_too_new` loop is detected via `$CLUSTER_HOME/run/schema-too-new.json`, a live
+  stale/schema-mismatched supervisor or holder, or recent `SchemaTooNew` lines in live holders'
+  `holder.log`; each detection emits a problem line.
 - `gh_reads` (additive): the supervisor's `gh pr view` reads of PRs to the default branch in
   the last hour (`{window_s, total, failed, by: [{state, trigger, reads, failed}]}`; triggers
   in `ghreads`: `interval`, `default-branch-moved`, `entered`, `restart`, `signal`,
@@ -94,6 +99,7 @@ from . import (
     ghreads,
     graph,
     harness,
+    holders,
     home,
     prepush,
     procs,
@@ -148,7 +154,14 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
         out["client_loop"] = {k: loop[k] for k in out["client_loop"]}
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
-    problems += _processes(out, version, commit)
+    live_holders: list[dict[str, Any]] = []
+    try:
+        live_holders = holders.list_live_holders(root)
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        problems.append(f"holder processes unreadable: {type(exc).__name__}: {exc}")
+    problems += _processes(out, version, commit, root, live_holders=live_holders)
+    problems += _schema_too_new(out, root, ts, live_holders=live_holders,
+                                version=version, commit=commit)
     problems += _claude_cgroups(out, root)
     out["vendors"] = vendor_lines(os.environ) if vendors else None
     out["guard_unknown"] = None
@@ -268,25 +281,199 @@ def _hook_fallback(root: Path) -> dict[str, Any]:
             "last": max(stamps) if stamps else None}
 
 
-def _processes(out: dict[str, Any], version: str, commit: str | None) -> list[str]:
-    """`processes`: the live records (`procs.listed`); a problem line for each that runs other
-    code than the installed package. Never raised"""
+#: Age of `supervisor.last_tick` past which a live stale supervisor without recorded
+#: `schema_version` is flagged as stuck (e.g. looping on `schema_too_new`)
+SUPERVISOR_STALE_TICK_S = 60.0
+#: Minimum uptime before a live stale supervisor whose `last_tick < started_at` is flagged
+SUPERVISOR_TICK_GRACE_S = 10.0
+
+
+def _processes(out: dict[str, Any], version: str, commit: str | None,
+               root: Path | None = None, *,
+               live_holders: list[dict[str, Any]] | None = None) -> list[str]:
+    """`processes`: the live records (`procs.listed`) merged with any live vendor holders
+    discovered from session directories without a proc record (`holders.list_live_holders`);
+    a problem line for each that runs other code than the installed package. Never raised"""
     try:
-        found = procs.listed()
+        found = procs.listed(root)
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         out["processes"] = None
         return [f"process records unreadable: {type(exc).__name__}: {exc}"]
-    rows = []
-    problems = []
+    problems: list[str] = []
+    if live_holders is None:
+        try:
+            live_holders = holders.list_live_holders(root)
+        except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+            problems.append(f"holder processes unreadable: {type(exc).__name__}: {exc}")
+            live_holders = []
+
+    seen_pids: set[tuple[str, int]] = set()
+    seen_dirs: set[tuple[str, str]] = set()
+    combined: list[dict[str, Any]] = []
     for p in found:
+        combined.append(p)
+        if p.get("pid") is not None:
+            seen_pids.add((str(p["kind"]), int(p["pid"])))
+        sdir = p.get("session_dir")
+        if isinstance(sdir, str) and sdir:
+            seen_dirs.add((str(p["kind"]), os.path.realpath(sdir)))
+
+    for h in live_holders:
+        if h.get("has_proc_record"):
+            continue
+        kind = str(h["kind"])
+        pid = h.get("pid")
+        sdir = h.get("session_dir")
+        if pid is not None and (kind, int(pid)) in seen_pids:
+            continue
+        if isinstance(sdir, str) and sdir and (kind, os.path.realpath(sdir)) in seen_dirs:
+            continue
+        combined.append(h)
+
+    rows = []
+    for p in combined:
         old = procs.stale(p, version, commit)
-        rows.append({k: p[k] for k in ("kind", "pid", "version", "commit", "started_at")}
-                    | {"stale": old})
+        row = ({k: p.get(k) for k in ("kind", "pid", "version", "commit", "started_at")}
+               | {"stale": old})
+        if p.get("session_dir") is not None:
+            row["session_dir"] = p["session_dir"]
+        if p.get("schema_version") is not None:
+            row["schema_version"] = p["schema_version"]
+        rows.append(row)
         if old:
+            pid_label = p["pid"] if p.get("pid") is not None else "unknown"
             problems.append(
-                f"{p['kind']} (pid {p['pid']}) runs {procs.short(p['commit'], p['version'])},"
+                f"{p['kind']} (pid {pid_label}) runs"
+                f" {procs.short(p.get('commit'), p.get('version'))},"
                 f" installed is {procs.short(commit, version)}: restart it")
     out["processes"] = rows
+    return problems
+
+
+def _schema_too_new(out: dict[str, Any], root: Path, ts: float, *,
+                    live_holders: list[dict[str, Any]],
+                    version: str | None = None,
+                    commit: str | None = None) -> list[str]:
+    """Detect active `schema_too_new` loops from the marker file, live stale/schema-mismatched
+    processes, or recent `SchemaTooNew` lines in live holders' `holder.log`. Strictly
+    read-only; never raises."""
+    out["schema_too_new"] = None
+    problems: list[str] = []
+    sources: list[str] = []
+    active_marker: dict[str, Any] | None = None
+    mismatched_procs: list[dict[str, Any]] = []
+    holder_errors: list[dict[str, Any]] = []
+
+    last_tick = out["supervisor"].get("last_tick")
+    age_s = out["supervisor"].get("age_s")
+    store_schema = out.get("schema_version")
+
+    # (a) Marker written by schema.migrate on SchemaTooNew, when fresher than supervisor.last_tick
+    marker = procs.schema_too_new_record(root)
+    if marker is not None:
+        raw_ts = marker.get("last_ts")
+        marker_ts = (float(raw_ts) if isinstance(raw_ts, int | float)
+                     and not isinstance(raw_ts, bool) else None)
+        if last_tick is None or marker_ts is None or marker_ts >= float(last_tick):
+            active_marker = marker
+            sources.append("marker")
+            m_kind = marker.get("kind")
+            m_pid = marker.get("pid")
+            if m_kind and m_pid is not None:
+                who = f"{m_kind} (pid {m_pid})"
+            elif m_kind:
+                who = str(m_kind)
+            elif m_pid is not None:
+                who = f"pid {m_pid}"
+            else:
+                who = "a stale process"
+            count = marker.get("count") or 1
+            m_store = marker.get("store_schema")
+            m_code = marker.get("code_schema")
+            target = str(m_kind) if m_kind else "the stale process"
+            problems.append(
+                f"schema_too_new loop detected ({count}x, store schema {m_store} >"
+                f" code schema {m_code}) from {who}: restart {target}")
+
+    # (b) Live process whose recorded schema_version < store schema, or live stale supervisor
+    # not advancing last_tick against an existing store
+    for p in out.get("processes") or []:
+        kind = str(p["kind"])
+        pid = p.get("pid")
+        pid_label = pid if pid is not None else "unknown"
+        p_schema = p.get("schema_version")
+        if (isinstance(p_schema, int) and not isinstance(p_schema, bool)
+                and isinstance(store_schema, int) and p_schema < store_schema):
+            mismatched_procs.append({
+                "kind": kind, "pid": pid, "schema_version": p_schema,
+                "store_schema": store_schema, "reason": "schema_mismatch",
+            })
+            problems.append(
+                f"schema_too_new: {kind} (pid {pid_label}) runs schema {p_schema}"
+                f" against store schema {store_schema}: restart {kind}")
+        elif (kind == "supervisor" and p.get("stale") and p_schema is None
+              and out.get("db_exists") and isinstance(store_schema, int)):
+            raw_started = p.get("started_at")
+            started_at = (float(raw_started) if isinstance(raw_started, int | float)
+                          and not isinstance(raw_started, bool) else None)
+            unadvanced = (
+                last_tick is None
+                or (started_at is not None and float(last_tick) < started_at
+                    and (ts - started_at) >= SUPERVISOR_TICK_GRACE_S)
+            )
+            stale_tick = age_s is not None and float(age_s) >= SUPERVISOR_STALE_TICK_S
+            if unadvanced or stale_tick:
+                mismatched_procs.append({
+                    "kind": "supervisor", "pid": pid, "schema_version": None,
+                    "store_schema": store_schema, "reason": "stale_supervisor_not_ticking",
+                })
+                problems.append(
+                    f"schema_too_new: stale supervisor (pid {pid_label}) is not advancing"
+                    f" last_tick against store schema {store_schema}: restart supervisor")
+    if mismatched_procs:
+        sources.append("supervisor" if any(m["kind"] == "supervisor" for m in mismatched_procs)
+                       else "process_schema")
+
+    # (c) Recent SchemaTooNew / schema_too_new lines in live holders' holder.log:
+    # ignore healthy upgraded holders whose append-only holder.log still carries lines from a
+    # previous holder run
+    ver = out["version"] if version is None else version
+    cmt = out["commit"] if commit is None else commit
+    store_newer_than_installed = (
+        isinstance(store_schema, int) and store_schema > schema.SCHEMA_VERSION
+    )
+    for h in live_holders:
+        line = h.get("schema_too_new")
+        if not (isinstance(line, str) and line):
+            continue
+        h_stale = procs.stale(h, ver, cmt)
+        h_schema = h.get("schema_version")
+        schema_older = (
+            isinstance(h_schema, int) and not isinstance(h_schema, bool)
+            and isinstance(store_schema, int) and h_schema < store_schema
+        )
+        if not (h_stale or schema_older or store_newer_than_installed):
+            continue
+        kind = str(h["kind"])
+        pid = h.get("pid")
+        pid_label = pid if pid is not None else "unknown"
+        sdir = h.get("session_dir")
+        holder_errors.append({
+            "kind": kind, "pid": pid, "session_dir": sdir, "line": line,
+        })
+        problems.append(
+            f"schema_too_new in {kind} (pid {pid_label}, {sdir}):"
+            f" {line[:120]}: restart {kind}")
+    if holder_errors:
+        sources.append("holder_log")
+
+    if sources:
+        out["schema_too_new"] = {
+            "sources": sources,
+            "marker": active_marker,
+            "processes": mismatched_procs,
+            "holders": holder_errors,
+        }
     return problems
 
 
@@ -725,7 +912,7 @@ def render(r: dict[str, Any]) -> str:
         f"client loop {r['client_loop']['loop'] or '-'},"
         f" last tick {_when(r['client_loop']['age_s'])}",
     ]
-    lines += [f"process     {p['kind']} pid {p['pid']}"
+    lines += [f"process     {p['kind']} pid {p['pid'] if p['pid'] is not None else 'unknown'}"
               f" ({procs.short(p['commit'], p['version'])})" + (" STALE" if p["stale"] else "")
               for p in r.get("processes") or []]
     lines += [f"vendor      {v['name']}: " + (

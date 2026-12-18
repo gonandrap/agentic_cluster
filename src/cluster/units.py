@@ -80,6 +80,7 @@ _SCOPE_FAILED = re.compile(
     r"^(Failed to (connect to (user scope )?bus|create bus connection|start transient scope unit"
     r"|find executable|wait until scope unit|request name)|systemd-run: )", re.MULTILINE)
 CGROUP_FILE = "/proc/self/cgroup"
+_USER_MANAGER_SERVICE = re.compile(r"^user@\d+\.service$")
 
 
 def own_unit(text: str | None = None) -> str | None:
@@ -94,6 +95,35 @@ def own_unit(text: str | None = None) -> str | None:
     lines = [ln for ln in text.splitlines() if ln]
     parts = lines[-1].rsplit(":", 1)[-1].split("/") if lines else []
     return next((u for u in KINDS if f"{u}.service" in parts), None)
+
+
+def own_systemd_unit(text: str | None = None) -> str | None:
+    """The systemd `.service` unit stem (without `.service`) this process runs in, from its
+    cgroup (`/proc/self/cgroup`, or `text`); None outside a service unit (such as a `.scope`
+    or bare `user@<uid>.service`)"""
+    if text is None:
+        try:
+            with open(CGROUP_FILE) as f:
+                text = f.read()
+        except OSError:
+            return None
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    line = next((ln for ln in lines if ln.startswith("0::")), None)
+    if line is None:
+        line = next((ln for ln in lines if ":name=systemd:" in ln), lines[-1])
+    parts = line.rsplit(":", 1)[-1].split("/")
+    for part in reversed(parts):
+        if not part:
+            continue
+        if part.endswith(".scope"):
+            return None
+        if part.endswith(".service"):
+            if _USER_MANAGER_SERVICE.match(part):
+                return None
+            return part.removesuffix(".service")
+    return None
 
 
 def scope_prefix() -> tuple[list[str], str | None]:
@@ -221,7 +251,7 @@ def scan_claude(names: tuple[str, ...] = tuple(KINDS)
                     for a in (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")]
             if not argv or not _is_claude(argv[0]):
                 continue
-            unit = own_unit((proc / "cgroup").read_text())
+            unit = own_systemd_unit((proc / "cgroup").read_text())
         except (FileNotFoundError, ProcessLookupError):
             continue  # gone since the listing
         except OSError:

@@ -318,6 +318,29 @@ def version(conn: sqlite3.Connection) -> int:
     return int(row[0]) if row else 0
 
 
+def _record_schema_too_new(conn: sqlite3.Connection, current: int, detail: str) -> None:
+    """Best-effort write of `$CLUSTER_HOME/run/schema-too-new.json` from the DB path.
+    Lazy-imports `procs` only on this error path so normal hook imports stay minimal;
+    never raises or masks `SchemaTooNew`."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        db_file = next((str(r[2]) for r in rows if len(r) >= 3 and r[1] == "main"), "")
+        if not db_file or db_file == ":memory:":
+            return
+        from pathlib import Path
+
+        from . import procs
+
+        procs.record_schema_too_new(
+            Path(db_file).parent,
+            store_schema=current,
+            code_schema=SCHEMA_VERSION,
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 - best-effort marker, never masks SchemaTooNew
+        pass
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Bring the store to SCHEMA_VERSION; safe to race, each step under BEGIN IMMEDIATE"""
     current = version(conn)
@@ -325,10 +348,16 @@ def migrate(conn: sqlite3.Connection) -> int:
         _ensure_indexes(conn)
         return current
     if current > SCHEMA_VERSION:
-        raise SchemaTooNew(f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})")
+        detail = f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})"
+        _record_schema_too_new(conn, current, detail)
+        raise SchemaTooNew(detail)
     conn.execute("BEGIN IMMEDIATE")
     try:
         current = version(conn)  # another process may have migrated while we waited
+        if current > SCHEMA_VERSION:
+            detail = f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})"
+            _record_schema_too_new(conn, current, detail)
+            raise SchemaTooNew(detail)
         for target in range(current + 1, SCHEMA_VERSION + 1):
             for statement in MIGRATIONS[target]:
                 conn.execute(statement)
