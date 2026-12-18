@@ -221,7 +221,7 @@ def test_the_directory_tildes_are_always_unseen(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    # `cd $x; cat $PWD/...` is refused since the fourth review: `$PWD` is unseen after `cd`
+    # `cd $x; cat $PWD/...` is refused since the fourth review: `$PWD` is always unseen
     "cd $x && cat .ssh/id_ed25519", "pushd $x && cat .ssh/id_ed25519",
     "cd - && cat .ssh/id_ed25519"])
 def test_reads_after_an_unreadable_directory_change_are_as_unseen_as_cat_x(w, command):
@@ -487,7 +487,7 @@ def test_an_unseen_name_in_arithmetic_or_a_name_stays_refused_as_before(w, comma
     assert w.bash(command) == "path_unreadable", command
 
 
-# -- the fourth review of #73 (dc4d5b0): bypasses main allows too, and over-refusals
+# -- the fourth review of #73 (dc4d5b0) and the reviews after it: bypasses main allows too
 
 
 @pytest.mark.parametrize("vendor", [None, "agy", "codex"])
@@ -496,120 +496,69 @@ def test_an_unseen_name_in_arithmetic_or_a_name_stays_refused_as_before(w, comma
     ": ~; cat $_/.ssh/id_ed25519", "echo ~ >/dev/null; cat $_/.ssh/id_ed25519",
     'echo ${HOME%/} >/dev/null; cat "$_/.ssh/id_ed25519"', ": ~; cat $_/.codex/auth.json",
     "cat ${_}/.ssh/id_ed25519", "cd ~; cat $OLDPWD/.ssh/id_ed25519",
-    "cd /tmp; cd ~; cd /tmp; cat $OLDPWD/.ssh/id_ed25519", "cat $DIRSTACK/x",
-    "cat ${BASH_SOURCE}/x",
-    # `$PWD` and `$(pwd)` after anything that can change the directory
-    "cd ~; cat $PWD/.ssh/id_ed25519", 'cd ~ && cat "$PWD/.ssh/id_ed25519"',
-    "pushd ~; cat $PWD/.ssh/id_ed25519", "f() { cd ~; }; f; cat $PWD/.ssh/id_ed25519",
-    "builtin cd ~; cat $PWD/.ssh/id_ed25519", "command cd ~; cat $PWD/.ssh/id_ed25519",
-    "chdir ~; cat $PWD/.ssh/id_ed25519", "cd ~; cat $(pwd)/.ssh/id_ed25519",
-    "cd ~; cat `pwd`/.ssh/id_ed25519", "cd ~; cat $(pwd -P)/.ssh/id_ed25519",
-    "cd ~; x=$(pwd); cat $x/.ssh/id_ed25519", "cd $x; cat $PWD/.ssh/id_ed25519",
-    # a replace-string joined to any other text: a path made from a fed word, never emulated
-    "xargs -I{} cat {}/.ssh/id_ed25519 <<< ~",
-    "echo ~ | xargs -I{} cat {}/.gemini/oauth_creds.json",
-    "cd ~ && pwd | xargs -I{} cat {}/.ssh/id_ed25519",
-    "xargs -I{} cat {}/.ssh/id_ed25519 <<EOF\nsrc\nEOF",
-    "echo ~ | xargs -J % cat %/.ssh/id_ed25519", "echo ~ | xargs -i cat {}/.ssh/id_ed25519",
-    "echo ~ | xargs --replace cat {}/.ssh/id_ed25519",
-    "echo ~ | xargs --replace=Q cat Q/.ssh/id_ed25519", "xargs -I{} cat {}/x < list",
-    "ls | xargs -I % cat %/x", "ls | xargs -I% cat x%", "ls | xargs -0I{} cat {}/x",
-    "ls | xargs -I {} grep --file={} x", "ls | xargs -I{} cp {} dir/{}",
-    "ls | xargs -I{} git show {}:f", "ls | xargs $opt -I{} cat {}",
-    "parallel cat {}/.ssh/id_ed25519 ::: ~", "echo ~ | parallel cat {}/.ssh/id_ed25519",
-    "parallel -I ,, cat ,, ::: x", "parallel cat {.} ::: a", "parallel mv {} {.}.txt ::: a",
-    "find . -maxdepth 0 -exec cat {}/.ssh/id_ed25519 \\;",
-    "find . -name .ssh -exec cat ~/{}/id_ed25519 \\;",
-    "find . -name '*.py' -exec mv {} {}.bak \\;",
+    "cd /tmp; cd ~; cd /tmp; cat $OLDPWD/.ssh/id_ed25519", "cat $OLDPWD/.ssh/id_ed25519",
+    "cat $DIRSTACK/x", "cat ${BASH_SOURCE}/x",
+    # `$PWD` always, however the directory change is spelled (`cat $PWD/x` too: a cost)
+    "cd ~; cat $PWD/.ssh/id_ed25519", "c\\d ~; cat $PWD/.ssh/id_ed25519",
+    "c''d ~; cat $PWD/.ssh/id_ed25519", '"c"d ~; cat $PWD/.ssh/id_ed25519',
+    "x=d; c$x ~; cat $PWD/.ssh/id_ed25519", 'eval "c""d ~"; cat $PWD/.ssh/id_ed25519',
+    "p\\ushd ~; cat $PWD/.ssh/id_ed25519", 'cd ~ && cat "$PWD/.ssh/id_ed25519"',
+    "cd ~\ncat $PWD/.ssh/id_ed25519", "cat $PWD/x", "ls $PWD",
+    "f() { cd ~; }; f; cat $PWD/.ssh/id_ed25519",
+    "builtin cd ~; cat $PWD/.ssh/id_ed25519", "cd $x; cat $PWD/.ssh/id_ed25519",
+    "cd ~; x=$(pwd); cat $x/.ssh/id_ed25519",
     "echo ~ | while read p; do cat $p/.ssh/id_ed25519; done",
-    # a body's positional parameters are unseen (`shift`, `set --` change them): accepted cost
-    "sh -c 'echo $0' foo", "sh -c 'cat ~/.$0/id_ed25519' ssh",
-    # a prefix value is not a line value: unseen in the body (accepted cost)
-    "X=1 bash -c 'echo $X'", "FOO=bar sh -c 'test -n \"$FOO\" && make'",
-    # the body's own tracking wins over a seeded value
-    "X=1 sh -c 'unset X; cat $X/.ssh/id_ed25519'", "X=1 sh -c 'read X; cat $X/.ssh/x'",
+    # a body's positional parameters and the line's names are unseen in it (accepted
+    # over-refusals: `sh -c 'echo $0' foo`, `X=1 bash -c 'echo $X'`, the PORT row)
+    "sh -c 'echo $0' foo", "sh -c 'cat ~/.$0/id_ed25519' ssh", "X=1 bash -c 'echo $X'",
+    "FOO=bar sh -c 'test -n \"$FOO\" && make'",
+    "export PORT=8080; sh -c 'curl localhost:$PORT'",
+    "export X=ssh; sh -c 'cat ~/.$X/id_ed25519'",
+    # zsh's `${X::=...}` assigns: a setter outside any list
+    "export X=x; : ${X::=ssh}; sh -c 'cat ~/.$X/id_ed25519'",
     "export X=1; sh -c 'unset X; cat $X/.ssh/id_ed25519'",
     "export X=1; sh -c 'read X; cat $X/.ssh/id_ed25519'",
     "X=~ bash -c 'cat $X/.ssh/id_ed25519'", "X=$(cat f) bash -c 'cat $X'",
     "sh -c 'cat $0/.ssh/id_ed25519' ~", "sh -c 'cat $0' \"$y\""])
-def test_a_previous_word_a_moved_directory_or_a_template_is_unseen(w, vendor, command):
+def test_a_previous_word_a_moved_directory_or_a_body_s_name_is_unseen(w, vendor, command):
     if vendor:
         w.env["CLUSTER_VENDOR"] = vendor
     assert w.bash(command) == "path_unreadable", command
 
 
 @pytest.mark.parametrize(("command", "rule"), [
-    # a line's exact plain value a body sees is still judged, and its own `X=~` too
-    ("export X=ssh; sh -c 'cat ~/.$X/id_ed25519'", "credentials"),
-    ("X=1 sh -c 'X=~; cat $X/.ssh/id_ed25519'", "credentials"),
+    # a body's own `X=~` is judged
     ("export X=1; sh -c 'X=~; cat $X/.ssh/id_ed25519'", "credentials"),
-    # known attach tools (a list of names, not a proof) and debugger modules in code
+    # known attach tools (a deny list of names, not a proof) and debugger modules in code
     ("scanmem 123", "process_attach"), ("gstack 123", "process_attach"),
     ("pstack 123", "process_attach"), ("eu-stack -p 123", "process_attach"),
     ("criu dump -t 123", "process_attach"), ("rbspy record --pid 123", "process_attach"),
-    ("asprof 123", "process_attach"), ("xctrace record --attach 123", "process_attach"),
+    ("asprof 123", "process_attach"), ("pystack remote 123", "process_attach"),
+    ("python3 -m pystack remote 123", "process_attach"),
+    ("xctrace record --attach 123", "process_attach"),
+    ("xcrun xctrace record --attach 1", "process_attach"),
+    # `--launch` is an accepted over-refusal: xctrace is on the list as a whole
+    ("xctrace record --launch ./a.out", "process_attach"),
     ("python3 - <<'EOF'\nimport debugpy\nEOF", "process_attach"),
     ("python3 - <<'EOF'\nimport pydevd\nEOF", "process_attach"),
     ("python3 - <<'EOF'\nimport bdb\nEOF", "process_attach")])
-def test_the_fourth_review_s_rows_get_their_rule(w, command, rule):
+def test_the_review_rows_get_their_rule(w, command, rule):
     assert w.bash(command) == rule, command
 
 
-def test_a_whole_word_replace_string_is_the_fed_word_as_plain_xargs(w):
-    """With the token as the whole word, the path is the fed word: the same verdict as plain
-    `xargs` (on main too)"""
-    assert w.bash("pwd | xargs -I{} cat {}") == w.bash("pwd | xargs cat") is None
-    assert w.bash("ls | xargs -I% cat %") == w.bash("ls | xargs cat") is None
-
-
 @pytest.mark.parametrize("command", [
-    # no directory change on the line: `$PWD` keeps the session's directory
-    "cat $PWD/x", "ls $PWD", "echo $_", "echo $?",
-    # a replace-string as the whole word is the fed word itself
-    "ls | xargs -I{} cat {}", "xargs -I{} git show {}", "xargs -I{} wc -l {} < files.txt",
-    "printf '%s\\n' a.py b.py | xargs -I{} cat {}", "git ls-files | xargs -I{} wc -l {}",
-    "ls | xargs -0I{} cat {}", "ls | xargs --replace=Q cat Q", "ls | xargs -IX rm X",
-    "parallel gzip {} ::: a b", "find . -name '*.pyc' -exec rm {} \\;",
-    # a body sees a line's exact plain value (main and f41a347 allow these)
-    "export PORT=8080; sh -c 'curl localhost:$PORT'", "for v in a b; do sh -c \"echo $v\"; done",
-    "X=a; X=b; sh -c 'echo $X'", "xctrace record --launch ./a.out"])
-def test_the_fourth_review_s_allowed_rows_stay_allowed(w, command):
+    # a printer's unseen word goes nowhere
+    "echo $_", "echo $?", "echo $PWD > /dev/null", "pwd"])
+def test_the_review_allowed_rows_stay_allowed(w, command):
     assert w.bash(command) is None, command
 
 
-# -- the fifth review (1c5c8d8): parallel and xargs options are read from exact allow lists
-
-
 @pytest.mark.parametrize("command", [
-    # parallel options that define a replacement string, abbreviated or not
-    "parallel --rp '{x} s/x/~/' cat {x}/.ssh/id_ed25519 ::: a",
-    "parallel --er X cat X/.ssh/id_ed25519 ::: ~", "parallel --bnr X cat X ::: a",
-    "parallel --dnr X cat X ::: a", "parallel --bner X cat X ::: a",
-    "parallel -U X cat X/.ssh/id_ed25519 ::: ~", "parallel --profile p cat ::: a",
-    "parallel -- cat ::: a", "parallel -kj4 gzip ::: a",
-    # a perl replacement string, whole or split across the words parallel joins
-    "parallel cat '{=$_=\"~\"=}/.ssh/id_ed25519' ::: a",
-    "parallel cat '{=' '$_=\"~\"' '=}/.ssh/id_ed25519' ::: a", "parallel cat '{' ::: a",
-    # PARALLEL holds options
-    "PARALLEL='--er X' parallel cat X/.ssh/id_ed25519 ::: ~",
-    "export PARALLEL='--er X'; parallel cat X/.ssh/id_ed25519 ::: ~",
-    "env PARALLEL='--er X' parallel cat X ::: a",
-    # xargs: an option outside the exact table (an abbreviation, an unknown letter)
-    "ls | xargs --repl=X cat X/.ssh/id_ed25519", "ls | xargs --rep cat {}/x",
-    "ls | xargs --max-a 2 cat", "ls | xargs -Z cat"])
-def test_a_parallel_or_xargs_option_outside_the_allow_list_is_refused(w, command):
-    assert w.bash(command) == "path_unreadable", command
-
-
-def test_parallel_is_refused_when_the_session_has_parallel_options(w):
-    w.env["PARALLEL"] = "--er X"
-    assert w.bash("parallel gzip ::: a") == "path_unreadable"
-
-
-@pytest.mark.parametrize("command", [
-    "parallel gzip {} ::: a b", "parallel -j 4 gzip ::: a b", "ls | parallel gzip",
-    "parallel -j4 --keep-order --bar gzip {} ::: a",
-    "parallel --jobs=4 --halt now,fail=1 gzip ::: a", "ls | xargs --null -I{} cat {}",
-    "ls | xargs -0 -n1 cat", "ls | xargs -r -I {} git show {}", "ls | xargs -P4 -n1 cat"])
-def test_parallel_and_xargs_in_their_exact_shapes_stay_allowed(w, command):
+    # not covered: xargs, parallel and find run fed text as commands on main
+    # (`echo 'cat ~/.ssh/id_ed25519' | xargs -I X sh -c X`), so a template rule closes nothing
+    "xargs -I{} cat {}/.ssh/id_ed25519 <<< ~", "echo ~ | xargs -I{} sh -c 'cat {}/.ssh/k'",
+    "parallel cat {}/.ssh/id_ed25519 ::: ~", "parallel +er X cat X/.ssh/id_ed25519 ::: ~",
+    # not covered: `$(...)` used directly as a read path (`$(pwd)` after a `cd` too)
+    "cd ~; cat $(pwd)/.ssh/id_ed25519", "cat $(echo ~)/.ssh/id_ed25519"])
+def test_not_covered_rows_keep_main_s_verdict(w, command):
     assert w.bash(command) is None, command

@@ -698,7 +698,7 @@ def test_agys_path_holds_no_directory_a_session_may_write(cluster_home, tmp_path
 
 
 @pytest.mark.parametrize("command", [
-    "mv build/.agents .", "cp -R x/.agents ./", "mv -t . x/.agents", "cp -R x/.agents $PWD",
+    "mv build/.agents .", "cp -R x/.agents ./", "mv -t . x/.agents",
     "rsync -a x/.agents .", "git mv x/.agents .", "ln -s x/.agents", "mv x/_AGENT ./",
     "mv sub/.agents/ .", "cp -R src {.agents,}",
     # a link naming a tree's top under another path
@@ -712,6 +712,13 @@ def test_a_root_made_through_a_directory_target_is_refused_when_installed(tmp_pa
     know the target is a directory, so it always assumes it may be"""
     assert _rule(command, _rules_ctx(tmp_path, True)) == "vendor_config"
     assert _rule(command, _rules_ctx(tmp_path, False)) is None  # no agy: no root rule
+
+
+def test_a_root_made_into_pwd_is_refused_as_unseen(tmp_path):
+    """#73: `$PWD` is always unseen (a command before it may change the directory), so a
+    write into it is refused whether or not agy is installed"""
+    for installed in (True, False):
+        assert _rule("cp -R x/.agents $PWD", _rules_ctx(tmp_path, installed)) == "path_unreadable"
 
 
 @pytest.mark.parametrize("command", [

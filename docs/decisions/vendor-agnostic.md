@@ -263,11 +263,10 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
   `BASH_ARGV0`, `ZSH_SCRIPT`, `ZSH_ARGZERO`, `funcfiletrace`, `funcsourcetrace`). `$?`, `$#`,
   `$$`, `$!` and `$-` are numbers or flags. History expansion (`!$`, `!!`) is off in a
   non-interactive bash or zsh, and the tool shells are not interactive.
-- `$PWD` holds the directory the line starts in. On a line that can change directory, it is
-  unseen everywhere on the line, and so is `$(pwd)` (`` `pwd` ``, `pwd -P`). A line can change
-  directory when it holds `cd`, `pushd`, `popd` or zsh's `chdir` as a word anywhere, including
-  `builtin cd`, `command cd`, a function body, or a mention in a string. The cost is an
-  over-refusal: `cd src; ls $PWD` is refused. zsh's `autocd` acts in interactive shells only.
+- `$PWD` is always unseen. A command before its use may change the directory by spellings no
+  reader follows (`c\d ~`, `c''d ~`, `x=d; c$x ~`, `eval "c""d ~"`, a function), so the guard
+  does not look for one. On the real commands this costs 2 more refusals than leaving `$PWD`
+  seen on a line of one simple command; `cat $PWD/x` and `ls $PWD` are refused.
 - After `source`, `.`, `eval`, `trap`, `fc`, `bind`, `complete`, `compctl`, `shopt`, `setopt`,
   `unsetopt`, `emulate`, `enable`, `builtin`, `command`, `alias`, a nameref (`declare -n`, `typeset -n`, `local -n`), an `IFS` change or a
   program word the guard cannot read, every name on the line is unseen.
@@ -275,16 +274,11 @@ The lexer never holds a wrong value: what it cannot hold exactly is unseen.
   refused as credentials), or unseen. It is judged a second time this way only when the line
   holds a name main's seeds do not: with none, the second pass would equal the first.
 - A body another shell or `eval` runs (`sh -c`, `bash -c`, `zsh -c`, `eval`, `find -exec sh -c`,
-  printed code) is judged twice. The first pass is as on main: a name the line sets but does not
-  export is the session's own value in a child shell. The second pass uses every name the
-  enclosing lines set, export or prefix-assign:
-  - a name whose every value on the line is a known plain word (`export PORT=8080; sh -c ...`,
-    `for v in a b`, `X=a; X=b`) is a seed, once per combination of values, within the same
-    caps. The body's own tracking wins: its `X=~`, `unset X` or `read X` is followed as on any
-    line;
-  - any other such name is unseen, unless the body sets it itself (`x=~ sh -c 'cat $x/.ssh/k'`
-    and `X=$(cat f) bash -c 'cat $X'` are refused). A prefix value (`X=1 bash -c 'echo $X'`) is
-    no line value: unseen in the body, an accepted over-refusal.
+  printed code) is judged as on main, and again with every name the enclosing lines set, export
+  or prefix-assign unseen, unless the body sets it itself (`x=~ sh -c 'cat $x/.ssh/k'` is
+  refused). No name is given a value in the body: a list of the ways a line can set a name is
+  never complete (zsh's `: ${X::=ssh}`). Accepted over-refusals: `X=1 bash -c 'echo $X'`,
+  `export PORT=8080; sh -c 'curl localhost:$PORT'`, `sh -c 'echo $0' foo`.
 
 These words are refused in the arguments of any program but a printer that cannot assign, and in
 any redirection target, on every command form (a group, a subshell, a loop, `if`, `case`, a
@@ -294,29 +288,7 @@ no pipe, no `exec`, and no output redirection or fd duplication on any command o
 (groups, subshells and loops included) other than to `/dev/null`, a standard stream, `>&2` or
 `2>&1`, not inside a substitution (`cat $(echo ${HOME%/})/.ssh/k`), and on no line that defines
 a function (`f() { echo ...; }; cat $(f)`). A here-string's words, and a here-document's given to
-`xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`).
-A replace-string joined to any other text makes a path from a fed word, and the guard does not
-emulate how (`path_unreadable`). Only the token as a whole word is allowed: then the path is
-the fed word itself, judged as for plain `xargs` (`pwd | xargs -I{} cat {}` gets the verdict of
-`pwd | xargs cat`, on main and here):
-- `xargs`: its options are read from an allow list of the GNU and BSD options, exact
-  spellings only (short ones may be bundled: `-0I{}`). An abbreviation (`--repl=X`, `--max-a`),
-  an unknown option, an unseen option word or an unseen command word (`xargs $opt ...`) is
-  refused. With `-I`/`-J`/`-i`/`--replace`, a template word holding the token and more
-  (`{}/.ssh/k`, `x{}`, `--file={}`, `dir/{}`, `{}:f`) is refused.
-- `parallel` is read past the fed-word rule only in an exact shape, and refused otherwise:
-  - every option before the command is in a short allow list, exact spellings only: `-j N`,
-    `-jN`, `--jobs N`/`=N`, `--halt X`/`=X`, `-k`, `--keep-order`, `--bar`, `--tag`,
-    `--dry-run`, `--will-cite`, `--no-notice`, `--progress`, `--eta`, `-v`, `--verbose`. None of
-    them defines a replacement string; an abbreviation, a bundle, `--`, `--profile` or any other
-    option is refused;
-  - no word after `parallel` holds `{` or `}` but a whole-word `{}` (so `{.}`, `{= perl =}`, and
-    braces split across the words parallel joins are refused; so is
-    `parallel ::: 'find ... {} \;'`, which main allows), and none is unseen;
-  - no `PARALLEL*` name is on the line (a prefix, `export`, `env`), and none is non-empty in
-    the environment the guard was given for the session (unknown counts as set).
-- `find -exec`/`-execdir`/`-ok`/`-okdir`: a `{}` joined to any text (`{}/x`, `~/{}`, `{}.bak`)
-  is refused. Through a found link it reaches anywhere. `test`,
+`xargs` or `parallel`, are judged as paths, as a piped word is (`xargs cat <<< ~/.ssh/k`). `test`,
 `[` and `[[` are no printers. An unseen word is allowed in them only in shapes read exactly:
 - `test` and `[`: an unseen value may itself be an operator or change the argument count, so
   only `-z "<w>"`, `-n "<w>"` and `"<w>" <op> <w>` with `=`, `==` or `!=`, optionally after
@@ -342,10 +314,17 @@ a test (`[[ $x -eq 0 ]]`, `[ "$x" -eq 0 ]`, `[[ -v a[$x] ]]` with `x=$(...)`), i
 an indirection `${!x}`. A rule for the rest is work in progress on the branch `guard-arith-wip` and
 is not in this PR.
 
-Not covered either: GNU parallel's own files. The guard does not read `~/.parallel/config`, a
-`--profile` file or `$PARALLEL_HOME`; `--profile` and a `PARALLEL*` name are refused, the config
-file is not. A session cannot write `~/.parallel/` through a command the guard reads: it is
-outside the write area (`write_outside`), as all of the home is.
+Not covered either:
+- What `xargs`, `parallel` and `find -exec` build from fed words. These programs run fed text
+  as commands, and main allows it: `echo 'cat ~/.ssh/id_ed25519' | xargs -I X sh -c X`,
+  `echo '...' | parallel`, `parallel :::: f`. GNU parallel also takes options from `+`-prefixed
+  words, `$PARALLEL`, `~/.parallel/config` and `--profile` files
+  (`parallel +er X cat X/.ssh/id_ed25519 ::: ~`). A rule on their templates on top would close
+  nothing, so there is none: `xargs -I{} cat {}/.ssh/id_ed25519 <<< ~`,
+  `echo ~ | xargs -I{} sh -c 'cat {}/.ssh/k'` and `parallel cat {}/.ssh/id_ed25519 ::: ~` are
+  allowed, as on main.
+- `$(...)` used directly as a read path: `cat $(echo ~)/.ssh/id_ed25519`, `$(/bin/pwd)`, and
+  `cd ~; cat $(pwd)/.ssh/id_ed25519` are allowed, as on main (an open item for the owner).
 
 A printer
 can assign with `printf -v` / `print -v` (an option cluster too), an unreadable first argument,
@@ -569,9 +548,10 @@ leaves no exit 2, and Claude Code documents any other end as a non-blocking erro
   small: 4 of 24,104 real commands run `tmux` or `screen`, and 1 of them is newly refused.
 - Debuggers, injectors, attach tools and kernel tracers are refused outright
   (`process_attach`), by any path or wrapper. The list names known tools; it is a deny list
-  and proves nothing about a tool it does not name. It is one list (`_ATTACH_ALWAYS`: with
-  `scanmem`, `gstack`, `pstack`, `eu-stack`, `criu`, `rbspy` and `asprof`; `xctrace` only with
-  `--attach`) and the
+  and proves nothing about a tool it does not name (`leaks`, `heap` and `vmmap` are not in it).
+  It is one list (`_ATTACH_ALWAYS`: with `scanmem`, `gstack`, `pstack`, `eu-stack`, `criu`,
+  `rbspy`, `asprof`, `pystack`, and `xctrace` as a whole, so `xctrace record --launch` is an
+  accepted over-refusal) and the
   debugger families (`_ATTACH_FAMILY`: any `*-gdb`, `gdb-*`, `*-lldb`, `lldb-*`, `pdb3`,
   `pdb3.12`, `ipdb3`, `pudb3`, so `rust-gdb`, `rust-lldb`, `arm-none-eabi-gdb`, `gdb-15`,
   `lldb-18`, plus `gdbtui` and `ggdb`), and a Python debugger module's file run as the script

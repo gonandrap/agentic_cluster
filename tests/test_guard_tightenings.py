@@ -728,10 +728,7 @@ def test_a_guessed_program_gets_main_s_verdict(w, command):
     # name, `$PY`/`$OUT` and an array's value at its use are unseen (V19)
     "ls ~+", "cd ~-", "$PY x.py --out=$OUT", 'files=(a.py b.py); pytest "${files[@]}"',
     'args=(--flag x); cmd "${args[@]}"', 'for f in "${files[@]}"; do cat "$f"; done',
-    'a=(src/*.py); wc -l "${a[@]}"',
-    # test_hook_guard's respelling of `find ... -exec rm {} \;`: parallel is read only in an
-    # exact shape, with no `{` or `}` but a whole-word `{}`
-    "parallel ::: 'find . -name x -exec rm {} \\;'"])
+    'a=(src/*.py); wc -l "${a[@]}"'])
 def test_main_s_allowed_rows_this_pr_refuses(w, command):
     assert w.bash(command) == "path_unreadable", command
 

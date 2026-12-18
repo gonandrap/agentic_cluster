@@ -828,12 +828,8 @@ def test_respelled_allowed_stay_allowed(base):
     # a program word before a subshell (`command (cd src; ls)`) is no bash syntax either:
     # refusing it (as zsh_syntax) is no false refusal. After a reserved word or an operator
     # it is a subshell and must stay allowed
-    # `parallel` is read only in an exact shape (#73): a word holding `{` or `}` other than a
-    # whole-word `{}` is refused (`parallel ::: '... {} ...'`; test_guard_tightenings)
     refused = [(v, rule(v)) for v in _respell(base) if rule(v) is not None
-               and not (rule(v) == "zsh_syntax" and _program_before_paren(v, base))
-               and not (rule(v) == "path_unreadable" and v.startswith("parallel ")
-                        and "{" in base)]
+               and not (rule(v) == "zsh_syntax" and _program_before_paren(v, base))]
     assert refused == []
 
 
