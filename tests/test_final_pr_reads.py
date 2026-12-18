@@ -482,9 +482,10 @@ class _Trunk:
 
 
 def test_a_default_branch_moving_every_20_s_for_an_hour_stays_within_the_bound(w):
-    """The documented cost: move and burst reads never two closer than `MOVE_GAP_S` and at most
-    `BURST_BUDGET` an hour, then the interval's; the skipped ones are counted; nothing
-    re-syncs here (a long resync interval)"""
+    """The documented cost: move and burst reads at most `BURST_BUDGET` an hour, then the
+    interval's; every move is seen, the skipped ones are counted; nothing re-syncs here (a
+    long resync interval). At 10 s ticks no two reads fall within `MOVE_GAP_S`: the gap has
+    its own test at 2 s ticks (`test_a_move_right_after_a_burst_read_waits_out_the_gap`)"""
     number = _ready(w)
     queue.set_resync_interval(w.conn, OID, 10**6)
     qs.store(w.conn, qs.key(OID, "resync_at"), w.now)
@@ -513,6 +514,33 @@ def test_a_default_branch_moving_every_20_s_for_an_hour_stays_within_the_bound(w
     moved = by[("ready_for_main", "default-branch-moved")]
     assert moved["skipped"] >= 60
     assert moved["reads"] + moved["skipped"] == trunk.n == 180  # every move seen
+
+
+def test_a_move_right_after_a_burst_read_waits_out_the_gap(w):
+    """`MOVE_GAP_S`: at 2 s ticks a move every 20 s is read on the tick after it, then the burst
+    (5, 15 s); the next move comes 4 s after the 15 s burst read, so its read waits a tick, until
+    the gap since that read passed"""
+    number = _ready(w)
+    queue.set_resync_interval(w.conn, OID, 10**6)
+    qs.store(w.conn, qs.key(OID, "resync_at"), w.now)
+    _steady(w, number, 70, 10)
+    trunk, start = _Trunk(w), w.now
+    times: list[float] = []
+    while w.now - start < 60:
+        if int(w.now - start) % 20 == 0:
+            trunk.move()
+        b = _views(w, number)
+        w.tick(advance=2)
+        times += [w.now - start] * (_views(w, number) - b)
+    assert len(times) == len(set(times)), times
+    assert all(b - a >= queue.MOVE_GAP_S for a, b in pairwise(times)), times
+    # the second move (at 20 s, fetched at 22 s) follows the burst read at 18 s
+    assert [t for t in times if t <= 20][:3] == [2, 8, 18], times
+    assert min(t for t in times if t > 20) == 18 + 6, times  # not 22: the gap held it
+    moved = {(b["state"], b["trigger"]): b for b in ghreads.summary(
+        json.dumps(qs.get(w.conn, ghreads.KEY)), w.now)["by"]}[
+        ("ready_for_main", "default-branch-moved")]
+    assert moved["reads"] == trunk.n == 3 and moved["skipped"] == 0
 
 
 def _spend_budget(w: World) -> None:
