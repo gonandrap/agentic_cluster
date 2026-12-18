@@ -38,7 +38,7 @@ The interface holds only what the core calls and Claude does now:
 |---|---|---|
 | `name`, `cli` | registry name; the executable | `claude` |
 | `efforts`, `check_model(m)` | what `effort` and `model` may be | `harness.EFFORTS`, `sessions.MODEL_NAME` |
-| `available(env)`, `version(env)` | CLI on `PATH`; its version line (`doctor`) | `shutil.which`, `claude --version` |
+| `available(env)`, `version(env)`, `version_status(env)` | CLI on `PATH`; its version line (`doctor`); with why there is none and whether that is transient (a timeout) | `shutil.which`, `claude --version` |
 | `compose(bundle, role, ctx)` | the session's settings file, launch flags and environment | `harness.compose` |
 | `trust`, `untrust`, `ensure_trusted` | the CLI's trust store, passed as a neutral `trust_store` the adapter resolves (None: the CLI's default) | `trust.py`; the store is `~/.claude.json` |
 | `start(name, composed, prompt, cwd, env)` | start a session; its short id | `claude --bg -n ...` |
@@ -690,6 +690,19 @@ tested again after 5 minutes; nothing is started before then. Three inconclusive
 failure: the order pauses (`agy_unverified`, naming the last cause), and it is tested again
 after 15 minutes; a pass clears it. `cluster doctor` shows the verdict: `passed`,
 `failed: <why>`, `inconclusive: <why>` or `not run`.
+
+**Reading the version.** `version_status(env)` gives `(version, diagnostic, transient)`;
+`version(env)` is its first item. `agy --version` and `codex --version` run with a 30 s limit
+(`VERSION_TIMEOUT_S`: a cold start of a large binary under a background QoS, such as a launchd
+agent's, took more than 10 s). A result read is kept in the process per binary
+(`realpath`, `st_mtime_ns`, `st_size`), so an unchanged CLI is not run on every tick or start
+and an upgrade is read again. A timeout is transient and never kept: the check is `pending`
+(`<cli> --version timed out after 30s`), and the order waits as for a verdict to come (agy:
+`agy_verifying`). A Codex holder that meets it ends with `codex_version_timeout`, a session
+failure (not a pause), started again within the supervisor's start and respawn limits. No
+version printed stays a failure. On macOS, a LaunchAgent plist may set
+`<key>ProcessType</key><string>Interactive</string>` so the supervisor and the tests it runs
+are not throttled to efficiency cores (the rendered plists do not set it).
 
 ## 5. Codex
 

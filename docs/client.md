@@ -330,6 +330,17 @@ TOML (`.toml`) or JSON (`.json`), one table. Examples: `examples/orders/`.
 | `model`, `effort` | no | string | `--model`, `--effort` |
 | `vendor` | no | `claude` (default); `codex`, `agy` once their adapters land (docs/vendors.md) | `--vendor` (refused `unknown_vendor`; `effort` must be one the vendor takes, else `bad_effort`) |
 | `models`, `efforts` | no | table of role to string, e.g. `models = {lead = "gemini-4-carbon", worker = "gemini-4-neon"}` | `--role-model <role>=<model>`, `--role-effort <role>=<effort>`, one per role (see below) |
+| `local_tests` | no | `true` or `false` (default `false`); `true` needs `test_cmd` | `--local-tests` (see below) |
+
+**Running `test_cmd` on the supervisor's machine.** By default the queue does not run an order's
+`test_cmd` itself: the project's hosted CI (`ci_checks`) is the signal, and the local run is
+credential stripping, not a sandbox (docs/design.md 3.10). `local_tests = true` in the order file,
+or `cluster push --local-tests`, opts the order in: the push stores `queue/<order_id>/local_tests`
+in the same write that records the order, so the queue runs the `test_cmd` from the first tick (the
+same switch as `queue.set_local_tests`). Without `test_cmd` / `--test-cmd` the push is refused
+`bad_args` (`--local-tests requires --test-cmd`). A push that leaves the flag out hashes as it
+always did, so its replay is still a duplicate. `cluster status --order <id>` shows the switch as
+`local_tests` (true or false) next to `local_test_run`.
 
 **A model and an effort per role.** The roles are the bundle's: `lead`, `worker` (every task's
 coding session; there is no separate coder or tester role), `reviewer` and `integrator`. A role

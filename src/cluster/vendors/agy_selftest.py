@@ -131,12 +131,16 @@ def check(env: Mapping[str, str], cluster_home: Path,
           *, subcluster: bool = False) -> tuple[str, str | None, str | None]:
     """`(status, why, version)`, running nothing: `passed`; `pending` (no verdict for this
     version and guard, an inconclusive run, or a failure's retry is due: `launch` starts a run
-    once one is due); `failed` (agy turns blocked until `RETRY_S` passed): a broken gate, or
-    `INCONCLUSIVE_RUNS` inconclusive runs in a row"""
-    version, rec = state(env, cluster_home, subcluster=subcluster)
+    once one is due; or `agy --version` timed out, a slow cold start, asked again next time);
+    `failed` (agy turns blocked until `RETRY_S` passed): a broken gate, `INCONCLUSIVE_RUNS`
+    inconclusive runs in a row, or no version printed"""
+    version, _, transient = agy.VENDOR.version_status(env)
     kind = "subcluster self-test" if subcluster else "self-test"
+    if version is None and transient:
+        return "pending", f"{agy.CLI} --version timed out after {agy.VERSION_TIMEOUT_S:g}s", None
     if version is None:
         return "failed", "agy --version printed no version", None
+    rec = agy._read(cache_file(cluster_home, version, subcluster=subcluster))
     if rec.get("passed"):
         return "passed", None, version
     if rec.get("inconclusive") and not _given_up(rec):

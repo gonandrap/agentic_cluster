@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import verbworld as w
 from fakes import fake_gh as fg
+from gitfix import clean_git_env
 
 from cluster import db, hook, lead_verbs, machines
 
@@ -356,7 +357,8 @@ def test_complete_refused_while_client_feedback_is_on_its_way(as_, conn):
 
 
 def _git(*args: str, cwd: Path | None = None) -> None:
-    subprocess.run(["git", *fg.GIT_ID, *args], cwd=cwd, check=True, capture_output=True)
+    subprocess.run(["git", *fg.GIT_ID, *args], cwd=cwd, env=clean_git_env(), check=True,
+                   capture_output=True)
 
 
 @pytest.fixture

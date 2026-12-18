@@ -26,7 +26,7 @@ class PushArgs:
     """A push's arguments after normalisation; their canonical JSON is the order's args_hash.
     `vendor` is in it only when it is not the default, and `role_models` / `role_efforts` only
     when they name a role, so a push from before they existed (or one that leaves the flags
-    out) hashes as it always did"""
+    out) hashes as it always did. `local_tests` likewise is in it only when it is True"""
 
     order_id: str
     project: str
@@ -50,6 +50,7 @@ class PushArgs:
     validation_contract: str = harness.DEFAULT_VALIDATION_CONTRACT
     experiment_id: str | None = None
     base_sha: str | None = None
+    local_tests: bool = False
 
     def hashed(self) -> dict[str, Any]:
         """The arguments the hash covers"""
@@ -64,6 +65,8 @@ class PushArgs:
         for key in ("experiment_id", "base_sha"):
             if args[key] is None:
                 del args[key]
+        if not args["local_tests"]:
+            del args["local_tests"]
         return args
 
     def digest(self) -> str:
@@ -106,7 +109,8 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
               role_subclusters: dict[str, bool] | None = None,
               validation_contract: str | None = None,
               experiment_id: str | None = None,
-              base_sha: str | None = None) -> PushArgs:
+              base_sha: str | None = None,
+              local_tests: bool = False) -> PushArgs:
     """Normalised push arguments; the brief is already resolved to its content. No vendor:
     the default; an empty or blank one is kept, and refused (`bad_args`). `role_models`,
     `role_efforts` and `role_subclusters` map a role to its overrides (checked by `_invalid`)"""
@@ -125,7 +129,8 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
                                          if validation_contract is None
                                          else validation_contract.strip()),
                     experiment_id=None if experiment_id is None else experiment_id.strip(),
-                    base_sha=None if base_sha is None else base_sha.strip())
+                    base_sha=None if base_sha is None else base_sha.strip(),
+                    local_tests=bool(local_tests))
 
 
 def _invalid(a: PushArgs) -> tuple[str, str] | None:
@@ -147,6 +152,8 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
         return "bad_args", "--pr must be a positive number"
     if a.ci_timeout_min <= 0:
         return "bad_args", "--ci-timeout must be positive"
+    if a.local_tests and not a.test_cmd:
+        return "bad_args", "--local-tests requires --test-cmd"
     if not a.ci_checks and not a.test_cmd:
         return "no_ci", "neither --ci-check nor --test-cmd"
     if a.order_id in a.depends_on:
@@ -417,6 +424,10 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
          json.dumps(a.role_subclusters, sort_keys=True) if a.role_subclusters else None,
          None if a.validation_contract == harness.DEFAULT_VALIDATION_CONTRACT
          else a.validation_contract, a.experiment_id, a.base_sha))
+    if a.local_tests:  # in the insert's write, as `queue.set_local_tests` stores it
+        from . import queuestate  # queuestate -> clones -> orders: imported here, not at the top
+
+        queuestate.put(conn, queuestate.key(a.order_id, "local_tests"), True)
     envelope = {"project": a.project, "order_id": a.order_id, "cluster_id": cluster_id, "ts": ts}
     events.append(conn, "accepted", state="held", **envelope)
     for dep in a.depends_on:

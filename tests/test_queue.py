@@ -1115,3 +1115,44 @@ def test_a_crash_around_the_final_pr_and_the_sync(w, monkeypatch, point):
     assert fired == [point] and w.order()["state"] == "ready_for_main"
     assert len([p for p in w.gh.prs(REPO) if p["baseRefName"] == DEFAULT]) == 1
     assert len(parents(w.bare, BRANCH)) == 2 and len(w.events("ready_for_main")) == 1
+
+
+# -- local_tests set at push (issue 128, part 3)
+
+
+def _local_push(order_id: str, **kw):
+    from cluster import orders
+
+    return orders.normalise(order_id=order_id, project="p", repo=REPO, default_branch=DEFAULT,
+                            title=f"title {order_id}", brief="do it", **kw)
+
+
+def test_push_with_local_tests_enables_the_queue_switch_in_the_insert_write(conn, monkeypatch):
+    from cluster import events, orders
+    from cluster.errors import VerbError
+
+    out = orders.push(conn, _local_push("o-on", test_cmd="make test", local_tests=True))
+    assert out["ok"] and queue.local_tests(conn, "o-on") is True
+    queue.set_local_tests(conn, "o-on", False)  # the same switch: the queue's setter clears it
+    assert queue.local_tests(conn, "o-on") is False
+    orders.push(conn, _local_push("o-off", test_cmd="make test"))
+    assert queue.local_tests(conn, "o-off") is False
+    assert conn.execute("SELECT 1 FROM meta WHERE key = 'queue/o-off/local_tests'"
+                        ).fetchone() is None
+    real = events.append
+
+    def failing(c, kind, **kw):
+        if kind == "accepted":
+            raise RuntimeError("crash after the switch, before the write commits")
+        return real(c, kind, **kw)
+
+    with monkeypatch.context() as m, pytest.raises(RuntimeError):
+        m.setattr(events, "append", failing)
+        orders.push(conn, _local_push("o-crash", test_cmd="make test", local_tests=True))
+    assert conn.execute("SELECT 1 FROM orders WHERE order_id = 'o-crash'").fetchone() is None
+    assert qs.get(conn, qs.key("o-crash", "local_tests")) is None  # rolled back with the order
+    with pytest.raises(VerbError) as refused:
+        orders.push(conn, _local_push("o-bad", ci_checks=["ci"], local_tests=True))
+    assert refused.value.payload()["error"] == "bad_args"
+    assert refused.value.payload()["detail"] == "--local-tests requires --test-cmd"
+    assert qs.get(conn, qs.key("o-bad", "local_tests")) is None

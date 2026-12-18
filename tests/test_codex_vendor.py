@@ -357,9 +357,11 @@ def test_holder_verify_pins_verified_version_and_overlays_guard_env(cluster_home
     holder.write_json(d / "launch.json", s)
     h = codex_holder.Holder(d)
 
-    # VENDOR.version is called only once inside verify(); a later CLI change cannot slip past
+    # VENDOR.version_status is called only once inside verify(); a later CLI change cannot
+    # slip past
     seen_versions = iter(["0.175.0", "0.176.0"])
-    monkeypatch.setattr(codex_vendor.VENDOR, "version", lambda _env: next(seen_versions))
+    monkeypatch.setattr(codex_vendor.VENDOR, "version_status",
+                        lambda _env: (next(seen_versions), None, False))
     h.verify()
     assert h.version == "0.175.0"
 
