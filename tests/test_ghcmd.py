@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 from fakes.fake_gh import init_remote
+from gitfix import clean_git_env
 
 from cluster import ghcmd
 
@@ -59,7 +60,7 @@ def test_merge_pr_reads_the_base_on_github_first(tmp_path, fake_gh):
                      ["-C", tmp, "push", "-q", "origin", "HEAD:work/x"],
                      ["-C", tmp, "push", "-q", "origin", "HEAD~1:refs/heads/cluster/k-1"]):
             subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args],
-                           check=True, capture_output=True)
+                           env=clean_git_env(), check=True, capture_output=True)
     ghcmd.run(["pr", "create", "--base", "main", "--head", "work/x", "--title", "t", "--body",
                "b"], repo=REPO)
     with pytest.raises(ghcmd.Refused, match="based on 'main'"):
