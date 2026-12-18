@@ -844,6 +844,17 @@ VENDOR_FACTS = {
                                     ("make", ("",)))),
 }
 
+def foreign_roots(vendor: str) -> tuple[str, ...]:
+    """The `session_roots` of `vendor` it does not own: those under no directory of its own
+    (`home_dirs`). agy: `.claude/skills`, `.cursor/skills` (not `.gemini/skills`). Kept from
+    its trees and refused to its sessions: a task that must change one runs on a vendor that
+    owns it, never on this one"""
+    f = VENDOR_FACTS.get(vendor)
+    if f is None:
+        return ()
+    return tuple(r for r in f.session_roots if r.split("/")[0] not in f.home_dirs)
+
+
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
 #: bin dirs, and the user's own (under the session's user home)
 INSTALL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")

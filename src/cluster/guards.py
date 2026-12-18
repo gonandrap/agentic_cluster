@@ -260,6 +260,13 @@ RULES: dict[str, str] = {
     "vendor_config": "a directory in the tree a session CLI loads configuration from (agy: "
                      ".agents, .agent, _agents, _agent; for an agy session also the skill "
                      "roots other CLIs own: .claude/skills, ...; codex: .codex)",
+    "foreign_root": ("a skill root another CLI owns ("
+                     + ", ".join(dict.fromkeys(r for n in harness.VENDOR_FACTS
+                                               for r in harness.foreign_roots(n)))
+                     + "): hidden from this CLI's trees, so a change under it would be lost. "
+                     "Change nothing there; report to your lead (`cluster send lead`) that "
+                     "your task must change it, so the lead runs that change on a vendor "
+                     "that owns the root"),
     "patch_unreadable": "a file patch whose files the guard cannot read",
     "program_unreadable": "a program the guard cannot read, on a line naming a guarded action",
     "role_no_edit": "this role edits nothing",
@@ -382,6 +389,10 @@ class Context:
     #: Paths at a tree's top level an installed vendor CLI loads configuration from
     #: (`VendorFacts.tree_roots`, as `found_roots` reads them): created by no session
     vendor_roots: tuple[str, ...] = ()
+    #: Those of `vendor_roots` the session's own vendor hides from its trees and does not
+    #: own (`harness.foreign_roots`): a write under one is `foreign_root`, not
+    #: `vendor_config`, so the session reports to its lead instead of dropping the change
+    foreign_roots: tuple[str, ...] = ()
     #: The tree tops such a CLI runs in: the clone and every task worktree of the cluster
     tree_tops: tuple[str, ...] = ()
     #: agy is installed (on PATH) or this is an agy session: `agy_child` applies
@@ -539,6 +550,8 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
         # the agy state is in the cluster home: not a mark against the cluster home's own pair
         real_roots=real_roots, guarded_real=_guarded_real([*guarded, *vendor_dirs]),
         vendor_dirs=vendor_dirs, vendor_roots=vendor_roots,
+        foreign_roots=tuple(r for r in harness.foreign_roots(env.get("CLUSTER_VENDOR", ""))
+                            if r in vendor_roots),
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
         tree_tops=tree_tops, agy_cli="agy" in found,
@@ -790,9 +803,9 @@ _LITERAL_DUPS = frozenset({">&", "<&"})
 _SHELL_VAR_USE = re.compile(r"\$\{?(" + "|".join(harness.SHELL_VARS) + r")(?![\w])")
 
 
-def _root_at_top(comps: list[str], ctx: "Context") -> bool:
-    """`comps` (a folded path) names a vendor root at the top of a tree a vendor CLI runs in,
-    or something under one: `<tree>/.agents/...`, `<tree>/.claude/skills/...`; not
+def _root_at_top(comps: list[str], ctx: "Context") -> str | None:
+    """The vendor root `comps` (a folded path) names at the top of a tree a vendor CLI runs
+    in, or something under it: `<tree>/.agents/...`, `<tree>/.claude/skills/...`; None for
     `<tree>/src/pkg/_agent` (agy reads the tree's top level only, `agy.found_roots`)"""
     for top in ctx.tree_tops:
         t = top.split("/")
@@ -803,8 +816,8 @@ def _root_at_top(comps: list[str], ctx: "Context") -> bool:
         for r in ctx.vendor_roots:
             rc = r.split("/")
             if rest[:len(rc)] == rc:
-                return True
-    return False
+                return r
+    return None
 
 
 @functools.lru_cache(maxsize=1024)
@@ -1149,8 +1162,9 @@ def path_rule(p: str, ctx: Context, write: bool) -> str | None:
         return "vendor_dir"
     if write:
         comps = p.split("/")
-        if fctx.vendor_roots and _root_at_top(comps, fctx):
-            return "vendor_config"
+        root = _root_at_top(comps, fctx) if fctx.vendor_roots else None
+        if root is not None:
+            return "foreign_root" if root in fctx.foreign_roots else "vendor_config"
         for i, c in enumerate(comps):
             rest = [x for x in comps[i + 1:] if x]
             if c == ".claude":
@@ -4637,9 +4651,9 @@ class _Checker:
             for t in targets:
                 for n in made:
                     w = Word(f"{t.text.rstrip('/') or '/'}/{n}", t.raw)
-                    if _word_rule(w.text, self.ctx, cwd, write=True) == "vendor_config":
-                        return Refusal("vendor_config",
-                                       f"{prog}: {src.raw} into {t.raw} may make {n}")
+                    rule = _word_rule(w.text, self.ctx, cwd, write=True)
+                    if rule in ("vendor_config", "foreign_root"):
+                        return Refusal(rule, f"{prog}: {src.raw} into {t.raw} may make {n}")
         return None
 
     def writes(self, prog: str, args: list[Word], cwd: str) -> Refusal | None:
